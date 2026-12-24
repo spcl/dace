@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """DaCe Python parsing functionality and entry point to Python frontend."""
 
 import collections
@@ -615,4 +616,4 @@ else:
         """Stub class for DaceModule when PyTorch and ONNX are not installed."""
 
         def __init__(self, *args, **kwargs):
-            raise ImportError("DaceModule requires PyTorch and ONNX. Install with: pip install dace[ml]")
+            raise ImportError("DaceModule requires PyTorch and ONNX. Install with: pip install dace-extended[ml]")

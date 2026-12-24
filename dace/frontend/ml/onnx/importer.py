@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 ONNX Model Importer for DaCe.
 
@@ -70,7 +71,7 @@ try:
     import onnx.checker
     from onnx import numpy_helper
 except ImportError as e:
-    raise ImportError("ONNX library is required. Install with: pip install dace[ml]") from e
+    raise ImportError("ONNX library is required. Install with: pip install dace-extended[ml]") from e
 
 # ONNXRuntime for symbolic shape inference
 try:
@@ -238,7 +239,7 @@ def simplify_onnx_model(model: onnx.ModelProto, auto_merge: bool) -> onnx.ModelP
         numerical accuracy and allow separate optimization strategies.
     """
     if not ONNXSIM_AVAILABLE:
-        raise ImportError("onnxsim is required for model simplification. Install with: pip install dace[ml]")
+        raise ImportError("onnxsim is required for model simplification. Install with: pip install dace-extended[ml]")
 
     try:
         model, check = onnxsim.simplify(model, skip_fuse_bn=True)

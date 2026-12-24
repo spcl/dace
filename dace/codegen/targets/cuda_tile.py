@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CUDA Tile C++: a ``__tile_global__`` kernel of the C++/CUDA code generator, one tile block per map iteration.
 
 The kernel body is walked as the Python backend walks a tile kernel (:class:`~dace.codegen.python.kernel.
@@ -10,16 +11,19 @@ immutable values, as in Triton, and a pointer plus an offset tile is the tile of
 """
 
 import ast
+import collections
 import contextlib
 import copy
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 import dace.library
 from dace import SDFG, dtypes
 from dace.codegen import cppunparse
 from dace.codegen.exceptions import CodegenError
-from dace.codegen.python.kernel import Dialect, Element, KernelEmitter
+from dace.codegen.python.kernel import Dialect, Element, KernelEmitter, is_register
+from dace.sdfg import nodes
+from dace.sdfg.state import SDFGState
 from dace.symbolic import TileCppPrinter
 
 #: A name the dialect spells with template arguments in brackets, ``ct::sum[0]``.
@@ -27,8 +31,9 @@ TEMPLATED = re.compile(r"\b(?:(?:ct|dace_tile)::\w+|static_cast)\[")
 #: The lane of a one-element access, which Tile C++ moves as a one-lane tile.
 ONE_LANE = "ct.iota[ct.tile[std.int64_t, ct.shape[1]]]()"
 #: Written ahead of the tile kernels of a translation unit, once: the header, a cast that takes a scalar (a C++
-#: ``static_cast``) or a tile (``element_cast``), and the floored integer division and modulo of the scalar index
-#: expressions, which tile code cannot take from the host and device ones of the DaCe runtime.
+#: ``static_cast``) or a tile (``element_cast``), one that makes either a tile without dims (a reduction keeps a dim of
+#: 1), and the floored integer division and modulo of the scalar index expressions, which tile code cannot take from the
+#: host and device ones of the DaCe runtime.
 PRELUDE = """\
 #ifndef DACE_TILE_PRELUDE
 #define DACE_TILE_PRELUDE
@@ -41,6 +46,14 @@ __tile__ inline auto cast(X x) {
         return static_cast<T>(x);
     } else {
         return cuda::tiles::element_cast<T>(x);
+    }
+}
+template <typename T, typename X>
+__tile__ inline cuda::tiles::tile<T, cuda::tiles::shape<>> element(X x) {
+    if constexpr (std::is_arithmetic_v<X>) {
+        return static_cast<T>(x);
+    } else {
+        return cuda::tiles::reshape<cuda::tiles::shape<>>(cuda::tiles::element_cast<T>(x));
     }
 }
 template <typename C, typename T>
@@ -212,10 +225,37 @@ class TileScopeQualifier(ast.NodeTransformer):
         return node
 
 
+def rebound_registers(state: SDFGState, entry: nodes.MapEntry) -> dict[str, dtypes.typeclass]:
+    """The one-element registers the scope of ``entry``, nested SDFGs included, binds more than once, with their types."""
+    bindings: collections.Counter[str] = collections.Counter()
+    types: dict[str, set[dtypes.typeclass]] = collections.defaultdict(set)
+
+    def visit(parent: SDFGState, scope_nodes: Iterable[nodes.Node]) -> None:
+        for node in scope_nodes:
+            if isinstance(node, nodes.AccessNode):
+                bound = [(node.data, node.desc(parent.sdfg))] * sum(
+                    not e.data.is_empty() for e in parent.in_edges(node)
+                )
+            elif isinstance(node, nodes.NestedSDFG):
+                conns = [e.dst_conn for e in parent.in_edges(node) if e.dst_conn in node.sdfg.arrays]
+                bound = [(conn, node.sdfg.arrays[conn]) for conn in conns]
+                for inner in node.sdfg.states():
+                    visit(inner, inner.nodes())
+            else:
+                continue
+            for name, desc in bound:
+                if is_register(desc) and desc.total_size == 1:
+                    bindings[name] += 1
+                    types[name].add(desc.dtype)
+
+    visit(state, state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes())
+    return {name: next(iter(types[name])) for name in sorted(bindings) if bindings[name] > 1 and len(types[name]) == 1}
+
+
 class CppKernelEmitter(KernelEmitter):
     """Writes the kernel body in C++: each Python statement of the walker becomes one C++ statement."""
 
-    __slots__ = ("declared", "python")
+    __slots__ = ("declared", "python", "rebound")
 
     def __init__(self, sdfg: SDFG, dialect: Dialect) -> None:
         super().__init__(sdfg, dialect)
@@ -223,6 +263,22 @@ class CppKernelEmitter(KernelEmitter):
         self.declared: list[set[str]] = [set()]
         #: The Python statements the body was translated from, which say what the kernel binds.
         self.python: list[ast.AST] = []
+        #: The one-element registers bound more than once, with their types (:meth:`kernel`).
+        self.rebound: dict[str, dtypes.typeclass] = {}
+
+    def kernel(
+        self, sdfg: SDFG, state: SDFGState, scope: dict, order: list, entry: nodes.MapEntry
+    ) -> tuple[list[str], list[str]]:
+        # ``auto`` takes the type of the first value. A register that starts as a C++ scalar (a seed of 0) and is bound
+        # to a tile of one element next (a sum, a load) is declared a tile, which a scalar converts to but not back
+        outside = {e.data.data for e in state.in_edges(entry)}
+        self.rebound = {n: t for n, t in rebound_registers(state, entry).items() if n not in outside and t in CPP_TYPES}
+        self.depth = 1
+        for name, dtype in self.rebound.items():
+            element = cpp_type(dtype).replace(".", "::")
+            self.raw(f"ct::tile<{element}, ct::shape<>> {name};")
+            self.declared[0].add(name)
+        return super().kernel(sdfg, state, scope, order, entry)
 
     def raw(self, text: str) -> None:
         self.lines.append("    " * self.depth + text)
@@ -238,7 +294,7 @@ class CppKernelEmitter(KernelEmitter):
 
     def statement(self, node: ast.stmt) -> None:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            name, value = node.targets[0].id, self.expression(node.value)
+            name, value = node.targets[0].id, self.expression(self.element_of(node))
             if self.known(name):
                 self.raw(f"{name} = {value};")
             else:
@@ -252,6 +308,15 @@ class CppKernelEmitter(KernelEmitter):
             self.raw(f"{self.expression(node.value)};")
         else:
             raise CodegenError(f"Python backend: no CUDA Tile C++ form for {ast.unparse(node)!r}")
+
+    def element_of(self, node: ast.Assign) -> ast.expr:
+        """The value ``node`` assigns, made the one-element tile a register bound more than once is declared as."""
+        target = node.targets[0]
+        if len(node.targets) != 1 or not isinstance(target, ast.Name) or target.id not in self.rebound:
+            return node.value
+        dtype = self.rebound[target.id]
+        value = ast.unparse(node.value)
+        return ast.parse(f"dace_tile.element[{cpp_type(dtype)}]({value})", mode="eval").body
 
     def qualify(self, node: ast.AST) -> ast.AST:
         """``node`` with the tile API and helper names spelled as CUDA Tile C++ takes them."""
@@ -303,6 +368,9 @@ class CppKernelEmitter(KernelEmitter):
         tree = ast.parse(body)
         self.python.append(tree)
         known = dict.fromkeys(set().union(*self.declared))
+        tree = copy.deepcopy(tree)
+        for node in [n for n in ast.walk(tree) if isinstance(n, ast.Assign)]:
+            node.value = self.element_of(node)
         for text in cppunparse.py2cpp(self.qualify(tree), defined_symbols=known).splitlines():
             self.raw(cpp(text))
 
@@ -412,8 +480,7 @@ class CudaTileCpp(Dialect):
 
 @dace.library.environment
 class CudaTileCppFlags:
-    """The nvcc arguments of tile code (``compiler.cuda.tile_args``), which a build takes only when the CUDA
-    generator writes a tile kernel into it."""
+    """The nvcc argument of tile code, which a build takes only when the CUDA generator writes a tile kernel into it."""
 
     cmake_minimum_version = None
     cmake_packages: list[str] = []

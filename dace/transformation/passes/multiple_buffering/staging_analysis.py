@@ -17,6 +17,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ControlFlowBlock, LoopRegion, is_written
+from dace.transformation.passes.analysis import loop_analysis
 
 
 @dataclasses.dataclass
@@ -52,6 +53,7 @@ def find_staged_buffers(
     - The copy sources are not written in the loop, and the copy subsets use no symbol the loop body assigns.
     - Every access to ``T`` in the loop comes after the copies in the same iteration, and ``T`` is not accessed outside
       the loop.
+    - The size of ``T`` is the same in every iteration.
 
     :param loop: The loop to analyze.
     :param sdfg: The SDFG that holds ``loop``.
@@ -83,6 +85,9 @@ def find_staged_buffers(
         desc = sdfg.arrays[name]
         if not desc.transient or not isinstance(desc, data.Array) or isinstance(desc, (data.View, data.Reference)):
             rejected[name] = "not a transient array"
+            continue
+        if loop_analysis.sized_by(desc, assigned | {loop.loop_variable}):
+            rejected[name] = "its size changes between iterations"
             continue
         if name in accessed_outside:
             rejected[name] = "accessed outside the loop"

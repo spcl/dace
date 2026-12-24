@@ -28,7 +28,9 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.buffer_expansion import BufferExpansion, rescues
+from dace.transformation.passes.buffer_expansion import BufferExpansion, iteration_private_buffers, rescues
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -589,6 +591,105 @@ def test_expansion_gives_a_copy_that_names_only_its_target_its_own_slot():
     sdfg.validate()
     (edge,) = ravel.edges()
     assert str(edge.data.other_subset) == "i, 0:2, 0:M"
+
+
+def growing_scratch_sdfg(size: str) -> dace.SDFG:
+    """``for i in range(N): buf[0:size] = 2 * a[0:size]; out[i, 0:size] = buf[0:size]``, ``buf`` of ``size``."""
+    sdfg = dace.SDFG("growing_scratch")
+    sdfg.add_array("a", [M], dace.float64)
+    sdfg.add_array("out", [N, M], dace.float64)
+    sdfg.add_array("buf", [size], dace.float64, transient=True)
+    loop = LoopRegion("steps", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    fill = loop.add_state("fill", is_start_block=True)
+    fill.add_mapped_tasklet(
+        "twice",
+        {"k": f"0:{size}"},
+        {"x": dace.Memlet("a[k]")},
+        "y = 2 * x",
+        {"y": dace.Memlet("buf[k]")},
+        external_edges=True,
+    )
+    use = loop.add_state_after(fill, "use")
+    use.add_nedge(use.add_read("buf"), use.add_write("out"), dace.Memlet(f"buf[0:{size}] -> [i, 0:{size}]"))
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("size, admitted", [("i + 1", False), ("2**i", False), ("M", True)])
+def test_a_buffer_sized_by_the_loop_variable_is_not_expanded(size, admitted):
+    """``buf[N, i + 1]`` ahead of the loop has no size, and each iteration would index it with other strides."""
+    sdfg = growing_scratch_sdfg(size)
+    loop = _single_loop(sdfg)
+    assert rescues(sdfg, loop, "buf") == admitted
+    assert (iteration_private_buffers(sdfg, loop, {"buf"}) is not None) == admitted
+
+
+def test_a_buffer_sized_by_a_symbol_the_loop_assigns_is_not_expanded():
+    sdfg = growing_scratch_sdfg("i + 1")
+    loop = _single_loop(sdfg)
+    sdfg.add_symbol("n", dace.int64)
+    head = loop.add_state_before(loop.start_block, "head", is_start_block=True, assignments={"n": "i + 1"})
+    assert head is loop.start_block
+    sdfg.arrays["buf"].set_shape([dace.symbol("n")])
+    assert not rescues(sdfg, loop, "buf")
+
+
+R = dace.symbol("R", dace.int64, positive=True)
+K = dace.symbol("K", dace.int64, positive=True)
+
+
+@dace.program
+def growing_powers(a: dace.float64[R**K], y: dace.float64[R**K]):
+    """stockham_fft's twiddle factors: a step fills a buffer of ``R**i`` values, and the loop carries ``y``."""
+    for i in range(K):
+        factor = np.exp(a[: R**i] / (i + 2))
+        total = 0.0
+        for k in range(R**i):
+            total = total * 0.5 + factor[k] * y[k]
+        y[i] = total
+
+
+@dace.program
+def growing_rows(a: dace.float64[N], y: dace.float64[N]):
+    for i in range(N):
+        factor = np.exp(a[: i + 1] / (i + 2))
+        total = 0.0
+        for k in range(i + 1):
+            total = total * 0.5 + factor[k] * y[k]
+        y[i] = total
+
+
+# Reproducer: the buffer became ``factor[N, i + 1]``, allocated ahead of the loop with a size that had no value
+@pytest.mark.parametrize(
+    "program, symbols, sizes",
+    [
+        (growing_powers, {"R": 2, "K": 6}, [2**i for i in range(6)]),
+        (growing_rows, {"N": 40}, [i + 1 for i in range(40)]),
+    ],
+)
+def test_a_buffer_that_grows_with_the_loop_keeps_the_values(program, symbols, sizes):
+    sdfg = program.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    expanded = [
+        (name, desc.shape)
+        for sd in sdfg.all_sdfgs_recursive()
+        for name, desc in sd.arrays.items()
+        if desc.transient and len(desc.shape) > 1
+    ]
+    assert not expanded
+    finalize_for_target(sdfg, "cpu")
+    rng = np.random.default_rng(1)
+    length = 64 if program is growing_powers else 40
+    a, y = rng.random(length), rng.random(length)
+    expected = y.copy()
+    for i, size in enumerate(sizes):
+        total = 0.0
+        for k in range(size):
+            total = total * 0.5 + np.exp(a[k] / (i + 2)) * expected[k]
+        expected[i] = total
+    sdfg(a=a, y=y, **symbols)
+    np.testing.assert_allclose(y, expected, rtol=1e-12)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import numpy as np
@@ -8,6 +9,9 @@ import dace
 from dace.codegen import codegen
 from dace.memlet import Memlet
 from dace.sdfg import nodes as nd
+from dace.transformation.pass_pipeline import Pipeline
+from dace.transformation.passes.canonicalize import dead_stores
+from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 
 
 def empty_edges(state):
@@ -211,6 +215,188 @@ def test_order_hub_in_a_gpu_kernel_generates():
     assert any(o.language == "cu" and "order_hub" in o.clean_code for o in objects)
 
 
+def ordered_two_steps_out(name):
+    """``first`` writes ``X`` and ``last`` reads it. ``bystander``, ahead of ``last``, touches neither: a node the test
+    puts between ``first`` and ``bystander`` is all that orders the two."""
+    sdfg = dace.SDFG(name)
+    for array in "XYZ":
+        sdfg.add_array(array, [4], dace.float64)
+    state = sdfg.add_state("state")
+    first = state.add_tasklet("first", {}, {"o"}, "o = 1")
+    state.add_edge(first, "o", state.add_write("X"), None, Memlet("X[0]"))
+    bystander = state.add_tasklet("bystander", {}, {"o"}, "o = 2")
+    state.add_edge(bystander, "o", state.add_write("Y"), None, Memlet("Y[0]"))
+    last = state.add_tasklet("last", {"i"}, {"o"}, "o = i")
+    state.add_edge(state.add_read("X"), None, last, "i", Memlet("X[0]"))
+    state.add_edge(last, "o", state.add_write("Z"), None, Memlet("Z[0]"))
+    state.add_nedge(bystander, state.in_edges(last)[0].src, Memlet())
+    return state, first, bystander, last
+
+
+def by_remove_node(state, first, bystander):
+    middle = state.add_tasklet("middle", {}, {}, "pass")
+    state.add_nedge(first, middle, Memlet())
+    state.add_nedge(middle, bystander, Memlet())
+    state.remove_node(middle)
+
+
+def by_remove_nodes_from(state, first, bystander):
+    middle, second = (state.add_tasklet(name, {}, {}, "pass") for name in ("middle", "second"))
+    state.add_nedge(first, middle, Memlet())
+    state.add_nedge(middle, second, Memlet())
+    state.add_nedge(second, bystander, Memlet())
+    state.remove_nodes_from([middle, second])
+
+
+def by_dead_dataflow_elimination(state, first, bystander, size=1, reads=True):
+    state.sdfg.add_transient("unread", [size], dace.float64)
+    dead = state.add_tasklet("dead", {"i"} if reads else {}, {"o"}, "o = i" if reads else "o = 3")
+    if reads:
+        state.sdfg.add_array("W", [4], dace.float64)
+        state.add_edge(state.add_read("W"), None, dead, "i", Memlet("W[0]"))
+    written = state.add_access("unread")
+    state.add_edge(dead, "o", written, None, Memlet("unread[0]"))
+    state.add_nedge(first, dead, Memlet())
+    state.add_nedge(written, bystander, Memlet())
+    Pipeline([DeadDataflowElimination()]).apply_pass(state.sdfg, {})
+    assert dead not in state.nodes()
+
+
+def by_dead_partial_write(state, first, bystander):
+    by_dead_dataflow_elimination(state, first, bystander, size=4)
+
+
+def by_dead_partial_constant(state, first, bystander):
+    by_dead_dataflow_elimination(state, first, bystander, size=4, reads=False)
+
+
+def by_dropped_writer(state, first, bystander):
+    state.sdfg.add_array("W", [4], dace.float64)
+    writer = state.add_tasklet("writer", {}, {"o"}, "o = 3")
+    state.add_edge(writer, "o", state.add_write("W"), None, Memlet("W[0]"))
+    state.add_nedge(first, writer, Memlet())
+    state.add_nedge(writer, bystander, Memlet())
+    dead_stores.drop_writer(state, writer)
+    assert writer not in state.nodes()
+
+
+def by_dropped_fill(state, first, bystander):
+    state.sdfg.add_array("W", [4], dace.float64)
+    fill = dead_stores.FillLibraryNode("fill", value=0)
+    state.add_node(fill)
+    zeroed = state.add_access("W")
+    state.add_edge(fill, dead_stores.FillLibraryNode.OUTPUT_CONNECTOR_NAME, zeroed, None, Memlet("W[0:4]"))
+    state.add_nedge(first, fill, Memlet())
+    state.add_nedge(zeroed, bystander, Memlet())
+    dead_stores.drop_fill(state, fill, zeroed)
+
+
+def by_dropped_fill_map(state, first, bystander):
+    state.sdfg.add_array("W", [4], dace.float64)
+    zeroed = state.add_access("W")
+    _, entry, _ = state.add_mapped_tasklet(
+        "zero", {"i": "0:4"}, {}, "o = 0", {"o": Memlet("W[i]")}, external_edges=True, output_nodes={"W": zeroed}
+    )
+    state.add_nedge(first, entry, Memlet())
+    state.add_nedge(zeroed, bystander, Memlet())
+    dead_stores.narrow_fill_map(state, entry, (-1, None))
+
+
+REMOVALS = (
+    by_remove_node,
+    by_remove_nodes_from,
+    by_dead_dataflow_elimination,
+    by_dead_partial_write,
+    by_dead_partial_constant,
+    by_dropped_writer,
+    by_dropped_fill,
+    by_dropped_fill_map,
+)
+
+
+# Reproducer (never remove): only the two neighbours of the removed node were compared, so ``last`` could read ``X``
+# before ``first`` wrote it
+@pytest.mark.parametrize("remove", REMOVALS)
+def test_removal_keeps_an_order_two_steps_out(remove):
+    state, first, bystander, last = ordered_two_steps_out(remove.__name__)
+    remove(state, first, bystander)
+    assert last in set(state.bfs_nodes(first))
+
+
+def test_removal_keeps_the_order_behind_a_map_that_fills_an_array():
+    """``fill -> a -> middle -> b -> use -> a[0]``: ``a`` and ``b`` share no data, the fill and ``use`` do."""
+    sdfg = dace.SDFG("removal_behind_a_fill")
+    for name in "ab":
+        sdfg.add_array(name, [4], dace.float64)
+    state = sdfg.add_state()
+    filled, read = state.add_access("a"), state.add_access("b")
+    state.add_mapped_tasklet(
+        "fill", {"i": "0:4"}, {}, "o = 1.0", {"o": Memlet("a[i]")}, external_edges=True, output_nodes={"a": filled}
+    )
+    middle = state.add_tasklet("middle", {}, {}, "pass")
+    use = state.add_tasklet("use", {"x"}, {"y"}, "y = x")
+    state.add_nedge(filled, middle, Memlet())
+    state.add_nedge(middle, read, Memlet())
+    state.add_edge(read, None, use, "x", Memlet("b[1]"))
+    state.add_edge(use, "y", state.add_access("a"), None, Memlet("a[0]"))
+    state.remove_node(middle)
+    assert use in set(state.bfs_nodes(filled))
+
+
+# Reproducer (never remove): icon_aes_graupel, and lulesh with a view, stopped with StopIteration in a half-removed map
+@pytest.mark.parametrize("view", [False, True])
+def test_removal_beside_a_scope_that_is_taken_apart(view):
+    """``inner``, copied out through the map exit or a view of what is behind it, lost its path beyond the exit: what
+    it stores is not known, so the order of the removed node stays."""
+    state, first, bystander, last = ordered_two_steps_out(f"removal_beside_a_broken_scope_{int(view)}")
+    if view:
+        state.sdfg.add_view("inner", [1], dace.float64)
+    else:
+        state.sdfg.add_transient("inner", [1], dace.float64)
+    entry, exit_node = state.add_map("m", {"i": "0:4"})
+    write = state.add_tasklet("write", {}, {"o"}, "o = 4")
+    inner = state.add_access("inner")
+    state.add_nedge(entry, write, Memlet())
+    state.add_edge(write, "o", inner, None, Memlet("inner[0]"))
+    state.add_memlet_path(inner, exit_node, state.add_write("Y"), memlet=Memlet("Y[i]"))
+    state.add_nedge(last, entry, Memlet())
+    state.remove_edge(state.out_edges(exit_node)[0])
+    by_remove_node(state, first, bystander)
+    assert last in set(state.bfs_nodes(first))
+
+
+def test_removal_adds_no_edge_where_another_path_orders_the_conflict():
+    state, first, bystander, last = ordered_two_steps_out("removal_ordered_elsewhere")
+    state.add_nedge(first, last, Memlet())
+    before = empty_edges(state)
+    by_remove_node(state, first, bystander)
+    assert empty_edges(state) == before
+
+
+def test_removal_adds_no_edge_beside_a_map_without_a_conflict():
+    """The map writes ``X`` ahead of ``first`` and ``last`` reads ``Q``: a scope in the way is no conflict."""
+    sdfg = dace.SDFG("removal_beside_a_map")
+    for name in "XYZQ":
+        sdfg.add_array(name, [4], dace.float64)
+    state = sdfg.add_state()
+    filled = state.add_access("X")
+    state.add_mapped_tasklet(
+        "fill", {"i": "0:4"}, {}, "o = 1.0", {"o": Memlet("X[i]")}, external_edges=True, output_nodes={"X": filled}
+    )
+    first = state.add_tasklet("first", {"i"}, {"o"}, "o = i")
+    state.add_edge(filled, None, first, "i", Memlet("X[0]"))
+    state.add_edge(first, "o", state.add_write("Y"), None, Memlet("Y[0]"))
+    second = state.add_tasklet("second", {}, {"o"}, "o = 2")
+    written = state.add_access("Z")
+    state.add_edge(second, "o", written, None, Memlet("Z[0]"))
+    last = state.add_tasklet("last", {"i"}, {"o"}, "o = i")
+    state.add_edge(written, None, last, "i", Memlet("Z[0]"))
+    state.add_edge(last, "o", state.add_write("Q"), None, Memlet("Q[0]"))
+    before = empty_edges(state)
+    by_remove_node(state, first, second)
+    assert empty_edges(state) == before
+
+
 if __name__ == "__main__":
     test_removal_keeps_a_conflicting_order()
     test_detach_drops_the_order()
@@ -225,3 +411,10 @@ if __name__ == "__main__":
         test_order_hub_compiles_to_nothing_and_orders(implementation, False)
         test_order_hub_compiles_to_nothing_and_orders(implementation, True)
     test_order_hub_in_a_gpu_kernel_generates()
+    for remove in REMOVALS:
+        test_removal_keeps_an_order_two_steps_out(remove)
+    test_removal_keeps_the_order_behind_a_map_that_fills_an_array()
+    for view in (False, True):
+        test_removal_beside_a_scope_that_is_taken_apart(view)
+    test_removal_adds_no_edge_where_another_path_orders_the_conflict()
+    test_removal_adds_no_edge_beside_a_map_without_a_conflict()

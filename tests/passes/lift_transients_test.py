@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``LiftTransients`` / ``lift_transients``.
 
 Each test:
@@ -841,6 +842,30 @@ def test_lift_refuses_block_dim_without_one_indexed_extent_and_changes_nothing(
     top = block_loop_program(a_index, b_index, b_shape, through_symbol)
     before = top.to_json()
     with pytest.raises(LiftRefused, match=reason):
+        lift_transients(top)
+    assert top.to_json() == before
+
+
+def test_lift_refuses_a_shape_that_names_the_map_parameter_and_changes_nothing():
+    inner = SDFG("growing")
+    inner.add_symbol("i", dace.int64)
+    inner.add_array("t", ["i + 1"], dace.float64, transient=True)
+    inner.add_array("B", [8], dace.float64)
+    state = inner.add_state()
+    one = state.add_tasklet("one", {}, {"o"}, "o = i")
+    middle = state.add_access("t")
+    state.add_edge(one, "o", middle, None, mm.Memlet("t[i]"))
+    state.add_nedge(middle, state.add_write("B"), mm.Memlet("t[i] -> [i]"))
+    top = SDFG("lift_growing")
+    top.add_array("B", [8], dace.float64)
+    outer = top.add_state()
+    entry, exit_node = outer.add_map("rows", {"i": "0:8"})
+    nested = outer.add_nested_sdfg(inner, {}, {"B"}, symbol_mapping={"i": "i"})
+    outer.add_nedge(entry, nested, mm.Memlet())
+    outer.add_memlet_path(nested, exit_node, outer.add_write("B"), src_conn="B", memlet=mm.Memlet("B[0:8]"))
+    top.validate()
+    before = top.to_json()
+    with pytest.raises(LiftRefused, match="unknown at SDFG entry"):
         lift_transients(top)
     assert top.to_json() == before
 

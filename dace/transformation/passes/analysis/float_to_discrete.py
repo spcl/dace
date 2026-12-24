@@ -1,14 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Which reassociated floating-point results reach a discrete value: an integer or boolean container, a symbol, or a
 branch or loop condition.
 
 A lifted sum or product (a ``Reduce``, a ``Scan``, a WCR write in a map) adds its terms in another order than the
 program, so its result may differ in the last bits. Where that result only flows into other floats, the difference
 stays a rounding difference. Where it reaches a comparison, a cast to an integer, or a branch, one bit can flip a
-discrete outcome (paper condition (d)). ``optimizer.canonicalization.fp_stable`` rules such a flow: ``true`` (the
-default) warns and continues -- the caller asserts the outcome is stable, which is why the CPF header states the
-assertion instead of the lift refusing (refusing would serialize every ``while norm > tol``); ``false`` raises,
-refusing to continue.
+discrete outcome (paper condition (d)). Such a flow is reported in a warning and in the CPF header, and the lift stays:
+refusing it would serialize every ``while norm > tol``.
 
 The analysis is static and flow-insensitive: one influence graph over the containers and symbols of every SDFG in the
 nest, where a code node's outputs depend on all of its inputs, and one reachability walk from the sources, skipped
