@@ -10,6 +10,7 @@ import dataclasses
 import itertools
 import math
 from collections.abc import Callable, Collection, Iterable, Mapping
+from typing import NamedTuple
 
 from dace import data, dtypes, symbolic
 from dace.sdfg import SDFG, SDFGState, nodes
@@ -28,6 +29,15 @@ from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_
 Values = Mapping[str, int]
 
 
+class Uncounted(NamedTuple):
+    """A loop, map or library node whose size the values do not give."""
+
+    reason: str
+    #: Whether it runs in parallel itself, or inside of something that does.
+    parallel: bool
+    iteration: "ParallelWork"
+
+
 @dataclasses.dataclass
 class ParallelWork:
     """The work of one run, or of one iteration of a loop whose trip count is unknown.
@@ -41,9 +51,9 @@ class ParallelWork:
     parallel: int = 0
     #: How often a parallel region is entered from sequential code.
     entries: int = 0
-    #: Per loop or map whose trip count is read from data, or has none (a while loop): one iteration of its body, which
-    #: ``total``, ``parallel`` and ``entries`` leave out, and the reason.
-    unknown: dict[str, tuple[str, "ParallelWork"]] = dataclasses.field(default_factory=dict)
+    #: What ``total``, ``parallel`` and ``entries`` leave out, by name: a trip count read from data, or none at all (a
+    #: while loop), with the numbers of one iteration.
+    unknown: dict[str, Uncounted] = dataclasses.field(default_factory=dict)
 
     @property
     def coverage(self) -> float:
@@ -57,19 +67,26 @@ class ParallelWork:
         self.entries += times * other.entries
         if times == 0:
             return
-        for name, (reason, body) in other.unknown.items():
-            known = self.unknown.get(name)
-            if known is None or known[1].total < body.total:
-                self.unknown[name] = (reason, body)
+        for name, loop in other.unknown.items():
+            if name not in self.unknown or self.unknown[name].iteration.total < loop.iteration.total:
+                self.unknown[name] = loop
+
+    def sequential_loops(self) -> dict[str, "ParallelWork"]:
+        """One iteration of every loop of unknown length that runs one iteration after the other, nested ones too."""
+        found = {name: loop.iteration for name, loop in self.unknown.items() if not loop.parallel}
+        for loop in self.unknown.values():
+            found |= loop.iteration.sequential_loops()
+        return found
 
     def lines(self, indent: str = "") -> list[str]:
         """The numbers as text, one line per loop left out."""
         text = [
             f"{indent}coverage {self.coverage:.4f} ({self.parallel} of {self.total}), region entries {self.entries}"
         ]
-        for name, (reason, body) in sorted(self.unknown.items()):
-            text.append(f"{indent}  unknown {name}: {reason}, per iteration:")
-            text += body.lines(indent + "    ")
+        for name, loop in sorted(self.unknown.items()):
+            kind = "parallel" if loop.parallel else "sequential"
+            text.append(f"{indent}  {kind} {name}, {loop.reason}, per iteration:")
+            text += loop.iteration.lines(indent + "    ")
         return text
 
 
@@ -210,7 +227,7 @@ class Walk:
                     else:
                         done.add(edge.dst)
         if len(done) != region.number_of_nodes():
-            work.unknown[f"{region.label} (goto loop)"] = ("unstructured control flow", ParallelWork())
+            work.unknown[f"{region.label} (goto loop)"] = Uncounted("unstructured control flow", inside, ParallelWork())
         self.measured[key] = work
         return work
 
@@ -242,7 +259,7 @@ class Walk:
             reason = "a range read from data, {}:{}:{}".format(*counter)
         if None in bounds:
             work = ParallelWork()
-            work.unknown[self.name(loop, loop.label)] = (reason, self.region(loop, body, inside))
+            work.unknown[self.name(loop, loop.label)] = Uncounted(reason, inside, self.region(loop, body, inside))
             return work
         return self.repeated(
             [bounds], [loop.loop_variable], self.region_names(loop), body, lambda at: self.region(loop, at, inside)
@@ -297,7 +314,9 @@ class Walk:
                 work.add(self.map(state, node, values, inside))
             elif isinstance(node, nodes.EntryNode):
                 body = self.scope(state, node, values, inside)
-                work.add(ParallelWork(unknown={self.name(node, node.label): ("a consume scope", body)}))
+                work.add(
+                    ParallelWork(unknown={self.name(node, node.label): Uncounted("a consume scope", inside, body)})
+                )
         return work
 
     def map(self, state: SDFGState, entry: nodes.MapEntry, values: dict[str, int], inside: bool) -> ParallelWork:
@@ -314,7 +333,7 @@ class Walk:
         if any(None in axis for axis in ranges):
             iteration = self.scope(state, entry, body, inside or parallel)
             reason = f"a range read from data, {entry.map.range}"
-            work.unknown[self.name(entry, entry.map.label)] = (reason, iteration)
+            work.unknown[self.name(entry, entry.map.label)] = Uncounted(reason, inside or parallel, iteration)
             return work
         if id(entry) not in self.read_names:
             members = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
@@ -338,7 +357,9 @@ class Walk:
         if len(known) < len(sizes):
             one = ParallelWork(1, int(inside or team))
             name = self.name(node, node.label)
-            return ParallelWork(entries=int(team), unknown={name: ("an operand sized by data", one)})
+            return ParallelWork(
+                entries=int(team), unknown={name: Uncounted("an operand sized by data", inside or team, one)}
+            )
         size = max(known, default=1)
         return ParallelWork(size, size if inside or team else 0, int(team)) if size else ParallelWork()
 

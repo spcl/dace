@@ -146,9 +146,10 @@ def test_a_loop_sized_by_data_is_named_and_not_counted():
     work = parallel_work(sdfg, VALUES)
     assert (work.total, work.parallel) == (N * M, N * M)
     assert work.entries == 2 * N, "the team of a map of unknown size still starts once per row"
-    ((name, (reason, iteration)),) = work.unknown.items()
-    assert name == "columns" and "last" in reason
-    assert iteration == ParallelWork(total=1, parallel=1)
+    ((name, columns),) = work.unknown.items()
+    assert name == "columns" and "last" in columns.reason and columns.parallel
+    assert columns.iteration == ParallelWork(total=1, parallel=1)
+    assert not work.sequential_loops()
 
 
 @pytest.mark.parametrize("kind", ["while", "break"])
@@ -170,8 +171,9 @@ def test_a_loop_without_a_trip_count_is_named_and_not_counted(kind):
 
     work = parallel_work(sdfg, VALUES)
     assert (work.total, work.parallel, work.entries) == (0, 0, 0)
-    ((name, (reason, iteration)),) = work.unknown.items()
-    assert name == block.label and reason == {"while": "a while loop", "break": "an early exit"}[kind]
+    ((name, search),) = work.unknown.items()
+    assert name == block.label and search.reason == {"while": "a while loop", "break": "an early exit"}[kind]
+    iteration = work.sequential_loops()[name]
     assert (iteration.total, iteration.parallel, iteration.entries) == (M, M, 1)
 
 
