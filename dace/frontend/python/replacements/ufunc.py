@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Contains replacements for NumPy ufuncs.
 """
@@ -1875,7 +1876,7 @@ def implement_ufunc_reduce(
 
     :return: List of output datanames
     """
-    from dace.frontend.python.replacements.reduction import reduce  # reduction imports the ufunc table
+    from dace.frontend.python.replacements.reduction import cumulative_dtype, reduce  # reduction imports ufunc
 
     # Flatten arguments
     args = _flatten_args(args)
@@ -1949,6 +1950,9 @@ def implement_ufunc_reduce(
         result_type = dtypes.dtype_to_typeclass(type(arg))
     elif isinstance(arg, sp.Basic):
         result_type = sym_type(arg, visitor.symbol_types())
+    # numpy accumulates add and multiply of bool and integers in the widest integer of the same signedness
+    if ufunc_name in ("add", "multiply"):
+        result_type = cumulative_dtype(result_type)
 
     # Create output data (if needed)
     outputs = _create_output(
