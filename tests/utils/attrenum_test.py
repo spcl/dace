@@ -7,10 +7,9 @@ import pickle
 from dataclasses import dataclass
 from enum import Enum, auto
 
-import pytest
-
 from dace import serialize
 from dace.attr_enum import ExtensibleAttributeEnum
+from dace.dtypes import AllocationLifetime
 
 
 @dataclass(frozen=True)
@@ -209,17 +208,16 @@ def test_alias():
         class BERRY:
             color: str
 
-    members = list(Fruit)
-    assert Fruit.register_alias("BLUEBERRY", Fruit.BERRY(color="blue")) is Fruit.BERRY(color="blue")
-    Fruit.register_alias("POMME", Fruit.APPLE)
+        BLUEBERRY = BERRY(color="blue")
+        PEAR = auto()
+
     assert Fruit.BLUEBERRY is Fruit["BLUEBERRY"] is Fruit.BERRY(color="blue")
     assert Fruit.BLUEBERRY.name == "BERRY"
-    assert Fruit.POMME is Fruit["POMME"] is Fruit.APPLE
-    assert list(Fruit) == members
-    with pytest.raises(ValueError):
-        Fruit.register_alias("POMME", Fruit.APPLE)
-    with pytest.raises(TypeError):
-        Fruit.register_alias("CAR", Vehicle.UNKNOWN)
+    assert Fruit.BLUEBERRY == Fruit.BERRY
+    assert Fruit.BLUEBERRY.color == "blue"
+    assert [member.name for member in Fruit] == ["APPLE", "PEAR", "BERRY"]
+    assert Fruit.APPLE.value != Fruit.PEAR.value
+    assert pickle.loads(pickle.dumps(AllocationLifetime.State)) is AllocationLifetime.Scope(levels_up=-1)
 
 
 def test_pickling():
