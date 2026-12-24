@@ -66,8 +66,9 @@ if TYPE_CHECKING:
     from dace.codegen.targets.framecode import DaCeCodeGenerator
 
 #: Host flags a device compiler must not be handed: warnings that only fire inside the CUDA headers,
-#: and position-independent code, which CMake already adds itself for a shared library.
-HOST_FLAGS_NOT_FORWARDED = frozenset({"-Wall", "-Wextra", "-fPIC"})
+#: position-independent code, which CMake already adds itself for a shared library, and GCC's switch for loops that
+#: several threads share, which hipcc refuses and no device unit holds.
+HOST_FLAGS_NOT_FORWARDED = frozenset({"-Wall", "-Wextra", "-fPIC", compiler_family.GNU_NO_STORE_RACES})
 
 
 def forwarded_host_args() -> list[str]:
