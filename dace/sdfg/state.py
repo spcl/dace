@@ -1033,13 +1033,7 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
             # A chosen lifetime determines the scope that allocates the container
             elif (
                 isinstance(self, SubgraphView)
-                and desc.lifetime
-                in (
-                    dtypes.AllocationLifetime.Scope,
-                    dtypes.AllocationLifetime.Region,
-                    dtypes.AllocationLifetime.State,
-                    dtypes.AllocationLifetime.SDFG,
-                )
+                and (desc.lifetime.is_scope or desc.lifetime.is_region)
                 and name not in sdfg.shared_transients(check_toplevel=False)
             ):
                 parents = self.graph.scope_dict()
@@ -1059,22 +1053,18 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
                 data_args[name] = desc
             # Check allocation lifetime for external transients:
             #   1. If a full state, Global, SDFG, and Persistent
-            elif not isinstance(self, SubgraphView) and desc.lifetime not in (
-                dtypes.AllocationLifetime.Automatic,
-                dtypes.AllocationLifetime.Scope,
-                dtypes.AllocationLifetime.State,
-            ):
+            elif not isinstance(self, SubgraphView) and not (desc.lifetime.is_automatic or desc.lifetime.is_scope):
                 data_args[name] = desc
             #   2. If a subgraph, State also applies
             elif isinstance(self, SubgraphView):
-                if desc.lifetime != dtypes.AllocationLifetime.Automatic:
+                if not desc.lifetime.is_automatic:
                     data_args[name] = desc
                 # Views allocate no memory, so their storage does not move them outside the subgraph
                 elif isinstance(desc, dt.View):
                     continue
                 # Check for allocation constraints that would
                 # enforce array to be allocated outside subgraph
-                elif desc.lifetime == dtypes.AllocationLifetime.Automatic:
+                elif desc.lifetime.is_automatic:
                     curnode = sdict[descs_with_nodes[name]]
                     while curnode is not None:
                         if dtypes.can_allocate(desc.storage, curnode.schedule):

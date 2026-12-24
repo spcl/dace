@@ -1070,11 +1070,7 @@ def replicate_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> S
         elif node == exit_node:
             new_exit = node_copy
 
-        if (
-            isinstance(node, nodes.AccessNode)
-            and node.desc(sdfg).lifetime == dtypes.AllocationLifetime.Automatic
-            and node.desc(sdfg).transient
-        ):
+        if isinstance(node, nodes.AccessNode) and node.desc(sdfg).lifetime.is_automatic and node.desc(sdfg).transient:
             to_find_new_names.add(node_copy)
         state.add_node(node_copy)
         new_nodes.append(node_copy)

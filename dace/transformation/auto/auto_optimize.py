@@ -405,11 +405,7 @@ def move_small_arrays_to_stack(sdfg: SDFG) -> None:
     for sd, aname, array in sdfg.arrays_recursive():
         if isinstance(array, dt.Stream):
             continue
-        if (
-            array.transient
-            and array.storage == dtypes.StorageType.Default
-            and array.lifetime == dtypes.AllocationLifetime.Automatic
-        ):
+        if array.transient and array.storage == dtypes.StorageType.Default and array.lifetime.is_automatic:
             if not symbolic.issymbolic(array.total_size, sd.constants):
                 eval_size = symbolic.evaluate(array.total_size, sd.constants)
                 if (eval_size <= tile_size) == True:
@@ -557,7 +553,7 @@ def make_transients_persistent(
                     if toplevel_only:
                         not_persistent.add(dnode.data)
                         continue
-                    elif desc.lifetime == dtypes.AllocationLifetime.Automatic:
+                    elif desc.lifetime.is_automatic:
                         not_persistent.add(dnode.data)
                         continue
 

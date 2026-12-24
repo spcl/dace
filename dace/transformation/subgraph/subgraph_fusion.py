@@ -1136,7 +1136,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
 
             # hack: set lifetime to State if allocation has only been
             # scope so far to avoid allocation issues
-            elif sdfg.data(data_name).lifetime == dtypes.AllocationLifetime.Automatic:
+            elif sdfg.data(data_name).lifetime.is_automatic:
                 sdfg.data(data_name).lifetime = dtypes.AllocationLifetime.Scope(levels_up=-1)
 
         # do one pass to adjust strides and the memlets of in-between transients

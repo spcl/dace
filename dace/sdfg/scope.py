@@ -328,9 +328,9 @@ def allocating_scope_level(entries: list[nd.EntryNode], desc: "dace.data.Data") 
     :param desc: The descriptor of the data container.
     :return: The index of the scope in ``entries``, or the length of ``entries`` if no scope allocates the container.
     """
-    if desc.lifetime is dtypes.AllocationLifetime.Automatic:
+    if desc.lifetime.is_automatic:
         level = 0
-    elif desc.lifetime == dtypes.AllocationLifetime.Scope:
+    elif desc.lifetime.is_scope:
         level = nesting_level(desc.lifetime.levels_up, len(entries) + 1)
     else:
         level = len(entries)

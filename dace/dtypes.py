@@ -215,6 +215,46 @@ class AllocationLifetime(ExtensibleAttributeEnum):
     Persistent = auto()  #: Allocated throughout multiple invocations (init/exit)
     External = auto()  #: Allocated and managed outside the generated code
 
+    # Use the following properties instead of comparisons, as several members can have the same meaning
+
+    @property
+    def is_automatic(self) -> bool:
+        """Whether code generation chooses where to allocate. ``Scope`` without a level is the same as ``Automatic``."""
+        return self is AllocationLifetime.Automatic or self is AllocationLifetime.Scope
+
+    @property
+    def is_scope(self) -> bool:
+        """Whether the lifetime chooses a dataflow scope or the state, i.e., is ``Scope(levels_up=...)`` or ``State``."""
+        return self is AllocationLifetime.State or (self == AllocationLifetime.Scope and not self.is_template)
+
+    @property
+    def is_region(self) -> bool:
+        """Whether the lifetime chooses a control flow region or the SDFG, i.e., is ``Region(levels_up=...)`` or ``SDFG``."""
+        return self is AllocationLifetime.SDFG or (self == AllocationLifetime.Region and not self.is_template)
+
+    @property
+    def levels_up(self) -> int:
+        """
+        The level of a lifetime for which ``is_scope`` or ``is_region`` is True. ``State`` and ``SDFG`` have the level -1.
+
+        :raises AttributeError: If the lifetime has no level.
+        """
+        if self is AllocationLifetime.State or self is AllocationLifetime.SDFG:
+            return -1
+        if not self.is_scope and not self.is_region:
+            raise AttributeError(f"The lifetime {self} has no level")
+        return self.value.levels_up
+
+    @property
+    def outlives_sdfg(self) -> bool:
+        """Whether data exists before and after the SDFG that contains it runs (``Global``, ``Persistent``, ``External``)."""
+        return self is AllocationLifetime.Global or self.outlives_call
+
+    @property
+    def outlives_call(self) -> bool:
+        """Whether data keeps its contents between calls of the compiled program (``Persistent``, ``External``)."""
+        return self is AllocationLifetime.Persistent or self is AllocationLifetime.External
+
 
 @undefined_safe_enum
 class Language(ExtensibleAttributeEnum):

@@ -1290,6 +1290,40 @@ def test_array_passed_to_nested_sdfg_in_loop():
     assert result[0] == 3
 
 
+@pytest.mark.parametrize(
+    "lifetime, expected, levels_up",
+    (
+        (AllocationLifetime.Automatic, {"is_automatic"}, None),
+        (AllocationLifetime.Scope, {"is_automatic"}, None),  # The former name of Automatic
+        (AllocationLifetime.Scope(levels_up=0), {"is_scope"}, 0),
+        (AllocationLifetime.Scope(levels_up=-1), {"is_scope"}, -1),
+        (AllocationLifetime.State, {"is_scope"}, -1),
+        (AllocationLifetime.Region, set(), None),  # Not a lifetime without a level
+        (AllocationLifetime.Region(levels_up=2), {"is_region"}, 2),
+        (AllocationLifetime.Region(levels_up=-1), {"is_region"}, -1),
+        (AllocationLifetime.SDFG, {"is_region"}, -1),
+        (AllocationLifetime.Global, {"outlives_sdfg"}, None),
+        (AllocationLifetime.Persistent, {"outlives_sdfg", "outlives_call"}, None),
+        (AllocationLifetime.External, {"outlives_sdfg", "outlives_call"}, None),
+    ),
+    ids=repr,
+)
+def test_lifetime_properties(lifetime, expected, levels_up):
+    properties = {
+        "is_automatic": lifetime.is_automatic,
+        "is_scope": lifetime.is_scope,
+        "is_region": lifetime.is_region,
+        "outlives_sdfg": lifetime.outlives_sdfg,
+        "outlives_call": lifetime.outlives_call,
+    }
+    assert {name for name, value in properties.items() if value} == expected
+    if levels_up is None:
+        with pytest.raises(AttributeError):
+            _ = lifetime.levels_up
+    else:
+        assert lifetime.levels_up == levels_up
+
+
 def test_lifetime_names():
     """The default was called ``Scope`` before, which must keep working, also in saved SDFGs."""
     descriptor = dace.data.Array(dace.float64, [4], transient=True)
@@ -1369,6 +1403,9 @@ if __name__ == "__main__":
         test_levels_do_not_cross_sdfgs(level)
     test_array_passed_to_nested_sdfg_in_loop()
     test_lifetime_names()
+    test_lifetime_properties(AllocationLifetime.State, {"is_scope"}, -1)
+    test_lifetime_properties(AllocationLifetime.SDFG, {"is_region"}, -1)
+    test_lifetime_properties(AllocationLifetime.Persistent, {"outlives_sdfg", "outlives_call"}, None)
     test_zeroed_transient_is_allocated_in_loop()
     test_loop_changes_size_of_transient()
     for array_size, num_loops in (("4", 0), ("n", 1), ("n + j", 2), ("n + j + k", 3)):

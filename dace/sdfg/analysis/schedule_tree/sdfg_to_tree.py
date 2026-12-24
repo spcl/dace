@@ -8,7 +8,7 @@ from collections import defaultdict
 import networkx as nx
 
 import dace
-from dace import data, dtypes, symbolic, utils
+from dace import data, symbolic, utils
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import negate_expr
 from dace.memlet import Memlet
@@ -448,18 +448,7 @@ def _find_allocations(
 
     def is_allocated_locally(name: str) -> bool:
         desc = sdfg.arrays[name]
-        return (
-            desc.transient
-            and not isinstance(desc, (data.View, data.Reference))
-            and desc.lifetime
-            in (
-                dtypes.AllocationLifetime.Automatic,
-                dtypes.AllocationLifetime.Scope,
-                dtypes.AllocationLifetime.State,
-                dtypes.AllocationLifetime.Region,
-                dtypes.AllocationLifetime.SDFG,
-            )
-        )
+        return desc.transient and not isinstance(desc, (data.View, data.Reference)) and not desc.lifetime.outlives_sdfg
 
     # As in code generation, transients of a single state are allocated in the innermost scope around all accesses
     scope_of: dict[str, nd.EntryNode | None] = {}
@@ -488,7 +477,7 @@ def _find_allocations(
         if not is_allocated_locally(name):
             continue
         lifetime = sdfg.arrays[name].lifetime
-        if lifetime == dtypes.AllocationLifetime.Region:
+        if lifetime.is_region:
             blocks = cfg_analysis.blocks_around(states_of[name])
             level = scope.nesting_level(lifetime.levels_up, len(blocks) + 1)
             if level < len(blocks):
@@ -499,7 +488,7 @@ def _find_allocations(
                         region = region.parent_graph
                 allocations.setdefault(id(region), []).append(name)
                 continue
-        if entry is not None and lifetime == dtypes.AllocationLifetime.Automatic:
+        if entry is not None and lifetime.is_automatic:
             allocations.setdefault(id(entry), []).append(name)
         elif in_dataflow_scope:
             allocations.setdefault(id(sdfg.parent_nsdfg_node), []).append(name)

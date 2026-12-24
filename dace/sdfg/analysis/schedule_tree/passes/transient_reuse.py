@@ -397,14 +397,7 @@ def reuse_transients(stree: tn.ScheduleTreeScope, trust_reads: bool = False) -> 
             or desc.total_size == 1
         ):
             continue
-        if desc.lifetime not in (
-            dtypes.AllocationLifetime.Automatic,
-            dtypes.AllocationLifetime.SDFG,
-            dtypes.AllocationLifetime.State,
-            dtypes.AllocationLifetime.Scope,
-            dtypes.AllocationLifetime.Region,
-            dtypes.AllocationLifetime.Persistent,
-        ):
+        if desc.lifetime in (dtypes.AllocationLifetime.Global, dtypes.AllocationLifetime.External):
             continue
         segments, exposed = liveness.segments(name_uses)
         if exposed or not segments:
