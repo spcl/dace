@@ -19,9 +19,10 @@ from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.symbolic import Scale
+from dace.transformation import helpers
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
-from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes, map_to_loops
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
 
@@ -1025,7 +1026,7 @@ def test_two_maps_of_one_state_become_loops():
         state.add_memlet_path(step, exit_node, target, src_conn="y", memlet=dace.Memlet(f"{target.data}[{element}]"))
         entries.append(entry)
     for entry in reversed(entries):
-        map_to_loops(sdfg, entry)
+        helpers.map_to_loops(sdfg, entry)
     sdfg.validate()
     assert not [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)]
     a, b = np.arange(12.0).reshape(3, 4), np.zeros((3, 4))

@@ -33,10 +33,8 @@ from typing import Any
 from dace import SDFG, dtypes, nodes, properties, symbolic
 from dace.sdfg import propagation
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
-from dace.transformation.dataflow.map_expansion import MapExpansion
-from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.interstate import move_loop_into_map as mlim
 from dace.transformation.passes.cpu_specialization.chunk_stream_compaction import inside_map
 from dace.transformation.passes.cpu_specialization.demote_level_maps import inline_into
@@ -80,9 +78,8 @@ def unfold_small_maps(loop: LoopRegion, axis: tuple | None, facts: symbolic.Fact
             return unfolded
         state, entry = found
         sdfg = state.sdfg
-        if len(entry.map.params) > 1:
-            MapExpansion.apply_to(sdfg, map_entry=entry, verify=False)
-        MapToForLoop.apply_to(sdfg, map_entry=entry, verify=False)
+        # Every axis: one left as a map in the loop's nest would run the maps it holds in order
+        helpers.map_to_loops(sdfg, entry)
         # The loop's own nest is inlined already; a nest that was the map's body comes out here, widened to whole
         # arrays where it reads one row (graupel's species nests read ``sx2x[iqx, 0:6, ivstart:nvec]``)
         for inner in list(loop.states()):

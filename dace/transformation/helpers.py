@@ -63,6 +63,18 @@ def staying_descriptor_symbols(sdfg: SDFG, states: list[SDFGState], moved: Colle
 from dace.sdfg.symbol_repo import move_scopes
 
 
+def map_to_loops(sdfg: SDFG, entry: nodes.MapEntry) -> None:
+    """Turn the map at ``entry``, at the top of a state of ``sdfg``, into one loop per dimension."""
+    # Imported here: both transformations import this module
+    from dace.transformation.dataflow.map_expansion import MapExpansion
+    from dace.transformation.dataflow.map_for_loop import MapToForLoop
+
+    # MapToForLoop takes one dimension. The innermost goes first: the wrapper it leaves under a map goes with that map
+    entries = MapExpansion.apply_to(sdfg, map_entry=entry) if len(entry.map.params) > 1 else [entry]
+    for level in reversed(entries):
+        MapToForLoop.apply_to(sdfg, map_entry=level)
+
+
 def nest_sdfg_subgraph(
     sdfg: SDFG, subgraph: SubgraphView, start: ControlFlowBlock | None = None, keep_outside: Collection[str] = ()
 ) -> SDFGState:

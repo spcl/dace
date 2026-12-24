@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """``InterchangeLoopsIntoLaneMaps``: a level loop over block maps becomes one block map with the loop inside."""
 
+import re
+
 import numpy as np
 import pytest
 
@@ -271,16 +273,6 @@ def test_a_thread_team_is_no_small_map_to_unfold():
     assert schedules.count(dace.ScheduleType.CPU_Persistent) == 1, schedules
 
 
-if __name__ == "__main__":
-    test_level_loop_moves_into_one_block_map()
-    test_a_lane_parameter_named_apart_does_not_refuse_the_loop()
-    test_a_time_step_loop_stays_outside()
-    test_a_loop_whose_iterator_bounds_an_inner_loop_indexes_its_cells()
-    test_stencil_time_steps_stay_outside_the_lanes()
-    test_the_whole_body_becomes_one_block_map()
-    test_a_thread_team_is_no_small_map_to_unfold()
-
-
 def total_of_all_blocks(through_view: bool) -> dace.SDFG:
     """``for k: t[b] = q[b, k]; s = sum(t); acc[b] += s * q[b, k]``: the sum reads every block of ``t``, with
     ``through_view`` by a view of it."""
@@ -336,3 +328,48 @@ def test_a_library_node_over_all_lanes_keeps_the_loop_outside(through_view: bool
     q, acc = np.random.default_rng(6).random((500, 7)), np.zeros(500)
     sdfg(q=q, acc=acc, NB=500, NK=7)
     np.testing.assert_allclose(acc, q @ q.sum(axis=0), rtol=1e-12)
+
+
+# Reproducer: cloudsc assembled its solver matrix on one thread. Its 5x5 map over column maps, unfolded, kept the
+# second axis as a map inside the loop's nest, which then ran the column maps it holds in order.
+def test_the_columns_under_an_unfolded_small_nest_run_on_threads():
+    sdfg = dace.SDFG("small_square_over_columns")
+    sdfg.add_symbol("NL", dace.int64)
+    sdfg.add_array("a", [2, 2, NL], dace.float64)
+    sdfg.add_array("b", [NL], dace.float64)
+    loop = LoopRegion("steps", "k < 3", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("assemble", is_start_block=True)
+    square, square_exit = state.add_map("square", {"m": "0:2", "n": "0:2"})
+    column, column_exit = state.add_map("column", {"l": "0:NL"})
+    one = state.add_tasklet("one", {}, {"o"}, "o = 1")
+    state.add_nedge(square, column, dace.Memlet())
+    state.add_nedge(column, one, dace.Memlet())
+    state.add_memlet_path(
+        one, column_exit, square_exit, state.add_write("a"), src_conn="o", memlet=dace.Memlet("a[m, n, l]")
+    )
+    # A second statement in the state keeps the loop's nest from being inlined into it
+    state.add_mapped_tasklet("two", {"j": "0:NL"}, {}, "o = 2", {"o": dace.Memlet("b[j]")}, external_edges=True)
+    sdfg.validate()
+
+    assert unfold_small_maps(loop, None, sdfg.facts()) == 1
+    sdfg.validate()
+
+    code = sdfg.generate_code()[0].clean_code
+    assert re.search(r"#pragma omp parallel for[^\n]*\n\s*for \(auto l =", code), code
+    a, b = np.zeros((2, 2, 5)), np.zeros(5)
+    sdfg(a=a, b=b, NL=5)
+    assert np.all(a == 1) and np.all(b == 2)
+
+
+if __name__ == "__main__":
+    test_level_loop_moves_into_one_block_map()
+    test_a_lane_parameter_named_apart_does_not_refuse_the_loop()
+    test_a_time_step_loop_stays_outside()
+    test_a_loop_whose_iterator_bounds_an_inner_loop_indexes_its_cells()
+    test_stencil_time_steps_stay_outside_the_lanes()
+    test_the_whole_body_becomes_one_block_map()
+    test_a_thread_team_is_no_small_map_to_unfold()
+    test_a_library_node_over_all_lanes_keeps_the_loop_outside(False)
+    test_a_library_node_over_all_lanes_keeps_the_loop_outside(True)
+    test_the_columns_under_an_unfolded_small_nest_run_on_threads()
