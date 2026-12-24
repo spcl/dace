@@ -144,7 +144,11 @@ from dace.transformation.interstate import InlineSDFG
 from dace.transformation.interstate.loop_peeling import propagate_memlets_of_states
 from dace.transformation.interstate.move_loop_into_map import wrap_code_node_in_unit_map
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops, get_loop_stride, upward_exposed_reads
-from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import small_count, without_sequential_note
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
+    nested_loop_work,
+    small_count,
+    without_sequential_note,
+)
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import unfold_small_maps
 from dace.transformation.passes.loop_fission import LoopFission, block_rw, independent_block_groups
 from dace.transformation.passes.remove_views import RemoveViews
@@ -1020,17 +1024,33 @@ def scope_iterations(
     return count * sympy.Max(*body) if body else count
 
 
+def nested_library_call(state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Whether a nested SDFG in ``entry``'s scope holds a library node."""
+    return any(
+        isinstance(inner, nodes.LibraryNode)
+        for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
+        if isinstance(node, nodes.NestedSDFG)
+        for inner, _ in node.sdfg.all_nodes_recursive()
+    )
+
+
 def shared_work(loop: LoopRegion) -> symbolic.SymbolicType | None:
     """The most iterations a worksharing map at the top level of ``loop``'s states shares out in one execution, in
     symbols defined ahead of ``loop``. ``None`` if an extent reads a loop variable or a symbol the nest assigns (a
     wavefront's rows are longest in the middle of its range, so neither end bounds them), or a name that is not a
-    symbol of ``loop``'s SDFG."""
+    symbol of ``loop``'s SDFG, or if a nested SDFG in a map's body does work the count does not see (vexx_k's band
+    loop: 33 iterations, each with FFTs over the whole grid)."""
     work = sympy.Integer(0)
+    resolver = SymbolResolver()
     for block in loop.all_control_flow_blocks():
         if isinstance(block, SDFGState):
             children = block.scope_children()
             for node in top_level_nodes(block):
                 if isinstance(node, nodes.MapEntry) and node.map.schedule == WORKSHARED:
+                    if nested_library_call(block, node) or nested_loop_work(
+                        block, node, resolver.facts_at(block, node)
+                    ):
+                        return None
                     work = sympy.Max(work, scope_iterations(node, block, children, OrderedSet()))
     inside = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
     inside |= {b.loop_variable for b in (loop, *loop.all_control_flow_blocks()) if isinstance(b, LoopRegion)}
