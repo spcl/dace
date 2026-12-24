@@ -36,7 +36,7 @@ from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import E
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
 from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
-from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
+from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement, JoinReductionTerms
 from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
@@ -776,6 +776,8 @@ def finish() -> Stages:
         # Scalar-staged reductions write their element; a constant seed is one fill over the blocks, not a store
         # between their kernels.
         (FINISH, ForwardToElement(hoist_seeds=True)),
+        # Fused maps reduce several terms into one element: one update per iteration
+        (FINISH, JoinReductionTerms()),
         # ``x = max(x, Reduce(max, A))`` is the Reduce folding onto x (velocity's max_vcfl_dyn)
         (FINISH, FoldCombines()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
