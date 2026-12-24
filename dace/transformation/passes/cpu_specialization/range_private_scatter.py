@@ -8,12 +8,13 @@ elements than the share updates, else straight into the target with atomics::
 
     CPU_Persistent map (one team), nested:
         lo = rows; hi = -1; count = 0
+        in a program of more than one thread, else no copy:
         CPU_Multicore map (``omp for``, static): lo = min(lo, row); hi = max(hi, row); count += 1   # no value computed
         -> private = elements of rows [lo, hi] <= count, lo_sym = lo, n_sym = hi - lo + 1 if private else 0
         Sequential map: copy[lo_sym:lo_sym + n_sym] = identity
         CPU_Multicore map (``omp for``, static):
             if private: copy[...] (op)= v        # the copy's offset keeps the row indices
-            else: A[...] (op)= v                 # one atomic per write
+            else: A[...] (op)= v                 # one atomic per write, none in a program of one thread
         a sum: the team deals out blocks of A, each thread adds the copies of all threads to its blocks, no atomics
         another op or a shifted A, Sequential map: A[lo_sym:lo_sym + n_sym] (op)= copy[...]           # one atomic per element
 
@@ -34,12 +35,13 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
 from dace.frontend import operations
+from dace.libraries.standard.nodes.state_scan import declare_thread_count
 from dace.libraries.standard.nodes.sync import OMP_BARRIER
 from dace.libraries.tileops.nodes.tile_scatter import TileScatter
 from dace.properties import CodeBlock
-from dace.sdfg import nodes
+from dace.sdfg import InterstateEdge, nodes
 from dace.sdfg.construction_utils import copy_state_contents
-from dace.sdfg.state import SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.prune_connectors import PruneConnectors
@@ -49,6 +51,8 @@ from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowEli
 from dace.transformation.passes.loop_specialization import version_block
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 
+#: Whether the program has more than one thread.
+TEAM = f"({symbolic.NUM_THREADS_SYMBOL} > 1)"
 #: The type of the row bounds a thread finds.
 ROW_TYPE = dtypes.int64
 MIN_WCR = "lambda a, b: min(a, b)"
@@ -457,6 +461,37 @@ def start_at(state: SDFGState, entry: nodes.MapEntry, label: str, values: dict[s
         state.add_nedge(written, entry, Memlet())
 
 
+def copy_in_teams_only(sdfg: SDFG, edge: InterstateEdge, rows: dict[str, tuple[str, str]], flag: str) -> None:
+    """Change what ``edge``, out of the pre-pass, assigns: one thread shares its rows with nobody, so it takes no copy."""
+    declare_thread_count(sdfg)
+    edge.assignments[flag] = f"{TEAM} and ({edge.assignments[flag]})"
+    for symbol in (s for pair in rows.values() for s in pair):
+        edge.assignments[symbol] = f"(({edge.assignments[symbol]}) if {TEAM} else 0)"
+
+
+def search_in_teams_only(pre: SDFGState) -> None:
+    """Run the pre-pass ``pre`` in a team only. The setup of the add-back, which every run needs, moves ahead of it."""
+    cfg = pre.parent_graph
+    setups = [n for n in pre.source_nodes() if isinstance(n, nodes.Tasklet) and n.label == COMMIT_SETUP]
+    if setups:
+        start = cfg.add_state_before(pre, f"{pre.label}_start", is_start_block=cfg.start_block is pre)
+    for setter in setups:
+        for edge in pre.out_edges(setter):
+            start.add_edge(setter, edge.src_conn, edge.dst, None, edge.data)
+            pre.remove_node(edge.dst)
+        pre.remove_node(setter)
+    guard = ConditionalBlock(f"{pre.label}_guard")
+    cfg.add_node(guard, is_start_block=cfg.start_block is pre)
+    for edge in cfg.in_edges(pre):
+        cfg.add_edge(edge.src, guard, edge.data)
+    for edge in cfg.out_edges(pre):
+        cfg.add_edge(guard, edge.dst, edge.data)
+    cfg.remove_node(pre)
+    region = ControlFlowRegion(f"{pre.label}_team", sdfg=cfg.sdfg)
+    region.add_node(pre, is_start_block=True)
+    guard.add_branch(TEAM, region)
+
+
 def nest_body(state: SDFGState, entry: nodes.MapEntry) -> nodes.NestedSDFG:
     """The body of the map ``entry`` as one nested SDFG."""
     body = state.scope_subgraph(entry, include_entry=False, include_exit=False)
@@ -469,9 +504,11 @@ def version_fold(
     privates: dict[str, str],
     rows: dict[str, tuple[str, str]],
     flag: str,
+    one_thread_alone: bool,
 ) -> None:
     """Inside ``fold``, the body of a map, fold into the copies ``privates`` where ``flag`` holds, else into the targets
-    themselves; the copies leave ``fold`` and the map as the targets do."""
+    themselves, with ``one_thread_alone`` without atomics where the program has one thread; the copies leave ``fold``
+    and the map as the targets do."""
     sdfg = state.sdfg
     inner = fold.sdfg
     for symbol in (flag, *(s for pair in rows.values() for s in pair)):
@@ -499,12 +536,17 @@ def version_fold(
         state.add_memlet_path(
             fold, exit_node, state.add_access(private), src_conn=private, memlet=Memlet(data=private, subset=span)
         )
+    if one_thread_alone:
+        for name in privates:
+            tps.split_updates_by_team(direct, next(e.src_conn for e in state.out_edges(fold) if e.data.data == name))
     version_block(direct, "private_or_atomic", (flag, private_state, "private_copy"), (None, direct, "atomics"))
 
 
 #: Elements of a target one thread adds up before the next thread's block starts: whole cache lines, and few enough that a
 #: short span is still shared out.
 COMMIT_BLOCK = 256
+#: The label of the tasklet that readies the shared flag and the table of the add-back.
+COMMIT_SETUP = "commit_table_setup"
 
 
 def add_team_barrier(state: SDFGState, entry: nodes.MapEntry) -> nodes.Tasklet:
@@ -538,7 +580,7 @@ def add_commit_setup(pre: SDFGState, pre_entry: nodes.MapEntry, pre_edge: Any, s
         "    __slots = 1;\n"
         "}\n"
     )
-    setup = pre.add_tasklet("commit_table_setup", {}, outputs, code, language=dtypes.Language.CPP)
+    setup = pre.add_tasklet(COMMIT_SETUP, {}, outputs, code, language=dtypes.Language.CPP)
     slots_node = pre.add_access(slots_scalar)
     pre.add_edge(setup, "__slots", slots_node, None, Memlet(data=slots_scalar, subset="0"))
     pre.add_nedge(slots_node, pre_entry, Memlet())
@@ -689,14 +731,25 @@ def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: 
     entry.map.omp_simd = False
     # The pre-pass hands each thread the share it scans
     entry.map.omp_schedule = dtypes.OMPScheduleType.Static
+    # A team of a size the map fixes can have more threads than the program
+    one_thread_alone = not entry.map.omp_num_threads
     rows, flag = add_pre_pass(state, entry, targets)
+    pre_edge = state.parent_graph.in_edges(state)[0]
+    pre = pre_edge.src
+    pre_entry = next(
+        n
+        for n in pre.nodes()
+        if isinstance(n, nodes.MapEntry) and pre.entry_node(n) is None and n.map.schedule in tps.CPU_PARALLEL
+    )
+    if one_thread_alone:
+        copy_in_teams_only(inner, pre_edge.data, rows, flag)
     commits = {}
     for name in targets:
         write = next(e for e in state.out_edges(state.exit_node(entry)) if e.data.data == name)
         commits[name] = (tps.fold_wcr(state, write), write.dst)
     fold = nest_body(state, entry)
     privates = {name: tps.add_copy(state, entry, name, commits[name][0], rows[name]) for name in targets}
-    version_fold(state, fold, privates, rows, flag)
+    version_fold(state, fold, privates, rows, flag, one_thread_alone)
     by_rows = [
         name
         for name in targets
@@ -711,13 +764,6 @@ def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: 
             shared_by_target[name] = inner.add_array(
                 f"{name}_commit_shared", [2], ROW_TYPE, transient=False, find_new_name=True
             )[0]
-        pre_edge = state.parent_graph.in_edges(state)[0]
-        pre = pre_edge.src
-        pre_entry = next(
-            n
-            for n in pre.nodes()
-            if isinstance(n, nodes.MapEntry) and pre.entry_node(n) is None and n.map.schedule in tps.CPU_PARALLEL
-        )
         slots_sym = add_commit_setup(pre, pre_entry, pre_edge, [shared_by_target[n] for n in by_rows])
         # No thread publishes its copy before thread 0 has cleared the flag, and none adds to a target, without atomics,
         # while another still folds into it
@@ -734,4 +780,6 @@ def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: 
             add_commit_by_rows(state, folded, target, rows[name], shared_pub, slots_pub, folds_done)
         else:
             tps.add_commit(state, folded, target, commit_wcr, rows[name])
+    if one_thread_alone:
+        search_in_teams_only(pre)
     return tps.in_team(body.name, inner, entry, inputs, outputs, team_shared=list(shared_by_target.values()))

@@ -516,6 +516,66 @@ def test_a_target_that_is_some_rows_of_an_outer_array_leaves_the_others_alone():
     np.testing.assert_array_equal(rows, expected)
 
 
+def one_thread_arms(sdfg: dace.SDFG) -> list:
+    """The regions a program of one thread alone runs."""
+    return [region for region in sdfg.all_control_flow_regions(recursive=True) if region.label == "one_thread"]
+
+
+# Reproducer: one thread searched its rows, filled a copy and added it back with atomics (pic_sort_migrate, one thread on a
+# laptop: 0.08 ms in dace-extended 1.1.10, 0.25 ms after, 0.07 ms with a plain update)
+@pytest.mark.parametrize("supported", [True, False], ids=["each_thread_chooses", "atomics"])
+def test_one_thread_updates_the_target_itself(supported: bool):
+    """The test for one thread is around the update alone: no loop gets a second version."""
+    unsupported = None if supported else "refused by the test"
+    with (
+        mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0),
+        mock.patch.object(range_private_scatter, "range_unsupported", autospec=True, return_value=unsupported),
+    ):
+        sdfg = lowered(forces_on_atoms, f"range_private_one_thread_{int(supported)}")
+    arms = one_thread_arms(sdfg)
+    folds = [edge.data for arm in arms for state in arm.states() for edge in state.edges() if edge.data.wcr is not None]
+    assert len(arms) == 3 and folds and all(fold.wcr_nonatomic for fold in folds)
+    assert not any(isinstance(n, dace.nodes.MapEntry) for arm in arms for n, _ in arm.all_nodes_recursive())
+
+    program = sdfg.compile()
+    rng = np.random.default_rng(20261224)
+    for threads in (1, 2, 8, 1, 37):
+        ctypes.CDLL("libgomp.so.1").omp_set_num_threads(threads)
+        for atoms in (3, 40, 30000):
+            ip = rng.integers(0, atoms, (2000, 16)).astype(np.int64)
+            src = rng.integers(1, 100, (2000, 16)).astype(np.float64)
+            force = np.ones((atoms, 3))
+            expected = force.copy()
+            np.add.at(expected, ip, src[..., np.newaxis] * [1.0, 2.0, 3.0])
+            program(ip=ip, src=src, force=force, N=2000, M=atoms)
+            np.testing.assert_array_equal(force, expected, err_msg=f"{threads} threads, {atoms} atoms")
+
+
+@pytest.mark.parametrize("supported", [True, False], ids=["each_thread_chooses", "atomics"])
+def test_a_team_of_a_size_the_map_fixes_keeps_its_atomics(supported: bool):
+    """Such a team can have more threads than the program, whose thread count then says nothing about it."""
+    unsupported = None if supported else "refused by the test"
+    sdfg = indirect_sum_map.to_sdfg(simplify=True)
+    sdfg.name = f"range_private_fixed_team_{int(supported)}"
+    for node, _ in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.MapEntry):
+            node.map.schedule = dace.ScheduleType.CPU_Multicore
+            node.map.omp_num_threads = 4
+    with (
+        mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0),
+        mock.patch.object(range_private_scatter, "range_unsupported", autospec=True, return_value=unsupported),
+    ):
+        assert privatize_cpu_scatters(sdfg)
+    assert not one_thread_arms(sdfg)
+    program = sdfg.compile()
+    ctypes.CDLL("libgomp.so.1").omp_set_num_threads(1)
+    length = 1 << 18
+    ip, bins = (np.arange(length) % 2).astype(np.int64), np.zeros(1 << 19)
+    for _ in range(5):
+        program(ip=ip, src=np.ones(length), bins=bins, N=length, M=bins.size)
+    assert (bins[0], bins[1]) == (5 * length / 2, 5 * length / 2)
+
+
 def test_a_fold_nested_deeper_adds_to_the_copy_without_atomics():
     """bicg_solvers' transposed CSR product: the fold sits in a loop body inside the map body."""
     sdfg = compiled(csr_transpose_sum, "range_private_csr")
