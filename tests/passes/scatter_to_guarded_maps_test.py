@@ -8,6 +8,7 @@ by a single pass invocation. Per-array detection is checked (multiple distinct
 an already-processed SDFG is a no-op for the guard step).
 """
 
+import copy
 from unittest import mock
 
 import numpy as np
@@ -856,40 +857,30 @@ def test_lifting_one_scatter_of_a_map_keeps_the_count_the_next_one_reads(repeate
 
 
 @dace.program
-def index_filled_on_a_condition(a: dace.float64[K, N], b: dace.float64[K, M], c: dace.int64[M], kind: dace.int64):
+def index_filled_on_a_condition(a: dace.float64[N], b: dace.float64[M], c: dace.int64[M], kind: dace.int64):
     ip = np.empty(M, dtype=np.int64)
     if kind < 3:
         for i in range(M):
             ip[i] = c[i] + 1
-    for k in dace.map[0:K]:
-        if kind < 3:
-            for i in range(M):
-                a[k, ip[i]] = b[k, i]
+    a[0] = 0.0
+    if kind < 3:
+        for i in range(M):
+            a[ip[i]] = b[i]
 
 
 @dace.program
-def index_filled_in_part(a: dace.float64[K, N], b: dace.float64[K, M], c: dace.int64[M], kind: dace.int64):
+def index_filled_in_part(a: dace.float64[N], b: dace.float64[M], c: dace.int64[M], kind: dace.int64):
     ip = np.empty(N, dtype=np.int64)
     for i in range(M):
         ip[i] = c[i] + 1
-    for k in dace.map[0:K]:
-        for i in range(M):
-            a[k, ip[i]] = b[k, i]
-
-
-@dace.program
-def two_columns_on_a_condition(a: dace.float64[N, K], b: dace.float64[N, K], kind: dace.int64):
-    """The edge columns of fv3_xppm."""
-    if kind < 3:
-        ia = np.empty(2, dtype=np.int64)
-        ia[0] = 1
-        ia[1] = N - 2
-        a[ia, :] = 2.0 * b[ia - 1, :] + b[ia, :]
+    for i in range(M):
+        a[ip[i]] = b[i]
 
 
 def compiled_with_large_leftovers(sdfg: dace.SDFG, **arguments):
     """``sdfg`` compiled, its checked index arrays in memory that holds large values when the program starts. The check
-    is the one that reads its input at any thread count."""
+    is the one that reads its input at any thread count, with a buffer it sizes by the largest value, as for a target
+    of several dimensions."""
     checked = set()
     for node, state in sdfg.all_nodes_recursive():
         if isinstance(node, ScatterConflictCheck):
@@ -897,6 +888,9 @@ def compiled_with_large_leftovers(sdfg: dace.SDFG, **arguments):
             (read,) = state.in_edges(node)
             assert state.sdfg is sdfg and sdfg.arrays[read.data.data].transient
             checked.add(read.data.data)
+            for scratch in state.out_edges_by_connector(node, ScatterConflictCheck.SCRATCH_CONNECTOR_NAME):
+                state.remove_edge_and_connectors(scratch)
+                state.remove_node(scratch.dst)
     assert checked
     for name in checked:
         sdfg.arrays[name].lifetime = dace.AllocationLifetime.External
@@ -908,42 +902,30 @@ def compiled_with_large_leftovers(sdfg: dace.SDFG, **arguments):
     return program, leftovers
 
 
+@pytest.mark.parametrize("full", [False, True], ids=["pass", "canonicalize"])
 @pytest.mark.parametrize("program", [index_filled_on_a_condition, index_filled_in_part], ids=["condition", "part"])
-def test_a_guard_reads_only_what_is_written_on_every_path_to_it(program):
-    """The index array is filled under a condition, or in part. The guard read all of it on every path, and took the
-    largest value the heap held as the size of its buffer."""
+def test_a_guard_reads_only_what_is_written_on_every_path_to_it(program, full: bool):
+    """fv3_dycore fills its index under a condition and scatters under the same one, but the guard ran outside. Like
+    the guard of an array filled in part, it took the largest value the heap held as the size of its buffer."""
     sdfg = program.to_sdfg(simplify=True)
-    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    if full:
+        canonicalize(sdfg)
+    else:
+        ScatterToGuardedMaps().apply_pass(sdfg, {})
     sdfg.validate()
-    levels, n, m = 3, 64, 40
-    b = np.random.default_rng(3).random((levels, m))
+    n, m = 64, 40
+    b = np.random.default_rng(3).random(m)
     for kind, repeated in ((3, False), (0, False), (0, True)):
         c = np.random.default_rng(4).permutation(m).astype(np.int64)
         c[1] = c[0] if repeated else c[1]
-        a, expected = np.zeros((levels, n)), np.zeros((levels, n))
+        a, expected = np.zeros(n), np.zeros(n)
         if kind < 3 or program is index_filled_in_part:
             for i in range(m):
-                expected[:, c[i] + 1] = b[:, i]
-        arguments = dict(a=a, b=b, c=c, kind=kind, K=levels, N=n, M=m)
-        run, leftovers = compiled_with_large_leftovers(sdfg, **arguments)
+                expected[c[i] + 1] = b[i]
+        arguments = dict(a=a, b=b, c=c, kind=kind, N=n, M=m)
+        run, leftovers = compiled_with_large_leftovers(copy.deepcopy(sdfg), **arguments)
         run(**arguments)
         np.testing.assert_array_equal(a, expected)
-
-
-@pytest.mark.parametrize("kind", [3, 0])
-def test_a_canonical_guard_of_a_conditional_index_runs_under_the_condition(kind: int):
-    sdfg = two_columns_on_a_condition.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)
-    n, k = 9, 5
-    b = np.random.default_rng(3).random((n, k))
-    a, expected = np.zeros((n, k)), np.zeros((n, k))
-    if kind < 3:
-        for i in (1, n - 2):
-            expected[i] = 2.0 * b[i - 1] + b[i]
-    arguments = dict(a=a, b=b, kind=kind, N=n, K=k)
-    run, leftovers = compiled_with_large_leftovers(sdfg, **arguments)
-    run(**arguments)
-    np.testing.assert_allclose(a, expected, rtol=1e-14)
 
 
 def test_a_scatter_whose_index_may_be_unwritten_stays_sequential():
