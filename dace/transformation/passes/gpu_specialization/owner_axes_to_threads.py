@@ -311,7 +311,7 @@ def reduce_across_block(state: SDFGState, kernel: nodes.MapEntry) -> bool:
             return False
     lanes, lanes_exit = add_block_lane_map(state, f"{kernel.map.label}_lanes")
     route_into(state, kernel, lanes)
-    stride_over_lanes(state, inner[0])
+    stride_over_lanes(state, inner[0], lanes.map.params[0])
     # The comments say what the code does: the block's lanes split one owner iteration, each into its own partial
     lanes.specialization_hint = BLOCK_TILE_HINT
     inner[0].specialization_hint = lane_strided_hint(state, inner[0])

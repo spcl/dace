@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Strided N-D device copy, issued as a loop of contiguous ``gpuMemcpyAsync`` calls."""
 
 from typing import TYPE_CHECKING
@@ -7,7 +8,7 @@ import dace
 from dace import library, nodes, subsets, symbolic
 from dace.codegen.common import get_gpu_backend, sym2cpp
 from dace.libraries.standard import environments
-from dace.libraries.standard.helper import CURRENT_STREAM_NAME, collapse_shape_and_strides
+from dace.libraries.standard.helper import CURRENT_STREAM_NAME, collapse_shape_and_strides, free_parameters
 from dace.libraries.standard.nodes.copy.common import (
     INPUT_CONNECTOR_NAME,
     OUTPUT_CONNECTOR_NAME,
@@ -88,7 +89,7 @@ class ExpandMemcpyCUDANDStrided(ExpandTransformation):
             map_axes = list(range(ndims - pitched))
         else:
             map_axes = [d for d in range(ndims) if d != chunk_dim]
-        map_params = [f"__cpy_i{d}" for d in map_axes]
+        map_params = free_parameters([f"__cpy_i{d}" for d in map_axes], ctx.sdfg.arrays.values())
         # Symbolic bounds, never a rendered string: ``sym2cpp`` spells a symbolic extent as C++
         # (``dace::math::ipow(R, K)``), and the range parser splits on ':', so the qualified name
         # comes back as four bogus tokens.
