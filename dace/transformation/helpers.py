@@ -1271,10 +1271,10 @@ def isolate_nested_sdfg(
                 memlet = copy.deepcopy(edge.data) if edge.src in kept and node in kept else edge.data
                 target.add_edge(old_to_new[edge.src], edge.src_conn, old_to_new[node], edge.dst_conn, memlet)
 
-    # What stays is the kept part; removing the rest drops its edges with it.
+    # What stays is the kept part. The rest moved to the other states with its edges, and the states order the parts.
     for node in list(state.nodes()):
         if node not in kept:
-            state.remove_node(node)
+            state.detach_node(node)
     if post_state is state:
         # A replicated token went with the code it ordered when that code moved out
         for node in (n for n in replicated if n in state):

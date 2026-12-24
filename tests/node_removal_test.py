@@ -343,6 +343,24 @@ def test_removal_keeps_the_order_behind_a_map_that_fills_an_array():
     assert use in set(state.bfs_nodes(filled))
 
 
+# Reproducer (never remove): icon_aes_graupel stopped with StopIteration while a state was split
+def test_removal_beside_a_scope_that_is_taken_apart():
+    """``inner``, copied out through the map exit, lost its path beyond the exit: what it stores is not known, so the
+    order of the removed node stays."""
+    state, first, bystander, last = ordered_two_steps_out("removal_beside_a_broken_scope")
+    state.sdfg.add_transient("inner", [1], dace.float64)
+    entry, exit_node = state.add_map("m", {"i": "0:4"})
+    write = state.add_tasklet("write", {}, {"o"}, "o = 4")
+    inner = state.add_access("inner")
+    state.add_nedge(entry, write, Memlet())
+    state.add_edge(write, "o", inner, None, Memlet("inner[0]"))
+    state.add_memlet_path(inner, exit_node, state.add_write("Y"), memlet=Memlet("Y[i]"))
+    state.add_nedge(last, entry, Memlet())
+    state.remove_edge(state.out_edges(exit_node)[0])
+    by_remove_node(state, first, bystander)
+    assert last in set(state.bfs_nodes(first))
+
+
 def test_removal_adds_no_edge_where_another_path_orders_the_conflict():
     state, first, bystander, last = ordered_two_steps_out("removal_ordered_elsewhere")
     state.add_nedge(first, last, Memlet())
@@ -392,5 +410,6 @@ if __name__ == "__main__":
     for remove in REMOVALS:
         test_removal_keeps_an_order_two_steps_out(remove)
     test_removal_keeps_the_order_behind_a_map_that_fills_an_array()
+    test_removal_beside_a_scope_that_is_taken_apart()
     test_removal_adds_no_edge_where_another_path_orders_the_conflict()
     test_removal_adds_no_edge_beside_a_map_without_a_conflict()

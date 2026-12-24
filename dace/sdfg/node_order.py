@@ -4,9 +4,10 @@
 
 from collections.abc import Callable, Sequence
 
-from dace import data
+from dace import Memlet, data
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
 
 
@@ -34,6 +35,16 @@ def viewed_data(state: SDFGState) -> dict[str, str | None]:
     return roots
 
 
+def stored_beyond(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> list[str | None]:
+    """The data that ``edge``, which enters a scope exit, is stored to outside; ``None`` for a path that does not reach
+    an access node, as in a scope that is being taken apart."""
+    if not isinstance(edge.dst, nodes.ExitNode):
+        return [edge.dst.data if isinstance(edge.dst, nodes.AccessNode) else None]
+    conn = (edge.dst_conn or "").replace("IN_", "OUT_", 1)
+    beyond = [e for e in state.out_edges(edge.dst) if conn and e.src_conn == conn]
+    return [name for e in beyond for name in stored_beyond(state, e)] or [None]
+
+
 def accesses(state: SDFGState, node: nodes.Node, roots: dict[str, str | None]) -> tuple[set[str], set[str]] | None:
     """``(touched, written)`` data of ``node``, views resolved to what they alias; ``None`` where a view does not resolve or the node has an ordered side effect, which no data shows."""
     if isinstance(node, nodes.CodeNode) and node.has_side_effects(state.sdfg):
@@ -49,9 +60,10 @@ def accesses(state: SDFGState, node: nodes.Node, roots: dict[str, str | None]) -
         written = [node.data] if any(e.dst is node and e is not binding for e in carrying) else []
         # A copy out of the node into a scope exit runs there too: it writes the container its path ends in
         # (azimint_hist's ``_wcr_priv -(+)-> MapExit -> e`` adds to the ``e[i]`` a plain store of the body wrote)
-        stored = [
-            state.memlet_path(e)[-1].dst.data for e in carrying if e.src is node and isinstance(e.dst, nodes.ExitNode)
-        ]
+        leaving = [e for e in carrying if e.src is node and isinstance(e.dst, nodes.ExitNode)]
+        stored = [name for e in leaving for name in stored_beyond(state, e)]
+        if None in stored:
+            return None
         names += stored
         written += stored
     else:
