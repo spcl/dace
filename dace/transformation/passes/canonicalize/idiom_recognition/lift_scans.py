@@ -119,6 +119,7 @@ from dace.transformation.passes.scalar_fission import (
     rename_access,
     rename_into_nested_sdfgs,
 )
+from dace.utils import find_new_name
 
 #: Prefixes of the transients and symbols the lift introduces.
 INCREMENT_PREFIX = "counter_increment_"
@@ -1696,6 +1697,12 @@ def _masked_scan_has_known_identity(info: "_Scan", sdfg: SDFG) -> bool:
     return fold_identity(info.op, sdfg.arrays[info.out_name].dtype) is not None
 
 
+def element_parameter(name: str, *read: Any) -> str:
+    """``name`` as the parameter of a map over the elements of a scan, changed if an expression in ``read`` (the scan's
+    length, an index of the loop) names it: that is a value from outside of the map."""
+    return find_new_name(name, symbolic.free_symbol_names(read))
+
+
 def _emit_delta_buf_zero_init(
     parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, delta_buf: str, trip: Any, op, dtype: dtypes.typeclass
 ):
@@ -1709,12 +1716,13 @@ def _emit_delta_buf_zero_init(
         parent.remove_edge(e)
         parent.add_edge(e.src, s_init, e.data)
     parent.add_edge(s_init, loop, dace.InterstateEdge())
+    element = element_parameter("_di", trip)
     s_init.add_mapped_tasklet(
         s_init.label + "_t",
-        {"_di": f"0:{trip}"},
+        {element: f"0:{trip}"},
         {},
         f"_o = {init_val}",
-        {"_o": mm.Memlet(data=delta_buf, subset=subsets.Range([("_di", "_di", 1)]))},
+        {"_o": mm.Memlet(data=delta_buf, subset=subsets.Range([(element, element, 1)]))},
         external_edges=True,
     )
 
@@ -2285,7 +2293,9 @@ def _emit_scan(state: SDFGState, sdfg: SDFG, info: _Scan, delta_buf: str, scan_b
 
 def _emit_seed_fold(state: SDFGState, sdfg: SDFG, info: _Scan, delta_buf: str, trip: Any):
     """Fold each residue class seed into its delta head so the scan reproduces sequential order bit-exactly."""
-    _k = symbolic.pystr_to_symbolic("_k")
+    outside = [expr for _, expr in info.other_indices]
+    k = element_parameter("_k", trip, info.scan_stride, info.iter_start, info.k_r, *outside)
+    _k = symbolic.pystr_to_symbolic(k)
     out_desc = sdfg.arrays[info.out_name]
     if info.coef == -1:
         seed_axis_expr = symbolic.simplify(info.k_r - _k)
@@ -2296,13 +2306,13 @@ def _emit_seed_fold(state: SDFGState, sdfg: SDFG, info: _Scan, delta_buf: str, t
 
     state.add_mapped_tasklet(
         f"{state.label}_tasklet",
-        {"_k": f"0:{nclasses}"},
+        {k: f"0:{nclasses}"},
         {
             "__seed": mm.Memlet(data=info.out_name, subset=seed_subset),
-            "__d": mm.Memlet(data=delta_buf, subset=subsets.Range([("_k", "_k", 1)])),
+            "__d": mm.Memlet(data=delta_buf, subset=subsets.Range([(k, k, 1)])),
         },
         _scan_op_expression(info.op, "__o", "__seed", "__d"),
-        {"__o": mm.Memlet(data=delta_buf, subset=subsets.Range([("_k", "_k", 1)]))},
+        {"__o": mm.Memlet(data=delta_buf, subset=subsets.Range([(k, k, 1)]))},
         external_edges=True,
     )
 
@@ -2310,14 +2320,16 @@ def _emit_seed_fold(state: SDFGState, sdfg: SDFG, info: _Scan, delta_buf: str, t
 def _emit_seed_add(state: SDFGState, sdfg: SDFG, info: _Scan, scan_buf: str, trip: Any):
     """Map writing out[start + k_w + i] as seed OP scan[i]."""
     out_desc = sdfg.arrays[info.out_name]
-    _i = symbolic.pystr_to_symbolic("_i")
+    outside = [expr for _, expr in info.other_indices]
+    i = element_parameter("_i", trip, info.scan_stride, info.iter_start, info.k_w, info.k_r, *outside)
+    _i = symbolic.pystr_to_symbolic(i)
     if info.coef == -1:
         # Reverse iteration writes out[k_w - _i]; seeds are already folded into class heads, so scan_buf is final.
         write_axis_expr = symbolic.simplify(info.k_w - _i)
         state.add_mapped_tasklet(
             f"{state.label}_tasklet",
-            {"_i": f"0:{trip}"},
-            {"__v": mm.Memlet(data=scan_buf, subset=subsets.Range([("_i", "_i", 1)]))},
+            {i: f"0:{trip}"},
+            {"__v": mm.Memlet(data=scan_buf, subset=subsets.Range([(i, i, 1)]))},
             "__o = __v",
             {
                 "__o": mm.Memlet(
@@ -2340,10 +2352,10 @@ def _emit_seed_add(state: SDFGState, sdfg: SDFG, info: _Scan, scan_buf: str, tri
 
     state.add_mapped_tasklet(
         f"{state.label}_tasklet",
-        {"_i": f"0:{trip}"},
+        {i: f"0:{trip}"},
         {
             "__seed": mm.Memlet(data=info.out_name, subset=seed_subset),
-            "__v": mm.Memlet(data=scan_buf, subset=subsets.Range([("_i", "_i", 1)])),
+            "__v": mm.Memlet(data=scan_buf, subset=subsets.Range([(i, i, 1)])),
         },
         _scan_op_expression(info.op, "__o", "__seed", "__v"),
         {"__o": mm.Memlet(data=info.out_name, subset=write_subset)},
@@ -2937,12 +2949,13 @@ def emit_reversed_store(state: SDFGState, sdfg: SDFG, node: Scan, info: _AffineS
         node, OUTPUT_CONNECTOR_NAME, buf_node, None, mm.Memlet(data=buf, subset=subsets.Range([(0, trip - 1, 1)]))
     )
     last = symbolic.simplify(info.k_w - info.iter_start)
+    k = element_parameter("__k", trip, last)
     state.add_mapped_tasklet(
         f"{state.label}_reverse",
-        {"__k": subsets.Range([(0, trip - 1, 1)])},
-        {"__in": mm.Memlet(data=buf, subset="__k")},
+        {k: subsets.Range([(0, trip - 1, 1)])},
+        {"__in": mm.Memlet(data=buf, subset=k)},
         "__out = __in",
-        {"__out": mm.Memlet(data=info.out_name, subset=f"{symbolic.symstr(last)} - __k")},
+        {"__out": mm.Memlet(data=info.out_name, subset=f"{symbolic.symstr(last)} - {k}")},
         external_edges=True,
         input_nodes={buf: buf_node},
     )

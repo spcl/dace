@@ -62,7 +62,7 @@ def conditionals(sdfg: dace.SDFG) -> list[ConditionalBlock]:
 def test_disjoint_segments_needs_a_vector_and_serializes_its_width():
     sdfg = dace.program(segment_update).to_sdfg(simplify=False)
     fact = symbolic.disjoint_segments(0, N - 1, W)
-    with pytest.raises(symbolic.InconsistentAssumptionsError, match="one-dimensional"):
+    with pytest.raises(symbolic.InconsistentPremisesError, match="one-dimensional"):
         sdfg.add_premise("x", P.DISJOINT_SEGMENTS(width="W"))
     sdfg.add_premise("offs", P.DISJOINT_SEGMENTS(width="W"))
     loaded = dace.SDFG.from_json(sdfg.to_json())

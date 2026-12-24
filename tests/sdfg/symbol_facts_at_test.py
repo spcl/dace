@@ -70,7 +70,7 @@ def test_step_of_unknown_sign_gives_no_range():
 
 def test_step_positive_by_the_sdfg_facts_gives_the_range():
     sdfg, state, _, tasklet = map_state("S")
-    sdfg.set_symbol_assumptions("S", frozenset({symbolic.Predicate.POSITIVE}))
+    sdfg.set_symbol_predicates("S", frozenset({symbolic.Predicate.POSITIVE}))
     facts = SymbolResolver().facts_at(state, tasklet)
     assert symbolic.ask(le("0", "j"), facts) is symbolic.Truth.TRUE
     assert symbolic.ask(le("j", "N - 1"), facts) is symbolic.Truth.TRUE
@@ -80,7 +80,7 @@ def test_step_negative_by_the_sdfg_facts_gives_the_reversed_range():
     sdfg = dace.SDFG("facts_at_map_negative_step")
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("S", dace.int64)
-    sdfg.set_symbol_assumptions("S", frozenset({symbolic.Predicate.NEGATIVE}))
+    sdfg.set_symbol_predicates("S", frozenset({symbolic.Predicate.NEGATIVE}))
     sdfg.add_array("A", ["N"], dace.float64)
     state = sdfg.add_state(is_start_block=True)
     tasklet, entry, _ = state.add_mapped_tasklet(

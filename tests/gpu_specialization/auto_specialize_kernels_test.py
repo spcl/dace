@@ -12,6 +12,8 @@ import numpy as np
 import pytest
 
 import dace
+from dace.libraries.tileops.nodes import TileITE
+from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.gpu_specialization.auto_specialize_kernels import AutoSpecializeKernels
@@ -75,6 +77,23 @@ def masked_update(a: dace.float64[NPROMA], b: dace.float64[NPROMA], c: dace.floa
             b[jc] = c[jc] * c[jc]
         else:
             a[jc] = c[jc]
+
+
+STEPS = dace.symbol("STEPS", dace.int64)
+MODE = dace.symbol("MODE", dace.int64)
+NPROMA_EVEN = 96
+
+
+@dace.program
+def push(e: dace.float64[NPROMA_EVEN], u: dace.float64[NPROMA_EVEN]):
+    """The shape of WarpX's Boris push: a loop per element with a branch on which part of the update runs."""
+    for jc in dace.map[0:NPROMA_EVEN]:
+        for step in range(STEPS):
+            if MODE == 0:
+                u[jc] = u[jc] + e[jc]
+            elif MODE == 1:
+                u[jc] = np.sqrt(u[jc] * u[jc] + 1.0)
+            u[jc] = u[jc] * 0.5
 
 
 def offloaded(program, name: str) -> dace.SDFG:
@@ -387,6 +406,44 @@ def test_a_kernel_whose_scalar_another_kernel_reads_unwritten_stays_scalar():
     assert report and all("shares a temporary" in line for line in report.values()), report
 
 
+def test_a_branch_every_lane_takes_alike_stays_a_branch():
+    """Both arms of WarpX's push type were computed for every element, which took twice the time of the scalar form."""
+    sdfg = offloaded(push, "auto_specialize_push")
+
+    AutoSpecializeKernels().apply_pass(sdfg, {})
+
+    assert kernel_steps(sdfg) == [2]
+    kept = {
+        condition.as_string
+        for region in sdfg.all_control_flow_regions(recursive=True)
+        if isinstance(region, ConditionalBlock)
+        for condition, body in region.branches
+        if condition is not None and "MODE" in condition.as_string
+    }
+    assert kept == {"(MODE == 0)", "(MODE == 1)"}
+    assert not [node for node, parent in sdfg.all_nodes_recursive() if isinstance(node, TileITE)]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("mode", [0, 1, 2])
+def test_a_kernel_with_a_branch_every_lane_takes_alike_computes_what_numpy_does(mode):
+    import cupy  # Only present on GPU runners.
+
+    sdfg = offloaded(push, f"auto_specialize_push_{mode}")
+    finalize_for_target(sdfg, "gpu")
+    rng = np.random.default_rng(3)
+    e, u = rng.random(NPROMA_EVEN), rng.random(NPROMA_EVEN)
+    expected = u.copy()
+    for step in range(3):
+        expected = expected + e if mode == 0 else np.sqrt(expected * expected + 1.0) if mode == 1 else expected
+        expected = expected * 0.5
+    actual = cupy.asarray(u)
+
+    sdfg(e=cupy.asarray(e), u=actual, STEPS=3, MODE=mode)
+
+    np.testing.assert_allclose(cupy.asnumpy(actual), expected, rtol=1e-14)
+
+
 if __name__ == "__main__":
     for t in (dace.float64, dace.float32, dace.float16):
         test_each_thread_takes_one_16_byte_word_of_the_unit_stride_axis(t)
@@ -409,3 +466,6 @@ if __name__ == "__main__":
     test_a_masked_store_stays_ordered_after_the_copy_of_its_destination()
     for t in (dace.float64, dace.float32, dace.float16):
         test_a_vectorized_zekin_computes_what_numpy_does(t)
+    test_a_branch_every_lane_takes_alike_stays_a_branch()
+    for value in range(3):
+        test_a_kernel_with_a_branch_every_lane_takes_alike_computes_what_numpy_does(value)

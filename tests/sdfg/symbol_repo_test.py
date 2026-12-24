@@ -207,7 +207,7 @@ def declared_program(name: str) -> dace.SDFG:
     sdfg = dace.SDFG(name)
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("M", dace.int64)
-    sdfg.set_symbol_assumptions("N", POSITIVE)
+    sdfg.set_symbol_predicates("N", POSITIVE)
     sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol("M"), symbolic.symbol("N")))
     sdfg.add_array("A", ["N"], dace.float64)
     sdfg.add_array("B", ["N"], dace.float64)

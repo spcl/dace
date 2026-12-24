@@ -123,7 +123,7 @@ def test_hermitian_fact_validates_and_round_trips():
     assert loaded.premises("psi")[0].partners == ("nl", "minus")
     with pytest.raises(TypeError, match="missing a required argument"):
         sdfg.add_premise("phi", P.HERMITIAN)
-    with pytest.raises(dace.symbolic.InconsistentAssumptionsError):
+    with pytest.raises(dace.symbolic.InconsistentPremisesError):
         sdfg.add_premise("phi", P.HERMITIAN(plus="nl", minus="x", grid=grid))
 
 

@@ -23,6 +23,8 @@ is never rounded up. A kernel stays unchanged, with the reason in the pass resul
 * has a write-conflict-resolved output, is a tree reduction, or is already tiled into thread blocks,
 * spans fewer elements of ``threadIdx.x`` than one word holds,
 * branches on data that differs per lane,
+* holds a loop in its body while the tiled extent is not provably divisible by ``w`` (the branched remainder
+  would duplicate the loop and run both arms serially in the last warp),
 * holds a body the vectorizer refuses (an inner map, a library node, per-lane control flow), or one whose nested
   SDFG body flattening cannot inline and that indexes by the lane (the vectorizer then leaves the map scalar, which
   only the vectorization shows).
@@ -41,7 +43,7 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, dtypes, properties, symbolic
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock
+from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
 from dace.subsets import as_range
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
@@ -85,6 +87,26 @@ def inner_lane_names(node: nodes.NestedSDFG, outer: OrderedSet[str]) -> OrderedS
         for inner, value in node.symbol_mapping.items()
         if outer & OrderedSet(symbolic.free_symbols_and_functions(value))
     )
+
+
+def kernel_has_inner_loop(state: SDFGState, kernel: nodes.MapEntry) -> bool:
+    """Whether ``kernel``'s body holds a ``LoopRegion`` at any nesting depth."""
+    for node in state.scope_subgraph(kernel, include_entry=False, include_exit=False).nodes():
+        if isinstance(node, nodes.NestedSDFG) and any(
+            isinstance(region, LoopRegion) for region in node.sdfg.all_control_flow_regions(recursive=True)
+        ):
+            return True
+    return False
+
+
+def extent_divisible_by(state: SDFGState, kernel: nodes.MapEntry, width: int) -> bool:
+    """Whether the innermost dimension of ``kernel`` is provably a multiple of ``width``."""
+    lb, ub, step = kernel.map.range.ranges[-1]
+    if symbolic.simplify(step) != 1:
+        return True
+    trip = symbolic.simplify(ub - lb + 1)
+    facts = SymbolResolver().facts_at(state, kernel)
+    return symbolic.ask(symbolic.Relation(symbolic.RelationKind.DIVIDES, width, trip), facts) is symbolic.Truth.TRUE
 
 
 def vector_width(
@@ -147,6 +169,8 @@ def vector_width(
     width = WORD_BYTES // widest
     if map_tile_widths(state, kernel, (width,), tile_widths) != (width,):
         return f"{lane} spans fewer than {width} elements"
+    if kernel_has_inner_loop(state, kernel) and not extent_divisible_by(state, kernel, width):
+        return f"its body holds a loop and {lane}'s extent is not provably divisible by {width}"
     return width
 
 

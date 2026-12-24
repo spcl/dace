@@ -10,7 +10,7 @@ import pytest
 import dace
 from dace import PremiseKind
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.symbolic import FactKind, InconsistentAssumptionsError, Premise
+from dace.symbolic import FactKind, InconsistentPremisesError, Premise
 from dace.transformation.passes.canonicalize import pipeline
 
 N = dace.symbol("N")
@@ -119,10 +119,10 @@ def test_a_symmetric_fact_needs_two_equal_last_axes_and_serializes():
     assert sdfg.premises("T") == (SYMMETRIC,)
     assert dace.SDFG.from_json(sdfg.to_json()).premises("T") == (SYMMETRIC,)
     assert SYMMETRIC.text("T") == "T symmetric in its last two axes"
-    with pytest.raises(InconsistentAssumptionsError):
+    with pytest.raises(InconsistentPremisesError):
         sdfg.add_premise("b", PremiseKind.SYMMETRIC_LAST_TWO_AXES)
     sdfg.add_array("R", [3, 4], dace.int64)
-    with pytest.raises(InconsistentAssumptionsError):
+    with pytest.raises(InconsistentPremisesError):
         sdfg.add_premise("R", PremiseKind.SYMMETRIC_LAST_TWO_AXES)
 
 

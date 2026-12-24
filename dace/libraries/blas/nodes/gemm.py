@@ -1516,11 +1516,11 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
         """Where the rows of the N-D operand on ``connector`` end (0: it is a matrix)."""
         return {"_a": self.a_split, "_b": self.b_split, "_c": self.c_split}[connector]
 
-    def operand_dims(self, connector, subset, array, operand):
+    def operand_dims(self, connector, subset, array, operand, state=None):
         # A split operand is a box of several dimensions the expansions collapse into rows and columns
         if connector in self.matrix_connectors and self.split_of(connector):
             return None
-        return super().operand_dims(connector, subset, array, operand)
+        return super().operand_dims(connector, subset, array, operand, state=state)
 
     def folds_onto_output(self) -> bool:
         return folds_by_beta(self.beta)

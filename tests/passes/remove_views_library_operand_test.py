@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """RemoveViews removes a View next to a library node where the node reads the viewed slice in its place
 (``LibraryNode.operand_dims``), and keeps it where the node would read other dimensions."""
 
@@ -270,6 +271,55 @@ def test_the_gpu_gemm_writes_a_plane():
     run_canonical(matmul_into_plane, "gpu")
 
 
+def test_batched_matmul_keeps_view_of_rank_reducing_strided_slice():
+    """A batched MatMul lowers to BatchedMatMul (``operand_subsets = "exact"``), so a 2-D View of a 4-D strided
+    slice ``W[:, :, 1, 2]`` must stay a View instead of attaching a 4-D subset, and BLAS lowering densifies it."""
+    B, KH, KW = 4, 3, 3
+    sdfg = dace.SDFG("rv_libop_batched_matmul_strided_slice")
+    sdfg.add_array("A", [B, M, K], dace.float64)
+    sdfg.add_array("W", [K, N, KH, KW], dace.float64)
+    sdfg.add_array("C", [B, M, N], dace.float64)
+    sdfg.add_view("wv", [K, N], dace.float64, strides=[N * KH * KW, KH * KW])
+    state = sdfg.add_state()
+    mm = MatMul("mm")
+    state.add_node(mm)
+    wv = state.add_access("wv")
+    state.add_edge(state.add_read("W"), None, wv, "views", dace.Memlet(f"W[0:{K}, 0:{N}, 1, 2]"))
+    state.add_edge(state.add_read("A"), None, mm, "_a", dace.Memlet(f"A[0:{B}, 0:{M}, 0:{K}]"))
+    state.add_edge(wv, None, mm, "_b", dace.Memlet(f"wv[0:{K}, 0:{N}]"))
+    state.add_edge(mm, "_c", state.add_write("C"), None, dace.Memlet(f"C[0:{B}, 0:{M}, 0:{N}]"))
+
+    RemoveViews().apply_pass(sdfg, {})
+    assert "wv" in views(sdfg)
+
+    finalize_for_target(sdfg, "cpu", validate=True)
+    rng = np.random.default_rng(7)
+    A = rng.random((B, M, K))
+    W = rng.random((K, N, KH, KW))
+    C = np.zeros((B, M, N))
+    sdfg(A=A, W=W, C=C)
+    assert np.allclose(C, A @ W[:, :, 1, 2])
+
+
+def test_batched_matmul_from_python_with_strided_4d_slice():
+    """End-to-end Python frontend + canonicalize + CPU finalize for ``x @ w[:, :, 1, 2]`` with 3-D ``x``."""
+    B, KH, KW = 4, 3, 3
+
+    @dace.program
+    def batched_strided(x: dace.float64[B, M, K], w: dace.float64[K, N, KH, KW], out: dace.float64[B, M, N]):
+        out[:] = x @ w[:, :, 1, 2]
+
+    sdfg = batched_strided.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True, validate_all=False, target="cpu")
+    finalize_for_target(sdfg, "cpu", validate=True)
+    rng = np.random.default_rng(8)
+    x = rng.random((B, M, K))
+    w = rng.random((K, N, KH, KW))
+    out = np.zeros((B, M, N))
+    sdfg(x=x, w=w, out=out)
+    assert np.allclose(out, x @ w[:, :, 1, 2])
+
+
 if __name__ == "__main__":
     test_matmul_writes_a_plane_without_a_view()
     test_reduce_of_a_strided_column_maps_its_axes_through_the_subset()
@@ -283,3 +333,5 @@ if __name__ == "__main__":
     test_a_whole_operand_spelled_with_int_floor_is_read_in_place_of_the_view()
     test_the_canonical_form_has_no_view_next_to_the_node(matmul_into_plane)
     test_the_canonical_form_has_no_view_next_to_the_node(sum_of_strided_column)
+    test_batched_matmul_keeps_view_of_rank_reducing_strided_slice()
+    test_batched_matmul_from_python_with_strided_4d_slice()
