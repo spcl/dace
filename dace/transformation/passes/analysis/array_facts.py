@@ -1871,7 +1871,8 @@ def loop_bindings(loop: LoopRegion) -> tuple[dict[str, Any], Counter]:
 
 def loop_copies(loop: LoopRegion, written: Collection[str]) -> dict[str, tuple[SDFGState, Any]]:
     """The single-element transients ``loop`` writes once per iteration, each by a copy of one element of a container it
-    does not write (``c_index = c[i]``) or by a tasklet computing an integer from such elements (``j = rank[i] - 1``):
+    does not write (``c_index = c[i]``) or by a tasklet computing an integer or a comparison from such elements
+    (``j = rank[i] - 1``):
     the writing state and the value, over the loop's names. Every condition and assignment that reads one runs after
     the write, and so does the write after every assignment its value reads: before it, either is the value of the
     iteration before."""
@@ -1911,8 +1912,8 @@ def loop_copies(loop: LoopRegion, written: Collection[str]) -> dict[str, tuple[S
 
 def scalar_term(state: SDFGState, edge: Any, dtype: dtypes.typeclass) -> Any | None:
     """What ``edge`` stores into a single-element container of ``dtype``: the element ``A[e]`` a copy reads, or the
-    integer polynomial a tasklet computes from elements of ``dtype``. A float or a wider integer would be converted by
-    the store, so the container would hold another value."""
+    integer polynomial a tasklet computes from elements of ``dtype``, or a comparison of integers. A float or a wider
+    integer would be converted by the store, so the container would hold another value."""
     source = copied_read(state, edge, dtype)
     if source is not None:
         origin = source.src.data if isinstance(source.src, nodes.AccessNode) else source.data.data
@@ -1922,10 +1923,14 @@ def scalar_term(state: SDFGState, edge: Any, dtype: dtypes.typeclass) -> Any | N
         return symbolic.pystr_to_symbolic(f"{origin}[{', '.join(str(r[0]) for r in read.ndrange())}]")
     if not isinstance(edge.src, nodes.Tasklet) or dtype not in dtypes.INTEGER_TYPES:
         return None
-    if any(state.sdfg.arrays[e.data.data].dtype != dtype for e in state.in_edges(edge.src) if not e.data.is_empty()):
-        return None
     what = stored(state, edge, reads=True)
     if what is None or what[0] is None:
+        return None
+    read = {state.sdfg.arrays[e.data.data].dtype for e in state.in_edges(edge.src) if not e.data.is_empty()}
+    if isinstance(what[0], sympy.logic.boolalg.Boolean):
+        # A comparison is 0 or 1 in every type. One of floats is no order: NaN fails both ``x > 0`` and ``x <= 0``
+        return what[0] if read <= set(dtypes.INTEGER_TYPES) else None
+    if read - {dtype}:
         return None
     loads = sorted(what[0].atoms(symbolic.Subscript), key=str)
     names = {load: symbolic.symbol(f"__load{k}") for k, load in enumerate(loads)}
