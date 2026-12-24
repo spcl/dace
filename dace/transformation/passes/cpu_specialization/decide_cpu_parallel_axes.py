@@ -505,12 +505,30 @@ def owning_body_maps(
 
 
 def filled_bytes(state: SDFGState, entry: nodes.MapEntry, children: dict[Any, list[nodes.Node]]) -> Any:
-    """The bytes an iteration of ``entry`` fills in transient arrays of a size neither literal nor ``SMALL``."""
-    buffers = {node.data: node.desc(state) for node in children[entry] if isinstance(node, nodes.AccessNode)}
+    """The bytes an iteration of ``entry`` fills in transient arrays of a size neither literal nor ``SMALL``, directly
+    in its body or in a nested SDFG there (qe_cegterg's grids per spinor component). One whose size only the nested SDFG
+    or the iteration knows cannot be in a condition ahead of the map and does not count."""
+    total = array_bytes(state.sdfg, {node.data for node in children[entry] if isinstance(node, nodes.AccessNode)})
+    for nested in [n for n in children[entry] if isinstance(n, nodes.NestedSDFG) and n.sdfg is not None]:
+        names = {node.data for inner in nested.sdfg.states() for node in inner.data_nodes()}
+        for name in sorted(names):
+            size = symbolic.pystr_to_symbolic(array_bytes(nested.sdfg, {name}))
+            mapped = nested.symbol_mapping
+            mapping = {s: symbolic.pystr_to_symbolic(mapped[s.name]) for s in size.free_symbols if s.name in mapped}
+            if len(mapping) != len(size.free_symbols):
+                continue
+            size = size.subs(mapping, simultaneous=True)
+            if not {s.name for s in size.free_symbols} & set(entry.map.params):
+                total += size
+    return total
+
+
+def array_bytes(sdfg: SDFG, names: Collection[str]) -> Any:
+    """The bytes of those of ``names`` that are transient arrays of a size neither literal nor ``SMALL``."""
     return sum(
-        desc.total_size * desc.dtype.bytes
-        for name, desc in buffers.items()
-        if desc.transient and type(desc) is data.Array and problem_sized(state.sdfg, name)
+        sdfg.arrays[name].total_size * sdfg.arrays[name].dtype.bytes
+        for name in sorted(names)
+        if sdfg.arrays[name].transient and type(sdfg.arrays[name]) is data.Array and problem_sized(sdfg, name)
     )
 
 

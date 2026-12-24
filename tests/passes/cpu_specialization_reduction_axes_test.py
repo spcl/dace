@@ -877,6 +877,25 @@ def test_no_transient_is_renamed_when_one_of_the_inner_maps_cannot_have_its_own(
     assert {name for name, desc in sdfg.arrays.items() if desc.transient} == {"t", "u"}
 
 
+# Reproducer: qe_cegterg's grids per spinor component, in a nested SDFG in the map over the components
+@pytest.mark.parametrize("nested", [False, True])
+def test_the_large_buffers_of_a_body_count_wherever_they_are(nested: bool):
+    sdfg = spinor_folds(nested)
+    if nested:  # the nested SDFG has its own name for the number of waves
+        [node] = [node for node, parent in sdfg.all_nodes_recursive() if isinstance(node, nodes.NestedSDFG)]
+        node.sdfg.replace("waves", "length")
+        node.symbol_mapping["length"] = node.symbol_mapping.pop("waves")
+        sdfg.validate()
+
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {})
+
+    [versions] = [b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, ConditionalBlock)]
+    condition = versions.branches[0][0].as_string
+    runs_in_order = lambda **sizes: eval(condition, {symbolic.NUM_THREADS_SYMBOL: 2, **sizes})
+    assert runs_in_order(P=9, bands=100, waves=1000), "each thread would hold 800 KB"
+    assert not runs_in_order(P=9, bands=10, waves=100)
+
+
 # Reproducer: conv2d and 26 other convolutions at size L, a product over the whole batch per tap of the kernel on every
 # thread's stack, up to 1.5 GB
 @pytest.mark.parametrize("shift", ["", " + n"], ids=["same elements", "rows moved by the iteration"])
