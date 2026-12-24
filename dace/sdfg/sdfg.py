@@ -3876,7 +3876,9 @@ class SDFG(ControlFlowRegion):
             OffloadToAccelerator,
             fold_constant_tables,
         )
+        from dace.transformation.passes.undefined_stores import DropUndefinedStores
 
+        DropUndefinedStores().apply_pass(self, {})  # it would become a kernel of its own
         fold_constant_tables(self, host_maps)
         # The pipeline runs ControlFlowRaising first, which the offloading depends on.
         results = ppl.Pipeline([OffloadToAccelerator(host_maps=host_maps)]).apply_pass(self, {}) or {}

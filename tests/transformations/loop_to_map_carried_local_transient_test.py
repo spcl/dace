@@ -15,6 +15,10 @@ shape where one inner loop fills a scratch row and the next reads it back.
 """
 
 import copy
+import os
+import platform
+import subprocess
+import sys
 from unittest import mock
 
 import numpy as np
@@ -475,6 +479,48 @@ def test_auto_optimize_lifts_a_loop_refilling_a_problem_sized_buffer_on_the_cpu(
     assert np.allclose(b, ref)
 
 
+def run_on_a_filled_heap(flow: str) -> None:
+    """Runs the refilled scratch and compares its values. For a child process under ``MALLOC_PERTURB_``, which overwrites
+    what glibc hands out."""
+    sdfg = refilled_problem_sized_scratch.to_sdfg(simplify=True)
+    sdfg.name = f"refilled_scratch_on_a_filled_heap_{flow}"
+    if flow == "canonicalize":
+        canonicalize(sdfg, validate=True, target="cpu")
+    else:
+        auto_optimize(sdfg, dace.DeviceType.CPU)
+    assert not sequential_loops(sdfg)
+    a, b, ref = np.random.default_rng(4).random((6, 5)), np.zeros((6, 5)), np.zeros((6, 5))
+    sdfg(A=a, B=b, N=6, M=5)
+    ref[:, 1] = a[:, 1] * 2.0
+    ref[:, 2:] = a[:, 2:] * 2.0 + a[:, 1:-1] * 2.0
+    assert np.allclose(b, ref), b
+
+
+@pytest.mark.skipif(platform.libc_ver()[0] != "glibc", reason="MALLOC_PERTURB_ is glibc's")
+@pytest.mark.parametrize("flow", ["canonicalize", "auto_optimize"])
+def test_a_privatized_buffer_reads_no_heap_memory_nothing_stored(flow):
+    """``row[0]`` holds the zero of the fill ahead of the loop, whatever the heap held before."""
+    env = dict(os.environ, MALLOC_PERTURB_="165", OMP_NUM_THREADS="4")
+    code = f"import runpy; runpy.run_path({__file__!r}, run_name='filled_heap')['run_on_a_filled_heap']({flow!r})"
+    child = subprocess.run([sys.executable, "-W", "ignore", "-c", code], env=env, capture_output=True, text=True)
+    assert child.returncode == 0, child.stderr[-2000:]
+
+
+def test_the_zero_fill_of_a_privatized_buffer_stays_where_its_element_is_read():
+    """``row[0]`` is read and only the fill writes it. Without the fill the values depend on what the heap holds."""
+    sdfg = refilled_problem_sized_scratch.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True, target="cpu")
+    writes = [
+        edge.data.get_dst_subset(edge, state)
+        for sd in sdfg.all_sdfgs_recursive()
+        for state in sd.states()
+        for node in state.data_nodes()
+        if node.data == "row"
+        for edge in state.in_edges(node)
+    ]
+    assert any(subset.min_element()[0] == 0 for subset in writes)
+
+
 def test_a_problem_sized_buffer_only_zero_filled_outside_the_loop_stays_shared_on_the_gpu():
     sdfg = refilled_problem_sized_scratch.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True, target="gpu")
@@ -573,4 +619,5 @@ if __name__ == "__main__":
     test_a_problem_sized_buffer_only_zero_filled_outside_the_loop_stays_shared_on_the_gpu()
     test_an_array_produced_outside_the_loop_and_read_in_it_stays_shared()
     test_a_zero_fill_the_loop_reads_before_writing_keeps_its_value()
+    test_the_zero_fill_of_a_privatized_buffer_stays_where_its_element_is_read()
     test_a_copy_through_a_map_entry_stores_into_the_container_its_memlet_names()

@@ -45,7 +45,11 @@ from dace.subsets import Range, Subset
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_peeling import LoopPeeling
-from dace.transformation.interstate.loop_to_map import carried_local_transients, control_flow_reads_outside
+from dace.transformation.interstate.loop_to_map import (
+    carried_local_transients,
+    control_flow_reads_outside,
+    stored_in_edge,
+)
 from dace.transformation.passes.analysis import analysis, loop_analysis
 from dace.transformation.passes.canonicalize.value_forwarding import reachable_nodes
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
@@ -124,32 +128,21 @@ class Reads:
         return all(box.covers(read, facts) for read in reads)
 
 
-def nested_store_covers(nested: nodes.NestedSDFG) -> bool:
-    """Whether ``nested`` stores every output connector once per execution."""
-    child = nested.sdfg
-    if child is None:
-        return False
-    if any(
+def certain_boxes(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> list[Range]:
+    """Boxes that every run of the scope around ``edge`` stores through it. The memlet of a map or a nested SDFG only
+    bounds what the stores inside write."""
+    return stored_in_edge(state, edge, state.sdfg.facts(), lambda condition: False)
+
+
+def nested_store_covers(state: SDFGState, leaf: MultiConnectorEdge[Memlet]) -> bool:
+    """Whether every run of the nested SDFG at the source of ``leaf``, one without loops and branches, stores all of the
+    subset of ``leaf``."""
+    child = leaf.src.sdfg
+    if child is None or any(
         isinstance(block, (LoopRegion, ConditionalBlock)) for block in child.all_control_flow_regions(recursive=True)
     ):
         return False
-    if any(not edge.data.is_unconditional() for edge in child.all_interstate_edges()):
-        return False
-    for conn in nested.out_connectors:
-        desc = child.arrays.get(conn)
-        if not isinstance(desc, data.Array) or isinstance(desc, data.View):
-            return False
-        if not any(
-            not edge.data.is_empty()
-            and analysis.stores_whole_subset(edge)
-            and (not isinstance(edge.src, nodes.NestedSDFG) or nested_store_covers(edge.src))
-            for state in child.states()
-            for node in state.data_nodes()
-            if node.data == conn
-            for edge in state.in_edges(node)
-        ):
-            return False
-    return True
+    return subsets_cover(certain_boxes(state, leaf), leaf.data.get_dst_subset(leaf, state), state.sdfg.facts())
 
 
 def store_guard_exprs(state: SDFGState) -> list[symbolic.SymbolicType] | None:
@@ -229,17 +222,15 @@ def nested_covers_reads(leaf: MultiConnectorEdge[Memlet], desc: data.Array, read
             for edge in state.in_edges(node):
                 if edge.data.is_empty() or edge.data.dynamic or edge.data.wcr is not None:
                     continue
-                if isinstance(edge.src, nodes.NestedSDFG) and not nested_store_covers(edge.src):
-                    continue
-                subset = edge.data.get_dst_subset(edge, state)
-                if not isinstance(subset, subsets.Range) or len(subset.ranges) != len(child_desc.shape):
-                    continue
-                external = {
-                    axis
-                    for axis, (begin, end, _step) in enumerate(subset.ranges)
-                    if begin == end and {str(s) for s in symbolic.pystr_to_symbolic(str(begin)).free_symbols} <= mapped
-                }
-                stores.append((subset, guards, external))
+                for box in certain_boxes(state, edge):
+                    if len(box.ranges) != len(child_desc.shape):
+                        continue
+                    external = {
+                        axis
+                        for axis, (begin, end, _step) in enumerate(box.ranges)
+                        if begin == end and {str(s) for s in symbolic.pystr_to_symbolic(begin).free_symbols} <= mapped
+                    }
+                    stores.append((box, guards, external))
     if not stores:
         return False
     for read in read_subsets:
@@ -265,14 +256,16 @@ def nested_covers_reads(leaf: MultiConnectorEdge[Memlet], desc: data.Array, read
     return True
 
 
-def nested_leaf_covers(leaf: MultiConnectorEdge[Memlet], desc: data.Array, reads: Reads | None, container: str) -> bool:
-    """Whether the writer ending in ``leaf`` stores what it routes: a straight-line nest always, a looped nest only
-    for the reads its stores cover under read-implied guards."""
+def nested_leaf_covers(
+    state: SDFGState, leaf: MultiConnectorEdge[Memlet], desc: data.Array, reads: Reads | None, container: str
+) -> bool:
+    """Whether the writer ending in ``leaf`` stores what it routes, or, for a nested SDFG, every read of ``container``
+    under read-implied guards."""
     if not analysis.stores_whole_subset(leaf):
         return False
     if not isinstance(leaf.src, nodes.NestedSDFG):
         return True
-    if nested_store_covers(leaf.src):
+    if nested_store_covers(state, leaf):
         return True
     return reads is not None and nested_covers_reads(leaf, desc, reads, container)
 
@@ -317,7 +310,9 @@ def covers_every_element(
     # A dynamic or nested write covers only when the nest stores on every execution.
     # In the fill's own state only a nest that does not read the container: one that does may read the fill.
     nest_reads = reads if cross_state or not reads_into_scope(state, entry, written.data) else None
-    if any(not nested_leaf_covers(e, desc, nest_reads, written.data) for e in state.memlet_tree(inner[0]).leaves()):
+    if any(
+        not nested_leaf_covers(state, e, desc, nest_reads, written.data) for e in state.memlet_tree(inner[0]).leaves()
+    ):
         return False
     ranges = dict(zip(entry.map.params, entry.map.range.ranges))
     seen = set()

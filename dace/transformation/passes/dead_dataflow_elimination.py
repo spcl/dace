@@ -737,8 +737,8 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                         if isinstance(ctype, dtypes.pointer):
                             is_larger = False
                             try:
-                                is_larger = l.data.volume > 1
-                            except ValueError:
+                                is_larger = bool(l.data.volume > 1)
+                            except (TypeError, ValueError):  # a symbolic volume that may be 1 or larger
                                 is_larger = True
                             if is_larger:
                                 return False
