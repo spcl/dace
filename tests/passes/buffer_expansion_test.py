@@ -318,6 +318,19 @@ def test_guard_refuses_partial_fill_uninitialized_read():
     assert "buf" not in BufferExpansion()._privatizable_buffers(sdfg, loop)
 
 
+@pytest.mark.parametrize("filled, private", [("N", False), ("M", True)])
+def test_guard_reads_the_stores_inside_a_map(filled, private):
+    """The memlet behind the map names all of ``buf``, whatever part the map fills."""
+    sdfg, loop = _scratch_sdfg(buf_transient=True)
+    state = next(state for state in loop.states() if state.label == "write")
+    entry = next(node for node in state.nodes() if isinstance(node, nodes.MapEntry))
+    entry.map.range = dace.subsets.Range.from_string(f"0:{filled}")
+    store = next(e for e in state.edges() if isinstance(e.src, nodes.MapExit))
+    store.data = dace.Memlet("buf[0:M]")
+    sdfg.validate()
+    assert BufferExpansion.defined_before_read(loop, "buf") is private
+
+
 # Reproducer: buffer_expansion: fix off-by-one OOB + probe mappability before scanning buffers (93540823cf)
 def test_guard_refuses_gap_tiling():
     """``buf[0:M]`` and ``buf[M+1:2*M]`` leave a hole at index ``M``; the union does not cover

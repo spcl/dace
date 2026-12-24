@@ -54,6 +54,7 @@ from dace.transformation import helpers
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, wcr_lambda, wcr_operator
 from dace.transformation.passes.analysis import array_facts, canon_stats, loop_analysis, smt_dependence
+from dace.transformation.passes.analysis.analysis import stores_whole_subset, writes_whole_array
 from dace.transformation.passes.analysis.loop_analysis import innermost_loop, without_names
 from dace.transformation.passes.parallelization.facts import SolverFacts
 from dace.transformation.passes.scalar_fission import subsets_cover
@@ -1291,11 +1292,12 @@ def read_before_written(
             if e.data.is_empty() or (isinstance(e.src, nodes.EntryNode) and e.data.data == dn.data):
                 continue
             subset = e.data.get_dst_subset(e, state)
-            if not e.data.dynamic and not isinstance(e.src, (nodes.MapExit, nodes.NestedSDFG)):
+            copied = isinstance(e.src, nodes.AccessNode) and not isinstance(e.src.desc(state.sdfg), dt.View)
+            if copied and not e.data.dynamic:
                 elements.append(subset)
                 continue
-            # Around a map or a nested SDFG the subset only bounds what is stored: lifting a loop alone leaves the whole
-            # container there. The stores inside tell
+            # The subset only bounds what is stored: around a map that a lifted loop left it is the whole container, and so
+            # it is at a store through an index array. The stores themselves tell
             holds = lambda cond: held is not None and guard_terms(keyed(cond)) <= guard_terms(held)
             elements += joined(stored_in_edge(state, e, resolver.facts_at(state), holds))
             if not e.data.dynamic:
@@ -2007,11 +2009,17 @@ def stored_in_edge(
     boxes: list[subsets.Range] = []
     for leaf in state.memlet_tree(edge).leaves():
         source, subset = leaf.src, leaf.data.get_dst_subset(leaf, state)
-        if subset is None or leaf.data.wcr is not None or (leaf.data.dynamic and isinstance(source, nodes.Tasklet)):
+        if subset is None or leaf.data.wcr is not None:
             continue
-        # A view renames elements
-        if isinstance(source, nodes.AccessNode) and isinstance(source.desc(state.sdfg), dt.View):
+        # A store through an index array names all of the container and stores one element
+        if isinstance(source, nodes.Tasklet) and not stores_whole_subset(leaf):
             continue
+        if isinstance(source, nodes.LibraryNode) and (leaf.data.dynamic or source.folds_onto_output()):
+            continue
+        # Its edge names all of the view, whatever was stored into it
+        if isinstance(source, nodes.AccessNode) and isinstance(view := source.desc(state.sdfg), dt.View):
+            if not any(writes_whole_array(state, e, view) for e in data_in_edges(state, source)):
+                continue
         found = [subset if isinstance(subset, subsets.Range) else subsets.Range.from_indices(subset)]
         if isinstance(source, nodes.NestedSDFG):
             # Its connector names the whole container, whatever the body stores

@@ -10,11 +10,18 @@ from ordered_set import OrderedSet
 
 import dace
 from dace import nodes, subsets, symbolic
+from dace.libraries.blas import Gemm
 from dace.properties import CodeBlock
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.transformation.interstate import LoopToMap
-from dace.transformation.interstate.loop_to_map import assigned_ahead, certain_sweep, read_before_written
+from dace.transformation.interstate.loop_to_map import (
+    assigned_ahead,
+    certain_sweep,
+    read_before_written,
+    stored_in_edge,
+)
+from dace.transformation.passes.buffer_expansion import BufferExpansion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
@@ -387,6 +394,16 @@ def refilled_by_a_shrinking_fill(a: dace.float64[N, M], b: dace.float64[N, M], n
                 b[i, k] = t[k] + 1
 
 
+@dace.program
+def refilled_through_an_index(a: dace.float64[N, M], b: dace.float64[N, M], n: dace.int64[N], flag: dace.int64):
+    t = np.ones(M)
+    for i in range(N):
+        for j in range(i + 1):
+            t[n[j] // 2] = a[i, j] * 2
+        for k in range(M):
+            b[i, k] = t[k] + 1
+
+
 def lifted_alone(sdfg: dace.SDFG) -> None:
     sdfg.apply_transformations_repeated(LoopToMap)
 
@@ -397,8 +414,16 @@ def lifted_with_expanded_buffers(sdfg: dace.SDFG) -> None:
     parallelize.apply_pass(sdfg, {})
 
 
-@pytest.mark.parametrize("lift", [canonicalize, lifted_alone, lifted_with_expanded_buffers])
-@pytest.mark.parametrize("program", [refilled_by_count, refilled_by_count_under_a_flag, refilled_by_a_shrinking_fill])
+def lifted_alone_then_expanded(sdfg: dace.SDFG) -> None:
+    sdfg.apply_transformations_repeated(LoopToMap)
+    BufferExpansion().apply_pass(sdfg, {})
+
+
+@pytest.mark.parametrize("lift", [canonicalize, lifted_alone, lifted_with_expanded_buffers, lifted_alone_then_expanded])
+@pytest.mark.parametrize(
+    "program",
+    [refilled_by_count, refilled_by_count_under_a_flag, refilled_by_a_shrinking_fill, refilled_through_an_index],
+)
 def test_a_buffer_a_later_row_refills_in_part_keeps_the_rows_in_order(program, lift):
     """``t`` is created once. Row 0 fills it whole, later rows only in part and read what an earlier row left there.
     LoopToMap alone leaves whole-container memlets around the inner loops it lifts first."""
@@ -414,6 +439,39 @@ def test_a_buffer_a_later_row_refills_in_part_keeps_the_rows_in_order(program, l
     types.FunctionType(program.f.__code__, names)(a, expected, n, 1)
     sdfg(a=a, b=b, n=n, flag=1, N=ROWS, M=COLUMNS)
     assert np.array_equal(b, expected)
+
+
+def certain_boxes(state: dace.SDFGState, edge) -> list[str]:
+    return [str(box) for box in stored_in_edge(state, edge, state.sdfg.facts(), lambda condition: False)]
+
+
+@pytest.mark.parametrize("beta, boxes", [(0, ["0:4, 0:4"]), (1, [])])
+def test_a_library_node_that_adds_to_its_output_stores_nothing_new(beta, boxes):
+    sdfg = dace.SDFG(f"product_{beta}")
+    for name in "abc":
+        sdfg.add_array(name, [4, 4], dace.float64)
+    state = sdfg.add_state()
+    node = Gemm("product", beta=beta)
+    state.add_node(node)
+    for name in "ab":
+        state.add_edge(state.add_read(name), None, node, f"_{name}", dace.Memlet(f"{name}[0:4, 0:4]"))
+    edge = state.add_edge(node, "_c", state.add_write("c"), None, dace.Memlet("c[0:4, 0:4]"))
+    assert certain_boxes(state, edge) == boxes
+
+
+@pytest.mark.parametrize("stored, boxes", [(8, ["0:8"]), (5, [])])
+def test_a_view_stores_its_array_only_if_all_of_the_view_was_stored(stored, boxes):
+    sdfg = dace.SDFG(f"view_{stored}")
+    sdfg.add_array("a", [8], dace.float64)
+    sdfg.add_view("v", [8], dace.float64)
+    state = sdfg.add_state()
+    view = state.add_access("v")
+    store = {"o": dace.Memlet("v[j]")}
+    state.add_mapped_tasklet(
+        "ones", {"j": f"0:{stored}"}, {}, "o = 1.0", store, output_nodes={"v": view}, external_edges=True
+    )
+    edge = state.add_edge(view, "views", state.add_write("a"), None, dace.Memlet("a[0:8]"))
+    assert certain_boxes(state, edge) == boxes
 
 
 def loop_with_a_store_that_may_be_skipped(nested: bool, skipped: bool) -> dace.SDFG:

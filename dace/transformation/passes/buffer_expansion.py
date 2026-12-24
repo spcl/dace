@@ -41,9 +41,9 @@ from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
 from dace.transformation.passes.scalar_fission import (
     AccessIndex,
+    DefiniteWrites,
     MustDefinition,
     RegionShapes,
-    SubsetAccesses,
     has_wcr_write,
 )
 
@@ -423,7 +423,7 @@ class BufferExpansion(ppl.Pass):
         :param shapes: The region structure the queries of one unchanged graph share.
         """
         index = index or AccessIndex(loop.sdfg)
-        accesses = SubsetAccesses(name, loop.sdfg.facts())
+        accesses = DefiniteWrites(name, loop.sdfg.facts())
         saw_read = saw_write = False
         if loop_states is None:
             loop_states = loop.states()

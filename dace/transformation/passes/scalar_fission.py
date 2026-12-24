@@ -408,17 +408,18 @@ class SubsetAccesses(Accesses):
 
 
 class DefiniteWrites(SubsetAccesses):
-    """Subset accesses whose writes only count when they surely happen in full."""
+    """Subset accesses whose writes only count when they surely happen in full. The memlet around a map or a nested SDFG
+    bounds what is stored, so there the stores inside count."""
 
     def writes(self, state: SDFGState, node: nd.AccessNode) -> list:
+        # Imports this module
+        from dace.transformation.interstate.loop_to_map import stored_in_edge
+
         return [
-            edge_subset(state, e, node)
+            box
             for e in state.in_edges(node)
             if not e.data.is_empty()
-            and all(
-                isinstance(leaf.src, (nd.Tasklet, nd.AccessNode)) and ap.stores_whole_subset(leaf)
-                for leaf in state.memlet_tree(e).leaves()
-            )
+            for box in stored_in_edge(state, e, self.facts, lambda condition: False)
         ]
 
     def reads(self, state: SDFGState, node: nd.AccessNode) -> list:
