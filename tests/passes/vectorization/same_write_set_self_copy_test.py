@@ -11,8 +11,8 @@ NP = dace.symbol("NP", dtype=dace.int64, positive=True)
 
 
 def test_if_convert_self_copy_preserves_source_subset():
-    """Reproducer for scan_levels_k1: ``if NL >= 2: a[0, j] = a[NL - 1, j]`` inside a map body.
-    Redirecting the destination AccessNode to ``_then_a`` must keep ``a[NL - 1, j]`` as the read subset rather than
+    """``if flag >= 2: a[0, j] = a[3, j]`` inside a map body, with a ``flag`` per lane: one all lanes share stays a branch.
+    Redirecting the destination AccessNode to ``_then_a`` must keep ``a[3, j]`` as the read subset rather than
     overwriting ``subset`` with ``[0]`` and leaving ``other_subset`` (``a[0, j]``) as the source."""
     sdfg = dace.SDFG("self_copy_if_convert")
     sdfg.add_symbol("NP", dace.int64)
@@ -37,7 +37,7 @@ def test_if_convert_self_copy_preserves_source_subset():
 
     outer = sdfg.add_state("outer", is_start_block=True)
     me, mx = outer.add_map("cols", {"j": "0:NP"})
-    ns = outer.add_nested_sdfg(body, {"a"}, {"a"}, symbol_mapping={"NP": "NP", "flag": "flag", "j": "j"})
+    ns = outer.add_nested_sdfg(body, {"a"}, {"a"}, symbol_mapping={"NP": "NP", "flag": "flag + j", "j": "j"})
     outer.add_memlet_path(outer.add_read("a"), me, ns, dst_conn="a", memlet=dace.Memlet("a[0:4, 0:NP]"))
     outer.add_memlet_path(ns, mx, outer.add_write("a"), src_conn="a", memlet=dace.Memlet("a[0:4, 0:NP]"))
 
@@ -57,6 +57,6 @@ def test_if_convert_self_copy_preserves_source_subset():
     # Numerical check on CPU
     a = np.arange(24, dtype=np.float64).reshape(4, 6).copy()
     expected = a.copy()
-    expected[0, :] = expected[-1, :]
-    sdfg(a=a, NP=6, flag=2)
+    expected[0, 2:] = expected[-1, 2:]
+    sdfg(a=a, NP=6, flag=0)
     np.testing.assert_allclose(a, expected)

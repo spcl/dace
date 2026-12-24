@@ -44,7 +44,7 @@ from dace.symbolic_facts import (  # noqa: F401
     DistinctGroup,
     FactKind,
     Facts,
-    InconsistentAssumptionsError,
+    InconsistentPremisesError,
     Predicate,
     Premise,
     PremiseSource,

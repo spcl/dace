@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Eliminates View access nodes from an SDFG by composing the view's address
 mapping into the viewed array.
@@ -834,7 +835,7 @@ class RemoveViews(ppl.Pass):
             if not isinstance(node, nd.LibraryNode):
                 continue
             whole = e.data.data == vnode.data and e.data.wcr is None and same_extent(e.data.subset, full)
-            dims = node.operand_dims(conn, viewed_subset, adesc, vdesc) if whole else None
+            dims = node.operand_dims(conn, viewed_subset, adesc, vdesc, state=state) if whole else None
             if dims is None:
                 return None
             operands.append((node, conn, dims))

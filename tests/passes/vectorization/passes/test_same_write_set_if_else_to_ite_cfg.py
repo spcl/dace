@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Pass-level tests for ``SameWriteSetIfElseToITECFG``.
 
@@ -20,9 +21,10 @@ import pytest
 import dace
 from dace.config import set_temporary
 from dace.properties import CodeBlock
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
     SameWriteSetIfElseToITECFG,
+    lanes_agree,
     symbol_has_external_consumer,
 )
 
@@ -846,3 +848,72 @@ def test_lifted_guard_symbol_bound_to_a_value_keeps_the_symbol_type():
     assert not any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks())
     assert sdfg.arrays["_cond_m"].dtype == dace.int64
     assert run_for_each_k(sdfg) == [2.0, 2.0, 2.0, 1.0]
+
+
+def add_branch(parent: ControlFlowRegion, label: str, condition: str) -> tuple[ConditionalBlock, ControlFlowRegion]:
+    block = ConditionalBlock(label)
+    parent.add_node(block, ensure_unique_name=True)
+    arm = ControlFlowRegion(f"{label}_arm", sdfg=parent.sdfg)
+    block.add_branch(CodeBlock(condition), arm)
+    return block, arm
+
+
+def map_body(mapping: dict[str, str]) -> dace.SDFG:
+    """An empty nested SDFG over ``a`` in a map over ``i``, with the symbols of ``mapping``."""
+    sdfg = dace.SDFG("lanes")
+    sdfg.add_array("a", [8], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("lanes", {"i": "0:8"})
+    body = dace.SDFG("body")
+    body.add_array("a", [8], dace.float64)
+    for name in mapping:
+        body.add_symbol(name, dace.int64)
+    node = state.add_nested_sdfg(body, {"a"}, {}, symbol_mapping=mapping)
+    state.add_memlet_path(state.add_access("a"), entry, node, dst_conn="a", memlet=dace.Memlet("a[0:8]"))
+    state.add_nedge(node, exit_node, dace.Memlet())
+    return body
+
+
+@pytest.mark.parametrize(
+    ("condition", "agree"),
+    [("m == 1", True), ("own == 1", False), ("shifted == 1", False), ("a[0] > 0.0", False), ("a[m] > 0.0", False)],
+)
+def test_lanes_agree_on_a_condition_of_what_is_the_same_for_every_lane(condition, agree):
+    body = map_body({"m": "M", "own": "i", "shifted": "M + i"})
+    block, arm = add_branch(body, "branch", condition)
+    arm.add_state()
+
+    assert lanes_agree(block) is agree
+
+
+@pytest.mark.parametrize(("around", "agree"), [("m > 2", True), ("own > 2", False)])
+def test_lanes_disagree_inside_a_branch_only_some_of_them_take(around, agree):
+    body = map_body({"m": "M", "own": "i"})
+    outer, outer_arm = add_branch(body, "outer", around)
+    inner, inner_arm = add_branch(outer_arm, "inner", "m == 1")
+    inner_arm.add_state()
+
+    assert lanes_agree(inner) is agree
+
+
+@pytest.mark.parametrize(("around", "agree"), [("m > 2", True), ("own > 2", False)])
+def test_lanes_disagree_on_a_symbol_only_some_of_them_assign(around, agree):
+    body = map_body({"m": "M", "own": "i", "flag": "M"})
+    outer, outer_arm = add_branch(body, "outer", around)
+    outer_arm.add_edge(outer_arm.add_state(), outer_arm.add_state(), dace.InterstateEdge(assignments={"flag": "1"}))
+    block, arm = add_branch(body, "branch", "flag == 1")
+    arm.add_state()
+    body.add_edge(outer, block, dace.InterstateEdge())
+
+    assert lanes_agree(block) is agree
+
+
+@pytest.mark.parametrize(("start", "agree"), [("m", True), ("own", False)])
+def test_lanes_disagree_on_a_loop_variable_that_starts_at_their_own_index(start, agree):
+    body = map_body({"m": "M", "own": "i"})
+    loop = LoopRegion("loop", "j < 8", "j", f"j = {start}", "j = j + 1")
+    body.add_node(loop)
+    block, arm = add_branch(loop, "branch", "j == 3")
+    arm.add_state()
+
+    assert lanes_agree(block) is agree

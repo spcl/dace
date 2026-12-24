@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A GPU launch is skipped on an empty grid unless the facts at the kernel prove every grid dimension positive."""
 
 import dace
@@ -9,7 +10,7 @@ def kernel_code(positive: bool) -> str:
     sdfg = dace.SDFG(f"empty_grid_guard_{'positive' if positive else 'unknown'}")
     sdfg.add_symbol("N", dace.int64)
     if positive:
-        sdfg.set_symbol_assumptions("N", frozenset({symbolic.Predicate.POSITIVE}))
+        sdfg.set_symbol_predicates("N", frozenset({symbolic.Predicate.POSITIVE}))
     sdfg.add_array("A", ["N"], dace.float64)
     state = sdfg.add_state(is_start_block=True)
     state.add_mapped_tasklet("fill", {"i": "0:N"}, {}, "a = 1.0", {"a": dace.Memlet("A[i]")}, external_edges=True)

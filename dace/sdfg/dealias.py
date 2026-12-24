@@ -1237,7 +1237,7 @@ def adopt_parent_predicates(sdfg: SDFG, names: Iterable[str]) -> None:
     rebound = scope_bound_names(sdfg.parent_sdfg) | interstate_bound_names(sdfg.parent_sdfg)
     for name, predicates in adopted.items():
         if name not in rebound:
-            sdfg.set_symbol_assumptions(name, own.get(name, frozenset()) | predicates)
+            sdfg.set_symbol_predicates(name, own.get(name, frozenset()) | predicates)
 
 
 def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> dict[str, str]:
