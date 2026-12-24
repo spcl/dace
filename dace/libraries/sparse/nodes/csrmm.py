@@ -11,13 +11,22 @@ from dace.libraries.blas.blas_helpers import (
     connector_sdfg,
     folds_by_beta,
     operand,
+    reject_overlapping_output,
     require_layout,
+    same_memory,
     to_blastype,
     to_cublas_computetype,
 )
 from dace.libraries.sparse import environments, sparse_dialect
 from dace.libraries.sparse.block import csr_block_sdfg
-from dace.libraries.sparse.staging import CONNECTORS, needs_copy, require_contiguous, stage_on_device
+from dace.libraries.sparse.staging import (
+    CONNECTORS,
+    needs_copy,
+    needs_initial_copy,
+    require_contiguous,
+    stage_on_device,
+    with_initial_c,
+)
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import free_parameters
 from dace.sdfg.utils import data_in_edges
@@ -31,8 +40,11 @@ class ExpandCSRMMPure(ExpandTransformation):
 
     @staticmethod
     def expansion(node, state: SDFGState, sdfg: SDFG):
-        if node.beta == 1.0:
-            # Simplify computation
+        node.validate(sdfg, state)
+        reject_overlapping_output(node, state, "_c", accumulator="_cin")
+        in_place = "_cin" in node.in_connectors and same_memory(node, state, "_cin", "_c")
+        if node.beta == 1.0 and in_place:
+            # Simplify computation when accumulating directly onto _c in place
             for edge in state.in_edges_by_connector(node, "_cin"):
                 state.remove_edge(edge)
 
@@ -68,13 +80,15 @@ class ExpandCSRMMPure(ExpandTransformation):
                 {"out": dace.Memlet.simple("_c", ",".join(out))},
                 external_edges=True,
             )
-        elif node.beta != 1.0:
+        elif not (node.beta == 1.0 and in_place):
             init_state = nsdfg.add_state_before(nstate, node.label + "_initstate")
+            init_src = "_cin" if "_cin" in nsdfg.arrays else "_c"
+            init_code = "_out = _in" if node.beta == 1.0 else f"_out = {node.beta} * _in"
             init_state.add_mapped_tasklet(
                 "csrmm_init",
                 {o: f"0:{symstr(d)}" for o, d in zip(out, shape_c)},
-                {"_in": dace.Memlet.simple("_cin", ",".join(out))},
-                f"_out = {node.beta} * _in",
+                {"_in": dace.Memlet.simple(init_src, ",".join(out))},
+                init_code,
                 {"_out": dace.Memlet.simple("_c", ",".join(out))},
                 external_edges=True,
             )
@@ -223,12 +237,12 @@ class ExpandCSRMMMKL(ExpandTransformation):
             raise NotImplementedError
 
         node.validate(sdfg, state)
+        reject_overlapping_output(node, state, "_c", accumulator="_cin")
         arows, acols, avals, b, c = (operand(node, state, sdfg, conn) for conn in CONNECTORS)
         require_contiguous(node, arows, acols, avals)
         layout = require_layout(node, b, c)
-        if not layout.row_major:
-            raise ValueError(f"{node.label}: the sparse libraries read the dense matrices row-major, got {layout}")
         ldb, ldc = layout.leading
+        copy_cin = needs_initial_copy(node, state)
 
         dtype = avals.desc.dtype.base_type
         func = f"mkl_sparse_{to_blastype(dtype.type).lower()}"
@@ -241,15 +255,17 @@ class ExpandCSRMMMKL(ExpandTransformation):
         if isinstance(node.beta, complex):
             beta = f"{dtype.ctype}({node.beta.real}, {node.beta.imag})"
 
-        check_access(dtypes.ScheduleType.CPU_Multicore, arows.desc, acols.desc, avals.desc, b.desc, c.desc)
+        extra = [operand(node, state, sdfg, "_cin").desc] if "_cin" in node.in_connectors else []
+        check_access(dtypes.ScheduleType.CPU_Multicore, arows.desc, acols.desc, avals.desc, b.desc, c.desc, *extra)
 
         opt = {}
 
+        opt["arr_prefix"] = "_conn" if copy_cin else ""
         opt["func"] = func
 
         opt["opA"] = "SPARSE_OPERATION_NON_TRANSPOSE"
 
-        opt["layout"] = "SPARSE_LAYOUT_ROW_MAJOR"
+        opt["layout"] = "SPARSE_LAYOUT_ROW_MAJOR" if layout.row_major else "SPARSE_LAYOUT_COLUMN_MAJOR"
 
         code = ""
         if dtype in (dace.complex64, dace.complex128):
@@ -273,13 +289,13 @@ class ExpandCSRMMMKL(ExpandTransformation):
 
         code += """
             sparse_matrix_t __csrA;
-            {func}_create_csr(&__csrA, SPARSE_INDEX_BASE_ZERO, {arows}, {acols}, _a_rows, _a_rows + 1, _a_cols, _a_vals);
+            {func}_create_csr(&__csrA, SPARSE_INDEX_BASE_ZERO, {arows}, {acols}, {arr_prefix}_a_rows, {arr_prefix}_a_rows + 1, {arr_prefix}_a_cols, {arr_prefix}_a_vals);
             struct matrix_descr __descrA;
             __descrA.type = SPARSE_MATRIX_TYPE_GENERAL;
             __descrA.mode = SPARSE_FILL_MODE_UPPER;
             __descrA.diag = SPARSE_DIAG_NON_UNIT;
 
-            {func}_mm({opA}, {alpha}, __csrA, __descrA, {layout}, _b, {ncols}, {ldb}, {beta}, _c, {ldc});
+            {func}_mm({opA}, {alpha}, __csrA, __descrA, {layout}, {arr_prefix}_b, {ncols}, {ldb}, {beta}, {arr_prefix}_c, {ldc});
         """.format_map(opt)
 
         tasklet = dace.sdfg.nodes.Tasklet(
@@ -289,6 +305,8 @@ class ExpandCSRMMMKL(ExpandTransformation):
             code,
             language=dace.dtypes.Language.CPP,
         )
+        if copy_cin:
+            return with_initial_c(node, state, sdfg, tasklet, gpu=False)
         return tasklet
 
 
@@ -300,14 +318,15 @@ class ExpandCSRMMGPUSparse(ExpandTransformation):
     def expansion(cls, node, state, sdfg):
         d = cls.dialect
         node.validate(sdfg, state)
+        reject_overlapping_output(node, state, "_c", accumulator="_cin")
 
         arows, acols, avals, b, c = (operand(node, state, sdfg, conn) for conn in CONNECTORS)
         require_contiguous(node, arows, acols, avals)
         layout = require_layout(node, b, c)
-        if not layout.row_major:
-            raise ValueError(f"{node.label}: the sparse libraries read the dense matrices row-major, got {layout}")
         ldb, ldc = layout.leading
-        copies = needs_copy(arows, acols, avals, b, c)
+        extra = [operand(node, state, sdfg, "_cin")] if "_cin" in node.in_connectors else []
+        copies = needs_copy(arows, acols, avals, b, c, *extra)
+        copy_cin = not copies and needs_initial_copy(node, state)
 
         dtype = avals.desc.dtype.base_type
         func = f"{d.prefix}SpMM"
@@ -354,9 +373,7 @@ class ExpandCSRMMGPUSparse(ExpandTransformation):
         # Set up options for code formatting
         opt = {"d": d}
 
-        opt["arr_prefix"] = arr_prefix = ""
-        if copies:
-            opt["arr_prefix"] = arr_prefix = "_conn"
+        opt["arr_prefix"] = arr_prefix = "_conn" if (copies or copy_cin) else ""
 
         opt["func"] = func
 
@@ -367,7 +384,7 @@ class ExpandCSRMMGPUSparse(ExpandTransformation):
         else:
             opt["opB"] = f"{d.upper}_OPERATION_NON_TRANSPOSE"
 
-        opt["layout"] = f"{d.upper}_ORDER_ROW"
+        opt["layout"] = f"{d.upper}_ORDER_ROW" if layout.row_major else f"{d.upper}_ORDER_COL"
 
         opt["compute"] = f"{d.datatype_prefix}_R_{to_cublas_computetype(dtype)}"
         opt["handle"] = f"{d.handle}"
@@ -442,6 +459,8 @@ class ExpandCSRMMGPUSparse(ExpandTransformation):
 
         if copies:
             return stage_on_device(node, state, sdfg, tasklet)
+        if copy_cin:
+            return with_initial_c(node, state, sdfg, tasklet, gpu=True)
 
         return tasklet
 
@@ -530,11 +549,18 @@ class CSRMM(dace.sdfg.nodes.LibraryNode):
     def validate(self, sdfg, state):
         if len(data_in_edges(state, self)) not in [4, 5]:
             raise ValueError("Expected 4 or 5 inputs to CSRMM")
-        size_a_rowptr, _, _, size_b, size_out_c = (operand(self, state, sdfg, conn).shape for conn in CONNECTORS)
+        size_a_rowptr, size_a_cols, size_a_vals, size_b, size_out_c = (
+            operand(self, state, sdfg, conn).shape for conn in CONNECTORS
+        )
         size_in_c = operand(self, state, sdfg, "_cin").shape if "_cin" in self.in_connectors else None
 
         if len([e for e in state.out_edges(self) if not e.data.is_empty()]) != 1:  # ordering edges carry no operand
             raise ValueError("Expected exactly one output from matrix-matrix product")
+        if len(size_a_rowptr) != 1 or len(size_a_cols) != 1 or len(size_a_vals) != 1:
+            raise ValueError(
+                f"Expected rowptr,cols,vals of CSR matrix A as 1D array inputs, got "
+                f"{len(size_a_rowptr)},{len(size_a_cols)},{len(size_a_vals)}"
+            )
         if len(size_b) != 2:
             raise ValueError("matrix-matrix product only supported on matrices")
 

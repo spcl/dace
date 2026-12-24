@@ -10,9 +10,11 @@ lower by scope.
 """
 
 import dace
-from dace import dtypes, library, nodes, properties
+from dace import data, dtypes, library, nodes, properties, symbolic
 from dace.codegen.common import sym2cpp
+from dace.libraries.blas.blas_helpers import stepped_strides
 from dace.libraries.standard.helper import free_parameters, single_core_expansion
+from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
 
 INPUT_CONNECTOR_NAME = "_keys_in"
@@ -23,19 +25,34 @@ ROW_IN, ROW_OUT = "__keys", "__row_out"
 ROW_HEADERS = "#include <algorithm>\n#include <cmath>\n#include <numeric>\n#include <vector>\n"
 
 
+def operand_view(desc: data.Array, subset) -> data.Array:
+    """``desc`` as a memlet on ``subset`` shows it: the subset's extents and stepped strides."""
+    if subset is None:
+        return desc
+    if subset.size() == list(desc.shape) and all(symbolic.equal(bounds[2], 1) is True for bounds in subset.ndrange()):
+        return desc
+    return data.Array(desc.dtype, subset.size(), storage=desc.storage, strides=stepped_strides(desc, subset))
+
+
 def operand_descriptors(
     node: "Sort", state: dace.SDFGState, sdfg: dace.SDFG
 ) -> tuple[dace.data.Array, dace.data.Array]:
-    """The input and output descriptors, validated: same shape, the output typed as the keys (or ``int64`` for
-    ``argsort``), and ``axis`` within the rank."""
+    """The input and output descriptors as their memlets show them, validated: same shape, the output typed as the
+    keys (or ``int64`` for ``argsort``), and ``axis`` within the rank."""
     in_edge = next(e for e in state.in_edges(node) if e.dst_conn == INPUT_CONNECTOR_NAME)
     out_edge = next(e for e in state.out_edges(node) if e.src_conn == OUTPUT_CONNECTOR_NAME)
-    keys = sdfg.arrays[in_edge.data.data]
-    out = sdfg.arrays[out_edge.data.data]
+    keys = operand_view(sdfg.arrays[in_edge.data.data], in_edge.data.subset)
+    out = operand_view(sdfg.arrays[out_edge.data.data], out_edge.data.subset)
     if len(keys.shape) != len(out.shape) or not 0 <= node.axis < len(keys.shape):
         raise ValueError(
             f"Sort {node.label}: axis {node.axis} of a rank-{len(keys.shape)} input into rank {len(out.shape)}"
         )
+    for dim, (in_ext, out_ext) in enumerate(zip(keys.shape, out.shape)):
+        if symbolic.equal(in_ext, out_ext) is False:
+            raise ValueError(
+                f"Sort {node.label}: input shape {list(keys.shape)} and output shape {list(out.shape)} "
+                f"disagree on axis {dim}"
+            )
     want = dtypes.int64 if node.argsort else keys.dtype
     if out.dtype != want:
         raise ValueError(f"Sort {node.label}: output dtype {out.dtype}, expected {want}")
@@ -77,10 +94,11 @@ class ExpandCPU(ExpandTransformation):
     def expansion(node: "Sort", state: dace.SDFGState, sdfg: dace.SDFG) -> dace.SDFG:
         keys, out = operand_descriptors(node, state, sdfg)
         nsdfg = dace.SDFG(f"{node.label}_sdfg")
+        declare_parent_symbols(nsdfg, sdfg, [keys.shape, keys.strides, out.shape, out.strides], state, node)
         for name, desc in ((INPUT_CONNECTOR_NAME, keys), (OUTPUT_CONNECTOR_NAME, out)):
-            inner = desc.clone()
-            inner.transient = False
-            nsdfg.add_datadesc(name, inner)
+            nsdfg.add_array(
+                name, desc.shape, desc.dtype, storage=desc.storage, strides=desc.strides, offset=desc.offset
+            )
         body = nsdfg.add_state(f"{node.label}_rows")
         params = free_parameters([f"__s{d}" for d in range(len(keys.shape))], nsdfg.arrays.values())
         rows = {params[d]: f"0:{sym2cpp(extent)}" for d, extent in enumerate(keys.shape) if d != node.axis}
@@ -99,9 +117,17 @@ class ExpandCPU(ExpandTransformation):
                 language=dtypes.Language.CPP,
                 external_edges=True,
             )
+            tasklet.in_connectors = {ROW_IN: dtypes.pointer(keys.dtype)}
+            tasklet.out_connectors = {ROW_OUT: dtypes.pointer(out.dtype)}
         else:
             # A 1-D input is one row: no map around it
-            tasklet = body.add_tasklet(node.label, {ROW_IN}, {ROW_OUT}, code, language=dtypes.Language.CPP)
+            tasklet = body.add_tasklet(
+                node.label,
+                {ROW_IN: dtypes.pointer(keys.dtype)},
+                {ROW_OUT: dtypes.pointer(out.dtype)},
+                code,
+                language=dtypes.Language.CPP,
+            )
             body.add_edge(
                 body.add_read(INPUT_CONNECTOR_NAME),
                 None,
@@ -133,6 +159,7 @@ class Sort(nodes.LibraryNode):
 
     implementations = {"CPU": ExpandCPU, "sequential": single_core_expansion(ExpandCPU)}
     default_implementation = "CPU"
+    operand_subsets = "exact"
 
     axis = properties.Property(dtype=int, default=0, desc="The axis sorted along (nonnegative)")
     argsort = properties.Property(dtype=bool, default=False, desc="Write int64 positions instead of the keys")

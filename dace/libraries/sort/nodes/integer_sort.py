@@ -30,8 +30,9 @@ be 1-D contiguous integer arrays.
 import numpy as np
 
 import dace
-from dace import library, nodes, symbolic
+from dace import dtypes, library, nodes, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
+from dace.libraries.blas.blas_helpers import Operand, operand
 from dace.libraries.sort import environments
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, block_tasklet_sdfg
@@ -106,6 +107,27 @@ def _degenerate_single_element_tasklet(node: "IntegerSort") -> nodes.Tasklet:
     )
 
 
+def sort_operands(node: "IntegerSort", state: dace.SDFGState, sdfg: dace.SDFG) -> tuple[Operand, Operand]:
+    """Validate and return the 1-D input and output operands of ``node`` with their stepped strides."""
+    _validate_inputs_and_outputs(node, state, sdfg)
+    in_op = operand(node, state, sdfg, INPUT_CONNECTOR_NAME)
+    out_op = operand(node, state, sdfg, OUTPUT_CONNECTOR_NAME)
+    if len(in_op.shape) != 1 or len(out_op.shape) != 1:
+        raise ValueError(
+            f"IntegerSort {node.label}: expects 1-D operands, got shapes {list(in_op.shape)} and {list(out_op.shape)}."
+        )
+    if symbolic.equal(in_op.shape[0], out_op.shape[0]) is False:
+        raise ValueError(
+            f"IntegerSort {node.label}: input length {in_op.shape[0]} and output length {out_op.shape[0]} disagree."
+        )
+    return in_op, out_op
+
+
+def is_contiguous_operand(op: Operand) -> bool:
+    """Whether a 1-D operand has unit stride."""
+    return symbolic.equal(op.strides[0], 1) is True
+
+
 @library.expansion
 class ExpandISOCpp(ExpandTransformation):
     """Portable ISO C++ lowering: ``std::sort`` under ``std::execution::par_unseq``."""
@@ -114,21 +136,42 @@ class ExpandISOCpp(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "IntegerSort", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
-        _in_desc, _out_desc, _in_name, _out_name = _validate_inputs_and_outputs(node, state, sdfg)
+        in_op, out_op = sort_operands(node, state, sdfg)
         if _is_length_one(node, state):
             return _degenerate_single_element_tasklet(node)
         n_expr = _resolve_length(node, state, sdfg)
+        if is_contiguous_operand(in_op) and is_contiguous_operand(out_op):
+            code = (
+                f"std::copy({INPUT_CONNECTOR_NAME}, {INPUT_CONNECTOR_NAME} + ({n_expr}), {OUTPUT_CONNECTOR_NAME});\n"
+                f"std::sort(std::execution::par_unseq, {OUTPUT_CONNECTOR_NAME}, {OUTPUT_CONNECTOR_NAME} + ({n_expr}));"
+            )
+            return nodes.Tasklet(
+                node.name,
+                inputs={INPUT_CONNECTOR_NAME},
+                outputs={OUTPUT_CONNECTOR_NAME},
+                code=f"{{\n{code}\n}}",
+                language=dace.Language.CPP,
+            )
+        ctype = in_op.desc.dtype.ctype
+        in_stride, out_stride = sym2cpp(in_op.strides[0]), sym2cpp(out_op.strides[0])
         code = (
-            f"std::copy({INPUT_CONNECTOR_NAME}, {INPUT_CONNECTOR_NAME} + ({n_expr}), {OUTPUT_CONNECTOR_NAME});\n"
-            f"std::sort(std::execution::par_unseq, {OUTPUT_CONNECTOR_NAME}, {OUTPUT_CONNECTOR_NAME} + ({n_expr}));"
+            f"const long long __is_n = ({n_expr});\n"
+            f"std::vector<{ctype}> __is_buf(__is_n);\n"
+            f"for (long long __is_k = 0; __is_k < __is_n; ++__is_k)\n"
+            f"    __is_buf[__is_k] = {INPUT_CONNECTOR_NAME}[__is_k * ({in_stride})];\n"
+            f"std::sort(std::execution::par_unseq, __is_buf.begin(), __is_buf.end());\n"
+            f"for (long long __is_k = 0; __is_k < __is_n; ++__is_k)\n"
+            f"    {OUTPUT_CONNECTOR_NAME}[__is_k * ({out_stride})] = __is_buf[__is_k];"
         )
-        return nodes.Tasklet(
+        tasklet = nodes.Tasklet(
             node.name,
-            inputs={INPUT_CONNECTOR_NAME},
-            outputs={OUTPUT_CONNECTOR_NAME},
+            inputs={INPUT_CONNECTOR_NAME: dtypes.pointer(in_op.desc.dtype)},
+            outputs={OUTPUT_CONNECTOR_NAME: dtypes.pointer(out_op.desc.dtype)},
             code=f"{{\n{code}\n}}",
             language=dace.Language.CPP,
         )
+        tasklet.code_global = dace.properties.CodeBlock("#include <vector>\n", dtypes.Language.CPP)
+        return tasklet
 
 
 @library.expansion
@@ -139,26 +182,49 @@ class ExpandCPU(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "IntegerSort", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
-        _in_desc, _out_desc, _in_name, _out_name = _validate_inputs_and_outputs(node, state, sdfg)
+        in_op, out_op = sort_operands(node, state, sdfg)
         if _is_length_one(node, state):
             return _degenerate_single_element_tasklet(node)
         n_expr = _resolve_length(node, state, sdfg)
-        # ``ska_sort`` lives in the global namespace (see the vendored header). It sorts the
-        # range in place, so we first copy ``_keys_in`` into ``_keys_out`` and then sort the
-        # output range. The copy keeps the input array untouched (which matters because the
-        # libnode contract is "produce a sorted copy"; some callers may read ``_keys_in``
-        # elsewhere in the SDFG).
+        if is_contiguous_operand(in_op) and is_contiguous_operand(out_op):
+            # ``ska_sort`` lives in the global namespace (see the vendored header). It sorts the
+            # range in place, so we first copy ``_keys_in`` into ``_keys_out`` and then sort the
+            # output range. The copy keeps the input array untouched (which matters because the
+            # libnode contract is "produce a sorted copy"; some callers may read ``_keys_in``
+            # elsewhere in the SDFG).
+            code = (
+                f"std::copy({INPUT_CONNECTOR_NAME}, {INPUT_CONNECTOR_NAME} + ({n_expr}), {OUTPUT_CONNECTOR_NAME});\n"
+                f"::ska_sort({OUTPUT_CONNECTOR_NAME}, {OUTPUT_CONNECTOR_NAME} + ({n_expr}));"
+            )
+            return nodes.Tasklet(
+                node.name,
+                inputs={INPUT_CONNECTOR_NAME},
+                outputs={OUTPUT_CONNECTOR_NAME},
+                code=code,
+                language=dace.Language.CPP,
+            )
+        ctype = in_op.desc.dtype.ctype
+        in_stride, out_stride = sym2cpp(in_op.strides[0]), sym2cpp(out_op.strides[0])
         code = (
-            f"std::copy({INPUT_CONNECTOR_NAME}, {INPUT_CONNECTOR_NAME} + ({n_expr}), {OUTPUT_CONNECTOR_NAME});\n"
-            f"::ska_sort({OUTPUT_CONNECTOR_NAME}, {OUTPUT_CONNECTOR_NAME} + ({n_expr}));"
+            f"{{\n"
+            f"const long long __is_n = ({n_expr});\n"
+            f"std::vector<{ctype}> __is_buf(__is_n);\n"
+            f"for (long long __is_k = 0; __is_k < __is_n; ++__is_k)\n"
+            f"    __is_buf[__is_k] = {INPUT_CONNECTOR_NAME}[__is_k * ({in_stride})];\n"
+            f"::ska_sort(__is_buf.begin(), __is_buf.end());\n"
+            f"for (long long __is_k = 0; __is_k < __is_n; ++__is_k)\n"
+            f"    {OUTPUT_CONNECTOR_NAME}[__is_k * ({out_stride})] = __is_buf[__is_k];\n"
+            f"}}"
         )
-        return nodes.Tasklet(
+        tasklet = nodes.Tasklet(
             node.name,
-            inputs={INPUT_CONNECTOR_NAME},
-            outputs={OUTPUT_CONNECTOR_NAME},
+            inputs={INPUT_CONNECTOR_NAME: dtypes.pointer(in_op.desc.dtype)},
+            outputs={OUTPUT_CONNECTOR_NAME: dtypes.pointer(out_op.desc.dtype)},
             code=code,
             language=dace.Language.CPP,
         )
+        tasklet.code_global = dace.properties.CodeBlock("#include <vector>\n", dtypes.Language.CPP)
+        return tasklet
 
 
 @library.expansion
@@ -180,14 +246,16 @@ class ExpandCUDA(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "IntegerSort", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
-        _in_desc, _out_desc, _in_name, _out_name = _validate_inputs_and_outputs(node, state, sdfg)
+        in_op, out_op = sort_operands(node, state, sdfg)
         if _is_length_one(node, state):
             return _degenerate_single_element_tasklet(node)
+        if not (is_contiguous_operand(in_op) and is_contiguous_operand(out_op)):
+            raise ValueError(
+                f"IntegerSort {node.label}: CUDA requires contiguous 1-D operands, got strides "
+                f"{list(in_op.strides)} and {list(out_op.strides)}."
+            )
         n_expr = _resolve_length(node, state, sdfg)
-        # ``gpucub::DeviceRadixSort::SortKeys`` accepts the stream as its last (default-0)
-        # parameter; positional preceding args (``begin_bit``, ``end_bit``) take the
-        # natural defaults for full-range key sort.
-        in_dtype = _in_desc.dtype.ctype
+        in_dtype = in_op.desc.dtype.ctype
         bit_args = f"0, sizeof({in_dtype}) * 8"
         # The CUB call goes into the CUDA translation unit behind a wrapper, the same shape the
         # Scan libnode uses: this tasklet is at host schedule, and the host compiler gets only the
@@ -253,17 +321,19 @@ class ExpandCUDABlock(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "IntegerSort", state: dace.SDFGState, sdfg: dace.SDFG) -> dace.SDFG:
-        in_desc, _out_desc, _in_name, _out_name = _validate_inputs_and_outputs(node, state, sdfg)
+        in_op, out_op = sort_operands(node, state, sdfg)
+        in_desc = in_op.desc
         reason = block_refusal(node, state, sdfg)
         if reason is not None:
             raise NotImplementedError(f"{node.label}: no thread-block lowering, {reason}")
         count = int(symbolic.pystr_to_symbolic(_resolve_length(node, state, sdfg)))
         ctype, items = in_desc.dtype.ctype, BLOCK_SORT_ITEMS_PER_THREAD
         largest = f"{np.iinfo(in_desc.dtype.type).max}{'U' if np.dtype(in_desc.dtype.type).kind == 'u' else ''}LL"
+        in_stride, out_stride = sym2cpp(in_op.strides[0]), sym2cpp(out_op.strides[0])
 
         def code(arrays: dict[str, dace.data.Data]) -> str:
-            read = f"__b{INPUT_CONNECTOR_NAME}[__is_g * ({sym2cpp(arrays[INPUT_CONNECTOR_NAME].strides[-1])})]"
-            write = f"__b{OUTPUT_CONNECTOR_NAME}[__is_g * ({sym2cpp(arrays[OUTPUT_CONNECTOR_NAME].strides[-1])})]"
+            read = f"__b{INPUT_CONNECTOR_NAME}[__is_g * ({in_stride})]"
+            write = f"__b{OUTPUT_CONNECTOR_NAME}[__is_g * ({out_stride})]"
             return f"""{{
     typedef gpucub::BlockRadixSort<{ctype}, {BLOCK_COLLECTIVE_THREADS}, {items}> __is_sort_t;
     __shared__ typename __is_sort_t::TempStorage __is_storage;
@@ -311,6 +381,7 @@ class IntegerSort(nodes.LibraryNode):
 
     implementations = {"CPU": ExpandCPU, "CUDA": ExpandCUDA, "CUDA (block)": ExpandCUDABlock, "isocpp": ExpandISOCpp}
     default_implementation = "CPU"
+    operand_subsets = "squeeze"
 
     def __init__(self, name: str = "IntegerSort", *args, **kwargs):
         super().__init__(name, *args, inputs={INPUT_CONNECTOR_NAME}, outputs={OUTPUT_CONNECTOR_NAME}, **kwargs)
