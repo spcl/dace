@@ -257,7 +257,7 @@ def share_maximum(state: SDFGState, column: str, source: str) -> bool:
             continue
         if node.axes is None or list(node.axes) != [0]:
             continue
-        (src,), (dst,) = state.in_edges(node), state.out_edges(node)
+        src, dst = node.input_edge(state), node.output_edge(state)
         if not isinstance(src.src, nodes.AccessNode) or src.src.data != source or state.in_degree(src.src) != 0:
             continue
         if not isinstance(dst.dst, nodes.AccessNode) or src.data.subset != subsets.Range.from_array(
@@ -270,12 +270,15 @@ def share_maximum(state: SDFGState, column: str, source: str) -> bool:
         if any(isinstance(n, nodes.AccessNode) and n.data == column and is_written(state, n) for n in state.nodes()):
             continue
         reader = src.src
+        before, after = state.ordering_neighbors(node)
         state.remove_node(node)
         if state.degree(reader) == 0:
             state.remove_node(reader)
         copy_memlet = Memlet.from_array(column, sdfg.arrays[column])
         copy_memlet.other_subset = subsets.Range.from_array(out_desc)
-        state.add_edge(state.add_read(column), None, dst.dst, None, copy_memlet)
+        copied = state.add_read(column)
+        state.add_edge(copied, None, dst.dst, None, copy_memlet)
+        state.carry_order(before, after, [copied], [dst.dst])
         return True
     return False
 

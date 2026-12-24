@@ -994,6 +994,8 @@ def match_gathered_product(nest: LoopRegion) -> Product | None:
             return None
     if isinstance(node, Gemm) and not same_in_every_iteration(node.alpha, nest):
         return None
+    if state.out_degree(node) != 1:
+        return None  # an ordering edge leaves it too, which the lifted product would not keep
     (out,) = state.out_edges(node)
     result = out.dst
     sdfg = state.sdfg
