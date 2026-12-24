@@ -311,8 +311,12 @@ CASES = {
     "argsort": Case(
         lambda n: Sort(n, axis=1, argsort=True), "CPU", ["a", "b"], {"_keys_in": MAT}, {"_out": (3, 4, dace.int64)}
     ),
-    "integer_sort_block": in_kernel(
-        IntegerSort, BLOCK, ["__k", "__g"], {"_keys_in": (4, INT)}, {"_keys_out": (4, INT)}
+    "integer_sort": Case(
+        lambda n: IntegerSort(n, axis=1),
+        "CPU",
+        ["__s0", "__k", "__n"],
+        {"_keys_in": (3, 4, INT)},
+        {"_keys_out": (3, 4, INT)},
     ),
     "scatter_check": Case(
         ScatterConflictCheck, "pure", ["conflict_i"], {"_idx_in": (4, INT)}, {"_count_out": (1, dace.int64)}

@@ -18,7 +18,7 @@ from dace import SDFG, Memlet, SDFGState, dtypes
 from dace.frontend.python import astutils
 from dace.libraries.blas import Dot, Gemm, Gemv, MatMul
 from dace.libraries.linalg import Cholesky, Inv, Solve, TensorTranspose, Transpose
-from dace.libraries.sort import IntegerSort, ScatterConflictCheck
+from dace.libraries.sort import IntegerSort, ScatterConflictCheck, Sort
 from dace.libraries.standard import (
     ArgReduce,
     Broadcast,
@@ -455,22 +455,34 @@ def count_depth_norm2(node: Norm2, symbols, state):
 RADIX_BITS = 8
 
 
-def radix_passes(node: IntegerSort, state: SDFGState) -> int:
-    """Number of ``RADIX_BITS``-bit digit passes an LSD radix sort makes over the key type."""
+def sort_key_dtype(node: IntegerSort | Sort, state: SDFGState) -> dtypes.typeclass:
     edge = next(state.in_edges_by_connector(node, node.INPUT_CONNECTOR_NAME))
-    return state.sdfg.arrays[edge.data.data].dtype.bytes * 8 // RADIX_BITS
+    return state.sdfg.arrays[edge.data.data].dtype
 
 
-def count_work_integer_sort(node: IntegerSort, symbols, state):
-    """Work of an LSD radix sort: per digit pass, a histogram and a ranked scatter over all ``n`` keys."""
+def sort_row_length(node: IntegerSort | Sort, state: SDFGState, symbols) -> sp.Expr:
+    """Keys one row holds; rows are sorted independently."""
+    edge = next(state.in_edges_by_connector(node, node.INPUT_CONNECTOR_NAME))
+    return symeval(pystr_to_symbolic(edge.data.subset.size()[node.axis]), symbols)
+
+
+def count_work_sort(node: IntegerSort | Sort, symbols, state):
+    """Work of a sort: integer keys take an LSD radix sort, a histogram and a ranked scatter over all keys per
+    ``RADIX_BITS``-bit digit; other keys a merge sort, ``log2(row)`` passes over all of them."""
     n = input_volume(node, state, symbols, node.INPUT_CONNECTOR_NAME)
-    return radix_passes(node, state) * 2 * n
+    dtype = sort_key_dtype(node, state)
+    if dtype in dtypes.INTEGER_TYPES:
+        return dtype.bytes * 8 // RADIX_BITS * 2 * n
+    return n * tree_depth(sort_row_length(node, state, symbols))
 
 
-def count_depth_integer_sort(node: IntegerSort, symbols, state):
-    """Depth of an LSD radix sort: per digit pass, a histogram reduction tree and a rank scan tree."""
-    n = input_volume(node, state, symbols, node.INPUT_CONNECTOR_NAME)
-    return radix_passes(node, state) * 2 * tree_depth(n)
+def count_depth_sort(node: IntegerSort | Sort, symbols, state):
+    """Depth of a sort of one row: two trees per radix digit, or one merge tree per merge pass."""
+    depth = tree_depth(sort_row_length(node, state, symbols))
+    dtype = sort_key_dtype(node, state)
+    if dtype in dtypes.INTEGER_TYPES:
+        return dtype.bytes * 8 // RADIX_BITS * 2 * depth
+    return depth**2
 
 
 def count_work_scatter_conflict_check(node: ScatterConflictCheck, symbols, state):
@@ -527,7 +539,8 @@ LIBNODES_TO_WORK = {
     ExtremeIndex: count_work_tree_reduction(lambda node: "_x"),
     MaskReduction: count_work_tree_reduction(lambda node: node.INPUT_CONNECTOR_NAME),
     Norm2: count_work_norm2,
-    IntegerSort: count_work_integer_sort,
+    IntegerSort: count_work_sort,
+    Sort: count_work_sort,
     ScatterConflictCheck: count_work_scatter_conflict_check,
     CShift: no_arithmetic,
     Broadcast: no_arithmetic,
@@ -555,7 +568,8 @@ LIBNODES_TO_DEPTH = {
     ExtremeIndex: count_depth_tree_reduction(lambda node: "_x"),
     MaskReduction: count_depth_tree_reduction(lambda node: node.INPUT_CONNECTOR_NAME),
     Norm2: count_depth_norm2,
-    IntegerSort: count_depth_integer_sort,
+    IntegerSort: count_depth_sort,
+    Sort: count_depth_sort,
     ScatterConflictCheck: count_depth_scatter_conflict_check,
     CShift: no_arithmetic,
     Broadcast: no_arithmetic,

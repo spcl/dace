@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """DaCe library environment exposing the CUDA CUB headers for ``DeviceRadixSort``.
 
 ``gpucub::DeviceRadixSort`` is part of the CUDA toolkit (under ``cub/cub.cuh``), so
@@ -74,7 +75,7 @@ _CUB_INITIAL_BYTES_PER_STREAM = 128 * 1024 * 1024
 
 @dace.library.environment
 class SortScratch:
-    """Pre-allocate (128 MB on the default stream) and release the ``IntegerSort`` CUB scratch pool.
+    """Pre-allocate (128 MB on the default stream) and release the sort nodes' CUB scratch pool.
 
     Additional streams allocate lazily on first use (via :func:`dace::cub::get_scratch`);
     every per-stream entry is freed at SDFG finalize.

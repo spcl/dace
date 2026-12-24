@@ -2,136 +2,132 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """``Sort`` library node: ``numpy.sort`` / ``numpy.argsort`` along one axis of an N-D array.
 
-Any arithmetic key dtype, ascending and stable (equal keys keep their order, NumPy's ``kind='stable'``), NaN last
-as NumPy orders it. ``argsort`` writes the ``int64`` positions instead of the keys. Every row along ``axis`` is
-independent: the expansion is a map over the other axes whose body sorts one row with ``std::stable_sort``, so it
-is parallel at top level and single-core (``'sequential'``) inside a parallel region, as the other library nodes
-lower by scope.
-"""
+Any real key dtype, ascending and stable (equal keys keep their order, NumPy's ``kind='stable'``), NaN last as NumPy
+orders it. ``argsort`` writes the ``int64`` positions instead of the keys. Every row along ``axis`` is independent.
+
+The lowering picks the sort by the key type: integer and boolean keys become an :class:`IntegerSort`, floats are merge
+sorted on the CPU (``dace/sort.hpp``) and radix sorted on the device by their order-preserving bit patterns."""
 
 import dace
 from dace import dtypes, library, nodes, properties
-from dace.codegen.common import sym2cpp
-from dace.libraries.standard.helper import free_parameters, single_core_expansion
+from dace.libraries.sort import environments
 from dace.transformation.transformation import ExpandTransformation
 
-INPUT_CONNECTOR_NAME = "_keys_in"
+from . import row_sort
+from .integer_sort import IntegerSort, SortExpansion, standalone_sdfg
+
+INPUT_CONNECTOR_NAME = row_sort.INPUT_CONNECTOR_NAME
 OUTPUT_CONNECTOR_NAME = "_out"
-#: The row tasklet's connectors (a connector may not share a name with the nested SDFG's arrays).
-ROW_IN, ROW_OUT = "__keys", "__row_out"
-#: What a row's ``std::stable_sort`` needs.
-ROW_HEADERS = "#include <algorithm>\n#include <cmath>\n#include <numeric>\n#include <vector>\n"
 
 
-def operand_descriptors(
-    node: "Sort", state: dace.SDFGState, sdfg: dace.SDFG
-) -> tuple[dace.data.Array, dace.data.Array]:
-    """The input and output descriptors, validated: same shape, the output typed as the keys (or ``int64`` for
-    ``argsort``), and ``axis`` within the rank."""
-    in_edge = next(e for e in state.in_edges(node) if e.dst_conn == INPUT_CONNECTOR_NAME)
-    out_edge = next(e for e in state.out_edges(node) if e.src_conn == OUTPUT_CONNECTOR_NAME)
-    keys = sdfg.arrays[in_edge.data.data]
-    out = sdfg.arrays[out_edge.data.data]
-    if len(keys.shape) != len(out.shape) or not 0 <= node.axis < len(keys.shape):
-        raise ValueError(
-            f"Sort {node.label}: axis {node.axis} of a rank-{len(keys.shape)} input into rank {len(out.shape)}"
+def integer_sort_sdfg(node: "Sort", state: dace.SDFGState, implementation: str) -> dace.SDFG:
+    """``node`` as one :class:`IntegerSort` of the same implementation."""
+    keys, out = row_sort.operands(node, state)
+    nsdfg = row_sort.operand_sdfg(node, keys, out)
+    body = nsdfg.add_state(f"{node.label}_integers")
+    inner = IntegerSort(node.label, axis=node.axis, argsort=node.argsort)
+    inner.implementation = implementation
+    inner.schedule = node.schedule
+    body.add_node(inner)
+    source, sink = body.add_read(INPUT_CONNECTOR_NAME), body.add_write(OUTPUT_CONNECTOR_NAME)
+    body.add_edge(source, None, inner, inner.INPUT_CONNECTOR_NAME, dace.Memlet.from_array(INPUT_CONNECTOR_NAME, keys))
+    body.add_edge(inner, inner.OUTPUT_CONNECTOR_NAME, sink, None, dace.Memlet.from_array(OUTPUT_CONNECTOR_NAME, out))
+    return nsdfg
+
+
+def merge_sort_sdfg(node: "Sort", state: dace.SDFGState, parallel: bool) -> dace.SDFG:
+    """One ``dace::sort`` call per row."""
+
+    def code(keys, out, n, in_stride, out_stride, one_row):
+        ctype = keys.dtype.ctype
+        floats = keys.dtype in dtypes.FLOAT_TYPES
+        less = "return a < b || (std::isnan(b) && !std::isnan(a));" if floats else "return a < b;"
+        threads = f"::dace::sort::row_threads({n})" if parallel and one_row else "1"
+        function = "argsort_row" if node.argsort else "sort_row"
+        return (
+            f"::dace::sort::{function}({row_sort.ROW_IN}, {in_stride}, {row_sort.ROW_OUT}, {out_stride}, {n}, "
+            f"[](const {ctype}& a, const {ctype}& b) {{ {less} }}, {threads});"
         )
-    want = dtypes.int64 if node.argsort else keys.dtype
-    if out.dtype != want:
-        raise ValueError(f"Sort {node.label}: output dtype {out.dtype}, expected {want}")
-    return keys, out
+
+    return row_sort.row_sdfg(node, state, code, "#include <cmath>\n", parallel)
 
 
-def row_code(dtype: dtypes.typeclass, n: str, in_stride: str, out_stride: str, argsort: bool) -> str:
-    """C++ that stably sorts the row ``__keys[0:n:in_stride]`` into ``__row_out[0:n:out_stride]``."""
-    ctype = dtype.ctype
-    if dtype in dtypes.FLOAT_TYPES:
-        less = "return a < b || (std::isnan(b) && !std::isnan(a));"
-    else:
-        less = "return a < b;"
-    head = f"const long long __sort_n = {n};\nauto __less = [](const {ctype}& a, const {ctype}& b) {{ {less} }};\n"
-    if argsort:
-        return head + (
-            "std::vector<long long> __order(__sort_n);\n"
-            "std::iota(__order.begin(), __order.end(), 0LL);\n"
-            "std::stable_sort(__order.begin(), __order.end(), [&](long long __sort_a, long long __sort_b) {\n"
-            f"    return __less({ROW_IN}[__sort_a * ({in_stride})], {ROW_IN}[__sort_b * ({in_stride})]);\n"
-            "});\n"
-            f"for (long long __sort_k = 0; __sort_k < __sort_n; ++__sort_k) {ROW_OUT}[__sort_k * ({out_stride})] = __order[__sort_k];"
-        )
-    return head + (
-        f"std::vector<{ctype}> __row(__sort_n);\n"
-        f"for (long long __sort_k = 0; __sort_k < __sort_n; ++__sort_k) __row[__sort_k] = {ROW_IN}[__sort_k * ({in_stride})];\n"
-        "std::stable_sort(__row.begin(), __row.end(), __less);\n"
-        f"for (long long __sort_k = 0; __sort_k < __sort_n; ++__sort_k) {ROW_OUT}[__sort_k * ({out_stride})] = __row[__sort_k];"
-    )
+def is_integer(node: "Sort", state: dace.SDFGState) -> bool:
+    return row_sort.operands(node, state)[0].dtype in row_sort.INTEGER_KEYS
 
 
 @library.expansion
-class ExpandCPU(ExpandTransformation):
-    """A map over every axis but ``axis``; each iteration ``std::stable_sort``\\ s one row."""
+class ExpandCPU(SortExpansion):
+    """Rows in parallel; a single long row on all threads."""
+
+    environments = [environments.DaceSort]
+
+    @classmethod
+    def expansion(cls, node: "Sort", state: dace.SDFGState, sdfg: dace.SDFG) -> dace.SDFG:
+        cls.require_supported(node, state, sdfg)
+        if is_integer(node, state):
+            return integer_sort_sdfg(node, state, "CPU")
+        return merge_sort_sdfg(node, state, parallel=True)
+
+
+@library.expansion
+class ExpandSequential(SortExpansion):
+    """The CPU lowering on one core, for a node a parallel region encloses."""
+
+    environments = [environments.DaceSort]
+
+    @classmethod
+    def expansion(cls, node: "Sort", state: dace.SDFGState, sdfg: dace.SDFG) -> dace.SDFG:
+        cls.require_supported(node, state, sdfg)
+        if is_integer(node, state):
+            return integer_sort_sdfg(node, state, "sequential")
+        return merge_sort_sdfg(node, state, parallel=False)
+
+
+@library.expansion
+class ExpandPure(SortExpansion):
+    """The C++ standard library alone, for a standalone rendering."""
 
     environments = []
 
-    @staticmethod
-    def expansion(node: "Sort", state: dace.SDFGState, sdfg: dace.SDFG) -> dace.SDFG:
-        keys, out = operand_descriptors(node, state, sdfg)
-        nsdfg = dace.SDFG(f"{node.label}_sdfg")
-        for name, desc in ((INPUT_CONNECTOR_NAME, keys), (OUTPUT_CONNECTOR_NAME, out)):
-            inner = desc.clone()
-            inner.transient = False
-            nsdfg.add_datadesc(name, inner)
-        body = nsdfg.add_state(f"{node.label}_rows")
-        params = free_parameters([f"__s{d}" for d in range(len(keys.shape))], nsdfg.arrays.values())
-        rows = {params[d]: f"0:{sym2cpp(extent)}" for d, extent in enumerate(keys.shape) if d != node.axis}
-        n = keys.shape[node.axis]
-        row = ", ".join(f"0:{n}" if d == node.axis else params[d] for d in range(len(keys.shape)))
-        code = row_code(
-            keys.dtype, sym2cpp(n), sym2cpp(keys.strides[node.axis]), sym2cpp(out.strides[node.axis]), node.argsort
-        )
-        if rows:
-            tasklet, _, _ = body.add_mapped_tasklet(
-                f"{node.label}_row",
-                rows,
-                {ROW_IN: dace.Memlet(f"{INPUT_CONNECTOR_NAME}[{row}]")},
-                code,
-                {ROW_OUT: dace.Memlet(f"{OUTPUT_CONNECTOR_NAME}[{row}]")},
-                language=dtypes.Language.CPP,
-                external_edges=True,
-            )
-        else:
-            # A 1-D input is one row: no map around it
-            tasklet = body.add_tasklet(node.label, {ROW_IN}, {ROW_OUT}, code, language=dtypes.Language.CPP)
-            body.add_edge(
-                body.add_read(INPUT_CONNECTOR_NAME),
-                None,
-                tasklet,
-                ROW_IN,
-                dace.Memlet(f"{INPUT_CONNECTOR_NAME}[{row}]"),
-            )
-            body.add_edge(
-                tasklet,
-                ROW_OUT,
-                body.add_write(OUTPUT_CONNECTOR_NAME),
-                None,
-                dace.Memlet(f"{OUTPUT_CONNECTOR_NAME}[{row}]"),
-            )
-        tasklet.code_global = dace.properties.CodeBlock(ROW_HEADERS, dtypes.Language.CPP)
-        return nsdfg
+    @classmethod
+    def expansion(cls, node: "Sort", state: dace.SDFGState, sdfg: dace.SDFG) -> dace.SDFG:
+        cls.require_supported(node, state, sdfg)
+        return standalone_sdfg(node, state)
+
+
+@library.expansion
+class ExpandCUDA(ExpandTransformation):
+    """One CUB (hipCUB) sort of all rows of an array in device memory."""
+
+    environments = [environments.SortScratch]
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg) -> str | None:
+        return row_sort.device_refusal(node, state)
+
+    @classmethod
+    def expansion(cls, node: "Sort", state: dace.SDFGState, sdfg: dace.SDFG) -> dace.SDFG:
+        cls.require_supported(node, state, sdfg)
+        if is_integer(node, state):
+            return integer_sort_sdfg(node, state, "CUDA")
+        return row_sort.device_sdfg(node, state)
 
 
 @library.node
 class Sort(nodes.LibraryNode):
     """Sort (or argsort) ``_keys_in`` along ``axis`` into ``_out``, stably, NaN last.
 
-    - ``_keys_in``: the keys, any arithmetic dtype, any rank.
+    - ``_keys_in``: the keys, any real dtype, any rank.
     - ``_out``: same shape; the keys' dtype, or ``int64`` positions along ``axis`` when ``argsort``.
 
-    Implementations: ``'CPU'`` (rows in parallel, ``std::stable_sort`` per row) and ``'sequential'`` (the same, one
-    core, for a node a parallel region encloses).
+    Implementations: ``'CPU'``, ``'sequential'``, ``'pure'`` (C++ standard library only) and ``'CUDA'``.
     """
 
-    implementations = {"CPU": ExpandCPU, "sequential": single_core_expansion(ExpandCPU)}
+    INPUT_CONNECTOR_NAME = INPUT_CONNECTOR_NAME
+    OUTPUT_CONNECTOR_NAME = OUTPUT_CONNECTOR_NAME
+
+    implementations = {"CPU": ExpandCPU, "sequential": ExpandSequential, "pure": ExpandPure, "CUDA": ExpandCUDA}
     default_implementation = "CPU"
 
     axis = properties.Property(dtype=int, default=0, desc="The axis sorted along (nonnegative)")
@@ -143,4 +139,4 @@ class Sort(nodes.LibraryNode):
         self.argsort = argsort
 
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState):
-        operand_descriptors(self, state, sdfg)
+        row_sort.operands(self, state)

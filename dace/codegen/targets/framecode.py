@@ -678,15 +678,13 @@ DACE_EXPORTED int __dace_exit_{sdfg.name}({mangle_dace_state_struct_name(sdfg)} 
         # itself. One with initialization code, a state field or a link dependency is a different
         # thing: it needs a handshake or a library that a single self-contained unit does not have.
         for env in self.environments:
-            # An environment CPF supplies for itself is not a hole in the rendering: see
-            # :data:`~dace.cpf_lowering.DEVICE_PROVIDED_ENVIRONMENTS` for what each one is and what
-            # replaces it.
-            if env.__name__ in cpf_lowering.PROVIDED_ENVIRONMENTS:
-                continue
             # A vendor library is called through its own headers and linked by the caller
             # (:data:`~dace.cpf_lowering.VENDOR_LIBRARIES`); what its DaCe environment would set up, the unit defines.
             if env.__name__ in cpf_lowering.VENDOR_LIBRARIES:
                 continue
+            # An environment CPF supplies for itself is not a hole in the rendering: see
+            # :data:`~dace.cpf_lowering.DEVICE_PROVIDED_ENVIRONMENTS` for what each one is and what
+            # replaces it.
             if cpf_lowering.device() and env.__name__ in cpf_lowering.DEVICE_PROVIDED_ENVIRONMENTS:
                 continue
             needs = [

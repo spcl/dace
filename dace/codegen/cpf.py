@@ -164,7 +164,7 @@ LIBRARY_NODE_DESCRIPTIONS: dict[str, str] = {
     "Getrs": "LAPACK getrs: solve A @ X = B from an LU factorization",
     "IFFT": "inverse discrete Fourier transform",
     "Iamax": "BLAS iamax: index of the largest absolute value in a vector",
-    "IntegerSort": "integer sort: counting/radix sort of an integer key array",
+    "IntegerSort": "integer sort: stable ascending sort (or argsort) of every row of integer keys along an axis",
     "Inv": "matrix inverse",
     "Irecv": "MPI_Irecv: non-blocking receive",
     "Isend": "MPI_Isend: non-blocking send",
@@ -251,7 +251,6 @@ RENDERABLE_BY_NODE: dict[str, tuple[str, ...]] = {
     "CopyLibraryNode": ("Auto",),
     "FillLibraryNode": ("Auto",),
     "FindFirst": ("CPU",),
-    "IntegerSort": ("isocpp",),
     "Reduce": ("CPU",),
     "Scan": ("CPU",),
     "ScatterConflictCheck": ("CPU",),
@@ -273,6 +272,7 @@ RENDERABLE_BY_NODE_DEVICE: dict[str, tuple[str, ...]] = {
     "Reduce": ("pure",),
     "Scan": ("CUDA",),
     "IntegerSort": ("CUDA",),
+    "Sort": ("CUDA",),
     "ScatterConflictCheck": ("CUDA",),
     "StateScan": ("CUDA",),
     "TensorDot": ("TTGT",),
@@ -2358,10 +2358,7 @@ def link_libraries(frame: CodeObject, dialect: cpf_lowering.Dialect, code: str) 
         env = get_environment(name)
         if env.__name__ in cpf_lowering.VENDOR_LIBRARIES:
             continue
-        provided = cpf_lowering.PROVIDED_ENVIRONMENTS
-        if dialect in cpf_lowering.DEVICE_DIALECTS:
-            provided = provided | cpf_lowering.DEVICE_PROVIDED_ENVIRONMENTS
-        if env.__name__ not in provided:
+        if dialect not in cpf_lowering.DEVICE_DIALECTS or env.__name__ not in cpf_lowering.DEVICE_PROVIDED_ENVIRONMENTS:
             libraries += env.cmake_libraries
     return tuple(libraries)
 

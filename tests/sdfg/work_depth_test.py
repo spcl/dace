@@ -13,7 +13,7 @@ import dace
 from dace import symbolic
 from dace.frontend.python.parser import DaceProgram
 from dace.libraries.linalg import TensorTranspose
-from dace.libraries.sort import IntegerSort, ScatterConflictCheck
+from dace.libraries.sort import IntegerSort, ScatterConflictCheck, Sort
 from dace.libraries.standard import ArgMax, CountLibraryNode, CShift, FindFirst, Norm2, Scan, ScanOp
 from dace.libraries.standard.nodes.find_first import INDEX_NAME as FIND_FIRST_INDEX
 from dace.libraries.standard.nodes.state_scan import StateScan, StateScanKind
@@ -628,6 +628,20 @@ library_node_cases = {
         {"_keys_out": "keys_out[0:N]"},
         8 * N,
         8 * log2N,
+    ),
+    "sort_of_integers": (
+        lambda: Sort("sort"),
+        {"_keys_in": "keys[0:N]"},
+        {"_out": "keys_out[0:N]"},
+        8 * N,
+        8 * log2N,
+    ),
+    "sort_of_floats": (
+        lambda: Sort("sort"),
+        {"_keys_in": "x[0:N]"},
+        {"_out": "y[0:N]"},
+        N * log2N,
+        log2N**2,
     ),
     "scatter_conflict_check": (
         lambda: ScatterConflictCheck("check"),

@@ -183,26 +183,21 @@ def scan_wrapper_code(exclusive: bool) -> str:
 
 
 def sort_wrapper_code() -> str:
-    """The ``__dace_sort_*`` unit the CUDA integer-sort expansion appends to the SDFG's global code."""
+    """The ``__dace_sort_*`` unit the CUDA integer-sort expansion appends to its SDFG's global code."""
     from dace import memlet as mm
-    from dace.libraries.sort.nodes.integer_sort import (
-        INPUT_CONNECTOR_NAME,
-        OUTPUT_CONNECTOR_NAME,
-        ExpandCUDA,
-        IntegerSort,
-    )
+    from dace.libraries.sort.nodes.integer_sort import ExpandCUDA, IntegerSort
 
     n = dace.symbol("N")
     sdfg = dace.SDFG("cub_sort_workspace")
-    sdfg.add_array("A", [n], dace.int32)
-    sdfg.add_array("B", [n], dace.int32)
+    sdfg.add_array("A", [n], dace.int32, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("B", [n], dace.int32, storage=dace.StorageType.GPU_Global)
     state = sdfg.add_state()
     srt = IntegerSort(name="sort")
     state.add_node(srt)
-    state.add_edge(state.add_read("A"), None, srt, INPUT_CONNECTOR_NAME, mm.Memlet("A[0:N]"))
-    state.add_edge(srt, OUTPUT_CONNECTOR_NAME, state.add_write("B"), None, mm.Memlet("B[0:N]"))
-    ExpandCUDA.expansion(srt, state, sdfg)
-    return next(code.code for code in sdfg.global_code.values() if "_ks_needed" in code.code)
+    state.add_edge(state.add_read("A"), None, srt, srt.INPUT_CONNECTOR_NAME, mm.Memlet("A[0:N]"))
+    state.add_edge(srt, srt.OUTPUT_CONNECTOR_NAME, state.add_write("B"), None, mm.Memlet("B[0:N]"))
+    expanded = ExpandCUDA.expansion(srt, state, sdfg)
+    return next(code.code for code in expanded.global_code.values() if "__scratch" in code.code)
 
 
 @pytest.mark.parametrize("exclusive", [True, False])
@@ -228,15 +223,15 @@ def test_the_scan_wrapper_refuses_a_null_workspace(exclusive):
 def test_the_sort_wrapper_refuses_a_null_workspace():
     """Same protocol again: CUB leaves the keys UNSORTED rather than reporting anything."""
     code = sort_wrapper_code()
-    assert re.search(r"gpuError_t _ks_status = ::gpucub::DeviceRadixSort::", code), (
+    assert re.search(r"gpuError_t __status = ::gpucub::DeviceRadixSort::", code), (
         f"the CUB size query is unchecked:\n{code}"
     )
-    assert re.search(r"if \(_ks_status != gpuSuccess\) return _ks_status;", code), (
+    assert re.search(r"if \(__status != gpuSuccess\) return __status;", code), (
         f"a failed size query is not propagated:\n{code}"
     )
-    assert re.search(r"get_scratch<::dace::cub::SortTag>\(_ks_needed, __ks_stream, &_ks_status\)", code), (
+    assert re.search(r"get_scratch<::dace::cub::SortTag>\(__bytes, __stream, &__status\)", code), (
         f"the scratch fetch does not ask for its allocation status:\n{code}"
     )
-    assert re.search(r"if \(_ks_scratch == nullptr\) return", code), (
+    assert re.search(r"if \(__scratch == nullptr\) return", code), (
         f"a null workspace is handed to CUB, which silently leaves the keys unsorted:\n{code}"
     )

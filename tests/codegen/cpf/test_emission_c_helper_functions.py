@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Every C helper family CPF renders is a function, and the rendered unit computes what numpy does.
 
 One program per family: the min/max and maths functions the printers name by type, the integer
@@ -115,7 +116,7 @@ def sort_sdfg() -> dace.SDFG:
     sdfg.add_array("ordered", [N], dace.int64)
     state = sdfg.add_state()
     node = IntegerSort("sort")
-    node.implementation = "isocpp"
+    node.implementation = "pure"
     state.add_node(node)
     state.add_edge(state.add_read("keys"), None, node, IntegerSort.INPUT_CONNECTOR_NAME, dace.Memlet("keys[0:N]"))
     state.add_edge(

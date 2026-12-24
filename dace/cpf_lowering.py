@@ -2638,7 +2638,6 @@ def rewrite_native_code(code: str, dialect: Dialect | None = None, site: NativeS
     """
     tables = tables_for(dialect)
     c_dialect = (dialect if dialect is not None else _active_dialect) is Dialect.STANDALONE_C
-    code = POLICY_SORT_CALL.sub("std::sort(", code)
     code = rewrite_ctypes(respell_reduce_entry_points(respell_scan_entry_points(respell_copy_impl(code))), dialect)
     code = native_class_lines(code)
 
@@ -5204,14 +5203,6 @@ def vendor_libraries(environments, code: str, dialect: Dialect | None = None) ->
         )
         if name not in foreign and (named.intersection(library.families) or (library.wrapper and wrapped))
     ]
-
-
-#: Environments every standalone rendering supplies itself; CPF drops the ParallelSTL policy.
-PROVIDED_ENVIRONMENTS: frozenset[str] = frozenset({"ParallelSTL"})
-
-#: ``std::sort`` under a ``std::execution`` policy, up to its first range argument. The policy is
-#: dropped: C++ calls the plain standard ``std::sort``, C the OpenMP mergesort :func:`c_sort` types.
-POLICY_SORT_CALL: "re.Pattern" = re.compile(r"(?:::)?std::sort\s*\(\s*(?:::)?std::execution::\w+\s*,\s*")
 
 
 def device_definitions(dialect: Dialect) -> dict[str, str]:

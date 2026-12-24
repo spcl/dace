@@ -184,6 +184,7 @@ def apply_cpu_library_parallelism(node: nodes.LibraryNode, state: SDFGState, sdf
     * ``Scan`` / ``ScatterConflictCheck``: ``CPU`` (OpenMP 5.0 ``reduction(inscan,..)`` +
       ``#pragma omp scan`` for the scan; an OpenMP tagged-write + verify for the conflict check) vs
       the serial ``pure`` form.
+    * ``Sort`` / ``IntegerSort``: ``CPU`` (rows, or one long row's blocks, over the team) vs ``sequential``.
     * ``Copy`` / ``Memset``: ``Auto`` at top level, whose own size gate routes a large contiguous
       transfer to the element map that DaCe parallelizes across threads. A nested node asks its OWN
       selector for a concrete expansion, because the contiguous-only single-call forms would raise.
@@ -193,9 +194,11 @@ def apply_cpu_library_parallelism(node: nodes.LibraryNode, state: SDFGState, sdf
     :param sdfg: The root SDFG.
     :returns: True if ``node`` is one of the governed types and its implementation was set.
     """
-    from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
+    from dace.libraries.sort.nodes import IntegerSort, ScatterConflictCheck, Sort
 
-    if not isinstance(node, (Reduce, ArgReduce, Scan, ScatterConflictCheck, CopyLibraryNode, FillLibraryNode)):
+    if not isinstance(
+        node, (Reduce, ArgReduce, Scan, ScatterConflictCheck, Sort, IntegerSort, CopyLibraryNode, FillLibraryNode)
+    ):
         return False
     # A node that opts out of the selection chose its own lowering: a masked tile copy is a ``CopyLibraryNode`` but is
     # lowered from the vectorizer's target ISA.
@@ -211,8 +214,8 @@ def apply_cpu_library_parallelism(node: nodes.LibraryNode, state: SDFGState, sdf
     sequential = libnode_is_sequential(node, state, sdfg) or not libnode_runs_multicore(node)
     if not sequential and not isinstance(node, (CopyLibraryNode, FillLibraryNode)):
         sequential = libnode_work_is_below_break_even(node, state)
-    if isinstance(node, (Reduce, ArgReduce, Scan, ScatterConflictCheck)):
-        # The single-core lowering, by name: the pure accumulate loop, pinned Sequential.
+    if isinstance(node, (Reduce, ArgReduce, Scan, ScatterConflictCheck, Sort, IntegerSort)):
+        # The single-core lowering, by name, pinned Sequential.
         node.implementation = "sequential" if sequential else ("CPU" if "CPU" in impls else node.implementation)
         # A reduction the chosen lowering refuses (a degenerate one, a struct element type) takes the pure maps
         if isinstance(node, Reduce) and impls[node.implementation].unsupported(node, state, state.sdfg) is not None:

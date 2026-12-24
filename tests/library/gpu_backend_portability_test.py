@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """What the ``CUDA``-keyed GPU library nodes declare has to follow the backend, not the key's name.
 
 The nodes that lower to device primitives -- ``Scan``, ``IntegerSort``, ``ArgReduce``, ``FindFirst``,
@@ -33,6 +34,7 @@ from dace.libraries.linalg.nodes.tensordot import TensorDot
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.libraries.sort.nodes.integer_sort import IntegerSort
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
+from dace.libraries.sort.nodes.sort import Sort
 from dace.libraries.standard.nodes.arg_reduce import ArgReduce
 from dace.libraries.standard.nodes.find_first import INDEX_NAME, OUTPUT_CONNECTOR_NAME, FindFirst
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
@@ -396,6 +398,20 @@ def integer_sort_sdfg() -> dace.SDFG:
     return sdfg
 
 
+def sort_sdfg() -> dace.SDFG:
+    """Rows of floats: the segmented sort over encoded keys."""
+    sdfg = dace.SDFG("portability_sort")
+    sdfg.add_array("k", [3, N], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("o", [3, N], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    node = Sort("sort", axis=1)
+    node.implementation = "CUDA"
+    state.add_node(node)
+    state.add_edge(state.add_read("k"), None, node, "_keys_in", dace.Memlet(f"k[0:3, 0:{N}]"))
+    state.add_edge(node, "_out", state.add_write("o"), None, dace.Memlet(f"o[0:3, 0:{N}]"))
+    return sdfg
+
+
 def find_first_sdfg() -> dace.SDFG:
     sym_n = dace.symbol("N")
     sdfg = dace.SDFG("portability_find_first")
@@ -459,6 +475,7 @@ DEVICE_PRIMITIVE_NODES = {
     "ArgReduce": arg_reduce_sdfg,
     "FindFirst": find_first_sdfg,
     "IntegerSort": integer_sort_sdfg,
+    "Sort": sort_sdfg,
     "Scan": scan_sdfg,
     "ScatterConflictCheck": scatter_conflict_sdfg,
     "Symmetrize": symmetrize_sdfg,

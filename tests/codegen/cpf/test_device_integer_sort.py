@@ -1,7 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A host-level ``IntegerSort`` over device memory sorts on the device, through CUB's radix sort.
 
-Without a device entry the node took its host ``isocpp`` lowering, a ``std::sort`` over the device pointer."""
+Without a device entry the node took a host lowering, a ``std::sort`` over the device pointer."""
 
 import ctypes
 import pathlib
@@ -12,7 +13,7 @@ import pytest
 
 import dace
 from dace.codegen.cpf import render
-from dace.libraries.sort.nodes.integer_sort import IntegerSort
+from dace.libraries.sort.nodes import IntegerSort, Sort
 from tests.codegen.cpf.conftest import entry_argtypes, require_gpu_backend
 from tests.codegen.cpf.test_emission_cuda import nvcc_library
 
@@ -57,7 +58,24 @@ def test_a_device_integer_sort_sorts_signed_keys_ascending(dtype: type):
     np.testing.assert_array_equal(cupy.asnumpy(device["keys"]), keys)
 
 
+@pytest.mark.parametrize("language", ["cuda", "hip"])
+def test_a_device_float_sort_of_rows_is_one_segmented_cub_sort(language: str):
+    sdfg = dace.SDFG(f"cpf_device_row_sort_{language}")
+    for array in ("keys", "out"):
+        sdfg.add_array(array, [3, dace.symbol("N")], dace.float64, storage=dace.dtypes.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    node = Sort("sort", axis=1)
+    state.add_node(node)
+    state.add_edge(state.add_read("keys"), None, node, "_keys_in", dace.Memlet("keys[0:3, 0:N]"))
+    state.add_edge(node, "_out", state.add_write("out"), None, dace.Memlet("out[0:3, 0:N]"))
+    rendering = render(sdfg, language=language)
+    assert "gpucub::DeviceSegmentedSort::StableSortPairs(" in rendering.device_code, rendering.device_code
+    assert "std::vector" not in rendering.device_code, rendering.device_code
+
+
 if __name__ == "__main__":
+    test_a_device_float_sort_of_rows_is_one_segmented_cub_sort("cuda")
+    test_a_device_float_sort_of_rows_is_one_segmented_cub_sort("hip")
     test_a_device_integer_sort_is_a_cub_radix_sort("cuda")
     test_a_device_integer_sort_is_a_cub_radix_sort("hip")
     test_a_device_integer_sort_sorts_signed_keys_ascending(np.int64)
