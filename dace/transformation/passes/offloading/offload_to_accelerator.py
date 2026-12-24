@@ -39,7 +39,7 @@ from dace.symbolic import as_expr
 from dace.symbolic_facts import is_small_extent
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, MapFission, TrivialMapElimination
-from dace.transformation.helpers import isolate_nested_sdfg, nest_sdfg_subgraph
+from dace.transformation.helpers import isolate_nested_sdfg, nest_sdfg_subgraph, nest_state_subgraph
 from dace.transformation.interstate.map_loop_interchange import isolate_map
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes import FuseMaps
@@ -1387,12 +1387,15 @@ class OffloadToAccelerator(ppl.Pass):
                 parts = [node for node in children if not isinstance(node, (nodes.MapExit, nodes.AccessNode))]
                 if not inner or len(parts) < 2:
                     continue
-                # Handing data between parts pays a launch each, so require two wide maps walked sequentially;
-                # a wide reduction feeding scalar work stays one block per row.
+                # Handing data between parts pays a launch each, so require two wide maps walked sequentially, or one
+                # that fills an array a later part reads: that array is in memory either way, and the split only moves
+                # its axis onto the threads. A wide reduction feeding scalar work stays one block per row.
                 linked = any(isinstance(node, nodes.AccessNode) for node in children) or any(
                     edge.data.wcr is not None for edge in state.in_edges(state.exit_node(entry))
                 )
-                if linked and self.wide_maps(state, entry, inner) < 2:
+                lone = linked and self.wide_maps(state, entry, inner) < 2
+                producers = self.array_producers(state, entry, inner) if lone else []
+                if lone and not producers:
                     continue
                 # A nested part walking a wide map cannot collapse and stays one kernel; later tiling may
                 # parallelize its rows.
@@ -1433,6 +1436,8 @@ class OffloadToAccelerator(ppl.Pass):
                 if not MapFission.can_be_applied_to(state.sdfg, map_entry=entry):
                     self.restore_ordering_tasklets(state, bypassed)
                     continue
+                if producers:
+                    self.nest_readers(state, entry, producers)
             parent, params = state.entry_node(entry), list(entry.map.params)
             if body is not None:
                 MapFission.apply_to(state.sdfg, map_entry=entry, nested_sdfg=body, expr_index=1, annotate=False)
@@ -1503,6 +1508,52 @@ class OffloadToAccelerator(ppl.Pass):
             and not all(is_small_extent(symbolic.pystr_to_symbolic(size), facts) for size in node.map.range.size())
             for node in inner
         )
+
+    def array_producers(
+        self, state: SDFGState, entry: nodes.MapEntry, inner: list[nodes.MapEntry]
+    ) -> list[nodes.MapEntry]:
+        """The wide maps of ``inner`` that write, without reducing, an array the rest of the kernel reads."""
+        return [
+            part
+            for part in inner
+            if self.wide_maps(state, entry, [part])
+            and any(
+                edge.data.wcr is None
+                and isinstance(edge.dst, nodes.AccessNode)
+                and isinstance(state.sdfg.arrays[edge.dst.data], data.Array)
+                and any(read.dst is not state.exit_node(entry) for read in state.out_edges(edge.dst))
+                for edge in state.out_edges(state.exit_node(part))
+            )
+        ]
+
+    @staticmethod
+    def nest_readers(state: SDFGState, entry: nodes.MapEntry, producers: list[nodes.MapEntry]) -> None:
+        """Nest what kernel ``entry`` does beside ``producers`` and what feeds them, so fission keeps it one part."""
+        before = set()
+        for part in producers:
+            before |= set(state.scope_subgraph(part).nodes())
+        pending = list(producers)
+        while pending:
+            for edge in state.in_edges(pending.pop()):
+                if edge.src is not entry and edge.src not in before:
+                    before.add(edge.src)
+                    pending.append(edge.src)
+        exit_ = state.exit_node(entry)
+        # What the producers fill and what leaves the kernel stays between the parts, outside the nest
+        rest = [
+            node
+            for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
+            if node not in before
+            and not (
+                isinstance(node, nodes.AccessNode)
+                and (
+                    any(edge.src in before for edge in state.in_edges(node))
+                    or all(edge.dst is exit_ for edge in state.out_edges(node))
+                )
+            )
+        ]
+        if sum(not isinstance(node, nodes.AccessNode) for node in rest) > 1:
+            nest_state_subgraph(state.sdfg, state, SubgraphView(state, rest))
 
     @staticmethod
     def bypass_ordering_tasklets(
