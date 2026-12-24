@@ -881,7 +881,9 @@ def index_filled_in_part(a: dace.float64[K, N], b: dace.float64[K, M], c: dace.i
 def two_columns_on_a_condition(a: dace.float64[N, K], b: dace.float64[N, K], kind: dace.int64):
     """The edge columns of fv3_xppm."""
     if kind < 3:
-        ia = np.array([1, N - 2])
+        ia = np.empty(2, dtype=np.int64)
+        ia[0] = 1
+        ia[1] = N - 2
         a[ia, :] = 2.0 * b[ia - 1, :] + b[ia, :]
 
 
@@ -906,7 +908,7 @@ def compiled_with_large_leftovers(sdfg: dace.SDFG, **arguments):
     return program, leftovers
 
 
-@pytest.mark.parametrize("program", [index_filled_on_a_condition, index_filled_in_part])
+@pytest.mark.parametrize("program", [index_filled_on_a_condition, index_filled_in_part], ids=["condition", "part"])
 def test_a_guard_reads_only_what_is_written_on_every_path_to_it(program):
     """The index array is filled under a condition, or in part. The guard read all of it on every path, and took the
     largest value the heap held as the size of its buffer."""
