@@ -8,6 +8,7 @@ peel-killed argument stores and covered writes are reported. WCR writes read the
 stay live; empty memlets are ordering edges; an unrepresentable difference stays live.
 """
 
+import itertools
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
@@ -355,6 +356,137 @@ def covers_every_element(
     return reads is not None and reads.covered_by(written.data, Range(box))
 
 
+def fixed_index(axis: tuple) -> symbolic.SymbolicType | None:
+    """The one index the range ``axis`` names, or ``None`` when it may name several."""
+    begin, end = symbolic.pystr_to_symbolic(axis[0]), symbolic.pystr_to_symbolic(axis[1])
+    return begin if symbolic.simplify(end - begin) == 0 else None
+
+
+@dataclass(slots=True)
+class BodyStores:
+    """What the stores of one iteration of a map write together: ``moving`` holds the one index all of them share on an
+    axis, ``corners`` their integer indices on the other axes (``lhs[0, 1, jk, jl]`` and ``lhs[1, 0, jk, jl]``)."""
+
+    moving: dict[int, symbolic.SymbolicType]
+    corners: set[tuple[int, ...]]
+
+    @staticmethod
+    def of(stores: list[Subset | None]) -> "BodyStores | None":
+        """The stores as such a set, or ``None`` when an axis has neither one shared index nor integers alone."""
+        if not stores or any(not isinstance(store, Range) for store in stores):
+            return None
+        rows = [[fixed_index(axis) for axis in store.ranges] for store in stores]
+        if any(index is None for row in rows for index in row):
+            return None
+        moving, fixed = {}, []
+        for axis, column in enumerate(zip(*rows)):
+            if all(index.is_Integer for index in column):
+                fixed.append([int(index) for index in column])
+            elif all(symbolic.simplify(index - column[0]) == 0 for index in column):
+                moving[axis] = column[0]
+            else:
+                return None
+        return BodyStores(moving, set(zip(*fixed)) if fixed else {()})
+
+    def cover(self, read: Subset | None, box: dict[int, tuple], facts: symbolic.Facts) -> bool:
+        """Whether every element of ``read`` is stored, where the shared indices run over ``box``."""
+        if not isinstance(read, Range):
+            return False
+        spans = []
+        for axis, (begin, end, step) in enumerate(read.ranges):
+            if axis in self.moving:
+                if not Range([box[axis]]).covers(Range([(begin, end, step)]), facts):
+                    return False
+                continue
+            low, high = symbolic.pystr_to_symbolic(begin), symbolic.pystr_to_symbolic(end)
+            if not (low.is_Integer and high.is_Integer) or int(high) - int(low) >= len(self.corners):
+                return False
+            spans.append(range(int(low), int(high) + 1))
+        return all(corner in self.corners for corner in itertools.product(*spans))
+
+
+def swept_by(entry: nodes.MapEntry, moving: dict[int, symbolic.SymbolicType]) -> dict[int, tuple] | None:
+    """The range each index of ``moving`` runs over in the map ``entry``, or ``None`` unless each is a parameter plus an
+    offset, no two the same one, and no parameter is left over (over an empty range nothing would be stored)."""
+    if any(not conn.startswith("IN_") for conn in entry.in_connectors):
+        return None
+    ranges = dict(zip(entry.map.params, entry.map.range.ranges))
+    box, used = {}, set()
+    for axis, index in moving.items():
+        params = [sym for sym in index.free_symbols if str(sym) in ranges]
+        if len(params) != 1 or str(params[0]) in used:
+            return None
+        offset = symbolic.simplify(index - params[0])
+        low, high, step = ranges[str(params[0])]
+        if step != 1 or any(str(sym) in ranges for sym in offset.free_symbols):
+            return None
+        used.add(str(params[0]))
+        box[axis] = (low + offset, high + offset, 1)
+    return box if len(used) == len(ranges) else None
+
+
+def values_taken(state: SDFGState, node: nodes.AccessNode, handed_on: nodes.Node | None = None) -> list[Subset | None]:
+    """The subsets of ``node``'s data that something takes from it or adds to; an edge to the map exit ``handed_on``
+    passes the stored values out and takes none."""
+    taken = [
+        edge.data.get_src_subset(edge, state)
+        for edge in state.out_edges(node)
+        if not edge.data.is_empty() and edge.dst is not handed_on
+    ]
+    return taken + [
+        edge.data.get_dst_subset(edge, state)
+        for edge in state.in_edges(node)
+        if not edge.data.is_empty() and (edge.data.wcr is not None or isinstance(edge.src, nodes.NestedSDFG))
+    ]
+
+
+def body_stores_every_read(state: SDFGState, zeroed: nodes.AccessNode, written: nodes.AccessNode) -> bool:
+    """Whether nothing reads the fill of ``zeroed`` because the map writing ``written`` stores, in several stores of its
+    body, every element that is read afterwards, in that body or after the map (the 25 elements of a 5 by 5 matrix per
+    grid point). :func:`covers_every_element` answers for a map with a single store."""
+    sdfg, name = state.sdfg, zeroed.data
+    writers = OrderedSet(edge.src for edge in state.in_edges(written) if not edge.data.is_empty())
+    if not sdfg.arrays[name].transient or len(writers) != 1 or not isinstance(writers[0], nodes.MapExit):
+        return False
+    exit_node = writers[0]
+    entry = state.entry_node(exit_node)
+    if state.entry_node(entry) is not None or reads_into_scope(state, entry, name):
+        return False
+    if name in loop_analysis.control_reads(sdfg) or any(
+        node.data == name for other in sdfg.states() if other is not state for node in other.data_nodes()
+    ):
+        return False
+    scope = set(state.scope_subgraph(entry).nodes())
+    accesses = [node for node in state.data_nodes() if node.data == name and node is not zeroed]
+    inside = [node for node in accesses if node in scope]
+    after = [node for node in accesses if node not in scope]
+    downstream = set(state.bfs_nodes(written))
+    if any(node is not written and node not in downstream for node in after):
+        return False
+    facts = sdfg.facts()
+    for first in inside:
+        edges = [edge for edge in state.in_edges(first) if not edge.data.is_empty()]
+        if state.entry_node(first) is not entry or any(
+            not isinstance(edge.src, nodes.Tasklet) or not analysis.stores_whole_subset(edge) for edge in edges
+        ):
+            continue
+        later = set(state.bfs_nodes(first))
+        stores = BodyStores.of([edge.data.get_dst_subset(edge, state) for edge in edges])
+        if stores is None or any(node is not first and node not in later for node in inside):
+            continue
+        box = swept_by(entry, stores.moving)
+        if box is None:
+            continue
+        here = {axis: (index, index, 1) for axis, index in stores.moving.items()}
+        in_body = [subset for node in inside for subset in values_taken(state, node, exit_node)]
+        behind = [subset for node in after for subset in values_taken(state, node)]
+        if all(stores.cover(read, here, facts) for read in in_body) and all(
+            stores.cover(read, box, facts) for read in behind
+        ):
+            return True
+    return False
+
+
 def copy_covers(
     state: SDFGState, edge: MultiConnectorEdge[Memlet], desc: data.Array, fixed: Fixed, reads: Reads | None = None
 ) -> bool:
@@ -417,6 +549,8 @@ def dead_fill(
     for written in others:
         if written not in reachable:
             continue
+        if body_stores_every_read(state, zeroed, written):
+            return zeroed, (-1, ())
         whole = covers_every_element(state, written, desc, reads=reads)
         left = (-1, ()) if whole else copy_leaves(state, written, desc)
         if left is None:
@@ -479,6 +613,9 @@ def dead_part_of_fill_map(
         for written in others:
             if written not in reachable:
                 continue
+            if body_stores_every_read(state, zeroed, written):
+                dead = (zeroed, (-1, ()))
+                break
             left = copy_leaves(state, written, desc)
             if left is None and covers_every_element(state, written, desc, reads=reads):
                 left = (-1, ())

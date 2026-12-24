@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Let a kernel that reduces data-dependent rows use the registers of a whole processor.
+"""Let a kernel that waits for many independent loads use the registers of a whole processor.
 
 ``__launch_bounds__`` tells the compiler the threads of a block and, second, how many blocks a processor must hold at
 least. Without the second number, the compiler saves registers to fit more blocks. A thread that reduces a row whose
@@ -9,12 +9,17 @@ loads. Its iterations are independent, so with enough registers the loads of sev
 gets a minimum of one block. A row that is a sequential loop gains nothing: each iteration waits for the one before.
 Neither does a kernel whose inner maps all have a fixed length.
 
+A thread that reads many values ahead of its arithmetic waits the same way (CloudSC's implicit solver reads 65 numbers per
+grid point). If the values it can load together need more registers than a thread has while two blocks share the
+processor, the compiler issues the loads in small groups, each waiting for memory. Such a kernel gets one block, too: on
+an RTX 3090 the solver then has the schedule that took 13.4 instead of 19.1 ms.
+
 For HIP the second number is the least warps per execution unit, whose default is one: nothing changes.
 """
 
 from typing import Any
 
-from dace import SDFG, dtypes
+from dace import SDFG, data, dtypes, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
@@ -33,8 +38,60 @@ def reduces_data_dependent_rows(state: SDFGState, kernel: nodes.MapEntry, data_b
     )
 
 
+#: The 32-bit registers of one processor (256 KiB on every NVIDIA architecture since Volta).
+REGISTERS_PER_PROCESSOR = 65536
+
+
+def registers_loaded_together(state: SDFGState, kernel: nodes.MapEntry) -> int:
+    """The 32-bit registers that hold what one thread of ``kernel`` can load before it computes: the distinct elements of
+    global arrays the kernel does not write that the tasklets of one scope read, for the scope that reads most. Loads of
+    two scopes are apart: a loop or a branch is between them."""
+    scope: list[tuple[nodes.Node, SDFGState]] = []
+    for node in state.scope_subgraph(kernel, include_entry=False, include_exit=False).nodes():
+        scope.append((node, state))
+        if isinstance(node, nodes.NestedSDFG):
+            scope += [
+                (inner, parent) for inner, parent in node.sdfg.all_nodes_recursive() if isinstance(inner, nodes.Node)
+            ]
+    written = {
+        (parent.sdfg, node.data)
+        for node, parent in scope
+        if isinstance(node, nodes.AccessNode) and parent.in_degree(node)
+    }
+    written |= {(state.sdfg, edge.data.data) for edge in state.out_edges(state.exit_node(kernel))}
+    loads: dict[tuple[SDFGState, nodes.Node | None], dict[tuple[str, str], int]] = {}
+    for node, parent in scope:
+        if not isinstance(node, nodes.Tasklet):
+            continue
+        for edge in parent.in_edges(node):
+            name = edge.data.data
+            if name is None or (parent.sdfg, name) in written:
+                continue
+            desc = parent.sdfg.arrays[name]
+            elements = edge.data.subset.num_elements()
+            if not isinstance(desc, data.Array) or desc.storage != dtypes.StorageType.GPU_Global:
+                continue
+            if edge.data.dynamic or symbolic.issymbolic(elements):
+                continue
+            words = int(elements) * -(-desc.dtype.bytes // 4)
+            loads.setdefault((parent, parent.entry_node(node)), {})[name, str(edge.data.subset)] = words
+    return max((sum(found.values()) for found in loads.values()), default=0)
+
+
+def fills_registers_with_loads(state: SDFGState, kernel: nodes.MapEntry) -> bool:
+    """Whether what a thread of ``kernel`` loads together does not fit the registers it has when two of its blocks share a
+    processor. A kernel without a block size of its own is not judged."""
+    if not kernel.map.gpu_block_size:
+        return False
+    threads = 1
+    for size in kernel.map.gpu_block_size:
+        threads *= int(size)
+    return registers_loaded_together(state, kernel) > REGISTERS_PER_PROCESSOR // (2 * threads)
+
+
 class DecideLaunchBounds(ppl.Pass):
-    """Ask for a minimum of one block per processor for the kernels that reduce data-dependent rows (module docstring)."""
+    """Ask for a minimum of one block per processor for the kernels that wait for many independent loads (module
+    docstring)."""
 
     CATEGORY: str = "Device Specialization"
 
@@ -58,7 +115,7 @@ class DecideLaunchBounds(ppl.Pass):
             owner = state.sdfg
             if id(owner) not in names:
                 names[id(owner)] = data_bound_names(owner)
-            if reduces_data_dependent_rows(state, node, names[id(owner)]):
+            if reduces_data_dependent_rows(state, node, names[id(owner)]) or fills_registers_with_loads(state, node):
                 node.map.gpu_min_warps_per_eu = 1
                 decided += 1
         return decided or None

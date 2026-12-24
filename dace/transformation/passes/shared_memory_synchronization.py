@@ -278,6 +278,12 @@ def reads_after_nested_sdfg(sdfg: SDFG, published: set[str]) -> bool:
     outer = {
         edge.data.data for edge in state.out_edges(node) if edge.src_conn in published and not edge.data.is_empty()
     }
+    return read_later_in_kernel(state, node, outer)
+
+
+def read_later_in_kernel(state: SDFGState, node: Node, arrays: set[str]) -> bool:
+    """Whether work after ``node`` in its kernel, in ``state``, reads one of ``arrays``. The walk stops at the exit of the
+    kernel: what follows runs in another launch, after every lane."""
     seen: OrderedSet[Node] = OrderedSet()
     frontier = [edge.dst for edge in state.out_edges(node)]
     while frontier:
@@ -287,7 +293,7 @@ def reads_after_nested_sdfg(sdfg: SDFG, published: set[str]) -> bool:
         seen.add(current)
         if isinstance(current, MapExit) and current.map.schedule == dtypes.ScheduleType.GPU_Device:
             continue
-        if reads_arrays(current, state, outer):
+        if reads_arrays(current, state, arrays):
             return True
         frontier.extend(edge.dst for edge in state.out_edges(current))
     return False
@@ -336,7 +342,7 @@ def publishes_to_later_work(state: SDFGState, entry: MapEntry, exit_node: MapExi
         or control_flow_reads_arrays(sdfg, published)
     ):
         return True
-    return any(reads_arrays(edge.dst, state, published) for edge in state.dfs_edges(exit_node))
+    return read_later_in_kernel(state, exit_node, published)
 
 
 def nested_in_threadblock_map(state: SDFGState, map_entry: MapEntry) -> bool:
