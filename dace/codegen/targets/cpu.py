@@ -51,7 +51,12 @@ def register_array_on_stack(sdfg: SDFG, nodedesc: data.Data, arrsize, lifetime, 
             force
             and not declared
             and lifetime
-            in (dtypes.AllocationLifetime.Scope, dtypes.AllocationLifetime.State, dtypes.AllocationLifetime.SDFG)
+            in (
+                dtypes.AllocationLifetime.Scope,
+                dtypes.AllocationLifetime.State,
+                dtypes.AllocationLifetime.Region,
+                dtypes.AllocationLifetime.SDFG,
+            )
         )
     if force or isinstance(nodedesc.dtype, dtypes.opaque):
         return True
@@ -1493,7 +1498,8 @@ class CPUCodeGen(TargetCodeGenerator):
             and not isinstance(desc, data.View)
             and any(str(s) not in self._frame.symbols_and_constants(sdfg) for s in self._frame.free_symbols(desc))
         )
-        if (dependent_shape or isinstance(desc, data.View)) and self._dispatcher.declared_arrays.has(ptr):
+        declared_separately = dependent_shape or desc.lifetime == dtypes.AllocationLifetime.Region
+        if (declared_separately or isinstance(desc, data.View)) and self._dispatcher.declared_arrays.has(ptr):
             return self._dispatcher.declared_arrays.get(ptr)
         return self._dispatcher.defined_vars.get(ptr, is_global=is_global)
 

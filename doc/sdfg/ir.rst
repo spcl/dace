@@ -212,7 +212,14 @@ is used, which specifies that the access nodes dictate the allocation lifetime -
 the access nodes with the container's name are used create the allocation lifetime. This means that if an access node
 only exists inside one map scope, the code generator would allocate an array inside it, and deallocate on scope end.
 However, if another access node with the same name is used somewhere else in the SDFG State, the allocation scope will
-become the whole state (or first/last executed state if in different states). There are other explicit options, such as
+become the whole state (or first/last executed state if in different states). The contents of newly allocated memory are
+undefined, so a container that is used in loops is allocated just before the outermost loop in which its size stays the
+same. For example, an array of size ``n`` is allocated in every iteration of a loop that assigns ``n``, but not in every
+iteration of further loops within it. This keeps values that one iteration writes and another reads. If a container does not carry a value between the executions of
+the only state that uses it, :class:`~dace.dtypes.AllocationLifetime.State` allocates it in every execution of the state,
+which may use less memory. :class:`~dace.dtypes.AllocationLifetime.Region` does the same for several states: it allocates
+the container in every execution of the innermost control flow region (e.g., a loop body) around them. Containers whose access nodes set ``setzero`` are allocated, and thus zeroed, where they are used.
+There are other explicit options, such as
 :class:`~dace.dtypes.AllocationLifetime.SDFG`, which fix the lifetime, or even lifetime that *outlives a single SDFG execution*:
 :class:`~dace.dtypes.AllocationLifetime.Persistent` (which can only be used on arrays with sizes that can be determined
 at call-time) triggers allocation in the initialization function upon loading the SDFG library. Multiple invocations

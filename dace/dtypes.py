@@ -175,6 +175,7 @@ class AllocationLifetime(Enum):
 
     Scope = auto()  #: Allocated/Deallocated on innermost scope start/end
     State = auto()  #: Allocated throughout the containing state
+    Region = auto()  #: Allocated throughout each execution of the innermost control flow region (e.g., loop body)
     SDFG = auto()  #: Allocated throughout the innermost SDFG (possibly nested)
     Global = auto()  #: Allocated throughout the entire program (outer SDFG)
     Persistent = auto()  #: Allocated throughout multiple invocations (init/exit)

@@ -888,7 +888,197 @@ def test_python_loop_counted_branch_transient():
         assert out[0] == expected
 
 
+def _loop_sdfg(
+    name: str, structured: bool, carried: bool, num_states: int = 1, size: str = "4", **descriptor
+) -> dace.SDFG:
+    """
+    Creates ``for t in range(3): A[t] = t + 1``, whose body uses the transient ``tmp``.
+
+    :param structured: If True, uses a loop region. Otherwise, uses a cycle of states.
+    :param carried: Whether the loop computes the result from the value of the previous iteration.
+    :param num_states: The number of states that use ``tmp`` (1 or 2).
+    :param size: The size of ``tmp``, which may use the symbol ``n`` that is set to zero before the loop.
+    """
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_symbol("t", dace.int64)
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_array("zero", [1], dace.int64)
+    sdfg.add_transient("tmp", [dace.symbolic.pystr_to_symbolic(size)], dace.float64, **descriptor)
+    init = sdfg.add_state("init", is_start_block=True)
+    enter = {"n": "zero[0]"} if "n" in size else {}
+
+    if structured:
+        loop = LoopRegion("loop", "t < 3", "t", "t = 0", "t = t + 1")
+        sdfg.add_node(loop)
+        sdfg.add_edge(init, loop, dace.InterstateEdge(assignments=enter))
+        first = loop.add_state("first", is_start_block=True)
+        last = loop.add_state_after(first) if num_states == 2 else first
+    else:
+        guard, first, end = sdfg.add_state("guard"), sdfg.add_state("first"), sdfg.add_state("end")
+        last = sdfg.add_state_after(first) if num_states == 2 else first
+        sdfg.add_edge(init, guard, dace.InterstateEdge(assignments={"t": "0", **enter}))
+        sdfg.add_edge(guard, first, dace.InterstateEdge("t < 3"))
+        sdfg.add_edge(guard, end, dace.InterstateEdge("t >= 3"))
+        sdfg.add_edge(last, guard, dace.InterstateEdge(assignments={"t": "t + 1"}))
+
+    if carried:
+        increment = first.add_tasklet("increment", {"inp"}, {"out"}, "out = (0 if t == 0 else inp) + 1")
+        first.add_edge(first.add_access("tmp"), None, increment, "inp", dace.Memlet("tmp[0]"))
+    else:
+        increment = first.add_tasklet("set", {}, {"out"}, "out = t + 1")
+    write = first.add_access("tmp")
+    first.add_edge(increment, "out", write, None, dace.Memlet("tmp[0]"))
+    use = last.add_tasklet("use", {"inp"}, {"out"}, "out = inp")
+    last.add_edge(write if last is first else last.add_access("tmp"), None, use, "inp", dace.Memlet("tmp[0]"))
+    last.add_edge(use, "out", last.add_access("A"), None, dace.Memlet("A[t]"))
+    return sdfg
+
+
+def _allocates_in_loop(sdfg: dace.SDFG) -> bool:
+    code = sdfg.generate_code()[0].clean_code
+    allocation = re.search(r"tmp\s*=\s*(dace::aligned_new_array|new)", code)
+    return allocation.start() > re.search(r"for \(t = 0", code).start()
+
+
+@pytest.mark.parametrize("size", ("4", "n + 4"))
+@pytest.mark.parametrize("num_states", (1, 2))
+@pytest.mark.parametrize("structured", (False, True))
+def test_loop_carries_transient(structured, num_states, size):
+    """The next iteration reads the contents, so the container must be allocated once, after its size is known."""
+    name = f"loop_carries_{structured:d}_{num_states}_{len(size)}"
+    sdfg = _loop_sdfg(name, structured, carried=True, num_states=num_states, size=size)
+    assert not _allocates_in_loop(sdfg)
+    result = np.zeros(4)
+    sdfg(A=result, zero=np.zeros(1, np.int64))
+    assert result.tolist() == [1, 2, 3, 0]
+
+
+@pytest.mark.parametrize("size", ("4", "n + 4"))
+@pytest.mark.parametrize("num_states", (1, 2))
+@pytest.mark.parametrize("structured", (False, True))
+def test_region_lifetime_allocates_in_loop(structured, num_states, size):
+    name = f"loop_region_lifetime_{structured:d}_{num_states}_{len(size)}"
+    lifetime = dace.AllocationLifetime.Region
+    sdfg = _loop_sdfg(name, structured, carried=False, num_states=num_states, size=size, lifetime=lifetime)
+    assert _allocates_in_loop(sdfg)
+    result = np.zeros(4)
+    sdfg(A=result, zero=np.zeros(1, np.int64))
+    assert result.tolist() == [1, 2, 3, 0]
+
+
+def test_state_lifetime_allocates_in_loop():
+    sdfg = _loop_sdfg("loop_state_lifetime", True, carried=False, lifetime=dace.AllocationLifetime.State)
+    assert _allocates_in_loop(sdfg)
+
+
+def test_zeroed_transient_is_allocated_in_loop():
+    """Zeroing happens on allocation, so moving the allocation would change the contents."""
+    sdfg = _loop_sdfg("loop_zeroed", True, carried=False)
+    for state in sdfg.states():
+        for node in state.data_nodes():
+            node.setzero = node.data == "tmp"
+    assert _allocates_in_loop(sdfg)
+
+
+def test_loop_changes_size_of_transient():
+    """An array of an inner loop is allocated in every iteration of the outer loop that defines its size."""
+
+    @dace.program
+    def program(A: dace.float64[8]):
+        for size in range(1, 9):
+            tmp = np.empty((size,), dtype=np.float64)
+            for t in range(3):
+                for i in range(size):
+                    if t == 0:
+                        tmp[i] = i
+                    tmp[i] = tmp[i] + 1
+                    A[i] = tmp[i]
+
+    result = np.zeros(8)
+    program(result)
+    assert np.allclose(result, np.arange(8) + 3)
+
+
+@pytest.mark.parametrize("size, loops", (("4", 0), ("n", 1), ("n + j", 2), ("n + j + k", 3)))
+def test_nested_loops(size, loops):
+    """
+    A container is allocated just before the outermost loop in which its size stays the same.
+
+    :param loops: The number of loops around the allocation.
+    """
+    sdfg = dace.SDFG(f"nested_loops_transient_{loops}")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("sizes", [3], dace.int64)
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_transient("tmp", [dace.symbolic.pystr_to_symbolic(size)], dace.float64)
+    parent = sdfg
+    for variable in ("i", "j", "k"):
+        if variable not in sdfg.symbols:  # Symbols in the size already exist
+            sdfg.add_symbol(variable, dace.int64)
+        loop = LoopRegion(
+            f"loop_{variable}", f"{variable} < 3", variable, f"{variable} = 0", f"{variable} = {variable} + 1"
+        )
+        if variable == "j":
+            before = parent.add_state("compute_size", is_start_block=True)
+            parent.add_node(loop)
+            parent.add_edge(before, loop, dace.InterstateEdge(assignments={"n": "sizes[i]"}))
+        else:
+            parent.add_node(loop, is_start_block=True)
+        parent = loop
+    state = parent.add_state("body", is_start_block=True)
+    write = state.add_tasklet("write", {}, {"out"}, "out = i + j + k")
+    access = state.add_access("tmp")
+    state.add_edge(write, "out", access, None, dace.Memlet("tmp[0]"))
+    read = state.add_tasklet("read", {"inp"}, {"out"}, "out = inp")
+    state.add_edge(access, None, read, "inp", dace.Memlet("tmp[0]"))
+    state.add_edge(read, "out", state.add_access("A"), None, dace.Memlet("A[0]"))
+
+    code = sdfg.generate_code()[0].clean_code
+    allocation = re.search(r"tmp\s*=\s*(dace::aligned_new_array|new)", code)
+    assert len(re.findall(r"for \([ijk] = 0", code[: allocation.start()])) == loops
+    result = np.zeros(1)
+    sdfg(A=result, sizes=np.array([4, 6, 5], np.int64))
+    assert result[0] == 6
+
+
+def test_unstructured_loop_warns():
+    """An array whose size is computed cannot be allocated before a loop that is not converted to a loop region."""
+    sdfg = dace.SDFG("unstructured_loop_transient")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("size", [1], dace.int64)
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_symbol("t", dace.int64)
+    sdfg.add_transient("tmp", [dace.symbolic.symbol("n")], dace.float64)
+    sdfg.add_symbol("other", dace.int64)
+    init = sdfg.add_state("init", is_start_block=True)
+    guard, first, end = sdfg.add_state("guard"), sdfg.add_state("first"), sdfg.add_state("end")
+    sdfg.add_edge(init, guard, dace.InterstateEdge(assignments={"t": "0", "other": "0", "n": "size[0]"}))
+    sdfg.add_edge(guard, first, dace.InterstateEdge("t < 3"))
+    sdfg.add_edge(guard, end, dace.InterstateEdge("t >= 3"))
+    sdfg.add_edge(first, guard, dace.InterstateEdge(assignments={"t": "t + 1", "other": "other + 1"}))
+    write = first.add_tasklet("write", {}, {"out"}, "out = t")
+    access = first.add_access("tmp")
+    first.add_edge(write, "out", access, None, dace.Memlet("tmp[0]"))
+    read = first.add_tasklet("read", {"inp"}, {"out"}, "out = inp")
+    first.add_edge(access, None, read, "inp", dace.Memlet("tmp[0]"))
+    first.add_edge(read, "out", first.add_access("A"), None, dace.Memlet("A[0]"))
+    with pytest.warns(UserWarning, match="allocated in every iteration"):
+        sdfg.generate_code()
+
+
 if __name__ == "__main__":
+    for is_structured in (False, True):
+        for states in (1, 2):
+            for array_size in ("4", "n + 4"):
+                test_loop_carries_transient(is_structured, states, array_size)
+                test_region_lifetime_allocates_in_loop(is_structured, states, array_size)
+    test_state_lifetime_allocates_in_loop()
+    test_zeroed_transient_is_allocated_in_loop()
+    test_loop_changes_size_of_transient()
+    for array_size, num_loops in (("4", 0), ("n", 1), ("n + j", 2), ("n + j + k", 3)):
+        test_nested_loops(array_size, num_loops)
+    test_unstructured_loop_warns()
     test_determine_alloc_scope()
     test_determine_alloc_state()
     test_determine_alloc_sdfg()

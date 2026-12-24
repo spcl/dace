@@ -3,6 +3,7 @@ import collections
 import copy
 import pathlib
 import re
+import warnings
 from typing import Any
 
 import networkx as nx
@@ -846,7 +847,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             # a kernel).
             alloc_scope: nodes.EntryNode | SDFGState | SDFG = None
             alloc_state: SDFGState = None
-            if name in shared_transients[sdfg.cfg_id] or top_lifetime is dtypes.AllocationLifetime.SDFG:
+            if top_lifetime is dtypes.AllocationLifetime.SDFG or (
+                name in shared_transients[sdfg.cfg_id] and top_lifetime is not dtypes.AllocationLifetime.Region
+            ):
                 # SDFG descriptors are allocated in the beginning of their SDFG
                 alloc_scope = sdfg
                 if first_state_instance is not None:
@@ -854,6 +857,12 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 # If unused, skip
                 if first_node_instance is None:
                     continue
+            elif top_lifetime == dtypes.AllocationLifetime.Region:
+                # Region memory is allocated between its first and last use in a control flow region (see below)
+                if first_node_instance is None:
+                    continue
+                alloc_scope = sdfg
+                alloc_state = first_state_instance
             elif top_lifetime == dtypes.AllocationLifetime.State:
                 # State memory is either allocated in the beginning of the
                 # containing state or the SDFG (if used in more than one state)
@@ -974,11 +983,49 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             if curscope is None:
                 curscope = top_sdfg
 
+            # Allocating in every iteration of a loop loses the values that the loop carries. Thus, allocate just before
+            # the outermost loop in which the size stays the same. This is also correct if the loop carries no values, as
+            # the contents of a new allocation are undefined. Containers with defined contents (zeroed
+            # memory, streams) and containers with an explicit ``State`` lifetime are allocated where they are used.
+            if (
+                top_lifetime in (dtypes.AllocationLifetime.Scope, dtypes.AllocationLifetime.SDFG)
+                and isinstance(desc, (data.Array, data.Scalar))
+                and not isinstance(desc, (data.View, data.Reference))
+                and first_state_instance is not None
+                and cursdfg is sdfg
+                and not isinstance(curscope, nodes.EntryNode)
+                and not any(node.setzero for _, node in access_instances[sdfg.cfg_id][name])
+                and self._can_allocate(sdfg, first_state_instance, desc, sdfg)
+            ):
+                changing_sizes = {str(s) for s in desc.free_symbols} - set(fsyms[sdfg.cfg_id])
+                states = dtypes.deduplicate([state for state, _ in access_instances[sdfg.cfg_id][name]])
+                if not changing_sizes:
+                    if any(in_cycle(state) for state in states):
+                        curscope = sdfg
+                else:
+                    loop = outermost_loop_of_allocation(states, changing_sizes)
+                    if loop is not None:
+                        self.to_allocate[sdfg].append((sdfg, None, nodes.AccessNode(name), True, False, False))
+                        self.to_allocate[loop].append(
+                            (sdfg, first_state_instance, first_node_instance, False, True, False)
+                        )
+                        self.to_allocate[loop].append(
+                            (sdfg, last_state_instance, last_node_instance, False, False, True)
+                        )
+                        self.where_allocated[(sdfg, name)] = sdfg
+                        continue
+                    if in_unstructured_loop(states, changing_sizes):
+                        warnings.warn(
+                            f'Container "{name}" is allocated in every iteration of a loop that has no loop region, as '
+                            "its size is only known after the SDFG starts. Values do not carry over between iterations."
+                        )
+
             # Check if Array/View is dependent on non-free SDFG symbols
             # NOTE: Tuple is (SDFG, State, Node, declare, allocate, deallocate)
             fsymbols = fsyms[sdfg.cfg_id]
-            if not isinstance(curscope, nodes.EntryNode) and utils.is_nonfree_sym_dependent(
-                first_node_instance, desc, first_state_instance, fsymbols
+            if not isinstance(curscope, nodes.EntryNode) and (
+                (top_lifetime is dtypes.AllocationLifetime.Region and curscope is sdfg and isinstance(desc, data.Array))
+                or utils.is_nonfree_sym_dependent(first_node_instance, desc, first_state_instance, fsymbols)
             ):
                 # Allocate in first State, deallocate in last State
                 if first_state_instance != last_state_instance:
@@ -998,7 +1045,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                     first_block, last_block = paired_allocation_blocks(
                         [state for state, _ in instances], dom_cache=dom_cache
                     )
-                    if first_block is first_state_instance:
+                    if first_block is first_state_instance and top_lifetime is not dtypes.AllocationLifetime.Region:
                         self.to_allocate[curscope].append(
                             (sdfg, first_state_instance, first_node_instance, True, False, False)
                         )
@@ -1349,6 +1396,95 @@ def allocation_block(state: SDFGState, desc: data.Data, access_states: set[SDFGS
             break
         block = successor
     return block
+
+
+def blocks_in_cycle(region: ControlFlowRegion, block: ControlFlowBlock) -> set[ControlFlowBlock]:
+    """The blocks of a region that share a cycle with one of its blocks, or an empty set if it is in no cycle."""
+    if isinstance(region, ConditionalBlock) or not any(True for _ in region.successors(block)):
+        return set()
+    descendants = nx.descendants(region.nx, block)
+    cycle = descendants & nx.ancestors(region.nx, block)
+    has_self_loop = any(successor is block for successor in region.successors(block))
+    return cycle | {block} if cycle or has_self_loop else set()
+
+
+def assigned_symbols(region: ControlFlowRegion) -> set[str]:
+    """The symbols that a region (or SDFG) assigns: on its edges, or as the variables of its loops."""
+    assigned = {symbol for edge in region.all_interstate_edges() for symbol in edge.data.assignments}
+    for block in (region, *region.all_control_flow_regions()):
+        if isinstance(block, LoopRegion) and block.loop_variable:
+            assigned.add(block.loop_variable)
+    return assigned
+
+
+def in_cycle(state: SDFGState) -> bool:
+    """Whether a state may run more than once in one execution of its SDFG: in a loop region, or in a cycle of blocks."""
+    block = state
+    while not isinstance(block, SDFG):
+        region = block.parent_graph
+        if isinstance(region, LoopRegion):
+            return True
+        if blocks_in_cycle(region, block):
+            return True
+        block = region
+    return False
+
+
+def in_unstructured_loop(states: list[SDFGState], sizes: set[str]) -> bool:
+    """
+    Whether a cycle of control flow blocks (i.e., not a loop region) contains all accesses of a container, and does not
+    change its size.
+
+    :param states: The states that access the container.
+    :param sizes: The symbols in the size of the container that are assigned in the SDFG.
+    """
+    block = states[0]
+    while not isinstance(block, SDFG):
+        region = block.parent_graph
+        cycle = blocks_in_cycle(region, block)
+        inside = {state for other in cycle for state in ([other] if isinstance(other, SDFGState) else other.states())}
+        if cycle and inside.issuperset(states):
+            assigned = {
+                symbol
+                for edge in region.edges()
+                if edge.src in cycle and edge.dst in cycle
+                for symbol in edge.data.assignments
+            }
+            for other in cycle:
+                if isinstance(other, AbstractControlFlowRegion):
+                    assigned |= assigned_symbols(other)
+            return not assigned & sizes
+        block = region
+    return False
+
+
+def outermost_loop_of_allocation(states: list[SDFGState], sizes: set[str]) -> LoopRegion | None:
+    """
+    Finds the outermost loop around all accesses of a container in which the size of the container stays the same. The
+    container can be allocated just before this loop, but not before the loops around it, which change the size.
+
+    :param states: The states that access the container.
+    :param sizes: The symbols in the size of the container that are assigned in the SDFG.
+    :return: The loop, or None if there is no such loop, or if a symbol has no value before the loop.
+    """
+    regions: list[list[ControlFlowRegion]] = []
+    for state in states:
+        around, region = [], state.parent_graph
+        while not isinstance(region, SDFG):
+            around.append(region)
+            region = region.parent_graph
+        regions.append(around)
+
+    result = None
+    for region in regions[0]:
+        if not isinstance(region, LoopRegion) or not all(any(region is r for r in around) for around in regions):
+            continue
+        if assigned_symbols(region) & sizes:
+            break
+        result = region
+    if result is None or not sizes <= assigned_symbols(result.sdfg):
+        return None
+    return result
 
 
 class DominatorTree:

@@ -453,6 +453,7 @@ def _find_allocations(
             in (
                 dtypes.AllocationLifetime.Scope,
                 dtypes.AllocationLifetime.State,
+                dtypes.AllocationLifetime.Region,
                 dtypes.AllocationLifetime.SDFG,
             )
         )
