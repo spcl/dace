@@ -1162,7 +1162,7 @@ def kernel_with_a_scaled_count(declare_positive: bool) -> dace.SDFG:
     sdfg.add_symbol("PPB", nest.sdfg.symbols["PPB"])
     if declare_positive:
         for declaring in (sdfg, nest.sdfg):
-            declaring.set_symbol_assumptions("PPB", frozenset({dace.symbolic.Predicate.POSITIVE}))
+            declaring.set_symbol_predicates("PPB", frozenset({dace.symbolic.Predicate.POSITIVE}))
     return sdfg
 
 

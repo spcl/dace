@@ -187,20 +187,62 @@ def bound_nested(node: nodes.NestedSDFG, conn: str) -> tuple[str, str, str]:
     for state in inner.states():
         for sink in [n for n in state.data_nodes() if n.data == conn]:
             bound_writes(state, sink, (lo, hi, updates))
-    # A value another state computed for the removed writes is dead there too
-    while True:
-        count = sum(len(state.nodes()) for state in inner.states())
-        for state in inner.states():
-            prune(state, scope_parents(state))
-        if sum(len(state.nodes()) for state in inner.states()) == count:
-            break
-    # An index the removed writes read stays assigned on an interstate edge
-    RemoveUnusedSymbols().apply_pass(inner, {})
-    if not any(n.data == conn for state in inner.states() for n in state.data_nodes()):
+    prune_sdfg(inner)
+    if conn in inner.arrays and conn not in used_data(inner):
         inner.remove_data(conn, validate=False)
     for bound in (lo, hi, updates):
         node.add_out_connector(bound)
     return lo, hi, updates
+
+
+def used_data(sdfg: SDFG) -> OrderedSet[str]:
+    """Data names referenced by any access node, interstate edge, or control-flow expression in ``sdfg``."""
+    return (
+        OrderedSet(n.data for st in sdfg.states() for n in st.data_nodes())
+        | OrderedSet(name for edge in sdfg.all_interstate_edges() for name in edge.data.read_symbols())
+        | OrderedSet(
+            str(name)
+            for block in sdfg.all_control_flow_blocks()
+            for code in block.get_meta_codeblocks()
+            for name in code.get_free_symbols()
+        )
+    )
+
+
+def prune_sdfg(sdfg: SDFG) -> None:
+    """Prune dead writes and code nodes across every state of ``sdfg`` until fixpoint, then drop unused symbols."""
+    # A value another state computed for the removed writes is dead there too
+    while True:
+        count = sum(len(state.nodes()) for state in sdfg.states())
+        for state in sdfg.states():
+            prune(state, scope_parents(state))
+        if sum(len(state.nodes()) for state in sdfg.states()) == count:
+            break
+    # An index the removed writes read stays assigned on an interstate edge
+    RemoveUnusedSymbols().apply_pass(sdfg, {})
+
+
+def drop_disconnected_outputs(state: SDFGState) -> None:
+    """For every surviving nested SDFG in ``state`` whose pruning dropped an output connector, turn that array into a
+    local transient inside the nested SDFG and prune any writes to it that are now dead."""
+    for node in list(state.nodes()):
+        if not isinstance(node, nodes.NestedSDFG):
+            continue
+        inner = node.sdfg
+        disconnected = [
+            name
+            for name, desc in inner.arrays.items()
+            if not desc.transient and name not in node.in_connectors and name not in node.out_connectors
+        ]
+        if not disconnected:
+            continue
+        for name in disconnected:
+            inner.arrays[name].transient = True
+        prune_sdfg(inner)
+        used = used_data(inner)
+        for name in disconnected:
+            if name in inner.arrays and name not in used:
+                inner.remove_data(name, validate=False)
 
 
 def scope_parents(state: SDFGState) -> dict[nodes.EntryNode, nodes.EntryNode]:
@@ -216,6 +258,7 @@ def prune(state: SDFGState, parents: dict[nodes.EntryNode, nodes.EntryNode]) -> 
     ``parents`` (:func:`scope_parents`) names it, through an empty edge."""
     while prune_once(state):
         pass
+    drop_disconnected_outputs(state)
 
     def depth(entry: nodes.EntryNode) -> int:
         return 1 + depth(parents[entry]) if entry in parents else 0

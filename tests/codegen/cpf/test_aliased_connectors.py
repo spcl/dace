@@ -150,8 +150,8 @@ def test_a_helper_reading_one_array_at_two_places_takes_it_once():
 def test_two_copies_of_one_column_that_canonicalization_folds_are_passed_once():
     aliased, result = rendered_once(scatter_twice, "cpf_scatter_twice")
     # The copies fold into reads of ``val`` after the last canonical cleanup: only the render's run merges them
-    # The body stands twice, folding into a thread's copy and with atomics, and both are merged
-    assert aliased == ["loop_body: val ['v0', 'v1']"] * 2
+    # Each thread owns whole rows of the outputs, so the body stands once, with plain updates
+    assert aliased == ["loop_body: val ['v0', 'v1']"]
     library = build_standalone(result.code, result.sdfg.name, language="c")
     rng = np.random.default_rng(8)
     sizes = {"N": 32, "M": 4, "L": 3, "K": 32}

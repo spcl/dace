@@ -810,6 +810,77 @@ def test_values_ordered_before_the_row_computation_leave_the_row_pre_pass():
     check_nest(sdfg, val, [(0, val), (1, val + 1.0)])
 
 
+def test_dead_transient_output_of_nested_sdfg_is_pruned_inside_nest():
+    """gromacs_nbnxm: an inner nested SDFG scatters into the target and also writes a local transient of the outer nest
+    that only another scatter into the target reads. Replacing the target writes with row bounds makes that transient
+    dead, so pruning drops its output connector from the inner nest; the inner nest must drop the disconnected array
+    instead of keeping a non-transient descriptor with no parent connector."""
+    leaf = dace.SDFG("leaf_pair")
+    leaf.add_array("v", [N], dace.float64)
+    leaf.add_array("fi", [2], dace.float64)
+    leaf_state = leaf.add_state("leaf_write", is_start_block=True)
+    leaf_task = leaf_state.add_tasklet("leaf_task", {"w"}, {"o0", "o1"}, "o0 = w\no1 = w * 2.0")
+    leaf_state.add_edge(leaf_state.add_access("v"), None, leaf_task, "w", dace.Memlet("v[i]"))
+    leaf_fi = leaf_state.add_access("fi")
+    leaf_state.add_edge(leaf_task, "o0", leaf_fi, None, dace.Memlet("fi[0]"))
+    leaf_state.add_edge(leaf_task, "o1", leaf_fi, None, dace.Memlet("fi[1]"))
+
+    inner = dace.SDFG("inner_loop")
+    inner.add_array("ix", [N], dace.int64)
+    inner.add_array("v", [N], dace.float64)
+    inner.add_array("acc", [M], dace.float64)
+    inner.add_array("fi", [2], dace.float64)
+    inner_head = inner.add_state("inner_head", is_start_block=True)
+    inner_state = inner.add_state("inner_step")
+    inner.add_edge(inner_head, inner_state, dace.InterstateEdge(assignments={"row": "ix[i]"}))
+    leaf_node = inner_state.add_nested_sdfg(leaf, {"v"}, {"fi"}, symbol_mapping={"N": "N", "i": "i"})
+    inner_state.add_edge(inner_state.add_access("v"), None, leaf_node, "v", dace.Memlet("v[0:N]"))
+    inner_state.add_edge(leaf_node, "fi", inner_state.add_access("fi"), None, dace.Memlet("fi[0:2]"))
+    inner_fold = inner_state.add_tasklet("inner_fold", {"w"}, {"o"}, "o = w")
+    inner_state.add_edge(inner_state.add_access("v"), None, inner_fold, "w", dace.Memlet("v[i]"))
+    inner_state.add_edge(
+        inner_fold,
+        "o",
+        inner_state.add_access("acc"),
+        None,
+        dace.Memlet("acc[row]", wcr="lambda x, y: x + y"),
+    )
+
+    body = dace.SDFG("outer_cluster")
+    body.add_array("ix", [N], dace.int64)
+    body.add_array("v", [N], dace.float64)
+    body.add_array("acc", [M], dace.float64)
+    body.add_transient("fi", [2], dace.float64)
+    head, write = body.add_state("head", is_start_block=True), body.add_state("write")
+    body.add_edge(head, write, dace.InterstateEdge(assignments={"a": "ix[i]"}))
+    inner_node = head.add_nested_sdfg(inner, {"ix", "v"}, {"acc", "fi"}, symbol_mapping={"N": "N", "M": "M", "i": "i"})
+    head.add_edge(head.add_access("ix"), None, inner_node, "ix", dace.Memlet("ix[0:N]"))
+    head.add_edge(head.add_access("v"), None, inner_node, "v", dace.Memlet("v[0:N]"))
+    head.add_edge(
+        inner_node,
+        "acc",
+        head.add_access("acc"),
+        None,
+        dace.Memlet("acc[0:M]", wcr="lambda x, y: x + y", dynamic=True),
+    )
+    head.add_edge(inner_node, "fi", head.add_access("fi"), None, dace.Memlet("fi[0:2]"))
+    use_fi = write.add_tasklet("use_fi", {"f0", "f1"}, {"o"}, "o = f0 + f1")
+    fi_read = write.add_access("fi")
+    write.add_edge(fi_read, None, use_fi, "f0", dace.Memlet("fi[0]"))
+    write.add_edge(fi_read, None, use_fi, "f1", dace.Memlet("fi[1]"))
+    write.add_edge(
+        use_fi,
+        "o",
+        write.add_access("acc"),
+        None,
+        dace.Memlet("acc[a + 1]", wcr="lambda x, y: x + y"),
+    )
+
+    sdfg = nest_over_particles("rp_dead_nested_output", body, {"val": ("v", [N])})
+    val = np.random.default_rng(1).random(NV)
+    check_nest(sdfg, val, [(0, val), (1, 3.0 * val)])
+
+
 if __name__ == "__main__":
     for p, m in [("sorted", MV), ("random", MV), ("reversed", MV), ("equal", MV), ("extremes", MV), ("random", 100003)]:
         test_float_sum_matches_add_at(p, m)
@@ -847,3 +918,4 @@ if __name__ == "__main__":
     test_two_ordered_folds_of_one_nest_are_both_bounded()
     test_a_scan_behind_the_folded_values_leaves_the_row_pre_pass()
     test_values_ordered_before_the_row_computation_leave_the_row_pre_pass()
+    test_dead_transient_output_of_nested_sdfg_is_pruned_inside_nest()

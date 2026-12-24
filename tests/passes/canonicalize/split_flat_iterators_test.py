@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A flat View of a C-contiguous N-D array read at a ``0:size`` iterator goes once the iterator is split."""
 
 import math
@@ -10,6 +11,7 @@ import dace
 from dace import Memlet
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.normalization.iteration_domains import NormalizeIterationDomains
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.remove_views import RemoveViews
 
 
@@ -177,6 +179,29 @@ def test_flat_view_partial_iterator_keeps_view():
     assert np.allclose(b[:-1], 2 * a.ravel()[:-1] + np.arange(14))
 
 
+P, Q, K = (dace.symbol(s) for s in "PQK")
+
+
+@dace.program
+def flat_gather(table: dace.float64[K], idx: dace.int64[P, Q], scale: dace.float64[P, Q], out: dace.float64[P, Q]):
+    flat = idx.reshape(P * Q)
+    picked = table[flat]
+    out[:] = picked.reshape(P, Q) * scale
+
+
+def test_a_gather_through_a_flat_index_view_fuses_with_its_reader():
+    """``table[idx.reshape(P * Q)]`` runs over ``0:P*Q`` and its reader over ``0:P, 0:Q``. Lowered to a loop
+    first, the gather's body is a nested SDFG reading the View, and the iterator never split."""
+    sdfg = flat_gather.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    maps = [n.map for n, owner in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    assert [len(m.params) for m in maps] == [2]
+    rng = np.random.default_rng(0)
+    table, idx, scale, out = rng.random(9), rng.integers(0, 9, (3, 5)), rng.random((3, 5)), np.zeros((3, 5))
+    sdfg(table=table, idx=idx, scale=scale, out=out, P=3, Q=5, K=9)
+    assert np.allclose(out, table[idx] * scale)
+
+
 if __name__ == "__main__":
     test_flat_view_iterator_split_removes_view("map", "PQ")
     test_flat_view_iterator_split_removes_view("loop", "PQ")
@@ -187,3 +212,4 @@ if __name__ == "__main__":
     test_flat_view_partial_iterator_keeps_view()
     test_a_view_flat_in_its_trailing_dimension_takes_its_array_shape("map")
     test_a_view_flat_in_its_trailing_dimension_takes_its_array_shape("loop")
+    test_a_gather_through_a_flat_index_view_fuses_with_its_reader()

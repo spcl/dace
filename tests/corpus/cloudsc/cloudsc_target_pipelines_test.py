@@ -58,6 +58,7 @@ import pytest
 import dace
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.sdfg import nodes
+from dace.sdfg.utils import specialize_scalars, specialize_symbols
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
@@ -116,13 +117,9 @@ def canonicalized(reference_file: str, target: str, out_path: str) -> str:
     sdfg = dace.SDFG.from_file(reference_file)
     # The loop transforms log every refused loop; keep the test output readable.
     with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
-        canonicalize(
-            sdfg,
-            validate=True,
-            validate_all=False,
-            target=target,
-            specialize_constants={**SPECIES_CONSTANTS, **CONFIG_FLAGS},
-        )
+        specialize_scalars(sdfg, CONFIG_FLAGS)
+        specialize_symbols(sdfg, SPECIES_CONSTANTS)
+        canonicalize(sdfg, validate=True, target=target)
     sdfg.validate()
     sdfg.save(out_path, compress=True)
     del sdfg

@@ -538,8 +538,9 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
 
         symbolic.safe_replace(repldict, lambda m: replace_datadesc_names(nsdfg, m), value_as_string=True)
 
-        # Make unique names for all control-flow blocks
-        for node in nsdfg.all_control_flow_blocks(recursive=True):
+        # Make unique names for all control-flow blocks that move. Those of an SDFG nested further keep theirs: two nests
+        # with equal bodies stay equal, and share one function
+        for node in nsdfg.all_control_flow_blocks():
             if node.label in node_names:
                 node_name = utils.find_new_name(node.label, node_names)
                 node.label = node_name
@@ -561,7 +562,14 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         for ise in nsdfg.edges():
             outer_state.parent_graph.add_edge(ise.src, ise.dst, ise.data)
         move_scopes(nsdfg, sdfg)
-        sdfg.symbol_repo.runtime_assumptions.update(nsdfg.symbol_repo.runtime_assumptions)
+        # The entry edge binds the mapped symbols: what is assumed of one is checked of the value it is mapped to
+        mapped = {
+            sym_replacements.get(name, name): symbolic.pystr_to_symbolic(value)
+            for name, value in non_identity_mapping.items()
+        }
+        sdfg.symbol_repo.runtime_assumptions.update(
+            relation.replaced(mapped) for relation in nsdfg.symbol_repo.runtime_assumptions
+        )
 
         #######################################################
         # Reconnect inlined SDFG

@@ -21,6 +21,7 @@ from dace.dtypes import DebugInfo
 if TYPE_CHECKING:
     import dace
     from dace.memlet import Memlet
+    from dace.properties import CodeBlock
     from dace.sdfg import SDFG
     from dace.sdfg import graph as gr
     from dace.sdfg.nodes import ConsumeEntry
@@ -457,6 +458,7 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] | None = None, **
             raise InvalidSDFGError("SDFGs are required to contain at least one state.", sdfg, None)
 
         validate_control_flow_region(sdfg, sdfg, initialized_transients, symbols, references, **context)
+        validate_condition_names(sdfg)
 
     except InvalidSDFGError as ex:
         # If the SDFG is invalid, save it
@@ -464,6 +466,32 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] | None = None, **
         sdfg.save(fpath, exception=ex, compress=True)
         ex.path = fpath
         raise
+
+
+def validate_condition_names(sdfg: "dace.sdfg.SDFG") -> None:
+    """Raises if a branch or loop condition of ``sdfg`` reads a name that nothing in ``sdfg`` defines: no container,
+    symbol, constant, loop variable or interstate assignment. Ignores ``__dace`` names."""
+    from dace.sdfg.state import ConditionalBlock, LoopRegion
+
+    conditions: list[tuple[str, CodeBlock]] = []
+    defined = sdfg.arrays.keys() | sdfg.symbols.keys() | sdfg.constants_prop.keys()
+    for region in sdfg.all_control_flow_regions():
+        if isinstance(region, ConditionalBlock):
+            conditions.extend((region.label, condition) for condition, _ in region.branches if condition is not None)
+        elif isinstance(region, LoopRegion):
+            conditions.append((region.label, region.loop_condition))
+            defined.add(region.loop_variable)
+    for edge in sdfg.all_interstate_edges():
+        defined.update(edge.data.assignments)
+    for label, condition in conditions:
+        undefined = sorted(n for n in condition.get_free_symbols(defined) if not n.startswith("__dace"))
+        if undefined:
+            raise InvalidSDFGError(
+                f'The condition "{condition.as_string}" of "{label}" reads {undefined}, '
+                "which nothing in the SDFG defines",
+                sdfg,
+                None,
+            )
 
 
 def is_host_array(sdfg: "dace.sdfg.SDFG", name: str) -> bool:

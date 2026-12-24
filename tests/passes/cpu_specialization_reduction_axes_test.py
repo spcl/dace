@@ -8,6 +8,7 @@ to ``a[i]`` over ``j``. Shared out by ``j``, every thread wrote every ``a[i]`` t
 """
 
 import numpy as np
+import pytest
 
 import dace
 from dace import dtypes, subsets, symbolic
@@ -387,9 +388,8 @@ def test_a_column_sum_beside_a_row_read_is_striped_along_the_columns():
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
     from dace.transformation.passes.finalize.finalize import finalize_for_target
 
-    # Without the semantic lifts: onehot.T @ X stays a matrix product
     sdfg = kmeans.to_sdfg(simplify=True)
-    canonicalize(sdfg, target="cpu", lift=False)
+    canonicalize(sdfg, target="cpu")
     finalize_for_target(sdfg, "cpu")
     folds = [
         (node, owner)
@@ -470,33 +470,42 @@ def test_only_an_element_per_iteration_counts_as_owned():
 
 # Reproducer: a fold into a row-major flattened ``out[(i * NH + j) * NH + k]`` kept its atomic in the stripes, as the
 # one dimension names three axes (QE vexx_k's ``arr66[i * nh^2 + j * nh + k] += ...``)
-def test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic():
+@pytest.mark.parametrize("contiguous", ["l", "k"])
+def test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic(contiguous):
+    """``a`` contiguous in the reduced ``l`` sums in a register per element, in ``k`` it is folded in stripes of ``k``."""
     na, nh, mb = (dace.symbol(name, dtype=dace.int64, positive=True) for name in ("NA", "NH", "MB"))
-    sdfg = dace.SDFG("cpu_reduction_axes_flattened")
-    sdfg.add_array("a", [na, nh, nh, mb], dace.float64)
+    sdfg = dace.SDFG(f"cpu_reduction_axes_flattened_{contiguous}")
+    sdfg.add_array("a", [na, nh, nh, mb] if contiguous == "l" else [na, nh, mb, nh], dace.float64)
     sdfg.add_array("b", [na, mb], dace.float64)
     sdfg.add_array("out", [na * nh * nh], dace.float64)
     sdfg.add_state().add_mapped_tasklet(
         "flat_fold",
         {"i": "0:NA", "j": "0:NH", "k": "0:NH", "l": "0:MB"},
-        {"x": dace.Memlet("a[i, j, k, l]"), "y": dace.Memlet("b[i, l]")},
+        {"x": dace.Memlet("a[i, j, k, l]" if contiguous == "l" else "a[i, j, l, k]"), "y": dace.Memlet("b[i, l]")},
         "o = x * y",
         {"o": dace.Memlet("out[(i * NH + j) * NH + k]", wcr="lambda p, q: p + q")},
         schedule=dtypes.ScheduleType.CPU_Multicore,
         external_edges=True,
     )
     assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
-    stripes = [
+    # The original layout: no stripes, since k strides through a. The top map over (i, j, k) owns its elements
+    top = "tile" if contiguous == "k" else "i"
+    owned = [
         edge
         for node, state in sdfg.all_nodes_recursive()
-        if isinstance(node, nodes.MapEntry) and node.map.params[0].startswith("tile")
-        for edge in state.scope_subgraph(node, include_entry=False, include_exit=False).edges()
+        if isinstance(node, nodes.MapEntry) and node.map.params[0].startswith(top) and state.entry_node(node) is None
+        for edge in (
+            state.scope_subgraph(node, include_entry=False, include_exit=False).edges()
+            if contiguous == "k"
+            else state.in_edges(state.exit_node(node)) + state.out_edges(state.exit_node(node))
+        )
         if edge.data.wcr is not None
     ]
-    assert stripes and all(edge.data.wcr_nonatomic for edge in stripes), "the striped fold has one writer per element"
+    assert bool(versions(sdfg)) is (contiguous == "k")
+    assert owned and all(edge.data.wcr_nonatomic for edge in owned), "the fold has one writer per element"
     rng = np.random.default_rng(20261201)
-    a, b, out = rng.random((3, 4, 4, 5)), rng.random((3, 5)), rng.random(48)
-    expected = out + np.einsum("ijkl,il->ijk", a, b).reshape(-1)
+    a, b, out = rng.random((3, 4, 4, 5) if contiguous == "l" else (3, 4, 5, 4)), rng.random((3, 5)), rng.random(48)
+    expected = out + np.einsum("ijkl,il->ijk" if contiguous == "l" else "ijlk,il->ijk", a, b).reshape(-1)
     sdfg(a=a, b=b, out=out, NA=3, NH=4, MB=5)
     np.testing.assert_allclose(out, expected, rtol=1e-12)
 
@@ -570,7 +579,8 @@ if __name__ == "__main__":
     test_only_an_element_per_iteration_counts_as_owned()
     test_stripes_beside_a_second_indexing_axis_collapse_with_it()
     test_the_stripe_count_includes_the_indexing_axes_collapsed_with_the_stripes()
-    test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic()
+    for contiguous_axis in ("l", "k"):
+        test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic(contiguous_axis)
     test_a_flattened_index_is_owned_only_when_the_strides_nest()
     test_a_map_of_few_iterations_hands_the_team_to_the_inner_map_that_owns_the_sums()
     test_a_tiled_bound_owns_its_element_by_its_exact_form()

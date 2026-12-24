@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """EliminateDeadStores (row case): rows of a transient nothing reads lose their fills, shrink out of maps and fills,
 and guard the stores a run-time index sends there."""
 
@@ -431,8 +432,8 @@ def clamped_hull_read() -> dace.SDFG:
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("c", [N], dace.float64)
     sdfg.add_array("sink", [N], dace.float64, transient=True)
-    sdfg.set_symbol_assumptions("N", frozenset({dace.symbolic.Predicate.POSITIVE}))
-    sdfg.set_symbol_assumptions("r", frozenset({dace.symbolic.Predicate.NONNEGATIVE}))
+    sdfg.set_symbol_predicates("N", frozenset({dace.symbolic.Predicate.POSITIVE}))
+    sdfg.set_symbol_predicates("r", frozenset({dace.symbolic.Predicate.NONNEGATIVE}))
     state = sdfg.add_state("fill", is_start_block=True)
     state.add_mapped_tasklet(
         "copy", {"i": "0:N"}, {"x": dace.Memlet("a[i]")}, "o = x", {"o": dace.Memlet("sink[i]")}, external_edges=True

@@ -32,6 +32,7 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
     SymbolResolver,
+    is_read,
     is_written,
 )
 from dace.symbolic import as_expr
@@ -296,7 +297,7 @@ class OffloadToAccelerator(ppl.Pass):
         """Whether ``state`` writes ``name`` upstream of ``entry``."""
         upstream = sdutil.find_upstream_nodes(node_to_start=entry, state=state, seen=set())
         return any(
-            isinstance(node, nodes.AccessNode) and node.data == name and state.in_degree(node) > 0 for node in upstream
+            isinstance(node, nodes.AccessNode) and node.data == name and is_written(state, node) for node in upstream
         )
 
     def lift_accumulating_copies(self, sdfg: SDFG) -> bool:
@@ -418,7 +419,7 @@ class OffloadToAccelerator(ppl.Pass):
         for nested in sdfg.all_sdfgs_recursive():
             for state in nested.states():
                 if any(
-                    node.data == name and (state.out_degree(node) > 0 or has_wcr_in_edge(state, node))
+                    node.data == name and (is_read(state, node) or has_wcr_in_edge(state, node))
                     for node in state.data_nodes()
                 ):
                     return True
@@ -514,7 +515,7 @@ class OffloadToAccelerator(ppl.Pass):
                     continue
                 kernel = enclosing_kernel(scopes, node)
                 kernels_per_data.setdefault(node.data, OrderedSet()).add(kernel)
-                if kernel is not None and state.in_degree(node) > 0:
+                if kernel is not None and is_written(state, node):
                     written_inside.add(node.data)
                 accumulations += [
                     (node.data, state.memlet_path(edge)[-1].dst) for edge in state.out_edges(node) if edge.data.wcr
@@ -1142,7 +1143,7 @@ class OffloadToAccelerator(ppl.Pass):
         for nested in sdfg.all_sdfgs_recursive():
             for state in nested.states():
                 for node in state.data_nodes():
-                    if node.data == name and state.out_degree(node) > 0 and not is_devicelevel_gpu(nested, state, node):
+                    if node.data == name and is_read(state, node) and not is_devicelevel_gpu(nested, state, node):
                         return True
             for edge in nested.all_interstate_edges():
                 if name in edge.data.used_arrays(nested.arrays):

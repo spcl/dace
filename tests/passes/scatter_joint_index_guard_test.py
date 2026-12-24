@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A scatter whose slot takes more than one index is guarded on the PAIR, not on each index.
 
 ``out[xi[j], yi[j]] = ...`` collides when two iterations pick the same element of ``out``. Asking
@@ -120,9 +121,22 @@ def test_an_unreadable_mask_declines_the_loop():
     assert loop_labels(sdfg) != []
 
 
+def drop_the_sequential_arm(sdfg):
+    """Empty the arm a found collision takes, so only the parallel arm writes."""
+    (dispatch,) = [
+        b
+        for b in sdfg.all_control_flow_blocks()
+        if isinstance(b, ConditionalBlock) and "_scatter_joint_key" in b.branches[0][0].as_string
+    ]
+    arm = dispatch.branches[0][1]
+    arm.remove_nodes_from(list(arm.nodes()))
+    arm.add_state("collision", is_start_block=True)
+
+
 def test_the_pair_scatter_parallelizes():
     sdfg = built(pair_scatter)
-    assert sgm.ScatterToGuardedMaps(emit_unparallelized_else_branch=False).apply_pass(sdfg, {}) == 1
+    assert sgm.ScatterToGuardedMaps().apply_pass(sdfg, {}) == 1
+    drop_the_sequential_arm(sdfg)
     assert loop_labels(sdfg) == []
     assert has_map(sdfg)
     sdfg.validate()
@@ -130,8 +144,8 @@ def test_the_pair_scatter_parallelizes():
 
 def test_repeated_coordinates_are_not_a_collision():
     """Every ``xi`` value recurs ``n`` times and every ``yi`` value ``m`` times; the pairs are a
-    permutation. A per-array guard aborts here, so reaching the assertion at all is the result --
-    the trap is ``std::abort()`` and would keep the test process with it."""
+    permutation. A per-array guard finds a collision here and takes the sequential arm, which is emptied: only the
+    parallel arm writes ``out``."""
     m, n = 8, 6
     xi, yi = grid_indices(m, n, seed=0)
     val = np.random.default_rng(1).integers(1, 100, size=m * n).astype(np.int64)
@@ -140,7 +154,8 @@ def test_repeated_coordinates_are_not_a_collision():
         ref[xi[j], yi[j]] = val[j]
 
     sdfg = built(pair_scatter)
-    sgm.ScatterToGuardedMaps(emit_unparallelized_else_branch=False).apply_pass(sdfg, {})
+    sgm.ScatterToGuardedMaps().apply_pass(sdfg, {})
+    drop_the_sequential_arm(sdfg)
     got = np.zeros((m, n), dtype=np.int64)
     sdfg(out=got, xi=xi, yi=yi, val=val, M=m, N=n, K=m * n)
     assert np.array_equal(got, ref)
@@ -166,8 +181,8 @@ def test_an_empty_range_has_an_empty_key():
 def test_a_masked_scatter_keeps_its_values():
     """The masked-off half repeats the written half's slots EXACTLY, so the mask is the only thing
     separating them: key a skipped iteration by the slot it would have written and every slot has
-    two claimants. Run in trap mode -- if the mask were dropped the guard would ``std::abort()``
-    and take the test process with it, which is the observation this test is making."""
+    two claimants. The sequential arm is emptied -- if the mask were dropped the guard would take it and write
+    nothing, which is the observation this test is making."""
     m, n = 4, 4
     px, py = grid_indices(m, n, seed=2)
     xi = np.concatenate([px, px])
@@ -180,7 +195,8 @@ def test_a_masked_scatter_keeps_its_values():
             ref[xi[j], yi[j]] = val[j]
 
     sdfg = built(masked_pair_scatter)
-    sgm.ScatterToGuardedMaps(emit_unparallelized_else_branch=False).apply_pass(sdfg, {})
+    sgm.ScatterToGuardedMaps().apply_pass(sdfg, {})
+    drop_the_sequential_arm(sdfg)
     assert loop_labels(sdfg) == []
     got = np.zeros((m, n), dtype=np.int64)
     sdfg(out=got, xi=xi, yi=yi, val=val, keep=keep, M=m, N=n, K=2 * m * n)
@@ -188,9 +204,7 @@ def test_a_masked_scatter_keeps_its_values():
 
 
 def test_a_repeated_pair_routes_to_the_sequential_branch():
-    """The other half of the contract: a genuinely colliding pair must be CAUGHT. Run in dispatch
-    mode so the collision is observable in-process -- the trap mode answers the same question by
-    aborting, which a test cannot survive."""
+    """The other half of the contract: a genuinely colliding pair must be CAUGHT."""
     m, n = 4, 4
     xi = np.array([0, 1, 2, 0], dtype=np.int64)
     yi = np.array([0, 1, 2, 0], dtype=np.int64)  # iterations 0 and 3 write the same slot
@@ -224,7 +238,8 @@ def test_an_index_array_is_read_at_its_own_rank():
     val = np.arange(1, m * n + 1, dtype=np.int64)
 
     sdfg = built(row_pair_scatter)
-    assert sgm.ScatterToGuardedMaps(emit_unparallelized_else_branch=False).apply_pass(sdfg, {}) == 1
+    assert sgm.ScatterToGuardedMaps().apply_pass(sdfg, {}) == 1
+    drop_the_sequential_arm(sdfg)
     assert loop_labels(sdfg) == [] and has_map(sdfg)
     sdfg.validate()
 

@@ -285,7 +285,7 @@ def in_team(label: str, inner: SDFG, entry: nodes.MapEntry, inputs: set[str], ou
             outer.add_symbol(name, inner.symbols[name], predicates=predicates, scale=scale)
     for relation in repo.params.relations:
         if symbolic.relation_names(relation) <= set(outer.symbols):
-            outer.add_symbol_relation(relation)
+            outer.symbol_repo.add_relation(relation, source=repo.params.source(relation))
     for name in sorted(set(inputs) | set(outputs)):
         outer.add_datadesc(name, copy.deepcopy(inner.arrays[name]))
     team_state = outer.add_state(f"{label}_team", is_start_block=True)

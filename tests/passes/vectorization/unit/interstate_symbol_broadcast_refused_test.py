@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A tile operand an interstate assignment ties to the iter_var must not be broadcast.
 
 ``ConvertTaskletsToTileOps`` inlines a tasklet operand as a uniform ``Symbol`` when the operand
@@ -108,7 +109,7 @@ def vectorized(prog, tag):
     the maps were strided."""
     sdfg = prog.to_sdfg(simplify=True)
     sdfg.name = tag
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     VectorizeCPUMultiDim(
         VectorizeConfig(
             widths=(W,),

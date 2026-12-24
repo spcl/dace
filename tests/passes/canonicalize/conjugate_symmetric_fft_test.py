@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Real and conjugate-symmetric FFT inputs, read from the HERMITIAN premise by the FFT lowering (QE gamma-point
 storage: ``psi`` through ``nl`` at G and its conjugate through ``nlm`` at -G). Declared facts mark them, and
 undeclared ones are versioned under an entry check; the expansion reads the premise itself,
@@ -9,6 +10,7 @@ import pytest
 
 import dace
 import dace.libraries.fft as fftlib
+from dace import PremiseKind as P
 from dace.libraries.fft.nodes import FFT, IFFT
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -83,9 +85,7 @@ def gamma_data(rng: np.random.Generator) -> dict[str, np.ndarray]:
 def ingested(declared: bool, stages: tuple[str, ...] | None = ("ingest",)) -> dace.SDFG:
     sdfg = gamma_exchange.to_sdfg(simplify=False)
     if declared:
-        grid = tuple(dace.symbolic.pystr_to_symbolic(n) for n in ("N3", "N2", "N1"))
-        fact = dace.symbolic.Premise(dace.symbolic.PremiseKind.HERMITIAN, partners=("nl", "nlm"), grid=grid)
-        sdfg.add_data_assumption("psi", fact)
+        sdfg.add_premise("psi", P.HERMITIAN(plus="nl", minus="nlm", grid=("N3", "N2", "N1")))
     canonicalize(sdfg, target="cpu", validate=True, stages=stages)
     return sdfg
 
@@ -115,18 +115,16 @@ def run(sdfg: dace.SDFG, data: dict[str, np.ndarray], **outputs: np.ndarray) -> 
 def test_hermitian_fact_validates_and_round_trips():
     sdfg = gamma_exchange.to_sdfg(simplify=False)
     grid = (N3, N2, N1)
-    fact = dace.symbolic.Premise(dace.symbolic.PremiseKind.HERMITIAN, partners=("nl", "nlm"), grid=grid)
-    sdfg.add_data_assumption("psi", fact)
+    fact = dace.symbolic.Premise(dace.symbolic.FactKind.HERMITIAN, partners=("nl", "nlm"), grid=grid)
+    sdfg.add_premise("psi", P.HERMITIAN(plus="nl", minus="nlm", grid=grid))
     loaded = dace.SDFG.from_json(sdfg.to_json())
-    assert loaded.data_assumptions("psi") == (fact,)
+    assert loaded.premises("psi") == (fact,)
     loaded.replace_dict({"nlm": "minus"})
-    assert loaded.data_assumptions("psi")[0].partners == ("nl", "minus")
-    with pytest.raises(dace.symbolic.InconsistentAssumptionsError):
-        sdfg.add_data_assumption("phi", dace.symbolic.Premise(dace.symbolic.PremiseKind.HERMITIAN))
-    with pytest.raises(dace.symbolic.InconsistentAssumptionsError):
-        sdfg.add_data_assumption(
-            "phi", dace.symbolic.Premise(dace.symbolic.PremiseKind.HERMITIAN, partners=("nl", "x"), grid=grid)
-        )
+    assert loaded.premises("psi")[0].partners == ("nl", "minus")
+    with pytest.raises(TypeError, match="missing a required argument"):
+        sdfg.add_premise("phi", P.HERMITIAN)
+    with pytest.raises(dace.symbolic.InconsistentPremisesError):
+        sdfg.add_premise("phi", P.HERMITIAN(plus="nl", minus="x", grid=grid))
 
 
 def test_a_declared_premise_runs_every_transform_real():

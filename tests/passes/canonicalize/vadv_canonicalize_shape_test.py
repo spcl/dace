@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shape integrity of the npbench ``vadv`` kernel across canonicalization.
 
 ``vadv`` is a kernel with an ASYMMETRIC leading dimension:
@@ -26,13 +27,6 @@ from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from tests.npbench.weather_stencils import vadv_test as vadv
 
-#: The numerical corpus gate's canonicalize configuration (canonicalize_numerical_corpus_test.CPU).
-CPU = dict(
-    target="cpu",
-    peel_limit=4,
-    interchange_carry_with_map=True,
-)
-
 #: Kernel argument order of ``vadv.initialize``'s positional return.
 ARGS = ("dtr_stage", "utens_stage", "u_stage", "wcon", "u_pos", "utens")
 
@@ -53,7 +47,7 @@ def _inputs(I, J, K):
 def _canonicalized(tag):
     sdfg = vadv.vadv_kernel.to_sdfg(simplify=True)
     sdfg.name = f"vadv_{tag}"
-    canonicalize(sdfg, validate=True, **CPU)
+    canonicalize(sdfg, validate=True, target="cpu")
     return sdfg
 
 
@@ -63,7 +57,7 @@ def test_canonicalize_preserves_array_shapes():
     sdfg = vadv.vadv_kernel.to_sdfg(simplify=True)
     before = {name: tuple(str(d) for d in desc.shape) for name, desc in sdfg.arrays.items()}
     sdfg.name = "vadv_shape_preserved"
-    canonicalize(sdfg, validate=True, **CPU)
+    canonicalize(sdfg, validate=True, target="cpu")
     after = {name: tuple(str(d) for d in desc.shape) for name, desc in sdfg.arrays.items()}
 
     drifted = {name: (before[name], after[name]) for name in before if name in after and before[name] != after[name]}

@@ -29,6 +29,7 @@ from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import RemainderStrategy
 from dace.transformation.passes.vectorization.utils.tasklets import LANE_ID_MATERIALISER_PREFIX
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
+from tests.helpers.premises import nonnegative
 
 pytestmark = [
     pytest.mark.gpu,
@@ -1583,7 +1584,7 @@ def segment_sums(row_ptr: dace.int64[S + 1], val: dace.float64[E], w: dace.float
 
 def segment_sums_sdfg(tile_programs: bool) -> dace.SDFG:
     sdfg = segment_sums.to_sdfg(simplify=True)
-    canonicalize(sdfg, target="gpu", nonnegative_symbols=["S", "E"])
+    canonicalize(nonnegative(sdfg, ["S", "E"]), target="gpu")
     offload_to_gpu(sdfg, tile_programs=tile_programs)
     VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=tile_programs)).apply_pass(sdfg, {})
     return sdfg

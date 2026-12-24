@@ -44,6 +44,7 @@ from dace.transformation.passes.length_one_array_scalar_conversion import Conver
 from dace.transformation.passes.lower_consume import LowerConsumeScopes
 from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
 from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
+from dace.transformation.passes.lower_symbol_mapping_reads import LowerSymbolMappingReads
 from dace.transformation.passes.mark_simd_maps import MarkSIMDMaps
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
 from dace.transformation.passes.multiple_buffering import LowerMultipleBuffering
@@ -390,6 +391,9 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     if validate:
         sdfg.validate()
+
+    # An array read in a symbol mapping has no edge: no generator knows the container's name there, or hands it over
+    LowerSymbolMappingReads().apply_pass(sdfg, {})
 
     if Config.get("compiler", "backend") == "python":
         from dace.codegen.python import PythonTarget, emit, prepare

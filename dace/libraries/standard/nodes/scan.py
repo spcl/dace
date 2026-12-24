@@ -541,11 +541,6 @@ def refuse_affine_shape(node: "Scan", shape: str) -> None:
         raise NotImplementedError(f"Scan {node.label}: ``op=AFFINE`` is not supported with {shape}.")
 
 
-def has_coef(node: "Scan", chain: int = 0) -> bool:
-    """``True`` iff chain ``chain`` has the affine ``_scan_coef`` connector wired."""
-    return coef_connector(chain) in node.in_connectors
-
-
 def _has_init(node: "Scan", chain: int = 0) -> bool:
     """``True`` iff chain ``chain`` has the optional ``_scan_init`` connector wired."""
     return init_connector(chain) in node.in_connectors
@@ -2176,7 +2171,7 @@ class Scan(nodes.LibraryNode):
 
     Implementations:
 
-    - ``'Auto'`` (default) -- picks one of the below by schedule (:func:`select_implementation_by_schedule`).
+    - ``'Auto'`` (default) -- picks one of the below by schedule (:func:`schedule_dispatch`).
     - ``'CPU'``            -- ``std::inclusive_scan`` / ``std::exclusive_scan`` (C++17 ``<numeric>``),
       or ``dace::scan::inclusive_affine`` for ``op=AFFINE``.
     - ``'CUDA'``           -- ``gpucub::DeviceScan::InclusiveScan`` / ``ExclusiveScan``. No ``AFFINE``.
