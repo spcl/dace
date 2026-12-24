@@ -2329,7 +2329,7 @@ def test_multiple_writes_to_container_in_map():
 
 
 def test_buffer_written_by_inner_map_is_local_to_iteration():
-    """A transient that an inner map fills in every iteration of a parallel map is not shared between iterations."""
+    """A transient that every iteration of a parallel map allocates and an inner map fills is not shared."""
     stree = tn.ScheduleTreeRoot(
         name="iteration_buffer",
         containers={
@@ -2341,6 +2341,7 @@ def test_buffer_written_by_inner_map_is_local_to_iteration():
                 "i",
                 50,
                 [
+                    tn.AllocNode(target="buffer"),
                     _map("j", 8, [_assignment("buffer[j]", "i * j")]),
                     _map("j", 8, [_assignment("A[i, j]", "inp + 1", {"inp": dace.Memlet("buffer[j]")})]),
                 ],
