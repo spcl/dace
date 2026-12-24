@@ -92,7 +92,10 @@ def batched_gemm(A: dace.float64[NB, M, K], B: dace.float64[NB, K, N], C: dace.f
 
 
 @dace.program
-def gathered_gemm(A: dace.float64[NB, M, K], B: dace.float64[NB, K, N], idx: dace.int64[NB], C: dace.float64[NB, M, N]):
+def gathered_gemm(
+    A: dace.float64[NB, 8, K], B: dace.float64[NB, K, 16], idx: dace.int64[NB], C: dace.float64[NB, 8, 16]
+):
+    """A product no wider than its map, so the map is the kernel: the host would issue an ``M x N`` one."""
     for b in dace.map[0:NB]:
         C[b] = A[idx[b]] @ B[b]
 
