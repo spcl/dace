@@ -11,6 +11,7 @@ from collections.abc import Callable
 import dace
 from dace import dtypes, nodes, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
+from dace.libraries.blas import blas_helpers
 from dace.libraries.standard.helper import free_parameters
 from dace.sdfg.scope import is_devicelevel_gpu
 
@@ -29,15 +30,16 @@ INTEGER_KEYS = (*dtypes.INTEGER_TYPES, dtypes.bool_)
 
 
 def operands(node: nodes.LibraryNode, state: dace.SDFGState) -> tuple[dace.data.Array, dace.data.Array]:
-    """The keys and the result as the arrays the node's memlets move, validated: same shape, the result typed as the
-    keys (``int64`` for ``argsort``), and ``axis`` within the rank."""
+    """The keys and the result as the boxes the node's memlets move, in the strides they walk them by, validated: same
+    shape, the result typed as the keys (``int64`` for ``argsort``), and ``axis`` within the rank."""
     sdfg = state.sdfg
     in_edge = next(state.in_edges_by_connector(node, node.INPUT_CONNECTOR_NAME))
     out_edge = next(state.out_edges_by_connector(node, node.OUTPUT_CONNECTOR_NAME))
     moved = []
     for edge in (in_edge, out_edge):
         desc = sdfg.arrays[edge.data.data]
-        moved.append(dace.data.Array(desc.dtype, edge.data.subset.size(), strides=desc.strides, storage=desc.storage))
+        strides = blas_helpers.stepped_strides(desc, edge.data.subset)
+        moved.append(dace.data.Array(desc.dtype, edge.data.subset.size(), strides=strides, storage=desc.storage))
     keys, out = moved
     name = f"{type(node).__name__} {node.label}"
     if len(keys.shape) != len(out.shape) or not 0 <= node.axis < len(keys.shape):

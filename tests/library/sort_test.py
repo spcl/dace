@@ -27,6 +27,11 @@ def argsort_columns(x: dace.float32[N, F], out: dace.int64[N, F]):
 
 
 @dace.program
+def sort_every_second(a: dace.float64[9], out: dace.float64[9]):
+    out[1::2] = np.sort(a[1::2])
+
+
+@dace.program
 def descending_top_two(x: dace.float32[N, F], out: dace.float32[N, F], top: dace.int64[N, 2]):
     out[:] = -np.sort(-x, axis=1)
     top[:] = np.argsort(-x, axis=1)[:, :2]
@@ -162,6 +167,74 @@ def test_a_host_sort_of_device_memory_is_refused(implementation: str):
         node.expand(state, implementation)
 
 
+#: Memlets of ``k`` (read) and ``o`` (written), the shapes of both, and the sorted axis.
+BOXES = {
+    "stepped_keys": ((7, 20), "0:7, 0:20:2", (7, 10), "0:7, 0:10", 1),
+    "stepped_other_axis": ((7, 20), "0:7:2, 0:20", (4, 20), "0:4, 0:20", 1),
+    "stepped_result": ((7, 20), "0:7, 0:20", (14, 40), "0:14:2, 1:40:2", 1),
+    "stepped_first_axis": ((20, 7), "1:20:3, 0:7", (7, 7), "0:7, 0:7", 0),
+    "inside_a_larger_array": ((4, 9, 5), "1:3, 2:8, 1:4", (5, 8, 6), "2:4, 1:7, 2:5", 1),
+}
+
+
+def as_slices(memlet: str) -> tuple:
+    return tuple(slice(*map(int, part.split(":"))) for part in memlet.split(", "))
+
+
+def check_box(box: str, dtype: type, implementation: str, name: str):
+    """One ``Sort`` of a box of ``k`` into a box of ``o``; no element outside it is written."""
+    key_shape, key_box, out_shape, out_box, axis = BOXES[box]
+    device = implementation == "CUDA"
+    storage = dace.StorageType.GPU_Global if device else dace.StorageType.Default
+    x = keys(dtype, key_shape)
+    for argsort in (False, True):
+        sdfg = dace.SDFG(f"{name}_{int(argsort)}")
+        key_type = dace.dtype_to_typeclass(x.dtype.type)
+        sdfg.add_array("k", key_shape, key_type, storage=storage)
+        sdfg.add_array("o", out_shape, dace.int64 if argsort else key_type, storage=storage)
+        state = sdfg.add_state()
+        node = Sort(axis=axis, argsort=argsort)
+        node.implementation = implementation
+        state.add_node(node)
+        state.add_edge(state.add_read("k"), None, node, "_keys_in", dace.Memlet(f"k[{key_box}]"))
+        state.add_edge(node, "_out", state.add_write("o"), None, dace.Memlet(f"o[{out_box}]"))
+        out = np.full(out_shape, 3, np.int64 if argsort else x.dtype)
+        want = out.copy()
+        sort = np.argsort if argsort else np.sort
+        want[as_slices(out_box)] = sort(x[as_slices(key_box)], axis=axis, kind="stable")
+        if device:
+            import cupy  # Deferred: the optional GPU dependency
+
+            moved = cupy.asarray(out)
+            sdfg(k=cupy.asarray(x), o=moved)
+            out = cupy.asnumpy(moved)
+        else:
+            sdfg(k=x, o=out)
+        np.testing.assert_array_equal(out, want)
+
+
+@pytest.mark.parametrize("implementation", ["CPU", "sequential", "pure"])
+@pytest.mark.parametrize("dtype", [np.float64, np.int32])
+@pytest.mark.parametrize("box", list(BOXES))
+def test_a_box_of_a_larger_array_sorts_its_own_elements(box: str, dtype: type, implementation: str):
+    check_box(box, dtype, implementation, f"sort_box_{box}_{dtype.__name__}_{implementation}")
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [np.float64, np.int32])
+def test_the_device_sort_of_a_box_of_a_larger_array(dtype: type):
+    for box in BOXES:
+        check_box(box, dtype, "CUDA", f"sort_device_box_{box}_{dtype.__name__}")
+
+
+def test_numpy_sort_of_a_stepped_view_into_a_stepped_view():
+    a = np.array([3.0, 1.0, 2.0, 1.0, np.nan, 0.0, -0.0, 5.0, 4.0])
+    out, want = np.zeros(9), np.zeros(9)
+    want[1::2] = np.sort(a[1::2], kind="stable")
+    sort_every_second(a=a, out=out)
+    assert out.tobytes() == want.tobytes(), out
+
+
 @pytest.mark.parametrize("dtype", [np.float64, np.int32])
 def test_gpu_offload_selects_the_device_sort(dtype: type):
     sdfg = sort_sdfg(f"sort_offload_{dtype.__name__}", keys(dtype, (4, 8)), 1, True, None)
@@ -220,6 +293,11 @@ if __name__ == "__main__":
         test_a_strided_input_sorts_its_own_elements(dtype)
     test_the_numpy_calls_take_the_node()
     test_descending_top_two()
+    for box in BOXES:
+        for dtype in (np.float64, np.int32):
+            for implementation in ("CPU", "sequential", "pure"):
+                test_a_box_of_a_larger_array_sorts_its_own_elements(box, dtype, implementation)
+    test_numpy_sort_of_a_stepped_view_into_a_stepped_view()
     test_only_integer_keys_reach_the_integer_sort_header()
     for implementation in ("CPU", "pure", "CUDA"):
         test_a_sort_inside_a_kernel_is_refused(implementation)
@@ -231,3 +309,5 @@ if __name__ == "__main__":
         test_the_device_sort_takes_numpys_stable_order(dtype)
     for dtype in (np.float64, np.int64):
         test_the_device_sort_of_no_one_or_strided_keys(dtype)
+    for dtype in (np.float64, np.int32):
+        test_the_device_sort_of_a_box_of_a_larger_array(dtype)
