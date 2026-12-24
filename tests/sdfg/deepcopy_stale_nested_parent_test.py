@@ -17,7 +17,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import SymbolResolver
 from dace.transformation.dataflow import MapExpansion
-from dace.transformation.interstate import SubgraphFission
+from dace.transformation.interstate import InlineSDFG, SubgraphFission
 from dace.transformation.passes.canonicalize.pipeline import StructuralCleanup
 
 N = dace.symbol("N")
@@ -135,6 +135,32 @@ def test_the_history_keeps_no_analysis_of_what_was_applied():
     assert resolver() is None
 
 
+# Reproducer: an entry kept the matched node object, here the inlined nested SDFG whose content lives in the caller now
+# (Tactics tests/test_rollback_equivalence.py)
+def test_the_history_numbers_the_nodes_of_a_match_given_as_objects():
+    """The first copy leaves the kept nested SDFG without a caller, so it is the copy of the copy that repaired it."""
+    sdfg = with_out("caller")
+    state = sdfg.add_state()
+    body = with_out("body")
+    nest(body.add_state("work"), with_out("inner"))
+    nested = nest(state, body)
+    number = state.node_id(nested)
+
+    inline = InlineSDFG()
+    inline.setup_match(sdfg, sdfg.cfg_id, state.block_id, {InlineSDFG.nested_sdfg: nested}, 0, override=True)
+    inline.apply_pattern()
+    assert nested not in state.nodes()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cloned = copy.deepcopy(copy.deepcopy(sdfg))
+    assert not [w for w in caught if "nested SDFG parent references" in str(w.message)]
+    for (applied,) in (sdfg.transformation_hist, cloned.transformation_hist):
+        assert list(applied.subgraph.values()) == [number]
+        assert applied.to_json() == inline.to_json()
+
+
 if __name__ == "__main__":
+    test_the_history_numbers_the_nodes_of_a_match_given_as_objects()
     test_the_history_keeps_no_analysis_of_what_was_applied()
     test_deep_copy_of_a_fissioned_sdfg_needs_no_parent_repair()

@@ -279,8 +279,21 @@ class PatternTransformation(TransformationBase):
 
     def record(self, applied: "PatternTransformation") -> None:
         super().record(applied)
-        self._subgraph_user = copy.copy(applied._subgraph_user)
+        if "_subgraph_user" not in self.__dict__:  # ``apply`` may take matched nodes out: their numbers are of before
+            self._subgraph_user = applied._matched_ids()
         self._sdfg = self._pipeline_results = None
+
+    def _matched_ids(self) -> dict["PatternNode", int]:
+        """The match by node number, also where :meth:`setup_match` was given the nodes (``override``)."""
+        if all(isinstance(matched, int) for matched in self._subgraph_user.values()):
+            return dict(self._subgraph_user)
+        graph = self._sdfg.cfg_list[self.cfg_id]
+        if self.state_id >= 0:
+            graph = graph.node(self.state_id)
+        return {
+            pattern: matched if isinstance(matched, int) else graph.node_id(matched)
+            for pattern, matched in self._subgraph_user.items()
+        }
 
     def apply_pattern(self, append: bool = True, annotate: bool = True) -> Any | None:
         """
