@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
 import ctypes
 import os
@@ -924,6 +924,78 @@ def test_a_write_through_a_view_conflicts_with_a_read_of_the_viewed_container():
     assert mfhelper.conflicting_accesses(state, (writer_entry, writer_exit), (reader_entry, reader_exit))
 
 
+def ordered_reductions(second_wcr: str) -> tuple[dace.SDFG, dace.SDFGState, list[nodes.MapEntry]]:
+    """``X[i] += A[i]`` copied out of a buffer, then ``X[i]`` reduced with ``B[i]``, an empty tasklet between the Maps."""
+    sdfg = dace.SDFG(unique_name("horizontal_ordered_reductions"))
+    state = sdfg.add_state(is_start_block=True)
+    for name in ("A", "B", "X"):
+        sdfg.add_array(name, (10,), dace.float64)
+    sdfg.add_transient("buffer", (1,), dace.float64)
+    entries, exits = [], []
+    for source, wcr in (("A", "lambda a, b: a + b"), ("B", second_wcr)):
+        entry, map_exit = state.add_map(f"from_{source}", {"i": "0:10"})
+        tasklet = state.add_tasklet(f"read_{source}", {"_in"}, {"_out"}, "_out = _in")
+        state.add_memlet_path(
+            state.add_access(source), entry, tasklet, dst_conn="_in", memlet=dace.Memlet(f"{source}[i]")
+        )
+        writer, conn = tasklet, "_out"
+        if source == "A":
+            writer, conn = state.add_access("buffer"), None
+            state.add_edge(tasklet, "_out", writer, None, dace.Memlet("buffer[0]"))
+        state.add_memlet_path(
+            writer, map_exit, state.add_access("X"), src_conn=conn, memlet=dace.Memlet("X[i]", wcr=wcr)
+        )
+        entries.append(entry)
+        exits.append(map_exit)
+    token = state.add_tasklet("X_order", {}, {}, "")
+    state.add_order(exits[0], token)
+    state.add_order(token, entries[1])
+    sdfg.validate()
+    return sdfg, state, entries
+
+
+def test_ordered_reductions_by_one_operator_fuse_and_drop_the_token():
+    sdfg, state, (first, second) = ordered_reductions("lambda a, b: a + b")
+    dftrans.MapFusionHorizontal.apply_to(
+        sdfg, first_parallel_map_entry=first, second_parallel_map_entry=second, verify=True
+    )
+    sdfg.validate()
+    assert count_nodes(state, nodes.MapEntry) == 1
+    assert not any(mfhelper.is_order_token(n) for n in state.nodes())
+    rng = np.random.default_rng(0)
+    a, b, x = (rng.random(10) for name in "abx")
+    expected = x + a + b
+    sdfg(A=a, B=b, X=x)
+    assert np.allclose(x, expected)
+
+
+def test_ordered_reductions_by_two_operators_stay_apart():
+    """``max(x + a, b)`` is not ``max(x, b) + a``, and the copy at the exit runs after the fused body."""
+    sdfg, state, (first, second) = ordered_reductions("lambda a, b: max(a, b)")
+    assert not dftrans.MapFusionHorizontal.can_be_applied_to(
+        sdfg, first_parallel_map_entry=first, second_parallel_map_entry=second
+    )
+    pairs = [(entry, state.exit_node(entry)) for entry in (first, second)]
+    assert mfhelper.conflicting_accesses(state, *pairs)
+
+
+def test_a_token_that_also_orders_a_third_node_keeps_that_order():
+    """``A`` is written, then the second Map reads it, ordered through the token the first Map's order runs through."""
+    sdfg, state, (first, second) = ordered_reductions("lambda a, b: a + b")
+    token = next(n for n in state.nodes() if mfhelper.is_order_token(n))
+    third = state.add_tasklet("set_C", {}, {"_out"}, "_out = 1.0")
+    sdfg.add_array("C", (1,), dace.float64)
+    state.add_edge(third, "_out", state.add_access("C"), None, dace.Memlet("C[0]"))
+    state.add_order(third, token)
+    dftrans.MapFusionHorizontal.apply_to(
+        sdfg, first_parallel_map_entry=first, second_parallel_map_entry=second, verify=True
+    )
+    sdfg.validate()
+    assert count_nodes(state, nodes.MapEntry) == 1
+    fused = next(n for n in state.nodes() if isinstance(n, nodes.MapEntry))
+    assert token in state.predecessors(fused) and third in state.predecessors(token)
+
+
 if __name__ == "__main__":
     test_horizontal_fusion_keeps_what_ordered_a_reused_read()
     test_horizontal_fusion_refuses_an_inner_shared_transient()
@@ -953,3 +1025,6 @@ if __name__ == "__main__":
     test_horizontal_fusion_of_maps_sharing_a_dynamic_map_range_through_views("written_through_view")
     test_a_write_through_a_view_conflicts_with_a_read_of_the_viewed_container()
     test_horizontal_fusion_removes_an_access_that_only_carried_the_order()
+    test_ordered_reductions_by_one_operator_fuse_and_drop_the_token()
+    test_ordered_reductions_by_two_operators_stay_apart()
+    test_a_token_that_also_orders_a_third_node_keeps_that_order()

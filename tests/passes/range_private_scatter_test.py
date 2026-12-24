@@ -162,6 +162,14 @@ def csr_transpose_spmv(
 def scatter_twice(idx: dace.int64[N], val: dace.float64[N], out: dace.float64[M]):
     for i in dace.map[0:N]:
         out[idx[i]] += val[i]
+    for i in dace.map[1:N]:
+        out[idx[i]] += 2 * val[i]
+
+
+@dace.program
+def scatter_twice_over_one_range(idx: dace.int64[N], val: dace.float64[N], out: dace.float64[M]):
+    for i in dace.map[0:N]:
+        out[idx[i]] += val[i]
     for i in dace.map[0:N]:
         out[idx[i]] += 2 * val[i]
 
@@ -533,15 +541,19 @@ def test_index_inside_a_data_dependent_loop():
     assert np.allclose(out, ref, rtol=1e-12, atol=1e-12)
 
 
-def test_two_scatters_into_one_target_each_have_a_range_copy():
-    """Two maps run the same body, and each folds into its own range copy of ``out``."""
-    sdfg, code = _specialize(scatter_twice, "twins")
-    _assert_range_privatized(sdfg, code, maps=2)
+@pytest.mark.parametrize(("program", "maps"), [(scatter_twice, 2), (scatter_twice_over_one_range, 1)])
+def test_two_scatters_into_one_target_have_a_range_copy_per_map(program, maps: int):
+    """Two maps over different ranges fold into a range copy of ``out`` each. Over one range their sums commute, so the
+    two run as one map with one copy."""
+    sdfg, code = _specialize(program, f"twins_{maps}")
+    _assert_range_privatized(sdfg, code, maps=maps)
     idx = _indices("random", NV, MV)
     val = np.random.default_rng(18).random(NV)
     out = np.zeros(MV)
     ref = np.zeros(MV)
-    np.add.at(ref, idx, 3 * val)
+    first = maps - 1
+    np.add.at(ref, idx, val)
+    np.add.at(ref, idx[first:], 2 * val[first:])
     _run(sdfg, idx=idx, val=val, out=out, N=NV, M=MV)
     assert np.allclose(out, ref, rtol=1e-12, atol=1e-12)
 
@@ -560,7 +572,8 @@ def test_a_second_finalize_keeps_the_teams():
     idx, val = _indices("random", NV, MV), np.random.default_rng(5).random(NV)
     out, ref = np.zeros(MV), np.zeros(MV)
     _run(sdfg, idx=idx, val=val, out=out, N=NV, M=MV)
-    np.add.at(ref, idx, 3.0 * val)
+    np.add.at(ref, idx, val)
+    np.add.at(ref, idx[1:], 2.0 * val[1:])
     assert np.allclose(out, ref)
 
 
@@ -904,7 +917,8 @@ if __name__ == "__main__":
     test_arithmetic_index_of_an_index_array()
     test_guarded_write_is_counted_only_where_it_runs()
     test_index_inside_a_data_dependent_loop()
-    test_two_scatters_into_one_target_each_have_a_range_copy()
+    test_two_scatters_into_one_target_have_a_range_copy_per_map(scatter_twice, 2)
+    test_two_scatters_into_one_target_have_a_range_copy_per_map(scatter_twice_over_one_range, 1)
     test_a_second_finalize_keeps_the_teams()
     test_a_row_owned_by_the_map_variable_is_left_alone()
     test_a_scatter_inside_another_parallel_scope_is_refused()
