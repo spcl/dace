@@ -53,6 +53,7 @@ from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
 from dace.transformation.passes.returns_to_output_buffers import ReturnsToOutputBuffers
 from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
+from dace.transformation.passes.undefined_stores import DropUndefinedStores
 from dace.transformation.passes.unique_names import UniqueNames
 
 
@@ -385,6 +386,8 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     # of this SDFG, and the failure it causes is a silent wrong number much later.
     warn_if_cxx_miscompiles_inline_selects()
 
+    # A store without contents (``np.empty`` in a loop body) informs passes only: no target gets code for it
+    DropUndefinedStores().apply_pass(sdfg, {})
     # Convert mismatched nested SDFG arguments before the copies they introduce are inferred and expanded.
     CastNestedSDFGArguments().apply_pass(sdfg, {})
 

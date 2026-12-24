@@ -130,6 +130,7 @@ from dace.transformation.passes.simplification.prune_empty_conditional_branches 
 from dace.transformation.passes.simplify import SimplifyPass
 from dace.transformation.passes.symbol_propagation import SymbolPropagation
 from dace.transformation.passes.symbol_ssa import SymbolSSA
+from dace.transformation.passes.undefined_stores import DropUndefinedStores
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 from dace.transformation.passes.vectorization.tasklet_preprocessing_passes import RewriteModuloToPyMod
 
@@ -652,6 +653,8 @@ def derive_parallelism(
     # Guards computed twice get one name, so a scratch stored under one and loaded under its twin is private.
     s += [(label, EliminateCommonSubexpressions(reads=False))]
     s += [(label, Parallelize(target=target, hold_sibling_chains=False, wavefront=wavefront))]
+    # The last loops are lifted: ``np.empty`` in a loop body has nothing more to say, and its store would hold up fusion.
+    s += [(label, DropUndefinedStores())]
     return s
 
 
