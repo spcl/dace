@@ -157,6 +157,7 @@ class AffineSMemlet(SeparableMemletPattern):
         a = sympy.Wild("a", exclude=params)
         b = sympy.Wild("b", exclude=params)
 
+        self.dim_index = dim_index
         self.param = None
         self.paramind = None
         self.multiplier = None
@@ -307,6 +308,13 @@ class AffineSMemlet(SeparableMemletPattern):
         # ``result_begin`` test. Returning the map range verbatim then drops the multiplier, which
         # UNDER-approximates the write set (``C[2*i]`` over ``i=0:N`` became ``C[0:N]``).
         if self.multiplier == 1 and node_rb == result_begin and (re - rb + 1) == node_rs and rs == 1 and rt == 1:
+            # The last window ends after the map, unless the windows divide the map or the array ends there
+            if (
+                node_rs != 1
+                and simplify((node_rlen / node_rs).expand()).is_integer is not True
+                and simplify(array.shape[self.dim_index] - 1 - node_re).is_nonpositive is not True
+            ):
+                node_re = node_rb + (symbolic.int_floor(node_re - node_rb, node_rs) + 1) * node_rs - 1
             return (node_rb, node_re, 1, 1)
 
         # Experimental
@@ -336,8 +344,9 @@ class AffineSMemlet(SeparableMemletPattern):
                     result_skip = rs
                     result_tile = rt * node_rlen
                 else:
-                    result_skip = rs / node_rlen
-                    result_tile = rt
+                    # Shifted tiles have no common step
+                    result_skip = 1
+                    result_tile = 1
 
             if result_skip == result_tile or result_skip == 1:
                 result_skip = 1
