@@ -1378,6 +1378,89 @@ def test_an_extent_named_by_a_sequential_map_runs_on_the_device():
     assert np.allclose(cp.asnumpy(out), np.where(counts > 0, 2.0, 0.0))
 
 
+def kernel_with_a_triangular_scratch_in_a_loop(
+    header: tuple[str, str, str] = ("t = 0", "t < n", "t = t + 1"), extent: str = "Max(0, t + 1)", below: bool = False
+) -> dace.SDFG:
+    """``for b: n = counts[b]; for t in range(n): buf = empty(t + 1); buf[t] = 2; out[b] = buf[t]``, the loop a
+    ``LoopRegion`` of the kernel's body (cp2k_grid_integrate's counter scans once their outer map is a loop). ``below``
+    has a nest in the loop own ``buf``; the element accessed is the last one."""
+    owner = dace.SDFG("loop_inner" if below else "loop_body")
+    for name in ("b", "NX", "t"):
+        owner.add_symbol(name, dace.int64)
+    owner.add_array("o", [NX], dace.float64, storage=GLOBAL)
+    owner.add_transient("buf", [extent], dace.float64, storage=REGISTER)
+    if below:
+        body = dace.SDFG("loop_body")
+        for name in ("b", "NX", "t"):
+            body.add_symbol(name, dace.int64)
+        body.add_array("o", [NX], dace.float64, storage=GLOBAL)
+    else:
+        body = owner
+    body.add_symbol("n", dace.int64)
+    body.add_array("counts", [NX], dace.int32, storage=GLOBAL)
+    load = body.add_state("load", is_start_block=True)
+    start, condition, update = header
+    loop = LoopRegion("rows", condition, "t", start, update)
+    body.add_node(loop)
+    body.add_edge(load, loop, dace.InterstateEdge(assignments={"n": "counts[b]"}))
+    use = owner.add_state("use", is_start_block=True) if below else loop.add_state("use", is_start_block=True)
+    last = f"{extent} - 1"
+    buf = use.add_access("buf")
+    fill = use.add_tasklet("fill", {}, {"v"}, "v = 2.0")
+    use.add_edge(fill, "v", buf, None, dace.Memlet(f"buf[{last}]"))
+    take = use.add_tasklet("take", {"x"}, {"y"}, "y = x")
+    use.add_edge(buf, None, take, "x", dace.Memlet(f"buf[{last}]"))
+    use.add_edge(take, "y", use.add_write("o"), None, dace.Memlet("o[b]"))
+    if below:
+        state = loop.add_state("nest", is_start_block=True)
+        nest = state.add_nested_sdfg(owner, {}, {"o": None}, symbol_mapping={"b": "b", "NX": "NX", "t": "t"})
+        state.add_edge(nest, "o", state.add_write("o"), None, dace.Memlet("o[b]"))
+
+    sdfg = dace.SDFG("scratch_in_a_loop")
+    sdfg.add_array("counts", [NX], dace.int32, storage=GLOBAL)
+    sdfg.add_array("out", [NX], dace.float64, storage=GLOBAL)
+    state = sdfg.add_state("kernel")
+    me, mx = state.add_map("kernel", {"b": "0:NX"}, schedule=GPU_DEVICE)
+    me.map.gpu_block_size = [32, 1, 1]
+    nest = state.add_nested_sdfg(body, {"counts": None}, {"o": None}, symbol_mapping={"b": "b", "NX": "NX"})
+    state.add_memlet_path(state.add_read("counts"), me, nest, dst_conn="counts", memlet=dace.Memlet("counts[0:NX]"))
+    state.add_memlet_path(nest, mx, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[b]"))
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("below", [False, True], ids=["body", "nest"])
+@pytest.mark.parametrize(
+    "header, extent, needed",
+    [
+        pytest.param(("t = 0", "t < n", "t = t + 1"), "Max(0, t + 1)", "n_max", id="grows_upwards"),
+        pytest.param(("t = n - 1", "t >= 0", "t = t - 1"), "Max(0, t + 1)", "n_max", id="grows_downwards"),
+        pytest.param(("t = 0", "t < n", "t = t + 1"), "NX - t", "NX", id="shrinks_upwards"),
+    ],
+)
+def test_an_extent_named_by_a_loop_in_the_kernel_is_sized_by_its_largest_iteration(header, extent, needed, below):
+    """The iterations of a loop in the kernel reuse one slice, so ``buf`` takes the largest extent any of them has."""
+    sdfg = kernel_with_a_triangular_scratch_in_a_loop(header, extent, below)
+    assert lift(sdfg) == 1
+    own = dace.symbolic.pystr_to_symbolic(sdfg.arrays["buf"].shape[-1])
+    assert {str(sym) for sym in own.free_symbols} == {needed}, own
+    assert own.subs(dict.fromkeys(own.free_symbols, 7)) == 7
+    sdfg.validate()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("below", [False, True], ids=["body", "nest"])
+def test_an_extent_named_by_a_loop_in_the_kernel_runs_on_the_device(below):
+    """Every thread writes and reads the last element of its own slice in every iteration."""
+    cp = pytest.importorskip("cupy")
+    sdfg = kernel_with_a_triangular_scratch_in_a_loop(below=below)
+    counts = np.array([3, 0, 7, 1, 5], dtype=np.int32)
+    out = cp.zeros(5)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        sdfg(counts=cp.asarray(counts), out=out, NX=5)
+    assert np.allclose(cp.asnumpy(out), np.where(counts > 0, 2.0, 0.0))
+
+
 def kernel_contracting_a_per_thread_array() -> dace.SDFG:
     """``out[i] = tensordot(a, b, ([1], [0]))[0, 0]`` per thread, ``a`` a ``Register`` array of symbolic size."""
     from dace.libraries.linalg.nodes.tensordot import TensorDot  # Avoid loading linalg for the other tests
@@ -1874,6 +1957,11 @@ if __name__ == "__main__":
     test_a_library_node_reading_every_dimension_of_a_lifted_operand_is_expanded_first()
     test_an_extent_named_by_a_sequential_map_is_sized_by_its_last_iteration_and_folded()
     test_an_extent_named_by_a_sequential_map_runs_on_the_device()
+    for nested in (False, True):
+        test_an_extent_named_by_a_loop_in_the_kernel_is_sized_by_its_largest_iteration(
+            ("t = 0", "t < n", "t = t + 1"), "Max(0, t + 1)", "n_max", nested
+        )
+        test_an_extent_named_by_a_loop_in_the_kernel_runs_on_the_device(nested)
     for layout in LAYOUTS:
         test_a_nest_behind_a_view_of_a_lifted_array_steps_as_the_view_does(layout)
     for layout in LAYOUTS:

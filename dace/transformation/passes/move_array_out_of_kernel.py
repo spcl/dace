@@ -39,6 +39,7 @@ from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import LoopRegion
 from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.length_one_array_scalar_conversion import rewrite_code_slots
 
 logger = logging.getLogger(__name__)
@@ -158,6 +159,44 @@ def bound_by_levels(desc: dt.Array, levels: list[Level]) -> None:
                 elif slope is not None and slope.is_nonpositive:
                     shape[k] = extent.subs(found, first)
     desc.set_shape(shape)
+
+
+def enclosing_loops(state: SDFGState) -> list[LoopRegion]:
+    """The loops around ``state`` in its SDFG, innermost first."""
+    loops, region = [], state.parent_graph
+    while region is not None and region is not state.sdfg:
+        if isinstance(region, LoopRegion):
+            loops.append(region)
+        region = region.parent_graph
+    return loops
+
+
+def bound_by_loops(desc: dt.Array, states: list[SDFGState]) -> dict[sympy.Symbol, symbolic.SymbolicType]:
+    """Size the extents of ``desc`` that name the variable of a loop around all of ``states``, in one SDFG inside the
+    kernel, for the loop's largest one: its iterations reuse one slice, as those of a sequential map do
+    (:func:`bound_by_levels`).
+
+    :returns: The value each bounded loop variable took.
+    """
+    facts = states[0].sdfg.facts()
+    others = [enclosing_loops(state) for state in states[1:]]
+    shape = [symbolic.pystr_to_symbolic(extent) for extent in desc.shape]
+    bound: dict[sympy.Symbol, symbolic.SymbolicType] = {}
+    # Innermost first: an inner range that names an outer variable is bounded in turn by the outer loop
+    for loop in enclosing_loops(states[0]):
+        variable = next((s for extent in shape for s in extent.free_symbols if str(s) == loop.loop_variable), None)
+        rng = loop_analysis.loop_range(loop)
+        if variable is None or rng is None or any(loop not in loops for loops in others):
+            continue
+        signs = {slope_sign(extent, variable, facts) for extent in shape} - {0}
+        start, end, step = rng
+        if len(signs) != 1 or None in signs or not (step.is_positive or step.is_negative):
+            continue
+        value = end if (signs.pop() > 0) == bool(step.is_positive) else start
+        shape = [extent.subs(variable, value) for extent in shape]
+        bound = {name: before.subs(variable, value) for name, before in bound.items()} | {variable: value}
+    desc.set_shape(shape)
+    return bound
 
 
 def level_prefix(levels: list[Level], chain: list[nodes.MapEntry]) -> Prefix:
@@ -390,6 +429,8 @@ class LiftPlan:
     tasklets: list[tuple[nodes.Tasklet, list[str]]]
     hops: list[Hop]
     bounds: list["ExtentBound"] = field(default_factory=list)
+    #: The value of each loop variable of the owner that sizes the array for all iterations.
+    loops: dict[sympy.Symbol, symbolic.SymbolicType] = field(default_factory=dict)
 
 
 def plan_owner_edits(plan: LiftPlan, sdicts: dict[SDFGState, ScopeDict], stop: nodes.MapEntry | None) -> None:
@@ -729,6 +770,8 @@ def plan_hops(plan: LiftPlan, inner: dt.Array, kernel_sdfg: SDFG) -> bool:
         # A sequential map reuses one slice in each of its iterations, so it is sized by them all, as a level is
         maps = [entry for entry in reversed(entries) if isinstance(entry, nodes.MapEntry)]
         bound_by_levels(outer, make_levels(state.sdfg, state, maps))
+        if state.sdfg is not kernel_sdfg:
+            bound_by_loops(outer, [state])
         shape, offset = prepend_levels(outer, [level.entry for level in reversed(levels)])
         outer.set_shape(shape, offset=offset)
         outer.transient = False
@@ -805,11 +848,13 @@ def plan_lift(name: str, owner: SDFG, kernel: Scope, coalesced: bool) -> LiftPla
     deepest = deepest_chain(name, chains)
     desc = owner.arrays[name]
     levels = make_levels(owner, accesses[deepest][1], chains[deepest])
-    # An extent the kernel reads per thread is sized by its maximum over the kernel, folded before the launch
-    bounds = extent_bounds(desc, sdfg_chain(owner, kernel_sdfg), kernel) or []
     sized = copy.deepcopy(desc)
-    bind_extent_symbols(sized, bounds)
     bound_by_levels(sized, levels)
+    # A loop around the kernel runs before the launch: its variable is a size the allocation can take
+    loops = bound_by_loops(sized, [state for node, state in accesses]) if stop is None else {}
+    # An extent the kernel reads per thread is sized by its maximum over the kernel, folded before the launch
+    bounds = extent_bounds(sized, sdfg_chain(owner, kernel_sdfg), kernel) or []
+    bind_extent_symbols(sized, bounds)
     plan = LiftPlan(
         name,
         owner,
@@ -821,6 +866,7 @@ def plan_lift(name: str, owner: SDFG, kernel: Scope, coalesced: bool) -> LiftPla
         [],
         [],
         bounds,
+        loops,
     )
     if levels:
         plan_owner_edits(plan, sdicts, stop)
@@ -957,7 +1003,8 @@ def move_array(plan: LiftPlan) -> None:
     """Give the planned transient one slice per kernel iteration and allocate it outside the kernel."""
     bind_bounds(plan)
     own_strides = list(plan.desc.strides)
-    bound = {symbolic.symbol(b.symbol): symbolic.symbol(b.bound) for b in plan.bounds}
+    folded = {symbolic.symbol(b.symbol): symbolic.symbol(b.bound) for b in plan.bounds}
+    bound = folded | {variable: value.subs(folded) for variable, value in plan.loops.items()}
     restride_nests(plan.owner, plan.name, own_strides, list(plan.layout.strides[-len(own_strides) :]), bound)
     scopes: dict[SDFGState, OrderedSet[nodes.EntryNode]] = {}
     for state, edge, prefix, scope in plan.edits:
