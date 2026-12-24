@@ -212,10 +212,14 @@ class GPUTransformLocalStorage(transformation.SingleStateTransformation):
         in_arrays_to_clone = set()
         out_arrays_to_clone = set()
         for e in graph.in_edges(cnode):
+            if e.data.is_empty():  # Only orders the nodes
+                continue
             data_node = sd.find_input_arraynode(graph, e)
             if data_node.desc(sdfg).storage not in gpu_storage_types:
                 in_arrays_to_clone.add((data_node, e.data))
         for e in all_out_edges:
+            if e.data.is_empty():
+                continue
             data_node = sd.find_output_arraynode(graph, e)
             if data_node.desc(sdfg).storage not in gpu_storage_types:
                 out_arrays_to_clone.add((data_node, e.data))

@@ -10,7 +10,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import utils as sdutil
 from dace.sdfg.nodes import MapEntry, MapExit, NestedSDFG
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 from dace.sdfg.utils import set_nested_sdfg_parent_references
 from dace.transformation import helpers, transformation
 
@@ -33,6 +33,10 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
         if len(self.cond_block.branches) != 1:
             return False
         branch: ControlFlowRegion = self.cond_block.branches[0][1]
+
+        # Only states can be moved out of the branch, as opposed to, e.g., loops, or a break that ends a loop around it
+        if any(not isinstance(block, SDFGState) for block in branch.nodes()):
+            return False
 
         # Assignments in the branch would be evaluated without the condition
         if any(edge.data.assignments for edge in branch.all_interstate_edges()):

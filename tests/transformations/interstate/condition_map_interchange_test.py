@@ -291,6 +291,25 @@ def test_condition_map_interchange_conditional_assignment():
     assert A[0] == 0
 
 
+def test_condition_map_interchange_break():
+    """The branch ends the loop around it, which is lost if only the states of the branch are moved."""
+
+    @dace.program
+    def program(A: dace.float64[4]):
+        i = 0
+        while i < 4:
+            if A[i] > 2:
+                break
+            A[i] = 10
+            i += 1
+
+    sdfg = program.to_sdfg(simplify=False)
+    assert sdfg.apply_transformations_repeated(ConditionMapInterchange) == 0
+    A = np.array([1.0, 2.0, 3.0, 1.0])
+    sdfg(A=A)
+    assert A.tolist() == [10, 10, 3, 1]
+
+
 if __name__ == "__main__":
     test_condition_map_interchange_basic()
     test_condition_map_interchange_nested()
@@ -312,3 +331,4 @@ if __name__ == "__main__":
     test_condition_map_interchange_scalar_index()
     test_condition_map_interchange_symbol_dependency2()
     test_condition_map_interchange_conditional_assignment()
+    test_condition_map_interchange_break()
