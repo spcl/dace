@@ -1,7 +1,9 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests different allocation lifetimes."""
 
+import json
 import re
+import warnings
 
 import numpy as np
 import pytest
@@ -9,8 +11,17 @@ import pytest
 import dace
 from dace.codegen.targets import framecode
 from dace.codegen.targets.cpu import _use_aligned_operator_new
+from dace.dtypes import AllocationLifetime
+from dace.properties import CodeBlock
 from dace.sdfg import infer_types
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, FunctionCallRegion, LoopRegion
+from dace.sdfg.state import (
+    ConditionalBlock,
+    ContinueBlock,
+    ControlFlowRegion,
+    FunctionCallRegion,
+    LoopRegion,
+    NamedRegion,
+)
 
 
 def _count_heap_allocs(code: str, ctype: str) -> int:
@@ -89,7 +100,8 @@ def test_determine_alloc_state():
     assert not any("__0_unused" in field for field in codegen.statestruct)
 
     assert _check_alloc(1, "tmp", codegen, scopes[-2])
-    assert _check_alloc(1, "tmp2", codegen, scopes[-2])
+    # tmp2 cannot be allocated outside of the kernel because it is a register
+    assert _check_alloc(1, "tmp2", codegen, scopes[-1])
 
 
 def test_determine_alloc_sdfg():
@@ -98,7 +110,8 @@ def test_determine_alloc_sdfg():
     codegen.determine_allocation_lifetime(sdfg)
 
     assert _check_alloc(1, "tmp", codegen, scopes[-3])
-    assert _check_alloc(1, "tmp2", codegen, scopes[-3])
+    # tmp2 cannot be allocated outside of the kernel because it is a register
+    assert _check_alloc(1, "tmp2", codegen, scopes[-1])
 
 
 def test_determine_alloc_global():
@@ -959,7 +972,7 @@ def test_loop_carries_transient(structured, num_states, size):
 @pytest.mark.parametrize("structured", (False, True))
 def test_region_lifetime_allocates_in_loop(structured, num_states, size):
     name = f"loop_region_lifetime_{structured:d}_{num_states}_{len(size)}"
-    lifetime = dace.AllocationLifetime.Region
+    lifetime = AllocationLifetime.Region(levels_up=0)
     sdfg = _loop_sdfg(name, structured, carried=False, num_states=num_states, size=size, lifetime=lifetime)
     assert _allocates_in_loop(sdfg)
     result = np.zeros(4)
@@ -967,8 +980,9 @@ def test_region_lifetime_allocates_in_loop(structured, num_states, size):
     assert result.tolist() == [1, 2, 3, 0]
 
 
-def test_state_lifetime_allocates_in_loop():
-    sdfg = _loop_sdfg("loop_state_lifetime", True, carried=False, lifetime=dace.AllocationLifetime.State)
+@pytest.mark.parametrize("lifetime", (AllocationLifetime.State, AllocationLifetime.Scope(levels_up=-1)))
+def test_state_lifetime_allocates_in_loop(lifetime):
+    sdfg = _loop_sdfg("loop_state_lifetime", True, carried=False, lifetime=lifetime)
     assert _allocates_in_loop(sdfg)
 
 
@@ -1042,6 +1056,269 @@ def test_nested_loops(size, loops):
     assert result[0] == 6
 
 
+def _loops_around_allocation(sdfg: dace.SDFG) -> int:
+    """The number of sequential or parallel loops around the allocation of ``tmp``, if all loops are nested."""
+    code = sdfg.generate_code()[0].clean_code
+    allocation = re.search(r"tmp\s*=\s*(dace::aligned_new_array|new)", code)
+    return len(re.findall(r"for \((int |auto )?[ijk] = 0", code[: allocation.start()]))
+
+
+def _add_uses(state: dace.SDFGState, value: str) -> None:
+    """Writes a value to ``tmp``, and from there to ``A``."""
+    write = state.add_tasklet("write", {}, {"out"}, f"out = {value}")
+    access = state.add_access("tmp")
+    state.add_edge(write, "out", access, None, dace.Memlet("tmp[0]"))
+    read = state.add_tasklet("read", {"inp"}, {"out"}, "out = inp")
+    state.add_edge(access, None, read, "inp", dace.Memlet("tmp[0]"))
+    state.add_edge(read, "out", state.add_access("A"), None, dace.Memlet("A[0]"))
+
+
+def _nested_loops(levels_up: int, size: int | str = 4) -> dace.SDFG:
+    """Three nested loops, where the innermost one uses ``tmp``. The symbol ``n`` is assigned in the outermost loop."""
+    sdfg = dace.SDFG(f"region_level_{levels_up}".replace("-", "m"))
+    sdfg.add_array("A", [1], dace.float64)
+    for symbol in ("i", "j", "k", "n"):
+        sdfg.add_symbol(symbol, dace.int64)
+    shape = [dace.symbolic.pystr_to_symbolic(size)]
+    sdfg.add_transient("tmp", shape, dace.float64, lifetime=AllocationLifetime.Region(levels_up=levels_up))
+    parent = sdfg
+    for variable in ("i", "j", "k"):
+        loop = LoopRegion(
+            f"loop_{variable}", f"{variable} < 3", variable, f"{variable} = 0", f"{variable} = {variable} + 1"
+        )
+        before = parent.add_state(f"before_{variable}", is_start_block=True)
+        parent.add_node(loop)
+        parent.add_edge(before, loop, dace.InterstateEdge(assignments={"n": "i + 4"} if variable == "j" else {}))
+        parent = loop
+    _add_uses(parent.add_state("body", is_start_block=True), "i + j + k")
+    return sdfg
+
+
+@pytest.mark.parametrize("levels_up, loops", ((0, 3), (1, 2), (2, 1), (3, 0), (-1, 0), (-2, 1), (-3, 2), (-4, 3)))
+def test_region_levels(levels_up, loops):
+    sdfg = _nested_loops(levels_up)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*cannot have the lifetime.*")
+        assert _loops_around_allocation(sdfg) == loops
+    result = np.zeros(1)
+    sdfg(A=result)
+    assert result[0] == 6
+
+
+@pytest.mark.parametrize("levels_up, loops", ((7, 0), (-7, 3)))
+def test_region_level_does_not_exist(levels_up, loops):
+    with pytest.warns(UserWarning, match="there are 4 levels"):
+        assert _loops_around_allocation(_nested_loops(levels_up)) == loops
+
+
+@pytest.mark.parametrize("levels_up, loops, warns", ((-1, 1, True), (-2, 1, False), (-3, 2, False), (0, 3, False)))
+def test_region_changes_size(levels_up, loops, warns):
+    """The outermost loop assigns the size, so the container can only be allocated within it."""
+    sdfg = _nested_loops(levels_up, size="n")
+    with warnings.catch_warnings(record=True) as messages:
+        warnings.simplefilter("always")
+        assert _loops_around_allocation(sdfg) == loops
+    assert any("its size changes in the region (symbols: n)" in str(message.message) for message in messages) == warns
+
+
+@pytest.mark.parametrize("kind", ("branch", "named region", "function call"))
+def test_region_kinds(kind):
+    """All control flow regions are levels: the region in the loop, the loop, and the SDFG."""
+    for levels_up, loops, in_region in ((0, 1, True), (1, 1, False), (2, 0, False), (-1, 0, False), (-2, 1, False)):
+        sdfg = dace.SDFG(f"region_kind_{kind.replace(' ', '_')}_{levels_up}".replace("-", "m"))
+        sdfg.add_array("A", [1], dace.float64)
+        sdfg.add_symbol("i", dace.int64)
+        sdfg.add_transient("tmp", [4], dace.float64, lifetime=AllocationLifetime.Region(levels_up=levels_up))
+        loop = LoopRegion("loop", "i < 3", "i", "i = 0", "i = i + 1")
+        sdfg.add_node(loop, is_start_block=True)
+        first = loop.add_state("first", is_start_block=True)
+        first.add_edge(
+            first.add_tasklet("marker", {}, {"out"}, "out = 12345"),
+            "out",
+            first.add_access("A"),
+            None,
+            dace.Memlet("A[0]"),
+        )
+        if kind == "branch":
+            region = ControlFlowRegion("inner", sdfg=sdfg)
+            block = ConditionalBlock("conditional")
+            block.add_branch(CodeBlock("i >= 0"), region)
+        else:
+            region = block = NamedRegion("inner") if kind == "named region" else FunctionCallRegion("inner")
+        loop.add_node(block)
+        loop.add_edge(first, block, dace.InterstateEdge())
+        _add_uses(region.add_state("body", is_start_block=True), "i")
+
+        assert _loops_around_allocation(sdfg) == loops
+        code = sdfg.generate_code()[0].clean_code
+        allocation = re.search(r"tmp\s*=\s*(dace::aligned_new_array|new)", code).start()
+        if kind == "branch":
+            assert (allocation > code.index("i >= 0")) == in_region
+        result = np.zeros(1)
+        sdfg(A=result)
+        assert result[0] == 2
+
+
+def test_region_with_continue():
+    """If a branch may end the iteration, an allocation before the branch would not be freed."""
+    sdfg = dace.SDFG("region_with_continue")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_symbol("i", dace.int64)
+    sdfg.add_transient("tmp", [4], dace.float64, lifetime=AllocationLifetime.Region(levels_up=1))
+    loop = LoopRegion("loop", "i < 3", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    block = ConditionalBlock("conditional")
+    branch = ControlFlowRegion("branch", sdfg=sdfg)
+    block.add_branch(CodeBlock("i >= 0"), branch)
+    loop.add_node(block, is_start_block=True)
+    body = branch.add_state("body", is_start_block=True)
+    _add_uses(body, "i")
+    skip = ContinueBlock("skip")
+    branch.add_node(skip)
+    branch.add_edge(body, skip, dace.InterstateEdge())
+    with pytest.warns(UserWarning, match="break or continue would skip its deallocation"):
+        assert _loops_around_allocation(sdfg) == 0
+
+
+@pytest.mark.parametrize("consume", (False, True))
+def test_scope_levels(consume):
+    """The levels of scopes are the dataflow scopes around all uses, and the state."""
+    for levels_up, expected in ((0, "inner"), (1, "outer"), (2, "state"), (-1, "state"), (-2, "outer"), (-3, "inner")):
+        sdfg = dace.SDFG("scope_levels")
+        sdfg.add_array("A", [1], dace.float64)
+        lifetime = AllocationLifetime.Scope(levels_up=levels_up)
+        sdfg.add_transient("tmp", [4], dace.float64, lifetime=lifetime)
+        state = sdfg.add_state("state")
+        if consume:
+            sdfg.add_stream("S", dace.int64, transient=True)
+            outer, outer_exit = state.add_consume("outer", ("p", "4"))
+            state.add_edge(state.add_read("S"), None, outer, "IN_stream", dace.Memlet("S[0]"))
+        else:
+            outer, outer_exit = state.add_map("outer", {"i": "0:3"})
+        inner, inner_exit = state.add_map("inner", {"j": "0:3"})
+        state.add_nedge(outer, inner, dace.Memlet())
+        write, read = state.add_tasklet("write", {}, {"out"}, "out = j"), state.add_tasklet("read", {"inp"}, {}, "pass")
+        access = state.add_access("tmp")
+        state.add_nedge(inner, write, dace.Memlet())
+        state.add_edge(write, "out", access, None, dace.Memlet("tmp[0]"))
+        state.add_edge(access, None, read, "inp", dace.Memlet("tmp[0]"))
+        state.add_nedge(read, inner_exit, dace.Memlet())
+        state.add_nedge(inner_exit, outer_exit, dace.Memlet())
+
+        infer_types.set_default_schedule_and_storage_types(sdfg, None)
+        codegen = framecode.DaCeCodeGenerator(sdfg)
+        codegen.determine_allocation_lifetime(sdfg)
+        (location,) = [scope for scope, entries in codegen.to_allocate.items() for e in entries if e[2].data == "tmp"]
+        assert location is {"inner": inner, "outer": outer, "state": state}[expected]
+
+
+def test_scope_lifetime_in_several_states():
+    lifetime = AllocationLifetime.Scope(levels_up=-1)
+    sdfg = _loop_sdfg("scope_in_several_states", True, carried=False, num_states=2, lifetime=lifetime)
+    with pytest.warns(UserWarning, match="it is used in several states"):
+        assert not _allocates_in_loop(sdfg)
+
+
+def test_region_lifetime_of_scalar():
+    sdfg = _loop_sdfg("region_lifetime_scalar", True, carried=False)
+    sdfg.remove_data("tmp", validate=False)
+    sdfg.add_scalar("tmp", dace.float64, transient=True, lifetime=AllocationLifetime.Region(levels_up=0))
+    with pytest.warns(UserWarning, match="only arrays"):
+        sdfg.generate_code()
+
+
+@pytest.mark.parametrize("levels_up", (None, 0, 1, -1, -2))
+def test_levels_do_not_cross_sdfgs(levels_up):
+    """The loops around a nested SDFG are not levels for its containers, which are allocated in every call."""
+    nested = dace.SDFG("nested")
+    nested.add_array("A", [1], dace.float64)
+    nested.add_symbol("i", dace.int64)
+    nested.add_symbol("k", dace.int64)
+    lifetime = AllocationLifetime.Automatic if levels_up is None else AllocationLifetime.Region(levels_up=levels_up)
+    nested.add_transient("tmp", [4], dace.float64, lifetime=lifetime)
+    inner = LoopRegion("inner", "k < 3", "k", "k = 0", "k = k + 1")
+    nested.add_node(inner, is_start_block=True)
+    _add_uses(inner.add_state("body", is_start_block=True), "i + k")
+
+    sdfg = dace.SDFG(f"levels_do_not_cross_sdfgs_{levels_up}".replace("-", "m"))
+    sdfg.add_array("A", [1], dace.float64)
+    outer = LoopRegion("outer", "i < 3", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(outer, is_start_block=True)
+    state = outer.add_state("call", is_start_block=True)
+    node = state.add_nested_sdfg(nested, {}, {"A"}, symbol_mapping={"i": "i"})
+    state.add_edge(node, "A", state.add_access("A"), None, dace.Memlet("A[0]"))
+
+    infer_types.set_default_schedule_and_storage_types(sdfg, None)
+    codegen = framecode.DaCeCodeGenerator(sdfg)
+    codegen.determine_allocation_lifetime(sdfg)
+    (location,) = [
+        scope for scope, entries in codegen.to_allocate.items() for e in entries if e[2].data == "tmp" and e[4]
+    ]
+    if levels_up in (0, -2):
+        assert location is not nested and location.sdfg is nested  # In the inner loop
+    else:
+        assert location is nested
+    result = np.zeros(1)
+    sdfg(A=result)
+    assert result[0] == 4
+
+
+def test_array_passed_to_nested_sdfg_in_loop():
+    """A loop carries an array that only nested SDFGs access. It must be allocated in the outer SDFG, once."""
+    nested = dace.SDFG("nested")
+    nested.add_array("tmp", [4], dace.float64)
+    nested.add_symbol("i", dace.int64)
+    state = nested.add_state()
+    tasklet = state.add_tasklet("add", {"inp"}, {"out"}, "out = (0 if i == 0 else inp) + 1")
+    state.add_edge(state.add_access("tmp"), None, tasklet, "inp", dace.Memlet("tmp[0]"))
+    state.add_edge(tasklet, "out", state.add_access("tmp"), None, dace.Memlet("tmp[0]"))
+
+    sdfg = dace.SDFG("array_passed_to_nested_sdfg_in_loop")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_transient("tmp", [4], dace.float64)
+    loop = LoopRegion("loop", "i < 3", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+    node = state.add_nested_sdfg(nested, {"tmp"}, {"tmp"}, symbol_mapping={"i": "i"})
+    state.add_edge(state.add_access("tmp"), None, node, "tmp", dace.Memlet("tmp[0:4]"))
+    access = state.add_access("tmp")
+    state.add_edge(node, "tmp", access, None, dace.Memlet("tmp[0:4]"))
+    state.add_nedge(access, state.add_access("A"), dace.Memlet("tmp[0] -> [0]"))
+    assert _loops_around_allocation(sdfg) == 0
+    result = np.zeros(1)
+    sdfg(A=result)
+    assert result[0] == 3
+
+
+def test_lifetime_names():
+    """The default was called ``Scope`` before, which must keep working, also in saved SDFGs."""
+    descriptor = dace.data.Array(dace.float64, [4], transient=True)
+    assert descriptor.lifetime is AllocationLifetime.Automatic
+    assert not descriptor.toplevel
+    descriptor.lifetime = AllocationLifetime.Region(levels_up=1)
+    assert descriptor.toplevel
+    descriptor.lifetime = AllocationLifetime.Scope
+    assert descriptor.lifetime is AllocationLifetime.Automatic
+    with pytest.raises(TypeError, match="needs a level"):
+        descriptor.lifetime = AllocationLifetime.Region
+
+    for lifetime in (
+        AllocationLifetime.Automatic,
+        AllocationLifetime.Scope(levels_up=0),
+        AllocationLifetime.Region(levels_up=-2),
+        AllocationLifetime.State,
+        AllocationLifetime.Persistent,
+    ):
+        sdfg = dace.SDFG("saved_lifetimes")
+        sdfg.add_transient("tmp", [4], dace.float64, lifetime=lifetime)
+        saved = json.loads(json.dumps(sdfg.to_json()))
+        loaded = dace.SDFG.from_json(saved).arrays["tmp"].lifetime
+        assert loaded == lifetime
+        assert not loaded.is_template
+    saved["attributes"]["_arrays"]["tmp"]["attributes"]["lifetime"] = "Scope"
+    assert dace.SDFG.from_json(saved).arrays["tmp"].lifetime is AllocationLifetime.Automatic
+
+
 def test_unstructured_loop_warns():
     """An array whose size is computed cannot be allocated before a loop that is not converted to a loop region."""
     sdfg = dace.SDFG("unstructured_loop_transient")
@@ -1073,7 +1350,25 @@ if __name__ == "__main__":
             for array_size in ("4", "n + 4"):
                 test_loop_carries_transient(is_structured, states, array_size)
                 test_region_lifetime_allocates_in_loop(is_structured, states, array_size)
-    test_state_lifetime_allocates_in_loop()
+    test_state_lifetime_allocates_in_loop(AllocationLifetime.State)
+    test_state_lifetime_allocates_in_loop(AllocationLifetime.Scope(levels_up=-1))
+    for level, num_loops in ((0, 3), (1, 2), (2, 1), (3, 0), (-1, 0), (-2, 1), (-3, 2), (-4, 3)):
+        test_region_levels(level, num_loops)
+    test_region_level_does_not_exist(7, 0)
+    test_region_level_does_not_exist(-7, 3)
+    for level, num_loops, has_warning in ((-1, 1, True), (-2, 1, False), (-3, 2, False), (0, 3, False)):
+        test_region_changes_size(level, num_loops, has_warning)
+    for region_kind in ("branch", "named region", "function call"):
+        test_region_kinds(region_kind)
+    test_region_with_continue()
+    test_scope_levels(False)
+    test_scope_levels(True)
+    test_scope_lifetime_in_several_states()
+    test_region_lifetime_of_scalar()
+    for level in (None, 0, 1, -1, -2):
+        test_levels_do_not_cross_sdfgs(level)
+    test_array_passed_to_nested_sdfg_in_loop()
+    test_lifetime_names()
     test_zeroed_transient_is_allocated_in_loop()
     test_loop_changes_size_of_transient()
     for array_size, num_loops in (("4", 0), ("n", 1), ("n + j", 2), ("n + j + k", 3)):

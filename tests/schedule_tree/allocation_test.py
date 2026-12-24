@@ -333,34 +333,137 @@ def test_map_in_control_flow(kind, simplify):
     assert _run(sdfg) == expected
 
 
-@pytest.mark.parametrize("scope_type", (tn.IfScope, tn.ForScope))
-def test_allocation_within_control_flow(scope_type):
-    """The dataflow scope owns the container, wherever the allocation is within the control flow of the scope."""
-    kind = "branch" if scope_type is tn.IfScope else "loop"
-    tree = _control_flow_in_map(kind).as_schedule_tree()
-    allocation = next(node for node in tree.preorder_traversal() if isinstance(node, tn.AllocNode))
-    allocation.parent.children.remove(allocation)
-    scope = next(node for node in tree.preorder_traversal() if type(node) is scope_type)
-    scope.children.insert(0, allocation)
+def _nested_loops(in_map: bool) -> dace.SDFG:
+    """Two nested loops with a branch in the inner loop that uses an array. Optionally, all of it is in a map."""
+    sdfg = dace.SDFG("nested" if in_map else "allocation_nested_loops")
+    sdfg.add_array("A", [16], dace.float64)
+    for symbol in ("i", "t", "u"):
+        sdfg.add_symbol(symbol, dace.int64)
+    sdfg.add_transient("local", [2], dace.float64)
+    outer = LoopRegion("outer_loop", "t < 3", "t", "t = 0", "t = t + 1")
+    inner = LoopRegion("inner_loop", "u < 3", "u", "u = 0", "u = u + 1")
+    conditional = ConditionalBlock("conditional")
+    branch = ControlFlowRegion("branch", sdfg=sdfg)
+    sdfg.add_node(outer, is_start_block=True)
+    outer.add_node(inner, is_start_block=True)
+    conditional.add_branch(CodeBlock("u >= 0"), branch)
+    inner.add_node(conditional, is_start_block=True)
+    state = branch.add_state("body", is_start_block=True)
+    write = state.add_tasklet("write", {}, {"out"}, "out = i + t * u")
+    access = state.add_access("local")
+    state.add_edge(write, "out", access, None, dace.Memlet("local[0]"))
+    read = state.add_tasklet("read", {"inp"}, {"out"}, "out = inp")
+    state.add_edge(access, None, read, "inp", dace.Memlet("local[0]"))
+    state.add_edge(read, "out", state.add_access("A"), None, dace.Memlet("A[i]"))
+    if not in_map:
+        return sdfg
+
+    parent = dace.SDFG("allocation_nested_loops_in_map")
+    parent.add_array("A", [16], dace.float64)
+    state = parent.add_state()
+    entry, exit_node = state.add_map("outer", {"i": "0:16"})
+    node = state.add_nested_sdfg(sdfg, {}, {"A"}, symbol_mapping={"i": "i"})
+    state.add_nedge(entry, node, dace.Memlet())
+    state.add_memlet_path(node, exit_node, state.add_access("A"), src_conn="A", memlet=dace.Memlet("A[0:16]"))
+    return parent
+
+
+def _move_allocation(tree: tn.ScheduleTreeRoot, scope: tn.ScheduleTreeScope, index: int = 0) -> None:
+    """Moves the allocation of ``local`` to a scope, or adds it."""
+    for node in list(tree.preorder_traversal()):
+        if isinstance(node, tn.AllocNode) and node.target == "local":
+            node.parent.children.remove(node)
+    allocation = tn.AllocNode(target="local")
     allocation.parent = scope
-    assert _is_local_to_map(tree.as_sdfg(simplify=False), "local")
+    scope.children.insert(index, allocation)
+
+
+def _lifetime(sdfg: dace.SDFG, name: str = "local") -> dace.AllocationLifetime:
+    (lifetime,) = {nested.arrays[name].lifetime for nested in sdfg.all_sdfgs_recursive() if name in nested.arrays}
+    return lifetime
+
+
+@pytest.mark.parametrize("in_map", (False, True))
+@pytest.mark.parametrize("levels_up, scope_type", ((0, tn.IfScope), (1, tn.ForScope), (2, tn.ForScope)))
+def test_position_is_region_lifetime(levels_up, scope_type, in_map):
+    """The control flow scope of an allocation is the level of the lifetime, in both directions."""
+    tree = _nested_loops(in_map).as_schedule_tree()
+    scopes = [node for node in tree.preorder_traversal() if isinstance(node, (tn.ForScope, tn.IfScope))][::-1]
+    assert isinstance(scopes[levels_up], scope_type)
+    _move_allocation(tree, scopes[levels_up])
+    sdfg = tree.as_sdfg(simplify=False)
+    sdfg.name += f"_{levels_up}"
+    assert _lifetime(sdfg) == dace.AllocationLifetime.Region(levels_up=levels_up)
+    expected = [i + 4 for i in range(16)] if in_map else [0, 5] + [0] * 14
+    assert _run(sdfg) == expected
+
+    ((name, scope),) = _allocations(sdfg.as_schedule_tree())
+    assert name == "local"
+    assert type(scope) is scope_type
+    if scope_type is tn.ForScope:
+        assert scope.loop.loop_variable == scopes[levels_up].loop.loop_variable
+
+
+def test_negative_level_in_tree():
+    sdfg = _nested_loops(False)
+    sdfg.arrays["local"].lifetime = dace.AllocationLifetime.Region(levels_up=-2)
+    ((_, scope),) = _allocations(sdfg.as_schedule_tree())
+    assert isinstance(scope, tn.ForScope)
+    assert scope.loop.loop_variable == "t"
+
+
+@pytest.mark.parametrize("in_map", (False, True))
+def test_allocation_outside_of_loops(in_map):
+    """Moving an allocation out of all loops removes the restriction to a region."""
+    sdfg = _nested_loops(in_map)
+    for nested in sdfg.all_sdfgs_recursive():
+        if "local" in nested.arrays:
+            nested.arrays["local"].lifetime = dace.AllocationLifetime.Region(levels_up=1)
+    tree = sdfg.as_schedule_tree()
+    ((_, scope),) = _allocations(tree)
+    assert isinstance(scope, tn.ForScope)
+    outside = next(node for node in tree.preorder_traversal() if isinstance(node, tn.MapScope)) if in_map else tree
+    _move_allocation(tree, outside)
+    assert _lifetime(tree.as_sdfg(simplify=False)) is dace.AllocationLifetime.Automatic
+
+
+def test_allocation_after_use():
+    """If a loop uses a container before allocating it, the use needs the contents of the previous iteration."""
+    tree = _nested_loops(False).as_schedule_tree()
+    loop = next(node for node in tree.preorder_traversal() if isinstance(node, tn.ForScope))
+    _move_allocation(tree, loop, index=len(loop.children))
+    assert _lifetime(tree.as_sdfg(simplify=False)) is dace.AllocationLifetime.Automatic
+
+
+def test_allocation_in_one_branch():
+    """An allocation in a branch does not limit the lifetime of a container that is also used after the branch."""
+    tree = _nested_loops(False).as_schedule_tree()
+    loop = [node for node in tree.preorder_traversal() if isinstance(node, tn.ForScope)][-1]
+    branch = next(node for node in loop.children if isinstance(node, tn.IfScope))
+    _move_allocation(tree, branch)
+    loop.add_child(tn.CopyNode(target="A", memlet=dace.Memlet("local[0] -> [0]")))
+    assert _lifetime(tree.as_sdfg(simplify=False)) is dace.AllocationLifetime.Automatic
+
+
+def test_other_lifetimes_are_kept():
+    tree = _nested_loops(False).as_schedule_tree()
+    tree.containers["local"].lifetime = dace.AllocationLifetime.Persistent
+    _move_allocation(tree, next(node for node in tree.preorder_traversal() if isinstance(node, tn.ForScope)))
+    assert _lifetime(tree.as_sdfg(simplify=False)) is dace.AllocationLifetime.Persistent
 
 
 @pytest.mark.parametrize("kind", ("loop", "cycle"))
-def test_allocation_without_dataflow_scope(kind):
-    """An allocation in a loop that is not in a dataflow scope only states that the loop carries no contents."""
-    sdfg = _map_in_control_flow(kind)
-    tree = sdfg.as_schedule_tree()
+def test_allocation_around_map(kind):
+    """An allocation in a loop around a map creates one container per iteration of the loop, which the map shares."""
+    tree = _map_in_control_flow(kind).as_schedule_tree()
     # A cycle of states is a block with labels and gotos in the tree
     scope = next(node for node in tree.preorder_traversal() if isinstance(node, tn.MapScope)).parent
     assert isinstance(scope, tn.LoopScope if kind == "loop" else tn.GBlock)
     index = next(i for i, node in enumerate(scope.children) if isinstance(node, tn.MapScope))
     scope.children.insert(index, tn.AllocNode(target="shared"))
     scope.children[index].parent = scope
-    tree.containers["shared"].lifetime = dace.AllocationLifetime.Region
     result = tree.as_sdfg(simplify=False)
-    assert result.arrays["shared"].transient
-    assert result.arrays["shared"].lifetime == dace.AllocationLifetime.Region
+    assert _lifetime(result, "shared") == dace.AllocationLifetime.Region(levels_up=0)
     assert not _is_local_to_map(result, "shared")
 
 
@@ -369,15 +472,14 @@ if __name__ == "__main__":
         for simplified in (False, True):
             test_control_flow_in_map(control_flow, simplified)
             test_map_in_control_flow(control_flow, simplified)
-    test_allocation_within_control_flow(tn.IfScope)
-    test_allocation_within_control_flow(tn.ForScope)
-    test_allocation_without_dataflow_scope("loop")
-    test_allocation_without_dataflow_scope("cycle")
-    for create_program in PROGRAMS:
-        test_allocation_is_recorded(create_program)
-        test_roundtrip(create_program, False)
-        test_roundtrip(create_program, True)
-    test_transient_outside_of_maps_is_shared()
-    test_access_outside_of_the_allocating_scope()
-    test_copies_of_maps_have_their_own_containers()
-    test_maps_that_only_allocate_are_empty()
+    for map_around in (False, True):
+        test_position_is_region_lifetime(0, tn.IfScope, map_around)
+        test_position_is_region_lifetime(1, tn.ForScope, map_around)
+        test_position_is_region_lifetime(2, tn.ForScope, map_around)
+        test_allocation_outside_of_loops(map_around)
+    test_negative_level_in_tree()
+    test_allocation_after_use()
+    test_allocation_in_one_branch()
+    test_other_lifetimes_are_kept()
+    test_allocation_around_map("loop")
+    test_allocation_around_map("cycle")

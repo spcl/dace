@@ -57,6 +57,15 @@ def _arrays_from_json(obj, context=None):
     return OrderedDict((k, serialize.from_json(v, context)) for k, v in obj)
 
 
+def _set_lifetime(descriptor: "Data", lifetime: dtypes.AllocationLifetime) -> None:
+    """Sets the lifetime of a data descriptor. ``Scope`` without a level was the name of ``Automatic``."""
+    if lifetime.is_template:
+        if lifetime != dtypes.AllocationLifetime.Scope:
+            raise TypeError("The Region lifetime needs a level, e.g., AllocationLifetime.Region(levels_up=0)")
+        lifetime = dtypes.AllocationLifetime.Automatic
+    descriptor._lifetime = lifetime
+
+
 @make_properties
 class Data:
     """Data type descriptors that can be used as references to memory.
@@ -80,7 +89,8 @@ class Data:
         dtype=dtypes.AllocationLifetime,
         category="Memory",
         desc="Data allocation span",
-        default=dtypes.AllocationLifetime.Scope,
+        default=dtypes.AllocationLifetime.Automatic,
+        setter=_set_lifetime,
     )
     location = DictProperty(
         key_type=str, value_type=str, category="Memory", desc="Full storage location identifier (e.g., rank, GPU ID)"
@@ -127,7 +137,7 @@ class Data:
 
     @property
     def toplevel(self):
-        return self.lifetime is not dtypes.AllocationLifetime.Scope
+        return self.lifetime is not dtypes.AllocationLifetime.Automatic
 
     def is_equivalent(self, other: "Data", symbol_mapping: SymbolMapping | None = None) -> bool:
         """
@@ -299,7 +309,7 @@ class Scalar(Data):
         storage=dtypes.StorageType.Default,
         allow_conflicts=False,
         location=None,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
         debuginfo=None,
     ):
         self.allow_conflicts = allow_conflicts
@@ -525,7 +535,7 @@ class Array(Data):
         strides=None,
         offset=None,
         may_alias=False,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
         alignment=0,
         debuginfo=None,
         total_size=None,
@@ -844,7 +854,7 @@ class ContainerArray(Array):
         strides=None,
         offset=None,
         may_alias=False,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
         alignment=0,
         debuginfo=None,
         total_size=None,
@@ -927,7 +937,7 @@ class Stream(Data):
         storage=dtypes.StorageType.Default,
         location=None,
         offset=None,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
         debuginfo=None,
     ):
 
@@ -1113,7 +1123,7 @@ class Structure(Data):
         transient: bool = False,
         storage: dtypes.StorageType = dtypes.StorageType.Default,
         location: dict[str, str] = None,
-        lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Scope,
+        lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Automatic,
         debuginfo: dtypes.DebugInfo = None,
     ):
 
@@ -1367,7 +1377,7 @@ class View:
                 name=viewed_container.name,
                 storage=viewed_container.storage,
                 location=viewed_container.location,
-                lifetime=dtypes.AllocationLifetime.Scope,
+                lifetime=dtypes.AllocationLifetime.Automatic,
                 debuginfo=debuginfo,
             )
         elif isinstance(viewed_container, ContainerArray):
@@ -1380,7 +1390,7 @@ class View:
                 strides=viewed_container.strides,
                 offset=viewed_container.offset,
                 may_alias=viewed_container.may_alias,
-                lifetime=dtypes.AllocationLifetime.Scope,
+                lifetime=dtypes.AllocationLifetime.Automatic,
                 alignment=viewed_container.alignment,
                 debuginfo=debuginfo,
                 total_size=viewed_container.total_size,
@@ -1398,7 +1408,7 @@ class View:
                 strides=viewed_container.strides,
                 offset=viewed_container.offset,
                 may_alias=viewed_container.may_alias,
-                lifetime=dtypes.AllocationLifetime.Scope,
+                lifetime=dtypes.AllocationLifetime.Automatic,
                 alignment=viewed_container.alignment,
                 debuginfo=debuginfo,
                 total_size=viewed_container.total_size,
@@ -1468,7 +1478,7 @@ class Reference:
 
         # References are always transient and bound where they are used
         result.transient = True
-        result.lifetime = dtypes.AllocationLifetime.Scope
+        result.lifetime = dtypes.AllocationLifetime.Automatic
         return result
 
 
@@ -1487,7 +1497,7 @@ class ArrayView(Array, View):
 
         # We ensure that allocation lifetime is always set to Scope, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Scope:
+        if self.lifetime != dtypes.AllocationLifetime.Automatic:
             raise ValueError("Only Scope allocation lifetime is supported for Views")
 
     def as_array(self):
@@ -1518,7 +1528,7 @@ class StructureView(Structure, View):
 
         # We ensure that allocation lifetime is always set to Scope, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Scope:
+        if self.lifetime != dtypes.AllocationLifetime.Automatic:
             raise ValueError("Only Scope allocation lifetime is supported for Views")
 
     def as_structure(self):
@@ -1545,7 +1555,7 @@ class ContainerView(ContainerArray, View):
         strides=None,
         offset=None,
         may_alias=False,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
         alignment=0,
         debuginfo=None,
         total_size=None,
@@ -1578,7 +1588,7 @@ class ContainerView(ContainerArray, View):
 
         # We ensure that allocation lifetime is always set to Scope, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Scope:
+        if self.lifetime != dtypes.AllocationLifetime.Automatic:
             raise ValueError("Only Scope allocation lifetime is supported for ContainerViews")
 
     def as_array(self):
@@ -1600,7 +1610,7 @@ class ArrayReference(Array, Reference):
 
         # We ensure that allocation lifetime is always set to Scope, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Scope:
+        if self.lifetime != dtypes.AllocationLifetime.Automatic:
             raise ValueError("Only Scope allocation lifetime is supported for References")
 
     def as_array(self):
@@ -1622,7 +1632,7 @@ class StructureReference(Structure, Reference):
 
         # We ensure that allocation lifetime is always set to Scope, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Scope:
+        if self.lifetime != dtypes.AllocationLifetime.Automatic:
             raise ValueError("Only Scope allocation lifetime is supported for References")
 
         if "set" in self.members:
@@ -1648,7 +1658,7 @@ class ContainerArrayReference(ContainerArray, Reference):
 
         # We ensure that allocation lifetime is always set to Scope, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Scope:
+        if self.lifetime != dtypes.AllocationLifetime.Automatic:
             raise ValueError("Only Scope allocation lifetime is supported for References")
 
     def as_array(self):

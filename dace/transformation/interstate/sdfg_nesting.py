@@ -1020,7 +1020,7 @@ class InlineTransients(transformation.SingleStateTransformation):
                 continue
             # Needs to be allocated in "Scope" or "Persistent" lifetime
             if desc.lifetime not in (
-                dtypes.AllocationLifetime.Scope,
+                dtypes.AllocationLifetime.Automatic,
                 dtypes.AllocationLifetime.Persistent,
                 dtypes.AllocationLifetime.External,
             ):

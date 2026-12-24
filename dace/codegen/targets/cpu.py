@@ -52,6 +52,7 @@ def register_array_on_stack(sdfg: SDFG, nodedesc: data.Data, arrsize, lifetime, 
             and not declared
             and lifetime
             in (
+                dtypes.AllocationLifetime.Automatic,
                 dtypes.AllocationLifetime.Scope,
                 dtypes.AllocationLifetime.State,
                 dtypes.AllocationLifetime.Region,

@@ -1072,7 +1072,7 @@ def replicate_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> S
 
         if (
             isinstance(node, nodes.AccessNode)
-            and node.desc(sdfg).lifetime == dtypes.AllocationLifetime.Scope
+            and node.desc(sdfg).lifetime == dtypes.AllocationLifetime.Automatic
             and node.desc(sdfg).transient
         ):
             to_find_new_names.add(node_copy)

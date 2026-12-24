@@ -2036,7 +2036,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 node
                 for node in state.data_nodes()
                 if isinstance(node.desc(sdfg), dace.data.Stream)
-                and node.desc(sdfg).lifetime == dtypes.AllocationLifetime.Scope
+                and node.desc(sdfg).lifetime == dtypes.AllocationLifetime.Automatic
             ]
 
             # A state machine needs a barrier between its states wherever it runs: a nested SDFG

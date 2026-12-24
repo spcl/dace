@@ -22,7 +22,9 @@ from dace.sdfg import scope as sdscope
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
+    BreakBlock,
     ConditionalBlock,
+    ContinueBlock,
     ControlFlowBlock,
     ControlFlowRegion,
     LoopRegion,
@@ -787,6 +789,15 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             top_transient = top_desc.transient
             top_storage = top_desc.storage
             top_lifetime = top_desc.lifetime
+            if top_lifetime is dtypes.AllocationLifetime.State:
+                top_lifetime = dtypes.AllocationLifetime.Scope(levels_up=-1)
+            elif top_lifetime is dtypes.AllocationLifetime.SDFG or (
+                # Only arrays can be declared and allocated at different locations
+                top_lifetime == dtypes.AllocationLifetime.Region and not isinstance(desc, data.Array)
+            ):
+                if top_lifetime == dtypes.AllocationLifetime.Region and top_lifetime.levels_up != -1:
+                    warn_adjusted_lifetime(name, desc, "only arrays can be allocated within the regions of an SDFG")
+                top_lifetime = dtypes.AllocationLifetime.Region(levels_up=-1)
             if not top_transient:
                 continue
             if name in sdfg.constants_prop:
@@ -847,9 +858,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             # a kernel).
             alloc_scope: nodes.EntryNode | SDFGState | SDFG = None
             alloc_state: SDFGState = None
-            if top_lifetime is dtypes.AllocationLifetime.SDFG or (
-                name in shared_transients[sdfg.cfg_id] and top_lifetime is not dtypes.AllocationLifetime.Region
-            ):
+            if name in shared_transients[sdfg.cfg_id]:
                 # SDFG descriptors are allocated in the beginning of their SDFG
                 alloc_scope = sdfg
                 if first_state_instance is not None:
@@ -857,29 +866,11 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 # If unused, skip
                 if first_node_instance is None:
                     continue
-            elif top_lifetime == dtypes.AllocationLifetime.Region:
-                # Region memory is allocated between its first and last use in a control flow region (see below)
-                if first_node_instance is None:
-                    continue
-                alloc_scope = sdfg
-                alloc_state = first_state_instance
-            elif top_lifetime == dtypes.AllocationLifetime.State:
-                # State memory is either allocated in the beginning of the
-                # containing state or the SDFG (if used in more than one state)
-                curstate: SDFGState = None
-                multistate = False
-                for state in sdfg.states():
-                    if any(n.data == name for n in state.data_nodes()):
-                        if curstate is not None:
-                            multistate = True
-                            break
-                        curstate = state
-                if multistate:
-                    alloc_scope = sdfg
-                else:
-                    alloc_scope = curstate
-                    alloc_state = curstate
-            elif top_lifetime == dtypes.AllocationLifetime.Scope:
+            elif top_lifetime in (
+                dtypes.AllocationLifetime.Automatic,
+                dtypes.AllocationLifetime.Scope,
+                dtypes.AllocationLifetime.Region,
+            ):
                 # Scope memory (default) is either allocated in the innermost
                 # scope (e.g., Map, Consume) it is used in (i.e., greatest
                 # common denominator), or in the SDFG if used in multiple states
@@ -947,6 +938,25 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 else:
                     alloc_scope = curscope
                     alloc_state = curstate
+                    if top_lifetime is not dtypes.AllocationLifetime.Automatic and curstate is not None:
+                        # The scopes around all accesses, starting with the innermost
+                        entries = []
+                        while isinstance(curscope, nodes.EntryNode):
+                            entries.append(curscope)
+                            curscope = curstate.entry_node(curscope)
+                        num_levels = len(entries) + 1
+                        level = sdscope.allocating_scope_level(entries, desc)
+                        requested_level = num_levels - 1
+                        if top_lifetime == dtypes.AllocationLifetime.Scope:
+                            requested_level = sdscope.nesting_level(top_lifetime.levels_up, num_levels)
+                            if not -num_levels <= top_lifetime.levels_up < num_levels:
+                                warn_adjusted_lifetime(name, desc, f"there are {num_levels} levels")
+                        if level != requested_level:
+                            warn_adjusted_lifetime(name, desc, f"{top_storage} cannot be allocated outside of a kernel")
+                        if level < len(entries):
+                            alloc_scope = entries[level]
+                        else:
+                            alloc_scope = curstate if top_lifetime == dtypes.AllocationLifetime.Scope else sdfg
             else:
                 raise TypeError(f'Unrecognized allocation lifetime "{desc.lifetime}"')
 
@@ -982,49 +992,94 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
 
             if curscope is None:
                 curscope = top_sdfg
+            if curscope is not alloc_scope and top_lifetime is not dtypes.AllocationLifetime.Automatic:
+                warn_adjusted_lifetime(name, desc, f"{top_storage} memory cannot be allocated there")
 
-            # Allocating in every iteration of a loop loses the values that the loop carries. Thus, allocate just before
-            # the outermost loop in which the size stays the same. This is also correct if the loop carries no values, as
-            # the contents of a new allocation are undefined. Containers with defined contents (zeroed
-            # memory, streams) and containers with an explicit ``State`` lifetime are allocated where they are used.
+            # Allocating in every iteration of a loop loses the values that the loop carries. Thus, by default, allocate
+            # just before the outermost loop in which the size stays the same. This is also correct if the loop carries no
+            # values, as the contents of a new allocation are undefined. Containers with defined contents (zeroed memory,
+            # streams) are allocated where they are used.
+            in_innermost_region = False
+            is_automatic = top_lifetime is dtypes.AllocationLifetime.Automatic or (
+                top_lifetime == dtypes.AllocationLifetime.Scope and alloc_scope is sdfg
+            )
+            if top_lifetime == dtypes.AllocationLifetime.Scope and alloc_scope is sdfg:
+                warn_adjusted_lifetime(name, desc, "it is used in several states")
+            is_zeroed = any(node.setzero for _, node in access_instances[sdfg.cfg_id].get(name, []))
             if (
-                top_lifetime in (dtypes.AllocationLifetime.Scope, dtypes.AllocationLifetime.SDFG)
+                ((is_automatic and not is_zeroed) or top_lifetime == dtypes.AllocationLifetime.Region)
                 and isinstance(desc, (data.Array, data.Scalar))
                 and not isinstance(desc, (data.View, data.Reference))
                 and first_state_instance is not None
                 and cursdfg is sdfg
                 and not isinstance(curscope, nodes.EntryNode)
-                and not any(node.setzero for _, node in access_instances[sdfg.cfg_id][name])
                 and self._can_allocate(sdfg, first_state_instance, desc, sdfg)
             ):
                 changing_sizes = {str(s) for s in desc.free_symbols} - set(fsyms[sdfg.cfg_id])
                 states = dtypes.deduplicate([state for state, _ in access_instances[sdfg.cfg_id][name]])
-                if not changing_sizes:
-                    if any(in_cycle(state) for state in states):
-                        curscope = sdfg
+                block = None
+                if is_automatic:
+                    if not changing_sizes:
+                        if any(in_cycle(state) for state in states):
+                            curscope = sdfg
+                    else:
+                        loops = [
+                            b for b in blocks_with_constant_size(states, changing_sizes) if isinstance(b, LoopRegion)
+                        ]
+                        if loops:
+                            block = loops[-1]
+                        elif in_unstructured_loop(states, changing_sizes):
+                            warnings.warn(
+                                f'Container "{name}" is allocated in every iteration of a loop that has no loop region, '
+                                "as its size is only known after the SDFG starts. Values do not carry over between "
+                                "iterations."
+                            )
                 else:
-                    loop = outermost_loop_of_allocation(states, changing_sizes)
-                    if loop is not None:
-                        self.to_allocate[sdfg].append((sdfg, None, nodes.AccessNode(name), True, False, False))
-                        self.to_allocate[loop].append(
-                            (sdfg, first_state_instance, first_node_instance, False, True, False)
-                        )
-                        self.to_allocate[loop].append(
-                            (sdfg, last_state_instance, last_node_instance, False, False, True)
-                        )
-                        self.where_allocated[(sdfg, name)] = sdfg
-                        continue
-                    if in_unstructured_loop(states, changing_sizes):
-                        warnings.warn(
-                            f'Container "{name}" is allocated in every iteration of a loop that has no loop region, as '
-                            "its size is only known after the SDFG starts. Values do not carry over between iterations."
-                        )
+                    around = cfg_analysis.blocks_around(states)
+                    level = sdscope.nesting_level(top_lifetime.levels_up, len(around) + 1)
+                    if not -len(around) - 1 <= top_lifetime.levels_up <= len(around):
+                        warn_adjusted_lifetime(name, desc, f"there are {len(around) + 1} levels")
+                    can_allocate_separately = desc.storage in (
+                        dtypes.StorageType.CPU_Heap,
+                        dtypes.StorageType.CPU_Pinned,
+                        dtypes.StorageType.GPU_Global,
+                    )
+                    if level < len(around) and not changing_sizes and not can_allocate_separately:
+                        # The allocation is the declaration of a variable, which has to be visible to all uses
+                        if level == 0 and len(states) == 1:
+                            curscope = states[0]
+                        else:
+                            warn_adjusted_lifetime(name, desc, f"{top_storage} is allocated once per function")
+                    elif level < len(around) or changing_sizes:
+                        # Allocating in a region is the same as allocating just before the next inner region. If control
+                        # flow leaves the region from there, the allocation has to be further out to be freed.
+                        candidates = blocks_with_constant_size(states, changing_sizes)
+                        if level > len(candidates):
+                            level = len(candidates)
+                            symbols = ", ".join(sorted(changing_sizes))
+                            warn_adjusted_lifetime(name, desc, f"its size changes in the region (symbols: {symbols})")
+                        requested_level = level
+                        while 0 < level < len(candidates) and leaves_parent_region(candidates[level - 1]):
+                            level += 1
+                        if level != requested_level:
+                            warn_adjusted_lifetime(name, desc, "break or continue would skip its deallocation")
+                        block = candidates[level - 1] if level > 0 else None
+                        in_innermost_region = level == 0
+
+                if block is not None:
+                    self.to_allocate[sdfg].append((sdfg, None, nodes.AccessNode(name), True, False, False))
+                    self.to_allocate[block].append(
+                        (sdfg, first_state_instance, first_node_instance, False, True, False)
+                    )
+                    self.to_allocate[block].append((sdfg, last_state_instance, last_node_instance, False, False, True))
+                    self.where_allocated[(sdfg, name)] = sdfg
+                    continue
 
             # Check if Array/View is dependent on non-free SDFG symbols
             # NOTE: Tuple is (SDFG, State, Node, declare, allocate, deallocate)
             fsymbols = fsyms[sdfg.cfg_id]
             if not isinstance(curscope, nodes.EntryNode) and (
-                (top_lifetime is dtypes.AllocationLifetime.Region and curscope is sdfg and isinstance(desc, data.Array))
+                in_innermost_region
                 or utils.is_nonfree_sym_dependent(first_node_instance, desc, first_state_instance, fsymbols)
             ):
                 # Allocate in first State, deallocate in last State
@@ -1045,7 +1100,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                     first_block, last_block = paired_allocation_blocks(
                         [state for state, _ in instances], dom_cache=dom_cache
                     )
-                    if first_block is first_state_instance and top_lifetime is not dtypes.AllocationLifetime.Region:
+                    if first_block is first_state_instance and not in_innermost_region:
                         self.to_allocate[curscope].append(
                             (sdfg, first_state_instance, first_node_instance, True, False, False)
                         )
@@ -1408,7 +1463,7 @@ def blocks_in_cycle(region: ControlFlowRegion, block: ControlFlowBlock) -> set[C
     return cycle | {block} if cycle or has_self_loop else set()
 
 
-def assigned_symbols(region: ControlFlowRegion) -> set[str]:
+def assigned_symbols(region: AbstractControlFlowRegion) -> set[str]:
     """The symbols that a region (or SDFG) assigns: on its edges, or as the variables of its loops."""
     assigned = {symbol for edge in region.all_interstate_edges() for symbol in edge.data.assignments}
     for block in (region, *region.all_control_flow_regions()):
@@ -1458,33 +1513,42 @@ def in_unstructured_loop(states: list[SDFGState], sizes: set[str]) -> bool:
     return False
 
 
-def outermost_loop_of_allocation(states: list[SDFGState], sizes: set[str]) -> LoopRegion | None:
+def warn_adjusted_lifetime(name: str, desc: data.Data, reason: str) -> None:
+    """Warns that a data container is allocated at a different level than its lifetime requests."""
+    lifetime = str(desc.lifetime).removeprefix("AllocationLifetime.")
+    if desc.lifetime in (dtypes.AllocationLifetime.Scope, dtypes.AllocationLifetime.Region):
+        lifetime = f"{desc.lifetime.name}(levels_up={desc.lifetime.levels_up})"
+    warnings.warn(f'Container "{name}" cannot have the lifetime {lifetime}, using the closest one: {reason}.')
+
+
+def blocks_with_constant_size(states: list[SDFGState], sizes: set[str]) -> list[ControlFlowBlock]:
     """
-    Finds the outermost loop around all accesses of a container in which the size of the container stays the same. The
-    container can be allocated just before this loop, but not before the loops around it, which change the size.
+    Finds the blocks around all accesses of a container in which the size of the container stays the same. The container
+    can be allocated just before each of these blocks, but not before the blocks around them, which change the size.
 
     :param states: The states that access the container.
     :param sizes: The symbols in the size of the container that are assigned in the SDFG.
-    :return: The loop, or None if there is no such loop, or if a symbol has no value before the loop.
+    :return: The blocks, starting with the innermost.
     """
-    regions: list[list[ControlFlowRegion]] = []
-    for state in states:
-        around, region = [], state.parent_graph
-        while not isinstance(region, SDFG):
-            around.append(region)
-            region = region.parent_graph
-        regions.append(around)
-
-    result = None
-    for region in regions[0]:
-        if not isinstance(region, LoopRegion) or not all(any(region is r for r in around) for around in regions):
-            continue
-        if assigned_symbols(region) & sizes:
+    if not sizes <= assigned_symbols(states[0].sdfg):
+        return []  # A symbol has no value before the blocks
+    result = []
+    for block in cfg_analysis.blocks_around(states):
+        if assigned_symbols(block) & sizes:
             break
-        result = region
-    if result is None or not sizes <= assigned_symbols(result.sdfg):
-        return None
+        result.append(block)
     return result
+
+
+def leaves_parent_region(block: ControlFlowBlock) -> bool:
+    """Whether a ``break`` or ``continue`` in a block ends an iteration of a loop around the block."""
+    if isinstance(block, LoopRegion):
+        return False
+    if isinstance(block, (BreakBlock, ContinueBlock)):
+        return True
+    if isinstance(block, ConditionalBlock):
+        return any(leaves_parent_region(branch) for _, branch in block.branches)
+    return isinstance(block, ControlFlowRegion) and any(leaves_parent_region(inner) for inner in block.nodes())
 
 
 class DominatorTree:

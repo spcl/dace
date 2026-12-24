@@ -170,13 +170,47 @@ class ReductionType(Enum):
     Div = auto()  #: Division (only supported in OpenMP)
 
 
-class AllocationLifetime(Enum):
-    """Options for allocation span (when to allocate/deallocate) of data."""
+class AllocationLifetime(ExtensibleAttributeEnum):
+    """
+    Options for the time span in which transient data is allocated.
 
-    Scope = auto()  #: Allocated/Deallocated on innermost scope start/end
-    State = auto()  #: Allocated throughout the containing state
-    Region = auto()  #: Allocated throughout each execution of the innermost control flow region (e.g., loop body)
-    SDFG = auto()  #: Allocated throughout the innermost SDFG (possibly nested)
+    ``Scope`` and ``Region`` choose one of the nested scopes or regions around all uses of a data container. They count
+    from the innermost one (0, 1, ...) or, as indices of Python lists do, from the outermost one (-1, -2, ...). Counting
+    from the outside keeps the meaning if a transformation adds scopes or regions around the uses, and counting from the
+    inside if it adds them further out.
+
+    The lifetime is a request: data is allocated in the closest scope or region in which it can be allocated, i.e., that
+    exists, supports the storage type, and does not change the size of the data. Code generation warns if this is not the
+    requested one. The contents are lost with every allocation, so the user must ensure that no iteration or execution needs contents of
+    a previous one.
+    """
+
+    #: Data that is used in one dataflow scope is allocated in every iteration of the scope (as ``Scope(levels_up=0)``).
+    #: Other data is allocated as rarely as possible, such that loops can carry its contents.
+    Automatic = auto()
+
+    @dataclass(frozen=True)
+    class Scope:
+        """
+        Allocated in every iteration of a dataflow scope (e.g., map or consume) around all uses in a state.
+        ``Scope(levels_up=-1)`` allocates in every execution of the state. Without ``levels_up``, data descriptors use
+        ``Automatic``. Data that is used in several states is allocated as with ``Automatic``.
+        """
+
+        levels_up: int  #: The dataflow scope, from the innermost scope (0) to the state (-1)
+
+    @dataclass(frozen=True)
+    class Region:
+        """
+        Allocated in every execution of a control flow region (e.g., loop body, branch, named region, or function call)
+        around all uses. ``Region(levels_up=-1)`` allocates once in every execution of the SDFG. If the size of the data
+        changes within the region, it is allocated in the closest region around the uses in which it does not.
+        """
+
+        levels_up: int  #: The region, from the innermost region (0) to the SDFG (-1)
+
+    State = auto()  #: Same as ``Scope(levels_up=-1)``
+    SDFG = auto()  #: Same as ``Region(levels_up=-1)``
     Global = auto()  #: Allocated throughout the entire program (outer SDFG)
     Persistent = auto()  #: Allocated throughout multiple invocations (init/exit)
     External = auto()  #: Allocated and managed outside the generated code

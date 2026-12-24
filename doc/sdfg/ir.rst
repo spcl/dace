@@ -207,23 +207,46 @@ for allocation using ``new[]`` and :class:`~dace.dtypes.StorageType.GPU_Global` 
 The full built-in list can be found in the enumeration definition :class:`~dace.dtypes.StorageType`. The enumeration is
 user-extensible, so adding new entries is easy.
 
-**Allocation lifetime** refers to the allocation/deallocation scope of a data container. By default, :class:`~dace.dtypes.AllocationLifetime.Scope`
-is used, which specifies that the access nodes dictate the allocation lifetime --- the innermost common scope in which
-the access nodes with the container's name are used create the allocation lifetime. This means that if an access node
-only exists inside one map scope, the code generator would allocate an array inside it, and deallocate on scope end.
-However, if another access node with the same name is used somewhere else in the SDFG State, the allocation scope will
-become the whole state (or first/last executed state if in different states). The contents of newly allocated memory are
-undefined, so a container that is used in loops is allocated just before the outermost loop in which its size stays the
-same. For example, an array of size ``n`` is allocated in every iteration of a loop that assigns ``n``, but not in every
-iteration of further loops within it. This keeps values that one iteration writes and another reads. If a container does not carry a value between the executions of
-the only state that uses it, :class:`~dace.dtypes.AllocationLifetime.State` allocates it in every execution of the state,
-which may use less memory. :class:`~dace.dtypes.AllocationLifetime.Region` does the same for several states: it allocates
-the container in every execution of the innermost control flow region (e.g., a loop body) around them. Containers whose access nodes set ``setzero`` are allocated, and thus zeroed, where they are used.
-There are other explicit options, such as
-:class:`~dace.dtypes.AllocationLifetime.SDFG`, which fix the lifetime, or even lifetime that *outlives a single SDFG execution*:
-:class:`~dace.dtypes.AllocationLifetime.Persistent` (which can only be used on arrays with sizes that can be determined
-at call-time) triggers allocation in the initialization function upon loading the SDFG library. Multiple invocations
-will not re-allocate memory.
+**Allocation lifetime** (:class:`~dace.dtypes.AllocationLifetime`) refers to the time span in which a data container is
+allocated. There are five options:
+
+* ``Automatic`` (default): A container whose access nodes are all in one dataflow scope (e.g., a map) is allocated in every
+  iteration of that scope, so that each iteration has its own instance. Any other container is allocated as rarely as
+  possible: just before the outermost loop in which its size stays the same, which keeps values that one iteration writes
+  and another reads. Containers whose access nodes set ``setzero`` are allocated, and thus zeroed, where they are used.
+* ``Scope(levels_up=n)``: Allocated in every iteration of a dataflow scope around all uses in a state.
+* ``Region(levels_up=n)``: Allocated in every execution of a control flow region around all uses: a loop body, a branch, a
+  named region, or a function call. This can reduce the memory footprint of a program.
+* ``Persistent``: Allocated in the initialization function upon loading the SDFG library, so that multiple invocations do not
+  re-allocate memory. Can only be used on arrays with sizes that can be determined at call-time.
+* ``External``: Allocated and managed by the user, outside of the generated code.
+
+The levels of ``Scope`` and ``Region`` are indices, as in Python lists. They count from the innermost scope or region (0, 1,
+...), or from the outermost one (-1, -2, ...), which is the state for ``Scope`` and the SDFG for ``Region``. For example, if
+only the innermost of three nested loops uses an array:
+
+.. code-block:: text
+
+    Region(levels_up=-1) or 3:  allocated here, once per execution of the SDFG
+    for i:
+      Region(levels_up=-2) or 2:  allocated here, once per iteration of i
+      for j:
+        Region(levels_up=-3) or 1:  allocated here, once per iteration of j
+        for k:
+          Region(levels_up=-4) or 0:  allocated here, once per iteration of k
+
+Use negative levels if transformations may add regions around the uses (e.g., tiling), and other levels if they may add regions
+further out. Every allocation discards the contents. Thus, only choose a level if neither the loop of this level, nor any
+loop around it, carries values of the container from one iteration to the next.
+
+.. note::
+    The lifetime is a request. The container is allocated at the requested level, or at the closest level at which this is
+    possible. For example, an array of size ``n`` cannot be allocated outside of a loop that assigns ``n``, a level may not
+    exist, or the storage type may not support it. In particular, registers and shared memory of a GPU kernel cannot be
+    allocated outside of the kernel. Global GPU memory cannot be allocated in a kernel, but it can be allocated outside of
+    it, where each thread receives its own part. Code generation raises a warning with the reason in such cases.
+
+The older options ``State`` and ``SDFG`` are the same as ``Scope(levels_up=-1)`` and ``Region(levels_up=-1)``.
 
 Lastly, constants from ``sdfg.constants`` can also be used with access nodes. This automatically happens, for example,
 when using compile-time constant arrays:

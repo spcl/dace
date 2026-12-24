@@ -7,7 +7,7 @@ from enum import Enum, auto
 from types import TracebackType
 from typing import Final
 
-from dace import data, subsets, symbolic, utils
+from dace import data, dtypes, subsets, symbolic, utils
 from dace.memlet import Memlet
 from dace.sdfg import memlet_utils as mmu
 from dace.sdfg import nodes, propagation
@@ -98,7 +98,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         start_state: SDFGState | None = None,
         boundary_behavior: StateBoundaryBehavior = StateBoundaryBehavior.STATE_TRANSITION,
         max_nested_sdfg: int = 1000,
-        allocations: dict[int, set[str]] | None = None,
+        allocations: dict[int, dict[str, dtypes.AllocationLifetime]] | None = None,
     ) -> None:
         self._boundary_behavior = boundary_behavior
         """How state boundaries that do not require a state transition are converted."""
@@ -148,12 +148,20 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
 
         self._max_nested_sdfg = max_nested_sdfg
 
-        self._allocations: dict[int, set[str]] = allocations if allocations is not None else {}
-        """Mapping of id(dataflow scope) -> containers that every iteration of the scope allocates, for the scopes that
-        were not converted yet."""
+        self._allocations = allocations if allocations is not None else {}
+        """Mapping of id(dataflow scope) -> containers that every iteration of the scope allocates and their lifetimes, for
+        the scopes that were not converted yet."""
 
-        self._local_containers: list[set[str]] = []
+        self._local_containers: list[dict[str, dtypes.AllocationLifetime]] = []
         """The containers that each of the dataflow scopes that are being converted allocates."""
+
+    def _add_local_containers(self, sdfg: SDFG, containers: dict[str, dtypes.AllocationLifetime]) -> None:
+        """Adds containers that a dataflow scope allocates to an SDFG, if they do not exist."""
+        for name, lifetime in containers.items():
+            if name not in sdfg.arrays:
+                descriptor = copy.deepcopy(self._ctx.root.containers[name])
+                descriptor.lifetime = lifetime
+                sdfg.add_datadesc(name, descriptor)
 
     def _parent_sdfg_with_array(self, name: str, sdfg: SDFG) -> SDFG:
         """Find the closest parent SDFG containing an array with the given name."""
@@ -608,9 +616,8 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         start_state = inner_sdfg.add_state("nested_root", is_start_block=True)
 
         # Containers that an iteration allocates are transients of the nested SDFG, if it is the iteration
-        local_containers = self._local_containers[-1] if scope_body else self._allocations.pop(id(node), set())
-        for name in sorted(local_containers):
-            inner_sdfg.add_datadesc(name, copy.deepcopy(self._ctx.root.containers[name]))
+        local_containers = self._local_containers[-1] if scope_body else self._allocations.pop(id(node), {})
+        self._add_local_containers(inner_sdfg, local_containers)
 
         # update stacks and current state
         old_state_label = self._current_state.label
@@ -627,7 +634,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         assert len(self._state_stack) == state_stack_size
         _, connectors = self._dataflow_stack.pop()
         assert len(self._dataflow_stack) == dataflow_stack_size
-        connectors = {direction: names - local_containers for direction, names in connectors.items()}
+        connectors = {direction: names - local_containers.keys() for direction, names in connectors.items()}
 
         # insert nested SDFG
         nsdfg = self._current_state.add_nested_sdfg(
@@ -784,7 +791,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         if nest:
             nested_body = _NestedSDFGScope(children=body, parent=node)
             # The rest of the iteration is now in the nested SDFG
-            self._allocations[id(nested_body)] = self._allocations.pop(id(node), set())
+            self._allocations[id(nested_body)] = self._allocations.pop(id(node), {})
             node.children = [pop, nested_body]
         else:
             node.children = [pop] + body
@@ -846,7 +853,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         self._dynamic_scope_inputs.clear()
 
         self._dataflow_stack.append((map_entry, dict()))
-        self._local_containers.append(self._allocations.pop(id(node), set()))
+        self._local_containers.append(self._allocations.pop(id(node), {}))
 
         # visit children inside the map
         type_of_children = [type(child) for child in node.children]
@@ -860,8 +867,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         elif any(isinstance(child, tn.StateBoundaryNode) for child in node.children):
             self._insert_nested_sdfg(node, sdfg, scope_body=True)
         else:
-            for name in sorted(self._local_containers[-1] - sdfg.arrays.keys()):
-                sdfg.add_datadesc(name, copy.deepcopy(self._ctx.root.containers[name]))
+            self._add_local_containers(sdfg, self._local_containers[-1])
             with _TreeScope(node, self._ctx, self._current_state):
                 self.visit(node.children, sdfg=sdfg)
 
@@ -1448,6 +1454,10 @@ def from_schedule_tree(
         code.update(copy.deepcopy(tree_code))
 
     allocations = _extract_allocations(stree)
+    for scope, containers in allocations:
+        if scope is None:
+            for name, lifetime in containers.items():
+                result.arrays[name].lifetime = lifetime
 
     # Restructure or nest the targets of forward gotos, such that they can be lowered to return blocks
     _lower_forward_gotos(stree)
@@ -1461,7 +1471,7 @@ def from_schedule_tree(
     converter = _StreeToSDFG(
         boundary_behavior=state_boundary_behavior,
         max_nested_sdfg=max_nested_sdfgs,
-        allocations={id(scope): names for scope, names in allocations},
+        allocations={id(scope): containers for scope, containers in allocations if scope is not None},
     )
     converter.visit(stree, sdfg=result)
     converter.connect_barriers()
@@ -1469,7 +1479,7 @@ def from_schedule_tree(
 
     # Containers that only nested SDFGs allocate do not exist in the top-level SDFG
     accessed = {node.root_data for state in result.states() for node in state.data_nodes()}
-    for name in set().union(*(names for _, names in allocations)) - accessed:
+    for name in set().union(*(containers for scope, containers in allocations if scope is not None)) - accessed:
         result.remove_data(name, validate=False)
 
     # Memlet directions (src/dst subsets) are determined when edges are added. Scope pass-through edges are
@@ -1489,35 +1499,74 @@ def from_schedule_tree(
     return result
 
 
-def _extract_allocations(stree: tn.ScheduleTreeRoot) -> list[tuple[tn.DataflowScope, set[str]]]:
+def _extract_allocations(
+    stree: tn.ScheduleTreeRoot,
+) -> list[tuple[tn.DataflowScope | None, dict[str, dtypes.AllocationLifetime]]]:
     """
-    Removes the allocation nodes from a schedule tree, and returns the containers that every dataflow scope allocates.
+    Removes the allocation nodes from a schedule tree, and returns which containers every dataflow scope allocates.
 
     :param stree: The schedule tree, which is modified in-place.
+    :return: Pairs of a dataflow scope and the containers it allocates, with their lifetimes. Allocations that are not in
+             a dataflow scope are returned with None instead of the scope.
     :raises ValueError: If a container that a scope allocates is also accessed outside of such scopes.
     """
-    allocations: dict[int, tuple[tn.DataflowScope, set[str]]] = {}
-    for node in list(stree.preorder_traversal()):
-        if not isinstance(node, tn.AllocNode):
+    owners: dict[int | None, tn.DataflowScope | None] = {}
+    allocations: dict[tuple[int | None, str], list[tuple[int, tn.AllocNode]]] = defaultdict(list)
+    names: set[str] = set()
+    all_nodes = list(stree.preorder_traversal())
+    for position, node in enumerate(all_nodes):
+        if isinstance(node, tn.AllocNode) and node.target in stree.containers:
+            owner = next((scope for scope in _ancestors(node) if isinstance(scope, tn.DataflowScope)), None)
+            key = id(owner) if owner is not None else None
+            owners[key] = owner
+            allocations[key, node.target].append((position, node))
+            names.add(node.target)
+    if not allocations:
+        return []
+
+    # Find the scopes around all uses of the containers, from the outermost to the innermost, and the first use
+    scopes_around_uses: dict[tuple[int | None, str], list[tn.ScheduleTreeScope]] = {}
+    first_use: dict[tuple[int | None, str], int] = {}
+    for position, node in enumerate(all_nodes):
+        if isinstance(node, tn.AllocNode):
             continue
-        owner = next((scope for scope in _ancestors(node) if isinstance(scope, tn.DataflowScope)), None)
-        if owner is not None and node.target in stree.containers:
-            allocations.setdefault(id(owner), (owner, set()))[1].add(node.target)
-        del node.parent.children[_list_index(node.parent.children, node)]
+        for name in names & (names_read(node) | names_written(node)):
+            path = _ancestors(node)[::-1]
+            key = next((id(scope) for scope in reversed(path) if (id(scope), name) in allocations), None)
+            if key is None and (None, name) not in allocations:
+                raise ValueError(f'Container "{name}" is accessed outside of the dataflow scope that allocates it')
+            first_use.setdefault((key, name), position)
+            previous = scopes_around_uses.get((key, name), path)
+            scopes_around_uses[key, name] = [a for a, b in zip(previous, path) if a is b]
 
-    allocated = set().union(*(names for _, names in allocations.values()))
+    def lifetime_of(key: int | None, name: str) -> dtypes.AllocationLifetime:
+        lifetime = stree.containers[name].lifetime
+        if lifetime not in (dtypes.AllocationLifetime.Automatic, dtypes.AllocationLifetime.Region):
+            return lifetime
+        if len(allocations[key, name]) == 1 and (key, name) in first_use:
+            ((position, allocation),) = allocations[key, name]
+            # Control flow scopes between the allocating dataflow scope and the next inner one
+            scopes = scopes_around_uses[key, name]
+            if key is not None:
+                scopes = scopes[_list_index(scopes, owners[key]) + 1 :]
+            regions: list[tn.ControlFlowScope] = []
+            for scope in scopes:
+                if isinstance(scope, tn.DataflowScope):
+                    break
+                if isinstance(scope, tn.ControlFlowScope):
+                    regions.append(scope)
+            for levels_up, region in enumerate(reversed(regions)):
+                if region is allocation.parent and position < first_use[key, name]:
+                    return dtypes.AllocationLifetime.Region(levels_up=levels_up)
+        return dtypes.AllocationLifetime.Automatic
 
-    def check_accesses(node: tn.ScheduleTreeNode, outside: set[str]) -> None:
-        if id(node) in allocations:
-            outside = outside - allocations[id(node)][1]
-        for name in outside & (names_read(node) | names_written(node)):
-            raise ValueError(f'Container "{name}" is accessed outside of the dataflow scope that allocates it')
-        if outside and isinstance(node, tn.ScheduleTreeScope):
-            for child in node.children:
-                check_accesses(child, outside)
-
-    check_accesses(stree, allocated)
-    return list(allocations.values())
+    result: dict[int | None, dict[str, dtypes.AllocationLifetime]] = defaultdict(dict)
+    for key, name in allocations:
+        result[key][name] = lifetime_of(key, name)
+    for node in all_nodes:
+        if isinstance(node, tn.AllocNode):
+            del node.parent.children[_list_index(node.parent.children, node)]
+    return [(owners[key], containers) for key, containers in result.items()]
 
 
 def _code_output_key(code_node: nodes.CodeNode, connector: str | None, memlet: Memlet) -> tuple[int, str | int]:

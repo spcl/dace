@@ -17,6 +17,7 @@ from dace.sdfg import dealias, scope
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
+from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.memlet_utils import MemletReplacer
@@ -434,13 +435,14 @@ def _find_allocations(
     sdfg: SDFG, in_dataflow_scope: bool = False, allocations: dict[int, list[str]] | None = None
 ) -> dict[int, list[str]]:
     """
-    Finds the transients of an SDFG, and of all SDFGs nested in it, that are allocated in a dataflow scope. These are
-    the transients of nested SDFGs that run in such a scope, and transients that are only accessed within one scope.
+    Finds the transients of an SDFG, and of all SDFGs nested in it, that are allocated in a dataflow scope or a control
+    flow region. These are the transients of nested SDFGs that run in a dataflow scope, transients that are only accessed
+    within one scope, and transients with a ``Region`` lifetime.
 
     :param sdfg: The SDFG to search.
     :param in_dataflow_scope: Whether the SDFG itself runs in a dataflow scope.
     :param allocations: The result of the calling function, which is extended.
-    :return: The names of the transients by the ID of the nested SDFG or scope entry node that allocates them.
+    :return: The names of the transients by the ID of the nested SDFG, scope entry node, or region that allocates them.
     """
     allocations = allocations if allocations is not None else {}
 
@@ -451,6 +453,7 @@ def _find_allocations(
             and not isinstance(desc, (data.View, data.Reference))
             and desc.lifetime
             in (
+                dtypes.AllocationLifetime.Automatic,
                 dtypes.AllocationLifetime.Scope,
                 dtypes.AllocationLifetime.State,
                 dtypes.AllocationLifetime.Region,
@@ -460,12 +463,15 @@ def _find_allocations(
 
     # As in code generation, transients of a single state are allocated in the innermost scope around all accesses
     scope_of: dict[str, nd.EntryNode | None] = {}
+    states_of: dict[str, list[SDFGState]] = defaultdict(list)
     shared = set(sdfg.shared_transients(check_toplevel=False))
     for state in sdfg.states():
         parents = state.scope_dict()
         for node in state.nodes():
             if isinstance(node, nd.AccessNode):
                 name = node.root_data
+                if not states_of[name] or states_of[name][-1] is not state:
+                    states_of[name].append(state)
                 if name in scope_of:
                     in_scope = parents[node] is not None and scope_of[name] is not None
                     scope_of[name] = (
@@ -481,7 +487,19 @@ def _find_allocations(
     for name, entry in scope_of.items():
         if not is_allocated_locally(name):
             continue
-        if entry is not None and sdfg.arrays[name].lifetime == dtypes.AllocationLifetime.Scope:
+        lifetime = sdfg.arrays[name].lifetime
+        if lifetime == dtypes.AllocationLifetime.Region:
+            blocks = cfg_analysis.blocks_around(states_of[name])
+            level = scope.nesting_level(lifetime.levels_up, len(blocks) + 1)
+            if level < len(blocks):
+                region = blocks[level]
+                if isinstance(region, ConditionalBlock):
+                    region = states_of[name][0].parent_graph
+                    while region.parent_graph is not blocks[level]:
+                        region = region.parent_graph
+                allocations.setdefault(id(region), []).append(name)
+                continue
+        if entry is not None and lifetime == dtypes.AllocationLifetime.Automatic:
             allocations.setdefault(id(entry), []).append(name)
         elif in_dataflow_scope:
             allocations.setdefault(id(sdfg.parent_nsdfg_node), []).append(name)
@@ -696,6 +714,8 @@ def _block_schedule_tree(block: ControlFlowBlock, allocations: dict[int, list[st
                     children.extend(_isedge_schedule_tree(oedges[0], emit_goto_for_successors=False))
                 else:
                     pivot = None
+
+        children = [tn.AllocNode(target=name) for name in allocations.get(id(block), [])] + children
 
         # Function call regions derive from named regions, but are flattened like any other region
         if isinstance(block, NamedRegion) and not isinstance(block, FunctionCallRegion):

@@ -1149,9 +1149,13 @@ class AllocNode(ScheduleTreeNode):
     Creates a transient data container with undefined contents.
 
     The container belongs to the innermost dataflow scope around this node: every iteration of the scope has its own
-    instance, which exists until the iteration ends. Control flow does not limit its lifetime. If the node runs again
-    (e.g., in the next iteration of a loop), the previous contents are lost. Transients without such a node are created
-    once, when the program starts, and are shared by all iterations of the dataflow scopes that use them.
+    instance, which exists until the iteration ends. If the node runs again (e.g., in the next iteration of a loop), the
+    previous contents are lost. If a control flow scope (e.g., a loop or a branch) contains this node and, after it, all
+    uses of the container, the memory is freed at the end of every execution of that scope. In an SDFG, this is the
+    ``Region`` allocation lifetime. Thus, moving this node chooses where the container is allocated.
+
+    Transients without such a node are created once, when the program starts, and are shared by all iterations of the
+    dataflow scopes that use them.
     """
 
     target: str  #: Name of the created container
