@@ -593,7 +593,7 @@ def test_expansion_gives_a_copy_that_names_only_its_target_its_own_slot():
     assert str(edge.data.other_subset) == "i, 0:2, 0:M"
 
 
-def _growing_scratch_sdfg(size: str) -> dace.SDFG:
+def growing_scratch_sdfg(size: str) -> dace.SDFG:
     """``for i in range(N): buf[0:size] = 2 * a[0:size]; out[i, 0:size] = buf[0:size]``, ``buf`` of ``size``."""
     sdfg = dace.SDFG("growing_scratch")
     sdfg.add_array("a", [M], dace.float64)
@@ -619,14 +619,14 @@ def _growing_scratch_sdfg(size: str) -> dace.SDFG:
 @pytest.mark.parametrize("size, admitted", [("i + 1", False), ("2**i", False), ("M", True)])
 def test_a_buffer_sized_by_the_loop_variable_is_not_expanded(size, admitted):
     """``buf[N, i + 1]`` ahead of the loop has no size, and each iteration would index it with other strides."""
-    sdfg = _growing_scratch_sdfg(size)
+    sdfg = growing_scratch_sdfg(size)
     loop = _single_loop(sdfg)
     assert rescues(sdfg, loop, "buf") == admitted
     assert (iteration_private_buffers(sdfg, loop, {"buf"}) is not None) == admitted
 
 
 def test_a_buffer_sized_by_a_symbol_the_loop_assigns_is_not_expanded():
-    sdfg = _growing_scratch_sdfg("i + 1")
+    sdfg = growing_scratch_sdfg("i + 1")
     loop = _single_loop(sdfg)
     sdfg.add_symbol("n", dace.int64)
     head = loop.add_state_before(loop.start_block, "head", is_start_block=True, assignments={"n": "i + 1"})
