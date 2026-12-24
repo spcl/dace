@@ -63,6 +63,14 @@ def owns_element(kernel: nodes.MapEntry, memlet: Memlet) -> bool:
     return subset.num_elements() == 1 and all(param in indices for param in kernel.map.params)
 
 
+def writes_and_reduces(state: SDFGState, inner_map: nodes.MapEntry) -> bool:
+    """Whether ``inner_map`` writes one container both plainly and through a reduction: lanes fold their partials
+    after every plain write, which no order of the map's iterations does."""
+    edges = [e for e in state.out_edges(state.exit_node(inner_map)) if not e.data.is_empty()]
+    reduced = {e.data.data for e in edges if e.data.wcr is not None}
+    return any(e.data.wcr is None and e.data.data in reduced for e in edges)
+
+
 @properties.make_properties
 class WarpTiling(xf.SingleStateTransformation):
     """
@@ -99,7 +107,8 @@ class WarpTiling(xf.SingleStateTransformation):
     ) -> bool:
         me = self.mapentry
 
-        if len(xfh.get_internal_scopes(graph, me, immediate=True)) == 0:
+        inner = xfh.get_internal_scopes(graph, me, immediate=True)
+        if len(inner) == 0 or any(writes_and_reduces(state, entry) for state, entry in inner):
             return False
 
         # GPU map that has no predefined thread-block maps

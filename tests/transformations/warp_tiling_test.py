@@ -242,6 +242,50 @@ def test_warp_reduction_through_a_shared_connector_adds_every_sum():
     np.testing.assert_allclose(y.get(), initial + A @ x + B @ x, rtol=1e-12)
 
 
+def warp_two_connectors(second_wcr: str | None) -> tuple[dace.SDFG, dace.nodes.MapEntry]:
+    """``A[i, j]`` summed into ``y[i]`` and ``B[i, j]`` written or summed there, each through its own connector."""
+    sdfg = dace.SDFG(f"warp_two_connectors_{'sum' if second_wcr else 'write'}")
+    for name, shape in (("A", ["M", "N"]), ("B", ["M", "N"]), ("y", ["M"])):
+        sdfg.add_array(name, shape, dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    rows, rows_exit = state.add_map("rows", dict(i="0:M"), schedule=dace.ScheduleType.GPU_Device)
+    cols, cols_exit = state.add_map("cols", dict(j="0:N"), schedule=dace.ScheduleType.Sequential)
+    for name, wcr in (("A", "lambda a, b: a + b"), ("B", second_wcr)):
+        copy = state.add_tasklet(f"copy_{name}", {"a"}, {"out"}, "out = a")
+        state.add_memlet_path(state.add_read(name), rows, cols, copy, dst_conn="a", memlet=dace.Memlet(f"{name}[i, j]"))
+        for exit_node, source, connector in ((cols_exit, copy, "out"), (rows_exit, cols_exit, f"OUT_{name}")):
+            exit_node.add_in_connector(f"IN_{name}")
+            exit_node.add_out_connector(f"OUT_{name}")
+            state.add_edge(source, connector, exit_node, f"IN_{name}", dace.Memlet("y[i]", wcr=wcr))
+        state.add_edge(rows_exit, f"OUT_{name}", state.add_write("y"), None, dace.Memlet("y[0:M]", wcr=wcr))
+    sdfg.validate()
+    return sdfg, rows
+
+
+def test_a_plain_write_beside_a_reduction_gets_no_lanes():
+    """Lanes would fold the sum after every plain write, so the kernel keeps one thread per row."""
+    sdfg, rows = warp_two_connectors(None)
+    assert not WarpTiling.can_be_applied_to(sdfg, mapentry=rows)
+    sdfg, rows = warp_two_connectors("lambda a, b: a + b")
+    assert WarpTiling.can_be_applied_to(sdfg, mapentry=rows)
+
+
+@pytest.mark.gpu
+def test_warp_reductions_through_two_connectors_add_both_sums():
+    """Each fold reads the element after the one before wrote it."""
+    import cupy as cp
+
+    sdfg, rows = warp_two_connectors("lambda a, b: a + b")
+    WarpTiling.apply_to(sdfg, mapentry=rows)
+
+    m, n = 37, 300
+    rng = np.random.default_rng(0)
+    A, B, initial = rng.random((m, n)), rng.random((m, n)), rng.random(m)
+    y = cp.asarray(initial)
+    sdfg(A=cp.asarray(A), B=cp.asarray(B), y=y, M=m, N=n)
+    np.testing.assert_allclose(y.get(), initial + A.sum(1) + B.sum(1), rtol=1e-12)
+
+
 def test_warp_tiling_skips_an_ordering_edge_into_a_tasklet():
     """An inner map exit ordered before a tasklet by an empty edge (bout_arakawa's GPU kernel) is lane-strided."""
     sdfg = dace.SDFG("warp_ordering_edge_into_tasklet")
@@ -271,4 +315,6 @@ if __name__ == "__main__":
     test_warp_reduction_leaving_the_kernel_counts_the_global_once()
     test_warp_reduction_moves_every_edge_of_a_shared_connector_to_the_partial()
     test_warp_reduction_through_a_shared_connector_adds_every_sum()
+    test_a_plain_write_beside_a_reduction_gets_no_lanes()
+    test_warp_reductions_through_two_connectors_add_both_sums()
     test_warp_tiling_skips_an_ordering_edge_into_a_tasklet()

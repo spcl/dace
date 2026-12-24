@@ -48,7 +48,7 @@ from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver, is_read
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.dataflow.warp_tiling import WarpTiling
+from dace.transformation.dataflow.warp_tiling import WarpTiling, writes_and_reduces
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
 from dace.transformation.passes.gpu_specialization.block_per_sum import block_per_sum, version_by_owners
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import block_states
@@ -409,7 +409,10 @@ def fence_with_barriers(fill: SDFGState) -> None:
 
 def strided_map_is_safe(state: SDFGState, entry: nodes.MapEntry, private: LanePrivate) -> bool:
     """A strided map's outputs survive lane splitting: a lane-private output is one element reduced
-    with a known identity (folded across the lanes), or nothing outside the map reads it."""
+    with a known identity (folded across the lanes), or nothing outside the map reads it, and no container
+    is both written and reduced."""
+    if writes_and_reduces(state, entry):
+        return False
     inner = set(state.scope_subgraph(entry).nodes())
     params = set(entry.map.params)
     exit_node = state.exit_node(entry)
