@@ -847,7 +847,8 @@ class ScalarFission(ppl.Pass):
             # One dominating scope needs no fission unless undominated accesses share its name: a dead
             # initializer before a loop that rewrites the temporary every iteration keeps the loop's
             # accesses tied to the outer scope, and LoopToMap refuses them.
-            dominated = [w for w in write_scope_dict if w is not None]
+            # A store of undefined contents gives no version: the values stored after it keep the name.
+            dominated = [w for w in write_scope_dict if w is not None and not ap.left_undefined(*w)]
             if len(dominated) == 0 or (len(dominated) == 1 and not undominated):
                 continue
 
@@ -1106,7 +1107,8 @@ class ArrayFission(ScalarFission):
         for name, desc in list(sdfg.arrays.items()):
             if type(desc) is not data.Array or not self.accepts(desc) or desc.may_alias:
                 continue
-            states = index.states(name)
+            # A state that only leaves the array undefined holds no value a version could keep
+            states = [s for s in index.states(name) if not all(ap.left_undefined(s, n) for n in index.nodes(s, name))]
             writers = [s for s in states if any(s.in_degree(n) > 0 for n in index.nodes(s, name))]
             if desc.lifetime != dtypes.AllocationLifetime.Scope or len(writers) < 2:
                 continue

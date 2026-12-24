@@ -12,21 +12,29 @@ from typing import Any
 from dace import SDFG, Memlet
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
-from dace.sdfg.utils import data_in_edges, data_out_edges
+from dace.sdfg.utils import data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes.analysis.analysis import stores_undefined
 from dace.transformation.passes.canonicalize.dead_stores import drop_writer
 
 
-def stores_undefined(state: SDFGState, node: nodes.Node) -> bool:
-    """Whether ``node`` is a tasklet that stores without computing or reading anything."""
-    return (
-        isinstance(node, nodes.Tasklet)
-        and not node.code.as_string.strip()
-        and not data_in_edges(state, node)
-        and bool(data_out_edges(state, node))
-        and not node.has_side_effects(state.sdfg)
-    )
+def remove_if_only_ordering(state: SDFGState, node: nodes.Node) -> None:
+    """Remove ``node`` if no data passes through it any more, and every tasklet behind it that only orders others. The
+    nodes around them take the order over."""
+    if any(not edge.data.is_empty() for edge in state.all_edges(node)):
+        return
+    before, behind = list(state.predecessors(node)), list(state.successors(node))
+    state.remove_node(node)
+    for later in behind:
+        for earlier in before:
+            # A scope entry runs ahead of all of its scope
+            implied = isinstance(earlier, nodes.EntryNode) and state.in_degree(later) > 0
+            if not implied and not state.edges_between(earlier, later):
+                state.add_nedge(earlier, later, Memlet())
+        if isinstance(later, nodes.Tasklet) and not later.in_connectors and not later.out_connectors:
+            if not later.code.as_string.strip() and not later.has_side_effects(state.sdfg):
+                remove_if_only_ordering(state, later)
 
 
 @transformation.explicit_cf_compatible
@@ -56,8 +64,8 @@ class DropUndefinedStores(ppl.Pass):
                         for node in written:
                             state.add_nedge(edge.src, node, Memlet())
                     drop_writer(state, tasklet)
-                    state.remove_nodes_from(
-                        [node for node in written if node in state.nodes() and state.degree(node) == 0]
-                    )
+                    for node in written:
+                        if node in state.nodes():
+                            remove_if_only_ordering(state, node)
                     dropped += 1
         return dropped or None

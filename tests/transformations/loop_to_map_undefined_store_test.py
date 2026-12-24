@@ -177,5 +177,36 @@ def check_values(program, sdfg: dace.SDFG) -> None:
     assert np.array_equal(b, expected)
 
 
+@pytest.mark.parametrize("dtype, dropped", [(dace.float64, 1), (dace.opaque("counted"), None)])
+def test_a_store_into_an_opaque_container_stays(dtype, dropped):
+    """The elements of an opaque type may have a constructor and a destructor, which run only if the array stays."""
+    sdfg = dace.SDFG("store_without_contents")
+    sdfg.add_transient("t", [8], dtype)
+    state = sdfg.add_state()
+    state.add_edge(state.add_tasklet("touch", {}, {"o"}, ""), "o", state.add_write("t"), None, dace.Memlet("t[0]"))
+    assert DropUndefinedStores().apply_pass(sdfg, {}) == dropped
+    assert state.number_of_nodes() == (0 if dropped else 2)
+
+
+def test_a_dropped_store_nobody_uses_leaves_no_node_that_only_orders_others():
+    """``first``, then the store, then an empty tasklet, then ``last``: ``last`` still runs behind ``first``."""
+    sdfg = dace.SDFG("store_between_two_others")
+    for name in ("a", "b", "t"):
+        sdfg.add_array(name, [1], dace.float64, transient=name == "t")
+    state = sdfg.add_state()
+    first, last = (state.add_tasklet(name, {}, {"o"}, "o = 1.0") for name in ("first", "last"))
+    written = [state.add_write(name) for name in "ab"]
+    for tasklet, node in zip((first, last), written):
+        state.add_edge(tasklet, "o", node, None, dace.Memlet(f"{node.data}[0]"))
+    create, order = state.add_tasklet("create", {}, {"o"}, ""), state.add_tasklet("order", {}, {}, "")
+    unused = state.add_write("t")
+    state.add_edge(create, "o", unused, None, dace.Memlet("t[0]"))
+    for earlier, later in ((written[0], create), (unused, order), (order, last)):
+        state.add_nedge(earlier, later, dace.Memlet())
+    assert DropUndefinedStores().apply_pass(sdfg, {}) == 1
+    assert set(state.nodes()) == {first, last, *written}
+    assert [edge.src for edge in state.in_edges(last)] == [written[0]]
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

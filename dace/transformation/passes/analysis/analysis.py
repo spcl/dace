@@ -30,7 +30,7 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
 )
-from dace.sdfg.utils import data_in_edges
+from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.subsets import Range
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -1612,6 +1612,26 @@ def nested_sdfg_writes_exactly(edge: Edge[Memlet]) -> bool:
                 ):
                     return True
     return False
+
+
+def stores_undefined(state: SDFGState, node: nd.Node) -> bool:
+    """Whether ``node`` is a tasklet that stores without computing or reading anything (``np.empty`` in a loop body). A
+    container of an opaque type is left alone: its elements may have a constructor and a destructor, so that it exists
+    at all has an effect."""
+    if not isinstance(node, nd.Tasklet) or node.code.as_string.strip() or data_in_edges(state, node):
+        return False
+    stores = data_out_edges(state, node)
+    return (
+        bool(stores)
+        and not any(isinstance(state.sdfg.arrays[edge.data.data].dtype, dtypes.opaque) for edge in stores)
+        and not node.has_side_effects(state.sdfg)
+    )
+
+
+def left_undefined(state: SDFGState, node: nd.AccessNode) -> bool:
+    """Whether all that ``node`` is written with is undefined contents, which no read may see."""
+    writes = data_in_edges(state, node)
+    return bool(writes) and all(stores_undefined(state, edge.src) for edge in writes)
 
 
 def stores_whole_subset(edge: Edge[Memlet]) -> bool:
