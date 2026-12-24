@@ -12,11 +12,13 @@ import pytest
 
 import dace
 from dace import dtypes, subsets, symbolic
+from dace.libraries.linalg.nodes.solve import Solve
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
 from dace.symbolic import Scale
 from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
 
 N = 64
@@ -729,6 +731,45 @@ def test_a_released_map_hands_the_team_on_past_an_inner_map_of_few_iterations():
         np.testing.assert_allclose(total, expected, rtol=1e-12)
 
 
+def test_a_released_map_hands_the_team_to_the_library_nodes_in_its_body():
+    """contour_integral on its 32 points: each solve copied its matrix and right-hand sides on one core, since schedule
+    inference makes a node inside a sequential map sequential."""
+    sdfg = dace.SDFG("cpu_reduction_axes_released_library_node")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_array("ham", ["M", "M"], dace.float64)
+    sdfg.add_array("rhs", ["M", "M"], dace.float64)
+    sdfg.add_array("solved", [2, "M", "M"], dace.float64)
+    sdfg.add_transient("matrix", ["M", "M"], dace.float64)
+    state = sdfg.add_state()
+    points, points_exit = state.add_map("points", {"p": "0:2"})
+    rows, rows_exit = state.add_map("rows", {"i": "0:M", "j": "0:M"})
+    shifted = state.add_tasklet("shifted", {"h"}, {"out"}, "out = (p + 1) * h")
+    solve = Solve("solve")
+    state.add_node(solve)
+    matrix, whole = state.add_access("matrix"), "0:M, 0:M"
+    state.add_memlet_path(state.add_read("ham"), points, rows, shifted, dst_conn="h", memlet=dace.Memlet("ham[i, j]"))
+    state.add_memlet_path(shifted, rows_exit, matrix, src_conn="out", memlet=dace.Memlet("matrix[i, j]"))
+    state.add_edge(matrix, None, solve, "_ain", dace.Memlet(f"matrix[{whole}]"))
+    state.add_memlet_path(state.add_read("rhs"), points, solve, dst_conn="_bin", memlet=dace.Memlet(f"rhs[{whole}]"))
+    write = state.add_write("solved")
+    state.add_memlet_path(solve, points_exit, write, src_conn="_bout", memlet=dace.Memlet(f"solved[p, {whole}]"))
+    sdfg.validate()
+
+    finalize_for_target(sdfg, "cpu")
+    schedules = {
+        node.label: node.schedule
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, (nodes.MapEntry, nodes.LibraryNode))
+    }
+    assert schedules["points"] == dtypes.ScheduleType.Sequential, schedules
+    assert schedules["solve"] == dtypes.ScheduleType.CPU_Multicore, schedules
+    rng = np.random.default_rng(20261224)
+    ham, rhs, solved = rng.random((20, 20)) + 20 * np.eye(20), rng.random((20, 20)), np.zeros((2, 20, 20))
+    sdfg(ham=ham, rhs=rhs, solved=solved, M=20)
+    for point in range(2):
+        np.testing.assert_allclose(solved[point], np.linalg.solve((point + 1) * ham, rhs), rtol=1e-10)
+
+
 def test_a_tiled_bound_owns_its_element_by_its_exact_form():
     """CloudSC's finalization: a memlet bound that carries an overapproximation is a ``SymExpr``, which has no
     ``free_symbols``."""
@@ -760,4 +801,5 @@ if __name__ == "__main__":
     test_a_flattened_index_is_owned_only_when_the_strides_nest()
     test_a_map_of_few_iterations_hands_the_team_to_the_inner_map_that_owns_the_sums()
     test_a_released_map_hands_the_team_on_past_an_inner_map_of_few_iterations()
+    test_a_released_map_hands_the_team_to_the_library_nodes_in_its_body()
     test_a_tiled_bound_owns_its_element_by_its_exact_form()

@@ -410,11 +410,26 @@ def release_few_trips(
     if not one_trip and not any(wider(e.map.range.num_elements(), count, facts_of) for _, _, e in body):
         return None
     note_sequential(state, wrapper, ONE_TRIP_REASON if one_trip else FEW_TRIPS_REASON.format(count=count))
+    release_library_nodes(state, children[wrapper])
     return [
         (body_state, entry)
         for owner, body_state, entry in body
         if privatize_interior_transients(owner, body_state, entry)
     ]
+
+
+def release_library_nodes(state: SDFGState, body: list[nodes.Node]) -> None:
+    """Let the unscheduled library nodes in the ``body`` of a map that gave up the team (or at the top of a nested
+    SDFG there) use it: schedule inference would make them ``Sequential`` as it does any node inside a map
+    (contour_integral's ``solve``). Small ones are pinned with the other library nodes."""
+    released = [n for n in body if isinstance(n, nodes.LibraryNode)]
+    for nested in body:
+        if isinstance(nested, nodes.NestedSDFG) and nested.sdfg is not None:
+            for inner_state in nested.sdfg.states():
+                released += [n for n in inner_state.scope_children()[None] if isinstance(n, nodes.LibraryNode)]
+    for node in released:
+        if node.schedule == dtypes.ScheduleType.Default:
+            node.schedule = dtypes.ScheduleType.CPU_Multicore
 
 
 def owning_body_maps(
@@ -1028,6 +1043,7 @@ class DecideCpuParallelAxes(ppl.Pass):
             for inner in children[top]:
                 if unscheduled_map(inner):
                     inner.map.schedule = dtypes.ScheduleType.CPU_Multicore
+            release_library_nodes(version, children[top])
         return few.sdfg
 
     def loop_serializes(self, state: SDFGState, node: nodes.LibraryNode) -> bool:
