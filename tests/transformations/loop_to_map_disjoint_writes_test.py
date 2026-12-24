@@ -1,4 +1,5 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests that ``LoopToMap`` parallelizes a loop only when its writes are
 provably non-overlapping across iterations.
 
@@ -16,6 +17,7 @@ import pytest
 
 import dace
 from dace.sdfg import nodes
+from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate import LoopToMap
 
 N = dace.symbol("N")
@@ -369,6 +371,25 @@ def test_loop_to_map_refuses_forward_carried_read():
     sdfg(a=sa, b=sb, c=c.copy(), d=d.copy(), e=e.copy(), CR_N=n)
     assert np.allclose(sa, ra), f"a mismatch: max diff {np.abs(sa - ra).max():.2e}"
     assert np.allclose(sb, rb), f"b mismatch: max diff {np.abs(sb - rb).max():.2e}"
+
+
+@pytest.mark.parametrize("name", ["M", "i_1", "i_2", "i_w", "i_r"])
+@pytest.mark.parametrize("read", ["{} + 1", "{} + 1:{} + 3"])
+def test_a_read_at_a_fixed_index_is_no_parallel_loop_whatever_its_symbol_is_called(name: str, read: str):
+    """``A[i] = A[s + 1] + 1``: iteration ``s + 1`` changes what every later one reads. With ``s`` called ``i_2``, the
+    solver's own name for the second of the two iterations it compares, the conflict was proven absent."""
+    sdfg = dace.SDFG("fixed_read")
+    for symbol in ("N", name):
+        sdfg.add_symbol(symbol, dace.int64)
+    sdfg.add_array("A", ["N"], dace.float64)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    subset = read.format(name, name)
+    tasklet = body.add_tasklet("add", {"a"}, {"o"}, "o = a[0] + 1.0" if ":" in subset else "o = a + 1.0")
+    body.add_edge(body.add_read("A"), None, tasklet, "a", dace.Memlet(f"A[{subset}]"))
+    body.add_edge(tasklet, "o", body.add_write("A"), None, dace.Memlet("A[i]"))
+    assert not LoopToMap.can_be_applied_to(sdfg, loop=loop)
 
 
 if __name__ == "__main__":

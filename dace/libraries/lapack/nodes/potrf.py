@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 from ordered_set import OrderedSet
@@ -34,7 +35,7 @@ class ExpandPotrfPure(ExpandTransformation):
 
 @dace.library.expansion
 class ExpandPotrfOpenBLAS(ExpandTransformation):
-    environments = [blas_environments.openblas.OpenBLAS]
+    environments = [blas_environments.openblas.OpenBLAS, blas_environments.openblas.OpenBLASLapack]
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):

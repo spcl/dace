@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LAPACK ``?SYEVD`` / ``?HEEVD`` library node: all eigenvalues and eigenvectors of a symmetric or
 Hermitian matrix, by divide and conquer (the driver ``numpy.linalg.eigh`` calls).
 
@@ -53,7 +54,7 @@ def info_error(func: str, info: str) -> str:
 
 @dace.library.expansion
 class ExpandSyevdOpenBLAS(ExpandTransformation):
-    environments = [blas_environments.openblas.OpenBLAS]
+    environments = [blas_environments.openblas.OpenBLAS, blas_environments.openblas.OpenBLASLapack]
 
     @staticmethod
     def expansion(node: "Syevd", parent_state: SDFGState, parent_sdfg: SDFG, **kwargs: Any) -> dace.sdfg.nodes.Tasklet:

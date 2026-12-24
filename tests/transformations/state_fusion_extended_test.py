@@ -1,8 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import networkx as nx
 import numpy as np
+import pytest
 
 import dace
 from dace import SDFG, InterstateEdge, Memlet, dtypes
@@ -2678,7 +2680,40 @@ def test_a_read_held_by_an_ordering_edge_in_its_own_state_reads_the_last_instanc
         np.testing.assert_array_equal(out[name], ref[name])
 
 
+@pytest.mark.parametrize("first, second", [("4", "0"), ("4", "5"), ("0", "0"), ("0", "4")])
+def test_a_reassigned_symbol_keeps_no_fact_of_its_old_value(first: str, second: str):
+    """Reproducer: the facts of one state served every state of its region, so after ``k = 0`` the read of ``A[0]``
+    and the write of ``A[k]`` were still proven disjoint by ``k == 4`` and left unordered."""
+    sdfg = SDFG(f"reassigned_{first}_{second}")
+    sdfg.add_symbol("k", dace.int64)
+    for name in "ACD":
+        sdfg.add_array(name, [8], dace.float64)
+    states = [sdfg.add_state(f"s{i}", is_start_block=i == 0) for i in range(5)]
+    for copied, written, target, value in ((states[1], states[2], "C", 1.0), (states[3], states[4], "D", 2.0)):
+        copied.add_edge(copied.add_read("A"), None, copied.add_write(target), None, Memlet("A[0] -> [0]"))
+        tasklet = written.add_tasklet("write", {}, {"out"}, f"out = {value}")
+        written.add_edge(tasklet, "out", written.add_write("A"), None, Memlet("A[k]"))
+    for index, assignments in enumerate(({"k": first}, {}, {"k": second}, {})):
+        sdfg.add_edge(states[index], states[index + 1], InterstateEdge(assignments=assignments))
+
+    FuseStates().apply_pass(sdfg, {})
+
+    for state in sdfg.states():
+        reads = [n for n in state.source_nodes() if isinstance(n, dnodes.AccessNode) and n.data == "A"]
+        for tasklet in (n for n in state.nodes() if isinstance(n, dnodes.Tasklet)):
+            overlapping = second == "0" if "2.0" in tasklet.code.as_string else first == "0"
+            if overlapping:
+                assert all(nx.has_path(state.nx, read, tasklet) for read in reads)
+    A = np.full(8, 7.0)
+    C, D = np.zeros(8), np.zeros(8)
+    sdfg(A=A, C=C, D=D)
+    assert C[0] == 7.0
+    assert D[0] == (1.0 if first == "0" else 7.0)
+
+
 if __name__ == "__main__":
+    for values in (("4", "0"), ("4", "5"), ("0", "0"), ("0", "4")):
+        test_a_reassigned_symbol_keeps_no_fact_of_its_old_value(*values)
     test_aggressive_fusion_orders_only_the_first_writer_the_overwrite_overlaps()
     test_a_read_after_the_overwrite_follows_every_first_writer_it_overlaps()
     test_a_node_only_an_ordering_edge_enters_is_no_writer()

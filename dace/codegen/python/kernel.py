@@ -998,6 +998,9 @@ class KernelAccesses(ast.NodeTransformer):
         func = node.func
         if isinstance(func, ast.Name) and func.id == "ITE" and len(node.args) == 3:
             return ast.Call(ast.parse(self.dialect["where"], mode="eval").body, node.args, [])
+        # A DSL has no truncating division: the tile printer floors where the operands prove it agrees, else refuses
+        if isinstance(func, ast.Name) and func.id == "int_floor" and len(node.args) == 2:
+            return ast.parse(scalar(ast.unparse(node), self.dialect), mode="eval").body
         # A tensor has no builtin extremum or abs; a DSL extremum takes two operands, so Max(a, b, c) nests
         if isinstance(func, ast.Name) and func.id in ("min", "max", "Min", "Max") and len(node.args) >= 2:
             name = ast.Name(func.id.capitalize(), ast.Load())

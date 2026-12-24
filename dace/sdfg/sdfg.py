@@ -1256,7 +1256,9 @@ class SDFG(ControlFlowRegion):
                 reserved,
             )
             self._premise_repo.replace(
-                {name: symrepl[symbolic.pystr_to_symbolic(name)] for name in repldict_filtered}, renames
+                {name: symrepl[symbolic.pystr_to_symbolic(name)] for name in repldict_filtered},
+                renames,
+                in_scopes=not replace_in_graph,
             )
             renames = {name: new_name for name, new_name in repldict_filtered.items() if validate_name(str(new_name))}
             for d in (self._arrays, self.constants_prop, self.callback_mapping):

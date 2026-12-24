@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """GPU specialization of a root SDFG: :class:`GPUCodegenPreprocessPipeline` prepares it for the experimental CUDA
 codegen; :func:`gpu_specialize_offloaded` resolves the device schedules of an offloaded graph
 (``finalize_for_target('gpu')`` calls it)."""
@@ -29,6 +30,7 @@ from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUS
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import GridStrideKernels
 from dace.transformation.passes.gpu_specialization.kernel_loops_to_threads import KernelLoopsToThreads
 from dace.transformation.passes.gpu_specialization.promote_host_maps_to_kernels import PromoteHostMapsToKernels
+from dace.transformation.passes.gpu_specialization.read_range_elements_on_host import ReadRangeElementsOnHost
 from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import (
     ExpandScatterReduce,
     LiftScatterToScatterReduce,
@@ -38,6 +40,7 @@ from dace.transformation.passes.gpu_specialization.sequentialize_nested_device_s
     SequentializeNestedDeviceScopes,
 )
 from dace.transformation.passes.gpu_specialization.tile_kernels_coalesced import TileKernelsCoalesced
+from dace.transformation.passes.gpu_specialization.tile_unsized_thread_block_maps import TileUnsizedThreadBlockMaps
 from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.minimize_transients import MinimizeTransients
@@ -109,6 +112,9 @@ class GPUCodegenPreprocessPipeline(Pipeline):
 
     def __init__(self):
         # Order requirements:
+        #   * ReadRangeElementsOnHost after the scalar promotion, which turns device scalars into arrays, and after
+        #     MinimizeTransients, which would fold the host scalar back into its array; before InsertExplicitCopies and
+        #     InsertAsyncWaits, which place the copy of an element from the device and its wait
         #   * MakeTransientsPersistent and MinimizeTransients right after MoveArrayOutOfKernel, so the arrays hoisted
         #     out of kernels are among the device buffers they decide
         #   * InsertAsyncWaits after InsertExplicitCopies, which creates the copy nodes, and before ExpandLibraryNodes and
@@ -117,6 +123,8 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         #     InsertExplicitCopies; ExpandLibraryNodes after them carries each library node's stream onto its expansion
         #   * SequentialMegakernelBodies after ExpandLibraryNodes and before AddThreadBlockMaps: an expansion or the
         #     default schedule can put a thread-block map in a megakernel, which would then go untiled
+        #   * TileUnsizedThreadBlockMaps after SequentialMegakernelBodies, which leaves fewer thread-block maps, and
+        #     before AddThreadBlockMaps, which infers the block sizes
         #   * SynchronizeStreamUnawareGPUCallbacks after GPUStreamWiring
         #   * MoveArrayOutOfKernel before AddThreadBlockMaps: host-side allocation sizes take no thread-block symbols
         #   * GridStrideKernels right after AddThreadBlockMaps, whose (GPU_Device, GPU_ThreadBlock) pair it folds
@@ -135,12 +143,14 @@ class GPUCodegenPreprocessPipeline(Pipeline):
                 MoveArrayOutOfKernel(),
                 MakeTransientsPersistent(),
                 MinimizeTransients(),
+                ReadRangeElementsOnHost(),
                 InsertExplicitCopies(),
                 InsertAsyncWaits(),
                 strategy,
                 GPUStreamWiring(strategy),
                 ExpandLibraryNodes(),
                 SequentialMegakernelBodies(),
+                TileUnsizedThreadBlockMaps(),
                 SynchronizeStreamUnawareGPUCallbacks(),
                 AddThreadBlockMaps(),
                 GridStrideKernels(),
