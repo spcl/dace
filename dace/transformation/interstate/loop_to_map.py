@@ -71,7 +71,9 @@ def _check_range(
 ) -> bool:
     """Whether a dimension of ``subset`` moves with ``itersym``; given ``extents``, without overlap of iterations."""
     found = False
-    for rb, re, _ in subset.ndrange():
+    for rb, re, rs in subset.ndrange():
+        if (rs < 0) == True:  # The range runs downwards
+            rb, re = re, rb
         if rb != 0:
             m = rb.match(a * itersym + b)
             if m is None:
