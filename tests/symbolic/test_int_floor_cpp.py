@@ -37,6 +37,16 @@ def test_floor_division_on_symbols_is_py_floor_and_round_trips():
     assert symstr(expr, cpp_mode=True) == "(py_floor(N, 2))"
 
 
+# Reproducer: convt2d_strided_dilated_grouped and convt1d_strided_dilated, whose strided slice was sized
+# ``4 * batch * a + b`` for ``4 * batch * ceiling(a + b)``
+@pytest.mark.parametrize("rounding", [sympy.ceiling, sympy.floor])
+def test_a_rounding_of_an_integer_sum_keeps_its_parentheses(rounding):
+    n, k = symbolic.symbol("N", dace.int64), symbolic.symbol("K", dace.int64)
+    expr = 4 * n * rounding(n - k) + 1
+    assert expr.has(rounding)  # DaCe's symbols are integers by their dtype, which SymPy does not fold by
+    assert eval(symstr(expr, cpp_mode=True), {"N": 7, "K": 3}) == 4 * 7 * (7 - 3) + 1
+
+
 def halves_of(x_dtype: dace.dtypes.typeclass, scope: dict[str, dace.dtypes.typeclass], rounding) -> str:
     """``rounding(x/2 + y/2)`` in C++ where ``scope`` declares the names, after SymPy cached ``x/2`` over an ``x`` of
     ``x_dtype``: equal symbols share its cache, so it hands back that object."""
