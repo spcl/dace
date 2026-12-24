@@ -112,7 +112,7 @@ def _retyped(expr, sdfg, scoped: dict[str, Any] | None = None):
     return expr.subs(repl) if repl else expr
 
 
-def _unified(expr, *context):
+def unified(expr, *context):
     """Re-spell ``expr``'s free symbols to the widest dtype in ``context`` so comparisons share one symbol identity."""
     if not isinstance(expr, sympy.Basic):
         return expr
@@ -1060,7 +1060,7 @@ class LoopPeelingPass(ppl.Pass):
         return ranges
 
     @staticmethod
-    def _modulo_operands(node):
+    def modulo_operands(node):
         """``(arg, m)`` if ``node`` is a ``%`` modulo or recognized helper call, else ``None``."""
         import sympy
 
@@ -1072,7 +1072,7 @@ class LoopPeelingPass(ppl.Pass):
         return None
 
     @staticmethod
-    def _modulo_nodes(expr) -> set:
+    def modulo_nodes(expr) -> set:
         """Every modulo subexpression of ``expr`` in either spelling."""
         if not expr.args:
             return set()  # a bare symbol / number has no subexpression to search
@@ -1088,8 +1088,8 @@ class LoopPeelingPass(ppl.Pass):
         ``relations`` holds relied-on ``offset < m`` facts; avoiding C's truncated ``%`` keeps negative or
         wrapped arguments floor-correct.
         """
-        operands = self._modulo_operands(
-            _unified(mod, *(b for bounds in ranges.values() if bounds is not None for b in bounds))
+        operands = self.modulo_operands(
+            unified(mod, *(b for bounds in ranges.values() if bounds is not None for b in bounds))
         )
         if operands is None:
             return None
@@ -1163,8 +1163,8 @@ class LoopPeelingPass(ppl.Pass):
                         for expr in rng:
                             if not isinstance(expr, sympy.Basic):
                                 continue
-                            for mod in self._modulo_nodes(expr):
-                                operands = self._modulo_operands(mod)
+                            for mod in self.modulo_nodes(expr):
+                                operands = self.modulo_operands(mod)
                                 if operands is None:
                                     continue
                                 arg, m = operands
@@ -1363,7 +1363,7 @@ class LoopPeelingPass(ppl.Pass):
                         for expr in rng:
                             if not isinstance(expr, sympy.Basic):
                                 continue
-                            for mod in self._modulo_nodes(expr):
+                            for mod in self.modulo_nodes(expr):
                                 if mod in repl:
                                     continue
                                 result = self._modulo_to_affine(mod, ranges)
