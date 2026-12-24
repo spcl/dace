@@ -1056,6 +1056,41 @@ def test_two_maps_of_one_state_become_loops():
     np.testing.assert_array_equal(a, expected)
 
 
+# Reproducer: ``a[j] += x; a[j + 1] += y`` over ``(k, j)`` was shared out by ``j`` without atomics, as both writes name
+# ``j``: the next thread updates ``a[j + 1]`` too, and 28 of 60 runs with 8 threads lost a sum.
+@pytest.mark.parametrize(
+    "first, second, owned",
+    [
+        ("a[j, 0]", "a[j + 1, 0]", False),
+        ("a[i, j]", "a[j, i]", False),
+        ("a[j, 0]", "a[j, 0]", True),
+        ("a[j, 0]", "a[j + 1, 1]", True),
+    ],
+)
+@pytest.mark.parametrize("reduced", [True, False])
+def test_two_folds_that_meet_in_one_element_stay_atomic(first: str, second: str, owned: bool, reduced: bool):
+    sdfg = dace.SDFG("cpu_reduction_axes_two_folds")
+    sdfg.add_array("x", [N], dace.float64)
+    sdfg.add_array("a", [N + 1, N + 1], dace.float64)
+    state = sdfg.add_state()
+    axes = {"k": "0:40"} if reduced else {}
+    axes |= {axis: f"0:{N}" for axis in ("i", "j") if axis in first}
+    fold = "lambda p, q: p + q"
+    state.add_mapped_tasklet(
+        "two_folds",
+        axes,
+        {"v": dace.Memlet("x[j]")},
+        "o = v\nu = 2 * v",
+        {"o": dace.Memlet(first, wcr=fold), "u": dace.Memlet(second, wcr=fold)},
+        schedule=dtypes.ScheduleType.CPU_Multicore,
+        external_edges=True,
+    )
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
+    code = "".join(obj.clean_code for obj in sdfg.generate_code())
+    assert "omp parallel for" in code
+    assert ("reduce_atomic" not in code) is owned, code
+
+
 def test_a_tiled_bound_owns_its_element_by_its_exact_form():
     """CloudSC's finalization: a memlet bound that carries an overapproximation is a ``SymExpr``, which has no
     ``free_symbols``."""
@@ -1093,4 +1128,7 @@ if __name__ == "__main__":
     for point_axes in ("p", "p, q"):
         test_a_released_map_hands_the_team_to_the_library_nodes_in_its_body(point_axes)
     test_two_maps_of_one_state_become_loops()
+    for writes in (("a[j, 0]", "a[j + 1, 0]", False), ("a[i, j]", "a[j, i]", False), ("a[j, 0]", "a[j, 0]", True)):
+        for with_reduced_axis in (True, False):
+            test_two_folds_that_meet_in_one_element_stay_atomic(*writes, with_reduced_axis)
     test_a_tiled_bound_owns_its_element_by_its_exact_form()
