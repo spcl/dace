@@ -41,6 +41,7 @@ from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.array_elimination import ArrayElimination
+from dace.transformation.passes.canonicalize.guard_values import dominates
 
 
 @dataclass(frozen=True)
@@ -459,9 +460,20 @@ def copy_map(sdfg: SDFG, state: SDFGState, node: nodes.AccessNode) -> CopyMap | 
     return CopyMap(read, write, source, index, dims, entries[0], extent)
 
 
+def scope_end(state: SDFGState, root: MultiConnectorEdge[Memlet]) -> nodes.Node:
+    """The node behind which the reads ``root`` leads to are done: the exit of the map it enters, or its reader."""
+    return state.exit_node(root.dst) if isinstance(root.dst, nodes.MapEntry) else root.dst
+
+
+def orders_nothing(state: SDFGState, node: nodes.AccessNode, edge: MultiConnectorEdge[Memlet]) -> bool:
+    """Whether ``edge``, an ordering edge out of ``node``, holds nothing back: nothing runs before ``node``."""
+    return edge.data.is_empty() and state.in_degree(node) == 0
+
+
 def element_readers(state: SDFGState, node: nodes.AccessNode, source: str) -> list[MultiConnectorEdge[Memlet]] | None:
-    """The edges out of ``node``, when each roots a tree of one-element tasklet reads not writing ``source``."""
-    roots = state.out_edges(node)
+    """The edges out of ``node``, when each roots a tree of one-element tasklet reads not writing ``source``. An edge that
+    :func:`orders_nothing` is not among them."""
+    roots = [edge for edge in state.out_edges(node) if not orders_nothing(state, node, edge)]
     for root in roots:
         if root.data.is_empty() or root.data.data != node.data or root.data.other_subset is not None:
             return None
@@ -474,8 +486,7 @@ def element_readers(state: SDFGState, node: nodes.AccessNode, source: str) -> li
             symbolic.equal(edge.data.subset.num_elements(), 1) is not True for edge in state.memlet_tree(root).leaves()
         ):
             return None
-        last = state.exit_node(root.dst) if isinstance(root.dst, nodes.MapEntry) else root.dst
-        if any(edge.data.data == source for edge in state.out_edges(last)):
+        if any(edge.data.data == source for edge in state.out_edges(scope_end(state, root))):
             return None
     return roots
 
@@ -483,10 +494,7 @@ def element_readers(state: SDFGState, node: nodes.AccessNode, source: str) -> li
 def copy_ordered(state: SDFGState, found: CopyMap, roots: list[MultiConnectorEdge[Memlet]]) -> bool:
     """Whether every write of the source in ``state`` lands before the copy reads it or after every reader."""
     before = reachable_nodes(state, found.source, forward=False)
-    afters = [
-        reachable_nodes(state, state.exit_node(root.dst) if isinstance(root.dst, nodes.MapEntry) else root.dst)
-        for root in roots
-    ]
+    afters = [reachable_nodes(state, scope_end(state, root)) for root in roots]
     for node in state.data_nodes():
         if node.data != found.source.data or not is_written(state, node) or node in before:
             continue
@@ -550,24 +558,49 @@ def restated_read(
     return restated
 
 
-def copy_unchanged(sdfg: SDFG, found: CopyMap) -> bool:
-    """Whether nothing in ``sdfg`` writes the source or rebinds a symbol of its index (single-writer check)."""
-    if any(
-        node.data == found.source.data and is_written(state, node)
-        for state in sdfg.states()
-        for node in state.data_nodes()
-    ):
-        return False
-    rebound: OrderedSet[str] = OrderedSet()
-    for edge in sdfg.all_interstate_edges():
-        rebound.update(edge.data.assignments)
-    for region in sdfg.all_control_flow_regions():
-        if isinstance(region, LoopRegion) and region.loop_variable:
-            rebound.add(region.loop_variable)
+def index_rebound(sdfg: SDFG, found: CopyMap) -> bool:
+    """Whether an interstate edge or a loop in ``sdfg`` binds a symbol of the index the copy reads its source at."""
+    rebound = loop_analysis.assigned_symbols(sdfg)
     used: OrderedSet[str] = OrderedSet(
         str(sym) for item in found.index if not isinstance(item, str) for sym in item.free_symbols
     )
-    return not (used - OrderedSet(found.dims)) & rebound
+    return bool((used - OrderedSet(found.dims)) & rebound)
+
+
+def copy_holds(
+    sdfg: SDFG,
+    state: SDFGState,
+    found: CopyMap,
+    readers: list[tuple[SDFGState, list[MultiConnectorEdge[Memlet]]]],
+) -> bool:
+    """Whether each of ``readers``, reads of the copy in other states, still finds in the source what ``state`` copied:
+    the copy runs before it on every path, and no write of the source lands in between. A write behind the readers does
+    no harm (fv3_xppm updates ``q`` after the last read of its slices)."""
+    source = found.source.data
+    if not any(is_written(st, node) for st in sdfg.states() for node in st.data_nodes() if node.data == source):
+        return True
+    before = reachable_nodes(state, found.source, forward=False)
+    if any(node.data == source and is_written(state, node) and node not in before for node in state.data_nodes()):
+        return False
+    region = state.parent_graph
+    after = reachable_blocks(state, region.successors)
+    if state in after:
+        return False
+    for reader, roots in readers:
+        block = block_in(region, reader)
+        if block is None or block not in after or not dominates(state, block):
+            return False
+        between = after & reachable_blocks(block, region.predecessors)
+        if any(block_writes(other, source) for other in between):
+            return False
+        if block is not reader and block_writes(block, source):
+            return False
+        # In the state of the readers every write comes behind all of them
+        followers = [reachable_nodes(reader, scope_end(reader, root)) for root in roots]
+        written = [node for node in reader.data_nodes() if node.data == source and is_written(reader, node)]
+        if not all(node in behind for node in written for behind in followers):
+            return False
+    return True
 
 
 def constant_fill_of(state: SDFGState, access: nodes.AccessNode) -> tuple[FillLibraryNode, Memlet] | None:
@@ -1163,7 +1196,7 @@ def reaching_writes(
                 if owner.arrays[name].lifetime != dtypes.AllocationLifetime.Scope:
                     continue
                 cmap = copy_map(owner, state, node)
-                if cmap is None or not copy_unchanged(owner, cmap):
+                if cmap is None or index_rebound(owner, cmap):
                     continue
                 if wcr_writer(cmap.read) or wcr_writer(cmap.write):
                     continue
@@ -1177,6 +1210,8 @@ def reaching_writes(
                 ]
                 others = [other for other in others if other[0] is not state]
                 if roots is None or any(entry[2] is None for entry in others) or not copy_ordered(state, cmap, roots):
+                    continue
+                if not copy_holds(owner, state, cmap, [(st, reads) for st, item, reads in others]):
                     continue
                 for root in roots:
                     if nested_symbol_mapping_differs(state, root):
@@ -1715,7 +1750,7 @@ def forward_copy(
             if copy_node is not src_node:
                 state.add_edge(src_node, None, read.dst, read.dst_conn, read.data)
                 state.remove_edge(read)
-                if copy_node in state.nodes() and state.degree(copy_node) == 0:
+                if all(orders_nothing(state, copy_node, edge) for edge in state.all_edges(copy_node)):
                     state.remove_node(copy_node)
             return True
         copy_node.data = source.src

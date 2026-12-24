@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ForwardValues``: a transposed column copy (nbody's ``x.T``) read element by element is read from the column; a
 reader that also writes the column keeps the copy. A clamped halo gather (hotspot's ``padded``) is read from its source
 at the clamped index, in its own state and in later ones."""
@@ -9,7 +10,9 @@ import numpy as np
 import pytest
 
 import dace
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
 N = dace.symbol("N")
@@ -255,6 +258,90 @@ def test_a_seed_copy_folded_into_by_a_wcr_state_is_kept():
     assert np.array_equal(out, np.maximum(src, rows))
 
 
+def add_map(state: SDFGState, name: str, reads: dict[str, str], code: str, write: str, **access: dict) -> None:
+    """A map over ``i`` with one tasklet: ``reads`` by connector, one ``write``."""
+    inputs = {connector: dace.Memlet(read) for connector, read in reads.items()}
+    state.add_mapped_tasklet(name, {"i": "0:N"}, inputs, code, {"o": dace.Memlet(write)}, external_edges=True, **access)
+
+
+def advection_sdfg(update: str) -> dace.SDFG:
+    """Two steps of ``s = q[1:N + 1]``, a branch that reads ``s`` in both arms, then ``flux = a + s`` and an update of
+    ``q``. The ``update`` runs ``behind`` the last read of ``s``, ``between`` the copy and its reads, ``beside`` the last
+    read without an order, or behind it with a copy that only the first step makes (``once``)."""
+    sdfg = dace.SDFG(f"advection_{update}")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("flag", dace.int64)
+    sdfg.add_array("q", [N + 1], dace.float64)
+    for name in ("w", "flux"):
+        sdfg.add_array(name, [N], dace.float64)
+    for name in ("s", "a"):
+        sdfg.add_transient(name, [N], dace.float64)
+    steps = LoopRegion("steps", "t < 2", "t", "t = 0", "t = t + 1", sdfg=sdfg)
+    sdfg.add_node(steps, is_start_block=True)
+    first = steps.add_state("first", is_start_block=True)
+    copied, middle = steps.add_state("copied"), steps.add_state("middle")
+    steps.add_edge(first, copied, dace.InterstateEdge("t < 1" if update == "once" else None))
+    if update == "once":
+        steps.add_edge(first, middle, dace.InterstateEdge("t >= 1"))
+    steps.add_edge(copied, middle, dace.InterstateEdge())
+    add_map(copied, "copy", {"v": "q[i + 1]"}, "o = v", "s[i]")
+    if update == "between":
+        add_map(middle, "early", {"v": "w[i]"}, "o = v", "q[i + 1]")
+    branch = ConditionalBlock("limiter")
+    steps.add_node(branch)
+    steps.add_edge(middle, branch, dace.InterstateEdge())
+    for condition, factor in (("flag > 0", 2), (None, 3)):
+        arm = ControlFlowRegion(f"times_{factor}", sdfg=sdfg)
+        branch.add_branch(None if condition is None else CodeBlock(condition), arm)
+        state = arm.add_state(f"scale_{factor}", is_start_block=True)
+        add_map(state, f"scale_{factor}", {"v": "s[i]"}, f"o = {factor} * v", "a[i]")
+        # State fusion leaves such edges out of a node that nothing runs before
+        reader = next(node for node in state.data_nodes() if node.data == "s")
+        weights = state.add_read("w")
+        state.add_nedge(reader, weights, dace.Memlet())
+        extra = state.add_access("flux")
+        add_map(
+            state, "seed", {"v": "w[i]"}, "o = v", "flux[i]", input_nodes={"w": weights}, output_nodes={"flux": extra}
+        )
+    last = steps.add_state("last")
+    steps.add_edge(branch, last, dace.InterstateEdge())
+    flux = last.add_access("flux")
+    add_map(last, "sum", {"u": "a[i]", "v": "s[i]"}, "o = u + v", "flux[i]", output_nodes={"flux": flux})
+    if update == "beside":
+        add_map(last, "update", {"v": "w[i]"}, "o = v", "q[i + 1]")
+    else:
+        add_map(last, "update", {"v": "flux[i]"}, "o = 0.5 * v", "q[i + 1]", input_nodes={"flux": flux})
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: a write of q anywhere in the step kept the copies of its slices, two whole arrays per step (fv3_xppm, 64
+# threads: 1424 ms, 1137 ms in 1.1.10)
+@pytest.mark.parametrize(
+    ("update", "forwarded"), [("behind", True), ("between", False), ("beside", False), ("once", False)]
+)
+def test_a_copy_is_forwarded_past_a_write_behind_its_readers_only(update: str, forwarded: bool):
+    sdfg = advection_sdfg(update)
+    reference = copy.deepcopy(sdfg)
+    reference.name = f"{sdfg.name}_reference"
+
+    ForwardValues().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    assert ("s" not in sdfg.arrays) == forwarded
+    if update == "beside":
+        return  # the order of the update and the last read is open, so there is no one result
+    rng = np.random.default_rng(11)
+    q, w = rng.random(7), rng.random(6)
+    results = []
+    for program in (sdfg, reference):
+        for flag in (0, 1):
+            values, flux = q.copy(), np.zeros(6)
+            program(q=values, w=w, flux=flux, N=6, flag=flag)
+            results.append(np.concatenate([values, flux]))
+    np.testing.assert_allclose(results[:2], results[2:], rtol=1e-14)
+
+
 if __name__ == "__main__":
     test_a_transposed_column_copy_is_read_from_the_column()
     test_a_reader_that_writes_the_column_keeps_the_copy()
@@ -265,3 +352,5 @@ if __name__ == "__main__":
     test_a_halo_gather_the_readers_cannot_recompute_is_kept("o = math.sqrt(v) * math.exp(v)", False)
     test_a_halo_gather_written_with_wcr_is_kept()
     test_a_seed_copy_folded_into_by_a_wcr_state_is_kept()
+    for update, forwarded in (("behind", True), ("between", False), ("beside", False), ("once", False)):
+        test_a_copy_is_forwarded_past_a_write_behind_its_readers_only(update, forwarded)
