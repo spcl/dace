@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -126,9 +126,6 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
 
         self._current_state = start_state
         """Current SDFGState in the SDFG that we are building."""
-
-        self._known_data_outside_nestedSDFG: set[str] | None = None
-        """In case we are inside a nested SDFG, this list previously accessed data (arrays and scalars) outside the nestedSDFG."""
 
         self._interstate_symbols: list[tn.AssignNode] = []
         """Interstate symbol assignments. Will be assigned with the next state transition."""
@@ -380,10 +377,6 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
 
                         assert memlet.data not in to_connect["inputs"]
                         to_connect["inputs"].add(memlet.data)
-
-                    # Add in_connector in case of read after write of "outside" data
-                    if memlet.data in self._known_data_outside_nestedSDFG:
-                        to_connect["inputs"].add(memlet.data)
                 return
 
         for memlet in input_memlets:
@@ -464,10 +457,6 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
                         sdfg.arrays[memlet.data].transient = False
 
                     assert memlet.data not in to_connect["inputs"]
-                    to_connect["inputs"].add(memlet.data)
-
-                # Add in_connector in case of read after write in case of "outside data"
-                if memlet.data in self._known_data_outside_nestedSDFG:
                     to_connect["inputs"].add(memlet.data)
 
     def visit_IfScope(self, node: tn.IfScope, sdfg: SDFG) -> None:
@@ -628,12 +617,6 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         """
         dataflow_stack_size = len(self._dataflow_stack)
         state_stack_size = len(self._state_stack)
-        outer_known_data = self._known_data_outside_nestedSDFG
-
-        self._known_data_outside_nestedSDFG = set()
-        for access_dict in self._ctx.access_cache.values():
-            for name in access_dict:
-                self._known_data_outside_nestedSDFG.add(name)
 
         # prepare inner SDFG
         inner_sdfg = SDFG("nested_sdfg", parent=self._current_state)
@@ -658,6 +641,12 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         assert len(self._state_stack) == state_stack_size
         _, connectors = self._dataflow_stack.pop()
         assert len(self._dataflow_stack) == dataflow_stack_size
+
+        # The first access of a container that is read may be a write, which does not run every time or only writes other
+        # elements. The value from outside is then still necessary.
+        views = {name: Memlet(data=view.source) for name, view in self._views.items()}
+        read = {tn.resolve_views(memlet, views).data for memlet in node.input_memlets(self._ctx.root)}
+        connectors["inputs"] |= read & inner_sdfg.arrays.keys()
         connectors = {direction: names - local_containers.keys() for direction, names in connectors.items()}
 
         # insert nested SDFG
@@ -670,9 +659,6 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
             self._connect_nested_sdfg_in_map(nsdfg, inner_sdfg)
         else:
             self._connect_nested_sdfg(nsdfg, inner_sdfg, sdfg)
-
-        # Restore current nested SDFG
-        self._known_data_outside_nestedSDFG = outer_known_data
         return nsdfg
 
     def _connect_nested_sdfg_in_map(self, nsdfg: nodes.NestedSDFG, inner_sdfg: SDFG) -> None:
@@ -924,10 +910,6 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
                     dst_conn=connector,
                     memlet=Memlet.from_array(memlet_data, sdfg.arrays[memlet_data]),
                 )
-                if isinstance(outer_map_entry, SDFG) and memlet_data in self._known_data_outside_nestedSDFG:
-                    # in case of read after write of memory that comes from an "outside" SDFG,
-                    # make sure that we register the read in the nested SDFG.
-                    outer_to_connect["inputs"].add(memlet_data)
                 continue
 
             if isinstance(outer_map_entry, nodes.EntryNode) and memlet_data in self._local_containers[-1]:
@@ -972,9 +954,6 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
 
                         outer_to_connect["inputs"].add(memlet_data)
 
-                    # Add in_connector in case of read after write of "outside data"
-                    if memlet_data in self._known_data_outside_nestedSDFG:
-                        outer_to_connect["inputs"].add(memlet_data)
                 else:
                     assert outer_map_entry is None
 
@@ -1265,10 +1244,6 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
                 if parent_sdfg.arrays[name].transient:
                     sdfg.arrays[name].transient = False
 
-                to_connect["inputs"].add(name)
-
-            # Add in_connector in case of read after (partial) write of "outside data"
-            if name in self._known_data_outside_nestedSDFG:
                 to_connect["inputs"].add(name)
         else:
             assert scope_node is None
@@ -2124,24 +2099,6 @@ def _insert_state_boundaries_to_tree(
     return stree
 
 
-def _view_source_memlets(memlets: Sequence[Memlet], views: dict[str, Memlet]) -> list[Memlet]:
-    """
-    Replaces memlets on views with memlets on the containers they view.
-
-    :param memlets: The memlets to resolve.
-    :param views: A mapping from view names to a memlet on the viewed container, covering the entire view.
-    :return: The resolved memlets.
-    """
-    result = []
-    for memlet in memlets:
-        visited = set()
-        while memlet.data in views and memlet.data not in visited:
-            visited.add(memlet.data)
-            memlet = views[memlet.data]
-        result.append(memlet)
-    return result
-
-
 def _unordered_access(
     accesses: mmu.MemletDict[list[tn.ScheduleTreeNode]], memlet: Memlet, ordered_before: set[int]
 ) -> bool:
@@ -2178,13 +2135,21 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
     parents: dict[int, set[int]] = defaultdict(set)
     boundaries_to_insert: list[int] = []
     views = dict(views) if views is not None else {}
-    containers = scope.get_root().containers
+    root = scope.get_root()
+    containers = root.containers
     references: set[str] = set()  # References that the current state accesses
+    dynamic_inputs: list[Memlet] = []  # Reads of the entry node of the next dataflow scope
 
     for i, n in enumerate(scope.children):
         # Views do not move data, but define an alias for subsequent nodes
         if type(n) is tn.ViewNode:
             views[n.target] = Memlet(data=n.source, subset=copy.deepcopy(n.memlet.subset))
+            continue
+
+        # Dynamic scope inputs (e.g., map ranges) are read by the entry node of the next dataflow scope, i.e., before
+        # anything that the scope writes
+        if isinstance(n, tn.DynScopeCopyNode):
+            dynamic_inputs.append(n.memlet)
             continue
 
         if isinstance(n, (tn.StateBoundaryNode, tn.ControlFlowScope)):  # Clear state
@@ -2207,12 +2172,25 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
                 if type(child) is tn.ViewNode and child.source in containers:
                     scope_views[child.target] = Memlet.from_array(child.source, containers[child.source])
 
-        inputs = _view_source_memlets(n.input_memlets(), scope_views)
-        outputs = _view_source_memlets(n.output_memlets(), scope_views)
+        def accesses(memlets: Iterable[Memlet]) -> list[Memlet]:
+            resolved = [tn.resolve_views(memlet, scope_views) for memlet in memlets]
+            return [tn.whole_container(memlet, root) if memlet.subset is None else memlet for memlet in resolved]
 
-        # Nodes that write this node's inputs (transitively) are ordered before it in the state
+        inputs = accesses(n.input_memlets())
+        if isinstance(n, tn.DataflowScope):
+            inputs += accesses(dynamic_inputs)
+        outputs = accesses(n.output_memlets())
+
+        # Nodes that write this node's inputs (transitively) are ordered before it in the state. In a dataflow scope, a
+        # read may be connected to a write in the scope instead if they may access the same elements.
+        connected_inputs = inputs
+        if isinstance(n, tn.DataflowScope):
+            output_names = {memlet.data for memlet in outputs}
+            if any(inp.data in output_names and inp in writes for inp in inputs):
+                connected_inputs = accesses(n.input_memlets(hide_possibly_written=True)) + accesses(dynamic_inputs)
+            dynamic_inputs.clear()
         node_parents: set[int] = set()
-        for inp in inputs:
+        for inp in connected_inputs:
             if inp in writes:
                 for parent in writes[inp]:
                     node_parents.add(id(parent))

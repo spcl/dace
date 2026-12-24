@@ -133,6 +133,181 @@ class ScheduleTreeNode:
         """
         raise NotImplementedError
 
+    def definite_output_memlets(self, root: Optional["ScheduleTreeRoot"] = None) -> list[Memlet]:
+        """
+        Returns the outputs that this node writes in every execution, as opposed to :func:`output_memlets`, which returns
+        everything that it may write. A later read of these elements does not depend on nodes before this one.
+
+        :param root: An optional argument specifying the schedule tree's root. If not given,
+                     the value is computed from the current tree node.
+        :return: A list of memlets, whose subsets may be smaller than, but not exceed, what is written.
+        """
+        root = root if root is not None else self.get_root()
+        return [
+            memlet
+            for memlet in self.output_memlets(root)
+            if not memlet.dynamic
+            and memlet.wcr is None
+            and memlet.subset is not None
+            and not isinstance(root.containers.get(memlet.data), (data.Stream, data.Reference))
+        ]
+
+
+def _defined_symbols(node: ScheduleTreeNode) -> set[str]:
+    """The symbols that a node or its children assign, including the variables of loops."""
+    result = set()
+    for inner in node.preorder_traversal():
+        if isinstance(inner, AssignNode):
+            result.add(inner.name)
+        elif isinstance(inner, DynScopeCopyNode):
+            result.add(inner.target)
+        elif isinstance(inner, LoopScope) and inner.loop.loop_variable:
+            result.add(inner.loop.loop_variable)
+    return result
+
+
+def resolve_views(memlet: Memlet, views: Mapping[str, Memlet]) -> Memlet:
+    """
+    Replaces a memlet on a view with a memlet on the container that is viewed.
+
+    :param memlet: The memlet to resolve.
+    :param views: A mapping from view names to a memlet on the viewed container, covering the entire view.
+    :return: The resolved memlet, or the given one if it is not on a view.
+    """
+    visited = set()
+    while memlet.data in views and memlet.data not in visited:
+        visited.add(memlet.data)
+        memlet = views[memlet.data]
+    return memlet
+
+
+def whole_container(memlet: Memlet, root: "ScheduleTreeRoot") -> Memlet:
+    """A memlet that may access any element of the container that the given memlet accesses."""
+    result = Memlet.from_array(memlet.data, root.containers[memlet.data], memlet.wcr)
+    result.dynamic = True
+    return result
+
+
+class _DefiniteWrites:
+    """Collects what the children of a scope write in every execution, when adding one child after the other."""
+
+    def __init__(self, root: "ScheduleTreeRoot") -> None:
+        self.root = root
+        self.memlets: list[Memlet] = []
+        """Written in every execution that continues after the last child."""
+        self.at_end: list[Memlet] = []
+        """Written in every execution of the scope, including those that leave it early."""
+        self._may_leave = False
+        self._branches: list[list[Memlet]] = []
+
+    def add_child(self, child: ScheduleTreeNode) -> None:
+        if isinstance(child, StateLabel):
+            self.memlets, self.at_end = [], []  # Other nodes may jump here
+
+        # Memlets from before an assignment refer to the previous value of the symbol
+        defined = _defined_symbols(child)
+        if defined:
+            self.memlets = [memlet for memlet in self.memlets if not memlet.free_symbols & defined]
+            self.at_end = [memlet for memlet in self.at_end if not memlet.free_symbols & defined]
+
+        if isinstance(child, ViewNode):  # The name now refers to other memory
+            self.memlets = [memlet for memlet in self.memlets if memlet.data != child.target]
+            self.at_end = [memlet for memlet in self.at_end if memlet.data != child.target]
+            return
+
+        # A conditional writes what all of its branches write, if one of them always runs
+        if isinstance(child, (IfScope, ElifScope, ElseScope)):
+            if isinstance(child, IfScope):
+                self._branches = []
+            self._branches.append(child._definite_writes_of_children(self.root))
+            new = []
+            if isinstance(child, ElseScope):
+                new = [
+                    memlet
+                    for branch in self._branches
+                    for memlet in branch
+                    if all(_covers(other, memlet) for other in self._branches)
+                ]
+        else:
+            new = child.definite_output_memlets(self.root)
+
+        self.memlets = self.memlets + new
+        self._may_leave = self._may_leave or any(
+            isinstance(node, (GotoNode, BreakNode, ContinueNode, ReturnNode)) for node in child.preorder_traversal()
+        )
+        if not self._may_leave:
+            self.at_end = self.at_end + new
+
+    def covers(self, memlet: Memlet) -> bool:
+        """Whether the children write all elements of a memlet."""
+        return _covers(self.memlets, memlet)
+
+
+def _covers(written: list[Memlet], memlet: Memlet) -> bool:
+    """Whether one of the ``written`` memlets contains all elements of a memlet."""
+    if memlet.subset is None:
+        return False
+    for other in written:
+        if other.data != memlet.data:
+            continue
+        if other.subset == memlet.subset:
+            return True
+        if not isinstance(other.subset, subsets.Range) or not isinstance(memlet.subset, subsets.Range):
+            continue
+        if other.subset.dims() == memlet.subset.dims() and other.subset.covers_precise(memlet.subset) is True:
+            return True
+    return False
+
+
+def _definite_writes_in_range(
+    memlets: list[Memlet], ranges: dict[str, tuple[symbolic.SymbolicType, symbolic.SymbolicType, symbolic.SymbolicType]]
+) -> list[Memlet]:
+    """
+    Computes what the iterations of a map or loop write together.
+
+    :param memlets: The memlets that every iteration writes.
+    :param ranges: The range (start, inclusive end, step) of each parameter.
+    :return: The memlets for which this is known exactly: each index has at most one parameter, plus an offset.
+    """
+    result = []
+    for memlet in memlets:
+        if not isinstance(memlet.subset, subsets.Range):
+            continue
+        unused = dict(ranges)
+        dimensions = []
+        for (begin, end, step), tile in zip(memlet.subset.ranges, memlet.subset.tile_sizes):
+            names = {str(symbol) for symbol in symbolic.pystr_to_symbolic(begin).free_symbols} & ranges.keys()
+            all_names = names | {
+                str(symbol)
+                for value in (end, step, tile)
+                for symbol in symbolic.pystr_to_symbolic(value).free_symbols
+                if str(symbol) in ranges
+            }
+            if not all_names:
+                dimensions.append((begin, end, step, tile))
+                continue
+            if len(all_names) != 1 or begin != end or tile != 1:
+                break
+            (name,) = all_names
+            if name not in unused:
+                break  # For example, a diagonal
+            offset = begin - next(symbol for symbol in begin.free_symbols if str(symbol) == name)
+            if name in {str(symbol) for symbol in symbolic.pystr_to_symbolic(offset).free_symbols}:
+                break
+            first, last, stride = unused.pop(name)
+            if (stride < 0) == True:
+                if stride != -1:
+                    break  # The last element depends on the number of iterations
+                first, last, stride = last, first, 1
+            dimensions.append((first + offset, last + offset, stride, 1))
+        else:
+            # If an index does not use a parameter, there may be no iteration that writes it
+            if all(
+                ((last - first if stride > 0 else first - last) >= 0) == True for first, last, stride in unused.values()
+            ):
+                result.append(Memlet(data=memlet.data, subset=subsets.Range(dimensions)))
+    return result
+
 
 def _renamed(values: Iterable[Any], old: str, new: str) -> list[Any]:
     """Replaces every value that is equal to a name, also in nested sequences."""
@@ -230,62 +405,47 @@ class ScheduleTreeScope(ScheduleTreeNode):
         keep_locals: bool,
         propagate: dict[str, subsets.Range],
         disallow_propagation: set[str],
+        hide_possibly_written: bool = False,
         **kwargs,
     ) -> MemletSet:
-        gather = (
-            (lambda n, root: n.input_memlets(root, **kwargs))
-            if inputs
-            else (lambda n, root: n.output_memlets(root, **kwargs))
-        )
-
-        # Fast path, no propagation necessary
-        if keep_locals:
-            if not inputs:
-                # for outputs we don't need to care about read after write
-                return MemletSet().union(*(gather(c, root) for c in self.children))
-
-            # for inputs, make sure read-after-write doesn't show up in inputs
-            result = MemletSet()
-            previously_written = MemletSet()
-
-            for child in self.children:
-                c_reads = child.input_memlets(root, **kwargs)
-                for read in c_reads:
-                    if read not in previously_written:
-                        result.add(read)
-
-                # register writes
-                for c_write in child.output_memlets(root, **kwargs):
-                    previously_written.add(c_write)
-
-            return result
-
         root = root if root is not None else self.get_root()
+        if inputs:
+            kwargs["hide_possibly_written"] = hide_possibly_written
 
-        if propagate:
-            to_propagate = list(propagate.items())
-            propagate_keys = [a[0] for a in to_propagate]
-            propagate_values = subsets.Range([a[1] for a in to_propagate])
+        propagate_keys = list(propagate.keys())
+        propagate_values = subsets.Range(list(propagate.values())) if propagate else None
 
-        current_locals = set()
-        current_locals |= disallow_propagation
+        # Any new symbol defined within this scope (e.g., symbol assignment, dynamic map range) is a new local. In loops,
+        # this includes the nodes before the definition, which use its value in the next iteration.
+        current_locals = set(disallow_propagation)
+        if isinstance(self, (LoopScope, GBlock)):
+            current_locals |= _defined_symbols(self) - propagate.keys()
+
         result = MemletSet()
-        previously_written = MemletSet()
+        possibly_written = MemletSet()
+        written = _DefiniteWrites(root)
+        views: dict[str, Memlet] = {}
 
-        # Loop over children in order, if any new symbol is defined within this scope (e.g., symbol assignment,
-        # dynamic map range), consider it as a new local
         for c in self.children:
-            # Add new locals
-            if isinstance(c, AssignNode):
-                current_locals.add(c.name)
-            elif isinstance(c, DynScopeCopyNode):
-                current_locals.add(c.target)
-
-            internal_memlets: MemletSet = gather(c, root)
-            if propagate:
-                for memlet in internal_memlets:
-                    if memlet in previously_written:
-                        continue
+            if isinstance(c, ViewNode):
+                # Defining a view does not move data. Accesses to the view are accesses to the container it views.
+                source = c.source if c.source in root.containers else c.memlet.data
+                views[c.target] = resolve_views(Memlet(data=source, subset=c.memlet.subset), views)
+                written.add_child(c)
+                continue
+            current_locals |= _defined_symbols(c)
+            for memlet in c.input_memlets(root, **kwargs) if inputs else c.output_memlets(root, **kwargs):
+                # Make sure read-after-write doesn't show up in inputs
+                if inputs and written.covers(memlet):
+                    continue
+                memlet = resolve_views(memlet, views)
+                if inputs and (written.covers(memlet) or (hide_possibly_written and memlet in possibly_written)):
+                    continue
+                if memlet.subset is None:
+                    result.add(whole_container(memlet, root))
+                elif keep_locals:
+                    result.add(memlet)
+                elif propagate:
                     result.add(
                         propagate_subset(
                             [memlet],
@@ -296,13 +456,28 @@ class ScheduleTreeScope(ScheduleTreeNode):
                             use_dst=not inputs,
                         )
                     )
+                elif memlet.free_symbols & current_locals:
+                    # The symbols have other values (or none) outside of this scope
+                    result.add(whole_container(memlet, root))
+                else:
+                    result.add(memlet)
 
             if inputs:
-                # register writes to keep track of read-after-write
-                for c_write in c.output_memlets(root, **kwargs):
-                    previously_written.add(c_write)
+                written.add_child(c)
+                if hide_possibly_written:
+                    possibly_written.update(resolve_views(memlet, views) for memlet in c.output_memlets(root))
 
         return result
+
+    def definite_output_memlets(self, root: Optional["ScheduleTreeRoot"] = None) -> list[Memlet]:
+        return self._definite_writes_of_children(root if root is not None else self.get_root())
+
+    def _definite_writes_of_children(self, root: "ScheduleTreeRoot") -> list[Memlet]:
+        """The memlets that running all children once writes, with the symbols that are defined after the children."""
+        writes = _DefiniteWrites(root)
+        for child in self.children:
+            writes.add_child(child)
+        return writes.at_end
 
     def input_memlets(
         self,
@@ -327,6 +502,10 @@ class ScheduleTreeScope(ScheduleTreeNode):
                           the ranges. See :ref:`memprop` in the documentation for more information.
         :param disallow_propagation: If ``keep_locals`` is False, this optional set of strings will be considered
                                      as additional locals.
+        :param hide_possibly_written: A read is not an input of the scope if a previous node in the scope writes the same
+                                      elements in every execution. If True, a write that may not run, or that may
+                                      write other elements, is sufficient. This gives the inputs that are certain to
+                                      be read from outside of the scope.
         :return: A set of memlets representing the inputs of this scope.
         """
         return self._gather_memlets_in_scope(
@@ -696,6 +875,9 @@ class SDFGCallNode(ContainerAccessNode):
         self.call = FrontendFunctionCall(self.call.callee_name, arguments)
         self.return_targets = _renamed(self.return_targets, old, new)
 
+    def definite_output_memlets(self, root: ScheduleTreeRoot | None = None) -> list[Memlet]:
+        return self._memlets(self.return_targets, root)  # The callee may write its arguments in part
+
     def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
         return any(
             isinstance(node, nodes.CodeNode) and node.has_side_effects(parent.sdfg)
@@ -736,6 +918,9 @@ class GBlock(ControlFlowScope):
 
     def __init__(self, *, children: list[ScheduleTreeNode], parent: ScheduleTreeScope | None = None) -> None:
         super().__init__(children=children, parent=parent)
+
+    def definite_output_memlets(self, root: ScheduleTreeRoot | None = None) -> list[Memlet]:
+        return []  # Any of the blocks may not run
 
     def as_string(self, indent: int = 0):
         result = indent * INDENTATION + "gblock:\n"
@@ -888,6 +1073,9 @@ class PythonCallbackNode(ContainerAccessNode):
         self.names = {name: new if container == old else container for name, container in self.names.items()}
         self.reachable_arrays = _renamed(self.reachable_arrays, old, new)
 
+    def definite_output_memlets(self, root: ScheduleTreeRoot | None = None) -> list[Memlet]:
+        return self._memlets(self.output_names, root)  # Arrays may be modified in part
+
     def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
         return True
 
@@ -936,6 +1124,9 @@ class LoopScope(ControlFlowScope):
     @property
     def own_code_blocks(self) -> list[CodeBlock]:
         return self.loop.get_meta_codeblocks()
+
+    def definite_output_memlets(self, root: ScheduleTreeRoot | None = None) -> list[Memlet]:
+        return []  # The loop may have no iterations
 
     def as_string(self, indent: int = 0):
         loop = self.loop
@@ -1018,6 +1209,17 @@ class ForScope(LoopScope):
 
         return super().output_memlets(root, propagate=propagate, **kwargs)
 
+    def definite_output_memlets(self, root: ScheduleTreeRoot | None = None) -> list[Memlet]:
+        range = _loop_range(self.loop)
+        if range is None or any(
+            isinstance(node, (BreakNode, GotoNode, ReturnNode)) for node in self.preorder_traversal()
+        ):
+            return []
+        return _definite_writes_in_range(
+            self._definite_writes_of_children(root if root is not None else self.get_root()),
+            {self.loop.loop_variable: range},
+        )
+
 
 @dataclass
 class WhileScope(LoopScope):
@@ -1063,6 +1265,10 @@ class DoWhileScope(LoopScope):
         footer = indent * INDENTATION + f"while {self.loop.loop_condition.as_string}"
         return header + super().as_string(indent) + "\n" + footer
 
+    def definite_output_memlets(self, root: ScheduleTreeRoot | None = None) -> list[Memlet]:
+        # The body runs at least once
+        return self._definite_writes_of_children(root if root is not None else self.get_root())
+
     def input_memlets(
         self,
         root: ScheduleTreeRoot | None = None,
@@ -1097,6 +1303,9 @@ class IfScope(ControlFlowScope):
     @property
     def own_code_blocks(self) -> list[CodeBlock]:
         return [self.condition]
+
+    def definite_output_memlets(self, root: ScheduleTreeRoot | None = None) -> list[Memlet]:
+        return []  # See ``_DefiniteWrites`` for conditionals with an else branch
 
     def as_string(self, indent: int = 0):
         result = indent * INDENTATION + f"if {self.condition.as_string}:\n"
@@ -1184,6 +1393,9 @@ class ElifScope(ControlFlowScope):
     def own_code_blocks(self) -> list[CodeBlock]:
         return [self.condition]
 
+    def definite_output_memlets(self, root: ScheduleTreeRoot | None = None) -> list[Memlet]:
+        return []  # See ``_DefiniteWrites``
+
     def as_string(self, indent: int = 0):
         result = indent * INDENTATION + f"elif {self.condition.as_string}:\n"
         return result + super().as_string(indent)
@@ -1211,6 +1423,9 @@ class ElseScope(ControlFlowScope):
 
     def __init__(self, *, children: list[ScheduleTreeNode], parent: ScheduleTreeScope | None = None) -> None:
         super().__init__(children=children, parent=parent)
+
+    def definite_output_memlets(self, root: ScheduleTreeRoot | None = None) -> list[Memlet]:
+        return []  # See ``_DefiniteWrites``
 
     def as_string(self, indent: int = 0):
         result = indent * INDENTATION + "else:\n"
@@ -1260,6 +1475,10 @@ class MapScope(DataflowScope):
     ) -> MemletSet:
         return super().output_memlets(root, propagate=dict(zip(self.node.map.params, self.node.map.range)), **kwargs)
 
+    def definite_output_memlets(self, root: ScheduleTreeRoot | None = None) -> list[Memlet]:
+        ranges = dict(zip(self.node.map.params, self.node.map.range))
+        return _definite_writes_in_range(super().definite_output_memlets(root), ranges)
+
 
 @dataclass
 class ConsumeScope(DataflowScope):
@@ -1278,6 +1497,9 @@ class ConsumeScope(DataflowScope):
         state: SDFGState | None = None,
     ) -> None:
         super().__init__(node=node, state=state, children=children, parent=parent)
+
+    def definite_output_memlets(self, root: ScheduleTreeRoot | None = None) -> list[Memlet]:
+        return []  # The stream may be empty
 
     def as_string(self, indent: int = 0):
         consume = self.node.consume
