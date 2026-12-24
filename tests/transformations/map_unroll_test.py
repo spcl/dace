@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 
 import dace
@@ -69,6 +70,24 @@ def test_gpu_map_declined_unless_permissive():
     # Same map on a CPU schedule is offered either way -- the GPU schedule alone is the precondition.
     entry.map.schedule = dace.ScheduleType.Sequential
     assert MapUnroll.can_be_applied_to(sdfg, map_entry=entry)
+
+
+def test_a_thread_team_is_not_unrolled():
+    """A ``CPU_Persistent`` map opens the parallel region: unrolled, its body would run on one thread."""
+    sdfg = dace.SDFG("unroll_team")
+    sdfg.add_array("out", [1], dace.int32)
+    sdfg.add_state().add_mapped_tasklet(
+        "team",
+        {"t": "0:1"},
+        {},
+        "o = 1",
+        {"o": dace.Memlet("out[t]")},
+        schedule=dace.ScheduleType.CPU_Persistent,
+        external_edges=True,
+    )
+
+    assert sdfg.apply_transformations(MapUnroll) == 0
+    assert sdfg.apply_transformations(MapUnroll, permissive=True) == 0
 
 
 def test_an_array_the_map_shares_with_a_computation_beside_it_keeps_feeding_that_computation():
@@ -167,6 +186,7 @@ def test_map_unroll_keeps_inputs_of_downstream_nodes():
 if __name__ == "__main__":
     test_map_unroll()
     test_gpu_map_declined_unless_permissive()
+    test_a_thread_team_is_not_unrolled()
     test_an_array_the_map_shares_with_a_computation_beside_it_keeps_feeding_that_computation()
     test_unrolled_copies_of_a_multistate_body_are_inlined()
     test_map_unroll_keeps_inputs_of_downstream_nodes()

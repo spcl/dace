@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 import itertools
 
@@ -25,6 +26,9 @@ class MapUnroll(transformation.SingleStateTransformation):
         map_entry = self.map_entry
         # Must be top-level map
         if graph.scope_dict()[map_entry] is not None:
+            return False
+        # A thread team, whatever it iterates: each thread runs its body once
+        if map_entry.map.schedule == dtypes.ScheduleType.CPU_Persistent:
             return False
         # Flattening a device map strands its body on the host, still touching GPU_Global memory.
         # Only permissive callers (that delete the writes afterwards) may do it.
