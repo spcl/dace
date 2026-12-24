@@ -38,12 +38,11 @@ GPU_SOLVERS = tuple(hip_dialect.GPU_SOLVER_BLAS)
 SOLVER_BLAS = hip_dialect.GPU_SOLVER_BLAS
 
 
-def matrix_view(desc: dace.data.Array, shape: list, dims: list) -> dace.data.Array:
-    """``desc`` cut to the matrix a memlet selects: ``shape``, and the strides of the kept ``dims``."""
-    if len(desc.shape) == len(shape):
-        return desc
+def matrix_view(desc: dace.data.Array, subset: dace.subsets.Range, shape: list, dims: list) -> dace.data.Array:
+    """``desc`` cut to the matrix ``subset`` selects: ``shape``, and the strides the subset walks the kept ``dims`` by."""
+    strides = blas_helpers.stepped_strides(desc, subset)
     view = copy.deepcopy(desc)
-    view.set_shape(shape, strides=[desc.strides[d] for d in dims])
+    view.set_shape(shape, strides=[strides[d] for d in dims])
     return view
 
 
@@ -335,4 +334,6 @@ class Cholesky(dace.sdfg.nodes.LibraryNode):
             raise ValueError("Cholesky only supported on 2-dimensional arrays")
 
         # A matrix of a stack (``A[b, :, :]``) is the container's descriptor cut to the matrix: its own strides
-        return matrix_view(desc_ain, shape_a, sqdims1), shape_a, matrix_view(desc_bout, shape_b, sqdims2), shape_b
+        view_a = matrix_view(desc_ain, in_memlet.subset, shape_a, sqdims1)
+        view_b = matrix_view(desc_bout, out_memlet.subset, shape_b, sqdims2)
+        return view_a, shape_a, view_b, shape_b

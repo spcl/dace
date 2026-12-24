@@ -213,6 +213,7 @@ class Syevd(dace.sdfg.nodes.LibraryNode):
             raise ValueError("syevd needs a square matrix")
         if desc.dtype.veclen > 1:
             raise NotImplementedError("syevd does not support vector types")
-        if symbolic.equal(desc.strides[dims[1]], 1) is not True:
+        strides = [blas_helpers.stepped_strides(desc, as_range(edges[0].data.subset))[d] for d in dims]
+        if symbolic.equal(strides[1], 1) is not True:
             raise NotImplementedError("syevd needs a unit stride along the matrix rows")
-        return desc.dtype.base_type, n, desc.strides[dims[0]]
+        return desc.dtype.base_type, n, strides[0]

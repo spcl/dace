@@ -51,6 +51,7 @@ class ExpandGetriOpenBLAS(ExpandTransformation):
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
         (desc_x, stride_x, rows_x, cols_x), desc_ipiv, desc_result = node.validate(parent_sdfg, parent_state)
+        blas_helpers.require_rows(node, parent_state, parent_sdfg, "_xin", "_ipiv")
         dtype = desc_x.dtype.base_type
         lapack_dtype = blas_helpers.to_blastype(dtype.type).lower()
         cast = ""
@@ -76,6 +77,7 @@ class ExpandGetriMKL(ExpandTransformation):
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
         (desc_x, stride_x, rows_x, cols_x), desc_ipiv, desc_result = node.validate(parent_sdfg, parent_state)
+        blas_helpers.require_rows(node, parent_state, parent_sdfg, "_xin", "_ipiv")
         dtype = desc_x.dtype.base_type
         lapack_dtype = blas_helpers.to_blastype(dtype.type).lower()
         cast = ""
@@ -231,11 +233,9 @@ class Getri(dace.sdfg.nodes.LibraryNode):
 
         # Squeeze input memlets
         squeezed_xin = copy.deepcopy(in_memlets[0].subset)
-        dims_xin = squeezed_xin.squeeze()
-        squeezed_ipiv = copy.deepcopy(in_memlets[1].subset)
-        dims_ipiv = squeezed_ipiv.squeeze()
+        squeezed_xin.squeeze()
 
-        stride_x = desc_xin.strides[dims_xin[0]]
+        stride_x = blas_helpers.operand(self, state, sdfg, "_xin").strides[0]
         shape_xin = squeezed_xin.size()
         rows_x = shape_xin[0]
         cols_x = shape_xin[1]

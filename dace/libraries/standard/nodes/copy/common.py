@@ -427,6 +427,37 @@ def _memcpy_kind(inp: data.Data, out: data.Data) -> str:
     return f"{backend}Memcpy{src_loc}To{dst_loc}"
 
 
+def memory_order(subset: subsets.Range, desc: data.Data) -> list[int] | None:
+    """The dimensions of ``subset`` longer than 1, numbered among themselves, from the fastest to the slowest in memory;
+    ``None`` unless they provably lie in one uninterrupted run."""
+    if not subset.is_contiguous_subset(desc):
+        return None
+    walk = [
+        (extent, stride * step)
+        for extent, stride, (_, _, step) in zip(subset.size(), desc.strides, subset.ranges)
+        if not symbolic.equal_valued(1, extent)
+    ]
+    order, run = [], 1
+    while len(order) < len(walk):
+        found = [d for d, (_, s) in enumerate(walk) if d not in order and symbolic.equal(s, run) is True]
+        if not found:
+            return None
+        order.append(found[0])
+        run = run * walk[found[0]][0]
+    return order
+
+
+def same_memory_order(in_subset: subsets.Range, inp: data.Data, out_subset: subsets.Range, out: data.Data) -> bool:
+    """Whether one flat copy moves every element of a box to its place in the other: both are one run of memory in the
+    same order of dimensions. Across a reshape, both have to be row-major or both column-major."""
+    source, target = memory_order(in_subset, inp), memory_order(out_subset, out)
+    if source is None or target is None:
+        return False
+    if len(source) == len(target):
+        return source == target
+    return any(all(order == sorted(order, reverse=down) for order in (source, target)) for down in (True, False))
+
+
 def _make_memcpy_tasklet(node: "CopyLibraryNode", parent_state: dace.SDFGState, *, cuda: bool) -> nodes.Tasklet:
     """Build a Tasklet emitting one contiguous-block copy. Raises ``ValueError`` on a
     non-contiguous subset (the single-call form would overrun the region; use ``MappedTasklet``).
@@ -453,6 +484,12 @@ def _make_memcpy_tasklet(node: "CopyLibraryNode", parent_state: dace.SDFGState, 
             f"{label} requires contiguous subsets; got src '{inp_name}' subset {in_subset} "
             f"(shape {inp.shape} strides {inp.strides}) and dst '{out_name}' subset {out_subset} "
             f"(shape {out.shape} strides {out.strides}). Use MappedTasklet for strided subsets."
+        )
+
+    if not single_elt and not same_memory_order(in_subset, inp, out_subset, out):
+        raise ValueError(
+            f"{label} copies elements in memory order; src '{inp_name}' (strides {inp.strides}) and dst '{out_name}' "
+            f"(strides {out.strides}) order theirs differently. Use MappedTasklet."
         )
 
     in_conn = INPUT_CONNECTOR_NAME

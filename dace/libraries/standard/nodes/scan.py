@@ -1387,6 +1387,17 @@ class ExpandPure(ExpandTransformation):
         return pure_scan_sdfg(node, state, sdfg)
 
 
+def scattered_operand(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> str | None:
+    """Why the scan runtimes of the host and the device, which walk every operand through one pointer, element by
+    element, cannot take the operands of ``node``, or ``None``."""
+    for edge in [*state.in_edges(node), *state.out_edges(node)]:
+        if not edge.data.is_empty() and not required(edge.data.subset).is_contiguous_subset(
+            sdfg.arrays[required(edge.data.data)]
+        ):
+            return f"operand {edge.data} is not contiguous in memory"
+    return None
+
+
 @library.expansion
 class ExpandCPU(ExpandTransformation):
     """PARALLEL-schedule scan: the blocked ``dace::scan`` runtime header.
@@ -1411,8 +1422,13 @@ class ExpandCPU(ExpandTransformation):
 
     environments = [CPUEnv]
 
+    @classmethod
+    def unsupported(cls, node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> str | None:
+        return scattered_operand(node, state, sdfg)
+
     @staticmethod
     def expansion(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
+        ExpandCPU.require_supported(node, state, sdfg)
         refuse_segments(node, "CPU")
         refuse_unsupported_affine_flags(node)
         in_desc, out_desc, _in_edge, _out_edge = _validate_inputs_and_outputs(node, state, sdfg)
@@ -1963,8 +1979,13 @@ class ExpandCUDA(ExpandTransformation):
     # Populated lazily in :meth:`expansion` (and below) to dodge the sort<->standard cycle.
     environments: list[type] = []
 
+    @classmethod
+    def unsupported(cls, node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> str | None:
+        return scattered_operand(node, state, sdfg)
+
     @staticmethod
     def expansion(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet | dace.SDFG:
+        ExpandCUDA.require_supported(node, state, sdfg)
         if not ExpandCUDA.environments:
             ExpandCUDA.environments = [ScanScratch]
         in_desc, out_desc, _in_edge, _out_edge = _validate_inputs_and_outputs(node, state, sdfg)
@@ -1999,16 +2020,6 @@ class ExpandCUDA(ExpandTransformation):
             # implementation key: a caller that asks for the GPU should not also have to know
             # the stride, and the fast-library priority lists only ever name ``CUDA``.
             return batched_cuda_tasklet(node, state, sdfg, out_desc)
-
-        for chain in range(node.chains):
-            in_edge = next(e for e in state.in_edges(node) if e.dst_conn == in_connector(chain))
-            out_edge = next(e for e in state.out_edges(node) if e.src_conn == out_connector(chain))
-            for edge in (in_edge, out_edge):
-                if any(not symbolic.equal_valued(1, step) for _, _, step in required(edge.data.subset).ranges):
-                    raise NotImplementedError(
-                        f"Scan(CUDA): CUB requires unit-step input/output memlets; "
-                        f"operand {edge.data.data} has a non-unit or symbolic step."
-                    )
 
         # The chains are independent, so on the device they stay independent cub
         # launches -- the CPU-side fork/join fusion the multi-chain shape exists for
@@ -2140,6 +2151,8 @@ class ExpandAuto(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG):
+        if block_reduce.implementation_by_schedule(node) == "CPU" and ExpandCPU.unsupported(node, state, sdfg):
+            return ExpandPure.delegate(node, state, sdfg)
         return schedule_dispatch(node, state)
 
 

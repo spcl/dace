@@ -16,6 +16,7 @@ import dace.library
 import dace.properties
 import dace.sdfg.nodes
 from dace import SDFG, Memlet, SDFGState, dtypes, symbolic
+from dace.libraries.blas import blas_helpers
 from dace.libraries.blas import environments as blas_environments
 from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack import environments
@@ -339,7 +340,8 @@ class Eigh(dace.sdfg.nodes.LibraryNode):
             subset = copy.deepcopy(memlet.subset)
             dims = as_range(subset).squeeze()
             desc = sdfg.arrays[required(memlet.data)]
-            operands[conn] = Operand(desc.dtype, desc.storage, as_range(subset).size(), [desc.strides[d] for d in dims])
+            strides = blas_helpers.stepped_strides(desc, as_range(memlet.subset))
+            operands[conn] = Operand(desc.dtype, desc.storage, as_range(subset).size(), [strides[d] for d in dims])
         a_op = operands["_a"]
         if len(a_op.shape) != 2 or symbolic.equal(a_op.shape[0], a_op.shape[1]) is False:
             raise ValueError("eigh needs a square matrix")

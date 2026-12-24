@@ -20,6 +20,7 @@ from dace.libraries.standard.nodes.copy.common import (
     _both_packed_same_layout,
     _is_cross_cpu_gpu,
     cuda2d_pitch_params,
+    same_memory_order,
 )
 from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
 
@@ -101,8 +102,7 @@ def select_copy_implementation(node: "CopyLibraryNode", parent_state: dace.SDFGS
     if (
         {inp.storage, out.storage} <= host_storages(node, parent_state)
         and same_shape
-        and in_subset.is_contiguous_subset(inp)
-        and out_subset.is_contiguous_subset(out)
+        and same_memory_order(in_subset, inp, out_subset, out)
         and _both_packed_same_layout(inp, out)
         and not (
             is_parallel_cpu_transfer_size(in_subset.num_elements(), parent_state.sdfg.facts())
@@ -132,16 +132,6 @@ def select_copy_implementation(node: "CopyLibraryNode", parent_state: dace.SDFGS
 
     # Rank-mismatched copies (e.g. (2,3,4) -> (8,3)) fall through to the MappedTasklet 1-D walker.
     return impl or "MappedTasklet"
-
-
-def _packed_orders_differ(inp: dace.data.Data, out: dace.data.Data) -> bool:
-    """True if one descriptor is packed C only and the other packed Fortran only.
-
-    A 1-D array is both, and a padded one is neither: each keeps the order the other side has.
-    """
-    c_in, f_in = inp.is_packed_c_strides(), inp.is_packed_fortran_strides()
-    c_out, f_out = out.is_packed_c_strides(), out.is_packed_fortran_strides()
-    return (c_in and not f_in and f_out and not c_out) or (f_in and not c_in and c_out and not f_out)
 
 
 def is_block_collective(
@@ -179,11 +169,7 @@ def _refine_cuda_impl_for_subsets(node: "CopyLibraryNode", parent_state: dace.SD
 
     # One flat gpuMemcpyAsync moves the bytes in order. A C-packed and a Fortran-packed array are both
     # contiguous, but they order their elements differently, so a flat copy between them permutes them.
-    if (
-        in_subset.is_contiguous_subset(inp)
-        and out_subset.is_contiguous_subset(out)
-        and not _packed_orders_differ(inp, out)
-    ):
+    if same_memory_order(in_subset, inp, out_subset, out):
         return None
 
     # HIP refuses a pitched copy out of stream-ordered (pooled) memory whose rows end exactly at the pitch,

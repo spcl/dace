@@ -10,9 +10,15 @@ import pytest
 import dace
 from dace.libraries.blas import Axpy
 from dace.libraries.blas.nodes.einsum import Einsum
+from dace.libraries.linalg.nodes.cholesky import Cholesky
+from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve
+from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
+from dace.libraries.standard.nodes.reduce import Reduce
+from dace.libraries.standard.nodes.scan import Scan
 
 L, M, K, N = 3, 5, 4, 6
 RNG = np.random.default_rng(0)
+POSITIVE = np.cov(RNG.random((N, 3 * N))) + np.eye(N)
 UNTOUCHED = -7.0
 
 #: How an operand lies in its array: the array's shape for a given operand shape, and the operand's index.
@@ -45,6 +51,13 @@ NODES = {
                       lambda a, b: np.einsum("aij,jl->ail", a, b)),
     "einsum_permuted": (lambda: einsum_node("abc,cda->bd"), {"a": RNG.random((L, M, K)), "b": RNG.random((K, N, L))}, "o",
                         lambda a, b: np.einsum("abc,cda->bd", a, b)),
+    "reduce": (lambda: Reduce("reduce", wcr="lambda a, b: a + b", axes=[1], identity=0), {"_in": RNG.random((L, M, K))},
+               "_out", lambda a: a.sum(axis=1)),
+    "scan": (lambda: Scan("scan"), {"_scan_in": RNG.random(N)}, "_scan_out", np.cumsum),
+    "cholesky": (lambda: Cholesky("cholesky"), {"_a": POSITIVE}, "_b", np.linalg.cholesky),
+    "triangular_solve": (lambda: TriangularSolve("trsm", lower=True), {"_a": np.tril(POSITIVE), "_b": RNG.random((N, M))},
+                         "_x", np.linalg.solve),
+    "copy": (lambda: CopyLibraryNode("copy"), {"_cpy_in": RNG.random((L, M, K))}, "_cpy_out", lambda a: a),
 }  # fmt: skip
 
 
@@ -56,7 +69,7 @@ def check(name: str, implementation: str, moved: list[tuple[str, str]], storage=
     """One program with a state per placement: every output is NumPy's, and nothing around it is written."""
     make, inputs, output, reference = NODES[name]
     expected = reference(*inputs.values())
-    sdfg = dace.SDFG(f"boxes_{name}_{implementation}_{storage.name}")
+    sdfg = dace.SDFG(f"boxes_{name}_{implementation}_{storage.name}".replace("-", "_"))
     state, arrays, outputs = None, {}, []
     for number, (read_place, write_place) in enumerate(moved):
         state = sdfg.add_state(f"case{number}") if state is None else sdfg.add_state_after(state, f"case{number}")
@@ -96,16 +109,77 @@ def check(name: str, implementation: str, moved: list[tuple[str, str]], storage=
         ("einsum_batched", "specialize"),
         ("einsum_matrix", "specialize"),
         ("einsum_permuted", "specialize"),
+        ("scan", "Auto"),
+        ("scan", "pure"),
+        ("cholesky", "pure"),
+        ("triangular_solve", "pure"),
+        ("copy", "Auto"),
     ],
 )
 def test_every_placement(name: str, implementation: str):
     check(name, implementation, MOVED)
 
 
+@pytest.mark.parametrize("implementation", ["pure", "pure-seq", "CPU", "Auto"])
+def test_reduce(implementation: str):
+    """The axes of a Reduce count the dimensions of its memlet, so no index stands before them here."""
+    check("reduce", implementation, [places for places in MOVED if places[0] != "behind_index"])
+
+
+@pytest.mark.parametrize(
+    "name, implementation, read_place, write_place",
+    [
+        ("scan", "CPU", "stepped", "whole"),
+        ("scan", "CPU", "whole", "stepped"),
+        ("scan", "CUDA", "stepped", "whole"),
+        ("scan", "CUDA", "whole", "before_index"),
+        ("cholesky", "OpenBLAS", "whole", "stepped"),
+    ],
+)
+def test_a_call_that_needs_contiguous_elements_is_refused(name, implementation, read_place, write_place):
+    with pytest.raises((NotImplementedError, ValueError), match="contiguous"):
+        check(name, implementation, [(read_place, write_place)])
+
+
+def copy_between_orders(implementation: str, a_strides: tuple[int, ...], b_strides: tuple[int, ...]) -> dace.SDFG:
+    """``b[:] = a`` for two packed arrays of the same shape ``(L, M, K)`` and the given strides."""
+    sdfg = dace.SDFG(f"copy_{implementation}_{'_'.join(map(str, (*a_strides, *b_strides)))}")
+    state = sdfg.add_state()
+    node = CopyLibraryNode("copy")
+    node.implementation = implementation
+    for data, strides in (("a", a_strides), ("b", b_strides)):
+        sdfg.add_array(data, (L, M, K), dace.float64, strides=strides, total_size=L * M * K)
+    whole = f"0:{L}, 0:{M}, 0:{K}"
+    state.add_edge(state.add_read("a"), None, node, "_cpy_in", dace.Memlet(f"a[{whole}]"))
+    state.add_edge(node, "_cpy_out", state.add_write("b"), None, dace.Memlet(f"b[{whole}]"))
+    return sdfg
+
+
+ROW_MAJOR, COLUMN_MAJOR, PERMUTED = (M * K, K, 1), (1, L, L * M), (K, L * K, 1)
+
+
+@pytest.mark.parametrize("a_strides, b_strides", [(ROW_MAJOR, COLUMN_MAJOR), (COLUMN_MAJOR, PERMUTED)])
+def test_a_copy_between_storage_orders_moves_every_element(a_strides, b_strides):
+    """The second pair has no row-major side: each is packed, in an order of its own."""
+    with pytest.raises(ValueError, match="order"):
+        copy_between_orders("MemcpyCPU", a_strides, b_strides).expand_library_nodes()
+
+    a, b = RNG.random(L * M * K), np.zeros(L * M * K)
+    copy_between_orders("Auto", a_strides, b_strides)(a=a, b=b)
+    index = np.indices((L, M, K))
+    assert np.array_equal(b[np.tensordot(b_strides, index, 1)], a[np.tensordot(a_strides, index, 1)])
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize(
     "name, implementation",
-    [("axpy", "cuBLAS"), ("einsum_batched", "specialize"), ("einsum_permuted", "specialize")],
+    [
+        ("axpy", "cuBLAS"),
+        ("einsum_batched", "specialize"),
+        ("einsum_permuted", "specialize"),
+        ("cholesky", "cuSolverDn"),
+        ("copy", "Auto"),
+    ],
 )
 def test_every_placement_on_the_gpu(name: str, implementation: str):
     check(name, implementation, MOVED, dace.StorageType.GPU_Global)
@@ -116,3 +190,9 @@ if __name__ == "__main__":
         test_every_placement("axpy", blas)
     for product in ("einsum_batched", "einsum_matrix", "einsum_permuted"):
         test_every_placement(product, "specialize")
+    for node_name, lowering in (("scan", "Auto"), ("cholesky", "pure"), ("triangular_solve", "pure"), ("copy", "Auto")):
+        test_every_placement(node_name, lowering)
+    for lowering in ("pure", "pure-seq", "CPU", "Auto"):
+        test_reduce(lowering)
+    test_a_copy_between_storage_orders_moves_every_element(ROW_MAJOR, COLUMN_MAJOR)
+    test_a_copy_between_storage_orders_moves_every_element(COLUMN_MAJOR, PERMUTED)

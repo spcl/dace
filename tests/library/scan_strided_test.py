@@ -196,7 +196,7 @@ def cub_scan_with_operand_step(operand: str) -> dace.SDFG:
 def test_cub_rejects_non_unit_input_and_output_memlet_steps():
     """CUB walks contiguous pointers; a strided memlet must refuse instead of silently reading or writing a prefix."""
     for operand in ("input", "output"):
-        with pytest.raises(NotImplementedError, match="unit-step"):
+        with pytest.raises(NotImplementedError, match="not contiguous in memory"):
             cub_scan_with_operand_step(operand).expand_library_nodes()
 
 

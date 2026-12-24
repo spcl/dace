@@ -309,7 +309,8 @@ class ExpandReducePure(pm.ExpandTransformation):
         if flat:
             in_shape, in_strides = [functools.reduce(operator.mul, in_shape)], [in_strides[-1]]
         out_shape = outsubset.size()
-        out_strides = [s for i, s in enumerate(output_data.strides) if i in osqdim]
+        # The step of a strided output as well, for the input's reason
+        out_strides = [output_data.strides[d] * outedge.data.subset[d][2] for d in osqdim]
         declare_parent_symbols(nsdfg, sdfg, [in_shape, in_strides, out_shape, out_strides], state, node)
         nsdfg.add_array("_in", in_shape, input_data.dtype, strides=in_strides, storage=input_data.storage)
 
@@ -970,7 +971,7 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
                 code += ("#pragma omp parallel for " + collapse_clause(output_dims)).rstrip() + "\n"
             for i, sz in enumerate(outedge.data.subset.size()):
                 code += f"for (int {outputs[i]} = 0; {outputs[i]} < {sym2cpp(sz)}; ++{outputs[i]}) {{\n"
-                out_offset.append(f"{outputs[i]} * {sym2cpp(output_data.strides[i])}")
+                out_offset.append(f"{outputs[i]} * {sym2cpp(output_data.strides[i] * outedge.data.subset[i][2])}")
         else:
             out_offset.append("0")
         outexpr = "%s[%s]" % (_OUT, " + ".join(out_offset))
@@ -1320,7 +1321,7 @@ DACE_EXPORTED gpuError_t __dace_reduce_{idstr}({input_data.dtype.ctype} *input, 
             "_out",
             outsubset.size(),
             output_data.dtype,
-            strides=[s for i, s in enumerate(output_data.strides) if i in osqdim],
+            strides=[output_data.strides[d] * output_edge.data.subset[d][2] for d in osqdim],
             storage=output_data.storage,
         )
 
