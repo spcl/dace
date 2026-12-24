@@ -604,6 +604,42 @@ def ahead_of_read(read: list[Any], write: subsets.Subset | None, var: str, strid
     return False
 
 
+def relays_itself(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
+    """Whether ``edge`` brings a one-element container to another access node of it, as at the entry of a map whose body
+    reads it through a node of its own: that stores nothing new."""
+    source = state.memlet_path(edge)[0].src
+    return (
+        isinstance(source, nodes.AccessNode)
+        and source.data == edge.dst.data
+        and state.sdfg.arrays[source.data].total_size == 1
+    )
+
+
+def written_subsets(loop: LoopRegion) -> dict[str, list[subsets.Subset | None]]:
+    """What the states of ``loop`` write, by container."""
+    writes: dict[str, list[subsets.Subset | None]] = {}
+    for block in loop.all_control_flow_blocks():
+        if isinstance(block, SDFGState):
+            for node in block.data_nodes():
+                for edge in block.in_edges(node):
+                    if not edge.data.is_empty() and not relays_itself(block, edge):
+                        writes.setdefault(node.data, []).append(edge.data.get_dst_subset(edge, block))
+    return writes
+
+
+def constant_step(loop: LoopRegion) -> int:
+    """The stride of ``loop`` if it is an integer constant, else 0."""
+    stride = get_loop_stride(loop) if loop.loop_variable else None
+    return int(stride) if stride is not None and as_basic(stride).is_Integer else 0
+
+
+def writes_miss_read(loop: LoopRegion, indices: list[Any], writes: list[subsets.Subset | None], step: int) -> bool:
+    """Whether no write of ``loop`` in the trip of a read at ``indices`` or in a later one stores the element read
+    (:func:`ahead_of_read`): every thread may then read it itself. What wrote it, in an earlier trip or before the
+    loop, was a worksharing construct, whose barrier orders it before the read."""
+    return bool(step) and all(ahead_of_read(indices, write, loop.loop_variable, step) for write in writes)
+
+
 def control_flow_reads_written(sdfg: SDFG, loop: LoopRegion) -> bool:
     """Whether the control flow of ``loop`` may read an element ``loop`` writes in the same trip or a later one,
     other than in a thread-private scalar of :func:`replicable_tasklets`. Every thread of a team evaluates it, and
@@ -613,23 +649,14 @@ def control_flow_reads_written(sdfg: SDFG, loop: LoopRegion) -> bool:
     # Avoid import loop: strip_mine_interchange builds on this module
     from dace.transformation.passes.cpu_specialization.strip_mine_interchange import control_flow_reads
 
-    writes: dict[str, list[subsets.Subset | None]] = {}
-    for block in loop.all_control_flow_blocks():
-        if isinstance(block, SDFGState):
-            for node in block.data_nodes():
-                for edge in block.in_edges(node):
-                    if not edge.data.is_empty():
-                        writes.setdefault(node.data, []).append(edge.data.get_dst_subset(edge, block))
+    writes = written_subsets(loop)
     reads = [(name, indices) for name, indices in control_flow_reads(loop) if name in writes]
     if not reads:
         return False
-    stride = get_loop_stride(loop) if loop.loop_variable else None
-    step = int(stride) if stride is not None and as_basic(stride).is_Integer else 0
+    step = constant_step(loop)
     private = replicable_tasklets(sdfg, loop)[1]
     return any(
-        name not in private
-        and not (step and all(ahead_of_read(indices, write, loop.loop_variable, step) for write in writes[name]))
-        for name, indices in reads
+        name not in private and not writes_miss_read(loop, indices, writes[name], step) for name, indices in reads
     )
 
 
@@ -870,14 +897,15 @@ def replicable_tasklets(sdfg: SDFG, loop: LoopRegion) -> tuple[set[nodes.Tasklet
     thread-private: no barrier instead of a one-iteration ``omp for`` each.
 
     A scalar qualifies when it is a loop-local transient of one element that only top-level tasklets of ``loop``
-    write; a tasklet qualifies when it has no side effects, writes only such scalars, and reads only them or data
-    nothing in ``loop`` writes (a read of written data could see a neighbour thread's next write, with no barrier
+    write; a tasklet qualifies when it has no side effects, writes only such scalars, and reads only them, data
+    nothing in ``loop`` writes, or one element that no write of the same or a later trip stores
+    (:func:`writes_miss_read`; another read of written data could see a neighbour thread's next write, with no barrier
     between). Iterated to a fixpoint: a refused writer makes its scalar shared, and so its readers refused.
 
     :returns: the tasklets and the scalar names.
     """
     locals_ = loop_local_transients(sdfg, loop)
-    written: set[str] = set()
+    written, step = written_subsets(loop), constant_step(loop)
     writers: dict[str, list[nodes.Node]] = {}
     tasklets: list[tuple[SDFGState, nodes.Tasklet]] = []
     top: set[nodes.Node] = set()
@@ -889,8 +917,7 @@ def replicable_tasklets(sdfg: SDFG, loop: LoopRegion) -> tuple[set[nodes.Tasklet
         tasklets += [(block, n) for n in level if isinstance(n, nodes.Tasklet)]
         for node in block.data_nodes():
             for edge in block.in_edges(node):
-                if not edge.data.is_empty():
-                    written.add(node.data)
+                if not edge.data.is_empty() and not relays_itself(block, edge):
                     writers.setdefault(node.data, []).append(edge.src)
     scalars = {
         name
@@ -900,6 +927,16 @@ def replicable_tasklets(sdfg: SDFG, loop: LoopRegion) -> tuple[set[nodes.Tasklet
         and not isinstance(sdfg.arrays[name], data.View)
         and all(isinstance(w, nodes.Tasklet) and w in top for w in writers.get(name, []))
     }
+
+    def shared_read(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
+        """Whether a thread may find a value in ``edge``'s data that another thread stored too early."""
+        name, subset = edge.data.data, edge.data.get_src_subset(edge, state)
+        if name not in written or name in scalars:
+            return False
+        if not isinstance(subset, subsets.Range) or subset.num_elements() != 1:
+            return True
+        return not writes_miss_read(loop, subset.min_element(), written[name], step)
+
     chosen = {t for _, t in tasklets}
     changed = True
     while changed:
@@ -908,11 +945,11 @@ def replicable_tasklets(sdfg: SDFG, loop: LoopRegion) -> tuple[set[nodes.Tasklet
             if tasklet not in chosen:
                 continue
             outs = [e.data.data for e in state.out_edges(tasklet) if not e.data.is_empty()]
-            ins = [e.data.data for e in state.in_edges(tasklet) if not e.data.is_empty()]
+            ins = [e for e in state.in_edges(tasklet) if not e.data.is_empty()]
             if (
                 tasklet.has_side_effects(sdfg)
                 or not all(name in scalars for name in outs)
-                or any(name in written and name not in scalars for name in ins)
+                or any(shared_read(state, edge) for edge in ins)
             ):
                 chosen.discard(tasklet)
                 scalars -= set(outs)
