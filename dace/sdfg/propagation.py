@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Functionality relating to Memlet propagation (deducing external memlets
 from internal memory accesses and scope ranges).
@@ -156,6 +157,7 @@ class AffineSMemlet(SeparableMemletPattern):
         a = sympy.Wild("a", exclude=params)
         b = sympy.Wild("b", exclude=params)
 
+        self.dim_index = dim_index
         self.param = None
         self.paramind = None
         self.multiplier = None
@@ -311,6 +313,15 @@ class AffineSMemlet(SeparableMemletPattern):
         # ``result_begin`` test. Returning the map range verbatim then drops the multiplier, which
         # UNDER-approximates the write set (``C[2*i]`` over ``i=0:N`` became ``C[0:N]``).
         if self.multiplier == 1 and node_rb == result_begin and (re - rb + 1) == node_rs and rs == 1 and rt == 1:
+            # The map's end is the last element if the windows divide the map or the array ends there. Else the last
+            # window decides: over 1:6:2, A[i:i+2] reaches A[6]
+            windows_divide_map = symbolic.Relation(symbolic.RelationKind.DIVIDES, node_rs, node_re - node_rb + 1)
+            if not (
+                node_rs == 1
+                or symbolic.holds(windows_divide_map, facts)
+                or symbolic.provably_le(sympy.sympify(array.shape[self.dim_index] - 1), node_re, facts)
+            ):
+                node_re = node_rb + (symbolic.py_floor(node_re - node_rb, node_rs) + 1) * node_rs - 1
             return (node_rb, node_re, 1, 1)
 
         # Experimental
@@ -340,8 +351,9 @@ class AffineSMemlet(SeparableMemletPattern):
                     result_skip = rs
                     result_tile = rt * node_rlen
                 else:
-                    result_skip = rs / node_rlen
-                    result_tile = rt
+                    # No single skip and tile describes the shifted tiles: every element between the ends
+                    result_skip = 1
+                    result_tile = 1
 
             if result_skip == result_tile or result_skip == 1:
                 result_skip = 1

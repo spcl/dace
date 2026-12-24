@@ -37,7 +37,8 @@ class InlineTaskletConnectors(ppl.Pass):
     def plan(self, sdfg: SDFG) -> tuple[list[tuple[nodes.Tasklet, dict[str, tuple[str, list[str]]]]], set[str]]:
         """The inlining plan and the containers it may be applied to.
 
-        A container is inlined only if every tasklet touching it can be inlined.
+        The tasklet that writes a transient may also declare it, so a transient is inlined only if every tasklet
+        touching it can be inlined. An argument is declared by the signature, so each tasklet stands alone.
 
         :param sdfg: the SDFG to plan over.
         :returns: ``(plans, safe)``: the per-tasklet connector accesses, and the inlinable containers.
@@ -52,6 +53,7 @@ class InlineTaskletConnectors(ppl.Pass):
     ) -> tuple[list[tuple[nodes.Tasklet, dict[str, tuple[str, list[str]]]]], set[str]]:
         """:meth:`plan`, resolving the facts at each tasklet through ``resolver``."""
         plans: list[tuple[nodes.Tasklet, dict[str, tuple[str, list[str]]]]] = []
+        named: set[str] = set()
         touched: dict[str, int] = {}
         inlinable: dict[str, int] = {}
         for node, parent in sdfg.all_nodes_recursive():
@@ -62,7 +64,7 @@ class InlineTaskletConnectors(ppl.Pass):
                 for edge in edges:
                     if edge.data is None or not edge.data.data:
                         continue
-                    if binds_base_pointer(node, edge, is_output):
+                    if binds_base_pointer(node, edge, is_output) or not is_transient(state.sdfg, edge.data.data):
                         continue
                     touched[edge.data.data] = touched.get(edge.data.data, 0) + 1
             try:
@@ -72,11 +74,13 @@ class InlineTaskletConnectors(ppl.Pass):
                     f"InlineTaskletConnectors: left tasklet {node.label!r} in classic form: {type(ex).__name__}: {ex}"
                 )
                 accesses = {}
-            for access in accesses.values():
-                inlinable[access[0]] = inlinable.get(access[0], 0) + 1
+            for data, _ in accesses.values():
+                named.add(data)
+                if is_transient(state.sdfg, data):
+                    inlinable[data] = inlinable.get(data, 0) + 1
             if accesses:
                 plans.append((node, accesses))
-        return plans, {data for data, count in touched.items() if inlinable.get(data, 0) == count}
+        return plans, {data for data in named if inlinable.get(data, 0) == touched.get(data, 0)}
 
     def apply_pass(self, sdfg: SDFG, pipeline_results) -> set[str] | None:
         plans, safe = self.plan(sdfg)
@@ -220,6 +224,11 @@ class InlineTaskletConnectors(ppl.Pass):
         new_tree = inliner.visit(tree)
         ast.fix_missing_locations(new_tree)
         return ast.unparse(new_tree), inliner.inlined
+
+
+def is_transient(sdfg: SDFG, data: str) -> bool:
+    """Whether ``data`` is a container that ``sdfg`` itself declares."""
+    return data in sdfg.arrays and sdfg.arrays[data].transient
 
 
 def partly_inlined_updates(state, node: nodes.Tasklet, inlined: set[str]) -> set[str]:

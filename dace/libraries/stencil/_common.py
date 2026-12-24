@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import collections
 import copy
@@ -181,7 +182,7 @@ def make_iterator_mapping(node, field_accesses, shape) -> dict[str, tuple[int]]:
     return iterator_mapping
 
 
-def generate_boundary_conditions(node, shape, field_accesses, field_to_desc, iterator_mapping):
+def generate_boundary_conditions(node, shape, field_accesses, field_to_desc, iterator_mapping, parameters):
     boundary_code = ""
     # Conditions where the output should not be written
     oob_cond = set()
@@ -208,21 +209,21 @@ def generate_boundary_conditions(node, shape, field_accesses, field_to_desc, ite
                     unroll_write = ""
                 if offset < 0:
                     offset_str = sym2cpp(-offset)
-                    term = f"_i{i}{unroll_boundary} < {offset_str}"
+                    term = f"{parameters[i]}{unroll_boundary} < {offset_str}"
                     if i != len(indices) - 1:
                         offset_str = sym2cpp(-offset)
-                        cond_global.add(f"_i{i} < {offset_str}")
+                        cond_global.add(f"{parameters[i]} < {offset_str}")
                     elif offset <= -veclen:
                         offset_str = sym2cpp(-offset // veclen)
-                        cond_global.add(f"_i{i} < {offset_str}")
+                        cond_global.add(f"{parameters[i]} < {offset_str}")
                 elif offset > 0:
                     offset_str = sym2cpp(shape[i] - offset)
-                    term = f"_i{i}{unroll_boundary} >= {offset_str}"
+                    term = f"{parameters[i]}{unroll_boundary} >= {offset_str}"
                     if i != len(indices) - 1:
-                        cond_global.add(f"_i{i} >= {offset_str}")
+                        cond_global.add(f"{parameters[i]} >= {offset_str}")
                     elif offset >= veclen:
                         offset_str = sym2cpp(dace.symbolic.py_floor(shape[i] - offset, veclen))
-                        cond_global.add(f"_i{i} >= {offset_str}")
+                        cond_global.add(f"{parameters[i]} >= {offset_str}")
                 else:
                     continue
                 cond.add(term)

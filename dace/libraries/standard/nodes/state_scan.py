@@ -28,13 +28,14 @@ all that work runs the loop itself.
 import copy
 import enum
 import re
+from types import SimpleNamespace
 from typing import Any
 
 import dace
 from dace import SDFG, dtypes, library, subsets, symbolic
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, enclosing_maps, schedule_dispatch
-from dace.libraries.standard.helper import ALL_GPU_SCHEDULES, collapse_to_elements
+from dace.libraries.standard.helper import ALL_GPU_SCHEDULES, collapse_to_elements, free_parameters
 from dace.libraries.standard.pure_components import chain, counted_loop, tasklet_state
 from dace.memlet import Memlet
 from dace.properties import CodeBlock, EnumProperty, Property, SDFGReferenceProperty, SymbolicProperty
@@ -66,10 +67,20 @@ def text(expr: symbolic.SymbolicType | int | str) -> str:
     return symbolic.symstr(expr, cpp_mode=False)
 
 
-def chunk_bounds(node: "StateScan") -> tuple[str, str]:
+def own_names(node: "StateScan", sdfg: SDFG) -> SimpleNamespace:
+    """The names the expansion gives the parameters, loop variables and symbols it adds, ``c`` for ``__c``, each
+    changed if an operand in ``sdfg``, the step or a property of the node names it."""
+    names = ("c", "j", "b", "r", "lo", "hi", "pos", "rec", "seed", "size", "length", "changed", "unit")
+    operands = [desc for desc in sdfg.arrays.values() if not desc.transient]
+    of_step = [symbolic.symbol(name) for name in (node.state, node.iterate, *node.step.symbols)]
+    free = free_parameters([f"__{name}" for name in names], [*operands, node, *of_step])
+    return SimpleNamespace(**dict(zip(names, free)))
+
+
+def chunk_bounds(node: "StateScan", o: SimpleNamespace) -> tuple[str, str]:
     """The first and one-past-last iteration of block ``__c``."""
     size = f"int_ceil({text(node.end - node.begin)}, {text(node.chunks)})"
-    return f"{text(node.begin)} + __c * {size}", f"min({text(node.begin)} + (__c + 1) * {size}, {text(node.end)})"
+    return f"{text(node.begin)} + {o.c} * {size}", f"min({text(node.begin)} + ({o.c} + 1) * {size}, {text(node.end)})"
 
 
 def argument(outer: SDFG, name: str) -> dace.data.Data:
@@ -107,12 +118,13 @@ def run_sdfg(
     with ``record`` or no ``sink``, records every state into ``_out``. ``__c`` and ``__j`` are the map's symbols.
     A ``speculative`` run, given as the schedule it runs under, may start from a state the program never reaches: it
     keeps the state in range by :func:`clamp_state` on a GPU and :func:`stay_in_range` elsewhere."""
+    o = own_names(node, outer)
     inner = SDFG(label)
     step = copy.deepcopy(node.step)
     for name, desc in step.arrays.items():
         inner.add_datadesc(name, argument(outer, name) if name in node.in_connectors else copy.deepcopy(desc))
     used = f"{seed} {bounds[0]} {bounds[1]} {index}"
-    for name, dtype in [*step.symbols.items(), ("__c", dtypes.int64), ("__j", dtypes.int64)]:
+    for name, dtype in [*step.symbols.items(), (o.c, dtypes.int64), (o.j, dtypes.int64)]:
         bound = name == node.iterate
         if not bound and name not in inner.symbols and (name in step.symbols or name in used):
             inner.add_symbol(name, dtype)
@@ -122,8 +134,8 @@ def run_sdfg(
     for target in dict.fromkeys(name for name in (sink, OUT_CONNECTOR if recording else None) if name is not None):
         inner.add_datadesc(target, argument(outer, target))
     # Bound once: a chunk's end divides by the number of chunks, and the loop tests it at every step
-    inner.add_symbol("__hi", dtypes.int64)
-    loop = counted_loop(f"{label}_iterations", node.iterate, bounds[0], "__hi")
+    inner.add_symbol(o.hi, dtypes.int64)
+    loop = counted_loop(f"{label}_iterations", node.iterate, bounds[0], o.hi)
     for block in list(step.nodes()):
         loop.add_node(block, is_start_block=not recording and block is step.start_block)
     for edge in step.edges():
@@ -138,8 +150,8 @@ def run_sdfg(
     if speculative in ALL_GPU_SCHEDULES:
         clamp_state(node, loop)
     elif leaves_range:
-        inner.add_symbol("__pos", dtypes.int64)
-        runs = stay_in_range(node, loop, step.start_block, "__hi")
+        inner.add_symbol(o.pos, dtypes.int64)
+        runs = stay_in_range(node, o, loop, step.start_block, o.hi)
     entry = dace.SDFGState(f"{label}_entry", sdfg=inner)
     if sink is not None:
         leave = store_state(node, inner, f"{label}_leave", f"{sink}[{index}]")
@@ -147,13 +159,15 @@ def run_sdfg(
         leave = dace.SDFGState(f"{label}_leave", sdfg=inner)
     first = [entry]
     if node.state in step.arrays:
-        inner.add_symbol("__seed", outer.arrays[OUT_CONNECTOR].dtype)
-        first.append(tasklet_state(inner, f"{label}_seed", "first = __seed", {}, {"first": Memlet(f"{node.state}[0]")}))
+        inner.add_symbol(o.seed, outer.arrays[OUT_CONNECTOR].dtype)
+        first.append(
+            tasklet_state(inner, f"{label}_seed", f"first = {o.seed}", {}, {"first": Memlet(f"{node.state}[0]")})
+        )
     chain(inner, [*first, runs, leave])
     if leaves_range:
-        inner.out_edges(entry)[0].data.assignments["__pos"] = bounds[0]
-    inner.out_edges(entry)[0].data.assignments["__hi"] = bounds[1]
-    inner.out_edges(entry)[0].data.assignments["__seed" if node.state in step.arrays else node.state] = seed
+        inner.out_edges(entry)[0].data.assignments[o.pos] = bounds[0]
+    inner.out_edges(entry)[0].data.assignments[o.hi] = bounds[1]
+    inner.out_edges(entry)[0].data.assignments[o.seed if node.state in step.arrays else node.state] = seed
     inner.reset_cfg_list()
     return inner
 
@@ -182,7 +196,7 @@ def clamp_state(node: "StateScan", loop: LoopRegion) -> None:
 
 
 def stay_in_range(
-    node: "StateScan", loop: LoopRegion, start: ControlFlowBlock, high: str, going: str = ""
+    node: "StateScan", o: SimpleNamespace, loop: LoopRegion, start: ControlFlowBlock, high: str, going: str = ""
 ) -> LoopRegion:
     """``loop`` around the step, whose first block is ``start``, made to run from iteration ``__pos`` and to leave when
     the state leaves the FINITE range; returns the loop that moves the state back in and resumes until ``high``.
@@ -195,14 +209,14 @@ def stay_in_range(
     if loop.in_degree(start) == 0:
         loop.add_edge(loop.add_state(f"{loop.label}_head", is_start_block=True), start, dace.InterstateEdge())
     (edge,) = loop.in_edges(start)
-    edge.data.assignments["__pos"] = f"{node.iterate} + 1"
+    edge.data.assignments[o.pos] = f"{node.iterate} + 1"
     base, end = text(node.base), text(node.base + node.count)
-    loop.init_statement = CodeBlock(f"{node.iterate} = __pos")
+    loop.init_statement = CodeBlock(f"{node.iterate} = {o.pos}")
     # One unsigned comparison: a state below the base wraps past every count
     loop.loop_condition = CodeBlock(
         f"{node.iterate} < {high} and dace.uint64({node.state} - ({base})) < {text(node.count)}{going}"
     )
-    resume = LoopRegion(f"{loop.label}_resume", f"__pos < {high}{going}")
+    resume = LoopRegion(f"{loop.label}_resume", f"{o.pos} < {high}{going}")
     left = ConditionalBlock(f"{loop.label}_left_range")
     repair = ControlFlowRegion(f"{loop.label}_repair", sdfg=loop.sdfg)
     repair.add_edge(
@@ -210,13 +224,14 @@ def stay_in_range(
         repair.add_state("repaired"),
         dace.InterstateEdge(assignments={node.state: f"min(max({node.state}, {base}), {end} - 1)"}),
     )
-    left.add_branch(CodeBlock(f"__pos < {high}"), repair)
+    left.add_branch(CodeBlock(f"{o.pos} < {high}"), repair)
     chain(resume, [loop, left])
     return resume
 
 
 def finite_compose_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
     """One thread: ``starts`` from ``_init`` and the block tables, and the final state into ``_out``."""
+    o = own_names(node, outer)
     inner = SDFG("compose")
     for name in ("__scan_table", "__scan_starts", INIT_CONNECTOR, OUT_CONNECTOR):
         inner.add_datadesc(name, argument(outer, name))
@@ -226,17 +241,17 @@ def finite_compose_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
     seed.add_edge(copy_in, "first", seed.add_write("__scan_starts"), None, Memlet("__scan_starts[0]"))
     # Only the blocks that hold an iteration: the state after the last one may be outside the table
     blocks = used_chunks(node)
-    loop = counted_loop("compose_blocks", "__c", "0", blocks)
+    loop = counted_loop("compose_blocks", o.c, "0", blocks)
     hop = loop.add_state("hop", is_start_block=True)
     look = hop.add_tasklet(
         "look",
         {"tbl": None, "cur": None},
         {"nxt": None},
-        f"nxt = tbl[__c * ({text(node.count)}) + cur - ({text(node.base)})]",
+        f"nxt = tbl[{o.c} * ({text(node.count)}) + cur - ({text(node.base)})]",
     )
     hop.add_edge(hop.add_read("__scan_table"), None, look, "tbl", whole(inner, "__scan_table"))
-    hop.add_edge(hop.add_read("__scan_starts"), None, look, "cur", Memlet("__scan_starts[__c]"))
-    hop.add_edge(look, "nxt", hop.add_write("__scan_starts"), None, Memlet("__scan_starts[__c + 1]"))
+    hop.add_edge(hop.add_read("__scan_starts"), None, look, "cur", Memlet(f"__scan_starts[{o.c}]"))
+    hop.add_edge(look, "nxt", hop.add_write("__scan_starts"), None, Memlet(f"__scan_starts[{o.c} + 1]"))
     final = dace.SDFGState("final", sdfg=inner)
     last = final.add_tasklet("last", {"cur": None}, {"out": None}, "out = cur")
     final.add_edge(final.add_read("__scan_starts"), None, last, "cur", Memlet(f"__scan_starts[{blocks}]"))
@@ -264,61 +279,80 @@ GF2_SCRATCH = (
 )
 
 
-def unit_blocks(inner: SDFG, bits: int) -> list[ControlFlowBlock]:
+def unit_blocks(o: SimpleNamespace, inner: SDFG, bits: int) -> list[ControlFlowBlock]:
     """``unit[j] = 1 << j`` by doubling, so no shift overflows a narrower literal."""
     one = tasklet_state(inner, "unit_one", "u = 1", {}, {"u": Memlet("__scan_unit[0]")})
-    double = counted_loop("unit_doubling", "__j", "1", str(bits))
+    double = counted_loop("unit_doubling", o.j, "1", str(bits))
     double.add_node(
         tasklet_state(
-            inner, "unit_double", "u = v + v", {"v": Memlet("__scan_unit[__j - 1]")}, {"u": Memlet("__scan_unit[__j]")}
+            inner,
+            "unit_double",
+            "u = v + v",
+            {"v": Memlet(f"__scan_unit[{o.j} - 1]")},
+            {"u": Memlet(f"__scan_unit[{o.j}]")},
         ),
         is_start_block=True,
     )
     return [one, double]
 
 
-def word_loop(inner: SDFG, label: str, bits: int, code: str, reads: dict[str, Memlet], writes: dict[str, Memlet]):
+def word_loop(
+    o: SimpleNamespace,
+    inner: SDFG,
+    label: str,
+    bits: int,
+    code: str,
+    reads: dict[str, Memlet],
+    writes: dict[str, Memlet],
+):
     """``code`` once per ``__j`` in ``[0, bits)``."""
-    loop = counted_loop(label, "__j", "0", str(bits))
+    loop = counted_loop(label, o.j, "0", str(bits))
     loop.add_node(tasklet_state(inner, label, code, reads, writes), is_start_block=True)
     return loop
 
 
-def times(inner: SDFG, label: str, bits: int, operand: str) -> list[ControlFlowBlock]:
+def times(o: SimpleNamespace, inner: SDFG, label: str, bits: int, operand: str) -> list[ControlFlowBlock]:
     """``operand := base * operand`` over GF(2): column ``j`` becomes the XOR of the ``base`` columns at its set
     bits, staged through ``product``."""
-    rows = counted_loop(f"{label}_columns", "__j", "0", str(bits))
+    rows = counted_loop(f"{label}_columns", o.j, "0", str(bits))
     zero = tasklet_state(inner, f"{label}_zero", "w = 0", {}, {"w": Memlet("__scan_word[0]")})
-    fold = counted_loop(f"{label}_bits", "__b", "0", str(bits))
+    fold = counted_loop(f"{label}_bits", o.b, "0", str(bits))
     fold.add_node(
         tasklet_state(
             inner,
             f"{label}_fold",
-            "w = acc ^ (col if ((x >> __b) & 1) == 1 else 0)",
-            {"acc": Memlet("__scan_word[0]"), "col": Memlet("__scan_base[__b]"), "x": Memlet(f"{operand}[__j]")},
+            f"w = acc ^ (col if ((x >> {o.b}) & 1) == 1 else 0)",
+            {"acc": Memlet("__scan_word[0]"), "col": Memlet(f"__scan_base[{o.b}]"), "x": Memlet(f"{operand}[{o.j}]")},
             {"w": Memlet("__scan_word[0]")},
         ),
         is_start_block=True,
     )
     store = tasklet_state(
-        inner, f"{label}_store", "y = w", {"w": Memlet("__scan_word[0]")}, {"y": Memlet("__scan_product[__j]")}
+        inner, f"{label}_store", "y = w", {"w": Memlet("__scan_word[0]")}, {"y": Memlet(f"__scan_product[{o.j}]")}
     )
     chain(rows, [zero, fold, store])
     back = word_loop(
-        inner, f"{label}_back", bits, "y = x", {"x": Memlet("__scan_product[__j]")}, {"y": Memlet(f"{operand}[__j]")}
+        o,
+        inner,
+        f"{label}_back",
+        bits,
+        "y = x",
+        {"x": Memlet(f"__scan_product[{o.j}]")},
+        {"y": Memlet(f"{operand}[{o.j}]")},
     )
     return [rows, back]
 
 
-def power_blocks(inner: SDFG, bits: int, power: str, exponent: str) -> list[ControlFlowBlock]:
+def power_blocks(o: SimpleNamespace, inner: SDFG, bits: int, power: str, exponent: str) -> list[ControlFlowBlock]:
     """``power := A^exponent`` by repeated squaring of ``base``, with ``A``'s columns in ``column``."""
     start = word_loop(
+        o,
         inner,
         f"{power}_start",
         bits,
         "p = u\nb = c",
-        {"u": Memlet("__scan_unit[__j]"), "c": Memlet("__scan_column[__j]")},
-        {"p": Memlet(f"{power}[__j]"), "b": Memlet("__scan_base[__j]")},
+        {"u": Memlet(f"__scan_unit[{o.j}]"), "c": Memlet(f"__scan_column[{o.j}]")},
+        {"p": Memlet(f"{power}[{o.j}]"), "b": Memlet(f"__scan_base[{o.j}]")},
     )
     variable = f"__e_{power}"
     squaring = LoopRegion(
@@ -326,9 +360,9 @@ def power_blocks(inner: SDFG, bits: int, power: str, exponent: str) -> list[Cont
     )
     odd = ConditionalBlock(f"{power}_odd")
     multiply = ControlFlowRegion(f"{power}_multiply", sdfg=inner)
-    chain(multiply, times(inner, f"{power}_times", bits, power))
+    chain(multiply, times(o, inner, f"{power}_times", bits, power))
     odd.add_branch(CodeBlock(f"{variable} % 2 == 1"), multiply)
-    chain(squaring, [odd, *times(inner, f"{power}_square", bits, "__scan_base")])
+    chain(squaring, [odd, *times(o, inner, f"{power}_square", bits, "__scan_base")])
     return [start, squaring]
 
 
@@ -337,40 +371,42 @@ def gf2_compose_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
     ``basis_images[j]`` (``raw``) is the step at ``begin`` from basis state ``j`` (from zero at ``j == bits``), so
     column ``j`` of ``A`` is ``raw[j] ^ raw[bits]``. Every non-empty block is ``__size`` long except at most one,
     which holds the remainder; ``A^__size`` and that block's power come from repeated squaring."""
+    o = own_names(node, outer)
     inner = SDFG("compose")
     for name in ("__scan_raw", "__scan_block", "__scan_starts", INIT_CONNECTOR, OUT_CONNECTOR):
         inner.add_datadesc(name, argument(outer, name))
     bits = node.bits
     for name in GF2_SCRATCH:
         inner.add_datadesc(name, argument(outer, name))
-    for name in ("__size", "__length"):
+    for name in (o.size, o.length):
         inner.add_symbol(name, dtypes.int64)
     span = text(node.end - node.begin)
     columns = word_loop(
+        o,
         inner,
         "columns",
         bits,
         "c = r ^ z",
-        {"r": Memlet("__scan_raw[__j]"), "z": Memlet(f"__scan_raw[{bits}]")},
-        {"c": Memlet("__scan_column[__j]")},
+        {"r": Memlet(f"__scan_raw[{o.j}]"), "z": Memlet(f"__scan_raw[{bits}]")},
+        {"c": Memlet(f"__scan_column[{o.j}]")},
     )
     seed = tasklet_state(
         inner, "seed", "first = init", {"init": Memlet(f"{INIT_CONNECTOR}[0]")}, {"first": Memlet("__scan_starts[0]")}
     )
-    hops = counted_loop("compose_blocks", "__c", "0", text(node.chunks))
+    hops = counted_loop("compose_blocks", o.c, "0", text(node.chunks))
     zero = tasklet_state(inner, "hop_zero", "w = 0", {}, {"w": Memlet("__scan_word[0]")})
-    fold = counted_loop("hop_bits", "__b", "0", str(bits))
+    fold = counted_loop("hop_bits", o.b, "0", str(bits))
     fold.add_node(
         tasklet_state(
             inner,
             "hop_fold",
-            "w = acc ^ ((f if __length == __size else (l if __length > 0 else u)) if ((x >> __b) & 1) == 1 else 0)",
+            f"w = acc ^ ((f if {o.length} == {o.size} else (l if {o.length} > 0 else u)) if ((x >> {o.b}) & 1) == 1 else 0)",
             {
                 "acc": Memlet("__scan_word[0]"),
-                "f": Memlet("__scan_full[__b]"),
-                "l": Memlet("__scan_last[__b]"),
-                "u": Memlet("__scan_unit[__b]"),
-                "x": Memlet("__scan_starts[__c]"),
+                "f": Memlet(f"__scan_full[{o.b}]"),
+                "l": Memlet(f"__scan_last[{o.b}]"),
+                "u": Memlet(f"__scan_unit[{o.b}]"),
+                "x": Memlet(f"__scan_starts[{o.c}]"),
             },
             {"w": Memlet("__scan_word[0]")},
         ),
@@ -380,12 +416,12 @@ def gf2_compose_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
         inner,
         "hop_store",
         "s = w ^ k",
-        {"w": Memlet("__scan_word[0]"), "k": Memlet("__scan_block[__c]")},
-        {"s": Memlet("__scan_starts[__c + 1]")},
+        {"w": Memlet("__scan_word[0]"), "k": Memlet(f"__scan_block[{o.c}]")},
+        {"s": Memlet(f"__scan_starts[{o.c} + 1]")},
     )
     chain(hops, [zero, fold, store])
-    low, high = chunk_bounds(node)
-    hops.out_edges(zero)[0].data.assignments["__length"] = f"({high}) - min({low}, {text(node.end)})"
+    low, high = chunk_bounds(node, o)
+    hops.out_edges(zero)[0].data.assignments[o.length] = f"({high}) - min({low}, {text(node.end)})"
     final = tasklet_state(
         inner,
         "final",
@@ -394,31 +430,38 @@ def gf2_compose_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
         {"out": Memlet(f"{OUT_CONNECTOR}[{span}]")},
     )
     blocks = [
-        *unit_blocks(inner, bits),
+        *unit_blocks(o, inner, bits),
         columns,
-        *power_blocks(inner, bits, "__scan_full", "__size"),
-        *power_blocks(inner, bits, "__scan_last", f"({span}) % max(__size, 1)"),
+        *power_blocks(o, inner, bits, "__scan_full", o.size),
+        *power_blocks(o, inner, bits, "__scan_last", f"({span}) % max({o.size}, 1)"),
         seed,
         hops,
         final,
     ]
     chain(inner, blocks)
-    inner.out_edges(blocks[0])[0].data.assignments["__size"] = f"int_ceil({span}, {text(node.chunks)})"
+    inner.out_edges(blocks[0])[0].data.assignments[o.size] = f"int_ceil({span}, {text(node.chunks)})"
     inner.reset_cfg_list()
     return inner
 
 
 def basis_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
     """``seeds[j]``: the basis state ``1 << j`` for ``j < bits``, and zero at ``j == bits``."""
+    o = own_names(node, outer)
     inner = SDFG("basis")
     inner.add_datadesc("__scan_seeds", argument(outer, "__scan_seeds"))
     bits = node.bits
     inner.add_datadesc("__scan_unit", argument(outer, "__scan_unit"))
     copy_out = word_loop(
-        inner, "basis_copy", bits, "s = u", {"u": Memlet("__scan_unit[__j]")}, {"s": Memlet("__scan_seeds[__j]")}
+        o,
+        inner,
+        "basis_copy",
+        bits,
+        "s = u",
+        {"u": Memlet(f"__scan_unit[{o.j}]")},
+        {"s": Memlet(f"__scan_seeds[{o.j}]")},
     )
     clear = tasklet_state(inner, "basis_zero", "s = 0", {}, {"s": Memlet(f"__scan_seeds[{bits}]")})
-    chain(inner, [*unit_blocks(inner, bits), copy_out, clear])
+    chain(inner, [*unit_blocks(o, inner, bits), copy_out, clear])
     inner.reset_cfg_list()
     return inner
 
@@ -440,7 +483,7 @@ def nest(
     entry, leave = state.add_map(inner.name, ranges, schedule=schedule)
     if schedule == dtypes.ScheduleType.GPU_Device:
         # one thread per map point; a single-point map gets one thread
-        entry.map.gpu_block_size = [GPU_BLOCK_THREADS if ranges != {"__unit": "0:1"} else 1, 1, 1]
+        entry.map.gpu_block_size = [GPU_BLOCK_THREADS if list(ranges.values()) != ["0:1"] else 1, 1, 1]
     mapping = {name: name for name in inner.free_symbols if name not in inner.arrays}
     # add_nested_sdfg takes None-valued connector dicts but its annotation lacks them
     call = state.add_nested_sdfg(
@@ -497,6 +540,7 @@ def fixup_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
     """Chunk ``__c`` (at least 1) reruns from the end state of the last chunk before it until its state meets the
     one its previous run recorded there: from that iteration on both runs agree. ``__scan_next[__c]`` is its end
     state, and ``__scan_moved[__c]`` is 1 iff that end state changed."""
+    o = own_names(node, outer)
     inner = SDFG("fixup")
     step = copy.deepcopy(node.step)
     for name, desc in step.arrays.items():
@@ -509,13 +553,13 @@ def fixup_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
             inner.add_symbol(name, dtype)
     if node.state not in inner.symbols:
         inner.add_symbol(node.state, outer.arrays[OUT_CONNECTOR].dtype)
-    for name in ("__c", "__lo", "__hi", "__pos"):
+    for name in (o.c, o.lo, o.hi, o.pos):
         inner.add_symbol(name, dtypes.int64)
-    inner.add_symbol("__rec", outer.arrays[OUT_CONNECTOR].dtype)
-    low, high = chunk_bounds(node)
+    inner.add_symbol(o.rec, outer.arrays[OUT_CONNECTOR].dtype)
+    low, high = chunk_bounds(node, o)
     first, end, it = text(node.begin), text(node.end), node.iterate
     loop = LoopRegion(
-        "fixup_iterations", f"{it} < __hi and {node.state} != __rec", it, f"{it} = __lo", f"{it} = {it} + 1"
+        "fixup_iterations", f"{it} < {o.hi} and {node.state} != {o.rec}", it, f"{it} = {o.lo}", f"{it} = {it} + 1"
     )
     record = dace.SDFGState("fixup_record", sdfg=inner)
     write = record.add_tasklet("record", {}, {"__o": None}, f"__o = {node.state}")
@@ -530,25 +574,25 @@ def fixup_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
         record,
         step.start_block,
         dace.InterstateEdge(
-            assignments={"__pos": f"{it} + 1", "__rec": f"{OUT_CONNECTOR}[min({it} + 1, __hi - 1) - ({first})]"}
+            assignments={o.pos: f"{it} + 1", o.rec: f"{OUT_CONNECTOR}[min({it} + 1, {o.hi} - 1) - ({first})]"}
         ),
     )
-    runs = stay_in_range(node, loop, step.start_block, "__hi", f" and {node.state} != __rec")
+    runs = stay_in_range(node, o, loop, step.start_block, o.hi, f" and {node.state} != {o.rec}")
     entry = dace.SDFGState("fixup_entry", sdfg=inner)
     seed = dace.SDFGState("fixup_seed", sdfg=inner)
     leave = tasklet_state(
         inner,
         "fixup_leave",
-        f"__nxt = __old if __pos < __hi else {node.state}\n__moved = 1 if (__nxt != __old and __lo < __hi) else 0",
-        {"__old": Memlet("__scan_ends[__c]")},
-        {"__nxt": Memlet("__scan_next[__c]"), "__moved": Memlet("__scan_moved[__c]")},
+        f"__nxt = __old if {o.pos} < {o.hi} else {node.state}\n__moved = 1 if (__nxt != __old and {o.lo} < {o.hi}) else 0",
+        {"__old": Memlet(f"__scan_ends[{o.c}]")},
+        {"__nxt": Memlet(f"__scan_next[{o.c}]"), "__moved": Memlet(f"__scan_moved[{o.c}]")},
     )
     chain(inner, [entry, seed, runs, leave])
     inner.out_edges(entry)[0].data.assignments.update(
-        {node.state: f"__scan_ends[min(__c - 1, {last_chunk(node)})]", "__lo": low, "__hi": high}
+        {node.state: f"__scan_ends[min({o.c} - 1, {last_chunk(node)})]", o.lo: low, o.hi: high}
     )
     inner.out_edges(seed)[0].data.assignments.update(
-        {"__pos": "__lo", "__rec": f"{OUT_CONNECTOR}[min(__lo, {end}) - ({first})]"}
+        {o.pos: o.lo, o.rec: f"{OUT_CONNECTOR}[min({o.lo}, {end}) - ({first})]"}
     )
     inner.reset_cfg_list()
     return inner
@@ -556,17 +600,18 @@ def fixup_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
 
 def any_moved_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
     """One thread: ``__scan_flag[0]`` is the number of chunks whose end state moved."""
+    o = own_names(node, outer)
     inner = SDFG("any_moved")
     for name in ("__scan_moved", "__scan_flag"):
         inner.add_datadesc(name, argument(outer, name))
     clear = tasklet_state(inner, "clear", "f = 0", {}, {"f": Memlet("__scan_flag[0]")})
-    fold = counted_loop("any_chunk", "__c", "1", text(node.chunks))
+    fold = counted_loop("any_chunk", o.c, "1", text(node.chunks))
     fold.add_node(
         tasklet_state(
             inner,
             "fold",
             "f = a + m",
-            {"a": Memlet("__scan_flag[0]"), "m": Memlet("__scan_moved[__c]")},
+            {"a": Memlet("__scan_flag[0]"), "m": Memlet(f"__scan_moved[{o.c}]")},
             {"f": Memlet("__scan_flag[0]")},
         ),
         is_start_block=True,
@@ -622,6 +667,7 @@ def speculate(
     end once the team would take longer for those than one thread for all ``chunks``. The table form replaces a failed
     speculation on more than ``count + 1`` threads, and one run from ``_init`` on fewer.
     """
+    o = own_names(node, sdfg)
     chunks = text(node.chunks)
     dtype = sdfg.arrays[OUT_CONNECTOR].dtype
     for name in ("__scan_ends", "__scan_next"):
@@ -632,28 +678,38 @@ def speculate(
     if schedule in ALL_GPU_SCHEDULES:
         flag = "__scan_flag_host"
         sdfg.add_array(flag, [2], dtypes.int64, storage=dtypes.StorageType.CPU_Heap, transient=True)
-    sdfg.add_symbol("__changed", dtypes.int64)
+    sdfg.add_symbol(o.changed, dtypes.int64)
     on_team = schedule == dtypes.ScheduleType.CPU_Multicore
-    going = "__changed != 0"
+    going = f"{o.changed} != 0"
     if on_team:
         declare_thread_count(outer)
         sdfg.add_symbol(symbolic.NUM_THREADS_SYMBOL, dtypes.int64)
-        going += f" and __changed * min({text(node.count)} + 1, __changed) < ({chunks}) * {symbolic.NUM_THREADS_SYMBOL}"
+        going += (
+            f" and {o.changed} * min({text(node.count)} + 1, {o.changed}) < ({chunks}) * {symbolic.NUM_THREADS_SYMBOL}"
+        )
     guess = dace.SDFGState("speculate", sdfg=sdfg)
-    seed = f"{INIT_CONNECTOR}[0] + min(__c, 1) * (({text(node.base)}) - {INIT_CONNECTOR}[0])"
+    seed = f"{INIT_CONNECTOR}[0] + min({o.c}, 1) * (({text(node.base)}) - {INIT_CONNECTOR}[0])"
     nest(
         guess,
         sdfg,
         run_sdfg(
-            node, "block_guess", sdfg, seed, chunk_bounds(node), "__scan_ends", "__c", record=True, speculative=schedule
+            node,
+            "block_guess",
+            sdfg,
+            seed,
+            chunk_bounds(node, o),
+            "__scan_ends",
+            o.c,
+            record=True,
+            speculative=schedule,
         ),
         [*tables, INIT_CONNECTOR],
         ["__scan_ends", OUT_CONNECTOR],
-        {"__c": f"0:{chunks}"},
+        {o.c: f"0:{chunks}"},
         schedule,
     )
     rounds = LoopRegion(
-        "fixup_rounds", f"__r < ({text(node.count)}) + 1 and {going}", "__r", "__r = 0", "__r = __r + 1"
+        "fixup_rounds", f"{o.r} < ({text(node.count)}) + 1 and {going}", o.r, f"{o.r} = 0", f"{o.r} = {o.r} + 1"
     )
     fix = dace.SDFGState("fixup", sdfg=sdfg)
     nest(
@@ -662,23 +718,23 @@ def speculate(
         fixup_sdfg(node, sdfg),
         [*tables, "__scan_ends", OUT_CONNECTOR],
         ["__scan_next", "__scan_moved", OUT_CONNECTOR],
-        {"__c": f"1:{chunks}"},
+        {o.c: f"1:{chunks}"},
         schedule,
     )
     advance = dace.SDFGState("advance", sdfg=sdfg)
     entry = advance.add_mapped_tasklet(
         "advance",
-        {"__c": f"1:{chunks}"},
-        {"n": Memlet("__scan_next[__c]")},
+        {o.c: f"1:{chunks}"},
+        {"n": Memlet(f"__scan_next[{o.c}]")},
         "e = n",
-        {"e": Memlet("__scan_ends[__c]")},
+        {"e": Memlet(f"__scan_ends[{o.c}]")},
         schedule=schedule,
         external_edges=True,
     )[1]
     if schedule == dtypes.ScheduleType.GPU_Device:
         entry.map.gpu_block_size = [GPU_BLOCK_THREADS, 1, 1]
     check = dace.SDFGState("any_moved", sdfg=sdfg)
-    nest(check, sdfg, any_moved_sdfg(node, sdfg), ["__scan_moved"], ["__scan_flag"], {"__unit": "0:1"}, single)
+    nest(check, sdfg, any_moved_sdfg(node, sdfg), ["__scan_moved"], ["__scan_flag"], {o.unit: "0:1"}, single)
     body = [fix, advance, check]
     if flag != "__scan_flag":
         fetch = dace.SDFGState("fetch_flag", sdfg=sdfg)
@@ -686,12 +742,12 @@ def speculate(
         body.append(fetch)
     body.append(dace.SDFGState("round_end", sdfg=sdfg))
     chain(rounds, body)
-    rounds.in_edges(body[-1])[0].data.assignments["__changed"] = f"{flag}[0]"
+    rounds.in_edges(body[-1])[0].data.assignments[o.changed] = f"{flag}[0]"
     decide = ConditionalBlock("speculation_failed")
     held = ControlFlowRegion("speculation_held", sdfg=sdfg)
     done = held.add_state("final", is_start_block=True)
-    nest(done, sdfg, final_sdfg(node, sdfg), ["__scan_ends"], [OUT_CONNECTOR], {"__unit": "0:1"}, single)
-    decide.add_branch(CodeBlock("__changed == 0"), held)
+    nest(done, sdfg, final_sdfg(node, sdfg), ["__scan_ends"], [OUT_CONNECTOR], {o.unit: "0:1"}, single)
+    decide.add_branch(CodeBlock(f"{o.changed} == 0"), held)
     fallback = ControlFlowRegion("table_scan", sdfg=sdfg)
     if on_team:
         decide.add_branch(CodeBlock(f"{symbolic.NUM_THREADS_SYMBOL} > {text(node.count)} + 1"), fallback)
@@ -701,7 +757,7 @@ def speculate(
     else:
         decide.add_branch(None, fallback)
     chain(sdfg, [guess, rounds, decide])
-    sdfg.out_edges(guess)[0].data.assignments["__changed"] = "1"
+    sdfg.out_edges(guess)[0].data.assignments[o.changed] = "1"
     return fallback
 
 
@@ -758,6 +814,7 @@ def sequential_scan(
     node: "StateScan", sdfg: SDFG, region: ControlFlowRegion, tables: list[str], single: dtypes.ScheduleType
 ) -> None:
     """The loop itself, into ``region``: one run from ``_init``, its end state after the recorded ones."""
+    o = own_names(node, sdfg)
     run = run_sdfg(
         node,
         "sequential_scan",
@@ -769,13 +826,14 @@ def sequential_scan(
         record=True,
     )
     main = region.add_state("sequential_scan", is_start_block=True)
-    nest(main, sdfg, run, [*tables, INIT_CONNECTOR], [OUT_CONNECTOR], {"__unit": "0:1"}, single)
+    nest(main, sdfg, run, [*tables, INIT_CONNECTOR], [OUT_CONNECTOR], {o.unit: "0:1"}, single)
 
 
 def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: dtypes.ScheduleType) -> SDFG:
     """The expansion with every map at ``schedule``."""
     sdfg = SDFG(f"{node.label}_expansion")
     declare_operands(node, sdfg, outer, state)
+    o = own_names(node, sdfg)
     on_gpu = schedule in ALL_GPU_SCHEDULES
     storage = dtypes.StorageType.GPU_Global if on_gpu else dtypes.StorageType.CPU_Heap
     if schedule == dtypes.ScheduleType.GPU_ThreadBlock:
@@ -791,14 +849,14 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
     # flat and one element longer than needed: a container of one element reaches a tasklet as a scalar, not an array
     sdfg.add_array("__scan_starts", [node.chunks + 1], dtype, storage=storage, transient=True)
     chunks = text(node.chunks)
-    blocks = chunk_bounds(node)
+    blocks = chunk_bounds(node, o)
     if node.kind is StateScanKind.FINITE:
         sdfg.add_array("__scan_table", [node.chunks * node.count + 1], dtype, storage=storage, transient=True)
         region: ControlFlowRegion = sdfg
         if schedule in SPECULATIVE_SCHEDULES:
             region = speculate(node, sdfg, outer, tables, schedule, storage, single)
         first, second, third = phases(region, 3)
-        table_range: dict[str, str | subsets.Subset] = {"__c": f"0:{chunks}", "__j": f"0:{text(node.count)}"}
+        table_range: dict[str, str | subsets.Subset] = {o.c: f"0:{chunks}", o.j: f"0:{text(node.count)}"}
         if schedule == dtypes.ScheduleType.GPU_ThreadBlock:
             # a block's x lane takes the last parameter: chunks there, as in the last phase, keep the block at
             # chunks x count lanes instead of chunks x chunks
@@ -810,10 +868,10 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
                 node,
                 "block_table",
                 sdfg,
-                f"({text(node.base)}) + __j",
+                f"({text(node.base)}) + {o.j}",
                 blocks,
                 "__scan_table",
-                f"__c * ({text(node.count)}) + __j",
+                f"{o.c} * ({text(node.count)}) + {o.j}",
                 speculative=schedule,
             ),
             tables,
@@ -827,7 +885,7 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
             finite_compose_sdfg(node, sdfg),
             ["__scan_table", INIT_CONNECTOR],
             ["__scan_starts", OUT_CONNECTOR],
-            {"__unit": "0:1"},
+            {o.unit: "0:1"},
             single,
         )
     else:
@@ -838,24 +896,24 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
             words = 1 if name == "__scan_word" else node.bits
             sdfg.add_array(name, [words], dtypes.uint64, storage=storage, transient=True)
         basis, columns, summaries, second, third = phases(sdfg, 5)
-        nest(basis, sdfg, basis_sdfg(node, sdfg), [], ["__scan_seeds", "__scan_unit"], {"__unit": "0:1"}, single)
+        nest(basis, sdfg, basis_sdfg(node, sdfg), [], ["__scan_seeds", "__scan_unit"], {o.unit: "0:1"}, single)
         once = (text(node.begin), f"min({text(node.begin)} + 1, {text(node.end)})")
         nest(
             columns,
             sdfg,
-            run_sdfg(node, "basis_step", sdfg, "__scan_seeds[__j]", once, "__scan_raw", "__j"),
+            run_sdfg(node, "basis_step", sdfg, f"__scan_seeds[{o.j}]", once, "__scan_raw", o.j),
             [*tables, "__scan_seeds"],
             ["__scan_raw"],
-            {"__j": f"0:{node.bits + 1}"},
+            {o.j: f"0:{node.bits + 1}"},
             schedule,
         )
         nest(
             summaries,
             sdfg,
-            run_sdfg(node, "block_constant", sdfg, "0", blocks, "__scan_block", "__c"),
+            run_sdfg(node, "block_constant", sdfg, "0", blocks, "__scan_block", o.c),
             tables,
             ["__scan_block"],
-            {"__c": f"0:{chunks}"},
+            {o.c: f"0:{chunks}"},
             schedule,
         )
         nest(
@@ -864,16 +922,16 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
             gf2_compose_sdfg(node, sdfg),
             ["__scan_raw", "__scan_block", INIT_CONNECTOR],
             ["__scan_starts", OUT_CONNECTOR, *GF2_SCRATCH],
-            {"__unit": "0:1"},
+            {o.unit: "0:1"},
             single,
         )
     nest(
         third,
         sdfg,
-        run_sdfg(node, "block_states", sdfg, "__scan_starts[__c]", blocks, None, ""),
+        run_sdfg(node, "block_states", sdfg, f"__scan_starts[{o.c}]", blocks, None, ""),
         [*tables, "__scan_starts"],
         [OUT_CONNECTOR],
-        {"__c": f"0:{chunks}"},
+        {o.c: f"0:{chunks}"},
         schedule,
     )
     sdfg.reset_cfg_list()

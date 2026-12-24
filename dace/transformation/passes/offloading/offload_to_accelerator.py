@@ -177,7 +177,7 @@ class OffloadToAccelerator(ppl.Pass):
         self._host_only_loops: dict = {}
         #: Containers :meth:`place_single_sided_data` duplicated at entry: valid on both sides all run.
         self._read_only_duplicates: OrderedSet = OrderedSet()
-        #: Host copies made at entry of containers no device code touches
+        #: Host copies made at entry: they stay on the host in every state
         self._entry_host_copies: OrderedSet[str] = OrderedSet()
         #: The state at entry holding those copies: later copies to the host at entry join it
         self._entry_copy_state: SDFGState | None = None
@@ -714,7 +714,7 @@ class OffloadToAccelerator(ppl.Pass):
 
         self.stage_on_host(sdfg, moved, written, duplicated)
         entry = self._entry_copy_state = sdfg.start_block
-        self._entry_host_copies |= OrderedSet(self._get_host_name(name) for name in moved)
+        self._entry_host_copies |= OrderedSet(self._get_host_name(name) for name in moved | duplicated)
         # Read on both sides and written by neither: one entry copy serves all host reads (per-state renaming).
         self._read_only_duplicates |= duplicated
         for name, edges in loads.items():
@@ -1328,7 +1328,7 @@ class OffloadToAccelerator(ppl.Pass):
     def hoist_kernel_guards(self, sdfg: SDFG) -> bool:
         """Hoist a kernel-wide guard testing only symbols the kernel does not vary onto the host.
 
-        :returns: whether any guard was hoisted.
+        :returns: whether the SDFG changed.
         """
         changed = False
         tried: OrderedSet[nodes.MapEntry] = OrderedSet()
@@ -1352,7 +1352,8 @@ class OffloadToAccelerator(ppl.Pass):
                     if condition is not None
                 ):
                     continue
-                if hoist_map_invariant_guards(state.sdfg, target=entry):
+                # 0 is a state split that moved no guard: the cached scopes are stale all the same
+                if hoist_map_invariant_guards(state.sdfg, target=entry) is not None:
                     changed = True
                     self.cache_scopes(sdfg)
                     break

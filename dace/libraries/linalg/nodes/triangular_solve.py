@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``TriangularSolve``: ``op(A) x = b`` for a triangular ``A``, as ``scipy.linalg.solve_triangular`` defines it.
 
 ``A`` is ``n x n``; ``b`` and ``x`` are a vector of ``n`` or an ``n x k`` matrix (``k`` right-hand sides). ``op`` is
@@ -167,12 +168,12 @@ class ExpandTriangularSolveOpenBLAS(ExpandTransformation):
 def copy_code(ops: Operands, n, columns) -> str:
     """``x = b`` element by element (their strides may differ), skipped when they are one buffer."""
     b_strides, x_strides = matrix_strides(ops.b), matrix_strides(ops.x)
-    b_at = f"__r * {sym2cpp(b_strides[0])} + __c * {sym2cpp(b_strides[1])}"
-    x_at = f"__r * {sym2cpp(x_strides[0])} + __c * {sym2cpp(x_strides[1])}"
+    b_at = f"__trs_r * {sym2cpp(b_strides[0])} + __trs_c * {sym2cpp(b_strides[1])}"
+    x_at = f"__trs_r * {sym2cpp(x_strides[0])} + __trs_c * {sym2cpp(x_strides[1])}"
     return (
         f"if ((const void *)_x != (const void *)_b) {{\n"
-        f"    for (long long __r = 0; __r < {sym2cpp(n)}; ++__r)\n"
-        f"        for (long long __c = 0; __c < {sym2cpp(columns)}; ++__c) _x[{x_at}] = _b[{b_at}];\n"
+        f"    for (long long __trs_r = 0; __trs_r < {sym2cpp(n)}; ++__trs_r)\n"
+        f"        for (long long __trs_c = 0; __trs_c < {sym2cpp(columns)}; ++__trs_c) _x[{x_at}] = _b[{b_at}];\n"
         "}\n"
     )
 
