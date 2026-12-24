@@ -1,5 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import dataclasses
+import warnings
+from collections.abc import Callable
 from dataclasses import is_dataclass
 from enum import Enum, EnumMeta
 from typing import Any
@@ -43,6 +45,20 @@ class _ExtensibleAttributeEnumMeta(EnumMeta):
             type.__setattr__(cls, member_name, obj)
 
         return cls
+
+    def __getattr__(cls, name: str):
+        # Only called when the name is not found otherwise: a deprecated member resolves to its replacement
+        deprecated = cls.__dict__.get("_deprecated_members")
+        if deprecated is not None and name in deprecated:
+            factory, spelling = deprecated[name]
+            warnings.warn(
+                f"``{cls.__name__}.{name}`` is deprecated; use ``{spelling}`` instead", DeprecationWarning, stacklevel=2
+            )
+            return factory()
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            raise AttributeError(f"type object '{cls.__name__}' has no attribute '{name}'") from None
 
 
 class ExtensibleAttributeEnum(Enum, metaclass=_ExtensibleAttributeEnumMeta):
@@ -177,9 +193,57 @@ class ExtensibleAttributeEnum(Enum, metaclass=_ExtensibleAttributeEnumMeta):
     def __call__(self, **kwargs):
         if not self._is_template:
             raise TypeError(f"{self._name_} is not a template and cannot be called")
+        return self._instance_of(self._dataclass_type(**kwargs))
 
+    def attributes(self) -> dict[str, Any]:
+        """
+        The attribute values of this member, by name: those of an instance, or the dataclass defaults of a template
+        (a field without a default is left out). A member that is not a template has no attributes.
+
+        :return: A new dictionary that maps each attribute name to its value.
+        """
+        if self._dataclass_type is None:
+            return {}
+        if self._is_template:
+            return {
+                field.name: field.default
+                for field in dataclasses.fields(self._dataclass_type)
+                if field.default is not dataclasses.MISSING
+            }
+        return {field.name: getattr(self._value_, field.name) for field in dataclasses.fields(self._value_)}
+
+    def replace(self, **changes) -> "ExtensibleAttributeEnum":
+        """
+        The instance of this member's template whose attributes are those of this member, with ``changes`` applied.
+        On a template, the attributes not given keep their defaults.
+
+        :param changes: The attributes to change, by name.
+        :return: The (registered) instance with the changed attributes.
+        :raises TypeError: If this member is not a template or an instance of one, or has no attribute of a given name.
+        """
+        if self._dataclass_type is None:
+            raise TypeError(f"{self.__class__.__name__}.{self._name_} has no attributes to replace")
+        if self._is_template:
+            return self(**changes)
+        return self._instance_of(dataclasses.replace(self._value_, **changes))
+
+    def assigned_over(self, current: "ExtensibleAttributeEnum | None") -> "ExtensibleAttributeEnum":
+        """
+        The value that assigning this member over ``current`` results in. A bare template of the kind ``current``
+        already has keeps the attributes of ``current`` (e.g., assigning ``ScheduleType.GPU_Device`` keeps the block
+        size of a kernel), as when the attributes were separate properties. Any other member, including an instance
+        with default attributes, replaces ``current``.
+
+        :param current: The value assigned so far, or None.
+        :return: ``current`` if this member is a template of its kind, this member otherwise.
+        """
+        if self._is_template and current is not None and current._name_ == self._name_:
+            return current
+        return self
+
+    def _instance_of(self, data: Any) -> "ExtensibleAttributeEnum":
+        """The registered instance of this member's template that holds the dataclass value ``data``."""
         cls = self.__class__
-        data = self._dataclass_type(**kwargs)
 
         if data in cls._value2member_map_:
             return cls._value2member_map_[data]
@@ -273,6 +337,25 @@ class ExtensibleAttributeEnum(Enum, metaclass=_ExtensibleAttributeEnumMeta):
         type.__setattr__(cls, name, obj)
 
         return obj
+
+    @classmethod
+    def deprecate_member(cls, name: str, factory: Callable[[], "ExtensibleAttributeEnum"], spelling: str) -> None:
+        """
+        Keeps a former member name as a deprecated alias, which warns and resolves to another member when accessed as a
+        class attribute (e.g., an instance of a template that replaced it).
+
+        :param name: The former member name.
+        :param factory: Returns the member the name resolves to.
+        :param spelling: How to write the replacement, for the deprecation warning.
+        :raises ValueError: If a member with the given name exists.
+        """
+        if name in cls._member_map_:
+            raise ValueError(f"Member '{name}' exists and cannot be deprecated as an alias")
+        deprecated = cls.__dict__.get("_deprecated_members")
+        if deprecated is None:
+            deprecated = {}
+            type.__setattr__(cls, "_deprecated_members", deprecated)
+        deprecated[name] = (factory, spelling)
 
     @classmethod
     def register_template(cls, name: str, dataclass_type: type):

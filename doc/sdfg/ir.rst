@@ -664,8 +664,12 @@ for all built-in types. The default schedule is :class:`~dace.dtypes.ScheduleTyp
 scheduler will decide the schedule for the map based on its context. For example, if the map is already situated inside
 another multi-core map, the map will be scheduled to a single core using :class:`~dace.dtypes.ScheduleType.Sequential`.
 
-Maps have other properties that further control their behavior. For example, their exact schedule
-(unrolling, loop collapsing) can be controlled with certain attributes, such as ``unroll`` and ``gpu_block_size``.
+Maps have other properties that further control their behavior, such as ``unroll``. The attributes that configure how a
+schedule maps the scope onto the hardware belong to the schedule itself, and do not change the semantics of the map: for
+example, ``ScheduleType.CPU_Multicore(num_threads=4, collapse=2)`` sets the OpenMP thread count and loop collapsing, and
+``ScheduleType.GPU_Device(block_size=(128, 1, 1))`` the thread-block size of a kernel. Assigning the bare schedule of the
+kind a map already has (e.g., ``map.schedule = ScheduleType.GPU_Device``) keeps its attributes; to change one, assign
+``map.schedule.replace(...)``.
 
 **Consume** scopes are similar to maps, but are used to consume data from a stream. Their processing elements (``num_pes``)
 is a symbolic expression that governs the degree of parallelism during the scope. ``pe_index`` acts as a "thread index"

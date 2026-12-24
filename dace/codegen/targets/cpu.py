@@ -112,7 +112,7 @@ class CPUCodeGen(TargetCodeGenerator):
             if isinstance(arg_type, data.Scalar):
                 # GPU global memory is only accessed via pointers
                 # TODO(later): Fix workaround somehow
-                if arg_type.storage is dtypes.StorageType.GPU_Global:
+                if arg_type.storage == dtypes.StorageType.GPU_Global:
                     self._dispatcher.defined_vars.add(name, DefinedType.Pointer, dtypes.pointer(arg_type.dtype).ctype)
                     continue
 
@@ -1232,7 +1232,7 @@ class CPUCodeGen(TargetCodeGenerator):
         whole_warps = (
             isinstance(node, nodes.CodeNode)
             and isinstance(scope, nodes.MapEntry)
-            and scope.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+            and dtypes.is_static_thread_block(scope.map.schedule)
             and self._dispatcher.get_scope_dispatcher(scope.map.schedule).runs_on_whole_warps(scope)
         )
         warp_updates: list[tuple[str, str, str, str]] = []
@@ -2254,29 +2254,30 @@ class CPUCodeGen(TargetCodeGenerator):
             elif node.map.schedule == dtypes.ScheduleType.CPU_Persistent:
                 map_header += "#pragma omp parallel"
 
-            # OpenMP schedule properties
+            # OpenMP schedule attributes
+            omp = node.map.schedule
             if not in_persistent:
-                if node.map.omp_schedule != dtypes.OMPScheduleType.Default:
+                if omp == dtypes.ScheduleType.CPU_Multicore and omp.schedule != dtypes.OMPScheduleType.Default:
                     schedule = " schedule("
-                    if node.map.omp_schedule == dtypes.OMPScheduleType.Static:
+                    if omp.schedule == dtypes.OMPScheduleType.Static:
                         schedule += "static"
-                    elif node.map.omp_schedule == dtypes.OMPScheduleType.Dynamic:
+                    elif omp.schedule == dtypes.OMPScheduleType.Dynamic:
                         schedule += "dynamic"
-                    elif node.map.omp_schedule == dtypes.OMPScheduleType.Guided:
+                    elif omp.schedule == dtypes.OMPScheduleType.Guided:
                         schedule += "guided"
                     else:
                         raise ValueError("Unknown OpenMP schedule type")
-                    if node.map.omp_chunk_size > 0:
-                        schedule += f", {node.map.omp_chunk_size}"
+                    if omp.chunk_size > 0:
+                        schedule += f", {omp.chunk_size}"
                     schedule += ")"
                     map_header += schedule
 
-                if node.map.omp_num_threads > 0:
-                    map_header += f" num_threads({node.map.omp_num_threads})"
+                if omp.num_threads > 0:
+                    map_header += f" num_threads({omp.num_threads})"
 
-            # OpenMP nested loop properties
-            if node.map.schedule == dtypes.ScheduleType.CPU_Multicore and node.map.collapse > 1:
-                map_header += " collapse(%d)" % node.map.collapse
+            # OpenMP nested loop attributes
+            if omp == dtypes.ScheduleType.CPU_Multicore and omp.collapse > 1:
+                map_header += " collapse(%d)" % omp.collapse
 
         if node.map.unroll:
             if node.map.schedule in (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent):

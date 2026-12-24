@@ -158,7 +158,7 @@ def array_to_torch_tensor(ptr: ctypes.c_void_p, desc: data.Array) -> torch.Tenso
     :raises ValueError: If the storage type or dtype is unsupported.
     """
 
-    if desc.storage is dtypes.StorageType.GPU_Global:
+    if desc.storage == dtypes.StorageType.GPU_Global:
         device_type = DLDeviceType.kDLGPU
     elif desc.storage in [dtypes.StorageType.CPU_Heap, dtypes.StorageType.Default]:
         device_type = DLDeviceType.kDLCPU

@@ -444,7 +444,7 @@ def can_topologically_be_fused(
         )
 
     # Ensure that both have the same schedule
-    if first_map_entry.map.schedule != second_map_entry.map.schedule:
+    if first_map_entry.map.schedule.name != second_map_entry.map.schedule.name:
         return None
 
     # Fusing is only possible if the two entries are in the same scope.

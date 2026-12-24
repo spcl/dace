@@ -164,6 +164,7 @@ class AddThreadBlockMap(transformation.SingleStateTransformation):
         """
         gpu_block_size = self.preprocess_default_dims()
         kernel_map_entry = self.map_entry
+        kernel_schedule = kernel_map_entry.map.schedule
 
         # Reverse for map tiling to prioritize later dimensions for better memory/performance
         reversed_block_size = gpu_block_size[::-1]
@@ -193,15 +194,9 @@ class AddThreadBlockMap(transformation.SingleStateTransformation):
         thread_block_map_entry = kernel_map_entry
         thread_block_map_entry.map.schedule = dtypes.ScheduleType.GPU_ThreadBlock
 
-        # Set the new kernel_entry's gpu_block_size attribute
+        # The new kernel map takes over the attributes of the kernel schedule, with the block size it was tiled by
         new_kernel_entry, *_ = helpers.get_parent_map(state, kernel_map_entry)
-        new_kernel_entry.map.gpu_block_size = gpu_block_size
-        new_kernel_entry.map.gpu_launch_bounds = kernel_map_entry.map.gpu_launch_bounds
-        new_kernel_entry.map.gpu_min_warps_per_eu = kernel_map_entry.map.gpu_min_warps_per_eu
-        new_kernel_entry.map.gpu_maxnreg = kernel_map_entry.map.gpu_maxnreg
-        new_kernel_entry.map.allow_chiplet_threadblock_distribution = (
-            kernel_map_entry.map.allow_chiplet_threadblock_distribution
-        )
+        new_kernel_entry.map.schedule = kernel_schedule.replace(block_size=tuple(gpu_block_size))
 
     def preprocess_default_dims(self):
         """
@@ -210,7 +205,7 @@ class AddThreadBlockMap(transformation.SingleStateTransformation):
         Assumes that `self.map_entry` is a GPU kernel map (i.e., schedule is `ScheduleType.GPU_Device`) without
         an explicit thread block map.
 
-        If set, the `gpu_block_size` property on the map `self.map_entry` is used. Otherwise, a default is taken from
+        If set, the `block_size` attribute of the schedule of `self.map_entry` is used. Otherwise, a default is taken from
         `Config('compiler', 'cuda', 'default_block_size')`, with basic validation and dimension normalization.
 
         Returns:
@@ -225,10 +220,10 @@ class AddThreadBlockMap(transformation.SingleStateTransformation):
             - If the default block size has more dimensions than the kernel iteration space and gets linearized.
         """
         kernel_map_entry = self.map_entry
-        preset_block_size = kernel_map_entry.map.gpu_block_size
+        preset_block_size = kernel_map_entry.map.schedule.block_size
 
         if preset_block_size is not None:
-            block_size = to_3d_dims(preset_block_size)
+            block_size = to_3d_dims(list(preset_block_size))
 
         else:
             kernel_map = kernel_map_entry.map
@@ -237,9 +232,10 @@ class AddThreadBlockMap(transformation.SingleStateTransformation):
 
             # 1) Warn that we are falling back to config
             warnings.warn(
-                f'No `gpu_block_size` property specified on map "{kernel_map_label}". '
+                f'No block size specified in the schedule of map "{kernel_map_label}". '
                 f"Falling back to the configuration entry `compiler.cuda.default_block_size`: {default_block_size_config}. "
-                "You can either specify the block size to use with the gpu_block_size property, "
+                "You can either specify the block size to use in the schedule (e.g., "
+                "``ScheduleType.GPU_Device(block_size=(64, 1, 1))``), "
                 "or by adding nested `GPU_ThreadBlock` maps, which map work to individual threads. "
                 "For more information, see https://spcldace.readthedocs.io/en/latest/optimization/gpu.html"
             )
@@ -268,7 +264,7 @@ class AddThreadBlockMap(transformation.SingleStateTransformation):
                 warnings.warn(
                     f"Default block size has more dimensions ({active_block_dims}) than kernel dimensions "
                     f'({active_grid_dims}) in map "{kernel_map_label}". Linearizing block '
-                    f"size to {block_size}. Consider setting the ``gpu_block_size`` property."
+                    f"size to {block_size}. Consider setting the ``block_size`` attribute of the kernel schedule."
                 )
             else:
                 block_size = default_block_size

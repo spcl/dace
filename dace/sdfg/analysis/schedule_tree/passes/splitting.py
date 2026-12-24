@@ -296,7 +296,7 @@ def _equivalent(
             return False
     elif isinstance(x, tn.MapScope):
         mx, my = x.node.map, y.node.map
-        if mx.params != my.params or str(mx.range) != str(my.range) or mx.schedule != my.schedule:
+        if mx.params != my.params or str(mx.range) != str(my.range) or mx.schedule.name != my.schedule.name:
             return False
     elif not isinstance(x, (tn.ElseScope, tn.BreakNode, tn.ContinueNode)):
         return False
@@ -383,7 +383,7 @@ def _concatenate(
         return tn.ForScope(loop=header, children=a.children)
     if isinstance(a, tn.MapScope) and isinstance(b, tn.MapScope):
         ma, mb = a.node.map, b.node.map
-        if ma.params != mb.params or ma.schedule != mb.schedule or len(ma.range) != len(mb.range):
+        if ma.params != mb.params or ma.schedule.name != mb.schedule.name or len(ma.range) != len(mb.range):
             return None
         differing = [d for d in range(len(ma.range)) if str(ma.range[d]) != str(mb.range[d])]
         if len(differing) != 1:

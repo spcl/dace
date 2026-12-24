@@ -426,7 +426,7 @@ def pooled_gpu_access_nodes(sdfg: SDFG) -> list[nodes.AccessNode]:
         for node in state.data_nodes()
         if isinstance(node.desc(nsdfg), data.Array)
         and node.desc(nsdfg).storage == dtypes.StorageType.GPU_Global
-        and node.desc(nsdfg).pool
+        and node.desc(nsdfg).storage.pool
     ]
 
 

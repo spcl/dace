@@ -62,7 +62,7 @@ def infer_node_connectors(sdfg: SDFG, state: SDFGState, node: nodes.Node, inferr
 
         scalar = e.data.subset and e.data.subset.num_elements() == 1
         if e.data.data is not None:
-            allocated_as_scalar = sdfg.arrays[e.data.data].storage is not dtypes.StorageType.GPU_Global
+            allocated_as_scalar = sdfg.arrays[e.data.data].storage != dtypes.StorageType.GPU_Global
         else:
             allocated_as_scalar = True
 
@@ -98,7 +98,7 @@ def infer_node_connectors(sdfg: SDFG, state: SDFGState, node: nodes.Node, inferr
             and (not e.data.dynamic or (e.data.dynamic and e.data.wcr is not None))
         )
         if e.data.data is not None:
-            allocated_as_scalar = sdfg.arrays[e.data.data].storage is not dtypes.StorageType.GPU_Global
+            allocated_as_scalar = sdfg.arrays[e.data.data].storage != dtypes.StorageType.GPU_Global
         else:
             allocated_as_scalar = True
 

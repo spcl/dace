@@ -884,7 +884,7 @@ def connected_to_gpu_memory(node: nodes.Node, state: SDFGState, sdfg: SDFG):
     for e in state.all_edges(node):
         path = state.memlet_path(e)
         for endpoint in (path[0].src, path[-1].dst):
-            if isinstance(endpoint, nodes.AccessNode) and endpoint.desc(sdfg).storage is dtypes.StorageType.GPU_Global:
+            if isinstance(endpoint, nodes.AccessNode) and endpoint.desc(sdfg).storage == dtypes.StorageType.GPU_Global:
                 return True
     return False
 

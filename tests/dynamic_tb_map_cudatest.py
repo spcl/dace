@@ -39,7 +39,7 @@ def test_dynamic_map():
 
     for node in sdfg.all_nodes_recursive():
         if isinstance(node[0], dace.sdfg.nodes.MapEntry) and node[0].schedule == dace.dtypes.ScheduleType.Sequential:
-            node[0].schedule = dace.dtypes.ScheduleType.GPU_ThreadBlock_Dynamic
+            node[0].schedule = dace.dtypes.ScheduleType.GPU_ThreadBlock(dynamic=True)
 
     # Fill input data
     # each row has up (including) 256 elements
@@ -121,7 +121,7 @@ def test_dynamic_maps():
 
     for node in sdfg.all_nodes_recursive():
         if isinstance(node[0], dace.sdfg.nodes.MapEntry) and node[0].schedule == dace.dtypes.ScheduleType.Sequential:
-            node[0].schedule = dace.dtypes.ScheduleType.GPU_ThreadBlock_Dynamic
+            node[0].schedule = dace.dtypes.ScheduleType.GPU_ThreadBlock(dynamic=True)
 
     # Fill input data
     # each row has up (including) 256 elements
@@ -198,7 +198,7 @@ def test_nested_dynamic_map():
 
     sdfg.apply_gpu_transformations()
     ime.map.schedule = dace.ScheduleType.GPU_Device
-    kme.map.schedule = dace.ScheduleType.GPU_ThreadBlock_Dynamic
+    kme.map.schedule = dace.ScheduleType.GPU_ThreadBlock(dynamic=True)
 
     dtype = np.float32
     rng = np.random.default_rng(42)
@@ -279,7 +279,7 @@ def test_dynamic_map_with_step():
 
     sdfg.apply_gpu_transformations()
     ime.map.schedule = dace.ScheduleType.GPU_Device
-    tile_jme.map.schedule = dace.ScheduleType.GPU_ThreadBlock_Dynamic
+    tile_jme.map.schedule = dace.ScheduleType.GPU_ThreadBlock(dynamic=True)
 
     dtype = np.float32
     rng = np.random.default_rng(42)
@@ -319,7 +319,7 @@ def test_dynamic_multidim_map():
         A = dace.ndarray([H, W, nnz], dtype=dace.float32, storage=dace.StorageType.GPU_Global)
         A[:] = a
         for i, j in dace.map[0:H, 0:W] @ dace.ScheduleType.GPU_Device:
-            for k in dace.map[0:nnz] @ dace.ScheduleType.GPU_ThreadBlock_Dynamic:
+            for k in dace.map[0:nnz] @ dace.ScheduleType.GPU_ThreadBlock(dynamic=True):
                 A[i, j, k] = i * 110 + j * 11 + k
         a[:] = A
 
@@ -337,7 +337,7 @@ def test_dynamic_nested_map():
 
     @dace.program
     def nested1(A: dace.float32[W], i: dace.int32):
-        for j in dace.map[0:W] @ dace.ScheduleType.GPU_ThreadBlock_Dynamic:
+        for j in dace.map[0:W] @ dace.ScheduleType.GPU_ThreadBlock(dynamic=True):
             nested2(A, i, j)
 
     @dace.program
@@ -369,7 +369,7 @@ def test_dynamic_default_schedule():
         for i in dace.map[0:N] @ dace.ScheduleType.GPU_Device:
             smem = np.empty((10,), dtype=np.float32) @ dace.StorageType.GPU_Shared
             smem[:] = 1
-            for j in dace.map[0:10] @ dace.ScheduleType.GPU_ThreadBlock_Dynamic:
+            for j in dace.map[0:10] @ dace.ScheduleType.GPU_ThreadBlock(dynamic=True):
                 A[i, j] = i * 65 + smem[j]
         a[:] = A
 

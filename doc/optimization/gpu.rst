@@ -27,8 +27,8 @@ sub-arrays used to the GPU.
 **Threads**: Each Map scope that has a ``GPU_Device`` schedule will create a GPU kernel call. The number of blocks,
 and threads in each block, are determined by the Map's parameters. The number of elements in a ``GPU_Device`` map will
 create the thread-block grid. If there is no ``GPU_ThreadBlock`` map inside the ``GPU_Device`` map, the threads per block
-will be defined from the map's :attr:`~dace.sdfg.nodes.Map.gpu_block_size` attribute, or the :envvar:`compiler.cuda.default_block_size`
-if a block size is not given. If there is a ``GPU_ThreadBlock`` map, the block size is determined by the thread-block map's parameters.
+will be defined from the ``block_size`` attribute of the map's schedule (e.g., ``ScheduleType.GPU_Device(block_size=(64, 1, 1))``),
+or the :envvar:`compiler.cuda.default_block_size` if a block size is not given. If there is a ``GPU_ThreadBlock`` map, the block size is determined by the thread-block map's parameters.
 If multiple thread-block maps are present, the maximum of their parameters will be the number of threads per block, and each
 smaller map will have an ``if`` condition predicating a subset of the threads to work. This enables optimizing programs
 via thread/warp specialization.
@@ -219,14 +219,14 @@ a dynamic thread-block map, or nested device maps, whose block indices are not d
 kernels keep their original grid, and a warning naming the kernel is issued.
 
 The setting describes the GPU, and applies to every kernel that can use it. A single kernel can be excluded from the
-distribution by setting the :attr:`~dace.sdfg.nodes.Map.allow_chiplet_threadblock_distribution` attribute of its map
-to ``False``, in which case its grid is left untouched and no warning is issued for it:
+distribution by setting the ``chiplet_distribution`` attribute of its ``GPU_Device`` schedule to ``False``, in which
+case its grid is left untouched and no warning is issued for it:
 
 .. code-block:: python
 
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.label == 'my_kernel':
-            node.map.allow_chiplet_threadblock_distribution = False
+            node.map.schedule = node.map.schedule.replace(chiplet_distribution=False)
 
 Optimizing GPU SDFGs
 --------------------
@@ -280,7 +280,7 @@ function in the `Matrix Multiplication optimization example <https://github.com/
 
     * **Memory footprint reduction**: Passes such as :class:`~dace.transformation.passes.transient_reuse.TransientReuse`
       can help reduce the amount of bytes allocated by the SDFG. For dynamic memory reuse, use memory pooling by setting
-      the ``pool`` attribute of a data descriptor to ``True``.
+      the storage of a data descriptor to ``StorageType.GPU_Global(pool=True)``.
 
     * **Stream and synchronization overhead**: For mostly sequential programs, disabling concurrent GPU streams (see above)
       may help performance. The synchronization between states inside GPU kernels and between thread-block maps can similarly
@@ -300,9 +300,12 @@ function in the `Matrix Multiplication optimization example <https://github.com/
       in your code. See the `Tensor Core code sample <https://github.com/spcl/dace/blob/main/samples/codegen/tensor_cores.py>`_
       to see how to make use of such units.
 
-    * **Advanced GPU Map schedules**: DaCe provides two additional built-in map schedules: :class:`~dace.dtypes.ScheduleType.GPU_ThreadBlock_Dynamic`
+    * **Advanced GPU Map schedules**: DaCe provides dynamic thread-block maps (``ScheduleType.GPU_ThreadBlock(dynamic=True)``)
       and :class:`~dace.dtypes.ScheduleType.GPU_Persistent`. The former is useful for grids that have a varying number
       of work per thread-block (for example, in graph traversal and sparse computation), as it generates a dynamically
-      load-balanced thread-block schedule. The latter is useful for *persistent kernels*, where the same thread-blocks
-      are kept alive and synchronized on the grid level without ending the kernel. You can set those schedules
-      on the maps based on the workload characteristics.
+      load-balanced thread-block schedule; its ``dynamic_block_size`` and ``fine_grained`` attributes set the thread-block
+      size of a kernel without a static thread-block map, and how the work of a warp is balanced. The latter is useful for *persistent kernels*, where the same thread-blocks
+      are kept alive and synchronized on the grid level without ending the kernel. The grid of a persistent kernel is
+      sized by the ``sm_fraction`` and ``blocks_per_sm`` attributes of its schedule (e.g.,
+      ``ScheduleType.GPU_Persistent(blocks_per_sm=4)``). You can set those schedules on the maps based on the workload
+      characteristics.

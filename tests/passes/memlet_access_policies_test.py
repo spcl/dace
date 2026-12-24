@@ -920,7 +920,7 @@ def test_k_loop_with_successive_ij_nests_shares_k_cursors():
 # Lanes: map parameters that differ between the threads of a block, as GPU code generation assigns them
 # ---------------------------------------------------------------------------------------------------------------
 def _map_nest(*scopes):
-    """A state with nested maps ``(name, {param: range}, schedule[, gpu_block_size])``, outermost first, around an
+    """A state with nested maps ``(name, {param: range}, schedule[, block_size])``, outermost first, around an
     empty tasklet; returns the state, the tasklet and the map entries."""
     sdfg = dace.SDFG("lanes")
     state = sdfg.add_state()
@@ -928,7 +928,7 @@ def _map_nest(*scopes):
     for name, ranges, schedule, *block in scopes:
         entry, exit_ = state.add_map(name, ranges, schedule=schedule)
         if block:
-            entry.map.gpu_block_size = block[0]
+            entry.map.schedule = entry.map.schedule.replace(block_size=block[0])
         entries.append(entry)
         exits.append(exit_)
     tasklet = state.add_tasklet("t", {}, {}, "")
@@ -942,7 +942,7 @@ def test_lanes_kernel_map_without_thread_block_map():
     # The ``[0:W, 0:64]`` convention: with a 64x1x1 block, only the innermost parameter is offset by threadIdx.
     state, tasklet, (kernel,) = _map_nest(("k", {"w": "0:W", "l": "0:64"}, dace.ScheduleType.GPU_Device, [64, 1, 1]))
     assert lane_symbols(state, tasklet) == {"l"}
-    assert kernel.map.gpu_block_size == [64, 1, 1]  # computing the kernel dimensions leaves the SDFG alone
+    assert kernel.map.schedule.block_size == (64, 1, 1)  # computing the kernel dimensions leaves the SDFG alone
     # Outside of the kernel nothing is a lane.
     assert lane_symbols(state, kernel) == set()
 

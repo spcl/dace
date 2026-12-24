@@ -2226,7 +2226,7 @@ def test_host_level_cross_boundary_cast_stages_through_a_pooled_device_buffer():
         for n, d in s.arrays.items()
         if n == "stage" and d.storage == dace.dtypes.StorageType.GPU_Global
     ]
-    assert [(d.dtype, d.pool) for d in stages] == [(dace.float64, True)]
+    assert [(d.dtype, d.storage.pool) for d in stages] == [(dace.float64, True)]
     assert any("dace.float32(" in c for c in tasklet_codes(sdfg))
 
 
