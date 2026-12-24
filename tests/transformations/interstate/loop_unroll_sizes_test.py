@@ -140,3 +140,22 @@ def test_an_index_split_keeps_a_loop_that_sizes_a_container_per_iteration():
     sdfg = sized_by_data.to_sdfg(simplify=True)
 
     assert not LoopPeelingPass()._split_loop_at(sdfg, only_loop(sdfg), 2)
+
+
+def test_a_write_in_the_first_block_of_the_body_reaches_the_read_in_the_next():
+    sdfg = dace.SDFG("write_in_start_block")
+    sdfg.add_array("out", [3], dace.float64)
+    sdfg.add_transient("seed", ["i + 1"], dace.float64)
+    loop = LoopRegion("loop", "i < 3", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    fill = loop.add_state("fill", is_start_block=True)
+    use = loop.add_state_after(fill, "use")
+    fill.add_mapped_tasklet("fill", {"j": "0:i+1"}, {}, "o = j + i", {"o": dace.Memlet("seed[j]")}, external_edges=True)
+    use.add_edge(use.add_access("seed"), None, use.add_access("out"), None, dace.Memlet("seed[i] -> [i]"))
+    sdfg.validate()
+
+    assert LoopUnroll.can_be_applied_to(sdfg, loop=loop)
+    LoopUnroll.apply_to(sdfg, loop=loop)
+    out = np.zeros(3)
+    sdfg(out=out)
+    assert np.array_equal(out, [0, 2, 4])

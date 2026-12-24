@@ -100,7 +100,10 @@ def written_in_iteration(loop: LoopRegion, state: SDFGState, node: nodes.AccessN
     for block in loop.nodes():
         if block is reader:
             continue
-        if reader in loop_analysis.reachable(loop.start_block, lambda b: (s for s in loop.successors(b) if s != block)):
+        # Every path runs the start block; a walk begins in it, so leaving it out of the successors would not skip it
+        if block is not loop.start_block and reader in loop_analysis.reachable(
+            loop.start_block, lambda b: (s for s in loop.successors(b) if s != block)
+        ):
             continue  # a path skips the block
         states = [block] if isinstance(block, SDFGState) else block.states()
         for other_state in states:
