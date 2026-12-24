@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Contains implementations of SDFG inlining and state fusion passes.
 """
@@ -18,6 +19,7 @@ from dace.sdfg.state import (
     LoopRegion,
     NamedRegion,
     SDFGState,
+    SymbolResolver,
     UnstructuredControlFlow,
 )
 from dace.sdfg.utils import inline_control_flow_regions, inline_sdfgs
@@ -316,9 +318,9 @@ def fuse_states(
     sf.order_array_seeds = order_array_seeds
     for sd in sdfg.all_sdfgs_recursive():
         for cfg in sd.all_control_flow_regions():
-            # Fusing states changes neither the regions nor the symbols the facts of a state are derived from. A fused
-            # state inherits the verdicts on its parts: both had no side effect and a fusible shape.
-            sf.region_facts = {}
+            # One resolver walks each path once; a fusion drops what it changes. A fused state inherits the verdicts on
+            # its parts: both had no side effect and a fusible shape.
+            sf.resolver = SymbolResolver()
             sf.side_effect_cache = {}
             sf.shape_cache = {}
             # Pairs refused in an earlier sweep, see ``refusals_after_fusion``.

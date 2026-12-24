@@ -16,7 +16,7 @@ import sympy as sp
 import z3
 
 from dace import symbolic
-from dace.transformation.passes.analysis import smt_dependence
+from dace.transformation.passes.analysis import array_facts, smt_dependence
 
 #: ``z3-solver`` is a hard dependency of this branch (``pyproject.toml`` marks it "Not optional":
 #: LoopToMap and the canonicalize parallelization band query the oracle), so an absent solver is a
@@ -424,6 +424,18 @@ def test_a_declared_fact_on_a_two_dimensional_guard_input_refuses_the_witness_se
     assert isinstance(conflict_witness("p[i, i] < 0", None), dict), "undeclared, the guard input can be negative"
     nonnegative = {"p": (symbolic.Premise(symbolic.FactKind.BOUND, sp.Integer(0)),)}
     assert conflict_witness("p[i, i] < 0", nonnegative) is None
+
+
+@pytest.mark.parametrize("name", ["M", "i_1", "i_2", "i_w", "i_r"])
+def test_a_symbol_named_like_an_iteration_copy_is_its_own_value(name: str):
+    """``A[i]`` meets ``A[s + 1]`` once ``i`` gets there, whatever ``s`` is called. An outer ``i_1`` was the solver's own
+    name for the first ``i``, which made the two accesses disjoint."""
+    fixed = symbolic.pystr_to_symbolic(name) + 1
+    assert smt_dependence.prove_disjoint_access_boxes([(I, I)], [(fixed, fixed)], "i", 0, N, 1) is False
+    assert smt_dependence.prove_read_ahead(fixed, I, "i", 0, N) is not True
+    assert smt_dependence.prove_no_write_after_read(fixed, I, "i", 0, N) is not True
+    stores = ([(I, I)], None), ([(fixed, fixed)], None)
+    assert array_facts.prove_disjoint_under_facts(*stores, "i", 0, N, 1, []) is False
 
 
 if __name__ == "__main__":

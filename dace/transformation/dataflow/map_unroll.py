@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 import itertools
 
@@ -6,6 +7,7 @@ from dace import SDFG, dtypes, symbolic
 from dace import data as dt
 from dace.sdfg import InterstateEdge, nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import SDFGState, StateSubgraphView
 from dace.transformation import transformation
 from dace.transformation.dataflow.trivial_map_elimination import inline_freed_nested_sdfgs
@@ -105,6 +107,9 @@ class MapUnroll(transformation.SingleStateTransformation):
                         unrolled_name = node.data + suffix
                         if unrolled_name not in sdfg.arrays:
                             unrolled_desc = copy.deepcopy(sdfg.arrays[node.data])
+                            # A container of the scope may be sized by the parameters, which the copy has none of
+                            sizes = {p: str(i) for p, i in zip(map_entry.map.params, t)}
+                            replace_properties_dict(unrolled_desc, sizes, sdfg=sdfg)
                             sdfg.add_datadesc(unrolled_name, unrolled_desc)
                         unrolled_node.data = unrolled_name
                 state.add_node(unrolled_node)
