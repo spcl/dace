@@ -362,8 +362,29 @@ def declared_dtypes(expr: Any, sdfg: SDFG) -> Any:
     return expr.xreplace({sym: declared(sym) for sym in wrong})
 
 
+def only_leaves(loop: LoopRegion, state: str) -> bool:
+    """Whether ``state`` is all that ``loop`` computes for the code after it."""
+    sdfg = loop.sdfg
+    made = {name for name, _ in definitions(loop)} - {state}
+    made |= {inner.loop_variable for inner in loop.all_control_flow_regions() if isinstance(inner, LoopRegion)}
+    containers = {name for name in made if name in sdfg.arrays}
+    if any(
+        not desc.transient or isinstance(desc, (data.View, data.Reference))
+        for desc in (sdfg.arrays[name] for name in containers)
+    ):
+        return False
+    if any(
+        isinstance(node, nodes.CodeNode) and node.has_side_effects(sdfg)
+        for body in loop.states()
+        for node in body.nodes()
+    ):
+        return False
+    return not loop_analysis.read_outside(sdfg, loop, made - containers, containers)
+
+
 def lift_state_scan(loop: LoopRegion, node: StateScan, found: StepSlice, target: str = "cpu") -> None:
-    """Replace ``loop``'s carried state by ``node``, in a state in front of it."""
+    """Replace ``loop``'s carried state by ``node``, in a state in front of it. A loop that computes nothing else is left
+    empty, for ``EmptyLoopElimination``."""
     sdfg = loop.sdfg
     for name in sorted(name for name in found.tables if name in sdfg.symbols):
         dtype = sdfg.symbols[name]
@@ -404,15 +425,18 @@ def lift_state_scan(loop: LoopRegion, node: StateScan, found: StepSlice, target:
     )
     first = symbolic.symstr(begin, cpp_mode=False)
     body_start = loop.start_block
+    emptied = only_leaves(loop, found.symbol)
+    if emptied:
+        loop.remove_nodes_from(list(loop.nodes()))
     head = loop.add_state(f"{loop.label}_start_state", is_start_block=True)
     index = f"{sequence}[{loop.loop_variable} - ({first})]"
-    if scalar_state:
+    if scalar_state and not emptied:
         carry = head.add_tasklet("scan_carry", {"__in": None}, {"__out": None}, "__out = __in")
         index_memlet = Memlet(data=sequence, subset=f"{loop.loop_variable} - ({first})")
         head.add_edge(head.add_read(sequence), None, carry, "__in", index_memlet)
         head.add_edge(carry, "__out", head.add_write(found.symbol), None, Memlet(data=found.symbol, subset="0"))
         loop.add_edge(head, body_start, dace.InterstateEdge())
-    else:
+    elif not emptied:
         loop.add_edge(head, body_start, dace.InterstateEdge(assignments={found.symbol: index}))
     last = symbolic.symstr(end - begin, cpp_mode=False)
     # Feed the final state directly to complete direct-state continuations so state fusion and GPU inlining
