@@ -13,7 +13,7 @@ import dace
 from dace import symbolic
 from dace.sdfg.sdfg import NameCollisionError
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.symbol_repo import assumption_check, program_assumptions, scope_bound_names
+from dace.sdfg.symbol_repo import assumption_check, program_assumptions, relation_holds, scope_bound_names
 from dace.sdfg.type_inference import infer_types
 from dace.sdfg.validation import InvalidSDFGError
 
@@ -166,7 +166,8 @@ def test_sdfg_without_facts_serializes_no_fact_keys():
     sdfg = dace.SDFG("no_facts")
     sdfg.add_state(is_start_block=True)
     sdfg.add_symbol("N", dace.int64)
-    assert sdfg.to_json()["attributes"]["symbol_repo"] == {"params": {"types": {"N": "int64"}}}
+    attributes = sdfg.to_json()["attributes"]
+    assert attributes["symbols"] == {"N": "int64"} and attributes["symbol_repo"] == {"params": {}}
 
 
 def test_validation_rejects_facts_on_undeclared_symbols():
@@ -438,8 +439,39 @@ def test_an_sdfg_saved_without_a_repository_loads_its_symbols():
     saved = sdfg.to_json()
     del saved["attributes"]["symbol_repo"]
     saved["attributes"]["symbols"] = {"N": "int64"}
-    with pytest.warns(UserWarning, match="Unused properties: symbols"):
-        assert dict(dace.SDFG.from_json(saved).symbols) == {"N": dace.int64}
+    assert dict(dace.SDFG.from_json(saved).symbols) == {"N": dace.int64}
+
+
+@pytest.mark.parametrize(
+    "kind, lhs, rhs, values, holds",
+    [
+        (symbolic.RelationKind.DIVIDES, "K", "N", {"K": 0, "N": 0}, True),
+        (symbolic.RelationKind.LE, "M / 2", "N", {"M": 5, "N": 2}, False),
+    ],
+)
+def test_a_relation_is_compared_exactly_in_python(kind, lhs, rhs, values, holds):
+    relation = symbolic.Relation(kind, *(symbolic.pystr_to_symbolic(side) for side in (lhs, rhs)))
+    assert relation_holds(relation, values) is holds
+
+
+def test_an_explicit_declaration_after_a_shape_is_kept():
+    """Reproducer: a map over ``N`` removed the ``N`` declared after a shape had named it."""
+    sdfg = dace.SDFG("declared_after_shape")
+    with pytest.warns(UserWarning, match="is not declared"):
+        sdfg.add_array("A", [dace.symbol("N")], dace.float64)
+    sdfg.add_symbol(dace.symbol("N", dace.int64, positive=True))
+    assert sdfg.symbols["N"] == dace.int64 and sdfg.symbol_repo.params.predicates["N"] == POSITIVE
+    sdfg.release_scope_bound_symbols(["N"])
+    assert "N" in sdfg.symbols
+
+
+def test_a_saved_sdfg_lists_its_symbols_and_loads_either_form():
+    sdfg = symbols_sdfg("viewer_symbols")
+    saved = sdfg.to_json()
+    assert saved["attributes"]["symbols"] == {"N": "int64", "K": "int64"}
+    assert dace.SDFG.from_json(saved).symbols == sdfg.symbols
+    saved["attributes"]["symbol_repo"]["params"]["types"] = saved["attributes"].pop("symbols")
+    assert dace.SDFG.from_json(saved).symbols == sdfg.symbols
 
 
 def test_arglist_passes_a_scalar_argument_a_shape_names():
@@ -524,6 +556,32 @@ def test_new_names_avoid_names_bound_after_the_last_lookup():
     assert sdfg.add_transient("y", [1], dace.float64, find_new_name=True)[0] != "y"
 
 
+@pytest.mark.parametrize(
+    "kind, lhs, rhs, accepted, refused",
+    [
+        (symbolic.RelationKind.LT, "M", "N", {"M": -1, "N": 5}, {"M": 5, "N": 5}),
+        (symbolic.RelationKind.LE, "M", "N - 1", {"M": 0, "N": 1}, {"M": 0, "N": 0}),
+        (symbolic.RelationKind.LE, "M / 2", "N", {"M": 4, "N": 2}, {"M": 5, "N": 2}),
+    ],
+)
+def test_entry_checks_compare_signed_and_unsigned_symbols_by_value(kind, lhs, rhs, accepted, refused):
+    """Reproducer: C++ converted ``-1`` to unsigned in ``M < N``, and ``N - 1`` wrapped for an unsigned ``N = 0``."""
+    sdfg = dace.SDFG("mixed_sign_fact")
+    sdfg.add_symbol("M", dace.int32)
+    sdfg.add_symbol("N", dace.uint32)
+    sdfg.add_symbol_relation(symbolic.Relation(kind, *(symbolic.pystr_to_symbolic(side) for side in (lhs, rhs))))
+    sdfg.add_array("A", [1], dace.int64)
+    state = sdfg.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("write", {}, {"out"}, "out = N + M")
+    state.add_edge(tasklet, "out", state.add_write("A"), None, dace.Memlet("A[0]"))
+    A = np.zeros(1, dtype=np.int64)
+    compiled = sdfg.compile()
+    compiled(A=A, **accepted)
+    assert A[0] == accepted["M"] + accepted["N"]
+    with pytest.raises(ValueError, match="does not hold"):
+        compiled(A=A, **refused)
+
+
 def test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry():
     A, B, X = (symbolic.symbol(name, dace.int64) for name in ("A", "B", "X"))
     sdfg = dace.SDFG("comparison_facts")
@@ -593,10 +651,23 @@ def test_constants_are_substituted_before_declared_facts_are_filtered():
     sdfg.add_symbol_relation(unreadable)
     assert program_assumptions(sdfg) == [substituted]
     with pytest.raises(ValueError, match=r"names \['Z'\].*does not take"):
-        assumption_check(sdfg.name, "long long K", [substituted, unreadable], {"K"})
+        assumption_check(sdfg.name, "long long K", [substituted, unreadable], {"K": dace.int64})
 
 
 if __name__ == "__main__":
+    test_entry_checks_compare_signed_and_unsigned_symbols_by_value(
+        symbolic.RelationKind.LT, "M", "N", {"M": -1, "N": 5}, {"M": 5, "N": 5}
+    )
+    test_entry_checks_compare_signed_and_unsigned_symbols_by_value(
+        symbolic.RelationKind.LE, "M", "N - 1", {"M": 0, "N": 1}, {"M": 0, "N": 0}
+    )
+    test_entry_checks_compare_signed_and_unsigned_symbols_by_value(
+        symbolic.RelationKind.LE, "M / 2", "N", {"M": 4, "N": 2}, {"M": 5, "N": 2}
+    )
+    test_a_relation_is_compared_exactly_in_python(symbolic.RelationKind.DIVIDES, "K", "N", {"K": 0, "N": 0}, True)
+    test_a_relation_is_compared_exactly_in_python(symbolic.RelationKind.LE, "M / 2", "N", {"M": 5, "N": 2}, False)
+    test_an_explicit_declaration_after_a_shape_is_kept()
+    test_a_saved_sdfg_lists_its_symbols_and_loads_either_form()
     test_loop_variable_cannot_be_a_symbol()
     test_a_scope_bound_name_cannot_be_added_as_symbol("i")
     test_a_scope_bound_name_cannot_be_added_as_symbol("j")

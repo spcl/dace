@@ -381,6 +381,12 @@ class SymbolRepo:
         if predicates and not isinstance(at, (LoopRegion, nodes.EntryNode, type(None))):
             raise NotImplementedError("Facts declared for the names an interstate edge assigns are not supported")
         scope = self.scope(at)
+        if at is None and name in self.shape_declared:
+            # A declaration replaces what a shape assumed, and no later scope takes the name over
+            self.shape_declared.remove(name)
+            self.set_type(name, dtype)
+            self.set_predicates(name, predicates)
+            return
         added = SymbolInfo(dtype, predicates)
         if name in scope.types:
             declared = SymbolInfo(scope.types[name], scope.predicates.get(name, frozenset()))
@@ -700,20 +706,37 @@ def program_assumptions(sdfg: "SDFG") -> list[Relation]:
     return [relation.replaced(constants) for relation in assumptions]
 
 
-def assumption_check(name: str, params: str, assumptions: list[Relation], readable: set[str]) -> str:
+def assumption_check(
+    name: str, params: str, assumptions: list[Relation], readable: Mapping[str, dtypes.typeclass]
+) -> str:
     """C++ of ``__dace_check_assumptions_<name>``, which returns the 1-based index of the first assumption that does not
-    hold for the symbol values it is given (the parameters of ``__dace_init_<name>``), or 0.
+    hold for the symbol values it is given (the parameters of ``__dace_init_<name>``), or 0. Compares integers as
+    ``int64_t``, as C++ would convert a negative ``int`` compared with an ``unsigned`` one, so a ``uint64`` value of
+    2^63 or more reads as negative.
 
+    :param readable: The symbols the program takes, with their types.
     :raise ValueError: If an assumption names a symbol the program does not take.
     """
-    lines = []
+    wide = {
+        symbol: symbolic.symbol(f"__dace_wide_{symbol}")
+        for symbol in sorted({symbol for relation in assumptions for symbol in relation_names(relation)})
+        if readable.get(symbol) in dtypes.INTEGER_TYPES
+    }
+    lines = [f"    const int64_t {copy} = {symbol};" for symbol, copy in wide.items()]
     for index, relation in enumerate(assumptions, start=1):
-        unreadable = relation_names(relation) - readable
+        unreadable = relation_names(relation) - readable.keys()
         if unreadable:
             raise ValueError(
                 f"Runtime assumption {relation_text(relation)} names {sorted(unreadable)}, which {name} does not take"
             )
-        lhs, rhs = (symbolic.symstr(side, cpp_mode=True) for side in (relation.lhs, relation.rhs))
+        # C++ truncates ``A / 2``, so both sides are compared times their common denominator
+        sides = (sympy.together(relation.lhs), sympy.together(relation.rhs))
+        denominators = [sympy.fraction(side)[1] for side in sides]
+        scale = sympy.ilcm(1, *(d for d in denominators if d.is_Integer))
+        if scale != 1:
+            relation = Relation(relation.kind, *(sympy.expand(side * scale) for side in sides))
+        widened = relation.replaced(wide)
+        lhs, rhs = (symbolic.symstr(side, cpp_mode=True) for side in (widened.lhs, widened.rhs))
         lines.append(f"    if (!({relation_cpp(relation.kind, lhs, rhs)})) return {index};")
     body = "\n".join(lines)
     return f"""
