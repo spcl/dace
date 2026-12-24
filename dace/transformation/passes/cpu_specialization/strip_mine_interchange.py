@@ -1443,6 +1443,7 @@ class StripMineInterchange(HoistParallelRegion):
         size = tile_size(cut)
         # Asked before the narrowing, over the cut parameter's whole range
         owned = injectively_owned_folds(cut)
+        tile_owned = owned | column_owned_folds(cut)
         for statement in cut.statements:
             # Narrowed BEFORE outlining, while the maps are still reachable from here: the outlining
             # moves these states into a nested SDFG and the node handles would go stale.
@@ -1494,8 +1495,9 @@ class StripMineInterchange(HoistParallelRegion):
         for edge in [*required(state).in_edges(team_exit), *required(state).out_edges(team_exit)]:
             if edge.data.data in cut.folds:
                 edge.data.wcr = cut.folds[edge.data.data]
-                # No two tiles store one element of an injective scatter: no private copies, no atomics
-                edge.data.wcr_nonatomic = edge.data.data in owned
+            # No two tiles store one element: no private copies, no atomics
+            if edge.data.wcr is not None:
+                edge.data.wcr_nonatomic = edge.data.data in tile_owned
         # The narrowed maps sit inside the nested SDFG the outlining made, so the tile parameter
         # has to be handed across that boundary like any other symbol.
         for node in required(state).scope_subgraph(team).nodes():
@@ -1560,6 +1562,28 @@ def injectively_owned_folds(cut: Cut) -> set[str]:
                 owns = owns and (decided or target.param in injective_scatter_params(state, target.owner, edge))
                 found.setdefault(str(name), []).append(owns)
     return {name for name, owns in found.items() if name in cut.folds and owns == [True]}
+
+
+def column_owned_folds(cut: Cut) -> set[str]:
+    """The containers of ``cut`` every fold of which names its target's cut parameter: :func:`tile_local` holds all
+    accesses of such a fold to one position of that axis, so each element is one tile's."""
+    owned: set[str] = set()
+    shared: set[str] = set()
+    for statement in cut.statements:
+        for target in statement.targets:
+            state = target_state(statement, target)
+            for edge in state.scope_subgraph(target.owner).edges():
+                if edge.data.wcr is None or isinstance(edge.src, (nodes.MapEntry, nodes.MapExit)):
+                    continue
+                name = state.memlet_path(edge)[-1].dst.data
+                if target.nested is not None:
+                    outer = [e.data.data for e in statement.state.out_edges(target.nested) if e.src_conn == name]
+                    if not outer:
+                        continue
+                    name = outer[0]
+                subset = edge.data.get_dst_subset(edge, state)
+                (owned if owned_by_iteration(subset, [target.param]) else shared).add(name)
+    return owned - shared
 
 
 def mark_stores_nonatomic(sdfg: SDFG, names: set[str], states: list[SDFGState]) -> None:

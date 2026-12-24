@@ -7,17 +7,21 @@ to ``a[i]`` over ``j``. Shared out by ``j``, every thread wrote every ``a[i]`` t
 (7.1 s against numba's 1.0 s); shared out by ``i``, each thread owns its elements and needs none.
 """
 
+import re
+
 import numpy as np
 import pytest
 
 import dace
 from dace import dtypes, subsets, symbolic
 from dace.libraries.linalg.nodes.solve import Solve
+from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.symbolic import Scale
+from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
-from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes, map_to_loops
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
 
@@ -694,6 +698,109 @@ def test_a_map_of_few_iterations_hands_the_team_to_the_inner_map_that_owns_the_s
         np.testing.assert_allclose(total, expected, rtol=1e-12)
 
 
+def spinor_folds(nested: bool) -> dace.SDFG:
+    """``out[j, p * stride + i] += scaled[j, i]`` for ``p < P``, ``scaled`` filled by a map of the same body: per spinor
+    component ``p``, one block of every band, in a nested SDFG or directly in the map over ``p``."""
+    sizes = {name: dace.symbol(name, dace.int64) for name in ("P", "bands", "waves", "stride")}
+    shape = [sizes["bands"], sizes["P"] * sizes["stride"]]
+    sdfg = dace.SDFG(f"spinor_folds_{'nested' if nested else 'direct'}")
+    body = dace.SDFG("component") if nested else sdfg
+    for graph in dict.fromkeys((sdfg, body)):
+        for name in sizes:
+            graph.add_symbol(name, dace.int64)
+        graph.add_array("psi", shape, dace.float64)
+        graph.add_array("out", shape, dace.float64)
+    if nested:
+        body.add_symbol("p", dace.int64)
+    body.add_transient("scaled", [sizes["bands"], sizes["waves"]], dace.float64)
+    state = sdfg.add_state()
+    outer, outer_exit = state.add_map("components", {"p": "0:P"})
+    inside = body.add_state() if nested else state
+    before, behind = ([], []) if nested else ([outer], [outer_exit])
+    ranges = {"j": "0:bands", "i": "0:waves"}
+    fill, fill_exit = inside.add_map("fill", ranges)
+    fold, fold_exit = inside.add_map("fold", ranges)
+    twice = inside.add_tasklet("twice", {"a"}, {"b"}, "b = 2 * a")
+    add = inside.add_tasklet("add", {"a"}, {"b"}, "b = a")
+    scaled = inside.add_access("scaled")
+    element = dace.Memlet("psi[j, p * stride + i]")
+    inside.add_memlet_path(inside.add_read("psi"), *before, fill, twice, dst_conn="a", memlet=element)
+    inside.add_memlet_path(twice, fill_exit, scaled, src_conn="b", memlet=dace.Memlet("scaled[j, i]"))
+    inside.add_memlet_path(scaled, fold, add, dst_conn="a", memlet=dace.Memlet("scaled[j, i]"))
+    written = dace.Memlet("out[j, p * stride + i]", wcr="lambda x, y: x + y")
+    inside.add_memlet_path(add, fold_exit, *behind, inside.add_write("out"), src_conn="b", memlet=written)
+    if nested:
+        node = state.add_nested_sdfg(body, {"psi"}, {"out"}, {name: name for name in (*sizes, "p")})
+        whole = dace.Memlet(f"psi[0:{shape[0]}, 0:{shape[1]}]")
+        state.add_memlet_path(state.add_read("psi"), outer, node, dst_conn="psi", memlet=whole)
+        block = dace.Memlet("out[0:bands, p * stride:p * stride + waves]", wcr="lambda x, y: x + y")
+        state.add_edge(node, "out", outer_exit, "IN_out", block)
+        everything = dace.Memlet(f"out[0:{shape[0]}, 0:{shape[1]}]", wcr="lambda x, y: x + y")
+        state.add_edge(outer_exit, "OUT_out", state.add_write("out"), None, everything)
+        outer_exit.add_in_connector("IN_out")
+        outer_exit.add_out_connector("OUT_out")
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_short_axis_of_blocks_it_may_not_own_hands_the_team_to_the_maps_inside(nested: bool):
+    """Reproducer (qe_cegterg): the team shared out the one or two spinor components, into copies it added back, and one
+    thread did the work over bands and plane waves. On fewer components than threads, the maps inside share out."""
+    sdfg = spinor_folds(nested)
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {})
+    schedules = {
+        region.label: {
+            node.map.label: node.map.schedule
+            for node, _ in region.all_nodes_recursive()
+            if isinstance(node, nodes.MapEntry)
+        }
+        for region in sdfg.all_control_flow_regions(recursive=True)
+        if region.label in ("few_trips", "many_trips")
+    }
+    team, in_order = dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.Sequential
+    assert schedules == {
+        "few_trips": {"components": in_order, "fill": team, "fold": team},
+        "many_trips": {"components": team, "fill": in_order, "fold": in_order},
+    }
+    privatize_cpu_scatters(sdfg)
+    rng = np.random.default_rng(20261224)
+    for components in (1, 2, 100):
+        psi, out = rng.random((7, components * 30)), rng.random((7, components * 30))
+        expected = out.copy()
+        for p in range(components):
+            expected[:, p * 30 : p * 30 + 25] += 2 * psi[:, p * 30 : p * 30 + 25]
+        sdfg(psi=psi, out=out, P=components, bands=7, waves=25, stride=30)
+        np.testing.assert_allclose(out, expected, rtol=1e-12)
+
+
+def test_a_library_node_in_a_short_axis_keeps_its_team():
+    """Reproducer (qe_cegterg): under a map, also a sequential one, the products and copies of a spinor component expand
+    to sequential loops. In the version for few components they are in a loop, and share out."""
+    sdfg = spinor_folds(nested=True)
+    body = next(node.sdfg for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.NestedSDFG))
+    [state] = body.states()
+    clear = body.add_state_before(state, "clear")
+    fill = FillLibraryNode("clear_scaled")
+    clear.add_node(fill)
+    whole = dace.Memlet("scaled[0:bands, 0:waves]")
+    clear.add_edge(fill, "_fill_out", clear.add_write("scaled"), None, whole)
+    sdfg.validate()
+
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {})
+    enclosing = {
+        region.label: {
+            type(scope)
+            for node, parent in region.all_nodes_recursive()
+            if isinstance(node, FillLibraryNode)
+            for scope in get_parent_map_and_loop_scopes(parent.sdfg, node, parent)
+        }
+        for region in sdfg.all_control_flow_regions(recursive=True)
+        if region.label in ("few_trips", "many_trips")
+    }
+    assert enclosing == {"few_trips": {LoopRegion}, "many_trips": {nodes.MapEntry}}
+
+
 def test_a_released_map_hands_the_team_on_past_an_inner_map_of_few_iterations():
     """contour_integral on its 32 points: the points run in order, and on each the rows share out, not the slabs."""
     sdfg = dace.SDFG("cpu_reduction_axes_released_few_trips")
@@ -731,43 +838,72 @@ def test_a_released_map_hands_the_team_on_past_an_inner_map_of_few_iterations():
         np.testing.assert_allclose(total, expected, rtol=1e-12)
 
 
-def test_a_released_map_hands_the_team_to_the_library_nodes_in_its_body():
-    """contour_integral on its 32 points: each solve copied its matrix and right-hand sides on one core, since schedule
-    inference makes a node inside a sequential map sequential."""
-    sdfg = dace.SDFG("cpu_reduction_axes_released_library_node")
+@pytest.mark.parametrize("points", ["p", "p, q"])
+def test_a_released_map_hands_the_team_to_the_library_nodes_in_its_body(points: str):
+    """contour_integral on its 32 points: each solve copied its matrix and right-hand sides on one core, since a library
+    node expands to sequential maps under any map, a sequential one included."""
+    axes = points.split(", ")
+    sdfg = dace.SDFG(f"cpu_reduction_axes_released_library_node_{len(axes)}")
     sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("ham", ["M", "M"], dace.float64)
     sdfg.add_array("rhs", ["M", "M"], dace.float64)
-    sdfg.add_array("solved", [2, "M", "M"], dace.float64)
+    sdfg.add_array("solved", [*[2 for _ in axes], "M", "M"], dace.float64)
     sdfg.add_transient("matrix", ["M", "M"], dace.float64)
     state = sdfg.add_state()
-    points, points_exit = state.add_map("points", {"p": "0:2"})
+    entry, exit_node = state.add_map("points", dict.fromkeys(axes, "0:2"))
     rows, rows_exit = state.add_map("rows", {"i": "0:M", "j": "0:M"})
-    shifted = state.add_tasklet("shifted", {"h"}, {"out"}, "out = (p + 1) * h")
+    shifted = state.add_tasklet("shifted", {"h"}, {"out"}, f"out = ({' + 2 * '.join(axes)} + 1) * h")
     solve = Solve("solve")
     state.add_node(solve)
     matrix, whole = state.add_access("matrix"), "0:M, 0:M"
-    state.add_memlet_path(state.add_read("ham"), points, rows, shifted, dst_conn="h", memlet=dace.Memlet("ham[i, j]"))
+    state.add_memlet_path(state.add_read("ham"), entry, rows, shifted, dst_conn="h", memlet=dace.Memlet("ham[i, j]"))
     state.add_memlet_path(shifted, rows_exit, matrix, src_conn="out", memlet=dace.Memlet("matrix[i, j]"))
     state.add_edge(matrix, None, solve, "_ain", dace.Memlet(f"matrix[{whole}]"))
-    state.add_memlet_path(state.add_read("rhs"), points, solve, dst_conn="_bin", memlet=dace.Memlet(f"rhs[{whole}]"))
+    state.add_memlet_path(state.add_read("rhs"), entry, solve, dst_conn="_bin", memlet=dace.Memlet(f"rhs[{whole}]"))
     write = state.add_write("solved")
-    state.add_memlet_path(solve, points_exit, write, src_conn="_bout", memlet=dace.Memlet(f"solved[p, {whole}]"))
+    result = dace.Memlet(f"solved[{points}, {whole}]")
+    state.add_memlet_path(solve, exit_node, write, src_conn="_bout", memlet=result)
     sdfg.validate()
 
     finalize_for_target(sdfg, "cpu")
-    schedules = {
-        node.label: node.schedule
-        for node, _ in sdfg.all_nodes_recursive()
-        if isinstance(node, (nodes.MapEntry, nodes.LibraryNode))
-    }
-    assert schedules["points"] == dtypes.ScheduleType.Sequential, schedules
-    assert schedules["solve"] == dtypes.ScheduleType.CPU_Multicore, schedules
+    code = sdfg.generate_code()[0].clean_code
+    copies = re.findall(r"^inline void copy_\w+\(.*?^}", code, re.DOTALL | re.MULTILINE)
+    assert len(copies) == 3 and all("omp parallel for" in copy for copy in copies), "copies on one core"
     rng = np.random.default_rng(20261224)
-    ham, rhs, solved = rng.random((20, 20)) + 20 * np.eye(20), rng.random((20, 20)), np.zeros((2, 20, 20))
+    ham, rhs = rng.random((20, 20)) + 20 * np.eye(20), rng.random((20, 20))
+    solved = np.zeros((*[2 for _ in axes], 20, 20))
     sdfg(ham=ham, rhs=rhs, solved=solved, M=20)
-    for point in range(2):
-        np.testing.assert_allclose(solved[point], np.linalg.solve((point + 1) * ham, rhs), rtol=1e-10)
+    for point in np.ndindex(*[2 for _ in axes]):
+        scale = sum(weight * index for weight, index in zip((1, 2), point, strict=False)) + 1
+        np.testing.assert_allclose(solved[point], np.linalg.solve(scale * ham, rhs), rtol=1e-10)
+
+
+def test_two_maps_of_one_state_become_loops():
+    """The first map turned into a loop splits the state, so the second one is in another state than before."""
+    sdfg = dace.SDFG("cpu_reduction_axes_two_maps_to_loops")
+    sdfg.add_array("a", [3, 4], dace.float64)
+    sdfg.add_array("b", [3, 4], dace.float64)
+    state = sdfg.add_state()
+    middle = state.add_access("b")
+    axes, element = {"i": "0:3", "j": "0:4"}, "i, j"
+    entries = []
+    for source, target, code in (
+        (state.add_read("a"), middle, "y = 2 * x"),
+        (middle, state.add_write("a"), "y = x + i"),
+    ):
+        entry, exit_node = state.add_map("nest", axes)
+        step = state.add_tasklet("step", {"x"}, {"y"}, code)
+        state.add_memlet_path(source, entry, step, dst_conn="x", memlet=dace.Memlet(f"{source.data}[{element}]"))
+        state.add_memlet_path(step, exit_node, target, src_conn="y", memlet=dace.Memlet(f"{target.data}[{element}]"))
+        entries.append(entry)
+    for entry in reversed(entries):
+        map_to_loops(sdfg, entry)
+    sdfg.validate()
+    assert not [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)]
+    a, b = np.arange(12.0).reshape(3, 4), np.zeros((3, 4))
+    expected = 2 * a + np.arange(3)[:, None]
+    sdfg(a=a, b=b)
+    np.testing.assert_array_equal(a, expected)
 
 
 def test_a_tiled_bound_owns_its_element_by_its_exact_form():
@@ -800,6 +936,11 @@ if __name__ == "__main__":
         test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic(contiguous_axis)
     test_a_flattened_index_is_owned_only_when_the_strides_nest()
     test_a_map_of_few_iterations_hands_the_team_to_the_inner_map_that_owns_the_sums()
+    for in_a_nested_sdfg in (False, True):
+        test_a_short_axis_of_blocks_it_may_not_own_hands_the_team_to_the_maps_inside(in_a_nested_sdfg)
+    test_a_library_node_in_a_short_axis_keeps_its_team()
     test_a_released_map_hands_the_team_on_past_an_inner_map_of_few_iterations()
-    test_a_released_map_hands_the_team_to_the_library_nodes_in_its_body()
+    for point_axes in ("p", "p, q"):
+        test_a_released_map_hands_the_team_to_the_library_nodes_in_its_body(point_axes)
+    test_two_maps_of_one_state_become_loops()
     test_a_tiled_bound_owns_its_element_by_its_exact_form()
