@@ -153,6 +153,15 @@ def test_a_sort_inside_a_kernel_is_refused(implementation: str):
         node.expand(state, implementation)
 
 
+@pytest.mark.parametrize("implementation", ["CPU", "sequential", "pure"])
+def test_a_host_sort_of_device_memory_is_refused(implementation: str):
+    x = keys(np.float64, (3, 8))
+    sdfg = sort_sdfg(f"sort_host_of_device_{implementation}", x, 1, False, implementation, dace.StorageType.GPU_Global)
+    [(node, state)] = [(n, s) for n, s in sdfg.all_nodes_recursive() if isinstance(n, Sort)]
+    with pytest.raises(NotImplementedError, match="only 'CUDA' sorts"):
+        node.expand(state, implementation)
+
+
 @pytest.mark.parametrize("dtype", [np.float64, np.int32])
 def test_gpu_offload_selects_the_device_sort(dtype: type):
     sdfg = sort_sdfg(f"sort_offload_{dtype.__name__}", keys(dtype, (4, 8)), 1, True, None)
@@ -214,6 +223,8 @@ if __name__ == "__main__":
     test_only_integer_keys_reach_the_integer_sort_header()
     for implementation in ("CPU", "pure", "CUDA"):
         test_a_sort_inside_a_kernel_is_refused(implementation)
+    for implementation in ("CPU", "sequential", "pure"):
+        test_a_host_sort_of_device_memory_is_refused(implementation)
     for dtype in (np.float64, np.int32):
         test_gpu_offload_selects_the_device_sort(dtype)
     for dtype in (np.float32, np.float64, np.int8, np.int32, np.uint64, np.bool_):

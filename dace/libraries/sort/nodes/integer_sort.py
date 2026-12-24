@@ -78,11 +78,14 @@ def header_sdfg(node: nodes.LibraryNode, state: dace.SDFGState, parallel: bool) 
 
 
 class SortExpansion(ExpandTransformation):
-    """A sort lowering outside any kernel."""
+    """A host sort lowering, outside any kernel."""
 
     @classmethod
     def unsupported(cls, node, state, sdfg) -> str | None:
-        return row_sort.kernel_refusal(node, state)
+        refusal = row_sort.kernel_refusal(node, state)
+        if refusal is None and any(d.storage == dace.StorageType.GPU_Global for d in row_sort.operands(node, state)):
+            return "its operands are in GPU memory, which only 'CUDA' sorts"
+        return refusal
 
 
 @library.expansion
