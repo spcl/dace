@@ -39,7 +39,9 @@ IndexExpr = str | int | symbolic.SymbolicType
 
 def _check_range(subset: subsets.Subset, a: IndexExpr, itersym: symbolic.symbol, b: IndexExpr, step: IndexExpr) -> bool:
     found = False
-    for rb, re, _ in subset.ndrange():
+    for rb, re, rs in subset.ndrange():
+        if (rs < 0) == True:  # The range runs downwards
+            rb, re = re, rb
         if rb != 0:
             m = rb.match(a * itersym + b)
             if m is None:
@@ -77,8 +79,8 @@ def writes_disjoint_elements(
         )
     except symbolic.InconsistentPremisesError:
         return True  # The loop has no second iteration
-    for rb, re, _ in subset.ndrange():
-        begin, end = symbolic.pystr_to_symbolic(rb), symbolic.pystr_to_symbolic(re)
+    for rb, re, rs in subset.ndrange():
+        begin, end = (symbolic.pystr_to_symbolic(bound) for bound in ((re, rb) if (rs < 0) == True else (rb, re)))
         # Each argument bounds a clamped end such as ``min(i + 4, N)``
         clamp = next((term for term in sp.Add.make_args(end) if isinstance(term, sp.Min)), None)
         for bound in [end] if clamp is None else [end - clamp + arg for arg in clamp.args]:
