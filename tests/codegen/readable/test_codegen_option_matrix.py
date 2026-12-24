@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Pins the INVARIANT the two CPU generators promise: the readable default and ``legacy`` are
 SPELLING choices over the identical program, never SEMANTIC ones. Where the rest of this directory
 (``test_scalar_decl_fused.py``, ``test_decl_placement.py``, ...) each pin ONE construct's own
@@ -219,6 +220,24 @@ def test_readonly_scalar_arg_binds_by_reference() -> None:
     assert "const double&  sc" in cpp_text("nv_const_scalar_abi")
 
 
+def test_readonly_integer_scalar_arg_binds_by_value() -> None:
+    """Reproducer (tsvc_2_s272, one thread, 160 to 317 ms): behind a reference, a guard's integer threshold was loaded and
+    converted in every iteration of the parallel loop, and GCC did not vectorize the loop on AVX2."""
+
+    @dace.program
+    def guarded_sums(a: dace.float64[N], c: dace.float64[N], e: dace.float64[N], threshold: dace.int64):
+        for i in dace.map[0:N]:
+            if e[i] >= threshold:
+                a[i] += c[i]
+
+    sdfg = guarded_sums.to_sdfg(simplify=True)
+    code = "\n".join(o.code for o in sdfg.generate_code() if o.language == "cpp")
+    assert re.search(r"const int64_t +threshold", code) and "const int64_t& " not in code, code
+    a, c, e = np.ones(300), np.arange(300.0), np.arange(300.0)
+    sdfg(a=a, c=c, e=e, threshold=100, N=300)
+    np.testing.assert_array_equal(a, np.where(e >= 100, 1 + c, 1))
+
+
 def test_index_helpers_are_int64_constexpr() -> None:
     """Every ``<array>_idx`` helper computes in ``int64_t`` and is ``static DACE_HDFI constexpr``."""
     helpers = [
@@ -237,5 +256,6 @@ if __name__ == "__main__":
     test_heap_transient_declared_restrict()
     test_explicit_copy_always_lifts_in_readable()
     test_readonly_scalar_arg_binds_by_reference()
+    test_readonly_integer_scalar_arg_binds_by_value()
     test_index_helpers_are_int64_constexpr()
     print("ok")
