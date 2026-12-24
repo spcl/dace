@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Strided host/device copies as one flat ``gpuMemcpyAsync``: of the whole span the region occupies (``MemcpyCUDAHull``),
 or of a packed staging buffer (``MemcpyCUDAStaged``)."""
 
@@ -9,7 +10,7 @@ import dace
 from dace import dtypes, library, nodes, symbolic
 from dace.codegen.common import get_gpu_backend, sym2cpp
 from dace.libraries.standard import environments
-from dace.libraries.standard.helper import CURRENT_STREAM_NAME
+from dace.libraries.standard.helper import CURRENT_STREAM_NAME, free_parameters
 from dace.libraries.standard.nodes.copy.common import (
     INPUT_CONNECTOR_NAME,
     OUTPUT_CONNECTOR_NAME,
@@ -102,7 +103,7 @@ class ExpandMemcpyCUDAStaged(ExpandTransformation):
         def element_copy(state: dace.SDFGState, src: str, dst: str, label: str) -> None:
             """``dst[i] = src[i]`` over the region, on the side both live on."""
             on_device = sdfg.arrays[src].storage == dtypes.StorageType.GPU_Global
-            params = [f"__cpy_i{d}" for d in range(len(shape))]
+            params = free_parameters([f"__cpy_i{d}" for d in range(len(shape))], sdfg.arrays.values())
             index = ", ".join(params)
             state.add_mapped_tasklet(
                 f"{node.label}_{label}",

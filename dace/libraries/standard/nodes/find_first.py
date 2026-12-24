@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """:class:`FindFirst`: the smallest index in a range at which a predicate holds.
 
 The lowered form of an early-exit loop (``for i: if cond(i): break``), built directly by a caller
@@ -30,6 +31,7 @@ import dace
 from dace import library, properties, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.codegen.cppunparse import pyexpr2cpp
+from dace.frontend.python.astutils import ASTFindReplace
 from dace.libraries.standard.block_reduce import (
     BLOCK_COLLECTIVE_THREADS,
     add_block_lane_map,
@@ -38,6 +40,7 @@ from dace.libraries.standard.block_reduce import (
     schedule_dispatch,
 )
 from dace.libraries.standard.environments.cub import BlockCollectives, DetectScratch
+from dace.libraries.standard.helper import free_parameters
 from dace.libraries.standard.pure_components import chain, counted_loop, operand_array, tasklet_state
 from dace.memlet import Memlet
 from dace.optionals import required
@@ -101,8 +104,22 @@ def parenthesized(cpp: str) -> str:
     return cpp if cpp.startswith("(") else f"({cpp})"
 
 
+def search_index(node: "FindFirst", state: dace.SDFGState, sdfg: dace.SDFG) -> str:
+    """The name an expansion counts with: :data:`INDEX_NAME`, or another one where the bounds or the layout of an
+    operand name a symbol like it. In the predicate the name is always the index."""
+    operands = [sdfg.arrays[required(e.data.data)] for e in state.in_edges(node) if e.dst_conn is not None]
+    bounds = [symbolic.pystr_to_symbolic(bound) for bound in (node.begin, node.end)]
+    return free_parameters([INDEX_NAME], [*operands, *bounds])[0]
+
+
+def indexed_predicate(node: "FindFirst", index: str) -> ast.Expression:
+    """``node.predicate`` over ``index``."""
+    return ASTFindReplace({INDEX_NAME: index}).visit(ast.parse(node.predicate, mode="eval"))
+
+
 def cpp_predicate(node: "FindFirst", state: dace.SDFGState, sdfg: dace.SDFG) -> str:
-    """``node.predicate`` in C++, parenthesized, each array subscript one offset by the array's strides.
+    """``node.predicate`` in C++ over :func:`search_index`, parenthesized, each array subscript one offset by the
+    array's strides.
 
     The pointer arrives on a connector and the subscript is generated here, inside the library
     expansion, which is the one place a hand-written index belongs."""
@@ -111,20 +128,20 @@ def cpp_predicate(node: "FindFirst", state: dace.SDFGState, sdfg: dace.SDFG) -> 
         for edge in state.in_edges(node)
         if edge.dst_conn is not None and not isinstance(sdfg.arrays[required(edge.data.data)], dace.data.Scalar)
     }
-    tree = Linearize(strides).visit(ast.parse(node.predicate, mode="eval"))
+    tree = Linearize(strides).visit(indexed_predicate(node, search_index(node, state, sdfg)))
     return parenthesized(pyexpr2cpp(ast.unparse(tree)))
 
 
 def find_first_code(node: "FindFirst", state: dace.SDFGState, sdfg: dace.SDFG, parallel: bool) -> str:
     """The expansion body: one :cpp:func:`dace::find_first_index` call over the predicate, which becomes
-    the body of a ``[&]`` lambda taking :data:`INDEX_NAME` and reads its arrays through the node's own
+    the body of a ``[&]`` lambda taking :func:`search_index` and reads its arrays through the node's own
     in-connectors."""
 
     begin, end = sym2cpp(node.begin), sym2cpp(node.end)
     par = "true" if parallel else "false"
     return (
         f"{OUTPUT_CONNECTOR_NAME} = dace::find_first_index(({begin}), ({end}), "
-        f"[&](long long {INDEX_NAME}) -> bool {{ return {cpp_predicate(node, state, sdfg)}; }}, {par});"
+        f"[&](long long {search_index(node, state, sdfg)}) -> bool {{ return {cpp_predicate(node, state, sdfg)}; }}, {par});"
     )
 
 
@@ -250,8 +267,9 @@ class ExpandFindFirstPure(ExpandTransformation):
                 scalars[edge.dst_conn] = Memlet(f"{edge.dst_conn}[0]")
             else:
                 nsdfg.add_array(edge.dst_conn, desc.shape, desc.dtype, strides=desc.strides, storage=desc.storage)
+        index = search_index(node, parent_state, parent_sdfg)
         elements = ElementReads(set(nsdfg.arrays) - set(scalars))
-        predicate = ast.unparse(elements.visit(ast.parse(node.predicate, mode="eval")))
+        predicate = ast.unparse(elements.visit(indexed_predicate(node, index)))
         out_edge = next(e for e in parent_state.out_edges(node) if e.src_conn == OUTPUT_CONNECTOR_NAME)
         operand_array(nsdfg, OUTPUT_CONNECTOR_NAME, out_edge, parent_sdfg)
         nsdfg.add_scalar("__ff_hit", dace.bool_, transient=True)
@@ -261,10 +279,10 @@ class ExpandFindFirstPure(ExpandTransformation):
         reads = {**scalars, **elements.memlets}
         test = tasklet_state(nsdfg, "test", f"hit = {predicate}", reads, {"hit": Memlet("__ff_hit[0]")})
         found = ControlFlowRegion("found")
-        chain(found, [tasklet_state(nsdfg, "hit", f"o = {INDEX_NAME}", {}, answer), BreakBlock("stop")])
+        chain(found, [tasklet_state(nsdfg, "hit", f"o = {index}", {}, answer), BreakBlock("stop")])
         branch = ConditionalBlock("on_hit")
         branch.add_branch("__ff_hit", found)
-        loop = counted_loop("search", INDEX_NAME, symbolic.symstr(node.begin, cpp_mode=False), end)
+        loop = counted_loop("search", index, symbolic.symstr(node.begin, cpp_mode=False), end)
         chain(loop, [test, branch])
         chain(nsdfg, [none, loop])
         return nsdfg
@@ -343,7 +361,7 @@ class ExpandFindFirstCUDA(ExpandTransformation):
         sdfg.append_global_code(
             f"struct __ff_pred_{idstr} {{\n"
             f"{members}\n"
-            f"    __device__ __forceinline__ bool operator()(long long {INDEX_NAME}) const "
+            f"    __device__ __forceinline__ bool operator()(long long {search_index(node, state, sdfg)}) const "
             f"{{ return {cpp_predicate(node, state, sdfg)}; }}\n"
             f"}};\n"
             f"{prototype}\n"
@@ -388,6 +406,7 @@ class ExpandFindFirstCUDABlock(ExpandTransformation):
         if not ExpandFindFirstCUDABlock.environments:
             ExpandFindFirstCUDABlock.environments = [BlockCollectives]
         node.validate(sdfg, state)
+        index = search_index(node, state, sdfg)
         lanes = BLOCK_COLLECTIVE_THREADS
         begin, end = sym2cpp(node.begin), sym2cpp(node.end)
         idstr = global_code_id(sdfg, state, node)
@@ -398,10 +417,10 @@ class ExpandFindFirstCUDABlock(ExpandTransformation):
         code = (
             bindings + f"long long __ff_hit = ({end});\n"
             f"for (long long __ff_base = ({begin}); __ff_base < ({end}); __ff_base += {lanes}) {{\n"
-            f"    const long long {INDEX_NAME} = __ff_base + threadIdx.x;\n"
-            f"    const int __ff_found = {INDEX_NAME} < ({end}) && {cpp_predicate(node, state, sdfg)};\n"
+            f"    const long long {index} = __ff_base + threadIdx.x;\n"
+            f"    const int __ff_found = {index} < ({end}) && {cpp_predicate(node, state, sdfg)};\n"
             f"    if (__syncthreads_or(__ff_found)) {{\n"
-            f"        __ff_hit = __ff_found ? {INDEX_NAME} : ({end});\n"
+            f"        __ff_hit = __ff_found ? {index} : ({end});\n"
             f"        break;\n"
             f"    }}\n"
             f"}}\n"

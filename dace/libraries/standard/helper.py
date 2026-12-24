@@ -194,13 +194,36 @@ def collapse_to_elements(
 
 
 def free_parameters(
-    names: Iterable[str], used: Iterable[dace.data.Data | dace.subsets.Subset | nodes.LibraryNode]
+    names: Iterable[str],
+    used: Iterable[dace.data.Data | dace.subsets.Subset | nodes.LibraryNode | dace.symbolic.SymbolicType],
 ) -> list[str]:
-    """``names`` as the map parameters of an expansion, each changed if a descriptor, a subset or a property of the node
-    in ``used`` names it. Those are read outside of the expansion's map, and a map around the node may define a
+    """``names`` as the map parameters of an expansion, each changed if a descriptor, a subset, an expression or a
+    property of the node in ``used`` names it. Those are read outside of the expansion's map, and a map around the node may define a
     parameter of the same name: ``dst[__i0:__i0 + 8]`` in a map over ``__i0``."""
     taken = {str(symbol) for scope in used for symbol in scope.free_symbols}
     return [find_new_name(name, taken) for name in names]
+
+
+def adopt_descriptors(program: dace.SDFG, descriptors: dict[str, dace.data.Data]) -> None:
+    """Give the arguments of ``program``, the parsed ``dace.program`` of an expansion, the ``descriptors`` of the
+    operands. The maps, loops and symbols of the program are renamed first where a descriptor names one: the frontend
+    keeps them apart from the extents it reads, but it has not seen these strides."""
+    from dace.sdfg.sdfg import interstate_bound_names
+    from dace.transformation.passes.unique_names import rename_scope_params  # Avoid import loop
+
+    outside = {str(symbol) for desc in descriptors.values() for symbol in desc.free_symbols}
+    for graph in program.all_sdfgs_recursive():
+        loops = {r.loop_variable for r in graph.all_control_flow_regions() if isinstance(r, LoopRegion)}
+        taken = outside | graph.symbols.keys() | graph.arrays.keys() | loops
+        # A name the nested SDFG is handed is the parent's, renamed there
+        handed = graph.parent_nsdfg_node.symbol_mapping.keys() if graph.parent_nsdfg_node is not None else set()
+        own = sorted((outside & (loops | interstate_bound_names(graph))) - handed)
+        graph.replace_dict({name: find_new_name(name, taken) for name in own})
+        for state in graph.states():
+            rename_scope_params(state, set(outside))
+    for name, desc in descriptors.items():
+        program.remove_data(name, validate=False)
+        program.add_datadesc(name, desc)
 
 
 def element_map(

@@ -183,8 +183,47 @@ def test_a_scalar_load_fuses_only_when_the_chain_never_writes_its_source(source:
     assert np.allclose(out, 2.0 * a + (a[3] if source == "a" else 2.0 * a[3]))
 
 
+# Reproducer: the two sweeps of a vertical solve ran as two maps over the columns, with every column of the coefficients
+# in memory between them (vadv, 1.6x the time of 1.1.10 on 64 cores)
+def test_two_column_sweeps_in_one_state_keep_one_column_of_coefficients():
+    rows, columns, levels = (dace.symbol(s, dtype=dace.int64, positive=True) for s in "IJK")
+
+    @dace.program
+    def column_sweeps(a: dace.float64[rows, columns, levels], x: dace.float64[rows, columns, levels]):
+        c = np.empty_like(a)
+        c[:, :, 0] = a[:, :, 0]
+        for k in range(1, levels):
+            c[:, :, k] = a[:, :, k] / (2.0 + c[:, :, k - 1])
+        x[:, :, levels - 1] = c[:, :, levels - 1]
+        for k in range(levels - 2, -1, -1):
+            x[:, :, k] = c[:, :, k] - 0.5 * x[:, :, k + 1]
+
+    sdfg = column_sweeps.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    finalize_for_target(sdfg, "cpu", validate=True)
+    planes = {
+        name
+        for name, desc in sdfg.arrays.items()
+        if desc.transient and {"I", "J"} & {str(s) for size in desc.shape for s in symbolic.symlist(size)}
+    }
+    assert not planes, planes
+    top = [n for state in sdfg.states() for n in state.scope_children()[None] if isinstance(n, nodes.MapEntry)]
+    assert [(len(n.map.params), n.map.collapse) for n in top] == [(2, 2)], [str(n.map) for n in top]
+
+    a, x = np.random.default_rng(3).random((5, 4, 9)), np.zeros((5, 4, 9))
+    c, expected = a.copy(), np.zeros_like(a)
+    for k in range(1, 9):
+        c[:, :, k] = a[:, :, k] / (2.0 + c[:, :, k - 1])
+    expected[:, :, 8] = c[:, :, 8]
+    for k in range(7, -1, -1):
+        expected[:, :, k] = c[:, :, k] - 0.5 * expected[:, :, k + 1]
+    sdfg(a=a, x=x, I=5, J=4, K=9)
+    np.testing.assert_allclose(x, expected, rtol=1e-12)
+
+
 if __name__ == "__main__":
     test_guarded_per_particle_maps_fuse_into_one_map()
     test_an_ordering_edge_between_access_nodes_is_no_copy_and_the_chain_fuses()
     test_a_scalar_load_fuses_only_when_the_chain_never_writes_its_source("a", 1)
     test_a_scalar_load_fuses_only_when_the_chain_never_writes_its_source("t", None)
+    test_two_column_sweeps_in_one_state_keep_one_column_of_coefficients()
