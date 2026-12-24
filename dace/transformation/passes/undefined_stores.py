@@ -37,6 +37,19 @@ def remove_if_only_ordering(state: SDFGState, node: nodes.Node) -> None:
                 remove_if_only_ordering(state, later)
 
 
+def drop_undefined_store(state: SDFGState, tasklet: nodes.Tasklet) -> None:
+    """Remove the ``tasklet`` that stores undefined contents. What ran ahead of it still runs ahead of what uses the
+    array."""
+    written = [edge.dst for edge in data_out_edges(state, tasklet)]
+    for edge in state.in_edges(tasklet):
+        for node in written:
+            state.add_nedge(edge.src, node, Memlet())
+    drop_writer(state, tasklet)
+    for node in written:
+        if node in state.nodes():
+            remove_if_only_ordering(state, node)
+
+
 @transformation.explicit_cf_compatible
 class DropUndefinedStores(ppl.Pass):
     """Remove the tasklets that store undefined contents, keeping the order they gave."""
@@ -58,14 +71,6 @@ class DropUndefinedStores(ppl.Pass):
         for sd in sdfg.all_sdfgs_recursive():
             for state in sd.states():
                 for tasklet in [node for node in state.nodes() if stores_undefined(state, node)]:
-                    written = [edge.dst for edge in data_out_edges(state, tasklet)]
-                    # What ran ahead of the store still runs ahead of what uses the array
-                    for edge in state.in_edges(tasklet):
-                        for node in written:
-                            state.add_nedge(edge.src, node, Memlet())
-                    drop_writer(state, tasklet)
-                    for node in written:
-                        if node in state.nodes():
-                            remove_if_only_ordering(state, node)
+                    drop_undefined_store(state, tasklet)
                     dropped += 1
         return dropped or None

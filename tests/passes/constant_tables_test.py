@@ -546,6 +546,32 @@ def test_a_face_scatter_through_a_corner_table_is_one_element_map():
     assert np.allclose(pf, want)
 
 
+# Reproducer: lulesh kept its six corner tables as arrays, and each corner update became a scatter
+@dace.program
+def corners_in_a_time_loop(area: dace.float64[NE], pf: dace.float64[NE, 8], steps: dace.int64):
+    for step in range(steps):
+        corners = np.empty((4,), dtype=np.int64)
+        corners[0] = 0
+        corners[1] = 4
+        corners[2] = 5
+        corners[3] = 1
+        for i in range(4):
+            pf[:, corners[i]] = pf[:, corners[i]] + area
+
+
+def test_a_table_created_empty_in_a_loop_body_becomes_a_constant():
+    sdfg = corners_in_a_time_loop.to_sdfg(simplify=True)
+    ConstantTables().apply_pass(sdfg, {})
+    assert not any(node.data == "corners" for state in sdfg.states() for node in state.data_nodes())
+    assert table_reads(sdfg, "corners") == 0
+    sdfg.validate()
+    area, pf = np.random.default_rng(0).random(6), np.zeros((6, 8))
+    sdfg(area=area, pf=pf, steps=3, NE=6)
+    expected = np.zeros((6, 8))
+    expected[:, [0, 4, 5, 1]] = 3 * area[:, None]
+    assert np.allclose(pf, expected)
+
+
 def test_an_affine_table_reads_as_its_index_and_the_loop_stays_rolled():
     """cp2k's ``np.arange`` tables: ``lanes[j] = 2 * j + 1`` reads as that line, so a loop of 12 trips, past the unroll
     limit, keeps its form and reads ``x[e, 2 * j + 1]``."""
