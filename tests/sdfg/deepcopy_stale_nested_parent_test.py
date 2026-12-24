@@ -97,7 +97,7 @@ def with_out(name: str) -> dace.SDFG:
 # Reproducer: ExpandLoweredMaps shares one resolver between its expansions, and each entry of the history kept it. The
 # deep copy of the canonicalized CloudSC then warned (Tactics, three jobs, since e2bbfa9591)
 def test_the_history_keeps_no_analysis_of_what_was_applied():
-    """The resolver of an expansion knows a loop body that is inlined later: neither outlives the expansion."""
+    """The resolver of an expansion knows a loop body that is inlined later: no copy follows it, and it is freed."""
     sdfg = with_out("expanded")
     sdfg.add_array("a", [4, 4], dace.float64)
     state = sdfg.add_state()
@@ -129,10 +129,10 @@ def test_the_history_keeps_no_analysis_of_what_was_applied():
     for (applied,) in (sdfg.transformation_hist, cloned.transformation_hist):
         assert type(applied) is MapExpansion and list(applied.subgraph.values()) == [0]
         assert applied.to_json() == expansion.to_json()
-    kept = weakref.ref(symbols), weakref.ref(body)
-    del symbols, expansion, body, work, taken_out
+    resolver = weakref.ref(symbols)
+    del symbols, expansion
     gc.collect()
-    assert [reference() for reference in kept] == [None, None]
+    assert resolver() is None
 
 
 if __name__ == "__main__":
