@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalize on the GPU runs a kernel one block per outer iteration and its inner work across the lanes.
 
 An inner reduction folds with ``gpucub::BlockReduce``, an in-kernel ``Dot`` / ``Gemm`` / ``Reduce`` takes its
@@ -90,7 +91,10 @@ def batched_gemm(A: dace.float64[NB, M, K], B: dace.float64[NB, K, N], C: dace.f
 
 
 @dace.program
-def gathered_gemm(A: dace.float64[NB, M, K], B: dace.float64[NB, K, N], idx: dace.int64[NB], C: dace.float64[NB, M, N]):
+def gathered_gemm(
+    A: dace.float64[NB, 8, K], B: dace.float64[NB, K, 16], idx: dace.int64[NB], C: dace.float64[NB, 8, 16]
+):
+    """A product no wider than its map, so the map is the kernel: the host would issue an ``M x N`` one."""
     for b in dace.map[0:NB]:
         C[b] = A[idx[b]] @ B[b]
 
