@@ -2072,8 +2072,10 @@ class LibraryNode(CodeNode):
         transformation.setup_match(sdfg, cfg_id, state_id, subgraph, 0)
         if not transformation.can_be_applied(actual_state, 0, sdfg):
             raise RuntimeError("Library node expansion applicability check failed.")
-        sdfg.append_transformation(transformation)
+        entry = sdfg.append_transformation(transformation)
         transformation.apply(actual_state, sdfg, **expansion_kwargs)
+        if entry is not None:
+            entry.record(transformation)
         return target_implementation
 
     @classmethod

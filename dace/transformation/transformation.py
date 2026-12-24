@@ -110,6 +110,13 @@ class TransformationBase(ppl.Pass):
     def should_reapply(self, _: ppl.Modifies) -> bool:
         return True
 
+    def record(self, applied: "TransformationBase") -> None:
+        """Makes this history entry state ``applied``, of its class: its properties and its match, which is what a saved
+        history holds. Whatever else ``applied`` has (the SDFG, analyses its checks share) refers to graph objects,
+        some of which leave the graph later, and would live as long as the history."""
+        names = [prop.private_name for prop in type(applied).__properties__.values()]
+        self.__dict__.update({name: applied.__dict__[name] for name in names if name in applied.__dict__})
+
 
 @make_properties
 class PatternTransformation(TransformationBase):
@@ -270,6 +277,11 @@ class PatternTransformation(TransformationBase):
     def subgraph(self):
         return self._subgraph_user
 
+    def record(self, applied: "PatternTransformation") -> None:
+        super().record(applied)
+        self._subgraph_user = copy.copy(applied._subgraph_user)
+        self._sdfg = self._pipeline_results = None
+
     def apply_pattern(self, append: bool = True, annotate: bool = True) -> Any | None:
         """
         Applies this transformation on the given SDFG, using the transformation instance to find the right control flow
@@ -279,12 +291,13 @@ class PatternTransformation(TransformationBase):
         :param annotate: If True, applies memlet propagation as necessary.
         :return: A transformation-defined return value, which could be used to pass analysis data out, or nothing.
         """
-        if append:
-            self._sdfg.append_transformation(self)
+        entry = self._sdfg.append_transformation(self) if append else None
         tcfg = self._sdfg.cfg_list[self.cfg_id]
         tsdfg = tcfg.sdfg if not isinstance(tcfg, SDFG) else tcfg
         tgraph = tcfg.node(self.state_id) if self.state_id >= 0 else tcfg
         retval = self.apply(tgraph, tsdfg)
+        if entry is not None:
+            entry.record(self)  # ``apply`` may settle a property (the array ``InLocalStorage`` picks)
         if annotate and not self.annotates_memlets():
             propagation.propagate_memlets_sdfg(tsdfg)
         return retval
