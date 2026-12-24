@@ -406,6 +406,31 @@ def test_a_kernel_whose_scalar_another_kernel_reads_unwritten_stays_scalar():
     assert report and all("shares a temporary" in line for line in report.values()), report
 
 
+@dace.program
+def spread(data: dace.float64[NPROMA_EVEN], width: dace.float64[NPROMA_EVEN]):
+    value = np.sqrt(data)
+    value[value <= 0.5] = 1.0
+    width[:] = 2.0 * value
+
+
+# Reproducer: the kernel took a private copy of ``value`` for its root, and the guarded store kept what the array held
+# before (polybench correlation, every element wrong)
+@pytest.mark.gpu
+def test_a_kernel_with_a_guarded_store_computes_what_numpy_does():
+    import cupy  # Only present on GPU runners.
+
+    sdfg = offloaded(spread, "auto_specialize_spread_run")
+    finalize_for_target(sdfg, "gpu")
+    data = np.linspace(0.0, 2.0, NPROMA_EVEN)
+    root = np.sqrt(data)
+    expected = 2.0 * np.where(root <= 0.5, 1.0, root)
+    actual = cupy.zeros(NPROMA_EVEN)
+
+    sdfg(data=cupy.asarray(data), width=actual)
+
+    np.testing.assert_allclose(cupy.asnumpy(actual), expected, rtol=1e-14)
+
+
 def test_a_branch_every_lane_takes_alike_stays_a_branch():
     """Both arms of WarpX's push type were computed for every element, which took twice the time of the scalar form."""
     sdfg = offloaded(push, "auto_specialize_push")
@@ -462,6 +487,7 @@ if __name__ == "__main__":
     test_a_kernel_no_tile_is_built_for_stays_scalar_with_a_warning()
     test_two_kernels_sharing_the_name_of_a_per_element_scalar_both_vectorize()
     test_a_kernel_whose_scalar_another_kernel_reads_unwritten_stays_scalar()
+    test_a_kernel_with_a_guarded_store_computes_what_numpy_does()
     test_finalize_vectorizes_by_default_and_the_switch_turns_it_off()
     test_a_masked_store_stays_ordered_after_the_copy_of_its_destination()
     for t in (dace.float64, dace.float32, dace.float16):
