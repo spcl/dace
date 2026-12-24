@@ -32,7 +32,7 @@ from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_peeling import LoopPeeling
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
-from dace.transformation.interstate.loop_unroll import LoopUnroll
+from dace.transformation.interstate.loop_unroll import LoopUnroll, per_iteration_sizes
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
 from dace.transformation.passes import lift_trivial_if
 from dace.transformation.passes.analysis import loop_analysis, scopes
@@ -753,6 +753,10 @@ class LoopPeelingPass(ppl.Pass):
         """Planned ``(init, condition, singleton)`` segments of the split at ``x``, or ``[]`` if refused."""
         # A break leaves only its own segment, and every segment after it would still run.
         if any(isinstance(block, BreakBlock) for block in loop_analysis.loop_jumps(loop)):
+            return []
+        # The segments would share a container each of them sizes anew
+        sized = per_iteration_sizes(loop, sdfg)
+        if sized is None or sized[0]:
             return []
         stride = loop_analysis.get_loop_stride(loop)
         start = loop_analysis.get_init_assignment(loop)
