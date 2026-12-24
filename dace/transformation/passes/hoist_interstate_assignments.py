@@ -9,8 +9,10 @@ interstate assignments up, one block or one nesting level at a time, until none 
 - Out of a loop body or a conditional branch: ``x = rhs`` on the edge after the body's or branch's first block moves
   onto the edges into the loop or conditional, through a new state when there is none or when such an edge assigns
   what ``rhs`` reads. ``rhs`` must read nothing the loop or conditional changes. The body or branch may not run, so
-  ``x`` must have no other definition and no reader outside the body or branch, and every array element ``rhs`` reads
-  must be provably in bounds.
+  ``x`` must have no other definition and no reader outside the body or branch, every array element ``rhs`` reads
+  must be provably in bounds, and every transient ``rhs`` reads must be written on every path to the loop or
+  conditional. A transient written only under the guard the assignment sits in is unset where the guard fails, and a
+  read there counts as one of an earlier iteration's value, which keeps an enclosing loop sequential.
 
 In single-assignment form (``SymbolSSA``), this gathers the bounds a sequence of loops or maps reads at the head of the
 sequence, so no state with only assignments stands between them.
@@ -20,6 +22,7 @@ import ast
 from collections import defaultdict
 from typing import Any
 
+import networkx as nx
 import sympy
 from ordered_set import OrderedSet
 
@@ -264,6 +267,38 @@ def is_empty_tail(region: cf.ControlFlowRegion, block: cf.ControlFlowBlock) -> b
     return True
 
 
+def writes(block: cf.ControlFlowBlock, name: str) -> bool:
+    """Whether running ``block`` writes ``name``; a loop counts as its body."""
+    if isinstance(block, SDFGState):
+        return name in block.read_and_write_sets()[1]
+    if isinstance(block, cf.ConditionalBlock):
+        return block.branches[-1][0] is None and all(writes(region, name) for _, region in block.branches)
+    exits = [b for b in block.nodes() if block.out_degree(b) == 0]
+    return bool(exits) and all(written_up_to(block, b, name) for b in exits)
+
+
+def written_up_to(region: cf.ControlFlowRegion, block: cf.ControlFlowBlock, name: str) -> bool:
+    """Whether a block of ``region`` that every path to the end of ``block`` runs writes ``name``."""
+    dominator = nx.immediate_dominators(region.nx, region.start_block)
+    while not writes(block, name):
+        if block is region.start_block:
+            return False
+        block = dominator[block]
+    return True
+
+
+def written_before(block: cf.ControlFlowBlock, name: str) -> bool:
+    """Whether every path from the start of the SDFG to ``block`` writes ``name``."""
+    while not isinstance(block, SDFG):
+        region = block.parent_graph
+        if not isinstance(region, cf.ConditionalBlock) and block is not region.start_block:
+            dominator = nx.immediate_dominators(region.nx, region.start_block)
+            if written_up_to(region, dominator[block], name):
+                return True
+        block = region
+    return False
+
+
 def within(block: cf.ControlFlowBlock, region: cf.ControlFlowBlock) -> bool:
     while block is not None and block is not region:
         block = block.parent_graph
@@ -342,14 +377,22 @@ class Hoister:
             # onto an initializer; hoisting it only inserts a barrier between earlier states.
             if name in sees or name in rhs_reads or rhs_reads & changes:
                 continue
-            if leaving is not None and not (
-                name in self.single
-                and not self.read_outside(name, leaving)
-                and speculation_safe(str(rhs), leaving.sdfg)
-            ):
+            if leaving is not None and not self.may_run_unguarded(name, str(rhs), leaving):
                 continue
             names.append(name)
         return names
+
+    def may_run_unguarded(self, name: str, rhs: str, region: cf.ControlFlowRegion) -> bool:
+        """Whether ``name = rhs`` may run even where the loop body or branch ``region`` does not."""
+        if name not in self.single or self.read_outside(name, region) or not speculation_safe(rhs, region.sdfg):
+            return False
+        outer = region.parent_graph if isinstance(region.parent_graph, cf.ConditionalBlock) else region
+        arrays = region.sdfg.arrays
+        return all(
+            written_before(outer, read)
+            for read in analysis.names_read_by_text(rhs)
+            if read in arrays and arrays[read].transient
+        )
 
     def land(
         self, region: cf.ControlFlowRegion, block: cf.ControlFlowBlock, after: InterstateEdge, names: list[str]
@@ -382,7 +425,7 @@ class Hoister:
         parent = outer.parent_graph
         if not parent.in_edges(outer) and parent.start_block is not outer:
             return False
-        if not (name in self.single and not self.read_outside(name, region) and speculation_safe(rhs, region.sdfg)):
+        if not self.may_run_unguarded(name, rhs, region):
             return False
         reads = self.effects(region)[0] | OrderedSet(outer.used_symbols(all_symbols=True, with_contents=False))
         if name in reads:
