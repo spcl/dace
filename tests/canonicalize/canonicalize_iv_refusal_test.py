@@ -53,8 +53,8 @@ def canonicalize_recording_ivs(name, monkeypatch):
 
     def recording(entry_point, base):
 
-        def wrapper(parent, loop, sdfg, sdfg_free_symbols):
-            out = base(parent, loop, sdfg, sdfg_free_symbols)
+        def wrapper(*args):
+            out = base(*args)
             if out:
                 fired.append(entry_point)
             return out

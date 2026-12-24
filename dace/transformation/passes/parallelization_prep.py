@@ -48,7 +48,7 @@ from dace.transformation.passes.unique_loop_iterators import freshen_copied_loop
 
 #: Trip-count threshold below which a constant-trip loop is unrolled.
 DEFAULT_UNROLL_LIMIT = 10
-DEFAULT_UNROLL_TASKLET_BUDGET = 200
+UNROLL_TASKLET_BUDGET = 200
 #: Maximum number of iterations peeled (per side) when searching for a peel that unblocks parallelization.
 DEFAULT_PEEL_LIMIT = 8
 #: Modulo spellings the peel rewrite folds; ``CMod`` only over a nonnegative band.
@@ -260,7 +260,7 @@ def loop_body_census(loop: LoopRegion) -> tuple[int, bool]:
 class ShortLoopUnroll(ppl.Pass):
     """Unroll constant-trip loops bottom-up, fusing touched regions after each level.
 
-    Loops over more than ``unroll_tasklet_budget`` tasklets (map bodies included) stay rolled, as do
+    Loops over more than ``UNROLL_TASKLET_BUDGET`` tasklets (map bodies included) stay rolled, as do
     parallel loops over maps; total tasklet growth from unrolling is bounded by the program's initial count.
     """
 
@@ -272,17 +272,8 @@ class ShortLoopUnroll(ppl.Pass):
         desc="Fully unroll constant-trip loops with at most this many iterations (0 disables).",
     )
 
-    unroll_tasklet_budget = properties.Property(
-        dtype=int,
-        default=DEFAULT_UNROLL_TASKLET_BUDGET,
-        desc="Leave a loop rolled when its body, map bodies included, holds more than this many tasklets.",
-    )
-
-    def __init__(
-        self, unroll_limit: int = DEFAULT_UNROLL_LIMIT, unroll_tasklet_budget: int = DEFAULT_UNROLL_TASKLET_BUDGET
-    ):
+    def __init__(self, unroll_limit: int = DEFAULT_UNROLL_LIMIT):
         self.unroll_limit = unroll_limit
-        self.unroll_tasklet_budget = unroll_tasklet_budget
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -301,7 +292,7 @@ class ShortLoopUnroll(ppl.Pass):
         if trip is None or trip > self.unroll_limit:
             return False
         tasklets, holds_map = loop_body_census(loop)
-        if tasklets > self.unroll_tasklet_budget:
+        if tasklets > UNROLL_TASKLET_BUDGET:
             return False  # a large body clones too much; leave for LoopToMap
         if holds_map and loop_parallelizes(loop):
             return False  # a parallel loop over maps is one map nest; unrolled, each copy is a launch
@@ -328,7 +319,7 @@ class ShortLoopUnroll(ppl.Pass):
         # Refused loops are re-judged next level because inner unrolling can remove a branchy guard.
         refused: set[LoopRegion] = set()
         allowance = max(
-            self.unroll_tasklet_budget,
+            UNROLL_TASKLET_BUDGET,
             sum(1 for node, parent in sdfg.all_nodes_recursive() if isinstance(node, nodes.Tasklet)),
         )
         while True:
@@ -400,7 +391,7 @@ class LoopPeelingPass(ppl.Pass):
     def depends_on(self):
         return set()
 
-    def _peel_one_loop(self, sdfg: SDFG, loop: LoopRegion, count: int, direction: str) -> bool:
+    def _peel_one_loop(self, loop: LoopRegion, count: int, direction: str) -> bool:
         """Peel ``count`` iterations from ``direction``; callers prune. ``verify=False`` allows symbolic bounds."""
         sides = self._peel_sides(loop, count, direction)
         did = False
@@ -430,13 +421,6 @@ class LoopPeelingPass(ppl.Pass):
         if trip is not None and trip <= count * len(sides):
             return []
         return sides
-
-    def _peel_loops(self, sdfg: SDFG, count: int, direction: str) -> int:
-        """Peel every peelable loop in ``sdfg`` and prune dead boundary guards."""
-        peeled = sum(int(self._peel_one_loop(sdfg, loop, count, direction)) for loop in all_loops(sdfg))
-        if peeled:
-            self._clean_peeled_remainder(sdfg)
-        return peeled
 
     def _equality_guard_values(self, loop: LoopRegion):
         """Loop-invariant values ``x`` compared to the loop variable by an equality guard."""
@@ -684,7 +668,6 @@ class LoopPeelingPass(ppl.Pass):
         middle_singleton: bool = True,
         clamp: frozenset[str] = frozenset(),
         reuse_loop: bool = False,
-        freshen: bool = True,
     ) -> list[LoopRegion]:
         """Split unit-stride ``loop`` at iteration ``x`` into cloned segments wired in sequence.
 
@@ -694,7 +677,7 @@ class LoopPeelingPass(ppl.Pass):
         Contract: segments regroup the same iterations only while ``start <= x <= end``. Callers must
         either clamp uncovered sides (:meth:`_split_sides_needing_clamp`) or guard the split with the
         membership relations (:meth:`_split_range_relations`). ``reuse_loop`` keeps the original loop
-        only for throwaway probes; ``freshen`` renames earlier segments' iterators.
+        only for throwaway probes. The iterators of the earlier segments are renamed.
         """
         import copy
 
@@ -743,8 +726,7 @@ class LoopPeelingPass(ppl.Pass):
         if not reuse_loop:
             parent.remove_node(loop)
         # Rename earlier segments' iterators; the last keeps names read after the loop.
-        if freshen:
-            freshen_copied_loops(sdfg, chain[:-1])
+        freshen_copied_loops(sdfg, chain[:-1])
         return chain
 
     def _split_plan(
@@ -905,9 +887,9 @@ class LoopPeelingPass(ppl.Pass):
         ]
         if len(ranges) <= to_beat:
             return 0
-        return sum(1 for init, condition in ranges if self._probe_segment(sdfg, loop, init, condition))
+        return sum(1 for init, condition in ranges if self._probe_segment(loop, init, condition))
 
-    def _probe_segment(self, sdfg: SDFG, loop: LoopRegion, init: str | None, condition: str | None) -> bool:
+    def _probe_segment(self, loop: LoopRegion, init: str | None, condition: str | None) -> bool:
         """Whether ``loop`` as this header's segment maps after split cleanup; single-iteration segments score False."""
         with self._as_segment(loop, init, condition) as clean:
             if loop_analysis.loop_provably_at_most_one_iteration(loop):
@@ -992,10 +974,10 @@ class LoopPeelingPass(ppl.Pass):
             prev = cur
         EmptyStateElimination().apply_pass(sdfg, {})
 
-    def _clean_peeled_remainder(self, sdfg: SDFG, collect: set | None = None):
-        """Prune dead boundary guards and fold modulo subsets made affine; collect relied-on relations."""
+    def _clean_peeled_remainder(self, sdfg: SDFG):
+        """Prune dead boundary guards and fold modulo subsets made affine."""
         self._prune_dead_loop_branches(sdfg)
-        self._rewrite_modulo_over_range(sdfg, collect)
+        self._rewrite_modulo_over_range(sdfg)
 
     @staticmethod
     def _provably_nonneg(x) -> bool:
@@ -1272,7 +1254,7 @@ class LoopPeelingPass(ppl.Pass):
                     points.append(x)
         return points
 
-    def _best_modulo_peel_for(self, loop: LoopRegion, sdfg: SDFG):
+    def _best_modulo_peel_for(self, loop: LoopRegion):
         """Smallest ``(count, direction, relations, needs_fallback)`` peel that makes all body modulos affine, or ``None``.
 
         Runs even when the loop already maps only for a truncating modulo whose argument may be negative: peeling
@@ -1341,7 +1323,7 @@ class LoopPeelingPass(ppl.Pass):
                 return False
         return True
 
-    def _best_modulo_split_for(self, loop: LoopRegion, sdfg: SDFG):
+    def _best_modulo_split_for(self, loop: LoopRegion):
         """``(x, condition_relations)`` for a band-crossing split folding all wrapping modulos, or ``None``."""
         if not self.needs_modulo_rewrite(loop):
             return None
@@ -1443,11 +1425,11 @@ class ModuloBandSplit(LoopPeelingPass):
         rewritten: list[LoopRegion] = []
         loops = _Surviving(sdfg)
         for loop in loops:
-            best = self._best_modulo_peel_for(loop, sdfg)
+            best = self._best_modulo_peel_for(loop)
             if best is not None:
                 count, direction, relations, needs_fallback = best
                 conditional = self._specialize_modulo_rewrite(
-                    sdfg, loop, lambda target: self._peel_one_loop(sdfg, target, count, direction), relations
+                    sdfg, loop, lambda target: self._peel_one_loop(target, count, direction), relations
                 )
                 if conditional is not None and not needs_fallback:
                     conditional.remove_branch(conditional.branches[-1][1])
@@ -1456,7 +1438,7 @@ class ModuloBandSplit(LoopPeelingPass):
         # Only fires when a wrap survived the peel (constant offsets are handled there).
         loops = _Surviving(sdfg)
         for loop in loops:
-            res = self._best_modulo_split_for(loop, sdfg)
+            res = self._best_modulo_split_for(loop)
             if res is not None:
                 x, relations = res
                 self._specialize_modulo_rewrite(

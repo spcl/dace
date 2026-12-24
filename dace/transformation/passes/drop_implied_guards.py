@@ -31,7 +31,7 @@ from dace.frontend import operations
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, is_written
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.condition_fusion import flatten_and
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
@@ -126,7 +126,7 @@ def assigned_symbols(sdfg: SDFG) -> list[str]:
 
 
 def writes(sdfg: SDFG, data: str) -> list[tuple[SDFGState, nodes.AccessNode]]:
-    return [(s, n) for s in sdfg.states() for n in s.data_nodes() if n.data == data and s.in_degree(n) > 0]
+    return [(s, n) for s in sdfg.states() for n in s.data_nodes() if n.data == data and is_written(s, n)]
 
 
 def implying_symbols(block: ConditionalBlock, branch: int, conjunct: sympy.Basic) -> list[str]:

@@ -20,13 +20,14 @@ from dace.sdfg import SDFGState
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.sdfg import InterstateEdge, memoize_facts
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, is_written
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import value_edges
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.loop_peeling import LoopPeeling
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.recurrence import split_linear_in_carry
 from dace.transformation.passes.loop_fission import linear_blocks
@@ -114,11 +115,11 @@ class ClosedFormSubstitution(ppl.Pass):
                 if (
                     _try_substitute(region, node, owner, owner_free_symbols)
                     or try_substitute_use_site_iv(region, node, owner, owner_free_symbols)
-                    or merge_split_increments(region, node, owner, owner_free_symbols)
-                    or merge_ssa_increments(region, node, owner, owner_free_symbols)
+                    or merge_split_increments(node, owner, owner_free_symbols)
+                    or merge_ssa_increments(node, owner, owner_free_symbols)
                     or _try_substitute_iedge_iv(region, node, owner, owner_free_symbols)
                     or _try_substitute_derived_symbol(region, node, owner, owner_free_symbols)
-                    or _hoist_branch_uniform_iv(region, node, owner, owner_free_symbols)
+                    or _hoist_branch_uniform_iv(node, owner, owner_free_symbols)
                     or sink_chained_iv_update(node, owner)
                 ):
                     count += 1
@@ -196,9 +197,7 @@ def move_update_to_bottom(
     loop.add_edge(order[-1], bottom, InterstateEdge(assignments={name: bumped}))
 
 
-def merge_ssa_increments(
-    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]
-) -> bool:
+def merge_ssa_increments(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]) -> bool:
     """Collapse a cycle of SSA-versioned increments into one counter update on the carried base name."""
     if not loop.loop_variable:
         return False
@@ -228,10 +227,7 @@ def merge_ssa_increments(
         return False
     predecessor: dict[str, tuple[str, sympy.Basic]] = {}
     for name, (position, edge, rhs) in single.items():
-        try:
-            expr = symbolic.pystr_to_symbolic(rhs)
-        except Exception:
-            continue
+        expr = parse_or_none.parse_or_none(rhs)
         if not isinstance(expr, sympy.Expr):
             continue
         matches = []
@@ -317,9 +313,7 @@ def merge_ssa_increments(
     return False
 
 
-def merge_split_increments(
-    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]
-) -> bool:
+def merge_split_increments(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]) -> bool:
     """Fold two bumps of one counter into the second; one writer per counter for edge-IV matching."""
     if not loop.loop_variable:
         return False
@@ -924,9 +918,7 @@ def hoist_increment(loop: LoopRegion, cb: ConditionalBlock, per: list[dict], sym
         loop.add_edge(cb, hoist, InterstateEdge(assignments={sym: new_rhs}))
 
 
-def _hoist_branch_uniform_iv(
-    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]
-) -> bool:
+def _hoist_branch_uniform_iv(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]) -> bool:
     """Hoist a branch-uniform increment onto one interstate edge."""
     for cb in [b for b in loop.nodes() if isinstance(b, ConditionalBlock)]:
         conds = [c for c, _ in cb.branches]
@@ -1011,10 +1003,10 @@ def _preloop_symbol_value(parent: ControlFlowRegion, loop: LoopRegion, sym_name:
         rhs = (e.data.assignments or {}).get(sym_name)
         if rhs is None:
             return None
-        try:
-            vals.add(symbolic.pystr_to_symbolic(rhs))
-        except Exception:
+        value = parse_or_none.parse_or_none(rhs)
+        if value is None:
             return None
+        vals.add(value)
     if len(vals) != 1:
         return None
     (val,) = vals
@@ -1033,9 +1025,8 @@ def derived_definition(
     ((sym, rhs),) = e.data.assignments.items()
     if sym == loop_var or (sym not in sdfg.symbols and sym not in sdfg_free_symbols):
         return None
-    try:
-        rhs_expr = symbolic.pystr_to_symbolic(rhs)
-    except Exception:
+    rhs_expr = parse_or_none.parse_or_none(rhs)
+    if rhs_expr is None:
         return None
     # Array-dependent values are data gathers and would put array reads in subsets.
     if symbolic.arrays(rhs):
@@ -1135,7 +1126,7 @@ def staged_iedge_rhs(rhs: str, src_state: SDFGState, sdfg: SDFG) -> symbolic.Sym
     desc = sdfg.arrays.get(rhs)
     if desc is None or not desc.transient or desc.total_size != 1 or not isinstance(src_state, SDFGState):
         return None
-    writes = [n for n in src_state.data_nodes() if n.data == rhs and src_state.in_degree(n) > 0]
+    writes = [n for n in src_state.data_nodes() if n.data == rhs and is_written(src_state, n)]
     if len(writes) != 1 or src_state.in_degree(writes[0]) != 1:
         return None
     in_edge = src_state.in_edges(writes[0])[0]
@@ -1153,11 +1144,7 @@ def staged_iedge_rhs(rhs: str, src_state: SDFGState, sdfg: SDFG) -> symbolic.Sym
     if astutils.rname(stmt.targets[0]) != in_edge.src_conn:
         return None
     value = _UnwrapTypecasts().visit(copy.deepcopy(stmt.value))
-    try:
-        return symbolic.pystr_to_symbolic(astutils.unparse(value))
-    except Exception:
-        # A body that is not an arithmetic expression (a call, a comparison) carries no value this can stand in for.
-        return None
+    return parse_or_none.parse_or_none(astutils.unparse(value))
 
 
 def iedge_iv(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]) -> tuple[Any, str, Any] | None:
@@ -1183,13 +1170,11 @@ def edge_step(
     lhs: str, rhs: str, edge: Any, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]
 ) -> Any | None:
     """Step of lhs := lhs + step with an admissible invariant step, else None."""
-    try:
-        staged = staged_iedge_rhs(rhs, edge.src, sdfg)
-        rhs_expr = symbolic.pystr_to_symbolic(rhs) if staged is None else staged
-        lhs_sym = symbolic.pystr_to_symbolic(lhs)
-        diff = symbolic.simplify(rhs_expr - as_expr(lhs_sym))
-    except Exception:
+    staged = staged_iedge_rhs(rhs, edge.src, sdfg)
+    rhs_expr = parse_or_none.parse_or_none(rhs) if staged is None else staged
+    if not isinstance(rhs_expr, sympy.Expr):
         return None  # a comparison or another non-arithmetic right-hand side
+    diff = symbolic.simplify(rhs_expr - as_expr(symbolic.pystr_to_symbolic(lhs)))
     names = {str(name) for name in as_basic(diff).free_symbols}
     if lhs in names:
         return None  # ``lhs := 2*lhs``: not an additive step
@@ -1830,7 +1815,7 @@ def try_substitute_rotation(parent: ControlFlowRegion, loop: LoopRegion, sdfg: S
         # leaves it unmodified.
         try:
             symbolic.evaluate(start + stride, sdfg.constants)
-        except Exception:
+        except TypeError:  # a symbolic start or stride
             return False
         with memoize_facts(sdfg, active=False):
             # ``LoopPeeling`` names the peeled iteration after the loop, so a second peel on the same loop

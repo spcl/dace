@@ -28,6 +28,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.canonicalize.split_local_transients import KEEP_LIFETIMES, rename_in_state
 from dace.transformation.passes.scalar_fission import AccessIndex, DefiniteWrites, MustDefinition
@@ -95,11 +96,8 @@ def readable(expr: sympy.Basic) -> str:
 
 def condition_text(condition: str) -> str:
     """``condition`` simplified for a reader (``not (a > 0)`` reads ``a <= 0``), or as given if it does not parse."""
-    try:
-        return readable(symbolic.pystr_to_symbolic(condition))
-    except Exception:  # pylint: disable=broad-exception-caught
-        # A comment must not fail the specialization that asked for it
-        return condition
+    parsed = parse_or_none.parse_or_none(condition)
+    return condition if parsed is None else readable(parsed)
 
 
 def label_arm(node, kind: str) -> None:
@@ -189,14 +187,12 @@ def fallback_effect(loop: LoopRegion, negated: str) -> tuple[str, str, str | Non
         ``a product`` or ``""``. ``element`` is set only for a reduction: an accumulation into one floating-point
         element that does not depend on the loop's counter.
     """
-    try:
-        facts = symbolic.pystr_to_symbolic(negated)
-        equalities = {
-            r.lhs: r.rhs for r in (facts.args if isinstance(facts, sympy.And) else (facts,)) if isinstance(r, sympy.Eq)
-        }
-    except Exception:  # pylint: disable=broad-exception-caught
-        # A comment must not fail the specialization that asked for it
+    facts = parse_or_none.parse_or_none(negated)
+    if facts is None:
         return "", "", None
+    equalities = {
+        r.lhs: r.rhs for r in (facts.args if isinstance(facts, sympy.And) else (facts,)) if isinstance(r, sympy.Eq)
+    }
     for state in loop.states():
         for node in state.nodes():
             if not isinstance(node, nodes.Tasklet):

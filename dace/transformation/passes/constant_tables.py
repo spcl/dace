@@ -514,8 +514,8 @@ class TableLoopUnroll(ShortLoopUnroll):
         return reads_table_at(loop, loop.sdfg, OrderedSet([loop.loop_variable])) and super().eligible(loop, sdfg, trips)
 
 
-def table_dims(state: SDFGState, entry: nodes.MapEntry, tables: OrderedSet[str], limit: int) -> list[int]:
-    """The dimensions of ``entry``'s map of at most ``limit`` constant trips at whose parameter a memlet in its scope
+def table_dims(state: SDFGState, entry: nodes.MapEntry, tables: OrderedSet[str]) -> list[int]:
+    """The dimensions of ``entry``'s map of at most :data:`DEFAULT_UNROLL_LIMIT` constant trips at whose parameter a memlet in its scope
     reads one of ``tables``."""
     read: OrderedSet[str] = OrderedSet()
     for edge in state.scope_subgraph(entry).edges():
@@ -529,12 +529,12 @@ def table_dims(state: SDFGState, entry: nodes.MapEntry, tables: OrderedSet[str],
             trips = int(symbolic.evaluate(size, state.sdfg.constants))
         except TypeError:
             continue  # not a constant extent
-        if 0 < trips <= limit:
+        if 0 < trips <= DEFAULT_UNROLL_LIMIT:
             dims.append(dim)
     return dims
 
 
-def unroll_table_maps(sdfg: SDFG, limit: int = DEFAULT_UNROLL_LIMIT) -> int:
+def unroll_table_maps(sdfg: SDFG) -> int:
     """Rule 3 of the module docstring: split off and unroll every top-level map dimension reading a lookup table.
     shortcut: top-level maps only (``MapUnroll``'s pattern); a map nested in another map stays rolled.
     :return: the number of maps unrolled."""
@@ -551,7 +551,7 @@ def unroll_table_maps(sdfg: SDFG, limit: int = DEFAULT_UNROLL_LIMIT) -> int:
                     (n, dims)
                     for n in state.nodes()
                     if isinstance(n, nodes.MapEntry) and scopes[n] is None and n not in refused
-                    for dims in [table_dims(state, n, tables, limit)]
+                    for dims in [table_dims(state, n, tables)]
                     if dims
                 ]
                 if not candidates:

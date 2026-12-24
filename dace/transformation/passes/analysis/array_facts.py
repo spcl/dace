@@ -49,6 +49,7 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.symbolic import DistinctGroup, FactKind, as_expr
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.analysis.analysis import covers_full_extent
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
@@ -1797,10 +1798,9 @@ def loop_bindings(loop: LoopRegion) -> tuple[dict[str, Any], Counter]:
     for edge in loop.all_interstate_edges():
         for name, value in edge.data.assignments.items():
             if assigned[name] == 1:
-                try:
-                    bindings[name] = symbolic.pystr_to_symbolic(value)
-                except Exception:
-                    continue
+                parsed = parse_or_none.parse_or_none(value)
+                if parsed is not None:
+                    bindings[name] = parsed
     return bindings, assigned
 
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalization expands ``np.roll`` (``CShift``) before fusion, so a stencil written with rolls is one map that
 reads its grid at shifted indices -- not one full-size copy of the grid per roll (laplacian_stencil_3d)."""
 
@@ -135,7 +136,7 @@ def test_rolls_and_wheres_are_maps_from_the_ingest_on():
     for prog in (rolled_stencil, cfl_clip):
         sdfg = prog.to_sdfg(simplify=True)
         assert any(isinstance(n, (CShift, MergeLibraryNode)) for n, _ in sdfg.all_nodes_recursive())
-        for _, unit in ingest("cpu"):
+        for _, unit in ingest():
             unit.apply_pass(sdfg, {})
         left = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, (CShift, MergeLibraryNode))]
         assert not left, f"{prog.name}: library nodes survived ingest: {left}"

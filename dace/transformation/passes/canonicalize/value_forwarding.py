@@ -92,7 +92,7 @@ def source_written_between(
     source: str, writer_state: SDFGState, accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]]
 ) -> bool:
     """Whether ``source`` is written in any other state of the writer's SDFG, whose :func:`accesses_of` are given."""
-    return any(state is not writer_state and state.in_degree(node) > 0 for state, node in accesses.get(source, ()))
+    return any(state is not writer_state and is_written(state, node) for state, node in accesses.get(source, ()))
 
 
 def nested_symbol_mapping_differs(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
@@ -116,7 +116,7 @@ def reachable_nodes(state: SDFGState, start: nodes.Node, forward: bool = True) -
 
 def writers(state: SDFGState, name: str) -> list[nodes.Node]:
     """The nodes through which ``state`` writes container ``name``: the access nodes it flows into."""
-    return [node for node in state.data_nodes() if node.data == name and state.in_degree(node) > 0]
+    return [node for node in state.data_nodes() if node.data == name and is_written(state, node)]
 
 
 def block_in(region: ControlFlowRegion, state: SDFGState) -> ControlFlowBlock | None:
@@ -488,7 +488,7 @@ def copy_ordered(state: SDFGState, found: CopyMap, roots: list[MultiConnectorEdg
         for root in roots
     ]
     for node in state.data_nodes():
-        if node.data != found.source.data or state.in_degree(node) == 0 or node in before:
+        if node.data != found.source.data or not is_written(state, node) or node in before:
             continue
         if not all(node in after for after in afters):
             return False
@@ -553,7 +553,7 @@ def restated_read(
 def copy_unchanged(sdfg: SDFG, found: CopyMap) -> bool:
     """Whether nothing in ``sdfg`` writes the source or rebinds a symbol of its index (single-writer check)."""
     if any(
-        node.data == found.source.data and state.in_degree(node) > 0
+        node.data == found.source.data and is_written(state, node)
         for state in sdfg.states()
         for node in state.data_nodes()
     ):
@@ -1155,7 +1155,7 @@ def reaching_writes(
                             )
             else:
                 writers = [
-                    (st, node) for st, held_nodes in by_state.items() for node in held_nodes if st.in_degree(node) > 0
+                    (st, node) for st, held_nodes in by_state.items() for node in held_nodes if is_written(st, node)
                 ]
                 if len(writers) != 1 or len(by_state[writers[0][0]]) != 1:
                     continue
@@ -1701,14 +1701,17 @@ def forward_copy(
             state.remove_edge(read)
             return True
         if src_nodes:
-            src_node = src_nodes[0]
             # The source node that stores into the copied node holds this value: a scalar written again later in
-            # the state has other nodes, which hold other values
+            # the state has other nodes, which hold other values. A copy through a map reads its own source node.
             stores = [edge.src for edge in state.in_edges(copy_node) if not edge.data.is_empty()]
-            for cand in src_nodes:
-                if read in list(state.out_edges(cand)) or cand in stores:
-                    src_node = cand
-                    break
+            through_map = copy_map(owner, state, copy_node)
+            if through_map is not None:
+                stores.append(through_map.source)
+            src_node = next((cand for cand in src_nodes if cand is copy_node or cand in stores), None)
+            if src_node is None:
+                # Filled in another state: any node of the unchanged source that does not follow the reader
+                later = reachable_nodes(state, read.dst)
+                src_node = next((cand for cand in src_nodes if cand not in later), None) or state.add_read(source.src)
             if copy_node is not src_node:
                 state.add_edge(src_node, None, read.dst, read.dst_conn, read.data)
                 state.remove_edge(read)

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """What the solver may assume in one loop's dependence queries: the symbol facts at the loop and the array facts of
 the containers a query reads.
 
@@ -15,6 +16,7 @@ from dace import symbolic
 from dace.optionals import required
 from dace.sdfg.state import LoopRegion
 from dace.symbolic_facts import RelationKind
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import array_facts, canon_stats, smt_dependence
 from dace.transformation.passes.analysis.smt_dependence import z3
 
@@ -53,10 +55,9 @@ def iteration_bindings(loop: LoopRegion) -> dict[str, Any]:
     for edge in loop.edges():
         for name, value in edge.data.assignments.items():
             if counts[name] == 1 and edge.data.is_unconditional():
-                try:
-                    bindings[name] = symbolic.pystr_to_symbolic(value)
-                except Exception:
-                    continue
+                parsed = parse_or_none.parse_or_none(value)
+                if parsed is not None:
+                    bindings[name] = parsed
     return bindings
 
 

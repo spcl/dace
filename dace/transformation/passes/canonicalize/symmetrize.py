@@ -42,10 +42,7 @@ from dace.transformation.transformation import explicit_cf_compatible
 
 def const_nonneg_int(value: object) -> int | None:
     """``value`` as a nonnegative Python ``int`` if constant, else ``None``."""
-    try:
-        s = symbolic.pystr_to_symbolic(str(value))
-    except Exception:
-        return None
+    s = symbolic.pystr_to_symbolic(str(value))
     return int(as_expr(s)) if s.is_Integer and int(as_expr(s)) >= 0 else None
 
 
@@ -110,12 +107,9 @@ class LiftSymmetrize(ppl.Pass):
         inner_init = loop_analysis.get_init_assignment(inner)
         if inner_init is None:
             return False
-        try:
-            offset = symbolic.simplify(
-                as_expr(symbolic.pystr_to_symbolic(inner_init)) - as_expr(symbolic.pystr_to_symbolic(outer_var))
-            )
-        except Exception:
-            return False
+        offset = symbolic.simplify(
+            as_expr(symbolic.pystr_to_symbolic(inner_init)) - as_expr(symbolic.pystr_to_symbolic(outer_var))
+        )
         col_offset = const_nonneg_int(offset)
         if col_offset is None:
             return False

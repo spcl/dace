@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loop-form parity corpus for the MAP-fusion hazard corpus in `map_fusion_hazard_test.py`.
 
 A pattern that is a genuine hazard between two Maps is equally a hazard between the two sequential
@@ -36,6 +37,8 @@ Each test runs the UNFUSED loop-form SDFG as its own oracle, then fuses and runs
 fuse is always acceptable; changing the numbers never is.
 """
 
+import unittest.mock
+
 import numpy as np
 import pytest
 
@@ -46,6 +49,7 @@ from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import dataflow as dftrans
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
+from dace.transformation.interstate import loop_fusion
 from dace.transformation.interstate.loop_fusion import LoopFusion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_fission import single_compute_state
@@ -105,15 +109,15 @@ def assert_loop_fusion_preserves_meaning(build, what: str) -> int:
 
 
 def force_fuse(sdfg: dace.SDFG, first: LoopRegion, second: LoopRegion) -> None:
-    """Apply `LoopFusion` to `(first, second)` with the DOALL-deference guard (`defer_doall`) off."""
+    """Apply `LoopFusion` to `(first, second)` as if neither loop were parallel on its own."""
     instance = LoopFusion()
     instance.setup_match(
         sdfg, sdfg.cfg_id, -1, {LoopFusion.first: sdfg.node_id(first), LoopFusion.second: sdfg.node_id(second)}, 0
     )
-    instance.defer_doall = False
-    assert instance.can_be_applied(sdfg, 0, sdfg), (
-        "expected the dependence logic alone (DOALL guard aside) to judge this pair fusable"
-    )
+    with unittest.mock.patch.object(loop_fusion, "loop_parallelizes", autospec=True, return_value=False):
+        assert instance.can_be_applied(sdfg, 0, sdfg), (
+            "expected the dependence logic alone (DOALL guard aside) to judge this pair fusable"
+        )
     instance.apply(sdfg, sdfg)
     sdfg.validate()
 
@@ -458,7 +462,7 @@ def test_reduction_independent_of_the_second_loop_is_refused_by_a_doall_guard():
     `MapFusionVertical` would handle the fusion instead, matching `_wcr_shape`'s own structure. The gap
     only bites a caller that runs `LoopFusion` out of that order.
 
-    The forced-fuse check (`defer_doall` off) confirms `_fusion_legal`'s claim: fusing is value-preserving
+    The forced-fuse check (neither loop taken as parallel) confirms `_fusion_legal`'s claim: fusing is value-preserving
     here, it is simply left undone by policy.
     """
     map_applied = _wcr_shape(reduction_is_consumed=False).apply_transformations_repeated(

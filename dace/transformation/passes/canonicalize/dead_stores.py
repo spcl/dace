@@ -35,6 +35,8 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
     SymbolResolver,
+    is_read,
+    is_written,
 )
 from dace.sdfg.tasklet_utils import copy_input_connector
 from dace.sdfg.utils import data_in_edges, data_out_edges
@@ -518,7 +520,7 @@ def narrows(state: SDFGState, entry: nodes.MapEntry, axis: int) -> bool:
     return fill_index(state, entry, axis) is not None or all(isinstance(n, FillLibraryNode) for n in writers)
 
 
-def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.AccessNode, left: Kept) -> None:
+def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, left: Kept) -> None:
     """Restrict the map writing ``zeroed`` to the ``left`` part of one axis, or drop the map when nothing is left."""
     axis, kept = left
     if axis == -1:
@@ -690,7 +692,7 @@ def recurrence_leaves(state: SDFGState, name: str, desc: data.Array) -> Kept | N
     block = loop.start_block
     while block is not None:
         if isinstance(block, SDFGState):
-            for written in [n for n in block.data_nodes() if n.data == name and block.in_degree(n) > 0]:
+            for written in [n for n in block.data_nodes() if n.data == name and is_written(block, n)]:
                 for axis in range(len(desc.shape)):
                     subset = block.in_edges(written)[0].data.get_dst_subset(block.in_edges(written)[0], block)
                     if subset is None or len(subset.ranges) != len(desc.shape):
@@ -1213,7 +1215,7 @@ def reads_are_clear(
             return False
     # Any later state reading the array at all is a read-after-write within the iteration.
     for state in body[body.index(dead_state) + 1 :]:
-        if any(isinstance(n, nodes.AccessNode) and n.data == name and state.out_degree(n) > 0 for n in state.nodes()):
+        if any(isinstance(n, nodes.AccessNode) and n.data == name and is_read(state, n) for n in state.nodes()):
             return False
     return not any(
         isinstance(n, nodes.AccessNode) and n.data == name
@@ -1657,7 +1659,7 @@ def scan_ok(
         return False
     for state, node in scan_accesses:
         in_loop = state in loop_states
-        if in_loop and node is not store_node and state.in_degree(node) > 0:
+        if in_loop and node is not store_node and is_written(state, node):
             return False
         for out in state.out_edges(node):
             if out.data.is_empty():
@@ -1677,7 +1679,7 @@ def acc_final(
     downstream = set(store_state.bfs_nodes(acc)) - {acc}
     for state in loop_states:
         for node in state.data_nodes():
-            if node.data != acc.data or state.in_degree(node) == 0:
+            if node.data != acc.data or not is_written(state, node):
                 continue
             if state is not store_state or node in downstream:
                 return False
@@ -1866,7 +1868,7 @@ def single_row_store_state(state: SDFGState, name: str, axis: int) -> Any | None
         written = data_in_edges(state, node)
         if not written:
             continue
-        if node.data != name or state.out_degree(node) > 0:
+        if node.data != name or is_read(state, node):
             return None
         for edge in written:
             subset = edge.data.get_dst_subset(edge, state)
@@ -2098,7 +2100,7 @@ def nested_store_liveness(
         return []
     for inner_state in inner_sdfg.states():
         for node in inner_state.data_nodes():
-            if node.data == inner and inner_state.out_degree(node) > 0:
+            if node.data == inner and is_read(inner_state, node):
                 return []
     found: list[Liveness] = []
     inner_desc = inner_sdfg.arrays.get(inner)
@@ -2517,7 +2519,7 @@ def narrow_to_kept(state: SDFGState, edge: Any, kept: Kept) -> bool:
         entry = state.entry_node(edge.src)
         if entry is None:
             return False
-        narrow_fill_map(state, entry, edge.dst, kept)
+        narrow_fill_map(state, entry, kept)
         return True
     return False
 
@@ -2535,7 +2537,7 @@ def delete_write(state: SDFGState, edge: Any) -> bool:
         drop_fill(state, edge.src, edge.dst)
         return True
     if isinstance(edge.src, nodes.MapExit) and fill_map_entry(state, edge.dst) is not None:
-        narrow_fill_map(state, state.entry_node(edge.src), edge.dst, (-1, ()))
+        narrow_fill_map(state, state.entry_node(edge.src), (-1, ()))
         return True
     remove_write(state, edge)
     return True
@@ -2584,7 +2586,7 @@ def peel_and_drop(sd: SDFG, state: SDFGState, edge: Any) -> bool:
                 verify=False,
                 options={"count": match[1].distance, "begin": False, "guarded": True},
             )
-        except Exception:  # noqa: BLE001 -- an unpeelable loop keeps its store
+        except ValueError:  # peeling cannot shift this loop condition
             return False
         again_body = body_is_analyzable(loop)
         if again_body is None:

@@ -221,7 +221,7 @@ class NestedMapFission(xf.SingleStateTransformation):
         duplicates = []
         for ch_entry in child_entries:
             keep = child_subgraph(inner_state, ch_entry)
-            duplicates.append(_build_duplicate(graph, pe, px, orig_nsdfg, inner_state, keep, outer_in_by, outer_out_by))
+            duplicates.append(_build_duplicate(graph, pe, orig_nsdfg, inner_state, keep, outer_in_by, outer_out_by))
 
         # Restore the original intra-state order across the duplicates: an
         # empty memlet is DaCe's happens-before edge and carries no data.
@@ -696,7 +696,6 @@ def _wrap_tasklet_in_trivial_map(state: SDFGState, t: nodes.Tasklet):
 def _build_duplicate(
     graph: SDFGState,
     pe: nodes.MapEntry,
-    px: nodes.MapExit,
     orig_nsdfg: nodes.NestedSDFG,
     orig_inner_state: SDFGState,
     keep: set[nodes.Node],
@@ -742,10 +741,7 @@ def _build_duplicate(
             referenced.add(e.data.data)
     for name in list(new_inner_sdfg.arrays):
         if name not in referenced:
-            try:
-                new_inner_sdfg.remove_data(name, validate=False)
-            except Exception:
-                new_inner_sdfg.arrays.pop(name, None)
+            new_inner_sdfg.remove_data(name, validate=False)
 
     new_map = _copy.deepcopy(pe.map)
     new_pe = nodes.MapEntry(new_map)

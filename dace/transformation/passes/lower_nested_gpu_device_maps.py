@@ -17,7 +17,14 @@ from dace.sdfg import nodes, propagation
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.nodes import CodeBlock
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, SDFGState, StateSubgraphView
+from dace.sdfg.state import (
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    SDFGState,
+    StateSubgraphView,
+    is_written,
+)
 from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
@@ -88,7 +95,7 @@ def has_map(nodes_: typing.Iterable[nodes.Node], schedules: tuple[dtypes.Schedul
 def write_scope(sdfg: SDFG, state: SDFGState, component: list[nodes.Node]) -> str:
     """Who runs a map-free part of a persistent kernel: one thread of the ``grid`` if it writes global memory, one
     thread of each ``block`` if it writes shared memory, else every ``thread`` (e.g., one that updates a register)."""
-    written = [n for n in component if isinstance(n, nodes.AccessNode) and state.in_degree(n) > 0]
+    written = [n for n in component if isinstance(n, nodes.AccessNode) and is_written(state, n)]
     storages = {sdfg.arrays[n.data].storage for n in written}
     if dtypes.StorageType.Register in storages:
         return "thread"
@@ -441,7 +448,7 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
         self.synchronize(body, id_state, ids)
         share_among_threads(state.sdfg, [e.data.data for e in state.out_edges(kernel_exit) if not e.data.is_empty()])
         for inner in list(body.all_sdfgs_recursive()):
-            share_among_threads(inner, [n.data for s in inner.states() for n in s.data_nodes() if s.in_degree(n) > 0])
+            share_among_threads(inner, [n.data for s in inner.states() for n in s.data_nodes() if is_written(s, n)])
         return lowered
 
     def add_grid_position(self, body: SDFG) -> tuple[SDFGState, dict[str, str]]:
