@@ -124,12 +124,29 @@ def edge_padded_conv(
             out_grid[i, j] = acc
 
 
+def border_row_copy() -> dace.SDFG:
+    """``padded[0, i] = padded[R, i]`` as a kernel whose body is the access node of ``padded`` alone. The offload moves
+    the loop over the border rows of ``edge_padded_conv`` into that kernel, so the program no longer ends with it."""
+    sdfg = dace.SDFG("border_row_copy_of_padded")
+    for name in ("N", "R"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("padded", [N + 2 * R, N], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("border", {"i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
+    row = state.add_access("padded")
+    state.add_memlet_path(state.add_read("padded"), entry, row, memlet=dace.Memlet("padded[R, i] -> [0, i]"))
+    state.add_memlet_path(row, exit_node, state.add_write("padded"), memlet=dace.Memlet("padded[0, i]"))
+    sdfg.validate()
+    return sdfg
+
+
 def test_a_map_body_of_one_pass_through_array_is_not_nested():
     """The border rows of the padded array are copied by a map whose body is the access node of ``padded`` alone;
     nesting it left an isolated access node, which staging refuses."""
     from dace.transformation.passes.analysis.map_scope import map_body_nodes
 
-    sdfg = tile_program_sdfg(edge_padded_conv, positive=("N", "R"))
+    sdfg = border_row_copy()
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
     bare = []
     for node, state in sdfg.all_nodes_recursive():
         if not isinstance(node, dace.nodes.MapEntry):

@@ -764,14 +764,16 @@ def nest_state_subgraph(
             node.sdfg.parent_sdfg = nsdfg
             node.sdfg.parent_nsdfg_node = node
 
-    def reads_the_connector(edge: MultiConnectorEdge, name: str) -> bool:
-        """Whether boundary input already ends on an AccessNode of ``name``; no second copy is needed."""
-        return isinstance(edge.dst, nodes.AccessNode) and edge.dst.data == name
+    def is_the_connector(end: nodes.Node, memlet: Memlet, name: str) -> bool:
+        """Whether ``end``, the moved end of a boundary edge, is ``name`` at the elements the edge carries. An edge that
+        copies some elements of a container onto others of it (``a[k, :] = a[r, :]``) is still a copy inside."""
+        moves = memlet.other_subset is not None and memlet.other_subset != memlet.subset
+        return isinstance(end, nodes.AccessNode) and end.data == name and not moves
 
     # Add access nodes and edges with the outer names their memlet trees used.
     edges_to_rename = []
     for edge, name in input_names.items():
-        if reads_the_connector(edge, name):
+        if is_the_connector(edge.dst, edge.data, name):
             continue
         node = nstate.add_read(name)
         new_edge = copy.deepcopy(edge.data)
@@ -779,7 +781,7 @@ def nest_state_subgraph(
         edges_to_rename.append((nstate.add_edge(node, None, edge.dst, edge.dst_conn, new_edge), edge.data.data))
     for edge, name in output_names.items():
         # A connector's own access node already writes it; skip a redundant name->name copy.
-        if isinstance(edge.src, nodes.AccessNode) and edge.src.data == name:
+        if is_the_connector(edge.src, edge.data, name):
             continue
         node = nstate.add_write(name)
         new_edge = copy.deepcopy(edge.data)
