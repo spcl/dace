@@ -248,11 +248,12 @@ def by_remove_nodes_from(state, first, bystander):
     state.remove_nodes_from([middle, second])
 
 
-def by_dead_dataflow_elimination(state, first, bystander, size=1):
+def by_dead_dataflow_elimination(state, first, bystander, size=1, reads=True):
     state.sdfg.add_transient("unread", [size], dace.float64)
-    state.sdfg.add_array("W", [4], dace.float64)
-    dead = state.add_tasklet("dead", {"i"}, {"o"}, "o = i")
-    state.add_edge(state.add_read("W"), None, dead, "i", Memlet("W[0]"))
+    dead = state.add_tasklet("dead", {"i"} if reads else {}, {"o"}, "o = i" if reads else "o = 3")
+    if reads:
+        state.sdfg.add_array("W", [4], dace.float64)
+        state.add_edge(state.add_read("W"), None, dead, "i", Memlet("W[0]"))
     written = state.add_access("unread")
     state.add_edge(dead, "o", written, None, Memlet("unread[0]"))
     state.add_nedge(first, dead, Memlet())
@@ -263,6 +264,10 @@ def by_dead_dataflow_elimination(state, first, bystander, size=1):
 
 def by_dead_partial_write(state, first, bystander):
     by_dead_dataflow_elimination(state, first, bystander, size=4)
+
+
+def by_dead_partial_constant(state, first, bystander):
+    by_dead_dataflow_elimination(state, first, bystander, size=4, reads=False)
 
 
 def by_dropped_writer(state, first, bystander):
@@ -302,6 +307,7 @@ REMOVALS = (
     by_remove_nodes_from,
     by_dead_dataflow_elimination,
     by_dead_partial_write,
+    by_dead_partial_constant,
     by_dropped_writer,
     by_dropped_fill,
     by_dropped_fill_map,

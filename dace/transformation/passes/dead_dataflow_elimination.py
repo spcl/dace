@@ -541,6 +541,10 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                 # The write also ordered what leads to it before what the node leads to
                 if state.out_degree(node):
                     state.add_order_if_needed(edge.src, node)
+                    # A tasklet left with that order alone would stay for it: its neighbours take the order
+                    if edge.src is source and isinstance(source, nodes.Tasklet):
+                        if not source.in_connectors and not source.out_connectors:
+                            state.remove_node(source)
                 # Drop an orphaned copy source, or a writeless source whose remaining edges only order its successors.
                 if isinstance(source, nodes.AccessNode) and state.degree(source) == 0:
                     state.remove_node(source)
