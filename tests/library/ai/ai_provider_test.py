@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for provider selection, configuration and failure messages."""
 
 import builtins
@@ -43,7 +44,7 @@ def test_missing_sdk_points_at_the_extra():
 
     message = str(info.value)
     assert "anthropic" in message
-    assert "dace[agent-anthropic]" in message
+    assert "dace-extended[agent-anthropic]" in message
     assert "DACE_ai_provider" in message
 
 
@@ -54,7 +55,7 @@ def test_missing_openai_sdk_points_at_its_own_extra():
                 backend.get_provider()
 
     assert "openai" in str(info.value)
-    assert "dace[agent-openai]" in str(info.value)
+    assert "dace-extended[agent-openai]" in str(info.value)
 
 
 def test_unknown_provider_is_rejected():

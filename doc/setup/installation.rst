@@ -56,8 +56,7 @@ The easiest way to get started with DaCe is to install the latest release versio
   pip install dace
 
 DaCe extended, the version this documentation describes, is the package ``dace-extended``. Both packages provide the
-module ``dace``, so install only one of them. Where an error message asks for an optional dependency such as
-``dace[ml]``, install ``dace-extended[ml]``.
+module ``dace``, so install only one of them. Optional dependencies follow the package, as in ``dace-extended[ml]``.
 
 Installing the latest *development* version can be done by using the main branch directly (be warned that it may be unstable):
 

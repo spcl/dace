@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import dace
 from dace import data as dt
@@ -29,7 +30,7 @@ def make_backward_function(
              backward pass (as mapping of names to DaCe data descriptors).
     """
     if not ONNX_AVAILABLE:
-        raise ImportError("make_backward_function requires ONNX. Install with: pip install dace[ml]")
+        raise ImportError("make_backward_function requires ONNX. Install with: pip install dace-extended[ml]")
 
     # NOTE: the backward pass generator (``BackwardPassGenerator``) handles multi-state and
     # control-flow SDFGs (it iterates ``state_order`` and reverses ``LoopRegion``s), so we no longer
