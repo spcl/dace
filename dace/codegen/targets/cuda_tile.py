@@ -480,8 +480,7 @@ class CudaTileCpp(Dialect):
 
 @dace.library.environment
 class CudaTileCppFlags:
-    """The nvcc arguments of tile code (``compiler.cuda.tile_args``), which a build takes only when the CUDA
-    generator writes a tile kernel into it."""
+    """The nvcc argument of tile code, which a build takes only when the CUDA generator writes a tile kernel into it."""
 
     cmake_minimum_version = None
     cmake_packages: list[str] = []

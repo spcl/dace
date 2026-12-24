@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression test for a crash in the canonicalize finalize tail's nested-SDFG schedule
 handling (``dace/transformation/passes/finalize/finalize.py``).
 
@@ -32,7 +33,7 @@ def _build_nested_reduce_in_parallel_map():
     node is re-entered per outer iteration). Returns ``(sdfg, reduce_node)``.
 
     The outer map runs 4096 iterations, comfortably above
-    ``compiler.cpu.parallel_min_work_per_region``, so the fork/join cost model keeps it parallel
+    ``PARALLEL_MIN_WORK_PER_REGION``, so the fork/join cost model keeps it parallel
     and the nested-parallelism rule is what the assertions below observe.
     """
     sdfg = dace.SDFG("nsdfg_sched_regress")
