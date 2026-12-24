@@ -807,8 +807,8 @@ required:
                 default: 'anthropic'
                 title: Model provider
                 description: >
-                    "anthropic" (Messages API, dace[agent-anthropic]), "openai" (Responses API,
-                    dace[agent-openai]), or "manual", which writes the prompt to a file and reads
+                    "anthropic" (Messages API, dace-extended[agent-anthropic]), "openai" (Responses API,
+                    dace-extended[agent-openai]), or "manual", which writes the prompt to a file and reads
                     the reply from the terminal.
 
             api_key_envvar:

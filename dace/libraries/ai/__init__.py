@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Library node implementations written by a language model.
 
@@ -11,7 +12,7 @@ configuration entry.
 try:
     import pydantic  # noqa: F401
 except ImportError as e:
-    raise ImportError("The DaCe AI library needs pydantic: pip install 'dace[agent]'") from e
+    raise ImportError("The DaCe AI library needs pydantic: pip install 'dace-extended[agent]'") from e
 
 from dace.library import register_library
 from dace.sdfg.nodes import AI_IMPLEMENTATION_NAME

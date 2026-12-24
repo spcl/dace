@@ -31,7 +31,7 @@ from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.propagation import propagate_memlets_sdfg
+from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -67,6 +67,7 @@ from dace.transformation.passes.loop_specialization import (
     specialize_loop_under_condition,
 )
 from dace.transformation.passes.loop_to_reduce import only_read_modify_written
+from dace.transformation.passes.parallelization.contracts.covered_reads import covered_reads, prepare
 from dace.transformation.passes.parallelization.contracts.under_constraint import (
     CarriedDistance,
     attached,
@@ -2939,7 +2940,8 @@ class ConstraintCase:
 
 
 def first_constraint_case(loop: LoopRegion, context: ContractContext) -> ConstraintCase | None:
-    """The first sub-case that holds, in order: carried, pointer segment, invariant branch, symbolic stride."""
+    """The first sub-case that holds, in order: carried, pointer segment, invariant branch, symbolic stride, scratch
+    read where the iteration stored it."""
     distance = carried_case(loop, context)
     if distance is not None:
         return ConstraintCase("carried", distance=distance)
@@ -2952,6 +2954,9 @@ def first_constraint_case(loop: LoopRegion, context: ContractContext) -> Constra
     strided = stride_case(loop, context)
     if strided is not None:
         return ConstraintCase("stride", condition=strided[0], targets=strided[1])
+    stored = covered_reads(loop, context.session)
+    if stored is not None:
+        return ConstraintCase("stored", condition=stored[0], targets=stored[1])
     return None
 
 
@@ -3392,9 +3397,27 @@ class VersionUnderConstraintPremises(PremisePass):
     contract = CONSTRAINT_ROW
 
     def version(self, sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool] | None = None) -> int:
-        versioned = super().version(sdfg, session, among)
+        # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+        from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
+
+        owner = constraint_owner(sdfg)
+        known = OrderedSet(node for node, unused in owner.all_nodes_recursive())
+        lifted = 0
+        for loop in prepare(sdfg, session, among or (lambda loop: True)):
+            # The exact form can be all the proof missed
+            if session.verdict(loop).accepted:
+                lifted += parallelize_loop(constraint_owner(loop.sdfg), loop, propagate=False)
+                session.forget(sdfg)
+        versioned = lifted + super().version(sdfg, session, among)
         if versioned:
-            # Once for all lifts: a propagation walks the whole program
-            propagate_memlets_sdfg(constraint_owner(sdfg))
+            # Once for all lifts, and only the states that hold something new, with all that is nested in them
+            for state in owner.states():
+                if any(node not in known for node in state.nodes()) or any(
+                    node not in known
+                    for outer in state.nodes()
+                    if isinstance(outer, nodes.NestedSDFG)
+                    for node, unused in outer.sdfg.all_nodes_recursive()
+                ):
+                    propagate_memlets_state(owner, state)
             session.forget(sdfg)
         return versioned

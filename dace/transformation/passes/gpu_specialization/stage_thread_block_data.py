@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Stage the tile a thread block reads (and, on request, writes) through shared memory.
 
 A kernel whose block computes on a tile reads, through the memlets between the ``GPU_Device`` map and its
@@ -9,7 +10,7 @@ A kernel whose block computes on a tile reads, through the memlets between the `
             out[i, j] = f(A[i, 0:3], B[j])          # every thread of the block reads A[tile_i, 0:3]
 
 This pass gives each such region a ``GPU_Shared`` buffer of its shape and fills it with one block-collective
-``CopyLibraryNode`` (``SharedMemoryCollective``, rows moved in aligned 16-byte words), so the block reads global
+``CopyLibraryNode`` (``SharedMemoryCollective``), so the block reads global
 memory once, coalesced, and every thread reads its operands from shared memory::
 
     GPU_Device map (b_i, b_j):
@@ -140,9 +141,6 @@ class StageThreadBlockData(ppl.Pass):
 
     stage_loads = properties.Property(dtype=bool, default=True, desc="Stage the regions the thread blocks read.")
     stage_stores = properties.Property(dtype=bool, default=False, desc="Stage the regions the thread blocks write.")
-    aligned_words = properties.Property(
-        dtype=bool, default=True, desc="Move contiguous rows in aligned 16-byte words (CopyLibraryNode.aligned_words)."
-    )
     shared_memory_bytes = properties.Property(
         dtype=int, default=48 * 1024, desc="Shared memory one block may use for the staged buffers."
     )
@@ -158,7 +156,6 @@ class StageThreadBlockData(ppl.Pass):
         self,
         stage_loads: bool = True,
         stage_stores: bool = False,
-        aligned_words: bool = True,
         shared_memory_bytes: int = 48 * 1024,
         cache_resident_bytes: int = 16 * 1024,
     ) -> None:
@@ -166,7 +163,6 @@ class StageThreadBlockData(ppl.Pass):
         self.cache_resident_bytes = cache_resident_bytes
         self.stage_loads = stage_loads
         self.stage_stores = stage_stores
-        self.aligned_words = aligned_words
         self.shared_memory_bytes = shared_memory_bytes
 
     def modifies(self) -> ppl.Modifies:
@@ -319,7 +315,7 @@ class StageThreadBlockData(ppl.Pass):
         local = copy.deepcopy(region)
         local.offset(subsets.Range.from_indices([begin for begin, _, _ in region.ranges]), True)
         prefix = "stage" if loading else "unstage"
-        node = CopyLibraryNode(f"{prefix}_{edge.data.data}", sync=False, aligned_words=self.aligned_words)
+        node = CopyLibraryNode(f"{prefix}_{edge.data.data}", sync=False)
         node.implementation = "SharedMemoryCollective"
         state.add_node(node)
         if loading:

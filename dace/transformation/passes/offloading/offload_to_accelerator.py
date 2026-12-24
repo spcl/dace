@@ -2277,6 +2277,14 @@ class OffloadToAccelerator(ppl.Pass):
         # No or multiple direct children: leave sets empty and propagate later. An added fall-through arm has
         # no say in entry location; the conditional is placed for its one real arm.
         children = [child for child in IR.next if child.block not in self._fallthrough_entries]
+        # A condition that reads arrays has a node of its own ahead of the arms, for the block itself
+        condition = children[0] if len(children) == 1 and children[0].block is IR.block else None
+        if condition is not None and IR.type == OffloadingIRNode.OPEN_COND:
+            arms = [arm for arm in condition.next if arm.block not in self._fallthrough_entries]
+            if len(arms) != 1 or is_own_fallback_arm(IR.block, arms[0].block):
+                # Only what the condition reads is wanted on every path
+                IR.cpu_set = OrderedSet(condition.cpu_set)
+                return
         if len(children) != 1:
             return
         # Exception: a sole real arm that is a pinned sequential fallback copies inside itself, so its host use
@@ -3279,8 +3287,9 @@ class OffloadToAccelerator(ppl.Pass):
         split = False
         device_written = self.data_written_by_device_code(sdfg)
         for state in list(sdfg.states()):
-            top = state.scope_children()[None]
-            if not any(self.is_device_work(node) for node in top):
+            top, scopes = state.scope_children()[None], state.scope_dict()
+            # A host map around kernels makes the state one of both sides as a kernel beside the tasklets does
+            if not any(self.touches_device_code(scopes, node) for node in state.nodes()):
                 continue
             moved = self.host_scalar_tasklets(sdfg, state, top, device_written)
             if not moved:
