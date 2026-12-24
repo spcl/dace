@@ -24,6 +24,7 @@ from dace.frontend.python.nextgen.common import (
     UnsupportedFeatureError,
 )
 from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
+from dace.frontend.python.nextgen.lowering.mechanisms.allocations import insert_allocations
 from dace.frontend.python.nextgen.lowering.mechanisms.dead_temporaries import drop_unread_symbolic_temporaries
 from dace.frontend.python.nextgen.lowering.mechanisms.iteration_symbols import unify_iteration_symbols
 from dace.frontend.python.nextgen.lowering.mechanisms.reachable_arrays import connect_reachable_arrays
@@ -163,6 +164,8 @@ def build_schedule_tree(
 
     if Config.get_bool("frontend", "conservative_callbacks"):
         connect_reachable_arrays(root)
+
+    insert_allocations(root, state.emitter.created_in)
 
     # Verification
     verify_tree(root, context.tasklet_names)

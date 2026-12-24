@@ -308,7 +308,7 @@ def _owning_scope(sdfg: SDFG, data_name: str) -> nodes.EntryNode | None:
     write the same element concurrently.
     """
     descriptor = sdfg.arrays.get(data_name)
-    if descriptor is None or not descriptor.transient or descriptor.lifetime != dtypes.AllocationLifetime.Automatic:
+    if descriptor is None or not descriptor.transient or not descriptor.lifetime.is_automatic:
         return None
     common: list[nodes.EntryNode] | None = None
     for state in sdfg.states():
@@ -401,7 +401,7 @@ def _is_scope_private(state: SDFGState, sdfg: SDFG, data_name: str, writer: node
     descriptor = sdfg.arrays.get(data_name)
     if descriptor is None or not descriptor.transient:
         return False
-    if descriptor.lifetime != dtypes.AllocationLifetime.Automatic:
+    if not descriptor.lifetime.is_automatic:
         return False
     scope = state.entry_node(writer)
     if scope is None:

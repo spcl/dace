@@ -93,6 +93,8 @@ def test_consumescope_form():
     # The element materializes through a leading pop tasklet reading the
     # stream dynamically, then the (canonicalized) body statements follow.
     children = scopes[0].children
+    assert isinstance(children[0], tn.AllocNode) and children[0].target == "elem"
+    children = children[1:]
     assert isinstance(children[0], tn.TaskletNode)
     assert children[0].in_memlets["__stream"].data == "S"
     assert children[0].in_memlets["__stream"].dynamic

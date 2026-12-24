@@ -73,6 +73,8 @@ def _accessed_containers(node: tn.ScheduleTreeNode) -> list[str]:
     """The names of the containers that a node (without its children) reads and writes."""
     if isinstance(node, tn.SDFGCallNode):  # Arguments can also be expressions
         return node.return_targets
+    if isinstance(node, tn.AllocNode):
+        return [node.target]
     if isinstance(node, tn.ContainerAccessNode):
         return node.read_containers + node.written_containers
     result = [memlet.data for memlet in _memlets(node)]

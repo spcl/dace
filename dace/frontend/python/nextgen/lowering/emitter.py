@@ -3,6 +3,7 @@
 Schedule tree emitter, through which lowering rules add nodes. Unexpected types of nodes are a bug and raise an error.
 """
 
+import itertools
 import warnings
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -44,6 +45,7 @@ FRONTEND_LEGAL_NODES: frozenset[type[tn.ScheduleTreeNode]] = frozenset(
         tn.FunctionCallScope,
         tn.NamedRegionScope,
         tn.SDFGCallNode,
+        tn.AllocNode,
     }
 )
 
@@ -91,6 +93,8 @@ class TreeEmitter:
     def __init__(self, root: tn.ScheduleTreeRoot):
         self.root = root
         self._scope_stack: list[tn.ScheduleTreeScope] = [root]
+        #: The innermost dataflow scope in which each container was created, if any
+        self.created_in: dict[str, tn.DataflowScope] = {}
         self.views: dict[str, Memlet] = {}  #: The part of another container that each view refers to
         #: The original container and the order of its dimensions for each view that is a transposition
         self.transposed_views: dict[str, tuple[str, list[int]]] = {}
@@ -164,10 +168,14 @@ class TreeEmitter:
         """Emits a scope node and makes it the current scope."""
         self.emit(scope_node)
         self._scope_stack.append(scope_node)
+        last_container = next(reversed(self.root.containers), None)
         try:
             yield scope_node
         finally:
             self._scope_stack.pop()
+            if isinstance(scope_node, tn.DataflowScope):
+                for name in itertools.takewhile(lambda name: name != last_container, reversed(self.root.containers)):
+                    self.created_in.setdefault(name, scope_node)
 
     def emit_tasklet(
         self, label: str, code: str, in_memlets: dict[str, Memlet], out_memlets: dict[str, Memlet]
