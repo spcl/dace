@@ -77,11 +77,12 @@ def connector_shape(edge, desc) -> list:
     container would be read at the wrong offsets; that case is refused rather than miscompiled.
     """
     shape = edge.data.subset.size()
-    if not datacore.strides_equal(datacore.packed_c_strides(shape), desc.strides):
+    strides = [stride * rng[2] for stride, rng in zip(desc.strides, edge.data.subset.ranges)]
+    if not datacore.strides_equal(datacore.packed_c_strides(shape), strides):
         raise NotImplementedError(
             f"Stencil connector '{edge.dst_conn or edge.src_conn}' moves "
             f"{tuple(shape)}, which is not contiguous in {tuple(desc.shape)} "
-            f"with strides {tuple(desc.strides)}."
+            f"with strides {tuple(strides)}."
         )
     return shape
 

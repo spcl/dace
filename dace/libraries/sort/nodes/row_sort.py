@@ -44,6 +44,8 @@ def operands(node: nodes.LibraryNode, state: dace.SDFGState) -> tuple[dace.data.
     name = f"{type(node).__name__} {node.label}"
     if len(keys.shape) != len(out.shape) or not 0 <= node.axis < len(keys.shape):
         raise ValueError(f"{name}: axis {node.axis} of a rank-{len(keys.shape)} input into rank {len(out.shape)}")
+    if any(symbolic.equal(length, other) is False for length, other in zip(keys.shape, out.shape)):
+        raise ValueError(f"{name}: an input of shape {list(keys.shape)} into a result of shape {list(out.shape)}")
     want = dtypes.int64 if node.argsort else keys.dtype
     if out.dtype != want:
         raise ValueError(f"{name}: output dtype {out.dtype}, expected {want}")

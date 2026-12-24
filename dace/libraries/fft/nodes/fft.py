@@ -110,6 +110,44 @@ class FourierTransform(nodes.LibraryNode):
         self.axes = axes
         self.half_spectrum = half_spectrum
 
+    def validate(self, sdfg: SDFG, state: SDFGState):
+        in_edges = [e for e in state.in_edges_by_connector(self, "_inp") if not e.data.is_empty()]
+        out_edges = [e for e in state.out_edges_by_connector(self, "_out") if not e.data.is_empty()]
+        if len(in_edges) != 1 or len(out_edges) != 1:
+            raise ValueError(
+                f"{type(self).__name__} {self.label}: expected one '_inp' and one '_out' edge, "
+                f"got {len(in_edges)} and {len(out_edges)}"
+            )
+        indesc, outdesc = input_and_output(state, sdfg, self)
+        if len(indesc.shape) != len(outdesc.shape):
+            raise ValueError(
+                f"{type(self).__name__} {self.label}: input rank {len(indesc.shape)} ({list(indesc.shape)}) "
+                f"and output rank {len(outdesc.shape)} ({list(outdesc.shape)}) differ"
+            )
+        axes = normalize_fft_axes(len(indesc.shape), self.axes)
+        if not axes:
+            raise ValueError(f"{type(self).__name__} {self.label}: transform over no axes is not supported")
+        expected = list(indesc.shape)
+        if self.half_spectrum:
+            last = axes[-1]
+            if isinstance(self, IFFT):
+                expected[last] = outdesc.shape[last]
+                if symbolic.equal(outdesc.shape[last], 0) is not True:
+                    want_in = symbolic.py_floor(outdesc.shape[last], 2) + 1
+                    if symbolic.equal(indesc.shape[last], want_in) is False:
+                        raise ValueError(
+                            f"{type(self).__name__} {self.label}: half-spectrum input extent {indesc.shape[last]} "
+                            f"on axis {last} does not match output extent {outdesc.shape[last]} (expected {want_in})"
+                        )
+            elif symbolic.equal(indesc.shape[last], 0) is not True:
+                expected[last] = symbolic.py_floor(indesc.shape[last], 2) + 1
+        for dim, (want, got) in enumerate(zip(expected, outdesc.shape)):
+            if symbolic.equal(want, got) is False:
+                raise ValueError(
+                    f"{type(self).__name__} {self.label}: input shape {list(indesc.shape)} and output shape "
+                    f"{list(outdesc.shape)} disagree on axis {dim} (expected {want})"
+                )
+
 
 @library.node
 class FFT(FourierTransform):
@@ -135,9 +173,16 @@ class IFFT(FourierTransform):
 def pure_sdfg(node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG) -> SDFG:
     from dace.libraries.fft.algorithms import dft  # Lazy import functions
 
+    node.validate(parent_sdfg, parent_state)
     indesc, outdesc = input_and_output(parent_state, parent_sdfg, node)
     sdfg = dft.dft_nd_sdfg(indesc, outdesc, node.factor, isinstance(node, IFFT), node.axes, node.half_spectrum)
-    declare_parent_symbols(sdfg, parent_sdfg, [node.factor], parent_state, node)
+    declare_parent_symbols(
+        sdfg,
+        parent_sdfg,
+        [node.factor, indesc.shape, indesc.strides, outdesc.shape, outdesc.strides],
+        parent_state,
+        node,
+    )
     return sdfg
 
 
@@ -219,6 +264,7 @@ def vendor_transform(node: FourierTransform, parent_state: SDFGState, parent_sdf
     """The complex transform a vendor call is asked for, with the types it reads and the staged copy of its input."""
     from dace.libraries.fft.algorithms.dft import complex_of, real_of  # avoid loop
 
+    node.validate(parent_sdfg, parent_state)
     inverse = isinstance(node, IFFT)
     indesc, outdesc = input_and_output(parent_state, parent_sdfg, node)
     axes = normalize_fft_axes(len(indesc.shape), node.axes)
@@ -236,11 +282,13 @@ def vendor_transform(node: FourierTransform, parent_state: SDFGState, parent_sdf
     return transform, complex_type, read_type, staged
 
 
-def vendor_tasklet(transform: FFTTransform, complex_type, read_type, staged, call: VendorCall):
+def vendor_tasklet(
+    transform: FFTTransform, complex_type, read_type, staged, call: VendorCall, force_stage: bool = False
+):
     """The vendor tasklet of ``transform`` (``None`` if the vendor cannot address the layout) and whether it reads
     a staged copy of the input."""
     tasklet = None
-    stage = transform.src.dtype != read_type or transform.real_output
+    stage = force_stage or transform.src.dtype != read_type or transform.real_output
     if complex_type in COMPLEX_TYPES:
         if not stage:
             tasklet = call(transform)
@@ -256,7 +304,8 @@ def vendor_unsupported(
     """Why ``backend``'s plan cannot transform ``node``, or None. The half-spectrum premise, which may still serve a
     layout this refuses, is not consulted."""
     transform, complex_type, read_type, staged = vendor_transform(node, state, sdfg)
-    if vendor_tasklet(transform, complex_type, read_type, staged, call)[0] is None:
+    force_stage = operand_overlap(node, state) == "overlap"
+    if vendor_tasklet(transform, complex_type, read_type, staged, call, force_stage=force_stage)[0] is None:
         return (
             f"{backend} cannot transform axes {transform.axes} of {transform.src.dtype}{list(transform.src.shape)} "
             f"(strides {list(transform.src.strides)})"
@@ -287,7 +336,8 @@ def vendor_fft_sdfg(
         return checked_fft_sdfg(node, parent_state, parent_sdfg, call, backend, symmetric)
     if symmetric is not None:
         return symmetric
-    tasklet, stage = vendor_tasklet(transform, complex_type, read_type, staged, call)
+    force_stage = operand_overlap(node, parent_state) == "overlap"
+    tasklet, stage = vendor_tasklet(transform, complex_type, read_type, staged, call, force_stage=force_stage)
     if tasklet is None:
         raise NotImplementedError(
             f"{type(node).__name__} {node.label}: {backend} cannot transform axes {transform.axes} of "
@@ -339,7 +389,13 @@ def vendor_fft_sdfg(
     state.add_edge(tasklet, "__out", state.add_write("_out"), None, Memlet.from_array("_out", sdfg.arrays["_out"]))
     if scale and not stage:
         elementwise(state, "normalize", "_out", "_out", outdesc.shape, f"o = i{scale}")
-    declare_parent_symbols(sdfg, parent_sdfg, [node.factor], parent_state, node)
+    declare_parent_symbols(
+        sdfg,
+        parent_sdfg,
+        [node.factor, indesc.shape, indesc.strides, outdesc.shape, outdesc.strides],
+        parent_state,
+        node,
+    )
     return sdfg
 
 
@@ -1044,10 +1100,11 @@ def connector_view(desc: data.Data, subset) -> data.Data:
     :param subset: The memlet's subset of it.
     :return: ``desc`` itself for a whole-array memlet.
     """
-    if not isinstance(desc, data.Array) or subset is None or subset.size() == list(desc.shape):
+    if not isinstance(desc, data.Array) or subset is None:
         return desc
-    strides = [stride * bounds[2] for stride, bounds in zip(desc.strides, subset.ndrange())]
-    return data.Array(desc.dtype, subset.size(), storage=desc.storage, strides=strides)
+    if subset.size() == list(desc.shape) and all(symbolic.equal(bounds[2], 1) is True for bounds in subset.ndrange()):
+        return desc
+    return data.Array(desc.dtype, subset.size(), storage=desc.storage, strides=stepped_strides(desc, subset))
 
 
 def input_and_output(state: SDFGState, sdfg: SDFG, node: nodes.LibraryNode) -> tuple[data.Data, data.Data]:

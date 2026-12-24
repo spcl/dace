@@ -83,7 +83,8 @@ class SortExpansion(ExpandTransformation):
     @classmethod
     def unsupported(cls, node, state, sdfg) -> str | None:
         refusal = row_sort.kernel_refusal(node, state)
-        if refusal is None and any(d.storage == dace.StorageType.GPU_Global for d in row_sort.operands(node, state)):
+        moved = [sdfg.arrays[edge.data.data] for edge in state.all_edges(node) if not edge.data.is_empty()]
+        if refusal is None and any(desc.storage == dace.StorageType.GPU_Global for desc in moved):
             return "its operands are in GPU memory, which only 'CUDA' sorts"
         return refusal
 
