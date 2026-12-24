@@ -629,3 +629,52 @@ def test_the_sequential_form_takes_one_arm_per_carry_distance(op: ScanOp):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def stepped_scan(shape: str, n: int, in_map: bool) -> dace.SDFG:
+    """A CPU scan from column 1 of ``A`` into column 0 of ``B``, both ``n x 3``, at the scan shape ``shape``."""
+    sdfg = dace.SDFG(f"stepped_scan_{shape}_{in_map}")
+    for name in ("A", "C", "B"):
+        sdfg.add_array(name, [n, 3], dace.int64)
+    state = sdfg.add_state()
+    node = Scan("scan", op=ScanOp.AFFINE if shape == "affine" else ScanOp.SUM, exclusive=shape == "exclusive")
+    node.stride = 4 if shape == "strided" else 1
+    node.implementation = "CPU"
+    operands = {INPUT_CONNECTOR_NAME: f"A[0:{n}, 1]"}
+    if shape == "affine":
+        node.add_in_connector("_scan_coef")
+        operands["_scan_coef"] = f"C[0:{n}, 2]"
+    out = f"B[0:{n}, 0]"
+    entry = exit_ = None
+    if in_map:
+        entry, exit_ = state.add_map("once", {"r": "0:1"}, schedule=dace.dtypes.ScheduleType.CPU_Multicore)
+    for conn, subset in operands.items():
+        read = state.add_read(subset.split("[")[0])
+        path = [read, entry, node] if in_map else [read, node]
+        state.add_memlet_path(*path, dst_conn=conn, memlet=dace.Memlet(subset))
+    path = [node, exit_, state.add_write("B")] if in_map else [node, state.add_write("B")]
+    state.add_memlet_path(*path, src_conn=OUTPUT_CONNECTOR_NAME, memlet=dace.Memlet(out))
+    return sdfg
+
+
+@pytest.mark.parametrize("in_map", [False, True])
+@pytest.mark.parametrize("shape", ["inclusive", "exclusive", "strided", "affine"])
+def test_cpu_scan_walks_stepped_operands(shape: str, in_map: bool):
+    n = 100_003  # above the runtime's parallel threshold
+    A = np.random.default_rng(0).integers(-9, 9, (n, 3))
+    C = np.random.default_rng(1).integers(-1, 2, (n, 3))
+    B = np.full((n, 3), 7)
+    stepped_scan(shape, n, in_map)(A=A.copy(), C=C.copy(), B=B)
+
+    stride = 4 if shape == "strided" else 1
+    expected = np.zeros(n, np.int64)
+    for k in range(n):
+        previous = expected[k - stride] if k >= stride else 0
+        if shape == "exclusive":
+            expected[k] = expected[k - 1] + A[k - 1, 1] if k else 0
+        elif shape == "affine":
+            expected[k] = C[k, 2] * previous + A[k, 1]
+        else:
+            expected[k] = previous + A[k, 1]
+    np.testing.assert_array_equal(B[:, 0], expected)
+    assert (B[:, 1:] == 7).all()
