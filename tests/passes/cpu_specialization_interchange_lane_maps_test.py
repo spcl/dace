@@ -10,8 +10,9 @@ import pytest
 import dace
 from dace import nodes
 from dace.libraries.standard.nodes import Reduce
+from dace.properties import CodeBlock
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import (
     InterchangeLoopsIntoLaneMaps,
     iterator_indexes,
@@ -341,25 +342,36 @@ def test_the_columns_under_an_unfolded_small_nest_run_on_threads():
     sdfg.add_node(loop, is_start_block=True)
     state = loop.add_state("assemble", is_start_block=True)
     square, square_exit = state.add_map("square", {"m": "0:2", "n": "0:2"})
-    column, column_exit = state.add_map("column", {"l": "0:NL"})
-    one = state.add_tasklet("one", {}, {"o"}, "o = 1")
-    state.add_nedge(square, column, dace.Memlet())
-    state.add_nedge(column, one, dace.Memlet())
-    state.add_memlet_path(
-        one, column_exit, square_exit, state.add_write("a"), src_conn="o", memlet=dace.Memlet("a[m, n, l]")
-    )
+    # A branch between the axes and the columns: a nest of several states, which only an empty state takes inline
+    body = dace.SDFG("columns")
+    body.add_symbol("NL", dace.int64)
+    body.add_array("a", [2, 2, NL], dace.float64)
+    branch = ConditionalBlock("diagonal")
+    body.add_node(branch, is_start_block=True)
+    for condition, value in (("m == n", 1), (None, 2)):
+        region = ControlFlowRegion(f"set_{value}", sdfg=body)
+        branch.add_branch(None if condition is None else CodeBlock(condition), region)
+        region.add_state(f"columns_{value}", is_start_block=True).add_mapped_tasklet(
+            f"column_{value}", {"l": "0:NL"}, {}, f"o = {value}", {"o": dace.Memlet("a[m, n, l]")}, external_edges=True
+        )
+    nest = state.add_nested_sdfg(body, {}, {"a"}, symbol_mapping={"m": "m", "n": "n", "NL": NL})
+    state.add_nedge(square, nest, dace.Memlet())
+    state.add_memlet_path(nest, square_exit, state.add_write("a"), src_conn="a", memlet=dace.Memlet("a[m, n, 0:NL]"))
     # A second statement in the state keeps the loop's nest from being inlined into it
     state.add_mapped_tasklet("two", {"j": "0:NL"}, {}, "o = 2", {"o": dace.Memlet("b[j]")}, external_edges=True)
+    # ...ordered after the nest, so the nest cannot be isolated in a state of its own either
+    second = next(n for n in state.data_nodes() if n.data == "b")
+    state.add_nedge(square_exit, second, dace.Memlet())
     sdfg.validate()
 
     assert unfold_small_maps(loop, None, sdfg.facts()) == 1
     sdfg.validate()
 
     code = sdfg.generate_code()[0].clean_code
-    assert re.search(r"#pragma omp parallel for[^\n]*\n\s*for \(auto l =", code), code
+    assert re.search(r"#pragma omp parallel for[^\n]*\n\s*for \(int64_t l = 0", code), code
     a, b = np.zeros((2, 2, 5)), np.zeros(5)
     sdfg(a=a, b=b, NL=5)
-    assert np.all(a == 1) and np.all(b == 2)
+    assert np.all(a == np.where(np.eye(2, dtype=bool), 1, 2)[..., None]) and np.all(b == 2)
 
 
 if __name__ == "__main__":
