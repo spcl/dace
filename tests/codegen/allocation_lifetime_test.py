@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests different allocation lifetimes."""
 
 import re
@@ -1182,6 +1183,37 @@ def test_python_loop_counted_branch_transient():
         assert out[0] == expected
 
 
+def test_a_register_of_literal_size_shared_by_states_is_declared_once():
+    """``span = spans[0]; tmp[0:2 * span + 1] = a; b = tmp``, ``tmp`` five elements in registers: declared again in the
+    block of the first state, it left the second one a null pointer (cp2k_grid_integrate's ``rel`` on the GPU)."""
+    sdfg = dace.SDFG("literal_register_two_states")
+    sdfg.add_symbol("span", dace.int64)
+    sdfg.add_array("spans", [1], dace.int64)
+    for name in ("a", "b"):
+        sdfg.add_array(name, [5], dace.float64)
+    sdfg.add_transient("tmp", ["2 * span + 1"], dace.float64, storage=dace.StorageType.Register)
+    sdfg.arrays["tmp"].total_size = 5
+    entry = sdfg.add_state("entry", is_start_block=True)
+    fill = sdfg.add_state_after(entry, "fill", assignments={"span": "spans[0]"})
+    drain = sdfg.add_state_after(fill, "drain")
+    for state, source, target in ((fill, "a", "tmp"), (drain, "tmp", "b")):
+        state.add_mapped_tasklet(
+            f"copy_to_{target}",
+            {"i": "0:2 * span + 1"},
+            {"x": dace.Memlet(f"{source}[i]")},
+            "y = x + 1",
+            {"y": dace.Memlet(f"{target}[i]")},
+            schedule=dace.ScheduleType.Sequential,
+            external_edges=True,
+        )
+
+    code = sdfg.generate_code()[0].clean_code
+    assert len(re.findall(r"\bdouble\s*\*?\s*tmp\b", code)) == 1, code
+    a, b = np.arange(5.0), np.zeros(5)
+    sdfg(spans=np.array([1], dtype=np.int64), a=a, b=b)
+    assert np.array_equal(b, [2.0, 3.0, 4.0, 0.0, 0.0])
+
+
 if __name__ == "__main__":
     test_determine_alloc_scope()
     test_determine_alloc_state()
@@ -1228,3 +1260,4 @@ if __name__ == "__main__":
     test_python_branch_in_loop_transient()
     test_python_branch_sized_transient_after_if_else()
     test_python_loop_counted_branch_transient()
+    test_a_register_of_literal_size_shared_by_states_is_declared_once()
