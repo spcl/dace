@@ -2864,7 +2864,7 @@ class SymbolResolver:
 
     def facts_at(self, block: "ControlFlowBlock", node: nd.Node | None = None) -> symbolic.Facts:
         """Facts inside ``block`` (a loop's body), or at ``node`` of the state ``block``. Includes the SDFG's facts, the
-        ranges of enclosing loops and maps whose step sign is known, and the enclosing SDFG's facts translated through
+        ranges of enclosing maps and of loops whose step sign is known, and the enclosing SDFG's facts translated through
         the symbol mapping."""
         if node is None:
             return self.facts_in_scope(block, None)
@@ -2962,9 +2962,12 @@ class SymbolResolver:
                 if name not in bound_integers or read & noninteger:
                     continue
                 sign = sympy.sympify(step)
-                low, high = (low, high) if sign.is_positive else (high, low) if sign.is_negative else (None, None)
+                if sign.is_negative:
+                    low, high = high, low
+                elif not sign.is_positive and isinstance(owner, LoopRegion):  # Maps are ascending
+                    continue
                 # Skips provably empty ranges
-                if low is not None and not (sympy.sympify(high) - sympy.sympify(low)).is_negative:
+                if not (sympy.sympify(high) - sympy.sympify(low)).is_negative:
                     range_bounds = [
                         symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(low), symbolic.symbol(name)),
                         symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol(name), sympy.sympify(high)),

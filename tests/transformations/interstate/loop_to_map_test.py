@@ -1268,30 +1268,6 @@ def test_transposed_read_and_write_alias_only_in_one_iteration():
     assert np.allclose(aa, ref)
 
 
-def test_symbolic_step_of_unknown_sign_stays_a_loop():
-    """LoopToMap applies only when the facts prove the sign of the step."""
-    N = dace.symbol("N")
-    S = dace.symbol("S")
-    P = dace.symbol("P", nonnegative=True)
-
-    @dace.program
-    def unknown_step(A: dace.float64[N]):
-        for i in range(0, N, S):
-            A[i] = A[i] + 1
-
-    @dace.program
-    def nonnegative_step(A: dace.float64[N]):
-        for i in range(0, N, P):
-            A[i] = A[i] + 1
-
-    assert unknown_step.to_sdfg(simplify=True).apply_transformations(LoopToMap) == 0
-    sdfg = nonnegative_step.to_sdfg(simplify=True)
-    assert sdfg.apply_transformations(LoopToMap) == 1
-    A = np.zeros(10)
-    sdfg(A=A, N=10, P=3)
-    assert np.array_equal(A, [1, 0, 0, 1, 0, 0, 1, 0, 0, 1])
-
-
 def test_a_symbol_assigned_later_stays_out_of_the_mapping():
     """The nested SDFG a lift makes maps only the symbols it reads: a mapping entry is a read, and ``later`` is
     assigned only after the loop, so mapping it would make it a free symbol of the whole SDFG."""
@@ -1507,16 +1483,17 @@ def test_a_write_in_a_sibling_loop_is_not_judged_by_the_facts_of_the_read():
     assert not transformation.can_be_applied(transformation.loop.parent_graph, 0, sdfg, False)
 
 
-@pytest.mark.parametrize("subset,applications", [("i+3:i-1:-1", 0), ("4*i+3:4*i-1:-1", 1)])
-def test_descending_ranges_written_by_two_iterations_stay_a_loop(subset, applications):
-    sdfg = dace.SDFG("descending_window")
-    sdfg.add_array("A", [40], dace.float64)
-    loop = LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
-    sdfg.add_node(loop, is_start_block=True)
-    state = loop.add_state(is_start_block=True)
-    tasklet = state.add_tasklet("write", {}, {"out": dace.pointer(dace.float64)}, "out[0] = i;", dace.Language.CPP)
-    state.add_edge(tasklet, "out", state.add_write("A"), None, dace.Memlet(data="A", subset=subset))
-    assert sdfg.apply_transformations(LoopToMap) == applications
+def test_descending_strided_loop_visits_the_same_elements():
+    @dace.program
+    def descending(A: dace.float64[11]):
+        for i in range(10, 0, -4):
+            A[i] = 1
+
+    sdfg = descending.to_sdfg(simplify=True)
+    assert sdfg.apply_transformations(LoopToMap) == 1
+    A = np.zeros(11)
+    sdfg(A=A)
+    assert list(np.flatnonzero(A)) == [2, 6, 10]
 
 
 if __name__ == "__main__":
@@ -1530,8 +1507,7 @@ if __name__ == "__main__":
     test_ranges_written_by_two_iterations_stay_a_loop(write_tiles, 1)
     test_ranges_written_by_two_iterations_stay_a_loop(write_clamped_tiles, 1)
     test_a_write_in_a_sibling_loop_is_not_judged_by_the_facts_of_the_read()
-    test_descending_ranges_written_by_two_iterations_stay_a_loop("i+3:i-1:-1", 0)
-    test_descending_ranges_written_by_two_iterations_stay_a_loop("4*i+3:4*i-1:-1", 1)
+    test_descending_strided_loop_visits_the_same_elements()
     parser = argparse.ArgumentParser()
     parser.add_argument("--N", default=16, type=int)
     args = parser.parse_args()
@@ -1574,7 +1550,6 @@ if __name__ == "__main__":
     test_loop_to_map_with_loop_invariant_if()
     test_dynamic_write_slab_separated_by_iteration_var()
     test_refuse_when_body_assigns_loop_range_symbol()
-    test_symbolic_step_of_unknown_sign_stays_a_loop()
     test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type()
 
 

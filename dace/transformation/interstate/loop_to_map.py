@@ -5,7 +5,6 @@ import copy
 import warnings
 from collections import defaultdict
 from collections.abc import Iterator
-from typing import Any
 
 import sympy as sp
 from ordered_set import OrderedSet
@@ -17,7 +16,6 @@ from dace.sdfg import SDFG, SDFGState, dealias
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
-from dace.sdfg.propagation import ascending_range
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -39,9 +37,7 @@ IndexExpr = str | int | symbolic.SymbolicType
 
 def _check_range(subset: subsets.Subset, a: IndexExpr, itersym: symbolic.symbol, b: IndexExpr, step: IndexExpr) -> bool:
     found = False
-    for rb, re, rs in subset.ndrange():
-        if (rs < 0) == True:  # The range runs downwards
-            rb, re = re, rb
+    for rb, re, _ in subset.ndrange():
         if rb != 0:
             m = rb.match(a * itersym + b)
             if m is None:
@@ -63,14 +59,14 @@ def writes_disjoint_elements(
     subset: subsets.Subset, itervar: str, step: IndexExpr, varying: OrderedSet[str], facts: symbolic.Facts
 ) -> bool:
     """Whether two iterations write disjoint ranges in some dimension. ``varying`` symbols may differ between them."""
-    direction = step_direction(step, facts)
+    step = symbolic.pystr_to_symbolic(step)
+    direction = -1 if (step < 0) == True else 1
     names = {itervar, *varying, *(str(s) for s in subset.free_symbols if str(s).startswith(NESTED_PREFIX))}
     later = {name: sp.Symbol(f"later:{name}") for name in names}
-    first, second = (symbolic.symbol(itervar), later[itervar])[:: direction or 1]
+    first, second = (symbolic.symbol(itervar), later[itervar])[::direction]
     known = [relation for relation in facts.known() if symbolic.relation_names(relation) & names]
     ordered = [
-        symbolic.Relation(symbolic.RelationKind.LE, first + distance, second)
-        for distance in (1, symbolic.pystr_to_symbolic(step) * (direction or 1))
+        symbolic.Relation(symbolic.RelationKind.LE, first + distance, second) for distance in (1, step * direction)
     ]
     try:
         both = symbolic.Facts(
@@ -79,8 +75,8 @@ def writes_disjoint_elements(
         )
     except symbolic.InconsistentPremisesError:
         return True  # The loop has no second iteration
-    for rb, re, rs in subset.ndrange():
-        begin, end = (symbolic.pystr_to_symbolic(bound) for bound in ((re, rb) if (rs < 0) == True else (rb, re)))
+    for rb, re, _ in subset.ndrange():
+        begin, end = symbolic.pystr_to_symbolic(rb), symbolic.pystr_to_symbolic(re)
         # Each argument bounds a clamped end such as ``min(i + 4, N)``
         clamp = next((term for term in sp.Add.make_args(end) if isinstance(term, sp.Min)), None)
         for bound in [end] if clamp is None else [end - clamp + arg for arg in clamp.args]:
@@ -414,16 +410,6 @@ def symbols_assigned_before_use(loop: LoopRegion, itervar: str) -> set[str] | No
     return symbols_that_may_be_used
 
 
-def step_direction(step: Any, facts: symbolic.Facts) -> int | None:
-    """``1`` for a step provably ``>= 0``, ``-1`` for one provably ``<= 0``, else None."""
-    step = sp.sympify(step)
-    if symbolic.provably_nonnegative(step, facts):
-        return 1
-    if symbolic.provably_nonnegative(-step, facts):
-        return -1
-    return None
-
-
 @properties.make_properties
 @xf.explicit_cf_compatible
 class LoopToMap(xf.MultiStateTransformation):
@@ -453,11 +439,6 @@ class LoopToMap(xf.MultiStateTransformation):
         sset.update(sdfg.arrays)
         t = dtypes.result_type_of(infer_expr_type(start, sset), infer_expr_type(step, sset), infer_expr_type(end, sset))
         if not t in dtypes.INTEGER_TYPES:
-            return False
-
-        facts = SymbolResolver().facts_at(self.loop)
-
-        if step_direction(step, facts) is None:
             return False
 
         # Loops containing break, continue, or returns may not be turned into a map.
@@ -825,14 +806,13 @@ class LoopToMap(xf.MultiStateTransformation):
         return True
 
     def apply(self, graph: ControlFlowRegion, sdfg: sd.SDFG):
-        from dace.sdfg.propagation import align_memlet
+        from dace.sdfg.propagation import _positive_step_range, align_memlet
 
         # Obtain loop information
         itervar = self.loop.loop_variable
         start = loop_analysis.get_init_assignment(self.loop)
         end = loop_analysis.get_loop_end(self.loop)
         step = loop_analysis.get_loop_stride(self.loop)
-        negative_step = step_direction(step, SymbolResolver().facts_at(self.loop)) == -1
 
         nsdfg = None
 
@@ -1027,9 +1007,8 @@ class LoopToMap(xf.MultiStateTransformation):
             if sym not in nsdfg.symbols and sym in sdfg.symbols:
                 nsdfg.add_symbol(sym, sdfg.symbols[sym])
 
-        if negative_step:
-            # If step is negative, we have to flip start and end to produce a correct map with a positive increment.
-            start, end, step = ascending_range(start, end, step)
+        # Maps are ascending
+        start, end, step = _positive_step_range(start, end, step)
 
         source_nodes = body.source_nodes()
         sink_nodes = body.sink_nodes()

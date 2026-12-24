@@ -61,9 +61,9 @@ def test_map_entry_does_not_know_its_own_parameter_range():
     assert symbolic.ask(le("0", "j"), SymbolResolver().facts_at(state, entry)) is symbolic.Truth.UNKNOWN
 
 
-def test_step_of_unknown_sign_gives_no_range():
+def test_a_map_is_ascending_whatever_its_step():
     _, state, _, tasklet = map_state("S")
-    assert symbolic.ask(le("0", "j"), SymbolResolver().facts_at(state, tasklet)) is symbolic.Truth.UNKNOWN
+    assert symbolic.ask(le("0", "j"), SymbolResolver().facts_at(state, tasklet)) is symbolic.Truth.TRUE
 
 
 def test_a_range_empty_by_the_facts_yields_facts_rather_than_a_contradiction():
@@ -354,7 +354,7 @@ if __name__ == "__main__":
     test_loop_header_does_not_know_the_iterator_range()
     test_map_body_knows_the_parameter_range()
     test_map_entry_does_not_know_its_own_parameter_range()
-    test_step_of_unknown_sign_gives_no_range()
+    test_a_map_is_ascending_whatever_its_step()
     test_a_range_empty_by_the_facts_yields_facts_rather_than_a_contradiction()
     test_nested_sdfg_inherits_outer_ranges_through_its_symbol_mapping()
     test_nested_sdfg_premise_provable_from_the_mapping_is_valid()

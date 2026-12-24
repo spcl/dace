@@ -43,15 +43,34 @@ def test_strided_windows_with_a_symbolic_size(size):
     assert elements(subset) == accessed("i:i+2", f"1:{size}:2")
 
 
-@pytest.mark.parametrize("map_range,size", [("0:4*N:4", "M"), ("0:N:4", "N")])
-def test_the_end_of_the_map_stays_the_end_of_the_subset(map_range, size):
-    begin, end, _ = subsets.Range.from_string(map_range)[0]
-    assert propagated("i:i+4", map_range, size) == subsets.Range([(begin, end, 1)])
+def test_windows_that_divide_the_map_end_with_it():
+    assert propagated("i:i+4", "0:4*N:4", "M") == subsets.Range.from_string("0:4*N")
 
 
-@pytest.mark.parametrize("access", ["i:i+6:4:2", "3*i:3*i+6:4:2"])
-def test_shifted_tiles_are_covered(access):
-    assert elements(propagated(access, "0:5")) >= accessed(access, "0:5")
+@pytest.mark.parametrize("size", [1, 9, 12])
+@pytest.mark.parametrize("access", ["i:i+4", "i:min(i+4,N)"])
+def test_tiles_with_a_symbolic_size(access, size):
+    """Full tiles run past ``N``, clipped tiles end at it."""
+    subset = propagated(access, "0:N:4", "N")
+    subset.replace({"N": size})
+    assert elements(subset) == accessed(access.replace("N", str(size)), f"0:{size}:4")
+
+
+@pytest.mark.parametrize("offset", ["j", "15*j", "20*j"])
+def test_nested_strided_windows_keep_an_integer_step(offset):
+    """``A[3*i + j:3*i + j + 2]`` over two nested maps had step 3/2."""
+    access = f"3*i+{offset}:3*i+{offset}+2"
+    array = dace.data.Array(dace.float64, [200])
+    inner = propagate_subset([dace.Memlet(data="A", subset=access)], array, ["i"], subsets.Range.from_string("0:5"))
+    outer = propagate_subset([inner], array, ["j"], subsets.Range.from_string("0:4")).subset
+    assert outer[0][2] == 1
+    assert elements(outer) >= set().union(*(accessed(access.replace("j", str(j)), "0:5") for j in range(4)))
+
+
+@pytest.mark.parametrize("access", ["20-i", "20-2*i", "20-i:22-i", "20-2*i:22-2*i"])
+@pytest.mark.parametrize("map_range", ["0:5", "0:7:2", "0:8:3"])
+def test_negative_factors_are_covered(access, map_range):
+    assert elements(propagated(access, map_range)) >= accessed(access, map_range)
 
 
 if __name__ == "__main__":
@@ -59,7 +78,12 @@ if __name__ == "__main__":
         test_strided_windows_are_covered_exactly(strided_range)
     for map_end in (1, 6, 7):
         test_strided_windows_with_a_symbolic_size(map_end)
-    test_the_end_of_the_map_stays_the_end_of_the_subset("0:4*N:4", "M")
-    test_the_end_of_the_map_stays_the_end_of_the_subset("0:N:4", "N")
-    for tiled_access in ("i:i+6:4:2", "3*i:3*i+6:4:2"):
-        test_shifted_tiles_are_covered(tiled_access)
+    test_windows_that_divide_the_map_end_with_it()
+    for tile_access in ("i:i+4", "i:min(i+4,N)"):
+        for tiled_size in (1, 9, 12):
+            test_tiles_with_a_symbolic_size(tile_access, tiled_size)
+    for nested_offset in ("j", "15*j", "20*j"):
+        test_nested_strided_windows_keep_an_integer_step(nested_offset)
+    for mirrored_access in ("20-i", "20-2*i", "20-i:22-i", "20-2*i:22-2*i"):
+        for mirrored_range in ("0:5", "0:7:2", "0:8:3"):
+            test_negative_factors_are_covered(mirrored_access, mirrored_range)
