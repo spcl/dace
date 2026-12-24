@@ -20,13 +20,16 @@ Everything outside the strided maps runs once per LANE, not once per iteration. 
 running it several times changes nothing. A tasklet that updates a shared container it also reads
 (``b[i] -= s``, lu's ``A[i, j] -= s``) would apply once per lane, so it runs on lane 0 alone, between
 two ``__syncthreads()`` every lane reaches: the first keeps lane 0 from writing what other lanes still
-read, the second publishes the write. A kernel is left alone when its body outside the strided maps
+read, the second publishes the write. An inner map that only sums takes the lanes only where a block per sum pays
+(:mod:`~dace.transformation.passes.gpu_specialization.block_per_sum`), else each thread walks its own. A kernel is left
+alone when its body outside the strided maps
 accumulates (a write-conflict-resolved memlet other than an idempotent max, min, and, or), holds a library
 node (its own lowering may need the block), when a strided map leaves a lane-private container other code reads afterwards (each lane
 would hold only its own share of it), or when code outside the strided maps fills a per-thread buffer of
 runtime size (each lane would allocate and fill all of it).
 """
 
+import copy
 from typing import Any
 
 import sympy
@@ -47,8 +50,11 @@ from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.warp_tiling import WarpTiling
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
+from dace.transformation.passes.gpu_specialization.block_per_sum import block_per_sum, version_by_owners
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import block_states
+from dace.transformation.passes.gpu_specialization.resident_blocks import DeviceLimits
 from dace.transformation.passes.length_one_array_scalar_conversion import control_flow_reads
+from dace.transformation.passes.loop_specialization import proven_by_a_branch
 from dace.transformation.passes.lower_dynamic_thread_block_maps import scope_has_dynamic_map
 from dace.transformation.passes.minimize_access_strides import (
     UndecidableStride,
@@ -57,6 +63,7 @@ from dace.transformation.passes.minimize_access_strides import (
 )
 from dace.transformation.passes.move_array_out_of_kernel import (
     MoveArrayOutOfKernel,
+    assigns_symbol,
     is_move_candidate,
     move_array,
     plan_lift,
@@ -663,6 +670,68 @@ def run_after_barrier(node: nodes.Tasklet, state: SDFGState) -> None:
     state.add_order(fence, node)
 
 
+def unroll_small_maps(state: SDFGState, kernel: nodes.MapEntry, resolver: SymbolResolver) -> None:
+    """A constant map too small for the lanes runs in each thread, unrolled."""
+    for inner_state, inner in xfh.get_internal_scopes(state, kernel, immediate=True):
+        if (
+            isinstance(inner, nodes.MapEntry)
+            and inner.map.schedule == dtypes.ScheduleType.Sequential
+            and not symbolic.issymbolic(inner.map.range.num_elements())
+            and too_small(inner_state, inner, resolver)
+        ):
+            inner.map.unroll = True
+
+
+def folds_one_element(state: SDFGState, inner: nodes.MapEntry) -> bool:
+    """Whether every output of ``inner`` is one element it accumulates into."""
+    outputs = [edge.data for edge in state.out_edges(state.exit_node(inner)) if not edge.data.is_empty()]
+    return bool(outputs) and all(memlet.wcr is not None and memlet.subset.num_elements() == 1 for memlet in outputs)
+
+
+def terms_before_launch(state: SDFGState, kernel: nodes.MapEntry, owner: SDFGState, inner: nodes.MapEntry) -> Any:
+    """The iterations of ``inner``, a map of ``owner`` inside ``kernel``, in symbols ``state`` defines before the
+    launch; ``None`` if it varies with the kernel's iterations or the kernel computes it."""
+    terms, sdfg = inner.map.range.num_elements(), owner.sdfg
+    if owner is not state and any(str(sym) in inner.in_connectors for sym in inner.map.range.free_symbols):
+        return None
+    while sdfg is not state.sdfg and symbolic.issymbolic(terms):
+        if any(assigns_symbol(sdfg, str(sym)) for sym in terms.free_symbols):
+            return None
+        mapping = {
+            str(name): symbolic.pystr_to_symbolic(value)
+            for name, value in required(sdfg.parent_nsdfg_node).symbol_mapping.items()
+        }
+        terms = terms.subs(
+            {sym: mapping[str(sym)] for sym in terms.free_symbols if str(sym) in mapping}, simultaneous=True
+        )
+        sdfg = required(sdfg.parent_sdfg)
+    if not symbolic.issymbolic(terms):
+        return terms
+    known = state.symbols_defined_at(kernel).keys() - set(kernel.map.params)
+    return terms if {str(sym) for sym in terms.free_symbols} <= known else None
+
+
+def block_test(state: SDFGState, kernel: nodes.MapEntry, limits: list[DeviceLimits]) -> bool | str:
+    """Whether the lanes of a block may take the inner maps of ``kernel``, or a condition for the run. Inner maps that
+    only sum follow :func:`~dace.transformation.passes.gpu_specialization.block_per_sum.block_per_sum`; a sum whose
+    length the kernel itself reads (a sparse row) or varies has its own width and stays."""
+    strided = strided_maps(state, kernel)
+    if not strided or not all(folds_one_element(owner, inner) for owner, inner in strided):
+        return True
+    if any(bounded_by_memory(owner, inner) for owner, inner in strided):
+        return True
+    terms = [terms_before_launch(state, kernel, owner, inner) for owner, inner in strided]
+    # A kernel the lanes cannot take needs no second version
+    if any(extent is None for extent in terms) or single_lane_nodes(state, kernel, strided) is None:
+        return True
+    facts = SymbolResolver().facts_at(state, kernel)
+    # The longest sum decides: the others share its lanes
+    tests = [block_per_sum(kernel.map.range.num_elements(), extent, facts, limits) for extent in dict.fromkeys(terms)]
+    if True in tests or not any(tests):
+        return True in tests
+    return " or ".join(f"({test})" for test in tests if test) if len(tests) > 1 else tests[0]
+
+
 @properties.make_properties
 class BlockTileKernels(ppl.Pass):
     """Run each eligible kernel one block per outer iteration, its inner parallel maps across the lanes."""
@@ -676,104 +745,120 @@ class BlockTileKernels(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """Tile every kernel :func:`single_lane_nodes` accepts.
+        """Tile every kernel :func:`single_lane_nodes` accepts and :func:`block_test` does not leave to one thread per
+        iteration.
 
         :param sdfg: the offloaded SDFG, in place.
         :param pipeline_results: unused.
         :returns: how many kernels were tiled, or ``None`` if none were.
         """
-        kernels = [
-            (node, state)
-            for node, state in sdfg.all_nodes_recursive()
-            if isinstance(node, nodes.MapEntry) and is_kernel(state, node)
-        ]
-        tiled = 0
+        limits: list[DeviceLimits] = []  # asked for at the first kernel whose counts need them, once
+        kernels: dict[SDFGState, list[nodes.MapEntry]] = {}
+        for node, state in sdfg.all_nodes_recursive():
+            if isinstance(node, nodes.MapEntry) and is_kernel(state, node):
+                kernels.setdefault(state, []).append(node)
         resolver = SymbolResolver()
-        for kernel, state in kernels:
-            # A constant map too small for the lanes runs in each thread, unrolled
-            for inner_state, inner in xfh.get_internal_scopes(state, kernel, immediate=True):
-                if (
-                    isinstance(inner, nodes.MapEntry)
-                    and inner.map.schedule == dtypes.ScheduleType.Sequential
-                    and not symbolic.issymbolic(inner.map.range.num_elements())
-                    and too_small(inner_state, inner, resolver)
-                ):
-                    inner.map.unroll = True
-            if xfh.gpu_map_has_explicit_threadblocks(state, kernel) or scope_has_dynamic_map(state, kernel):
-                continue
-            strided = strided_maps(state, kernel)
-            # Every inner map the kernel's own threads coalesce: one thread per iteration walks them, untiled
-            if not strided and any(
-                isinstance(inner, nodes.MapEntry) and coalesced_by_the_kernel(inner_state, kernel, inner)
-                for inner_state, inner in xfh.get_internal_scopes(state, kernel, immediate=True)
-            ):
-                continue
-            fills = give_blocks_their_containers(state, kernel, strided)
-            if fills_per_lane_buffer(state, kernel, strided):
-                continue
-            lanes = single_lane_nodes(state, kernel, strided)
-            if lanes is None:
-                continue
-            single, waiting, blocks = lanes
-            # The lane counterpart of OpenMP collapse(n): lanes stride the flattened space of a collapsed map.
-            collapsed = [(owner, flatten_collapsed_map(owner, inner)) for owner, inner in strided]
-            flattened = any(after[1] is not before[1] for after, before in zip(collapsed, strided))
-            strided = collapsed
-            private = lane_private_containers(state, kernel)
-            shared = {
-                entry: {
-                    edge.data.data
-                    for edge in owner.out_edges(owner.exit_node(entry))
-                    if not edge.data.is_empty() and (owner.sdfg, edge.data.data) not in private
-                }
-                for owner, entry in strided
+        for state, found in kernels.items():
+            for kernel in found:
+                unroll_small_maps(state, kernel, resolver)
+        return sum(self.tile_state(sdfg, state, found, limits) for state, found in kernels.items()) or None
+
+    def tile_state(
+        self, sdfg: SDFG, state: SDFGState, kernels: list[nodes.MapEntry], limits: list[DeviceLimits]
+    ) -> int:
+        """Tile ``kernels`` of ``state``, versioned on the counts that choose between a thread and a block per
+        iteration where only the run knows them.
+
+        :returns: how many kernels were tiled, both versions counted."""
+        tests = {kernel: block_test(state, kernel, limits) for kernel in kernels}
+        condition = " and ".join(dict.fromkeys(test for test in tests.values() if isinstance(test, str)))
+        versions = [(state, tests)]
+        if condition and not proven_by_a_branch(state, condition):
+            threads = copy.deepcopy(state)
+            # A decided kernel is the same in both versions
+            decided = {threads.node(state.node_id(kernel)): test is True for kernel, test in tests.items()}
+            version_by_owners(state, threads, condition)
+            versions.append((threads, decided))
+        return sum(
+            self.tile_kernel(sdfg, version, kernel)
+            for version, kernel_tests in versions
+            for kernel, test in kernel_tests.items()
+            if test
+        )
+
+    def tile_kernel(self, sdfg: SDFG, state: SDFGState, kernel: nodes.MapEntry) -> bool:
+        """Run ``kernel`` one block per iteration, if that is sound (:func:`single_lane_nodes`)."""
+        if xfh.gpu_map_has_explicit_threadblocks(state, kernel) or scope_has_dynamic_map(state, kernel):
+            return False
+        strided = strided_maps(state, kernel)
+        # Every inner map the kernel's own threads coalesce: one thread per iteration walks them, untiled
+        if not strided and any(
+            isinstance(inner, nodes.MapEntry) and coalesced_by_the_kernel(inner_state, kernel, inner)
+            for inner_state, inner in xfh.get_internal_scopes(state, kernel, immediate=True)
+        ):
+            return False
+        fills = give_blocks_their_containers(state, kernel, strided)
+        if fills_per_lane_buffer(state, kernel, strided):
+            return False
+        lanes = single_lane_nodes(state, kernel, strided)
+        if lanes is None:
+            return False
+        single, waiting, blocks = lanes
+        # The lane counterpart of OpenMP collapse(n): lanes stride the flattened space of a collapsed map.
+        collapsed = [(owner, flatten_collapsed_map(owner, inner)) for owner, inner in strided]
+        flattened = any(after[1] is not before[1] for after, before in zip(collapsed, strided))
+        strided = collapsed
+        private = lane_private_containers(state, kernel)
+        shared = {
+            entry: {
+                edge.data.data
+                for edge in owner.out_edges(owner.exit_node(entry))
+                if not edge.data.is_empty() and (owner.sdfg, edge.data.data) not in private
             }
-            # A range read from memory is a sparse row, tens of iterations long: a full block would idle most of its
-            # lanes, so a row folded into one element takes a warp (Bell and Garland's CSR-vector kernel) and a
-            # collapsed ragged map, several axes long, loaded_bound_lanes().
-            width = lane_width(strided)
-            if flattened and all(bounded_by_memory(owner, inner) for owner, inner in strided):
-                width = loaded_bound_lanes()
-            elif folds_rows(state, strided):
-                width = gpu_warp_size()
-            # WarpTiling strides the non-serial maps; the serial pinning re-applies to each lane's loop.
-            for owner, inner in strided:
-                inner.map.schedule = dtypes.ScheduleType.Default
-                inner.specialization_hint = lane_strided_hint(owner, inner, lane_strided(width))
-            WarpTiling.apply_to(
-                state.sdfg,
-                # The block collective at any width: a CPF unit has no dace:: runtime to call warpReduce from.
-                options={"warp_size": width, "replicate_maps": False, "block_collective": True},
-                verify=False,
-                annotate=False,
-                mapentry=kernel,
-            )
-            # Only this kernel changed, and nesting its lane-zero code below takes the memlets around it
-            propagation.propagate_memlets_map_scope(state.sdfg, state, kernel)
-            # WarpTiling nests the body, so each tasklet is found again by identity.
-            owners = {node: owner for node, owner in sdfg.all_nodes_recursive() if node in single or node in waiting}
-            for node in single:
-                run_on_lane_zero(node, owners[node])
-            for node in waiting:
-                run_after_barrier(node, owners[node])
-            for block in blocks:
-                run_block_on_lane_zero(block)
-            for fill in fills:
-                fence_with_barriers(fill)
-            exits = [
-                (node, owner)
-                for node, owner in sdfg.all_nodes_recursive()
-                if isinstance(node, nodes.MapExit) and owner.entry_node(node) in shared
-            ]
-            for node, owner in exits:
-                fence_after(node, owner, shared[owner.entry_node(node)])
-            for lane_map in state.scope_children()[kernel]:
-                if (
-                    isinstance(lane_map, nodes.MapEntry)
-                    and lane_map.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
-                ):
-                    lane_map.specialization_hint = BLOCK_TILE_HINT
-            # The lane map sizes the block now; a declared block size beside it is a conflict.
-            kernel.map.gpu_block_size = None
-            tiled += 1
-        return tiled or None
+            for owner, entry in strided
+        }
+        # A range read from memory is a sparse row, tens of iterations long: a full block would idle most of its
+        # lanes, so a row folded into one element takes a warp (Bell and Garland's CSR-vector kernel) and a
+        # collapsed ragged map, several axes long, loaded_bound_lanes().
+        width = lane_width(strided)
+        if flattened and all(bounded_by_memory(owner, inner) for owner, inner in strided):
+            width = loaded_bound_lanes()
+        elif folds_rows(state, strided):
+            width = gpu_warp_size()
+        # WarpTiling strides the non-serial maps; the serial pinning re-applies to each lane's loop.
+        for owner, inner in strided:
+            inner.map.schedule = dtypes.ScheduleType.Default
+            inner.specialization_hint = lane_strided_hint(owner, inner, lane_strided(width))
+        WarpTiling.apply_to(
+            state.sdfg,
+            # The block collective at any width: a CPF unit has no dace:: runtime to call warpReduce from.
+            options={"warp_size": width, "replicate_maps": False, "block_collective": True},
+            verify=False,
+            annotate=False,
+            mapentry=kernel,
+        )
+        # Only this kernel changed, and nesting its lane-zero code below takes the memlets around it
+        propagation.propagate_memlets_map_scope(state.sdfg, state, kernel)
+        # WarpTiling nests the body, so each tasklet is found again by identity.
+        owners = {node: owner for node, owner in sdfg.all_nodes_recursive() if node in single or node in waiting}
+        for node in single:
+            run_on_lane_zero(node, owners[node])
+        for node in waiting:
+            run_after_barrier(node, owners[node])
+        for block in blocks:
+            run_block_on_lane_zero(block)
+        for fill in fills:
+            fence_with_barriers(fill)
+        exits = [
+            (node, owner)
+            for node, owner in sdfg.all_nodes_recursive()
+            if isinstance(node, nodes.MapExit) and owner.entry_node(node) in shared
+        ]
+        for node, owner in exits:
+            fence_after(node, owner, shared[owner.entry_node(node)])
+        for lane_map in state.scope_children()[kernel]:
+            if isinstance(lane_map, nodes.MapEntry) and lane_map.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+                lane_map.specialization_hint = BLOCK_TILE_HINT
+        # The lane map sizes the block now; a declared block size beside it is a conflict.
+        kernel.map.gpu_block_size = None
+        return True

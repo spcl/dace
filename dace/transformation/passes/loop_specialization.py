@@ -278,6 +278,20 @@ def version_block(
     return conditional, *regions
 
 
+def proven_by_a_branch(state: SDFGState, condition: str) -> bool:
+    """Whether ``state`` sits in an arm of a conditional that tests ``condition``."""
+    spelled = CodeBlock(condition).as_string  # as a branch stores it
+    region = state.parent_graph
+    while not isinstance(region, SDFG):
+        parent = region.parent_graph
+        if isinstance(parent, ConditionalBlock) and any(
+            branch is region and test is not None and test.as_string == spelled for test, branch in parent.branches
+        ):
+            return True
+        region = parent
+    return False
+
+
 def blocks_of(root: ControlFlowBlock) -> list[ControlFlowBlock]:
     """``root`` and every block inside it, of its own SDFG."""
     return [root] if isinstance(root, SDFGState) else [root, *root.all_control_flow_blocks()]
