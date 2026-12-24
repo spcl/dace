@@ -264,7 +264,7 @@ def test_a_gpu_program_is_one_kernel_where_a_map_reads_what_another_writes_under
 
     kernels = [
         n
-        for n, _ in sdfg.all_nodes_recursive()
+        for n, parent in sdfg.all_nodes_recursive()
         if isinstance(n, nodes.MapEntry) and n.map.schedule == dace.ScheduleType.GPU_Device
     ]
     assert len(kernels) == 1
