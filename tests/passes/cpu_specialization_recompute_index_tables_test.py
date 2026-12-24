@@ -1,10 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """RecomputeIndexTables: an integer index table ``X[i] = base + i`` is recomputed at each gather that reads it."""
 
 import numpy as np
 
 import dace
 from dace import dtypes
+from dace.sdfg import nodes
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 from dace.transformation.passes.cpu_specialization.recompute_index_tables import RecomputeIndexTables
 
@@ -12,8 +14,9 @@ N = dace.symbol("N")
 T = dace.symbol("T")
 
 
-def table_gather_sdfg(name: str, base_written_after: bool) -> dace.SDFG:
-    """``X[i] = base[0] + i`` in one map, ``out[j] = vol[X[j]]`` in the next; optionally ``base`` is rewritten later."""
+def table_gather_sdfg(name: str, base_written_after: bool, base_is_symbol: bool = False) -> dace.SDFG:
+    """``X[i] = base + i`` in one map, ``out[j] = vol[X[j]]`` in the next; ``base`` is a container, optionally rewritten
+    later, or a symbol."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("vol", [N], dace.float64)
     sdfg.add_array("base", [1], dace.int64)
@@ -24,12 +27,19 @@ def table_gather_sdfg(name: str, base_written_after: bool) -> dace.SDFG:
     base, table = state.add_read("base"), state.add_access("X")
     entry, exit_ = state.add_map("table", {"i": "0:T"})
     iota = state.add_tasklet("iota", {}, {"o"}, "o = i")
-    add = state.add_tasklet("add", {"b", "t"}, {"o"}, "o = b + t")
+    if base_is_symbol:
+        add = state.add_tasklet("add", {"t"}, {"o"}, "o = B + t")
+    else:
+        add = state.add_tasklet("add", {"b", "t"}, {"o"}, "o = b + t")
     scalar = state.add_access("s")
     state.add_nedge(entry, iota, dace.Memlet())
     state.add_edge(iota, "o", scalar, None, dace.Memlet("s[0]"))
     state.add_edge(scalar, None, add, "t", dace.Memlet("s[0]"))
-    state.add_memlet_path(base, entry, add, dst_conn="b", memlet=dace.Memlet("base[0]"))
+    if base_is_symbol:
+        sdfg.add_symbol("B", dace.int64)
+        state.remove_node(base)
+    else:
+        state.add_memlet_path(base, entry, add, dst_conn="b", memlet=dace.Memlet("base[0]"))
     state.add_memlet_path(add, exit_, table, src_conn="o", memlet=dace.Memlet("X[i]"))
     state.add_mapped_tasklet(
         "gather",
@@ -61,6 +71,21 @@ def test_an_index_table_is_recomputed_at_its_gather():
     assert np.array_equal(out, vol[5:13])
 
 
+# Reproducer: blasst's key positions ``kv_start + arange(128)`` read no container, so the recomputation at the gather
+# had no in-edge, left the gather's map, and the CPU finalize raised "Leftover nodes in queue"
+def test_a_table_of_symbols_only_is_recomputed_inside_its_gather():
+    sdfg = table_gather_sdfg("index_table_of_symbols", False, base_is_symbol=True)
+    assert RecomputeIndexTables().apply_pass(sdfg, {}) == 1
+    [state] = sdfg.states()
+    [recompute] = [n for n in state.nodes() if isinstance(n, nodes.Tasklet) and n.label.endswith("_at_read")]
+    assert state.scope_dict()[recompute].map.label == "gather_map"
+    sdfg.validate()
+    vol = np.arange(32, dtype=np.float64) * 0.5
+    out = np.zeros(8)
+    sdfg(vol=vol, base=np.array([0], dtype=np.int64), out=out, N=32, T=8, B=5)
+    assert np.array_equal(out, vol[5:13])
+
+
 def test_a_table_whose_input_is_rewritten_in_the_state_stays():
     """A second write of ``base`` in the state could land between the table and the gather: the table stays."""
     sdfg = table_gather_sdfg("index_table_kept", True)
@@ -89,5 +114,6 @@ def test_a_table_a_map_exit_only_orders_is_left_alone():
 
 if __name__ == "__main__":
     test_an_index_table_is_recomputed_at_its_gather()
+    test_a_table_of_symbols_only_is_recomputed_inside_its_gather()
     test_a_table_whose_input_is_rewritten_in_the_state_stays()
     test_a_table_a_map_exit_only_orders_is_left_alone()

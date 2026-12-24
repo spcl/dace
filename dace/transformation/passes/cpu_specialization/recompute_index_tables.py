@@ -145,6 +145,9 @@ def recompute_at(table: Table, path: list[Any]) -> None:
         state.add_memlet_path(
             source, *[e.dst for e in path[:-1]], tasklet, memlet=copy.deepcopy(edge.data), dst_conn=conn
         )
+    if not table.invariant and len(path) > 1:
+        # Without an input, only an ordering edge keeps the recomputation in the reader's scope
+        state.add_nedge(path[-2].dst, tasklet, Memlet())
     name = sdfg.add_scalar(
         table.node.data + "_at",
         sdfg.arrays[table.node.data].dtype,
