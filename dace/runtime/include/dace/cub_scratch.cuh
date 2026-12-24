@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "cuda/cudacommon.cuh"  // gpu* runtime aliases, and the backend runtime header
 #include <cstddef>
@@ -78,7 +79,7 @@ namespace dace {
 
         // Tag structs for the CUB-backed libnodes
 
-        /// Tag for the ``IntegerSort`` libnode's CUB scratch pool.
+        /// Tag for the ``Sort`` and ``IntegerSort`` libnodes' CUB scratch pool.
         struct SortTag {};
 
         /// Tag for the ``Scan`` libnode's CUB scratch pool.

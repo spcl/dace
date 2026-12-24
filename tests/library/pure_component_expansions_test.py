@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The ``pure`` expansions of ``ArgReduce``, ``Scan`` and ``ScatterConflictCheck`` are SDFG components -- loop
 regions and Python tasklets, no C++ -- and compute exactly what the C++ ``CPU`` lowering computes.
 
@@ -317,7 +318,7 @@ def test_speed_driven_choices_keep_the_cpp_lowerings(node_type):
     [
         (ArgReduce, {"Auto", "CPU", "pure", "sequential", "CUDA", "CUDA (block)"}),
         (FindFirst, {"Auto", "CPU", "CUDA", "CUDA (block)", "pure"}),
-        (IntegerSort, {"CPU", "isocpp", "CUDA", "CUDA (block)"}),
+        (IntegerSort, {"CPU", "sequential", "pure", "CUDA"}),
     ],
 )
 def test_cpu_names_the_parallel_cpp_lowering_and_pure_only_sdfg_components(node_type, lowerings):

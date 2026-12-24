@@ -425,7 +425,7 @@ def find_fast_library(device: dtypes.DeviceType) -> list[str]:
         if backend == "cuda":
             # ``CUDA`` for the same reason the CPU branch below carries everything past the vendor
             # BLAS: it is the key the CUB-backed nodes register under (``Scan``'s ``gpucub::DeviceScan``,
-            # ``IntegerSort``'s ``DeviceRadixSort``, ``ArgReduce``'s ``DeviceReduce::ArgMax``,
+            # the sorts' ``DeviceRadixSort``, ``ArgReduce``'s ``DeviceReduce::ArgMax``,
             # ``FindFirst``, ``ScatterConflictCheck``, ``Symmetrize``'s parallel bounding box). Without
             # it every one of them fell through to the serial ``pure`` loop here while canonicalize
             # took the device form, so the GPU column compared library selection, not pipelines.
@@ -443,7 +443,7 @@ def find_fast_library(device: dtypes.DeviceType) -> list[str]:
             # the serial ``pure`` loop under the other measures the priority LIST rather than the
             # hardware. ``CUB`` and ``CUDA`` earn their place here for the same reason they do
             # above: they are the keys the device-primitive nodes register under (``Scan``,
-            # ``IntegerSort``, ``ArgReduce``, ``FindFirst``, ``ScatterConflictCheck``,
+            # ``Sort``, ``IntegerSort``, ``ArgReduce``, ``FindFirst``, ``ScatterConflictCheck``,
             # ``Symmetrize``), and their emitted code names the backend-neutral ``gpucub`` /
             # ``gpu*`` aliases, so one expansion serves both. Each node's own environment still
             # gates whether the library is actually present, except the tensor library's, which is
@@ -472,7 +472,7 @@ def find_fast_library(device: dtypes.DeviceType) -> list[str]:
         # auto_optimize while canonicalize took the fast form.
         #
         # TTGT is transpose+GEMM with no external dependency; ``CPU`` covers the Reduce / ArgReduce /
-        # OpenMP-5 Scan / radix sort / ScatterConflictCheck and the tensor transpose (``dace::ttranspose``;
+        # OpenMP-5 Scan / sorts / ScatterConflictCheck and the tensor transpose (``dace::ttranspose``;
         # HPTT only when a node names it). ``apply_cpu_library_parallelism`` still has the last word on
         # the scope-dependent types, so a node nested in a parallel map keeps its sequential expansion.
         result.append("TTGT")

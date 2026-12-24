@@ -1,11 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """DaCe library exposing sort primitives.
 
-:class:`~dace.libraries.sort.nodes.integer_sort.IntegerSort` is a 1-D integer sort with CPU
-(`ska_sort`), CUDA (`gpucub::DeviceRadixSort`), and a portable `std::sort` fallback, used by
-passes that need to sort integer indices, notably the scatter-conflict guard.
-:class:`~dace.libraries.sort.nodes.sort.Sort` is ``numpy.sort`` / ``numpy.argsort`` along an
-axis of any arithmetic array, stable, one ``std::stable_sort`` per row.
+:class:`~dace.libraries.sort.nodes.sort.Sort` is ``numpy.sort`` / ``numpy.argsort`` along an axis of any real array,
+stable and NaN last. It lowers to :class:`~dace.libraries.sort.nodes.integer_sort.IntegerSort` when the keys are
+integers. Both have CPU and CUDA/HIP lowerings.
 """
 
 from dace.library import register_library

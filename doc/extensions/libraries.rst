@@ -382,6 +382,12 @@ SciPy call is encountered.
   and cuTENSOR.
 * :mod:`dace.libraries.fft` - Fast Fourier transforms with pure and cuFFT
   expansions.
+* :mod:`dace.libraries.sort` - ``numpy.sort`` and ``numpy.argsort`` become the ``Sort`` node, which lowers integer and
+  boolean keys to ``IntegerSort`` on its own. Both are stable and put NaN last. On the CPU ``IntegerSort`` uses
+  `ska_sort <https://github.com/skarupke/ska_sort>`_ (vendored in ``dace/external/ska_sort``, Boost Software License
+  1.0) and other keys use the standard library, with OpenMP threads for many rows or one long row. On the GPU both use
+  CUB or hipCUB. The CPU headers are built with GCC, Clang (libstdc++), Intel ``icpx`` and NVIDIA ``nvc++``, with and
+  without OpenMP. The ``pure`` expansion needs the C++ standard library alone.
 * :mod:`dace.libraries.sparse` - Sparse linear algebra primitives (e.g.,
   SpMM, SpMV) with pure, Intel MKL, and cuSPARSE expansions.
 * :mod:`dace.libraries.comm` - Point-to-point and collective communication

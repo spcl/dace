@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The CPF lowering table, checked against a compiler rather than against itself.
 
 A mapping table is easy to write and easy to get quietly wrong, so nothing here asserts that a
@@ -1241,7 +1242,7 @@ def test_a_guard_with_one_thread_takes_the_sequential_path_without_checking(arit
     assert out[0] == expected
 
 
-#: The two lines ``ExpandIntegerSortPure`` writes, for the same reason the statements above are
+#: The two lines the ``pure`` ``IntegerSort`` writes, for the same reason the statements above are
 #: copied rather than imported.
 SORT_STATEMENT = "std::copy(_in, _in + (n), _out);\nstd::sort(_out, _out + (n));"
 

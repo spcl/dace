@@ -9,3 +9,4 @@ graft dace/libraries
 graft dace/viewer/webclient/external_lib
 graft dace/viewer/templates
 graft dace/external/cub/cub
+graft dace/external/ska_sort

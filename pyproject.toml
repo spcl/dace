@@ -133,6 +133,7 @@ dace = [
     "external/moodycamel/LICENSE.md",
     "external/cub/cub/**/*",
     "external/cub/LICENSE.TXT",
+    "external/ska_sort/*",
     "runtime/include/**/*",
     "libraries/**/include/**/*",
     "libraries/**/*.cmake",
