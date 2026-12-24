@@ -186,9 +186,14 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
         for e in graph.out_edges(map_entry):
             if e.data.is_empty() and e.dst is not map_exit:
                 pairs += [(pred, e.dst) for pred in preds]
+        # What the exit wrote: the write happens behind the node that produced the value, so waiting for that one is
+        # not enough
+        written = [e.dst for e in graph.out_edges(map_exit) if not e.data.is_empty()]
+        written = [dst for dst in written if isinstance(dst, nodes.AccessNode)]
         for e in graph.out_edges(map_exit):
             if e.data.is_empty():
                 pairs += [(tail, e.dst) for tail in tails]
+                pairs += [(dst, e.dst) for dst in written if dst is not e.dst and dst not in closure(graph, [e.dst], True)]
         for e in graph.in_edges(map_exit):
             if e.data.is_empty() and e.src is not map_entry:
                 pairs += [(e.src, succ) for succ in succs]
