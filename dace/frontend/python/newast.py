@@ -62,7 +62,7 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.symbol_repo import interstate_bound_names, relation_names, scope_bound_names
 from dace.sdfg.type_inference import infer_iteration_symbol_type
-from dace.symbolic import inequal_symbols, pystr_to_symbolic
+from dace.symbolic import inequal_extents, inequal_symbols, pystr_to_symbolic
 from dace.utils import until
 
 numpy_version = numpy.lib.NumpyVersion(numpy.__version__)
@@ -6740,6 +6740,15 @@ class ProgramVisitor(ExtNodeVisitor):
             arithmetic = self.arithmetic_over_versions(scalar, stand_ins)
             if arithmetic is not None and self.value_holds_here(arithmetic[0], promoted[1], arithmetic[1]):
                 proven[promoted[0]] = arithmetic[0]
+        if stand_ins:
+            # A value may name another proven symbol. Resolved as far as they go, two equal extents read the same
+            for unused in range(len(proven)):
+                resolved = {
+                    symbol: symbolic.pystr_to_symbolic(value).xreplace(proven) for symbol, value in proven.items()
+                }
+                if resolved == proven:
+                    break
+                proven = resolved
         return proven
 
     def rebinds_like_python(self, container: str, desc: data.Data) -> bool:
@@ -6779,7 +6788,7 @@ class ProgramVisitor(ExtNodeVisitor):
         pairs = [(proved(s), proved(o)) for s, o in zip(sizes, others)]
         # Deriving facts walks the SDFG built so far, once per assignment
         facts = self.proof_facts() if any(extents_need_facts([s], [o], self.sdfg) for s, o in pairs) else None
-        return [(s, o) for (s, o), pair in zip(zip(sizes, others), pairs) if inequal_symbols(*pair, facts)]
+        return [(s, o) for (s, o), pair in zip(zip(sizes, others), pairs) if inequal_extents(*pair, facts)]
 
     def proof_facts(self) -> symbolic.Facts:
         """:meth:`facts` for comparing extents through :meth:`proven_symbol_values`: the integer scalars recorded
@@ -6797,7 +6806,8 @@ class ProgramVisitor(ExtNodeVisitor):
             del self.scalar_arithmetic[name]
 
     def record_scalar_arithmetic(self, target: ast.AST, value: ast.AST) -> None:
-        """Remember ``n = a + (b - c) * s`` over integer scalars ``a``, ``b``, ``c`` as that expression of their names.
+        """Remember ``n = a + (b - c) * s`` over integer scalars ``a``, ``b``, ``c`` as that expression of their names,
+        and a length ``n = max(0, b - c)``.
 
         The assignment runs as a tasklet, so the scalar's promoted symbol is opaque: a strided slice
         ``out[a:n:s]`` sized ``ceiling((n - a)/s)`` cannot be matched against an operand sized
@@ -6812,7 +6822,7 @@ class ProgramVisitor(ExtNodeVisitor):
         desc = self.sdfg.arrays.get(name) if isinstance(name, str) else None
         if not isinstance(desc, data.Scalar) or desc.dtype not in dtypes.INTEGER_TYPES:
             return
-        arithmetic = self.integer_arithmetic(value)
+        arithmetic = self.integer_arithmetic(value, lengths=True)
         if arithmetic is None or not arithmetic[1] or name in arithmetic[1].values():
             return
         expr, scalars, constants = arithmetic
@@ -6848,6 +6858,10 @@ class ProgramVisitor(ExtNodeVisitor):
                 versions.add(str(promoted[0]))
             elif not stand_ins:
                 return None
+            elif (nested := self.arithmetic_over_versions(leaf, stand_ins)) is not None:
+                # ``count = max(0, hi - lo)`` read by ``n = count + 0``: the leaf's own arithmetic still holds
+                repl[symbolic.symbol(leaf)] = nested[0]
+                versions |= nested[1]
         return expr.xreplace(repl), frozenset(versions)
 
     def promote_scalar_to_symbol(self, scalar: str, key: str | None = None) -> symbolic.symbol:
@@ -6939,19 +6953,36 @@ class ProgramVisitor(ExtNodeVisitor):
         ast.Call,
     )
 
-    def integer_arithmetic(self, node: ast.AST) -> tuple[sympy.Expr, dict, dict] | None:
+    def integer_arithmetic(self, node: ast.AST, lengths: bool = False) -> tuple[sympy.Expr, dict, dict] | None:
         """``node`` as integer arithmetic over this SDFG's integer scalars, symbols and integer constants: the
         expression, its scalar leaves (leaf -> the SDFG scalar's name) and its constant leaves (leaf -> value), or
         ``None`` when anything else appears -- a call, a subscript, a float, an array, a name only ``visit`` maps.
+        With ``lengths``, ``max(0, n)`` is arithmetic too.
         """
-        if not isinstance(node, (ast.BinOp, ast.UnaryOp)):
+
+        def is_length(sub: ast.AST) -> bool:
+            """Whether ``sub`` is ``max(0, n)``."""
+            return (
+                lengths
+                and isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Name)
+                and sub.func.id == "max"
+                and len(sub.args) == 2
+                and isinstance(sub.args[0], ast.Constant)
+                and sub.args[0].value == 0
+                and not sub.keywords
+            )
+
+        if not isinstance(node, (ast.BinOp, ast.UnaryOp)) and not is_length(node):
             return None  # a bare name or constant already promotes exactly; leave that path alone
         for sub in ast.walk(node):
             if not isinstance(sub, self.INTEGER_ARITHMETIC_NODES):
                 return None
-            # The only call is Python's ``//``, which preprocessing spelled ``PyFloor(a, b)``
-            if isinstance(sub, ast.Call) and not (
-                isinstance(sub.func, ast.Name) and sub.func.id == "PyFloor" and not sub.keywords
+            # The only other call is Python's ``//``, which preprocessing spelled ``PyFloor(a, b)``
+            if (
+                isinstance(sub, ast.Call)
+                and not is_length(sub)
+                and not (isinstance(sub.func, ast.Name) and sub.func.id == "PyFloor" and not sub.keywords)
             ):
                 return None
             if isinstance(sub, ast.Constant) and not isinstance(sub.value, (int, numpy.integer)):

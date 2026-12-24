@@ -344,6 +344,9 @@ def updates_in_place(
     """Whether ``temp``'s only producer is a map whose tasklets read ``read`` exactly at the element they write into
     ``temp``, once ``temp_subset`` is shifted onto ``target_subset`` (``Q[k:M] = Q[k:M] - X``). Writing such a map
     straight into the container it reads keeps every iteration on its own element, so it cannot race."""
+    # A copy between boxes of different rank (a reshaped view of the container) is no shift
+    if temp_subset.dims() != target_subset.dims():
+        return False
     # A shift only lines two subsets up when neither strides
     if any(step != 1 for subset in (temp_subset, target_subset) for _, _, step in subset):
         return False

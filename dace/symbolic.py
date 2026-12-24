@@ -5558,6 +5558,21 @@ def inequal_symbols(a: sympy.Expr | Any, b: sympy.Expr | Any, facts: Facts | Non
         return facts is None or not holds(Relation(RelationKind.EQ, *given), facts)
 
 
+def inequal_extents(a: SymbolicType, b: SymbolicType, facts: Facts | None = None) -> bool:
+    """:func:`inequal_symbols` for the extents of two dimensions. An extent is never negative, so ``max(0, hi - lo)`` is
+    the extent ``hi - lo``: a slice whose bounds cross is empty."""
+
+    def length(extent: SymbolicType) -> SymbolicType:
+        if isinstance(extent, sympy.Max) and len(extent.args) == 2 and sympy.S.Zero in extent.args:
+            [extent] = [arg for arg in extent.args if arg != 0]
+        return extent
+
+    if not inequal_symbols(a, b, facts):
+        return False
+    lengths = length(a), length(b)
+    return lengths == (a, b) or inequal_symbols(*lengths, facts)
+
+
 def equal(a: SymbolicType, b: SymbolicType, is_length: bool = True) -> bool | None:
     """
     Compares 2 symbolic expressions and returns True if they are equal, False if they are inequal,

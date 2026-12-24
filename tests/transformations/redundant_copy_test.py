@@ -886,6 +886,30 @@ def test_a_map_ordered_before_the_temporary_by_an_empty_memlet_is_not_an_update(
     assert not updates_in_place(state, read, tmp, whole, whole)
 
 
+# Reproducer: convt3d_relu_gn, whose sum over (N, 1, C, D, H, W) is copied into the (N, C, D, H, W) it reads
+def test_a_temporary_of_another_rank_than_its_target_is_no_update_in_place():
+    from dace import subsets
+    from dace.transformation.dataflow.redundant_array import updates_in_place
+
+    sdfg = dace.SDFG("update_through_a_reshape")
+    sdfg.add_array("A", [4, 6], dace.float64)
+    sdfg.add_transient("tmp", [4, 1, 6], dace.float64)
+    state = sdfg.add_state()
+    read, tmp = state.add_read("A"), state.add_access("tmp")
+    state.add_mapped_tasklet(
+        "twice",
+        {"i": "0:4", "j": "0:6"},
+        {"x": dace.Memlet("A[i, j]")},
+        "y = 2 * x",
+        {"y": dace.Memlet("tmp[i, 0, j]")},
+        external_edges=True,
+        input_nodes={"A": read},
+        output_nodes={"tmp": tmp},
+    )
+    whole = subsets.Range.from_string
+    assert not updates_in_place(state, read, tmp, whole("0:4, 0:1, 0:6"), whole("0:4, 0:6"))
+
+
 def converting_copy_sdfg(second: bool) -> dace.SDFG:
     """``t = float32(a)`` then ``out = t * 3`` (``second``: the copy feeds a tasklet) or ``out = float32(a)`` through a
     float32 transient written by a tasklet (first)."""
@@ -1128,6 +1152,7 @@ if __name__ == "__main__":
     test_redundant_array_integrates_a_nested_sdfg_behind_a_map_exit("tmp[i]")
     test_a_map_reading_the_element_it_writes_updates_in_place(update_in_place, True)
     test_a_map_reading_the_element_it_writes_updates_in_place(update_from_the_left, False)
+    test_a_temporary_of_another_rank_than_its_target_is_no_update_in_place()
     test_a_copy_that_converts_the_element_type_is_kept(True)
     test_a_copy_that_converts_the_element_type_is_kept(False)
     test_an_ordering_edge_out_of_the_copied_array_moves_to_its_target()
