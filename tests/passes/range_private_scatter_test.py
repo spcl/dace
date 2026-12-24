@@ -236,6 +236,12 @@ def range_copies(sdfg: dace.SDFG) -> list[str]:
     return [name for name, desc in arrays if "_range_private" in name and desc.transient]
 
 
+def team_count(sdfg: dace.SDFG) -> int:
+    """How many ``CPU_Persistent`` maps, one thread team each, ``sdfg`` and its nested SDFGs hold."""
+    entries = [n for n, state in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    return sum(entry.map.schedule == dace.ScheduleType.CPU_Persistent for entry in entries)
+
+
 def _specialize(program, tag: str, threads: int = THREADS) -> tuple[dace.SDFG, str]:
     """``program`` specialized for the CPU with every array scatter range-private, its teams on ``threads`` threads,
     and its code."""
@@ -540,6 +546,24 @@ def test_two_scatters_into_one_target_each_have_a_range_copy():
     assert np.allclose(out, ref, rtol=1e-12, atol=1e-12)
 
 
+def test_a_second_finalize_keeps_the_teams():
+    """Two teams in a row are two one-iteration maps over one range: a second ``finalize`` neither fuses nor removes
+    them."""
+    sdfg, code = _specialize(scatter_twice, "finalized_twice")
+    _assert_range_privatized(sdfg, code, maps=2)
+    assert team_count(sdfg) == 2
+
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        finalize_for_target(sdfg, "cpu")
+
+    assert team_count(sdfg) == 2
+    idx, val = _indices("random", NV, MV), np.random.default_rng(5).random(NV)
+    out, ref = np.zeros(MV), np.zeros(MV)
+    _run(sdfg, idx=idx, val=val, out=out, N=NV, M=MV)
+    np.add.at(ref, idx, 3.0 * val)
+    assert np.allclose(out, ref)
+
+
 def test_a_row_owned_by_the_map_variable_is_left_alone():
     """``out[j, idx[j, i]]``: each iteration of the parallel ``j`` map writes its own row, no reduction."""
     sdfg, code = _specialize(scatter_own_row, "own_row")
@@ -810,6 +834,7 @@ if __name__ == "__main__":
     test_guarded_write_is_counted_only_where_it_runs()
     test_index_inside_a_data_dependent_loop()
     test_two_scatters_into_one_target_each_have_a_range_copy()
+    test_a_second_finalize_keeps_the_teams()
     test_a_row_owned_by_the_map_variable_is_left_alone()
     test_a_scatter_inside_another_parallel_scope_is_refused()
     test_a_packed_triangular_scatter_with_a_carried_index_matches_numpy()

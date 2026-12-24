@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import unittest
 
 import networkx
@@ -492,6 +493,17 @@ def test_the_body_a_removed_lane_map_unwraps_is_inlined_over_its_states():
     assert b[3] == 2 * a[3] + 1 and not np.any(np.delete(b, 3))
 
 
+def test_a_thread_team_of_one_iteration_survives():
+    """A ``CPU_Persistent`` map opens the parallel region: every thread of the team runs its body."""
+    sdfg = trivial_map_sdfg()
+    (entry,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    entry.map.schedule = dace.ScheduleType.CPU_Persistent
+
+    assert sdfg.apply_transformations_repeated(TrivialMapElimination) == 0
+
+    assert [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)] == [entry]
+
+
 def test_a_body_still_inside_a_map_stays_nested():
     sdfg = lane_map_sdfg(outer_map=True)
     assert sdfg.apply_transformations(TrivialMapElimination) == 1
@@ -512,5 +524,6 @@ if __name__ == "__main__":
     test_an_ordering_edge_out_of_the_removed_map_still_orders_its_body()
     test_the_order_reaches_a_nested_scope_at_its_entry()
     test_the_body_a_removed_lane_map_unwraps_is_inlined_over_its_states()
+    test_a_thread_team_of_one_iteration_survives()
     test_a_body_still_inside_a_map_stays_nested()
     unittest.main()
