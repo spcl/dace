@@ -638,6 +638,15 @@ class FuseConditionalWriters(FuseIterationChains):
     what another writes under a condition, which vertical map fusion leaves as one kernel launch each."""
 
     def fusion(self, sdfg: SDFG, region: ControlFlowRegion, chain: list[ControlFlowBlock]) -> Fusion | None:
-        if not passes_conditional_writes([pair for block in chain for pair in block_items(block)]):
+        work = [pair for block in chain for pair in block_items(block)]
+        if not passes_conditional_writes(work):
             return None
+        # Every map takes part, or one pair would pull unrelated maps into its kernel
+        linked, rest = work[:1], work[1:]
+        while rest:
+            joining = [one for one in rest if any(passes_conditional_writes([one, other]) for other in linked)]
+            if not joining:
+                return None
+            linked += joining
+            rest = [one for one in rest if one not in joining]
         return fusable_chain(sdfg, region, chain)

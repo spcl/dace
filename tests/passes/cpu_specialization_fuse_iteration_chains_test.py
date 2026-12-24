@@ -11,7 +11,10 @@ from dace import symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.cpu_specialization.fuse_iteration_chains import FuseIterationChains
+from dace.transformation.passes.cpu_specialization.fuse_iteration_chains import (
+    FuseConditionalWriters,
+    FuseIterationChains,
+)
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from tests.helpers.premises import nonnegative
 
@@ -335,7 +338,26 @@ def test_only_a_conditional_write_the_same_iteration_reads_joins_two_maps(condit
     np.testing.assert_array_equal(z, z_ref)
 
 
+@pytest.mark.parametrize("unrelated, fused", [(False, 1), (True, None)], ids=["pair alone", "beside an unrelated map"])
+def test_a_gpu_chain_joins_only_when_every_map_takes_part_in_a_conditional_write(unrelated, fused):
+    sdfg = two_maps(f"gpu_chain_{unrelated}", conditional=True, read="i")
+    if unrelated:
+        sdfg.add_array("w", [N], dace.float64)
+        sdfg.start_block.add_mapped_tasklet(
+            "other",
+            {"i": "0:N"},
+            {"_x": dace.Memlet("x[i]")},
+            "_w = 3.0 * _x",
+            {"_w": dace.Memlet("w[i]")},
+            external_edges=True,
+        )
+
+    assert FuseConditionalWriters().apply_pass(sdfg, {}) == fused
+
+
 if __name__ == "__main__":
+    test_a_gpu_chain_joins_only_when_every_map_takes_part_in_a_conditional_write(False, 1)
+    test_a_gpu_chain_joins_only_when_every_map_takes_part_in_a_conditional_write(True, None)
     test_a_gpu_program_is_one_kernel_where_a_map_reads_what_another_writes_under_a_condition()
     test_guarded_per_particle_maps_fuse_into_one_map()
     test_an_ordering_edge_between_access_nodes_is_no_copy_and_the_chain_fuses()
