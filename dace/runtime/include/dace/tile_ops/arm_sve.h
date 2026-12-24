@@ -1,8 +1,10 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // ARM SVE backend of the K=1 tile-op intrinsics (sibling of dace/tile_ops/scalar.h, same
-// dace::tileops signatures). Element types: float, double, int32_t, int64_t; other types
-// fall through to a portable scalar loop. Producers zero-fill inactive lanes, array writers
+// dace::tileops signatures). Lane types: float, double, int32_t, int64_t; every other element
+// type (bool, the 8 and 16 bit ones) runs a portable scalar loop. A bool mask or one-byte
+// condition is widened to the lane width. Producers zero-fill inactive lanes, array writers
 // skip them (RMW); see the per-function comments below for the per-op detail.
 #pragma once
 
@@ -155,17 +157,22 @@ namespace dace {
                 return svwhilelt_b64(i, n);
         }
 
-        // Build the active-lane predicate ``m = pg AND (mask[i + lane] != 0)`` from the
-        // portable ``bool[]`` lane mask. The byte mask is zero-extended to the lane
-        // width under ``pg`` so its active set is always a subset of ``pg``.
+        // The element types with SVE lane overloads above.
         template <typename T>
-        inline svbool_t sve_mask(svbool_t pg, const bool *__restrict__ mask, int i) {
+        constexpr bool sve_native = std::is_same<T, float>::value || std::is_same<T, double>::value ||
+                                    std::is_same<T, std::int32_t>::value || std::is_same<T, std::int64_t>::value;
+
+        // Build the active-lane predicate ``m = pg AND (bytes[i + lane] != 0)`` from a
+        // ``bool[]`` lane mask or a one-byte condition. The bytes are zero-extended to the
+        // lane width under ``pg`` so the active set is always a subset of ``pg``.
+        template <typename T, typename ByteT>
+        inline svbool_t sve_mask(svbool_t pg, const ByteT *__restrict__ bytes, int i) {
+            static_assert(sizeof(ByteT) == 1, "one byte per element");
+            const std::uint8_t *p = reinterpret_cast<const std::uint8_t *>(bytes + i);
             if constexpr (sizeof(T) == 4) {
-                svuint32_t mv = svld1ub_u32(pg, (const std::uint8_t *)(mask + i));
-                return svcmpne_n_u32(pg, mv, 0);
+                return svcmpne_n_u32(pg, svld1ub_u32(pg, p), 0);
             } else {
-                svuint64_t mv = svld1ub_u64(pg, (const std::uint8_t *)(mask + i));
-                return svcmpne_n_u64(pg, mv, 0);
+                return svcmpne_n_u64(pg, svld1ub_u64(pg, p), 0);
             }
         }
 
@@ -218,7 +225,7 @@ namespace dace {
         inline void tile_binop(T *__restrict__ out, const T *__restrict__ a, const T *__restrict__ b,
                                const bool *__restrict__ mask, int vlen) {
             // No SVE modulo intrinsic, and ``sve_tile_apply``'s catch-all is logical-OR.
-            if constexpr (Op == '%' || Op == 'p') {
+            if constexpr (!sve_native<T> || Op == '%' || Op == 'p') {
                 for (int i = 0; i < vlen; ++i) {
                     const T av = BroadcastA ? a[0] : a[i];
                     const T bv = BroadcastB ? b[0] : b[i];
@@ -227,50 +234,26 @@ namespace dace {
                     else
                         out[i] = tile_apply<T, Op>(av, bv);
                 }
-                return;
-            }
-            using VecT = decltype(sve_dup(T(0)));  // vec type for T, from the sve_dup overload set
-            const VecT zero = sve_dup(T(0));
-            for (int i = 0; i < vlen; i += sve_cnt<T>()) {
-                svbool_t pg = sve_whilelt<T>(i, vlen);
-                const VecT av = (!BroadcastA) ? sve_ld1(pg, a + i) : sve_dup(a[0]);
-                const VecT bv = (!BroadcastB) ? sve_ld1(pg, b + i) : sve_dup(b[0]);
-                VecT res = sve_tile_apply<T, Op, VecT>(pg, av, bv);
-                if constexpr (Masked) {
-                    svbool_t m = sve_mask<T>(pg, mask, i);
-                    res = sve_sel(m, res, zero);  // zero-fill in-tile-but-masked-off lanes
+            } else {
+                using VecT = decltype(sve_dup(T(0)));  // vec type for T, from the sve_dup overload set
+                const VecT zero = sve_dup(T(0));
+                for (int i = 0; i < vlen; i += sve_cnt<T>()) {
+                    svbool_t pg = sve_whilelt<T>(i, vlen);
+                    const VecT av = (!BroadcastA) ? sve_ld1(pg, a + i) : sve_dup(a[0]);
+                    const VecT bv = (!BroadcastB) ? sve_ld1(pg, b + i) : sve_dup(b[0]);
+                    VecT res = sve_tile_apply<T, Op, VecT>(pg, av, bv);
+                    if constexpr (Masked) {
+                        svbool_t m = sve_mask<T>(pg, mask, i);
+                        res = sve_sel(m, res, zero);  // zero-fill in-tile-but-masked-off lanes
+                    }
+                    sve_st1(pg, out + i, res);
                 }
-                sve_st1(pg, out + i, res);
             }
         }
         template <typename T, int VLEN, char Op, bool BroadcastA, bool BroadcastB, bool Masked>
         inline void tile_binop(T *__restrict__ out, const T *__restrict__ a, const T *__restrict__ b,
                                const bool *__restrict__ mask) {
-            // No SVE modulo intrinsic, and ``sve_tile_apply``'s catch-all is logical-OR.
-            if constexpr (Op == '%' || Op == 'p') {
-                for (int i = 0; i < VLEN; ++i) {
-                    const T av = BroadcastA ? a[0] : a[i];
-                    const T bv = BroadcastB ? b[0] : b[i];
-                    if constexpr (Masked)
-                        out[i] = mask[i] ? tile_apply<T, Op>(av, bv) : T(0);
-                    else
-                        out[i] = tile_apply<T, Op>(av, bv);
-                }
-                return;
-            }
-            using VecT = decltype(sve_dup(T(0)));  // vec type for T, from the sve_dup overload set
-            const VecT zero = sve_dup(T(0));
-            for (int i = 0; i < VLEN; i += sve_cnt<T>()) {
-                svbool_t pg = sve_whilelt<T>(i, VLEN);
-                const VecT av = (!BroadcastA) ? sve_ld1(pg, a + i) : sve_dup(a[0]);
-                const VecT bv = (!BroadcastB) ? sve_ld1(pg, b + i) : sve_dup(b[0]);
-                VecT res = sve_tile_apply<T, Op, VecT>(pg, av, bv);
-                if constexpr (Masked) {
-                    svbool_t m = sve_mask<T>(pg, mask, i);
-                    res = sve_sel(m, res, zero);
-                }
-                sve_st1(pg, out + i, res);
-            }
+            tile_binop<T, Op, BroadcastA, BroadcastB, Masked>(out, a, b, mask, VLEN);
         }
 
         // tile_fma: out[i] = fma(a, b, c) = a*b + c (single rounding). Producer, zero-fill inactive.
@@ -319,40 +302,42 @@ namespace dace {
         template <typename T, typename CondT, bool BroadcastThen, bool BroadcastElse, bool Masked>
         inline void tile_ite(T *__restrict__ out, const CondT *__restrict__ cond, const T *__restrict__ t,
                              const T *__restrict__ e, const bool *__restrict__ mask, int vlen) {
-            using VecT = decltype(sve_dup(T(0)));  // vec type for T, from the sve_dup overload set
-            const VecT zero = sve_dup(T(0));
-            for (int i = 0; i < vlen; i += sve_cnt<T>()) {
-                svbool_t pg = sve_whilelt<T>(i, vlen);
-                const VecT tv = (!BroadcastThen) ? sve_ld1(pg, t + i) : sve_dup(t[0]);
-                const VecT ev = (!BroadcastElse) ? sve_ld1(pg, e + i) : sve_dup(e[0]);
-                // cond loaded as its own type; build select predicate by != 0 (matches the
-                // scalar ``cond[i] ?`` truthiness; CondT lane width matches T's lane width).
-                svbool_t cp = sve_cmpne0(pg, sve_ld1(pg, cond + i));
-                VecT res = sve_sel(cp, tv, ev);
-                if constexpr (Masked) {
-                    svbool_t m = sve_mask<T>(pg, mask, i);
-                    res = sve_sel(m, res, zero);
+            // A condition wider than one byte selects lanes only where it is as wide as the data.
+            constexpr bool byte_cond = std::is_integral<CondT>::value && sizeof(CondT) == 1;
+            if constexpr (!sve_native<T> || !(byte_cond || (sve_native<CondT> && sizeof(CondT) == sizeof(T)))) {
+                for (int i = 0; i < vlen; ++i) {
+                    const T tv = BroadcastThen ? t[0] : t[i];
+                    const T ev = BroadcastElse ? e[0] : e[i];
+                    if constexpr (Masked)
+                        out[i] = mask[i] ? (cond[i] ? tv : ev) : T(0);
+                    else
+                        out[i] = cond[i] ? tv : ev;
                 }
-                sve_st1(pg, out + i, res);
+            } else {
+                using VecT = decltype(sve_dup(T(0)));  // vec type for T, from the sve_dup overload set
+                const VecT zero = sve_dup(T(0));
+                for (int i = 0; i < vlen; i += sve_cnt<T>()) {
+                    svbool_t pg = sve_whilelt<T>(i, vlen);
+                    const VecT tv = (!BroadcastThen) ? sve_ld1(pg, t + i) : sve_dup(t[0]);
+                    const VecT ev = (!BroadcastElse) ? sve_ld1(pg, e + i) : sve_dup(e[0]);
+                    svbool_t cp;
+                    if constexpr (byte_cond)
+                        cp = sve_mask<T>(pg, cond, i);
+                    else
+                        cp = sve_cmpne0(pg, sve_ld1(pg, cond + i));
+                    VecT res = sve_sel(cp, tv, ev);
+                    if constexpr (Masked) {
+                        svbool_t m = sve_mask<T>(pg, mask, i);
+                        res = sve_sel(m, res, zero);
+                    }
+                    sve_st1(pg, out + i, res);
+                }
             }
         }
         template <typename T, typename CondT, int VLEN, bool BroadcastThen, bool BroadcastElse, bool Masked>
         inline void tile_ite(T *__restrict__ out, const CondT *__restrict__ cond, const T *__restrict__ t,
                              const T *__restrict__ e, const bool *__restrict__ mask) {
-            using VecT = decltype(sve_dup(T(0)));  // vec type for T, from the sve_dup overload set
-            const VecT zero = sve_dup(T(0));
-            for (int i = 0; i < VLEN; i += sve_cnt<T>()) {
-                svbool_t pg = sve_whilelt<T>(i, VLEN);
-                const VecT tv = (!BroadcastThen) ? sve_ld1(pg, t + i) : sve_dup(t[0]);
-                const VecT ev = (!BroadcastElse) ? sve_ld1(pg, e + i) : sve_dup(e[0]);
-                svbool_t cp = sve_cmpne0(pg, sve_ld1(pg, cond + i));
-                VecT res = sve_sel(cp, tv, ev);
-                if constexpr (Masked) {
-                    svbool_t m = sve_mask<T>(pg, mask, i);
-                    res = sve_sel(m, res, zero);
-                }
-                sve_st1(pg, out + i, res);
-            }
+            tile_ite<T, CondT, BroadcastThen, BroadcastElse, Masked>(out, cond, t, e, mask, VLEN);
         }
 
         // tile_load : dst[i] = src[i * stride]
@@ -362,72 +347,51 @@ namespace dace {
         template <typename T, bool Masked>
         inline void tile_load(T *__restrict__ dst, const T *__restrict__ src, const bool *__restrict__ mask, int vlen,
                               std::int64_t stride = 1) {
-            using VecT = decltype(sve_dup(T(0)));  // vec type for T, from the sve_dup overload set
-            const VecT zero = sve_dup(T(0));
-            for (int i = 0; i < vlen; i += sve_cnt<T>()) {
-                svbool_t pg = sve_whilelt<T>(i, vlen);
-                svbool_t rp = pg;  // read predicate (guards the dereference)
-                if constexpr (Masked)
-                    rp = sve_mask<T>(pg, mask, i);
-                VecT v;
-                if (stride == 1) {
-                    v = sve_ld1(rp, src + i);
-                } else {
-                    if constexpr (sizeof(T) == 4) {
-                        svint32_t ramp = svindex_s32((std::int32_t)i, 1);
-                        svint32_t vidx = svmul_n_s32_x(rp, ramp, (std::int32_t)stride);
-                        if constexpr (std::is_same<T, float>::value)
-                            v = svld1_gather_s32index_f32(rp, src, vidx);
-                        else
-                            v = svld1_gather_s32index_s32(rp, src, vidx);
-                    } else {
-                        svint64_t ramp = svindex_s64((std::int64_t)i, 1);
-                        svint64_t vidx = svmul_n_s64_x(rp, ramp, stride);
-                        if constexpr (std::is_same<T, double>::value)
-                            v = svld1_gather_s64index_f64(rp, src, vidx);
-                        else
-                            v = svld1_gather_s64index_s64(rp, src, vidx);
-                    }
+            if constexpr (!sve_native<T>) {
+                for (int i = 0; i < vlen; ++i) {
+                    if constexpr (Masked)
+                        dst[i] = mask[i] ? src[i * stride] : T(0);
+                    else
+                        dst[i] = src[i * stride];
                 }
-                if constexpr (Masked)
-                    v = sve_sel(rp, v, zero);  // zero-fill masked-off lanes
-                sve_st1(pg, dst + i, v);
+            } else {
+                using VecT = decltype(sve_dup(T(0)));  // vec type for T, from the sve_dup overload set
+                const VecT zero = sve_dup(T(0));
+                for (int i = 0; i < vlen; i += sve_cnt<T>()) {
+                    svbool_t pg = sve_whilelt<T>(i, vlen);
+                    svbool_t rp = pg;  // read predicate (guards the dereference)
+                    if constexpr (Masked)
+                        rp = sve_mask<T>(pg, mask, i);
+                    VecT v;
+                    if (stride == 1) {
+                        v = sve_ld1(rp, src + i);
+                    } else {
+                        if constexpr (sizeof(T) == 4) {
+                            svint32_t ramp = svindex_s32((std::int32_t)i, 1);
+                            svint32_t vidx = svmul_n_s32_x(rp, ramp, (std::int32_t)stride);
+                            if constexpr (std::is_same<T, float>::value)
+                                v = svld1_gather_s32index_f32(rp, src, vidx);
+                            else
+                                v = svld1_gather_s32index_s32(rp, src, vidx);
+                        } else {
+                            svint64_t ramp = svindex_s64((std::int64_t)i, 1);
+                            svint64_t vidx = svmul_n_s64_x(rp, ramp, stride);
+                            if constexpr (std::is_same<T, double>::value)
+                                v = svld1_gather_s64index_f64(rp, src, vidx);
+                            else
+                                v = svld1_gather_s64index_s64(rp, src, vidx);
+                        }
+                    }
+                    if constexpr (Masked)
+                        v = sve_sel(rp, v, zero);  // zero-fill masked-off lanes
+                    sve_st1(pg, dst + i, v);
+                }
             }
         }
         template <typename T, int VLEN, bool Masked>
         inline void tile_load(T *__restrict__ dst, const T *__restrict__ src, const bool *__restrict__ mask,
                               std::int64_t stride = 1) {
-            using VecT = decltype(sve_dup(T(0)));  // vec type for T, from the sve_dup overload set
-            const VecT zero = sve_dup(T(0));
-            for (int i = 0; i < VLEN; i += sve_cnt<T>()) {
-                svbool_t pg = sve_whilelt<T>(i, VLEN);
-                svbool_t rp = pg;
-                if constexpr (Masked)
-                    rp = sve_mask<T>(pg, mask, i);
-                VecT v;
-                if (stride == 1) {
-                    v = sve_ld1(rp, src + i);
-                } else {
-                    if constexpr (sizeof(T) == 4) {
-                        svint32_t ramp = svindex_s32((std::int32_t)i, 1);
-                        svint32_t vidx = svmul_n_s32_x(rp, ramp, (std::int32_t)stride);
-                        if constexpr (std::is_same<T, float>::value)
-                            v = svld1_gather_s32index_f32(rp, src, vidx);
-                        else
-                            v = svld1_gather_s32index_s32(rp, src, vidx);
-                    } else {
-                        svint64_t ramp = svindex_s64((std::int64_t)i, 1);
-                        svint64_t vidx = svmul_n_s64_x(rp, ramp, stride);
-                        if constexpr (std::is_same<T, double>::value)
-                            v = svld1_gather_s64index_f64(rp, src, vidx);
-                        else
-                            v = svld1_gather_s64index_s64(rp, src, vidx);
-                    }
-                }
-                if constexpr (Masked)
-                    v = sve_sel(rp, v, zero);
-                sve_st1(pg, dst + i, v);
-            }
+            tile_load<T, Masked>(dst, src, mask, VLEN, stride);
         }
 
         // tile_store : dst[i * stride] = src[i]
@@ -437,29 +401,40 @@ namespace dace {
         template <typename T, bool Masked>
         inline void tile_store(T *__restrict__ dst, const T *__restrict__ src, const bool *__restrict__ mask, int vlen,
                                std::int64_t stride = 1) {
-            for (int i = 0; i < vlen; i += sve_cnt<T>()) {
-                svbool_t pg = sve_whilelt<T>(i, vlen);
-                svbool_t wp = pg;  // write predicate (skip-inactive)
-                if constexpr (Masked)
-                    wp = sve_mask<T>(pg, mask, i);
-                auto v = sve_ld1(wp, src + i);
-                if (stride == 1) {
-                    sve_st1(wp, dst + i, v);
-                } else {
-                    if constexpr (sizeof(T) == 4) {
-                        svint32_t ramp = svindex_s32((std::int32_t)i, 1);
-                        svint32_t vidx = svmul_n_s32_x(wp, ramp, (std::int32_t)stride);
-                        if constexpr (std::is_same<T, float>::value)
-                            svst1_scatter_s32index_f32(wp, dst, vidx, v);
-                        else
-                            svst1_scatter_s32index_s32(wp, dst, vidx, v);
+            if constexpr (!sve_native<T>) {
+                for (int i = 0; i < vlen; ++i) {
+                    if constexpr (Masked) {
+                        if (mask[i])
+                            dst[i * stride] = src[i];
                     } else {
-                        svint64_t ramp = svindex_s64((std::int64_t)i, 1);
-                        svint64_t vidx = svmul_n_s64_x(wp, ramp, stride);
-                        if constexpr (std::is_same<T, double>::value)
-                            svst1_scatter_s64index_f64(wp, dst, vidx, v);
-                        else
-                            svst1_scatter_s64index_s64(wp, dst, vidx, v);
+                        dst[i * stride] = src[i];
+                    }
+                }
+            } else {
+                for (int i = 0; i < vlen; i += sve_cnt<T>()) {
+                    svbool_t pg = sve_whilelt<T>(i, vlen);
+                    svbool_t wp = pg;  // write predicate (skip-inactive)
+                    if constexpr (Masked)
+                        wp = sve_mask<T>(pg, mask, i);
+                    auto v = sve_ld1(wp, src + i);
+                    if (stride == 1) {
+                        sve_st1(wp, dst + i, v);
+                    } else {
+                        if constexpr (sizeof(T) == 4) {
+                            svint32_t ramp = svindex_s32((std::int32_t)i, 1);
+                            svint32_t vidx = svmul_n_s32_x(wp, ramp, (std::int32_t)stride);
+                            if constexpr (std::is_same<T, float>::value)
+                                svst1_scatter_s32index_f32(wp, dst, vidx, v);
+                            else
+                                svst1_scatter_s32index_s32(wp, dst, vidx, v);
+                        } else {
+                            svint64_t ramp = svindex_s64((std::int64_t)i, 1);
+                            svint64_t vidx = svmul_n_s64_x(wp, ramp, stride);
+                            if constexpr (std::is_same<T, double>::value)
+                                svst1_scatter_s64index_f64(wp, dst, vidx, v);
+                            else
+                                svst1_scatter_s64index_s64(wp, dst, vidx, v);
+                        }
                     }
                 }
             }
@@ -467,55 +442,16 @@ namespace dace {
         template <typename T, int VLEN, bool Masked>
         inline void tile_store(T *__restrict__ dst, const T *__restrict__ src, const bool *__restrict__ mask,
                                std::int64_t stride = 1) {
-            for (int i = 0; i < VLEN; i += sve_cnt<T>()) {
-                svbool_t pg = sve_whilelt<T>(i, VLEN);
-                svbool_t wp = pg;
-                if constexpr (Masked)
-                    wp = sve_mask<T>(pg, mask, i);
-                auto v = sve_ld1(wp, src + i);
-                if (stride == 1) {
-                    sve_st1(wp, dst + i, v);
-                } else {
-                    if constexpr (sizeof(T) == 4) {
-                        svint32_t ramp = svindex_s32((std::int32_t)i, 1);
-                        svint32_t vidx = svmul_n_s32_x(wp, ramp, (std::int32_t)stride);
-                        if constexpr (std::is_same<T, float>::value)
-                            svst1_scatter_s32index_f32(wp, dst, vidx, v);
-                        else
-                            svst1_scatter_s32index_s32(wp, dst, vidx, v);
-                    } else {
-                        svint64_t ramp = svindex_s64((std::int64_t)i, 1);
-                        svint64_t vidx = svmul_n_s64_x(wp, ramp, stride);
-                        if constexpr (std::is_same<T, double>::value)
-                            svst1_scatter_s64index_f64(wp, dst, vidx, v);
-                        else
-                            svst1_scatter_s64index_s64(wp, dst, vidx, v);
-                    }
-                }
-            }
+            tile_store<T, Masked>(dst, src, mask, VLEN, stride);
         }
 
-        // Load an index tile (IdxT element indices) into the s32 / s64 lane vector matching the
-        // data lane width, widening or narrowing as needed.
-        template <typename IdxT>
-        inline svint32_t sve_load_idx32(svbool_t pg, const IdxT *__restrict__ idx, int i) {
-            if constexpr (std::is_same<IdxT, std::int32_t>::value) {
-                return svld1_s32(pg, idx + i);
-            } else {  // int64_t index for 32-bit data: load s64 then narrow to s32 lanes
-                // BUG (tracked, ARM-only, IdxT=int64 + 32-bit data gather/scatter): pg is a b32
-                // predicate but svld1_s64 reads 64-bit granularity, and svreinterpret_s32_s64 is a
-                // bitcast, not a lane-wise narrow, so the resulting indices are garbage. Fix: load
-                // two svcntd int64 chunks and pack with svuzp1_s32(svreinterpret_s32_s64(...)), or
-                // route to a scalar index loop. Unverified (no ARM host); unexercised on x86.
-                svint64_t wide = svld1_s64(pg, idx + i);
-                return svreinterpret_s32_s64(wide);  // low 32 bits of each lane (indices fit)
-            }
-        }
+        // Load an int32 / int64 index tile into the s64 lane vector of 64-bit data, sign-extending
+        // 32-bit indices.
         template <typename IdxT>
         inline svint64_t sve_load_idx64(svbool_t pg, const IdxT *__restrict__ idx, int i) {
             if constexpr (std::is_same<IdxT, std::int64_t>::value) {
                 return svld1_s64(pg, idx + i);
-            } else {  // int32_t index for 64-bit data: sign-extend 32-bit memory -> s64
+            } else {
                 return svld1sw_s64(pg, (const std::int32_t *)(idx + i));
             }
         }
@@ -526,60 +462,48 @@ namespace dace {
         template <typename T, typename IdxT, bool Masked>
         inline void tile_gather(T *__restrict__ dst, const T *__restrict__ src, const IdxT *__restrict__ idx,
                                 const bool *__restrict__ mask, int vlen) {
-            using VecT = decltype(sve_dup(T(0)));  // vec type for T, from the sve_dup overload set
-            const VecT zero = sve_dup(T(0));
-            for (int i = 0; i < vlen; i += sve_cnt<T>()) {
-                svbool_t pg = sve_whilelt<T>(i, vlen);
-                svbool_t rp = pg;
-                if constexpr (Masked)
-                    rp = sve_mask<T>(pg, mask, i);
-                VecT v;
-                if constexpr (sizeof(T) == 4) {
-                    svint32_t vidx = sve_load_idx32<IdxT>(rp, idx, i);
-                    if constexpr (std::is_same<T, float>::value)
-                        v = svld1_gather_s32index_f32(rp, src, vidx);
+            // 32-bit data takes 32-bit indices only: its lanes cannot hold a 64-bit one.
+            constexpr bool lane_index =
+                std::is_same<IdxT, std::int32_t>::value || (std::is_same<IdxT, std::int64_t>::value && sizeof(T) == 8);
+            if constexpr (!sve_native<T> || !lane_index) {
+                for (int i = 0; i < vlen; ++i) {
+                    if constexpr (Masked)
+                        dst[i] = mask[i] ? src[idx[i]] : T(0);
                     else
-                        v = svld1_gather_s32index_s32(rp, src, vidx);
-                } else {
-                    svint64_t vidx = sve_load_idx64<IdxT>(rp, idx, i);
-                    if constexpr (std::is_same<T, double>::value)
-                        v = svld1_gather_s64index_f64(rp, src, vidx);
-                    else
-                        v = svld1_gather_s64index_s64(rp, src, vidx);
+                        dst[i] = src[idx[i]];
                 }
-                if constexpr (Masked)
-                    v = sve_sel(rp, v, zero);
-                sve_st1(pg, dst + i, v);
+            } else {
+                using VecT = decltype(sve_dup(T(0)));  // vec type for T, from the sve_dup overload set
+                const VecT zero = sve_dup(T(0));
+                for (int i = 0; i < vlen; i += sve_cnt<T>()) {
+                    svbool_t pg = sve_whilelt<T>(i, vlen);
+                    svbool_t rp = pg;
+                    if constexpr (Masked)
+                        rp = sve_mask<T>(pg, mask, i);
+                    VecT v;
+                    if constexpr (sizeof(T) == 4) {
+                        svint32_t vidx = svld1_s32(rp, idx + i);
+                        if constexpr (std::is_same<T, float>::value)
+                            v = svld1_gather_s32index_f32(rp, src, vidx);
+                        else
+                            v = svld1_gather_s32index_s32(rp, src, vidx);
+                    } else {
+                        svint64_t vidx = sve_load_idx64<IdxT>(rp, idx, i);
+                        if constexpr (std::is_same<T, double>::value)
+                            v = svld1_gather_s64index_f64(rp, src, vidx);
+                        else
+                            v = svld1_gather_s64index_s64(rp, src, vidx);
+                    }
+                    if constexpr (Masked)
+                        v = sve_sel(rp, v, zero);
+                    sve_st1(pg, dst + i, v);
+                }
             }
         }
         template <typename T, typename IdxT, int VLEN, bool Masked>
         inline void tile_gather(T *__restrict__ dst, const T *__restrict__ src, const IdxT *__restrict__ idx,
                                 const bool *__restrict__ mask) {
-            using VecT = decltype(sve_dup(T(0)));  // vec type for T, from the sve_dup overload set
-            const VecT zero = sve_dup(T(0));
-            for (int i = 0; i < VLEN; i += sve_cnt<T>()) {
-                svbool_t pg = sve_whilelt<T>(i, VLEN);
-                svbool_t rp = pg;
-                if constexpr (Masked)
-                    rp = sve_mask<T>(pg, mask, i);
-                VecT v;
-                if constexpr (sizeof(T) == 4) {
-                    svint32_t vidx = sve_load_idx32<IdxT>(rp, idx, i);
-                    if constexpr (std::is_same<T, float>::value)
-                        v = svld1_gather_s32index_f32(rp, src, vidx);
-                    else
-                        v = svld1_gather_s32index_s32(rp, src, vidx);
-                } else {
-                    svint64_t vidx = sve_load_idx64<IdxT>(rp, idx, i);
-                    if constexpr (std::is_same<T, double>::value)
-                        v = svld1_gather_s64index_f64(rp, src, vidx);
-                    else
-                        v = svld1_gather_s64index_s64(rp, src, vidx);
-                }
-                if constexpr (Masked)
-                    v = sve_sel(rp, v, zero);
-                sve_st1(pg, dst + i, v);
-            }
+            tile_gather<T, IdxT, Masked>(dst, src, idx, mask, VLEN);
         }
 
         // tile_mask_gen
