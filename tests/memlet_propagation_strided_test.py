@@ -42,10 +42,17 @@ def test_strided_windows_with_a_symbolic_size(size):
     assert elements(subset) == accessed("i:i+2", f"1:{size}:2")
 
 
-@pytest.mark.parametrize("map_range,size", [("0:4*N:4", "M"), ("0:N:4", "N")])
-def test_the_end_of_the_map_stays_the_end_of_the_subset(map_range, size):
-    begin, end, _ = subsets.Range.from_string(map_range)[0]
-    assert propagated("i:i+4", map_range, size) == subsets.Range([(begin, end, 1)])
+def test_windows_that_divide_the_map_end_with_it():
+    assert propagated("i:i+4", "0:4*N:4", "M") == subsets.Range.from_string("0:4*N")
+
+
+@pytest.mark.parametrize("size", [1, 9, 12])
+@pytest.mark.parametrize("access", ["i:i+4", "i:min(i+4,N)"])
+def test_tiles_with_a_symbolic_size(access, size):
+    """Full tiles run past ``N``, clipped tiles end at it."""
+    subset = propagated(access, "0:N:4", "N")
+    subset.replace({"N": size})
+    assert elements(subset) == accessed(access.replace("N", str(size)), f"0:{size}:4")
 
 
 @pytest.mark.parametrize("access", ["i:i+6:4:2", "3*i:3*i+6:4:2"])
@@ -58,7 +65,9 @@ if __name__ == "__main__":
         test_strided_windows_are_covered_exactly(strided_range)
     for map_end in (1, 6, 7):
         test_strided_windows_with_a_symbolic_size(map_end)
-    test_the_end_of_the_map_stays_the_end_of_the_subset("0:4*N:4", "M")
-    test_the_end_of_the_map_stays_the_end_of_the_subset("0:N:4", "N")
+    test_windows_that_divide_the_map_end_with_it()
+    for tile_access in ("i:i+4", "i:min(i+4,N)"):
+        for tiled_size in (1, 9, 12):
+            test_tiles_with_a_symbolic_size(tile_access, tiled_size)
     for tiled_access in ("i:i+6:4:2", "3*i:3*i+6:4:2"):
         test_shifted_tiles_are_covered(tiled_access)
