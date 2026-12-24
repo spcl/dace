@@ -67,6 +67,7 @@ from dace.transformation.passes.loop_specialization import (
     specialize_loop_under_condition,
 )
 from dace.transformation.passes.loop_to_reduce import only_read_modify_written
+from dace.transformation.passes.parallelization.contracts.covered_reads import covered_reads
 from dace.transformation.passes.parallelization.contracts.under_constraint import (
     CarriedDistance,
     attached,
@@ -2939,7 +2940,8 @@ class ConstraintCase:
 
 
 def first_constraint_case(loop: LoopRegion, context: ContractContext) -> ConstraintCase | None:
-    """The first sub-case that holds, in order: carried, pointer segment, invariant branch, symbolic stride."""
+    """The first sub-case that holds, in order: carried, pointer segment, invariant branch, symbolic stride, scratch
+    read where the iteration stored it."""
     distance = carried_case(loop, context)
     if distance is not None:
         return ConstraintCase("carried", distance=distance)
@@ -2952,6 +2954,9 @@ def first_constraint_case(loop: LoopRegion, context: ContractContext) -> Constra
     strided = stride_case(loop, context)
     if strided is not None:
         return ConstraintCase("stride", condition=strided[0], targets=strided[1])
+    stored = covered_reads(loop, context.session)
+    if stored is not None:
+        return ConstraintCase("stored", condition=stored[0], targets=stored[1])
     return None
 
 

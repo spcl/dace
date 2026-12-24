@@ -1191,9 +1191,10 @@ def carried_local_transients(
     ctx: Optional["LiftContext"] = None,
     symbols: SymbolResolver | None = None,
     from_outside: set[str] | None = None,
+    missed: list["MissedRead"] | None = None,
 ) -> set[str]:
     """Loop-local transients among candidates whose carried read is written first each iteration."""
-    carried = read_before_written(loop, candidates, ctx=ctx, symbols=symbols, from_outside=from_outside)
+    carried = read_before_written(loop, candidates, ctx=ctx, symbols=symbols, from_outside=from_outside, missed=missed)
     if not carried:
         return carried
     return carried & observable_locals(loop, candidates, ctx)
@@ -1230,10 +1231,13 @@ def read_before_written(
     ctx: Optional["LiftContext"] = None,
     symbols: SymbolResolver | None = None,
     from_outside: set[str] | None = None,
+    missed: list["MissedRead"] | None = None,
 ) -> OrderedSet[str]:
     """Candidates an iteration can read before writing, via guarded first trip and prior stores.
 
-    ``from_outside`` collects the other candidates that may read an element no iteration stores.
+    ``from_outside`` collects the other candidates that may read an element no iteration stores. ``missed`` collects
+    every read that stores ahead of it in the iteration may cover, without a proof, for the candidates carried by such
+    reads alone.
     """
     if holders is None:
         holders = [
@@ -1652,8 +1656,9 @@ def read_before_written(
     outer = resolver.facts_at(loop) if isinstance(loop, LoopRegion) else symbolic.Facts.none()
     iteration = IterationStores(loop, guard_key, outer)
     same = functools.cache(lambda name: stores_same_elements(loop, name))
+    settled = OrderedSet(carried)
     for state, dn, read in undecided:
-        if dn.data in carried:
+        if dn.data in settled or (dn.data in carried and missed is None):
             continue
         facts = resolver.facts_at(state)
         boxes = iteration.stored_before(state, read, facts)
@@ -1668,7 +1673,21 @@ def read_before_written(
                 from_outside.add(dn.data)
         else:
             carried.add(dn.data)
+            if missed is not None:
+                missed.append(MissedRead(dn.data, state, read, subset, boxes, facts))
     return carried
+
+
+class MissedRead(NamedTuple):
+    """A read of ``subset`` of ``name`` along ``edge`` of ``state`` that the ``boxes`` its iteration stored before are not
+    proven to hold."""
+
+    name: str
+    state: SDFGState
+    edge: gr.MultiConnectorEdge[memlet.Memlet]
+    subset: subsets.Subset | None
+    boxes: list[subsets.Range]
+    facts: symbolic.Facts
 
 
 FALSE_LITERALS = ("False", "false", "0", "0.0")
@@ -2139,19 +2158,27 @@ def joined(boxes: list[subsets.Range]) -> list[subsets.Range]:
 
 
 def covers_read(boxes: list[subsets.Range], read: subsets.Subset, desc: dt.Data, facts: symbolic.Facts) -> bool:
-    """Whether ``boxes`` hold ``read`` of a container ``desc``. A box that spans an axis whole holds every index of it
-    a read inside the bounds can have: ``t[j, 0:F]`` holds ``t[j, 1]`` whatever ``F`` is."""
+    """Whether ``boxes`` hold ``read`` of a container ``desc``. A read stays inside the container, so a box that starts at
+    the first index of an axis, or before it, holds the start of every read there, and so at the end: ``t[j, 0:F]`` holds
+    ``t[j, 1]`` whatever ``F`` is, and ``t[j, 0:n]`` holds ``t[j, m:n]`` whatever ``m`` is."""
     if subsets_cover(boxes, read, facts):
         return True
     whole = unclamped_whole(desc)
     if not isinstance(read, subsets.Range) or read.dims() != whole.dims():
         return False
     for box in boxes:
-        spans = [axis == full for axis, full in zip(box.ranges, whole.ranges)]
-        if any(spans):
-            inside = subsets.Range([axis if span else own for axis, span, own in zip(box.ranges, spans, read.ranges)])
-            if subsets_cover([box], inside, facts):
-                return True
+        if box.dims() != whole.dims():
+            continue
+        inside = []
+        for (low, high, step), (first, last, stride), (start, end, unused) in zip(
+            box.ranges, read.ranges, whole.ranges
+        ):
+            if step == 1:
+                first = low if symbolic.provably_le(low, start, facts) else first
+                last = high if symbolic.provably_le(end, high, facts) else last
+            inside.append((first, last, stride))
+        if subsets_cover([box], subsets.Range(inside), facts):
+            return True
     return False
 
 

@@ -1,0 +1,160 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""A loop whose scratch buffer is filled over one range and read over another is parallel where the first holds the second.
+Bounds fixed before the loop are compared there, once; otherwise the loop keeps its order."""
+
+import types
+
+import numpy as np
+import pytest
+
+import dace
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.transformation.interstate import LoopToMap
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderConstraintPremises
+
+B, N = dace.symbol("B"), dace.symbol("N")
+BLOCKS, COLUMNS = 6, 8
+
+
+@dace.program
+def two_column_ranges(a: dace.float64[B, N], out: dace.float64[B, N], block: dace.int64[4], index: dace.int64[4]):
+    """ICON's cell loop: columns ``index[0]..index[1]`` of the blocks ``block[0]..block[1]``, each open except in the first
+    and the last block, are stored, and those of the second range read."""
+    row = np.empty(N)
+    first, last, first_2, last_2 = block[0], block[1], block[2], block[3]
+    for b in range(first, last + 1):
+        low = index[0] if b == first else 0
+        high = index[1] if b == last else N
+        for i in range(low, high):
+            row[i] = 2.0 * a[b, i]
+        if b >= first_2 and b <= last_2:
+            low_2 = index[2] if b == first_2 else 0
+            high_2 = index[3] if b == last_2 else N
+            for j in range(low_2, high_2):
+                out[b, j] = row[j] + 1.0
+
+
+@dace.program
+def read_from_a_column_on(a: dace.float64[B, N], out: dace.float64[B, N], block: dace.int64[4], index: dace.int64[4]):
+    row = np.empty(N)
+    low, high = index[0], index[1]
+    for b in range(B):
+        for i in range(high):
+            row[i] = 2.0 * a[b, i]
+        for j in range(low, high):
+            out[b, j] = row[j] + 1.0
+
+
+@dace.program
+def range_by_block(a: dace.float64[B, N], out: dace.float64[B, N], block: dace.int64[4], index: dace.int64[4]):
+    """The stored range follows a table over the blocks: no test ahead of the loop is stated."""
+    row = np.empty(N)
+    for b in range(B):
+        high = block[b % 4]
+        for i in range(high):
+            row[i] = 2.0 * a[b, i]
+        for j in range(index[3]):
+            out[b, j] = row[j] + 1.0
+
+
+def lifted_then_versioned(sdfg: dace.SDFG) -> None:
+    """The flow of dace-fortran."""
+    sdfg.apply_transformations_repeated(LoopToMap)
+    VersionUnderConstraintPremises().apply_pass(sdfg, {})
+
+
+def block_loops(graph) -> list[LoopRegion]:
+    """The outermost loops of ``graph`` around a store of ``out``."""
+    if isinstance(graph, LoopRegion):
+        regions = graph.all_control_flow_regions()
+        stores = any(
+            node.data == "out" for region in regions for state in region.states() for node in state.data_nodes()
+        )
+        return [graph] if stores else []
+    blocks = [block for block in graph.nodes() if isinstance(block, (ControlFlowRegion, ConditionalBlock))]
+    if isinstance(graph, ConditionalBlock):
+        blocks = [branch for unused, branch in graph.branches]
+    return [loop for block in blocks for loop in block_loops(block)]
+
+
+def versions(sdfg: dace.SDFG) -> list[ConditionalBlock]:
+    """The tests ahead of a block loop that is kept in the other arm."""
+    return [block for block in sdfg.nodes() if isinstance(block, ConditionalBlock) and block_loops(block)]
+
+
+def run(program, sdfg: dace.SDFG, block: list[int], index: list[int]) -> None:
+    names = {**program.f.__globals__, "B": BLOCKS, "N": COLUMNS}
+    a = np.random.default_rng(0).random((BLOCKS, COLUMNS))
+    tables = np.array(block), np.array(index)
+    expected, out = np.zeros_like(a), np.zeros_like(a)
+    types.FunctionType(program.f.__code__, names)(a, expected, *tables)
+    sdfg(a=a, out=out, block=tables[0], index=tables[1], B=BLOCKS, N=COLUMNS)
+    assert np.array_equal(out, expected), tables
+
+
+#: Blocks and columns of the two ranges, and whether the first holds the second in every block.
+MESHES = [
+    ([0, 5, 0, 5], [2, 6, 3, 5], True),
+    ([0, 5, 1, 4], [2, 6, 1, 7], True),
+    ([0, 5, 0, 4], [2, 6, 2, 7], True),
+    ([2, 1, 0, 5], [2, 6, 0, 8], True),
+    ([0, 5, 0, 5], [0, 6, 0, 7], False),
+    ([0, 5, 1, 5], [0, 6, 1, 7], False),
+]
+
+
+@pytest.mark.parametrize("flow", [lifted_then_versioned, canonicalize])
+def test_one_test_ahead_of_the_blocks_decides_between_a_map_and_the_loop(flow):
+    sdfg = two_column_ranges.to_sdfg(simplify=True)
+    sdfg.name += f"_{flow.__name__}"
+    flow(sdfg)
+    (version,) = versions(sdfg)
+    (test, parallel), (otherwise, kept) = version.branches
+    assert test is not None and otherwise is None
+    assert not block_loops(parallel) and len(block_loops(kept)) == 1
+    assert block_loops(kept)[0].pinned_by
+    # Each iteration of the map has a buffer of its own
+    assert not any(node.data.startswith("row") for state in parallel.states() for node in state.data_nodes())
+    for block, index, unused in MESHES:
+        run(two_column_ranges, sdfg, block, index)
+
+
+@pytest.mark.parametrize("block, index, holds", MESHES)
+def test_the_test_holds_exactly_where_every_block_stores_what_it_reads(block, index, holds):
+    """The values are right in either arm, so the condition itself is evaluated."""
+    sdfg = two_column_ranges.to_sdfg(simplify=True)
+    canonicalize(sdfg)
+    (version,) = versions(sdfg)
+    first, last, first_2, last_2 = block
+    names = dict(first=first, last=last, first_2=first_2, last_2=last_2, index=index, block=block, N=COLUMNS, B=BLOCKS)
+    text = version.branches[0][0].as_string
+    values = dict(names)
+    for edge in sdfg.edges():
+        for name, value in edge.data.assignments.items():
+            values.setdefault(name, eval(value, {}, values))
+    assert bool(eval(text, {}, values)) is holds
+
+
+@pytest.mark.parametrize("flow", [lifted_then_versioned, canonicalize])
+def test_a_range_that_follows_a_table_over_the_blocks_keeps_the_loop(flow):
+    sdfg = range_by_block.to_sdfg(simplify=True)
+    sdfg.name += f"_{flow.__name__}"
+    flow(sdfg)
+    assert not versions(sdfg) and len(block_loops(sdfg)) == 1
+    run(range_by_block, sdfg, [8, 3, 5, 8], [0, 0, 0, 7])
+
+
+@pytest.mark.parametrize("flow", [lifted_then_versioned, canonicalize])
+def test_a_read_from_any_column_on_is_held_by_a_store_of_all_before_its_end(flow):
+    """``row[low:high]`` starts inside the array, so ``row[0:high]`` holds it, whatever ``low`` is: no test."""
+    sdfg = read_from_a_column_on.to_sdfg(simplify=True)
+    sdfg.name += f"_{flow.__name__}"
+    flow(sdfg)
+    assert not versions(sdfg) and not block_loops(sdfg)
+    run(read_from_a_column_on, sdfg, [0, 0, 0, 0], [3, 6, 0, 0])
+
+
+if __name__ == "__main__":
+    pytest.main([__file__])
