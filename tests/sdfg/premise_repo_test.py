@@ -89,9 +89,7 @@ def premise_under_an_iterator() -> tuple[dace.SDFG, LoopRegion, ControlFlowRegio
     loop.add_node(arm, is_start_block=True)
     arm.add_state("body", is_start_block=True)
     width = symbolic.pystr_to_symbolic("IfExpr(Eq(kind[x], k), w, 0)")
-    fact = symbolic.Premise(
-        symbolic.FactKind.ORDER, 0, width=width, element="x", source=symbolic.PremiseSource.CHECKED
-    )
+    fact = symbolic.Premise(symbolic.FactKind.ORDER, 0, width=width, element="x", source=symbolic.PremiseSource.CHECKED)
     sdfg.premise_repo.add("idx", fact, at=arm)
     return sdfg, loop, arm
 
