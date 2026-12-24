@@ -183,8 +183,6 @@ class AllocationLifetime(ExtensibleAttributeEnum):
     exists, supports the storage type, and does not change the size of the data. Code generation warns if this is not the
     requested one. The contents are lost with every allocation, so the user must ensure that no iteration or execution needs contents of
     a previous one.
-
-    ``State`` and ``SDFG`` are aliases of ``Scope(levels_up=-1)`` and ``Region(levels_up=-1)``.
     """
 
     #: Data that is used in one dataflow scope is allocated in every iteration of the scope (as ``Scope(levels_up=0)``).
@@ -211,6 +209,8 @@ class AllocationLifetime(ExtensibleAttributeEnum):
 
         levels_up: int  #: The region, from the innermost region (0) to the SDFG (-1)
 
+    State = Scope(levels_up=-1)  #: Alias of ``Scope(levels_up=-1)``
+    SDFG = Region(levels_up=-1)  #: Alias of ``Region(levels_up=-1)``
     Global = auto()  #: Allocated throughout the entire program (outer SDFG)
     Persistent = auto()  #: Allocated throughout multiple invocations (init/exit)
     External = auto()  #: Allocated and managed outside the generated code
@@ -252,10 +252,6 @@ class AllocationLifetime(ExtensibleAttributeEnum):
     def outlives_call(self) -> bool:
         """Whether data keeps its contents between calls of the compiled program (``Persistent``, ``External``)."""
         return self is AllocationLifetime.Persistent or self is AllocationLifetime.External
-
-
-AllocationLifetime.register_alias("State", AllocationLifetime.Scope(levels_up=-1))
-AllocationLifetime.register_alias("SDFG", AllocationLifetime.Region(levels_up=-1))
 
 
 @undefined_safe_enum
