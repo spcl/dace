@@ -68,6 +68,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import
     _trip,
     contiguous_scan_span,
     descend_to_content_state_candidates,
+    element_parameter,
     match_carrier_slots,
 )
 
@@ -1098,12 +1099,14 @@ def _emit_scalar_carry_delta_build(state: SDFGState, sdfg: SDFG, info: _ScalarCa
     """Copy delta gather into ``delta_buf`` over ``[0, trip)``."""
     trip = _trip(info.iter_start, info.iter_end, sdfg.facts())
     delta_desc = sdfg.arrays[info.delta_name]
-    _i = symbolic.pystr_to_symbolic("_i")
+    outside = [expr for _, expr in info.delta_other_indices]
+    i = element_parameter("_i", trip, info.iter_start, info.delta_offset, *outside)
+    _i = symbolic.pystr_to_symbolic(i)
     delta_axis_expr = symbolic.simplify(info.iter_start + _i + info.delta_offset)
     delta_subset = _build_subset(delta_desc, info.delta_scan_axis, delta_axis_expr, info.delta_other_indices)
     state.add_mapped_tasklet(
         f"{state.label}_tasklet",
-        {"_i": f"0:{trip}"},
+        {i: f"0:{trip}"},
         {"__d": mm.Memlet(data=info.delta_name, subset=delta_subset)},
         "__o = __d",
         {"__o": mm.Memlet(data=delta_buf, subset=subsets.Range([(_i, _i, 1)]))},
@@ -1154,7 +1157,9 @@ def _emit_scalar_carry_scan(
 def _emit_scalar_carry_out_write(state: SDFGState, sdfg: SDFG, info: _ScalarCarryScan, scan_buf: str, trip: Any):
     """Copy ``scan_buf`` into ``out`` over ``[0, trip)``."""
     out_desc = sdfg.arrays[info.out_name]
-    _i = symbolic.pystr_to_symbolic("_i")
+    outside = [expr for _, expr in info.out_other_indices]
+    i = element_parameter("_i", trip, info.iter_start, info.out_offset, *outside)
+    _i = symbolic.pystr_to_symbolic(i)
     out_axis_expr = symbolic.simplify(info.iter_start + _i + info.out_offset)
     out_subset = _build_subset(out_desc, info.out_scan_axis, out_axis_expr, info.out_other_indices)
     inputs = {"__v": mm.Memlet(data=scan_buf, subset=subsets.Range([(_i, _i, 1)]))}
@@ -1165,7 +1170,7 @@ def _emit_scalar_carry_out_write(state: SDFGState, sdfg: SDFG, info: _ScalarCarr
         code = f"__o = {_SCAN_OP_TO_EXPR[info.op].format(a='__s', b='__v')}"
     state.add_mapped_tasklet(
         f"{state.label}_tasklet",
-        {"_i": f"0:{trip}"},
+        {i: f"0:{trip}"},
         inputs,
         code,
         {"__o": mm.Memlet(data=info.out_name, subset=out_subset)},
