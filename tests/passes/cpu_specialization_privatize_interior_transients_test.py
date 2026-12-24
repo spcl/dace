@@ -72,6 +72,85 @@ def test_a_transient_a_nested_sdfg_updates_in_place_and_stores_outside_keeps_its
     sdfg.validate()
 
 
+def guarded_store(extent: int, guarded: bool) -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.MapEntry]:
+    """``map i: t[i] = A[i]; if t[i] < 0: t[i] = 1`` and ``B = t`` after it. ``t`` is a scalar for ``extent`` 1, and the
+    second store always runs without ``guarded``."""
+    sdfg = dace.SDFG(f"guarded_store_{extent}_{int(guarded)}")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [extent], dace.float64)
+    sdfg.add_transient("t", [extent], dace.float64)
+    element = "t[i]" if extent > 1 else "t[0]"
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": "0:4"})
+    load = state.add_tasklet("load", {"x"}, {"y"}, "y = x")
+    store = state.add_tasklet("store", {"x"}, {"y"}, "if x < 0: y = 1.0" if guarded else "y = x + 1.0")
+    local, t = state.add_access("t"), state.add_access("t")
+    state.add_memlet_path(state.add_read("A"), entry, load, dst_conn="x", memlet=dace.Memlet("A[i]"))
+    state.add_edge(load, "y", local, None, dace.Memlet(element))
+    state.add_edge(local, None, store, "x", dace.Memlet(element))
+    state.add_memlet_path(store, exit_node, t, src_conn="y", memlet=dace.Memlet(element, dynamic=guarded))
+    state.add_nedge(t, state.add_write("B"), dace.Memlet(f"t[0:{extent}]"))
+    sdfg.validate()
+    return sdfg, state, entry
+
+
+# Reproducer: the first store went to a private copy, and ``B`` took what the array held before (correlation on the GPU)
+def test_an_array_a_guarded_store_leaves_partly_alone_keeps_its_name():
+    sdfg, state, entry = guarded_store(4, guarded=True)
+    assert privatize_interior_transients(sdfg, state, entry)
+    assert {n.data for n in state.data_nodes()} == {"A", "B", "t"}
+
+
+def test_a_scalar_a_guarded_store_may_leave_alone_refuses_the_map():
+    sdfg, state, entry = guarded_store(1, guarded=True)
+    assert not privatize_interior_transients(sdfg, state, entry)
+    assert {n.data for n in state.data_nodes()} == {"A", "B", "t"}
+
+
+def test_a_value_the_last_store_replaces_is_private():
+    sdfg, state, entry = guarded_store(4, guarded=False)
+    assert privatize_interior_transients(sdfg, state, entry)
+    assert {n.data for n in state.data_nodes()} == {"A", "B", "t", "t_0"}
+    sdfg.validate()
+
+
+def test_an_accumulator_another_scope_sets_first_does_not_read_this_one():
+    """``map i: t = A[i]; B[i] = t`` beside ``t = 0; map j: t += A[j]; C = t``."""
+    sdfg = dace.SDFG("accumulator_of_its_own")
+    for name in ("A", "B"):
+        sdfg.add_array(name, [4], dace.float64)
+    sdfg.add_array("C", [1], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": "0:4"})
+    load = state.add_tasklet("load", {"x"}, {"y"}, "y = x")
+    store = state.add_tasklet("store", {"x"}, {"y"}, "y = x")
+    local = state.add_access("t")
+    state.add_memlet_path(state.add_read("A"), entry, load, dst_conn="x", memlet=dace.Memlet("A[i]"))
+    state.add_edge(load, "y", local, None, dace.Memlet("t[0]"))
+    state.add_edge(local, None, store, "x", dace.Memlet("t[0]"))
+    state.add_memlet_path(store, exit_node, state.add_write("B"), src_conn="y", memlet=dace.Memlet("B[i]"))
+
+    zero = state.add_tasklet("zero", {}, {"y"}, "y = 0.0")
+    start, total = state.add_access("t"), state.add_access("t")
+    state.add_edge(zero, "y", start, None, dace.Memlet("t[0]"))
+    fold_entry, fold_exit = state.add_map("fold", {"j": "0:4"})
+    add = state.add_tasklet("add", {"x"}, {"y"}, "y = x")
+    state.add_nedge(start, fold_entry, dace.Memlet())
+    state.add_memlet_path(state.add_read("A"), fold_entry, add, dst_conn="x", memlet=dace.Memlet("A[j]"))
+    state.add_memlet_path(add, fold_exit, total, src_conn="y", memlet=dace.Memlet("t[0]", wcr="lambda a, b: a + b"))
+    state.add_nedge(total, state.add_write("C"), dace.Memlet("t[0]"))
+    sdfg.validate()
+
+    assert privatize_interior_transients(sdfg, state, entry)
+    assert local.data != "t" and total.data == "t"
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_a_copy_through_an_inner_map_entry_is_renamed_along_its_path()
     test_a_transient_a_nested_sdfg_updates_in_place_and_stores_outside_keeps_its_name()
+    test_an_array_a_guarded_store_leaves_partly_alone_keeps_its_name()
+    test_a_scalar_a_guarded_store_may_leave_alone_refuses_the_map()
+    test_a_value_the_last_store_replaces_is_private()
+    test_an_accumulator_another_scope_sets_first_does_not_read_this_one()
