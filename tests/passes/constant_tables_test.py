@@ -560,11 +560,12 @@ def corners_in_a_time_loop(area: dace.float64[NE], pf: dace.float64[NE, 8], step
 
 
 def test_a_table_created_empty_in_a_loop_body_becomes_a_constant():
+    """Simplify leaves the literals in two states, which canonicalize joins ahead of the pass."""
     sdfg = corners_in_a_time_loop.to_sdfg(simplify=True)
-    ConstantTables().apply_pass(sdfg, {})
-    assert not any(node.data == "corners" for state in sdfg.states() for node in state.data_nodes())
-    assert table_reads(sdfg, "corners") == 0
-    sdfg.validate()
+    canonicalize(sdfg, target="cpu")
+    nested = list(sdfg.all_sdfgs_recursive())
+    assert not any(node.data == "corners" for sd in nested for state in sd.states() for node in state.data_nodes())
+    assert all(table_reads(sd, "corners") == 0 for sd in nested)
     area, pf = np.random.default_rng(0).random(6), np.zeros((6, 8))
     sdfg(area=area, pf=pf, steps=3, NE=6)
     expected = np.zeros((6, 8))
