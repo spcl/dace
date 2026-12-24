@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Normalization operations for ONNX.
 
@@ -210,9 +211,9 @@ class PureDropout(ONNXForward):
 
         // If in inference mode, just copy input to output
         if (!training_mode) {{
-            for (int i = 0; i < {total_elements}; i++) {{
-                __output[i] = __data[i];
-                {"__mask[i] = true;" if has_mask_output else ""}
+            for (int __at = 0; __at < {total_elements}; __at++) {{
+                __output[__at] = __data[__at];
+                {"__mask[__at] = true;" if has_mask_output else ""}
             }}
         }} else {{
             // Training mode: apply dropout
@@ -229,7 +230,7 @@ class PureDropout(ONNXForward):
             {dtype_str} scale = ({dtype_str})(1.0 / (1.0 - ratio));
 
             // Apply dropout
-            for (int i = 0; i < {total_elements}; i++) {{
+            for (int __at = 0; __at < {total_elements}; __at++) {{
                 // Simple LCG for random number generation
                 // This generates a random number in [0, 1)
                 rng_state = (rng_state * 1664525ULL + 1013904223ULL);
@@ -240,12 +241,12 @@ class PureDropout(ONNXForward):
 
                 if (keep) {{
                     // Scale the kept values
-                    __output[i] = __data[i] * scale;
-                    {"__mask[i] = true;" if has_mask_output else ""}
+                    __output[__at] = __data[__at] * scale;
+                    {"__mask[__at] = true;" if has_mask_output else ""}
                 }} else {{
                     // Drop the value
-                    __output[i] = 0;
-                    {"__mask[i] = false;" if has_mask_output else ""}
+                    __output[__at] = 0;
+                    {"__mask[__at] = false;" if has_mask_output else ""}
                 }}
             }}
         }}

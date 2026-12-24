@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """TensorDot library node and its pure / TTGT / cuTENSOR expansions."""
 
 import collections
@@ -15,7 +16,7 @@ from dace.libraries.linalg import environments
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import spread_over_lanes
-from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, element_parameters, free_parameters, map_ranges
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.symbolic import symstr
 from dace.transformation.transformation import ExpandTransformation
@@ -74,13 +75,14 @@ class ExpandPure(ExpandTransformation):
         else:
             schedule = dace.dtypes.ScheduleType.Default
 
+        params = element_parameters(sdfg, out_arr.shape)
         init_state = sdfg.add_state(f"{node.label}_init", is_start_block=True)
         init_state.add_mapped_tasklet(
             f"{node.label}_init_tasklet",
-            {f"__i{i}": f"0:{symstr(s)}" for i, s in enumerate(out_arr.shape)},
+            map_ranges(out_arr.shape, params),
             {},
             "__out = 0",
-            {"__out": dace.Memlet(expr=f"_out_tensor[{','.join(['__i%d' % i for i in range(len(out_arr.shape))])}]")},
+            {"__out": dace.Memlet(expr=f"_out_tensor[{','.join(params)}]")},
             schedule=schedule,
             external_edges=True,
         )
@@ -90,10 +92,10 @@ class ExpandPure(ExpandTransformation):
 
         outer_map_shape = [s for i, s in enumerate(left_arr.shape) if i not in node.left_axes]
         outer_map_shape.extend([s for i, s in enumerate(right_arr.shape) if i not in node.right_axes])
-        outer_map_params = [f"__oi{i}" for i in range(len(outer_map_shape))]
+        outer_map_params = free_parameters([f"__oi{i}" for i in range(len(outer_map_shape))], sdfg.arrays.values())
         outer_map_rng = {i: f"0:{symstr(s)}" for i, s in zip(outer_map_params, outer_map_shape)}
         inner_map_shape = [left_arr.shape[i] for i in node.left_axes]
-        inner_map_params = [f"__ii{i}" for i in range(len(inner_map_shape))]
+        inner_map_params = free_parameters([f"__ii{i}" for i in range(len(inner_map_shape))], sdfg.arrays.values())
         inner_map_rng = {i: f"0:{symstr(s)}" for i, s in zip(inner_map_params, inner_map_shape)}
 
         left_idx = outer_map_params[: len(left_arr.shape) - len(node.left_axes)]

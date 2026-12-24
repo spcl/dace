@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Implements Forward and Inverse Fast Fourier Transform (FFT) library nodes
 """
@@ -20,7 +21,12 @@ from dace.libraries.fft import environments as env
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, add_block_lane_map
 from dace.libraries.standard.environments.cuda import CUDA
-from dace.libraries.standard.helper import call_scratch_lifetime, cpu_transfer_parallelizes, scratch_storage
+from dace.libraries.standard.helper import (
+    call_scratch_lifetime,
+    cpu_transfer_parallelizes,
+    free_parameters,
+    scratch_storage,
+)
 from dace.sdfg import state as cfg_state
 from dace.sdfg import utils as sdutil
 from dace.sdfg.symbol_repo import declare_parent_symbols
@@ -314,7 +320,7 @@ def vendor_fft_sdfg(
     from dace.libraries.fft.algorithms.dft import add_elementwise_state, index_ranges  # avoid loop
 
     def elementwise(after, label: str, src: str, dst: str, shape, code: str) -> SDFGState:
-        ranges = index_ranges(shape, "__i")
+        ranges = index_ranges(sdfg, shape, "__i", node.factor)
         subset = ", ".join(ranges)
         return add_elementwise_state(sdfg, after, label, src, dst, ranges, subset, subset, code, schedule=schedule)
 
@@ -416,16 +422,18 @@ def symmetric_fft_sdfg(
     scale = "" if is_unit(node.factor) else f" * {float_name}({symbolic.symstr(in_floating_point(node.factor))})"
     complex_name = f"dace.{src.dtype.to_string()}"
 
+    # Both extents have the rank of ``shape``, so its parameters serve every map
+    params = free_parameters([f"__i{d}" for d in range(len(shape))], [*sdfg.arrays.values(), node])
+    index = ", ".join(params)
+
     def mapped(after: SDFGState | None, label: str, extents: list, inputs: dict, code: str, dst: str) -> SDFGState:
         state = sdfg.add_state(label, is_start_block=True) if after is None else sdfg.add_state_after(after, label)
-        ranges = {f"__i{d}": f"0:{symbolic.symstr(e)}" for d, e in enumerate(extents)}
-        out_index = ", ".join(ranges)
+        ranges = {p: f"0:{symbolic.symstr(e)}" for p, e in zip(params, extents)}
         state.add_mapped_tasklet(
-            label, ranges, inputs, code, {"o": Memlet(f"{dst}[{out_index}]")}, schedule=schedule, external_edges=True
+            label, ranges, inputs, code, {"o": Memlet(f"{dst}[{index}]")}, schedule=schedule, external_edges=True
         )
         return state
 
-    index = ", ".join(f"__i{d}" for d in range(len(shape)))
     signal_name, spectrum_name = ("__half", "__realpart") if inverse else ("__realpart", "__half")
     if inverse:
         # The half spectrum is the first n // 2 + 1 points of the last transformed axis, read where they lie
@@ -440,11 +448,11 @@ def symmetric_fft_sdfg(
     else:
         # X[k] on the stored half, conj X[-k] (every transformed axis negated modulo its extent) on the rest
         mirrored = ", ".join(
-            f"({symbolic.symstr(e)} - __i{d}) % ({symbolic.symstr(e)})" if d in axes else f"__i{d}"
-            for d, e in enumerate(shape)
+            f"({symbolic.symstr(e)} - {p}) % ({symbolic.symstr(e)})" if d in axes else p
+            for d, (p, e) in enumerate(zip(params, shape))
         )
         stored = f"({symbolic.symstr(shape[last])}) // 2"
-        code = f"if __i{last} <= {stored}:\n    o = h[{index}]\nelse:\n    o = conj(h[{mirrored}])"
+        code = f"if {params[last]} <= {stored}:\n    o = h[{index}]\nelse:\n    o = conj(h[{mirrored}])"
         mapped(state, "mirror", shape, {"h": Memlet.from_array("__half", half_desc)}, code, "_out")
     declare_parent_symbols(sdfg, parent_sdfg, [node.factor], parent_state, node)
     return sdfg
@@ -530,9 +538,10 @@ def fftw3_call(transform: FFTTransform, threaded: bool | None = None) -> nodes.T
         values = ", ".join(f"{{{', '.join(entry)}}}" for entry in entries)
         return f"{prefix}_iodim64 {name}[{len(entries)}] = {{{values}}};" if entries else ""
 
-    loop_open = "".join(f"for (long long __b{d} = 0; __b{d} < {sym2cpp(src.shape[d])}; ++__b{d}) " for d in looped)
-    in_offset = "".join(f" + __b{d} * ({sym2cpp(src.strides[d])})" for d in looped)
-    out_offset = "".join(f" + __b{d} * ({sym2cpp(out.strides[d])})" for d in looped)
+    slices = dict(zip(looped, free_parameters([f"__b{d}" for d in looped], [src, out])))
+    loop_open = "".join(f"for (long long {b} = 0; {b} < {sym2cpp(src.shape[d])}; ++{b}) " for d, b in slices.items())
+    in_offset = "".join(f" + {b} * ({sym2cpp(src.strides[d])})" for d, b in slices.items())
+    out_offset = "".join(f" + {b} * ({sym2cpp(out.strides[d])})" for d, b in slices.items())
     # Slices of the planned arrays have any alignment; a whole array keeps the planned one, part of the key.
     flags = "FFTW_ESTIMATE | FFTW_UNALIGNED" if looped else "FFTW_ESTIMATE"
     alignment = (

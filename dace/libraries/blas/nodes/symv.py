@@ -8,6 +8,7 @@ from dace.frontend.common import op_repository as oprepo
 from dace.libraries.blas import blas_helpers, block, vendor
 from dace.libraries.blas.blas_helpers import operand
 from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import free_parameters
 from dace.sdfg import nodes
 from dace.transformation.transformation import ExpandTransformation
 
@@ -40,6 +41,7 @@ class ExpandSymvPure(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
+        i, j = free_parameters(["__i", "__j"], [*sdfg.arrays.values(), node])
         n = sdfg.arrays["_x"].shape[0]
         init = sdfg.add_state(f"{node.label}_init")
         # As in BLAS, beta == 0 does not read y, so NaN there does not reach the result
@@ -50,24 +52,24 @@ class ExpandSymvPure(ExpandTransformation):
         else:
             init.add_mapped_tasklet(
                 "scale_y",
-                {"__i": f"0:{n}"},
-                {"__y": dace.Memlet("_yin[__i]"), **beta_inputs},
+                {i: f"0:{n}"},
+                {"__y": dace.Memlet(f"_yin[{i}]"), **beta_inputs},
                 f"__out = {beta} * __y",
-                {"__out": dace.Memlet("_yout[__i]")},
+                {"__out": dace.Memlet(f"_yout[{i}]")},
                 external_edges=True,
             )
         # Each row sums the stored triangle's elements, then those read at their mirror
         after = init
-        for ranged, a in zip(stored_and_mirrored(node.uplo, False, "__i", n), ("_A[__i, __j]", "_A[__j, __i]")):
+        for ranged, a in zip(stored_and_mirrored(node.uplo, False, i, n), (f"_A[{i}, {j}]", f"_A[{j}, {i}]")):
             after = sdfg.add_state_after(after, f"{node.label}_product")
             blas_helpers.add_nested_mapped_tasklet(
                 after,
                 "symv",
-                {"__i": subsets.Range([(0, n - 1, 1)])},
-                {"__j": ranged},
-                {"__a": dace.Memlet(a), "__x": dace.Memlet("_x[__j]"), **alpha_inputs},
+                {i: subsets.Range([(0, n - 1, 1)])},
+                {j: ranged},
+                {"__a": dace.Memlet(a), "__x": dace.Memlet(f"_x[{j}]"), **alpha_inputs},
                 f"__out = {alpha} * __a * __x",
-                {"__out": dace.Memlet("_yout[__i]", wcr="lambda a, b: a + b")},
+                {"__out": dace.Memlet(f"_yout[{i}]", wcr="lambda a, b: a + b")},
             )
         return sdfg
 
@@ -129,15 +131,16 @@ class ExpandSymvCUDABlock(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         ExpandSymvCUDABlock.require_supported(node, parent_state, parent_sdfg)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
+        i, j = free_parameters(["__i", "__j"], [*sdfg.arrays.values(), node])
         dtype = sdfg.arrays["_yout"].dtype
         n = sdfg.arrays["_x"].shape[0]
-        a = block.symmetric_at(sdfg, "_A", node.uplo, "__i", "__j")
-        result, values = block.scaled_sum(sdfg, "_yin", node.alpha, node.beta, "__i")
+        a = block.symmetric_at(sdfg, "_A", node.uplo, i, j)
+        result, values = block.scaled_sum(sdfg, "_yin", node.alpha, node.beta, i)
         code = block.coefficients(dtype, **values) + block.block_contraction_code(
-            [("__i", n)],
-            [("__j", n)],
-            f"{a} * {block.at(sdfg, '_x', '__j')}",
-            f"{block.at(sdfg, '_yout', '__i')} = {result};",
+            [(i, n)],
+            [(j, n)],
+            f"{a} * {block.at(sdfg, '_x', j)}",
+            f"{block.at(sdfg, '_yout', i)} = {result};",
             dtype.ctype,
         )
         return block.block_sdfg(node, parent_state, sdfg, code, tuple(values.values()))

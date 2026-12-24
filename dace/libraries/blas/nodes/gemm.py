@@ -849,9 +849,9 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
         No preprocessor line (``_Pragma``; the grid comes from ``dace_blas_team_grid``): the code generator inlines a
         tasklet's connectors only without one. ``out`` names the result (``_c``, or a scratch the caller folds).
         """
-        x_offset = "__i0" if opt["ta"] == "CblasNoTrans" else f"__i0 * ({opt['lda']})"
-        y_offset = f"__j0 * ({opt['ldb']})" if opt["tb"] == "CblasNoTrans" else "__j0"
-        c_offset = f"__i0 + __j0 * ({opt['ldc']})"
+        x_offset = "__mm_i0" if opt["ta"] == "CblasNoTrans" else f"__mm_i0 * ({opt['lda']})"
+        y_offset = f"__mm_j0 * ({opt['ldb']})" if opt["tb"] == "CblasNoTrans" else "__mm_j0"
+        c_offset = f"__mm_i0 + __mm_j0 * ({opt['ldc']})"
 
         def at(pointer: str, offset: str, const: str = "const ") -> str:
             # A leading dimension may print as ``dace::math::pow`` (a double): the offset is an integer
@@ -864,20 +864,20 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
         tile = ExpandGemmOpenBLAS.MIN_TILE
         # One line: a reader (and the readable generator's tests) sees the whole call at once
         call = (
-            f"CblasColMajor, {opt['ta']}, {opt['tb']}, __i1 - __i0, __j1 - __j0, __k, {opt['alpha']}, "
+            f"CblasColMajor, {opt['ta']}, {opt['tb']}, __mm_i1 - __mm_i0, __mm_j1 - __mm_j0, __mm_k, {opt['alpha']}, "
             f"{at(opt['x'], x_offset)}, {opt['lda']}, {at(opt['y'], y_offset)}, {opt['ldb']}, {opt['beta']}, "
             f"{at(out, c_offset, '')}, {opt['ldc']}"
         )
         return f"""
 {{
-const int64_t __m = {opt["M"]}, __n = {opt["N"]}, __k = {opt["K"]};
+const int64_t __mm_m = {opt["M"]}, __mm_n = {opt["N"]}, __mm_k = {opt["K"]};
 int64_t __pr, __pc;
-dace_blas_team_grid(__m, __n, {tile}, &__pr, &__pc);
+dace_blas_team_grid(__mm_m, __mm_n, {tile}, &__pr, &__pc);
 _Pragma("omp parallel for collapse(2) schedule(static) if(__pr * __pc > 1)")
-for (int64_t __r = 0; __r < __pr; ++__r) {{
-    for (int64_t __s = 0; __s < __pc; ++__s) {{
-        const int64_t __i0 = __m * __r / __pr, __i1 = __m * (__r + 1) / __pr;
-        const int64_t __j0 = __n * __s / __pc, __j1 = __n * (__s + 1) / __pc;
+for (int64_t __mm_r = 0; __mm_r < __pr; ++__mm_r) {{
+    for (int64_t __mm_s = 0; __mm_s < __pc; ++__mm_s) {{
+        const int64_t __mm_i0 = __mm_m * __mm_r / __pr, __mm_i1 = __mm_m * (__mm_r + 1) / __pr;
+        const int64_t __mm_j0 = __mm_n * __mm_s / __pc, __mm_j1 = __mm_n * (__mm_s + 1) / __pc;
         cblas_{opt["func"]}({call});
     }}
 }}
@@ -948,8 +948,8 @@ class ExpandGemmPlanned(ExpandTransformation):
                 "&__beta",
             )
         # Column-major views: the first operand is M x K (K x M when transposed), the second K x N (N x K).
-        x_offset = "__k0" if opt["ta"] == "T" else "__k0 * __lda"
-        y_offset = "__k0 * __ldb" if opt["tb"] == "T" else "__k0"
+        x_offset = "__mm_k0" if opt["ta"] == "T" else "__mm_k0 * __lda"
+        y_offset = "__mm_k0 * __ldb" if opt["tb"] == "T" else "__mm_k0"
         x_slice, y_slice = f"{opt['x']} + {x_offset}", f"{opt['y']} + {y_offset}"
         if is_complex:
             # An operand may arrive cast to another element type (``team_call``): step in bytes
@@ -960,47 +960,47 @@ class ExpandGemmPlanned(ExpandTransformation):
         # ``X X^T`` (``ta`` N, ``tb`` T) is syrk NoTrans; ``X^T X`` (``ta`` T, ``tb`` N) is syrk Trans.
         gram = opt["ta"] != opt["tb"]
         syrk_trans = "CblasTrans" if opt["ta"] == "T" else "CblasNoTrans"
-        keep = "" if node.beta == 0 and "_beta" not in scalars else f" + {beta} * _c[__i + __j * __ldc]"
+        keep = "" if node.beta == 0 and "_beta" not in scalars else f" + {beta} * _c[__mm_i + __mm_j * __ldc]"
         whole = dict(opt, ta=ta, tb=tb, alpha=whole_alpha, beta=whole_beta)
         code = f"""{coeffs}
-const int64_t __m = {opt["M"]}, __n = {opt["N"]}, __k = {opt["K"]};
+const int64_t __mm_m = {opt["M"]}, __mm_n = {opt["N"]}, __mm_k = {opt["K"]};
 const int64_t __lda = {opt["lda"]}, __ldb = {opt["ldb"]}, __ldc = {opt["ldc"]};
-const int64_t __slices = __m * __n > {ExpandGemmPlanned.MAX_SPLIT_RESULT} ? 1
-    : std::max<int64_t>(1, std::min<int64_t>(omp_get_max_threads(), __k / {ExpandGemmPlanned.MIN_SLICE}));
-const bool __gram = {"true" if gram else "false"} && (const void*){opt["x"]} == (const void*){opt["y"]} && __lda == __ldb && __m == __n;
+const int64_t __slices = __mm_m * __mm_n > {ExpandGemmPlanned.MAX_SPLIT_RESULT} ? 1
+    : std::max<int64_t>(1, std::min<int64_t>(omp_get_max_threads(), __mm_k / {ExpandGemmPlanned.MIN_SLICE}));
+const bool __gram = {"true" if gram else "false"} && (const void*){opt["x"]} == (const void*){opt["y"]} && __lda == __ldb && __mm_m == __mm_n;
 if (!__gram && __slices < 2) {{
 {ExpandGemmOpenBLAS.team_call(whole, dtype.bytes if is_complex else None)}
 }} else {{
     // malloc, not a vector: the code is C as well as C++ (a CPF C unit keeps this expansion). _Pragma, not a
     // preprocessor line, so the connectors inline (an operand of another element type keeps its own pointer)
-    {ctype}* __partial = ({ctype}*)malloc(sizeof({ctype}) * __slices * __m * __n);
+    {ctype}* __partial = ({ctype}*)malloc(sizeof({ctype}) * __slices * __mm_m * __mm_n);
     if (__slices < 2) {{
     // A Gramian past the split: one syrk would run on one core, so the team computes the whole product and the
     // mirror below keeps it exactly symmetric (covariance, correlation)
-{ExpandGemmOpenBLAS.team_call(dict(whole, alpha=one, beta=zero, ldc="__m"), dtype.bytes if is_complex else None, "__partial")}
+{ExpandGemmOpenBLAS.team_call(dict(whole, alpha=one, beta=zero, ldc="__mm_m"), dtype.bytes if is_complex else None, "__partial")}
     }} else {{
     _Pragma("omp parallel for schedule(static)")
-    for (int64_t __p = 0; __p < __slices; ++__p) {{
-        const int64_t __k0 = __k * __p / __slices, __k1 = __k * (__p + 1) / __slices;
-        {ctype}* __part = __partial + __p * __m * __n;
+    for (int64_t __mm_p = 0; __mm_p < __slices; ++__mm_p) {{
+        const int64_t __mm_k0 = __mm_k * __mm_p / __slices, __mm_k1 = __mm_k * (__mm_p + 1) / __slices;
+        {ctype}* __part = __partial + __mm_p * __mm_m * __mm_n;
         if (__gram) {{
-            cblas_{prefix}syrk(CblasColMajor, CblasUpper, {syrk_trans}, __m, __k1 - __k0, {one}, {x_slice},
-                        __lda, {zero}, __part, __m);
+            cblas_{prefix}syrk(CblasColMajor, CblasUpper, {syrk_trans}, __mm_m, __mm_k1 - __mm_k0, {one}, {x_slice},
+                        __lda, {zero}, __part, __mm_m);
         }} else {{
-            cblas_{prefix}gemm(CblasColMajor, {ta}, {tb}, __m, __n, __k1 - __k0, {one}, {x_slice}, __lda,
-                         {y_slice}, __ldb, {zero}, __part, __m);
+            cblas_{prefix}gemm(CblasColMajor, {ta}, {tb}, __mm_m, __mm_n, __mm_k1 - __mm_k0, {one}, {x_slice}, __lda,
+                         {y_slice}, __ldb, {zero}, __part, __mm_m);
         }}
     }}
     }}
     _Pragma("omp parallel for collapse(2) schedule(static)")
-    for (int64_t __j = 0; __j < __n; ++__j) {{
-        for (int64_t __i = 0; __i < __m; ++__i) {{
-            const int64_t __at = (__gram && __i > __j) ? __j + __i * __m : __i + __j * __m;
-            {ctype} __s = 0;
-            for (int64_t __p = 0; __p < __slices; ++__p) {{
-                __s += __partial[__p * __m * __n + __at];
+    for (int64_t __mm_j = 0; __mm_j < __mm_n; ++__mm_j) {{
+        for (int64_t __mm_i = 0; __mm_i < __mm_m; ++__mm_i) {{
+            const int64_t __at = (__gram && __mm_i > __mm_j) ? __mm_j + __mm_i * __mm_m : __mm_i + __mm_j * __mm_m;
+            {ctype} __mm_s = 0;
+            for (int64_t __mm_p = 0; __mm_p < __slices; ++__mm_p) {{
+                __mm_s += __partial[__mm_p * __mm_m * __mm_n + __at];
             }}
-            _c[__i + __j * __ldc] = {alpha} * __s{keep};
+            _c[__mm_i + __mm_j * __ldc] = {alpha} * __mm_s{keep};
         }}
     }}
     free(__partial);
