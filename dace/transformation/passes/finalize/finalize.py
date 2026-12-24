@@ -21,7 +21,7 @@ from dace.libraries.blas.environments import libxsmm, openblas
 from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
 from dace.libraries.blas.nodes.dot import Dot
 from dace.libraries.blas.nodes.gemm import PLANNED_GEMM_TYPES, Gemm
-from dace.libraries.blas.nodes.matmul import MatMul, _get_matmul_operands, _matrix_operand
+from dace.libraries.blas.nodes.matmul import MatMul, _get_matmul_operands, _matrix_operand, specialized_type
 from dace.libraries.fft.environments import fftw3
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.libraries.standard.block_reduce import (
@@ -718,6 +718,22 @@ def expand_gathered_dots(sdfg: SDFG) -> int:
     return count
 
 
+def specialize_mapped_dots(sdfg: SDFG) -> int:
+    """Make each ``MatMul`` of two vectors under a map the ``Dot`` it stands for. A ``MatMul`` has no lowering inside a
+    kernel, so the offload would take it for a device-wide call and keep the map around it a host loop, one call per
+    iteration; a ``Dot`` has one, and its map becomes the kernel."""
+    count = 0
+    for node, state in list(sdfg.all_nodes_recursive()):
+        if (
+            isinstance(node, MatMul)
+            and state.entry_node(node) is not None
+            and specialized_type(node, state, state.sdfg) is Dot
+        ):
+            node.expand(state)
+            count += 1
+    return count
+
+
 def recompute_fuse_for_gpu(sdfg: SDFG) -> int:
     """Fuse producer->consumer map chains into one map recomputing each intermediate in registers (``OTFMapFusion`` to fixpoint): on the device the intermediates' global-memory round trips bound the time."""
     # The offload validates once at its end. A producer the consumer reads at every iteration of one of its axes
@@ -799,6 +815,7 @@ def specialize_before_offload(sdfg: SDFG) -> None:
     # Likewise a map around a matrix-vector product or dot: one batched vendor call instead
     BatchMapProducts().apply_pass(sdfg, {})
     expand_gathered_dots(sdfg)
+    specialize_mapped_dots(sdfg)
     recompute_fuse_for_gpu(sdfg)
     # Before the offload reads a map around a small GEMM as a host loop of vendor calls.
     SpecializeSmallGemms(dtypes.DeviceType.GPU).apply_pass(sdfg, {})
