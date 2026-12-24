@@ -1453,6 +1453,7 @@ def from_schedule_tree(
     ):
         code.update(copy.deepcopy(tree_code))
 
+    _add_missing_allocations(stree)
     allocations = _extract_allocations(stree)
     for scope, containers in allocations:
         if scope is None:
@@ -1497,6 +1498,55 @@ def from_schedule_tree(
                 node.setzero = True
 
     return result
+
+
+def _has_concurrent_iterations(scope: tn.ScheduleTreeScope) -> bool:
+    """Whether several iterations of a scope may run at the same time."""
+    if not isinstance(scope, tn.DataflowScope) or scope.node.schedule == dtypes.ScheduleType.Sequential:
+        return False
+    return not isinstance(scope, tn.MapScope) or scope.node.map.range.num_elements() != 1
+
+
+def _add_missing_allocations(stree: tn.ScheduleTreeRoot) -> None:
+    """
+    Adds allocation nodes for containers that concurrent iterations of a dataflow scope cannot share. Trees that were not
+    created from an SDFG may omit these nodes, e.g., for scalars that hold a condition in a parallel map.
+
+    This only applies to transients with a single element and an ``Automatic`` lifetime that are only accessed within one
+    such scope. All iterations access the same element, so that sharing it would be a race condition. In other cases, the
+    accesses do not determine where a container is allocated: iterations may use different elements of an array, whose
+    values a loop around the scope carries.
+
+    :param stree: The schedule tree, which is modified in-place.
+    """
+    all_nodes = list(stree.preorder_traversal())
+    candidates = {
+        name
+        for name, desc in stree.containers.items()
+        if type(desc) in (data.Array, data.Scalar)
+        and desc.transient
+        and desc.lifetime.is_automatic
+        and desc.total_size == 1
+    }
+    candidates -= {node.target for node in all_nodes if isinstance(node, tn.AllocNode)}
+    if not candidates:
+        return
+
+    # Find the concurrent scopes around all uses of the containers, from the innermost to the outermost
+    scopes_around_uses: dict[str, list[tn.ScheduleTreeScope]] = {}
+    for node in all_nodes:
+        for name in candidates & (names_read(node) | names_written(node)):
+            if name not in scopes_around_uses:
+                scopes_around_uses[name] = [scope for scope in _ancestors(node) if _has_concurrent_iterations(scope)]
+            elif scopes_around_uses[name]:
+                around_node = {id(scope) for scope in _ancestors(node)}
+                scopes_around_uses[name] = [scope for scope in scopes_around_uses[name] if id(scope) in around_node]
+
+    for name, scopes in scopes_around_uses.items():
+        if scopes:
+            allocation = tn.AllocNode(target=name)
+            allocation.parent = scopes[0]
+            scopes[0].children.insert(0, allocation)
 
 
 def _extract_allocations(

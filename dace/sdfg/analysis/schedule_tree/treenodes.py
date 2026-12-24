@@ -1155,7 +1155,10 @@ class AllocNode(ScheduleTreeNode):
     ``Region`` allocation lifetime. Thus, moving this node chooses where the container is allocated.
 
     Transients without such a node are created once, when the program starts, and are shared by all iterations of the
-    dataflow scopes that use them.
+    dataflow scopes that use them. If that is a race condition by construction, the conversion to an SDFG adds the node:
+    concurrent iterations of a scope each have their own instance of a transient with one element and an ``Automatic``
+    lifetime that is only used in the scope. Everything else needs the node, since the uses of a container do not tell
+    whether, e.g., a loop around a map carries its contents.
     """
 
     target: str  #: Name of the created container
