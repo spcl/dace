@@ -1197,8 +1197,9 @@ def stepped_total(
     itervar = symbolic.pystr_to_symbolic(loop.loop_variable)
     if itervar not in as_basic(step).free_symbols:
         return trips * step
-    if not as_basic(stride).is_number or not as_basic(start).is_number or start < 0 or stride <= 0:
-        return None  # ``Max(0, l)`` folds to ``l`` only over a provably nonnegative range
+    # A polynomial step sums the same from any start; ``Max(0, l)`` is none unless the range already folded it to ``l``.
+    if not as_basic(stride).is_number or stride <= 0:
+        return None
     trip = sympy.Dummy("trip", integer=True, nonnegative=True)
     term = sympy.simplify(as_basic(step).subs(itervar, start + trip * stride))
     if not term.is_polynomial(trip):
