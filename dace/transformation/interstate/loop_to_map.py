@@ -54,7 +54,7 @@ def _check_range(subset: subsets.Subset, a: IndexExpr, itersym: symbolic.symbol,
     return found
 
 
-def _through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG) -> subsets.Subset:
+def through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG) -> subsets.Subset:
     """Copy of an inner ``subset`` in terms of the outer symbols; matches by name, so the inner
     symbol's dtype does not matter."""
     outer = copy.deepcopy(subset)
@@ -90,7 +90,7 @@ def _nested_writes_iter_indexed(
                 dst_subset = e.data.get_dst_subset(e, state)
                 if dst_subset is None:
                     return False
-                outer = _through_symbol_mapping(dst_subset, nsdfg_node)
+                outer = through_symbol_mapping(dst_subset, nsdfg_node)
                 if not _check_range(outer, a, itersym, b, step):
                     return False
                 found = True
@@ -116,7 +116,7 @@ def _nested_reads_match_writes(
                 src_subset = e.data.get_src_subset(e, state)
                 if src_subset is None:
                     return False
-                outer = _through_symbol_mapping(src_subset, nsdfg_node)
+                outer = through_symbol_mapping(src_subset, nsdfg_node)
                 if str(itersym) not in outer.free_symbols:
                     continue
                 if not _check_range(outer, a, itersym, b, step):
@@ -213,7 +213,7 @@ def loop_varying_symbols(loop: LoopRegion) -> OrderedSet[str]:
     return varying
 
 
-def _read_write_dims_ordered(
+def read_write_dims_ordered(
     read: subsets.Subset,
     write: subsets.Subset,
     itersym: symbolic.symbol,
@@ -241,7 +241,7 @@ def _read_write_dims_ordered(
     return False
 
 
-def _collision_forces_same_iteration(
+def collision_forces_same_iteration(
     sub1: subsets.Subset, sub2: subsets.Subset, itersym: symbolic.symbol, varying: OrderedSet[str]
 ) -> bool:
     """Prove two point subsets of one container collide only when their iterations coincide:
@@ -305,7 +305,7 @@ def _writes_may_overlap(
         if _dim_provably_disjoint(b1, b2, itersym, step, start):
             return False
     # A transpose puts the iter var in different dimensions, so try the whole subset.
-    if _collision_forces_same_iteration(m1.subset, m2.subset, itersym, varying):
+    if collision_forces_same_iteration(m1.subset, m2.subset, itersym, varying):
         return False
     return True
 
@@ -702,10 +702,10 @@ class LoopToMap(xf.MultiStateTransformation):
             if read == write:
                 continue
             # Step-aware; the fallback below drops constant dims and the stride.
-            if _read_write_dims_ordered(read, write, itersym, step, start, varying):
+            if read_write_dims_ordered(read, write, itersym, step, start, varying):
                 continue
             # A transpose settles no single dimension, yet the dependence is distance-0.
-            if _collision_forces_same_iteration(read, write, itersym, varying):
+            if collision_forces_same_iteration(read, write, itersym, varying):
                 continue
             ridx = _dependent_indices(itervar, read)
             widx = _dependent_indices(itervar, write)

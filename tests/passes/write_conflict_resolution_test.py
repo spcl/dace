@@ -518,6 +518,122 @@ def test_corpus_replacement_overwrite_is_reported():
     assert warned
 
 
+# Several writes in one iteration
+
+
+def _neighboring_updates(a, b):
+    for i in dace.map[1 : N - 1]:
+        a[i - 1] += 1
+        a[i] += b[i]
+        a[i + 1] += 3
+
+
+def _updates_in_branches(a, b):
+    for i in dace.map[0 : N - 1]:
+        if b[i] > 0.5:
+            a[i] += 1
+        else:
+            a[i + 1] += 2
+
+
+def _updates_in_a_loop(a, b):
+    for i in dace.map[0 : N - 3]:
+        for j in range(3):
+            a[i + j] += b[i]
+        a[i + 3] += 1
+
+
+def _transposed_updates(a, b):
+    for i, j in dace.map[0:4, 0:4]:
+        a[4 * i + j] += b[j]
+        a[4 * j + i] += 1
+
+
+def _even_and_odd_updates(a, b):
+    for i in dace.map[0 : N // 2]:
+        a[2 * i] += 1
+        a[2 * i + 1] += b[i]
+
+
+def _updates_of_halves(a, b):
+    for i in dace.map[0 : N // 2]:
+        a[i] += 1
+        a[i + N // 2] += b[i]
+
+
+def _updates_of_one_element(a, b):
+    for i in dace.map[0:N]:
+        a[i] += 1
+        a[i] += b[i]
+
+
+@pytest.mark.parametrize(
+    "function, resolved",
+    [
+        (_neighboring_updates, True),
+        (_updates_in_branches, True),
+        (_updates_in_a_loop, True),
+        (_transposed_updates, True),
+        (_even_and_odd_updates, False),
+        (_updates_of_halves, False),
+        (_updates_of_one_element, False),
+    ],
+)
+def test_updates_of_elements_of_other_iterations(function, resolved):
+    """Each update writes another element in every iteration, but some also write the elements of another update."""
+    a, b = np.zeros(N), np.random.default_rng(0).random(N)
+    expected = a.copy()
+    function(expected, b)
+    program = dace.program(function)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*write conflict.*")
+        sdfg = program.to_sdfg(a, b, simplify=True)
+    updates = [
+        edge.data
+        for nested_sdfg in sdfg.all_sdfgs_recursive()
+        for state in nested_sdfg.states()
+        for edge in state.edges()
+        if isinstance(edge.src, nodes.Tasklet) and not edge.data.is_empty()
+    ]
+    writes = [memlet for memlet in updates if memlet.data == "a"]
+    assert writes
+    assert all((memlet.wcr is not None) == resolved for memlet in writes)
+    program(a, b)
+    assert np.allclose(a, expected)
+
+
+def _two_writes(first: str, second: str) -> dace.SDFG:
+    """``for i, j in map: a[first] = b[i, j]; a[second] = 2 * b[i, j]``"""
+    sdfg = dace.SDFG("two_writes")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_array("a", ["M", "M"], dace.float64)
+    sdfg.add_array("b", ["M", "M"], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", dict(i="1:M-1", j="1:M-1"))
+    read, write = state.add_read("b"), state.add_write("a")
+    for name, subset, code in (("first", first, "__out = __in"), ("second", second, "__out = 2 * __in")):
+        tasklet = state.add_tasklet(name, {"__in"}, {"__out"}, code)
+        state.add_memlet_path(read, entry, tasklet, dst_conn="__in", memlet=Memlet("b[i, j]"))
+        state.add_memlet_path(tasklet, exit_node, write, src_conn="__out", memlet=Memlet(f"a[{subset}]"))
+    return sdfg
+
+
+@pytest.mark.parametrize("first, second", [("i, j", "i, j + 1"), ("i, j", "i - 1, j"), ("i, j", "i + 1, j - 1")])
+def test_reports_writes_to_elements_of_other_iterations(first, second):
+    sdfg = _two_writes(first, second)
+    with pytest.warns(UserWarning, match="another iteration can write the same element"):
+        result = ResolveWriteConflicts().apply_pass(sdfg, {})
+    assert len(result["unresolved"]) == 1 and not result["resolved"]
+
+
+def test_reports_undecidable_neighbors_without_a_warning():
+    sdfg = _two_writes("i, j", "j, i")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = ResolveWriteConflicts().apply_pass(sdfg, {})
+    assert len(result["undecidable"]) == 1 and not result["resolved"] and not result["unresolved"]
+
+
 if __name__ == "__main__":
     for _code, _combiner, _reference in [
         ("__out = __acc + __in", "lambda x, y: x + y", lambda a: a.sum()),
@@ -552,3 +668,16 @@ if __name__ == "__main__":
         test_corpus_sound_programs_are_clean(_program, _arguments)
     test_corpus_chained_self_reference_is_resolved()
     test_corpus_replacement_overwrite_is_reported()
+    for function, resolved in (
+        (_neighboring_updates, True),
+        (_updates_in_branches, True),
+        (_updates_in_a_loop, True),
+        (_transposed_updates, True),
+        (_even_and_odd_updates, False),
+        (_updates_of_halves, False),
+        (_updates_of_one_element, False),
+    ):
+        test_updates_of_elements_of_other_iterations(function, resolved)
+    for first, second in (("i, j", "i, j + 1"), ("i, j", "i - 1, j"), ("i, j", "i + 1, j - 1")):
+        test_reports_writes_to_elements_of_other_iterations(first, second)
+    test_reports_undecidable_neighbors_without_a_warning()
