@@ -7,7 +7,7 @@ from enum import Enum, auto
 from types import TracebackType
 from typing import Final
 
-from dace import data, subsets, symbolic, utils
+from dace import data, dtypes, subsets, symbolic, utils
 from dace.memlet import Memlet
 from dace.sdfg import memlet_utils as mmu
 from dace.sdfg import nodes, propagation
@@ -1422,9 +1422,7 @@ def _find_internalizable_transients(stree: tn.ScheduleTreeRoot) -> dict[int, set
     storage, which changes numerical results; under parallel schedules, the shared container can additionally race.
 
     The analysis is conservative: a container is only internalized if every detected access to it lies within one
-    such scope. Containers accessed in multiple scopes, or outside any of them, keep the regular connector behavior.
-    Accesses through views and references attribute to the viewed container, so a container aliased anywhere outside
-    the scope is not internalized.
+    such scope, and only if its allocation lifetime is ``Scope``.
 
     :param stree: The schedule tree, after forward-goto lowering and state boundary insertion.
     :return: A mapping of id(scope) -> names of the containers internalizable into the nested SDFG built from that
@@ -1493,6 +1491,10 @@ def _find_internalizable_transients(stree: tn.ScheduleTreeRoot) -> dict[int, set
             continue
         # Only plain arrays and scalars are internalized; views, streams, and references keep their own handling
         if isinstance(desc, data.View) or not isinstance(desc, (data.Array, data.Scalar)):
+            continue
+        # Only scope-lifetime containers keep their allocation span when internalized; broader lifetimes rely on
+        # being allocated once in the parent and possibly carrying values between calls of the scope
+        if desc.lifetime != dtypes.AllocationLifetime.Scope:
             continue
         result.setdefault(next(iter(scopes)), set()).add(name)
     return result
