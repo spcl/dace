@@ -1,16 +1,18 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the ``LiftTrivialIf`` simplification pass."""
 
 import ast
 import copy
 
+import numpy as np
 import pytest
 
 import dace
 from dace import ControlFlowRegion, InterstateEdge
 from dace.sdfg.sdfg import CodeBlock, ConditionalBlock
 from dace.transformation.passes.canonicalize.guards import NormalizeGuards
-from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
+from dace.transformation.passes.lift_trivial_if import LiftTrivialIf, constant_truth
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
 
@@ -631,3 +633,25 @@ if __name__ == "__main__":
     test_should_reapply_only_on_block_count_change()
     test_trivial_ifs_are_spliced_in_graph_order()
     test_a_condition_the_parser_rejects_stays_a_branch()
+
+
+@pytest.mark.parametrize("condition", ["x == (- inf)", "(x != x)", "x < inf"])
+def test_a_comparison_of_floating_point_data_is_left_to_run_time(condition: str):
+    """A symbol stands for a finite integer, so these fold to a constant that does not hold for a float."""
+    sdfg = dace.SDFG("floating")
+    sdfg.add_scalar("x", dace.float64)
+
+    assert constant_truth(CodeBlock(condition), sdfg) is None
+
+
+def test_simplify_keeps_a_branch_on_infinity():
+    @dace.program
+    def kept_or_other(x: dace.float64, out: dace.float64[1]):
+        if x == -np.inf:
+            out[0] = 1.0
+        else:
+            out[0] = 2.0
+
+    out = np.zeros(1)
+    kept_or_other.to_sdfg(simplify=True)(x=-np.inf, out=out)
+    assert out[0] == 1.0
