@@ -46,7 +46,7 @@ class ExpandGetriPure(ExpandTransformation):
 
 @dace.library.expansion
 class ExpandGetriOpenBLAS(ExpandTransformation):
-    environments = [blas_environments.openblas.OpenBLAS]
+    environments = [blas_environments.openblas.OpenBLAS, blas_environments.openblas.OpenBLASLapack]
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):

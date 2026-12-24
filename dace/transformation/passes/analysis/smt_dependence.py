@@ -393,6 +393,12 @@ def _bool_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str, 
     return None
 
 
+def iteration_copy(name: str, iteration: str) -> Any:
+    """The z3 constant for the value ``name`` has in one of the iterations compared. Its quote keeps it apart from every
+    symbol of the program: a program may well have an ``i_1`` next to the ``i`` it is asked about."""
+    return required(z3).Int(f"{name}'{iteration}")
+
+
 def _iter_bounds(i: Any, start: Any, end: Any, step: Any, widen: bool = False) -> list[Any]:
     """z3 constraints that put ``i`` inside the strided iteration domain.
 
@@ -512,8 +518,8 @@ def prove_injective_write(
     sym_cache: dict[str, Any] = {}
     arr_cache: dict[str, Any] = {}
 
-    i1 = required(z3).Int(f"{itervar}_1")
-    i2 = required(z3).Int(f"{itervar}_2")
+    i1 = iteration_copy(itervar, "1")
+    i2 = iteration_copy(itervar, "2")
     sym_cache[itervar] = i1
     w1 = _sympy_to_z3(write_expr, sym_cache, arr_cache)
     sym_cache[itervar] = i2
@@ -570,8 +576,8 @@ def prove_disjoint_write_ranges(
     sym_cache: dict[str, Any] = {}
     arr_cache: dict[str, Any] = {}
 
-    i1 = required(z3).Int(f"{itervar}_1")
-    i2 = required(z3).Int(f"{itervar}_2")
+    i1 = iteration_copy(itervar, "1")
+    i2 = iteration_copy(itervar, "2")
     sym_cache[itervar] = i1
     lo1 = _sympy_to_z3(lo_expr, sym_cache, arr_cache)
     hi1 = _sympy_to_z3(hi_expr, sym_cache, arr_cache)
@@ -642,8 +648,8 @@ def prove_disjoint_access_boxes(
     # z3 constant on both sides -- a per-call cache would compare two unrelated uninterpreted terms.
     sym_cache: dict[str, Any] = {}
     arr_cache: dict[str, Any] = {}
-    i1 = required(z3).Int(f"{itervar}_1")
-    i2 = required(z3).Int(f"{itervar}_2")
+    i1 = iteration_copy(itervar, "1")
+    i2 = iteration_copy(itervar, "2")
     intersects = []
     for (lo1, hi1), (lo2, hi2) in zip(box1, box2):
         sym_cache[itervar] = i1
@@ -696,7 +702,7 @@ def _overlap_pair(
 
     def side(suffix: str, exprs: tuple[sp.Basic, ...], guard: sp.Basic | None) -> tuple[list[Any], Any] | None:
         for name in (itervar, *private):
-            sym_cache[name] = required(z3).Int(f"{name}_{suffix}")
+            sym_cache[name] = iteration_copy(name, suffix)
         zs = [_sympy_to_z3(e, sym_cache, arr_cache) for e in exprs]
         gz = _bool_to_z3(guard, sym_cache, arr_cache) if guard is not None else True
         return None if gz is None or any(z is None for z in zs) else (zs, gz)

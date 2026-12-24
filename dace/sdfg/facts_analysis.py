@@ -105,6 +105,18 @@ class FactsAnalysis(SymbolResolver):
         if last is not None and last[1] is entry:
             del self._per_scope[state.sdfg]
 
+    def fuse_states(self, first: "SDFGState", second: "SDFGState") -> None:
+        super().fuse_states(first, second)
+        # Handed on, not derived again: ``first``'s in-edges gather the assignments of every fusion into it
+        assigned = self._assignment_facts.pop(second, None)
+        if assigned is None:
+            self._assignment_facts.pop(first, None)
+        else:
+            self._assignment_facts[first] = assigned
+        for table in (self._changes, self._written):
+            table.pop(first, None)
+            table.pop(second, None)
+
     def facts_at(self, block: "ControlFlowBlock", node: nd.Node | None = None) -> symbolic.Facts:
         """The facts that hold inside ``block`` (inside the body, for a loop), or at ``node`` of the state ``block``: the
         SDFG's own facts, the ranges of the enclosing loops and maps whose step has a known sign, and the facts of an
@@ -262,6 +274,7 @@ class FactsAnalysis(SymbolResolver):
                 relations.append(fact.relation)
                 integers |= fact.integers
                 contingent.append(fact.relation)
+        unconfirmed = set(contingent)
         # Solved by the first proof that needs them: most scopes are never asked. A range the facts prove empty has a
         # body that never runs, as has a branch whose condition they contradict, so it is sound to know less there:
         # without its bounds and the assignments and conditions before it.
@@ -272,7 +285,7 @@ class FactsAnalysis(SymbolResolver):
             frozenset(parameters),
             own.assumed,
             check=False,
-            fallback=tuple(relation for relation in relations if relation not in contingent),
+            fallback=tuple(relation for relation in relations if relation not in unconfirmed),
         )
 
     def changes(self, block: "ControlFlowBlock") -> frozenset[str]:

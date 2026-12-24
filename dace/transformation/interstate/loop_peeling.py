@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loop peeling transformation"""
 
 import ast
@@ -16,7 +17,7 @@ from dace.sdfg import propagation
 from dace.sdfg.nodes import NestedSDFG
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic import pystr_to_symbolic
-from dace.transformation.interstate.loop_unroll import LoopUnroll
+from dace.transformation.interstate.loop_unroll import LoopUnroll, own_sizes, per_iteration_sizes
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -32,6 +33,23 @@ def propagate_memlets_of_states(states: Iterable[SDFGState]) -> None:
     for owner in owners:
         propagation.reset_state_annotations(owner)
         propagation.propagate_states(owner)
+
+
+def peeled_sizes(loop: LoopRegion, sdfg: sd.SDFG) -> tuple[OrderedSet[str], OrderedSet[str]] | None:
+    """:func:`per_iteration_sizes` of ``loop``, and None too if what follows the loop reads a size symbol: the peeled
+    iterations take symbols of their own, so it would miss the value one of them assigns."""
+    sized = per_iteration_sizes(loop, sdfg)
+    if sized is None or not sized[1]:
+        return sized
+    body = set(loop.states())
+    inside = set(loop.all_interstate_edges())
+    read = OrderedSet(
+        str(symbol) for edge in sdfg.all_interstate_edges() if edge not in inside for symbol in edge.data.free_symbols
+    )
+    for state in sdfg.states():
+        if state not in body:
+            read |= OrderedSet(sorted(state.used_symbols(all_symbols=True)))
+    return None if sized[1] & read else sized
 
 
 @make_properties
@@ -63,7 +81,7 @@ class LoopPeeling(LoopUnroll):
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         if not super().can_be_applied(graph, expr_index, sdfg, permissive):
             return False
-        return True
+        return peeled_sizes(self.loop, sdfg) is not None
 
     def _modify_cond(self, condition, var, step):
         condition = pystr_to_symbolic(condition.as_string)
@@ -255,6 +273,9 @@ class LoopPeeling(LoopUnroll):
         # it because _instantiate_peeled_iteration takes the suffix rather than an index.
         is_symbolic = any(symbolic.issymbolic(r) for r in (start, end))
         iterations, init, condition = self.peel_plan(self.loop, sdfg)
+        sized = peeled_sizes(self.loop, sdfg)
+        if sized is None:
+            raise ValueError(f"{self.loop.label}: its iterations share a container whose size they change")
 
         guard = self.guarded and not loop_analysis.provably_runs(self.loop, self.count, sdfg.facts())
         stride = loop_analysis.get_loop_stride(self.loop)
@@ -262,6 +283,7 @@ class LoopPeeling(LoopUnroll):
         for i, current_index in iterations:
             is_symbolic |= symbolic.issymbolic(current_index)
             it = self._instantiate_peeled_iteration(graph, current_index, str(i) if is_symbolic else None)
+            own_sizes(it, sdfg, *sized, self.loop.loop_variable, current_index)
             if guard:
                 it = self.guard_iteration(graph, it, current_index, start, end, stride)
             if len(peeled_iterations) > 0:
