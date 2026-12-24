@@ -15,7 +15,9 @@ level, in order:
    vertical level of ``cloudsc_monolith``, and ``newdxx_g``'s map over 5 atoms around its ``ngms`` maps.
    A map of unknown length that only reduces what maps in its body each own the elements of (contour_integral's
    ``Tz[i, j] += zz[n] * Ham[n, i, j]`` over ``n``) is versioned: on fewer iterations than threads it runs
-   sequentially and those maps share out, without a copy or an atomic (:func:`owning_body_maps`).
+   sequentially and those maps share out, without a copy or an atomic (:func:`owning_body_maps`). One whose
+   iterations each fill a problem-sized buffer (a convolution's product over a whole batch, per tap of its kernel)
+   always runs sequentially: in parallel, every thread would hold a buffer of its own.
 2. **A reducing map.** A map whose write-conflict-resolved outputs are indexed by some of its axes shares those
    out, all of them (an OpenMP ``collapse``), and walks the reduced ones in an inner sequential map, so no write
    needs an atomic (tsvc ``s176``: 7.1 s of ``omp atomic`` against numba's 1.0 s; gem's blocks and points). When
@@ -68,6 +70,7 @@ from dace.transformation.helpers import (
     share_out_past_leading_small_axes,
     small_map_axes,
 )
+from dace.transformation.interstate.loop_to_map import problem_sized
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.analysis.owner_axes import (
@@ -109,6 +112,7 @@ NESTED_REASON = "inside parallel loop"
 SMALL_REASON = "{count} iterations, too short to pay for a fork"
 ONE_TRIP_REASON = "at most one iteration"
 FEW_TRIPS_REASON = "only {count} iterations; the parallel loops inside it use the threads"
+LARGE_BUFFER_REASON = "each iteration fills a large buffer; the parallel loops inside it use the threads"
 DATA_SEGMENT_REASON = "its range {begin}:{end} is read from data inside a sequential loop"
 
 
@@ -418,10 +422,16 @@ def release_few_trips(
 
 
 def owning_body_maps(
-    state: SDFGState, wrapper: nodes.MapEntry, children: dict[Any, list[nodes.Node]], resolver: SymbolResolver
+    state: SDFGState,
+    wrapper: nodes.MapEntry,
+    children: dict[Any, list[nodes.Node]],
+    resolver: SymbolResolver,
+    shifted: bool = False,
 ) -> list[nodes.MapEntry]:
     """The maps directly in the body of ``wrapper`` when each of its outputs is a fold no parameter of ``wrapper``
-    indexes, made by one of them into elements its iterations own, and each is long enough for a team; else none."""
+    indexes, made by one of them into elements its iterations own, and each is long enough for a team; else none.
+    With ``shifted``, ``wrapper``'s parameters may move the elements (a transposed convolution adds each tap's product
+    to rows ``ky:ky + height``), as long as its iterations do not own theirs: run in order, they need not."""
     facts_of = lambda: resolver.facts_at(state)
     maps = [n for n in children[wrapper] if unscheduled_map(n)]
     exits = {state.exit_node(inner): inner for inner in maps}
@@ -429,13 +439,25 @@ def owning_body_maps(
     for edge in state.in_edges(state.exit_node(wrapper)):
         if edge.data.is_empty():
             continue
-        if edge.data.wcr is None or edge.src not in exits or {str(s) for s in edge.data.subset.free_symbols} & params:
+        if edge.data.wcr is None or edge.src not in exits:
             return []
+        if {str(s) for s in edge.data.subset.free_symbols} & params:
+            if not shifted or rows_owned(state, wrapper, edge.data.data):
+                return []
         if not rows_owned(state, exits[edge.src], edge.data.data):
             return []
     if any(small_count(inner.map.range.num_elements(), facts_of()) for inner in maps):
         return []
     return maps
+
+
+def fills_large_buffer(state: SDFGState, entry: nodes.MapEntry, children: dict[Any, list[nodes.Node]]) -> bool:
+    """Whether an iteration of ``entry`` fills a transient array of a size neither literal nor ``SMALL``."""
+    names = {node.data for node in children[entry] if isinstance(node, nodes.AccessNode)}
+    return any(
+        desc.transient and type(desc) is data.Array and problem_sized(state.sdfg, name)
+        for name, desc in ((name, state.sdfg.arrays[name]) for name in names)
+    )
 
 
 def fills_team(trips: Any, team: int, facts: symbolic.Facts) -> bool:
@@ -1005,6 +1027,16 @@ class DecideCpuParallelAxes(ppl.Pass):
                 top = share(version, top, indexing)
             self.visit_scope(version, version.scope_children(), top, True, dtypes.ScheduleType.CPU_Multicore)
 
+    def share_out_body(self, state: SDFGState, entry: nodes.MapEntry, children: dict[Any, list[nodes.Node]]) -> bool:
+        """Run ``entry`` sequentially and share out the maps of :func:`owning_body_maps`, if it has them."""
+        maps = owning_body_maps(state, entry, children, self.resolver, shifted=True)
+        if not maps or not all(privatize_interior_transients(state.sdfg, state, inner) for inner in maps):
+            return False
+        note_sequential(state, entry, LARGE_BUFFER_REASON)
+        for inner in maps:
+            inner.map.schedule = dtypes.ScheduleType.CPU_Multicore
+        return True
+
     def version_few_trips(self, state: SDFGState, entry: nodes.MapEntry) -> SDFG | None:
         """Version ``entry`` when it is a map around the maps of :func:`owning_body_maps`: on fewer iterations than
         threads it runs sequentially and those maps share out, else it shares its own iterations out as any other map.
@@ -1078,6 +1110,9 @@ class DecideCpuParallelAxes(ppl.Pass):
                 for body_map in whole:
                     body_map[1].map.schedule = dtypes.ScheduleType.CPU_Multicore
                 return False, len(whole) < len(released), node
+            if fills_large_buffer(state, node, children) and self.share_out_body(state, node, children):
+                self.pinned += 1
+                return False, False, node
             versions = self.version_few_trips(state, node)
             if versions is not None:
                 self.pinned += 1

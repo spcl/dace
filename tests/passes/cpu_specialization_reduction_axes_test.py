@@ -692,6 +692,78 @@ def test_a_map_of_few_iterations_hands_the_team_to_the_inner_map_that_owns_the_s
         np.testing.assert_allclose(total, expected, rtol=1e-12)
 
 
+# Reproducer: conv2d and 26 other convolutions at size L, a product over the whole batch per tap of the kernel on every
+# thread's stack, up to 1.5 GB
+@pytest.mark.parametrize("shift", ["", " + n"], ids=["same elements", "rows moved by the iteration"])
+def test_a_map_whose_iterations_fill_a_large_buffer_runs_in_order_around_the_maps_that_own_the_sums(shift: str):
+    sdfg = dace.SDFG(f"cpu_reduction_axes_large_buffer_{len(shift)}")
+    for symbol in ("K", "M"):
+        sdfg.add_symbol(symbol, dace.int64)
+    sdfg.add_array("ham", ["K", "M", "M"], dace.float64)
+    sdfg.add_array("total", ["M + K", "M"], dace.float64)
+    sdfg.add_transient("product", ["M", "M"], dace.float64)
+    state = sdfg.add_state()
+    outer, outer_exit = state.add_map("terms", {"n": "0:K"})
+    fill, fill_exit = state.add_map("fill", {"i": "0:M", "j": "0:M"})
+    fold, fold_exit = state.add_map("fold", {"i": "0:M", "j": "0:M"})
+    square = state.add_tasklet("square", {"h"}, {"out"}, "out = h * h")
+    add = state.add_tasklet("add", {"x"}, {"out"}, "out = x")
+    product = state.add_access("product")
+    state.add_memlet_path(state.add_read("ham"), outer, fill, square, dst_conn="h", memlet=dace.Memlet("ham[n, i, j]"))
+    state.add_memlet_path(square, fill_exit, product, src_conn="out", memlet=dace.Memlet("product[i, j]"))
+    state.add_memlet_path(product, fold, add, dst_conn="x", memlet=dace.Memlet("product[i, j]"))
+    owned = dace.Memlet(f"total[i{shift}, j]", wcr="lambda x, y: x + y")
+    state.add_memlet_path(add, fold_exit, outer_exit, state.add_write("total"), src_conn="out", memlet=owned)
+    sdfg.validate()
+
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {})
+
+    schedules = {
+        node.map.label: node.map.schedule
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry)
+    }
+    assert schedules["terms"] == dtypes.ScheduleType.Sequential
+    assert schedules["fill"] == schedules["fold"] == dtypes.ScheduleType.CPU_Multicore
+    privatize_cpu_scatters(sdfg)
+    rng = np.random.default_rng(20261224)
+    for terms in (1, 3, 300):
+        ham, total = rng.random((terms, 20, 20)), rng.random((20 + terms, 20))
+        expected = total.copy()
+        for n in range(terms):
+            first = n if shift else 0
+            expected[first : first + 20] += ham[n] ** 2
+        sdfg(ham=ham, total=total, K=terms, M=20)
+        np.testing.assert_allclose(total, expected, rtol=1e-12)
+
+
+def test_a_map_that_owns_its_rows_keeps_the_team_whatever_its_iterations_fill():
+    """``total[n, i] += product[i]`` with a ``product`` of its own per ``n``: no two ``n`` add to one row."""
+    sdfg = dace.SDFG("cpu_reduction_axes_large_buffer_owned")
+    for symbol in ("K", "M"):
+        sdfg.add_symbol(symbol, dace.int64)
+    sdfg.add_array("ham", ["K", "M"], dace.float64)
+    sdfg.add_array("total", ["K", "M"], dace.float64)
+    sdfg.add_transient("product", ["M"], dace.float64)
+    state = sdfg.add_state()
+    outer, outer_exit = state.add_map("terms", {"n": "0:K"})
+    fill, fill_exit = state.add_map("fill", {"i": "0:M"})
+    fold, fold_exit = state.add_map("fold", {"i": "0:M"})
+    square = state.add_tasklet("square", {"h"}, {"out"}, "out = h * h")
+    add = state.add_tasklet("add", {"x"}, {"out"}, "out = x")
+    product = state.add_access("product")
+    state.add_memlet_path(state.add_read("ham"), outer, fill, square, dst_conn="h", memlet=dace.Memlet("ham[n, i]"))
+    state.add_memlet_path(square, fill_exit, product, src_conn="out", memlet=dace.Memlet("product[i]"))
+    state.add_memlet_path(product, fold, add, dst_conn="x", memlet=dace.Memlet("product[i]"))
+    owned = dace.Memlet("total[n, i]", wcr="lambda x, y: x + y")
+    state.add_memlet_path(add, fold_exit, outer_exit, state.add_write("total"), src_conn="out", memlet=owned)
+    sdfg.validate()
+
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
+
+    assert outer.map.schedule == dtypes.ScheduleType.CPU_Multicore
+
+
 def test_a_released_map_hands_the_team_on_past_an_inner_map_of_few_iterations():
     """contour_integral on its 32 points: the points run in order, and on each the rows share out, not the slabs."""
     sdfg = dace.SDFG("cpu_reduction_axes_released_few_trips")
