@@ -250,12 +250,14 @@ def test_the_dispatcher_keeps_the_facts_of_its_program(tmp_path):
     inferred = dace.symbolic.Relation(dace.symbolic.RelationKind.LE, 2, size)
     sdfg.symbol_repo.add_relation(inferred, source=dace.symbolic.PremiseSource.INFERRED)
     sdfg.add_premise("a", dace.PremiseKind.NONNEGATIVE)
+    sdfg.set_symbol_scale("halo", dace.symbolic.Scale.SMALL)
 
     root = ConfigPropagation({"mode": [1]}, str(tmp_path)).apply_pass(sdfg, {})
 
     assert root.symbol_repo.params.predicates == sdfg.symbol_repo.params.predicates
     assert relation in root.symbol_repo.params.relations
     assert root.symbol_repo.params.source(inferred) is dace.symbolic.PremiseSource.INFERRED
+    assert root.facts().small == {"halo"}
     assert root.premises("a")
     assert {name: root.premises(name) for name in root.arrays} == {name: sdfg.premises(name) for name in root.arrays}
 

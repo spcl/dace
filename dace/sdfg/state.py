@@ -1348,6 +1348,14 @@ class ControlGraphView(BlockGraphView, abc.ABC):
                 symbolic.symbol(k): symbolic.pystr_to_symbolic(v) if isinstance(k, str) else v for k, v in repl.items()
             }
 
+        # What a run-time check states inside this region names the same symbols and containers as its blocks
+        if self.sdfg is not None:
+            self.sdfg.premise_repo.replace_at(
+                self,
+                {str(k): v for k, v in symrepl.items()},
+                {k: str(v) for k, v in repl.items() if dtypes.validate_name(str(v))},
+            )
+
         if replace_in_graph:
             # Replace in inter-state edges
             for edge in self.edges():
@@ -3460,6 +3468,20 @@ class SymbolResolver:
             if not value.atoms(symbolic.UndefinedSymbol)
         ]
         return relations, {f"outer:{name}" for name in outer.integers}
+
+    def fuse_states(self, first: "SDFGState", second: "SDFGState") -> None:
+        """Keeps the resolver valid across a fusion of ``second`` into ``first``, its only successor, before the graph
+        changes: what ran before ``second`` now runs before ``first``, so ``first`` takes what was resolved for
+        ``second`` outside its scopes. No other block sees a change."""
+        facts = self._facts.pop((second, None), None)
+        if facts is None:
+            self._facts.pop((first, None), None)
+        else:
+            self._facts[(first, None)] = facts
+        for per_sdfg in (self._per_state, self._per_scope):
+            last = per_sdfg.get(first.sdfg)
+            if last is not None and last[0] in (first, second):
+                del per_sdfg[first.sdfg]
 
     def forget(self, sdfg: "SDFG") -> None:
         """Drops what was resolved for the states of an SDFG, after its symbols or data descriptors changed.

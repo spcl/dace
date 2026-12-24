@@ -157,14 +157,24 @@ def repl_if_blocks_recursive(cfg: ControlFlowRegion, repldict: dict[str, str]) -
                 repl_if_blocks_recursive(node.sdfg, repldict)
 
 
+def repl_premises_recursive(cfg: ControlFlowRegion, repldict: dict[str, str]) -> None:
+    """Substitute ``repldict`` into the premises of every scope under ``cfg``, descending into nested SDFGs."""
+    if isinstance(cfg, dace.SDFGState):
+        return
+    replacements = {name: dace.symbolic.pystr_to_symbolic(value) for name, value in repldict.items()}
+    for region in cfg.all_control_flow_regions(recursive=True):
+        region.sdfg.premise_repo.replace_at(region, replacements, {})
+
+
 def repl_recursive(cfg: ControlFlowRegion, repldict: dict[str, str]) -> None:
-    """Substitute ``repldict`` everywhere inside ``cfg``: inter-state edges, memlets, tasklets,
+    """Substitute ``repldict`` everywhere inside ``cfg``: inter-state edges, memlets, tasklets, premises,
     nested loop headers and branch conditions. ``cfg``'s OWN loop header is left alone."""
     repl_interstate_edges_recursive(cfg, repldict)
     repl_memlets_recursive(cfg, repldict)
     repl_tasklets_recursive(cfg, repldict)
     repl_for_regions_recursive(cfg, cfg, repldict)
     repl_if_blocks_recursive(cfg, repldict)
+    repl_premises_recursive(cfg, repldict)
 
 
 def add_to_rhs(expr: str, add_expr: dace.symbolic.SymExpr) -> str:

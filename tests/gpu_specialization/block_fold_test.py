@@ -11,10 +11,11 @@ import dace
 from dace.codegen import cpf
 from dace.codegen.python.prepare import require_python_tasklets
 from dace.libraries.standard import Reduce
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.dataflow.map_fusion_vertical import MapFusionVertical
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.gpu_specialization.owner_axes_to_threads import OwnerAxesToThreads
 
 A, H, B, N = (dace.symbol(s, dtype=dace.int64) for s in ("A", "H", "B", "N"))
 
@@ -179,6 +180,47 @@ def test_the_run_decides_between_a_block_and_a_thread_per_owner(program):
     assert not by_block(A=many, B=many, N=many, H=long)
 
 
+def test_the_versions_of_a_kernel_in_a_loop_have_their_own_buffer():
+    """Reproducer (never remove): the copy of the state was asked for the buffers a loop carries before it had an SDFG
+    to look them up in."""
+    device = {"schedule": dace.ScheduleType.GPU_Device, "external_edges": True}
+    sdfg = dace.SDFG("row_sums_in_a_loop")
+    for name in ("N", "H"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("x", ["N", "H"], dace.float64, storage=dace.StorageType.GPU_Global)
+    for name in ("sums", "last"):
+        sdfg.add_array(name, ["N"], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_transient("kept", ["N"], dace.float64, storage=dace.StorageType.GPU_Global)
+    steps = LoopRegion("steps", "k < 2", "k", "k = 0", "k = k + 1", sdfg=sdfg)
+    sdfg.add_node(steps, is_start_block=True)
+    state = steps.add_state("work", is_start_block=True)
+    total = dace.Memlet("sums[i]", wcr="lambda a, b: a + b")
+    state.add_mapped_tasklet(
+        "rows", {"i": "0:N", "r": "0:H"}, {"v": dace.Memlet("x[i, r]")}, "o = v", {"o": total}, **device
+    )
+    kept = {"kept": state.add_access("kept")}
+    state.add_mapped_tasklet(
+        "fill", {"i": "0:N"}, {}, "o = i", {"o": dace.Memlet("kept[i]")}, output_nodes=kept, **device
+    )
+    state.add_nedge(kept["kept"], state.add_write("last"), dace.Memlet("kept[0:N]"))
+    sdfg.validate()
+
+    assert OwnerAxesToThreads().apply_pass(sdfg, {})
+
+    sdfg.validate()
+    buffers = [
+        {
+            node.data
+            for block in branch.all_control_flow_blocks()
+            if isinstance(block, dace.SDFGState)
+            for node in block.data_nodes()
+            if node.data.startswith("kept")
+        }
+        for branch in arms(sdfg).values()
+    ]
+    assert all(buffers) and not buffers[0] & buffers[1], buffers
+
+
 @pytest.mark.parametrize("lanes", [True, False])
 def test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(lanes: bool):
     sdfg = two_kernels.to_sdfg(simplify=True)
@@ -289,3 +331,4 @@ if __name__ == "__main__":
         test_both_versions_of_a_sum_over_neighbours_match_numpy_on_the_gpu(terms)
     test_a_kernel_storing_its_reduced_operand_matches_numpy_on_the_gpu()
     test_a_tile_program_keeps_the_per_owner_loop_instead_of_a_cpp_block_fold()
+    test_the_versions_of_a_kernel_in_a_loop_have_their_own_buffer()

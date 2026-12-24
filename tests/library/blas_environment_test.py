@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """DaCe must find a BLAS implementation on a machine that has one installed.
 
 Regression this guards: spack and conda ship OpenBLAS as a single ``libopenblas`` (no
@@ -21,6 +22,7 @@ from dace.libraries.blas import Gemm
 from dace.libraries.blas import environments as blas_envs
 from dace.libraries.blas.environments import OpenBLAS
 from dace.libraries.blas.environments import openblas as openblas_env
+from dace.libraries.lapack.nodes.syevd import Syevd
 
 #: Every BLAS-providing environment DaCe ships.
 ALL_BLAS_ENVIRONMENTS = [OpenBLAS, blas_envs.IntelMKL, blas_envs.cuBLAS, blas_envs.hipBLAS]
@@ -158,6 +160,35 @@ def test_a_program_using_openblas_defers_its_threads_to_openmp():
     finally:
         Gemm.default_implementation = prev
     assert "dace::blas::DeferOpenBlasThreadsToOpenMP();" in code
+    assert "LAPACKE_" not in code, "a program without LAPACK calls into it"
+
+
+# Reproducer: ls3df_scf died in one process of ten, "LAPACKE_dsyevd failed with info 5": all threads made the first
+# LAPACK call at once, and an OpenBLAS without Fortran computes its machine constants there without a lock
+def test_a_program_calling_openblas_lapack_computes_its_constants_before_any_team():
+    @dace.program
+    def eigenvalues_per_thread(A: dace.float64[8, 6, 6], w: dace.float64[8, 6]):
+        for i in dace.map[0:8]:
+            w[i], unused = np.linalg.eigh(A[i])
+
+    prev = Syevd.default_implementation
+    Syevd.default_implementation = "OpenBLAS"
+    try:
+        sdfg = eigenvalues_per_thread.to_sdfg()
+        sdfg.expand_library_nodes()
+        code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
+    finally:
+        Syevd.default_implementation = prev
+    assert "LAPACKE_dsyevd(" in code
+    init = code[code.index(f"__dace_init_{sdfg.name}(") :]
+    init = init[: init.index("return __state;")]
+    assert "LAPACKE_dlamch('E');" in init and "LAPACKE_slamch('E');" in init
+    if not OpenBLAS.is_installed():
+        pytest.skip("no OpenBLAS to run with")
+    a = np.random.default_rng(0).random((8, 6, 6))
+    a, w = a + a.transpose(0, 2, 1), np.zeros((8, 6))
+    sdfg(A=a, w=w)
+    np.testing.assert_allclose(w, np.linalg.eigvalsh(a), rtol=1e-10, atol=1e-12)
 
 
 def mapped_openblas() -> ctypes.CDLL:
@@ -230,5 +261,6 @@ if __name__ == "__main__":
     test_openblas_threading_flavor_is_probed_and_never_fatal()
     test_gemm_compiles_and_runs_through_openblas()
     test_a_program_using_openblas_defers_its_threads_to_openmp()
+    test_a_program_calling_openblas_lapack_computes_its_constants_before_any_team()
     test_a_finalized_program_gives_openblas_its_thread_count_back()
     test_a_program_exiting_late_leaves_the_thread_count_set_since_its_pin()
