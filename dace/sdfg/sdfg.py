@@ -3660,6 +3660,7 @@ class SDFG(ControlFlowRegion):
         :param xforms: One or more PatternTransformation objects or classes.
         :param options: Zero or more transformation initialization option dictionaries.
         :return: List of PatternTransformation objects inititalized with their properties.
+        :raises ValueError: If an option names no property of its transformation.
         """
         from dace.transformation import PatternTransformation  # Avoid import loops
 
@@ -3687,6 +3688,8 @@ class SDFG(ControlFlowRegion):
                     t = xftype()
                     # Set manually
                     for oname, oval in opts.items():
+                        if oname not in xftype.__properties__:
+                            raise ValueError(f'Property "{oname}" not found in transformation {xftype.__name__}')
                         setattr(t, oname, oval)
                     result.append(t)
 
