@@ -4474,7 +4474,7 @@ class CppPrinter(DacePrinter):
         """Print SymPy ``ceiling``: an integer argument stays integer, otherwise emit the math-library call."""
         # Known integer argument needs no C++ rounding call and keeps its integer type.
         if exact_integer(expr.args[0]):
-            return self._print(expr.args[0])
+            return printed_as_factor(self, expr.args[0])
         printed = rounded_quotient(self, expr.args[0])
         lowered = self._mpr_call("ceiling", [printed], self.c_argument_types(expr.args))
         if lowered is not None:
@@ -4519,7 +4519,7 @@ class CppPrinter(DacePrinter):
         """Print SymPy ``floor``; recombine shared-denominator fractions into one integer division before falling back to ``floor(...)``."""
         # Known integer floor argument stays integer, like the ceiling short-circuit.
         if exact_integer(expr.args[0]):
-            return self._print(expr.args[0])
+            return printed_as_factor(self, expr.args[0])
         arg = expr.args[0]
         # Combine shared-denominator fractions into one Rational before splitting.
         try:
@@ -4964,7 +4964,7 @@ class TileCppPrinter(CppPrinter):
         # Only a floor with nothing to divide by reaches here; recombine fractions into one integer
         # division exactly as the host printer does, else the qualified dialect spelling.
         if exact_integer(expr.args[0]):
-            return self._print(expr.args[0])
+            return printed_as_factor(self, expr.args[0])
         arg = expr.args[0]
         try:
             arg_together = arg.together()
@@ -4984,7 +4984,7 @@ class TileCppPrinter(CppPrinter):
     def _print_ceiling(self, expr):
         # Only a ceiling with nothing to divide by reaches here; the qualified dialect spelling.
         if exact_integer(expr.args[0]):
-            return self._print(expr.args[0])
+            return printed_as_factor(self, expr.args[0])
         return "%s(%s)" % (self.qualify(self.tile_dialect["ceiling"]), rounded_quotient(self, expr.args[0]))
 
     def _print_Pow(self, expr):
@@ -5095,6 +5095,13 @@ def exact_integer(expr) -> bool:
     """Whether ``expr`` is an integer value: integer arithmetic (:func:`integral_index_expression`) with no ``Pow``,
     whose exponent may be negative. ``ipow(R, K)`` is one; ``R**(K - 1)`` is a fraction for ``K = 0``."""
     return expr.is_integer is True or (integral_index_expression(expr) and not expr.has(sympy.Pow))
+
+
+def printed_as_factor(printer: DacePrinter, expr: sympy.Expr) -> str:
+    """``expr`` where a call was: SymPy puts no parentheses around a call, so ``4 * ceiling(a + b)`` without the call
+    needs them for ``4 * (a + b)``."""
+    text = printer._print(expr)
+    return text if expr.is_Atom else f"({text})"
 
 
 def rounded_quotient(printer: DacePrinter, arg: sympy.Expr) -> str:
