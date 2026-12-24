@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Drop, or move onto the access nodes it reads and writes, the ordering edges of a nested SDFG."""
 
 from typing import Any
@@ -6,8 +7,8 @@ from typing import Any
 from dace import SDFG, Memlet, data
 from dace import graphlib as nx
 from dace.sdfg import nodes
-from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.node_order import StateFacts, conflict
 from dace.sdfg.state import SDFGState
 from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
@@ -32,67 +33,6 @@ def reach_bits(state: SDFGState, order: list[nodes.Node], index: dict[nodes.Node
                 reach |= (1 << index[edge.dst]) | bits[edge.dst]
         bits[current] = reach
     return bits
-
-
-class StateFacts:
-    """What the decisions in one state read and no drop, reroute or split changes: the data each view aliases and each node's accesses."""
-
-    def __init__(self, state: SDFGState) -> None:
-        self.state = state
-        self.roots = viewed_data(state)
-        self._accesses: dict[nodes.Node, tuple[set[str], set[str]] | None] = {}
-
-    def accesses(self, node: nodes.Node) -> tuple[set[str], set[str]] | None:
-        if node not in self._accesses:
-            self._accesses[node] = accesses(self.state, node, self.roots)
-        return self._accesses[node]
-
-
-def viewed_data(state: SDFGState) -> dict[str, str | None]:
-    """The data each view of ``state`` aliases, by name; ``None`` where the chain does not resolve."""
-    roots: dict[str, str | None] = {}
-    for node in state.data_nodes():
-        if isinstance(node.desc(state.sdfg), data.View):
-            root = sdutil.get_last_view_node(state, node)
-            roots[node.data] = root.data if root is not None else None
-    return roots
-
-
-def accesses(state: SDFGState, node: nodes.Node, roots: dict[str, str | None]) -> tuple[set[str], set[str]] | None:
-    """``(touched, written)`` data of ``node``, views resolved to what they alias; ``None`` where a view does not resolve or the node has an ordered side effect, which no data shows."""
-    if isinstance(node, nodes.CodeNode) and node.has_side_effects(state.sdfg):
-        return None
-    if isinstance(node, nodes.AccessNode):
-        binding = sdutil.get_view_edge(state, node) if node.data in roots else None
-        carrying = [e for e in state.all_edges(node) if not e.data.is_empty()]
-        names = [node.data] if carrying else []
-        # A copy into the node runs there: the node reads the copy's source too
-        names += [
-            e.src.data for e in carrying if e.dst is node and e is not binding and isinstance(e.src, nodes.AccessNode)
-        ]
-        written = [node.data] if any(e.dst is node and e is not binding for e in carrying) else []
-        # A copy out of the node into a scope exit runs there too: it writes the container its path ends in
-        # (azimint_hist's ``_wcr_priv -(+)-> MapExit -> e`` adds to the ``e[i]`` a plain store of the body wrote)
-        stored = [
-            state.memlet_path(e)[-1].dst.data for e in carrying if e.src is node and isinstance(e.dst, nodes.ExitNode)
-        ]
-        names += stored
-        written += stored
-    else:
-        names = [e.data.data for e in state.all_edges(node) if not e.data.is_empty()]
-        writes = [] if isinstance(node, nodes.EntryNode) else state.out_edges(node)
-        written = [e.data.data for e in writes if not e.data.is_empty()]
-    resolved = {name: roots.get(name, name) for name in names}
-    if None in resolved.values():
-        return None
-    return set(resolved.values()), {resolved[name] for name in written}
-
-
-def conflict(left: tuple[set[str], set[str]] | None, right: tuple[set[str], set[str]] | None) -> bool:
-    """Whether two ``(touched, written)`` access sets must stay ordered: one writes what the other touches."""
-    if left is None or right is None:
-        return True
-    return bool(left[1] & right[0] or right[1] & left[0])
 
 
 def lost_conflicts(
