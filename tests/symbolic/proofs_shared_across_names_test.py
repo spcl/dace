@@ -53,6 +53,17 @@ def test_a_simplification_is_shared_and_answered_in_its_own_names() -> None:
     assert second == symbolic.symbol("M") - 1
 
 
+# Reproducer: SimplifyInductionVariables folded ``4 * j + offs[lv]`` as ``4 * j + values[lv]`` after another program had
+# asked for ``values[...]``
+def test_an_answer_reads_the_container_of_its_own_question() -> None:
+    symbolic.simplify_under.cache_clear()
+    for container, index, name in (("values", "k", "b"), ("offs", "lv", "j")):
+        expr = symbolic.pystr_to_symbolic(f"2 * ({container}[{index}] + {name}) - {name}")
+        answer = symbolic.simplify(expr)
+        assert symbolic.arrays(answer) == {container}
+        assert str(answer) == f"{name} + 2*{container}[{index}]"
+
+
 def test_names_sympy_orders_differently_are_not_shared() -> None:
     """``sympy.simplify`` picks the sign of a denominator by the order of its generators, which is not that of the
     names (``i8`` precedes ``K``): names in different generator orders keep their own answers."""

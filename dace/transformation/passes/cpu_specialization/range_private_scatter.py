@@ -344,6 +344,8 @@ def drop_dead_dataflow(state: SDFGState, live: set[str]) -> None:
         # A nested SDFG that lost a write may no longer read what the write took
         if not sdfg.apply_transformations_repeated(PruneConnectors, validate=False):
             break
+    # A value computed inside a scope for a write that is gone
+    prune(state, scope_parents(state))
     used = OrderedSet(node.data for block in sdfg.states() for node in block.data_nodes())
     for name in renamed.values():
         if name not in used:
