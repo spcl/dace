@@ -5,9 +5,8 @@
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Optional
 
-import networkx as nx
-
 import dace
+from dace import graphlib as nx
 from dace.memlet import Memlet
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, SDFGState, nodes
