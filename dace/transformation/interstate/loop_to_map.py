@@ -1973,9 +1973,14 @@ def certain_sweep(box: subsets.Range, name: str, bounds: tuple, facts: symbolic.
     symbol = next((s for s in low.free_symbols if str(s) == name), None)
     if symbol is None or stride != 1:
         return None
-    if any(symbolic.simplify(bound.subs(symbol, symbol + 1) - bound) != 1 for bound in (low, high)):
+    shift, shift_high = (symbolic.simplify(bound.subs(symbol, symbol + 1) - bound) for bound in (low, high))
+    if shift != shift_high or symbol in shift.free_symbols:
         return None
-    if symbolic.simplify(high - low) != 0 and not (
+    if shift != 1:
+        # Blocks side by side, each as wide as the step to the next one: ``x[i * n + j]`` for all ``j`` in ``0:n``
+        if symbolic.simplify(high - low + 1 - shift) != 0 or not provably_nonnegative(shift, facts):
+            return None
+    elif symbolic.simplify(high - low) != 0 and not (
         provably_nonnegative(sp.sympify(last - first), facts) and provably_nonnegative(high - low, facts)
     ):
         return None

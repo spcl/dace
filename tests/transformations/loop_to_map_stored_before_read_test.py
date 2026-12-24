@@ -24,6 +24,7 @@ from dace.transformation.interstate.loop_to_map import (
 from dace.transformation.passes.buffer_expansion import BufferExpansion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.undefined_stores import DropUndefinedStores
 
 N, M = dace.symbol("N"), dace.symbol("M")
 ROWS, COLUMNS = 16, 40
@@ -1080,6 +1081,54 @@ def test_a_sweep_that_may_make_no_trip_claims_no_wide_box(box, bounds, swept):
     first, last, step = (symbolic.pystr_to_symbolic(b) for b in bounds)
     result = certain_sweep(box, "j", (first, last, step), symbolic.Facts.none())
     assert result == (None if swept is None else subsets.Range.from_string(swept))
+
+
+@pytest.mark.parametrize(
+    "box, known, swept",
+    [
+        ("n*j:n*j + n", True, "0:n*K"),
+        ("n*j:n*j + n", False, None),
+        ("n*j:n*j + n - 1", True, None),
+        ("n*j:n*j + n + 1", True, None),
+    ],
+)
+def test_blocks_side_by_side_are_one_box(box, known, swept):
+    """``row[n * j + i]`` for all ``i`` in ``0:n``: a block as wide as the step leaves no gap, for ``n = 0`` too."""
+    zero, n = symbolic.pystr_to_symbolic("0"), symbolic.pystr_to_symbolic("n")
+    facts = symbolic.Facts([symbolic.Relation(symbolic.RelationKind.LE, zero, n)] if known else [], frozenset({"n"}))
+    bounds = tuple(symbolic.pystr_to_symbolic(bound) for bound in ("0", "K - 1", "1"))
+    result = certain_sweep(subsets.Range.from_string(box), "j", bounds, facts)
+    assert (result is None) == (swept is None)
+    if swept is not None:
+        (low, high, step), (first, last, stride) = result.ranges[0], subsets.Range.from_string(swept).ranges[0]
+        assert symbolic.simplify(low - first) == 0 and symbolic.simplify(high - last) == 0 and step == stride
+
+
+# Reproducer: lavamd lost its map over the boxes once the memlet around a map was no proof of what the map stores
+@dace.program
+def flat_blocks(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[N]):
+    for i in range(N):
+        count = idx[i]
+        row = np.empty(M * (count + 1), dtype=np.float64)
+        for k in dace.map[0 : count + 1]:
+            for j in dace.map[0:M]:
+                row[k * M + j] = A[i, j] + k
+        for j in range(M * (count + 1)):
+            B[i, 0] += row[j]
+
+
+@pytest.mark.parametrize("dropped", [False, True])
+def test_a_flat_buffer_filled_in_blocks_is_private(dropped):
+    sdfg = flat_blocks.to_sdfg(simplify=True)
+    sdfg.name += f"_{dropped}"
+    if dropped:
+        DropUndefinedStores().apply_pass(sdfg, {})
+    canonicalize(sdfg)
+    assert lifted_over_rows(sdfg)
+    a, b, idx = np.random.default_rng(0).random((ROWS, COLUMNS)), np.zeros((ROWS, COLUMNS)), np.arange(ROWS) % 4
+    sdfg(A=a, B=b, idx=idx, N=ROWS, M=COLUMNS)
+    blocks = idx + 1
+    assert np.allclose(b[:, 0], blocks * a.sum(axis=1) + COLUMNS * idx * blocks / 2) and not b[:, 1:].any()
 
 
 def test_a_box_an_empty_sweep_emptied_is_not_swept_again():
