@@ -155,12 +155,21 @@ class PremiseRepo:
             raise NotImplementedError("Data facts are recorded on entry or in a region scope only")
         return self.scopes.setdefault(at, {})
 
-    def replace(self, replacements: Mapping[str, symbolic.SymbolicType], renames: dict[str, str]) -> None:
-        """Renames containers (``renames``) and substitutes symbols (``replacements``) in every premise."""
+    def replace(
+        self, replacements: Mapping[str, symbolic.SymbolicType], renames: dict[str, str], in_scopes: bool = True
+    ) -> None:
+        """Renames containers (``renames``) and substitutes symbols (``replacements``) in the premises on entry, and in
+        those of every scope unless ``in_scopes`` is off (the walk over the regions reaches each scope itself)."""
         self.data = replace_premises(self.data, replacements, renames)
-        self.scopes = {
-            owner: replace_premises(premises, replacements, renames) for owner, premises in self.scopes.items()
-        }
+        for owner in self.scopes if in_scopes else ():
+            self.replace_at(owner, replacements, renames)
+
+    def replace_at(
+        self, owner: ScopeOwner, replacements: Mapping[str, symbolic.SymbolicType], renames: dict[str, str]
+    ) -> None:
+        """Renames containers and substitutes symbols in the premises of the scope ``owner`` opens."""
+        if premises := self.scopes.get(owner):
+            self.scopes[owner] = replace_premises(premises, replacements, renames)
 
     def validate(self, sdfg: "SDFG") -> None:
         """Raises ``InvalidSDFGError`` if a premise names a container the SDFG does not take, or cannot hold for it."""
