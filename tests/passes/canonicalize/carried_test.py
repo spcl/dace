@@ -338,7 +338,7 @@ def test_lift_opaque_guard_refuses_instead_of_crashing():
     block = next(b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, ConditionalBlock))
     condition, branch = block.branches[0]
     assert condition is not None
-    block.branches[0] = (CodeBlock("a @ b"), branch)
+    block.branches[0] = (CodeBlock("a @ a"), branch)
     LiftReductions().apply_pass(sdfg, {})
     sdfg.validate()
 
