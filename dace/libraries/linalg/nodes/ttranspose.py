@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """TensorTranspose library node and its pure / HPTT / cuTENSOR expansions."""
 
 from collections.abc import Sequence
@@ -17,7 +18,7 @@ from dace.libraries.linalg import environments
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
-from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, free_parameters
 from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.symbol_repo import declare_parent_symbols
@@ -99,7 +100,7 @@ class ExpandPure(ExpandTransformation):
         )
 
         state = sdfg.add_state(f"{node.label}_state")
-        map_params = [f"__i{i}" for i in range(len(inp_arr.shape))]
+        map_params = free_parameters([f"__i{i}" for i in range(len(inp_arr.shape))], [*sdfg.arrays.values(), node])
         map_rng = {i: f"0:{s}" for i, s in zip(map_params, inp_arr.shape)}
         inp_mem = dace.Memlet(expr=f"_inp_tensor[{','.join(map_params)}]")
         out_expr = f"_out_tensor[{','.join([map_params[i] for i in node.axes])}]"
@@ -149,11 +150,13 @@ class ExpandCUDABlock(ExpandTransformation):
         sdfg.add_array("_inp_tensor", inp_shape, inp_tensor.dtype, inp_tensor.storage, strides=inp_tensor.strides)
         sdfg.add_array("_out_tensor", out_shape, out_tensor.dtype, out_tensor.storage, strides=out_tensor.strides)
         state = sdfg.add_state(f"{node.label}_state")
-        params = [f"__i{i}" for i in range(len(inp_shape))]
+        *params, lane = free_parameters(
+            [*(f"__i{i}" for i in range(len(inp_shape))), "__lane"], [*sdfg.arrays.values(), node]
+        )
         ranges = {param: (0, extent - 1, 1) for param, extent in zip(params, inp_shape)}
-        ranges[params[-1]] = ("__lane", inp_shape[-1] - 1, BLOCK_COLLECTIVE_THREADS)
+        ranges[params[-1]] = (lane, inp_shape[-1] - 1, BLOCK_COLLECTIVE_THREADS)
         lanes, lanes_exit = state.add_map(
-            f"{node.label}_lanes", {"__lane": f"0:{BLOCK_COLLECTIVE_THREADS}"}, dtypes.ScheduleType.GPU_ThreadBlock
+            f"{node.label}_lanes", {lane: f"0:{BLOCK_COLLECTIVE_THREADS}"}, dtypes.ScheduleType.GPU_ThreadBlock
         )
         lanes.map.gpu_force_syncthreads = True
         entry, leave = state.add_map(f"{node.label}_elements", ranges, dtypes.ScheduleType.Sequential)
@@ -383,7 +386,7 @@ class ExpandGPUTensor(ExpandTransformation):
             state.add_read("_inp_tensor"), None, permute, "_inp_tensor", dace.Memlet.from_array("_inp_tensor", inp_arr)
         )
         state.add_edge(permute, "_out_tensor", tmp, None, dace.Memlet.from_array("_permuted", tmp_arr))
-        params = [f"__i{i}" for i in range(len(out_shape))]
+        params = free_parameters([f"__i{i}" for i in range(len(out_shape))], [*sdfg.arrays.values(), node])
         index = ",".join(params)
         state.add_mapped_tasklet(
             f"{node.label}_fold_beta",

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ArgReduce``: argmax / argmin over a 1-D input slice -> (value, index).
 
 A dedicated reduction library node (separate from :class:`Reduce`, which is a
@@ -56,7 +57,7 @@ from dace.codegen.common import global_code_id, sym2cpp
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS as BLOCK_LANES
 from dace.libraries.standard.block_reduce import add_block_lane_map, block_allreduce_code, schedule_dispatch
 from dace.libraries.standard.environments.cub import BlockCollectives, DetectScratch
-from dace.libraries.standard.helper import single_core_expansion
+from dace.libraries.standard.helper import free_parameters, single_core_expansion
 from dace.libraries.standard.pure_components import chain, counted_loop, element, operand_array, tasklet_state
 from dace.memlet import Memlet
 from dace.optionals import required
@@ -176,7 +177,7 @@ def _connectors(has_val: bool):
 
 #: Unary element transforms as a Python expression over the element.
 TRANSFORM_PY = {"": "{}", "abs": "abs({})"}
-#: The loop variable of the ``pure`` scan; a nested SDFG's own symbol, so it shadows nothing outside.
+#: The loop variable of the ``pure`` scan, unless the operands name it.
 SCAN_INDEX = "argreduce_k"
 
 
@@ -199,6 +200,7 @@ class ExpandArgReducePure(ExpandTransformation):
             node.remove_out_connector("_out_val")
         nsdfg.add_scalar("best_val", nsdfg.arrays["_in"].dtype, transient=True)
         nsdfg.add_scalar("best_idx", nsdfg.arrays["_out_idx"].dtype, transient=True)
+        (k,) = free_parameters([SCAN_INDEX], [*nsdfg.arrays.values(), symbolic.pystr_to_symbolic(_count(edges["_in"]))])
         read = TRANSFORM_PY[node.transform]
         best = {"v": Memlet("best_val[0]"), "i": Memlet("best_idx[0]")}
         seed = tasklet_state(
@@ -207,17 +209,16 @@ class ExpandArgReducePure(ExpandTransformation):
         # The guard of the sequential source: strict keeps the FIRST extreme element, non-strict the LAST.
         compare = _OP_CPP[node.op] + ("=" if node.tie == "last" else "")
         step_code = (
-            f"c = {read.format('x')}\nif c {compare} v:\n    nv = c\n    ni = {SCAN_INDEX}\n"
-            f"else:\n    nv = v\n    ni = i"
+            f"c = {read.format('x')}\nif c {compare} v:\n    nv = c\n    ni = {k}\nelse:\n    nv = v\n    ni = i"
         )
         step = tasklet_state(
             nsdfg,
             "step",
             step_code,
-            {"x": Memlet(element(nsdfg, "_in", SCAN_INDEX)), **best},
+            {"x": Memlet(element(nsdfg, "_in", k)), **best},
             {"nv": Memlet("best_val[0]"), "ni": Memlet("best_idx[0]")},
         )
-        loop = counted_loop("scan", SCAN_INDEX, "1", symbolic.symstr(_count(edges["_in"])))
+        loop = counted_loop("scan", k, "1", symbolic.symstr(_count(edges["_in"])))
         chain(loop, [step])
         results = {"oi": Memlet("_out_idx[0]")}
         if "_out_val" in edges:
@@ -263,8 +264,8 @@ class ExpandArgReduceCPU(ExpandTransformation):
             "{\n"
             f"    dace::arg_pair{types} __ar_mine = dace::arg_pair_of{types}({read('0')}, 0);\n"
             "    #pragma omp for nowait\n"
-            f"    for ({it} __i = 1; __i < ({n_str}); ++__i) {{\n"
-            f"        __ar_mine = dace::arg_{kind}_step{types}(__ar_mine, {read('__i')}, __i);\n"
+            f"    for ({it} __ar_at = 1; __ar_at < ({n_str}); ++__ar_at) {{\n"
+            f"        __ar_mine = dace::arg_{kind}_step{types}(__ar_mine, {read('__ar_at')}, __ar_at);\n"
             "    }\n"
             "    #pragma omp critical\n"
             f"    __ar_best = dace::arg_{kind}_combine{types}(__ar_best, __ar_mine);\n"

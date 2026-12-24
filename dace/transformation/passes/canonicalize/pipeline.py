@@ -26,6 +26,9 @@ from dace.transformation.passes.analysis import canon_stats
 from dace.transformation.passes.analysis.float_to_discrete import FloatToDiscreteFlow
 from dace.transformation.passes.analysis.infer_premises import InferPremises
 from dace.transformation.passes.array_elimination import ArrayElimination
+from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
+    LiftFillAndCopyMaps,
+)
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
 from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
@@ -485,6 +488,9 @@ def normalize_statements(target: str) -> Stages:
     lower_maps.keep_external_proofs = True
     # While updates are still maps, so lowering cannot strand add and copy-back in different states.
     s += [(label, ForwardValues())]
+    # A gather through a flat View (``np.take(A.reshape(-1), idx)``) splits while its iterator is a map's: lowered, the
+    # body is a nested SDFG that neither the split nor the inliner enters as long as it reads the View.
+    s += [(label, NormalizeIterationDomains(normalize_origin=False)), (label, RemoveViews())]
     s += [
         # One map per dimension, so every dimension lowers to its own loop.
         (label, ExpandLoweredMaps()),
@@ -582,7 +588,7 @@ def derive_parallelism(target: str, validate: bool = False, wavefront: bool = Tr
     # A plain scatter lifts behind a check that its slots are distinct; on GPU after every other lift was tried.
     guarded_scatters: Stages = [
         (label, PropagateSymbols()),
-        (label, ScatterToGuardedMaps()),
+        (label, ScatterToGuardedMaps(target=target)),
     ]
     if target == "cpu":
         s += guarded_scatters
@@ -741,6 +747,9 @@ def finish() -> Stages:
         # ``x = max(x, Reduce(max, A))`` is the Reduce folding onto x (velocity's max_vcfl_dyn)
         (FINISH, FoldCombines()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
+        # The one fill/copy lift: fusion has joined every producer and consumer, and the seeds above are fills. A map that
+        # also computes keeps its fills.
+        (FINISH, LiftFillAndCopyMaps()),
     ]
     return s
 

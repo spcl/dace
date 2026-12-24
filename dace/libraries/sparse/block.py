@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """In-kernel CSR products by ONE thread block (CSR-scalar): output elements strided over the lanes, each a row's dot
 product with the dense operand, so no lane waits on another until the closing barrier."""
 
@@ -8,6 +9,7 @@ from dace import SDFG, SDFGState, dtypes, nodes
 from dace.codegen.common import sym2cpp
 from dace.libraries.blas.blas_helpers import connector_sdfg
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, add_lane_tasklet
+from dace.libraries.standard.helper import free_parameters
 
 
 def scalar_text(value: Any, dtype: dtypes.typeclass) -> str:
@@ -21,34 +23,35 @@ def csr_block_code(node: nodes.LibraryNode, sdfg: SDFG, transposed: bool | None)
     """``_c = alpha * A @ _b + beta * C`` over the connector arrays of ``sdfg``; ``transposed`` is ``None`` for a
     vector ``_b`` (CSRMV), else whether ``_b`` is read transposed (CSRMM)."""
     rows, cols, vals, b, c = (sdfg.arrays[n] for n in ("_a_rows", "_a_cols", "_a_vals", "_b", "_c"))
+    r, j, k, t = free_parameters(["__r", "__j", "__k", "__t"], [*sdfg.arrays.values(), node])
     width = "1" if transposed is None else sym2cpp(c.shape[1])
 
     def at(desc, *indices: str) -> str:
         return " + ".join(f"({index}) * ({sym2cpp(stride)})" for index, stride in zip(indices, desc.strides))
 
-    column = "(long long)__a_cols[__j * " + sym2cpp(cols.strides[0]) + "]"
+    column = f"(long long)__a_cols[{j} * {sym2cpp(cols.strides[0])}]"
     if transposed is None:
         dense = at(b, column)
     else:
-        dense = at(b, "__k", column) if transposed else at(b, column, "__k")
-    out = at(c, "__r") if transposed is None else at(c, "__r", "__k")
+        dense = at(b, k, column) if transposed else at(b, column, k)
+    out = at(c, r) if transposed is None else at(c, r, k)
     ctype = c.dtype.ctype
     beta = ""
     if "_cin" in node.in_connectors:
         cin = sdfg.arrays["_cin"]
-        initial = at(cin, "__r") if transposed is None else at(cin, "__r", "__k")
+        initial = at(cin, r) if transposed is None else at(cin, r, k)
         beta = f" + {scalar_text(node.beta, c.dtype)} * __cin[{initial}]"
     elif node.beta != 0:
         beta = f" + {scalar_text(node.beta, c.dtype)} * __c[{out}]"
     row = sym2cpp(rows.strides[0])
     return f"""
-const long long __m = {sym2cpp(rows.shape[0] - 1)}, __n = {width};
-for (long long __t = threadIdx.x; __t < __m * __n; __t += {BLOCK_COLLECTIVE_THREADS}) {{
-    const long long __r = __t / __n, __k = __t % __n;
-    (void)__k;
+const long long __csr_m = {sym2cpp(rows.shape[0] - 1)}, __csr_n = {width};
+for (long long {t} = threadIdx.x; {t} < __csr_m * __csr_n; {t} += {BLOCK_COLLECTIVE_THREADS}) {{
+    const long long {r} = {t} / __csr_n, {k} = {t} % __csr_n;
+    (void){k};
     {ctype} __acc = {ctype}(0);
-    for (long long __j = __a_rows[__r * {row}]; __j < __a_rows[(__r + 1) * {row}]; ++__j)
-        __acc += __a_vals[__j * {sym2cpp(vals.strides[0])}] * __b[{dense}];
+    for (long long {j} = __a_rows[{r} * {row}]; {j} < __a_rows[({r} + 1) * {row}]; ++{j})
+        __acc += __a_vals[{j} * {sym2cpp(vals.strides[0])}] * __b[{dense}];
     __c[{out}] = {scalar_text(node.alpha, c.dtype)} * __acc{beta};
 }}
 __syncthreads();

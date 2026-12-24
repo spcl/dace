@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Image and Signal Processing Operations for ONNX in DaCe.
 
@@ -230,7 +231,8 @@ class PureResize(ONNXForward):
 
         # Create nested loops for each dimension
         tasklet_code.extend(
-            f"for (int i{i} = 0; i{i} < {out_data_desc.shape[i]}; i{i}++) {{" for i in range(len(out_data_desc.shape))
+            f"for (int __rs{i} = 0; __rs{i} < {out_data_desc.shape[i]}; __rs{i}++) {{"
+            for i in range(len(out_data_desc.shape))
         )
 
         # Calculate input indices
@@ -256,7 +258,7 @@ class PureResize(ONNXForward):
                     float scale_{i} = __scales[{axis_idx}];
                     inp_size_{i} = {inp_data_desc.shape[i]};
                     out_size_{i} = {out_data_desc.shape[i]};
-                    float x_resized_{i} = i{i};
+                    float x_resized_{i} = __rs{i};
                     float x_original_{i};
                     """)
 
@@ -332,10 +334,10 @@ class PureResize(ONNXForward):
                     tasklet_code.append(f"""
                     inp_size_{i} = {inp_data_desc.shape[i]};
                     out_size_{i} = {out_data_desc.shape[i]};
-                    inp_indices[{i}] = int(floor(i{i} * inp_size_{i} / out_size_{i}));
+                    inp_indices[{i}] = int(floor(__rs{i} * inp_size_{i} / out_size_{i}));
                     """)
             else:
-                tasklet_code.append(f"inp_indices[{i}] = i{i};")
+                tasklet_code.append(f"inp_indices[{i}] = __rs{i};")
 
         # Calculate input index
         tasklet_code.append("""
@@ -349,7 +351,7 @@ class PureResize(ONNXForward):
         // Calculate output index
         int out_idx = 0;
         """)
-        tasklet_code.extend(f"out_idx += i{i} * {out_data_desc.strides[i]};" for i in range(num_dims))
+        tasklet_code.extend(f"out_idx += __rs{i} * {out_data_desc.strides[i]};" for i in range(num_dims))
 
         # Perform interpolation based on mode
         if mode == "linear":

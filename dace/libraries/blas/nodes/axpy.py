@@ -203,12 +203,11 @@ class ExpandAxpyCUDABlock(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         ExpandAxpyCUDABlock.require_supported(node, parent_state, parent_sdfg)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
+        (i,) = free_parameters(["__i"], [*sdfg.arrays.values(), node])
         dtype = sdfg.arrays["_res"].dtype
-        store = (
-            f"{block.at(sdfg, '_res', '__i')} = __a * {block.at(sdfg, '_x', '__i')} + {block.at(sdfg, '_y', '__i')};"
-        )
+        store = f"{block.at(sdfg, '_res', i)} = __a * {block.at(sdfg, '_x', i)} + {block.at(sdfg, '_y', i)};"
         code = block.coefficients(dtype, a=node.a) + block.block_contraction_code(
-            [("__i", sdfg.arrays["_res"].shape[0])], [], "", store, dtype.ctype
+            [(i, sdfg.arrays["_res"].shape[0])], [], "", store, dtype.ctype
         )
         return block.block_sdfg(node, parent_state, sdfg, code, (node.a,))
 

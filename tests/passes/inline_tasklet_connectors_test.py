@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the InlineTaskletConnectors pass."""
 
+import copy
 import functools
 
 import numpy as np
@@ -255,6 +256,83 @@ def test_the_keyword_named_program_still_computes():
     assert out[0] == 8.0, out
 
 
+def argument_with_a_cpp_reader(transient: bool) -> tuple[dace.SDFG, dnodes.Tasklet]:
+    """``B = 2 * A`` in Python next to ``C = A`` in C++, and that Python tasklet."""
+    sdfg = dace.SDFG(f"cpp_reader_{transient}")
+    for name in "ABCD":
+        sdfg.add_array(name, [8], dace.complex128, transient=transient and name == "A")
+    first = sdfg.add_state()
+    first.add_mapped_tasklet(
+        "fill", {"i": "0:8"}, {"d": dace.Memlet("D[i]")}, "a = d", {"a": dace.Memlet("A[i]")}, external_edges=True
+    )
+    state = sdfg.add_state_after(first)
+    double, _, _ = state.add_mapped_tasklet(
+        "double", {"i": "0:8"}, {"a": dace.Memlet("A[i]")}, "b = 2 * a", {"b": dace.Memlet("B[i]")}, external_edges=True
+    )
+    state.add_mapped_tasklet(
+        "copy",
+        {"i": "0:8"},
+        {"a": dace.Memlet("A[i]")},
+        "c = a;",
+        {"c": dace.Memlet("C[i]")},
+        language=dace.Language.CPP,
+        external_edges=True,
+    )
+    return sdfg, double
+
+
+@readable_cpu_generator
+def test_a_cpp_reader_keeps_no_copy_of_an_argument_in_other_tasklets():
+    sdfg, double = argument_with_a_cpp_reader(transient=False)
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    assert "A[i]" in double.code.as_string, double.code.as_string
+
+
+@readable_cpu_generator
+def test_a_cpp_reader_keeps_a_transient_classic_everywhere():
+    sdfg, double = argument_with_a_cpp_reader(transient=True)
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    assert "A[" not in double.code.as_string, double.code.as_string
+
+
+@readable_cpu_generator
+def test_an_argument_inlined_next_to_a_cpp_reader_computes():
+    for transient in (False, True):
+        sdfg, _ = argument_with_a_cpp_reader(transient)
+        values = np.arange(8) + 1j
+        a, b, c = np.zeros(8, complex), np.zeros(8, complex), np.zeros(8, complex)
+        sdfg(D=values.copy(), B=b, C=c, **({} if transient else {"A": a}))
+        assert np.array_equal(b, 2 * values) and np.array_equal(c, values), (transient, b, c)
+
+
+@readable_cpu_generator
+def test_a_value_read_before_a_cpp_tasklet_overwrites_its_element_stays_the_old_one():
+    sdfg = dace.SDFG("old_value_next_to_cpp_writer")
+    sdfg.add_array("A", [8], dace.complex128)
+    sdfg.add_array("B", [8], dace.complex128)
+    sdfg.add_transient("old", [1], dace.complex128)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("overwrite", {"i": "0:8"})
+    keep = state.add_tasklet("keep", {"a"}, {"o"}, "o = a")
+    overwrite = state.add_tasklet("overwrite", {"o"}, {"a"}, "a = 10.0 * o;", language=dace.Language.CPP)
+    use = state.add_tasklet("use", {"o"}, {"b"}, "b = o")
+    old = state.add_access("old")
+    state.add_memlet_path(state.add_read("A"), entry, keep, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_edge(keep, "o", old, None, dace.Memlet("old[0]"))
+    state.add_edge(old, None, overwrite, "o", dace.Memlet("old[0]"))
+    state.add_edge(old, None, use, "o", dace.Memlet("old[0]"))
+    state.add_nedge(overwrite, use, dace.Memlet())
+    state.add_memlet_path(overwrite, exit_node, state.add_write("A"), src_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(use, exit_node, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
+    planned = copy.deepcopy(sdfg)
+    InlineTaskletConnectors().apply_pass(planned, {})
+    assert "A[i]" in next(t for t in tasklets(planned) if t.label == "keep").code.as_string
+    values = np.arange(8) + 1j
+    a, b = values.copy(), np.zeros(8, complex)
+    sdfg(A=a, B=b)
+    assert np.array_equal(b, values) and np.array_equal(a, 10 * values), (a, b)
+
+
 @readable_cpu_generator
 def test_a_read_after_a_dynamic_write_of_its_element_keeps_its_copy():
     """A dynamic output stores where it is assigned, before ``o_y`` reads ``x_in``."""
@@ -285,5 +363,9 @@ if __name__ == "__main__":
     test_a_read_disjoint_from_another_outputs_write_is_inlined()
     test_a_read_that_precedes_the_aliased_write_is_inlined()
     test_a_read_after_the_aliased_write_inside_one_branch_keeps_its_copy()
+    test_a_cpp_reader_keeps_no_copy_of_an_argument_in_other_tasklets()
+    test_a_cpp_reader_keeps_a_transient_classic_everywhere()
+    test_an_argument_inlined_next_to_a_cpp_reader_computes()
+    test_a_value_read_before_a_cpp_tasklet_overwrites_its_element_stays_the_old_one()
     test_a_read_after_a_dynamic_write_of_its_element_keeps_its_copy()
     print("ok")

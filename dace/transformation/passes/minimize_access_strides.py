@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Minimize array access strides: give every map axis the direction and the nest the order that walk memory forwards
 at unit stride innermost.
 
@@ -195,6 +196,44 @@ def score_accesses(accesses, var_names) -> dict[str, tuple[object, object, objec
                     elif stride_val != prev and not (isinstance(prev, sympy.Min) and stride_val in prev.args):
                         min_stride[vname] = sympy.Min(prev, stride_val)
     return {v: (min_stride[v], total_stride[v], offset_sum[v]) for v in var_set}
+
+
+def index_step(index: object, name: str) -> object | None:
+    """How far ``index`` moves per step of the variable ``name``: its coefficient, seen through a clamp
+    (``Min(N - 1, Max(0, i + j))`` moves by 1), or ``None`` for any other form (an indirect or modular index)."""
+    expr = as_basic(index)
+    if name not in {str(s) for s in expr.free_symbols}:
+        return sympy.S.Zero
+    if expr.is_Symbol:
+        return sympy.S.One
+    steps = [index_step(arg, name) for arg in expr.args]
+    if None in steps:
+        return None
+    if expr.is_Add:
+        return sympy.Add(*steps)
+    moving = [step for step in steps if step != 0]
+    if len(moving) != 1:
+        return None
+    if isinstance(expr, (sympy.Min, sympy.Max)):
+        return moving[0]
+    if expr.is_Mul:
+        return sympy.Mul(moving[0], *(arg for arg, step in zip(expr.args, steps) if step == 0))
+    return None
+
+
+def strided_accesses(accesses, names: list[str]) -> dict[str, int]:
+    """For each variable of ``names``, the number of ``accesses`` (``(descriptor, per-axis index)``) that move by more
+    than one element per step of it. One that is not provably a step of 0 or 1 element counts."""
+    count = dict.fromkeys(names, 0)
+    for desc, indices in accesses:
+        for name in names:
+            steps = [index_step(index, name) for index in indices]
+            if None in steps:
+                count[name] += 1
+                continue
+            moved = sympy.Add(*(step * as_expr(pystr_to_symbolic(str(s))) for step, s in zip(steps, desc.strides)))
+            count[name] += symbolic.simplify(moved) not in (-1, 0, 1)
+    return count
 
 
 class UndecidableStride(Exception):

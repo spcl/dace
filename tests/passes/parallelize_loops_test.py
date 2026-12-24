@@ -43,8 +43,9 @@ from dace.transformation.interstate.loop_to_map import (
 )
 from dace.transformation.passes.analysis import smt_dependence
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
-from dace.transformation.passes.canonicalize.pipeline import CanonicalizationPipeline
+from dace.transformation.passes.canonicalize.pipeline import CanonicalizationPipeline, canonicalize
 from dace.transformation.passes.parallelization import parallelize_loops
+from dace.transformation.passes.parallelization.contracts import versioning
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.parallelize_loops import (
     REFUSALS,
@@ -1804,6 +1805,87 @@ def test_a_guard_on_a_scalar_the_loop_rewrites_proves_no_unique_write():
     store.add_edge(write, "o", store.add_write("B"), None, dace.Memlet("B[0]"))
     sdfg.validate()
     assert not parallelize_loops.loop_parallelizes(outer)
+
+
+BANDS, CELLS, SLOTS = (dace.symbol(name) for name in ("BANDS", "CELLS", "SLOTS"))
+
+
+@dace.program
+def guarded_band_scatter(
+    density: dace.float64[BANDS, SLOTS],
+    slot: dace.int64[CELLS],
+    values: dace.float64[BANDS, CELLS],
+    flag: dace.int64,
+):
+    for band in range(BANDS):
+        if flag != 0:
+            for cell in range(CELLS):
+                density[band, slot[cell]] = density[band, slot[cell]] + values[band, cell]
+
+
+@dace.program
+def guarded_band_sum(
+    density: dace.float64[SLOTS], slot: dace.int64[CELLS], values: dace.float64[BANDS, CELLS], flag: dace.int64
+):
+    for band in range(BANDS):
+        if flag != 0:
+            for cell in range(CELLS):
+                density[slot[cell]] = density[slot[cell]] + values[band, cell]
+
+
+# Reproducer: the loop was versioned on ``flag == 0``, where it has nothing to do, and the arm for ``flag != 0`` kept
+# the bands or the cells in order (QE vexx's band loop around ``addusxx_g``)
+@pytest.mark.parametrize("program", [guarded_band_scatter, guarded_band_sum])
+@pytest.mark.parametrize("flag", [0, 1])
+def test_updates_under_an_invariant_guard_reduce_with_the_guard_in_place(program, flag):
+    sdfg = program.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+
+    assert not [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+    (entry,) = [n for n, unused in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert {str(s) for s in entry.map.range.num_elements().free_symbols} == {"BANDS", "CELLS"}
+
+    rng = np.random.default_rng(0)
+    slot, values = rng.integers(0, 7, 50), rng.random((4, 50))
+    density = np.zeros((4, 7) if program is guarded_band_scatter else 7)
+    expected = density.copy()
+    for band in range(4 if flag else 0):
+        np.add.at(expected[band] if expected.ndim == 2 else expected, slot, values[band])
+    sdfg(density=density, slot=slot, values=values, flag=flag, BANDS=4, CELLS=50, SLOTS=7)
+    np.testing.assert_allclose(density, expected)
+
+
+@pytest.mark.parametrize(("other", "works"), [("a and b", False), ("b", True), (None, True)])
+def test_a_loop_works_without_a_branch_when_a_store_needs_no_part_of_its_test(other, works):
+    """The loop stores under ``a`` and once more under ``other``; without ``a``, only a store that does not test it
+    is left."""
+    sdfg = dace.SDFG("without_a_branch")
+    sdfg.add_array("x", [10], dace.float64)
+    for name in ("a", "b"):
+        sdfg.add_symbol(name, dace.bool_)
+    loop = LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+
+    def store(region: ControlFlowRegion, start: bool) -> dace.SDFGState:
+        state = region.add_state(is_start_block=start)
+        state.add_edge(
+            state.add_tasklet("one", {}, {"o"}, "o = 1.0"), "o", state.add_write("x"), None, dace.Memlet("x[i]")
+        )
+        return state
+
+    def guarded(test: str) -> ConditionalBlock:
+        block = ConditionalBlock(f"if_{len(loop.nodes())}")
+        arm = ControlFlowRegion("arm")
+        block.add_branch(CodeBlock(test), arm)
+        store(arm, True)
+        loop.add_node(block, ensure_unique_name=True)
+        return block
+
+    branch = guarded("a")
+    second = store(loop, False) if other is None else guarded(other)
+    loop.add_edge(branch, second, dace.InterstateEdge())
+
+    assert versioning.works_without(loop, branch) is works
 
 
 if __name__ == "__main__":

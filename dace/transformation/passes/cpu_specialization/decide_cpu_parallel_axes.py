@@ -49,7 +49,7 @@ from typing import Any
 
 import sympy
 
-from dace import SDFG, cpf_lowering, dtypes, properties, subsets, symbolic
+from dace import SDFG, cpf_lowering, data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.helper import is_reentered_cpu_transfer
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
@@ -82,11 +82,7 @@ from dace.transformation.passes.canonicalize.libnode_parallelism import (
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
 from dace.transformation.passes.cpu_specialization.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.loop_specialization import version_block
-from dace.transformation.passes.minimize_access_strides import (
-    UndecidableStride,
-    score_indexed_strides,
-    stride_difference_sign,
-)
+from dace.transformation.passes.minimize_access_strides import access_begins, strided_accesses
 from dace.transformation.passes.privatize_transients import privatize_interior_transients
 from dace.transformation.passes.split_reduced_axes import mark_nonatomic, split_off_reduced_axes
 
@@ -642,7 +638,7 @@ def stripe_axis(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> 
     atomics (``mark_nonatomic``)."""
     if small_indexing_axes(state, entry, indexing) or injective_scatters(state, entry, indexing):
         return None
-    return contiguous_indexing_axis(state, entry, indexing)
+    return contiguous_indexing_axis(state, entry, entry.map.params, indexing)
 
 
 def copies_pay(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> bool:
@@ -692,34 +688,35 @@ def share_out_reduced_axes(state: SDFGState, entry: nodes.MapEntry, indexing: se
     return entry
 
 
-def contiguous_indexing_axis(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> str | None:
-    """The indexing axis of ``entry`` the body reads at a smaller stride than every reduced axis (by the scores of
-    :func:`~dace.transformation.passes.minimize_access_strides.min_stride_order`: at most, and not the same
-    stride, since an extent may be one), when the top-level SDFG's
-    thread count sizes its stripes; else ``None``. Sharing it out whole walks the reduced axes across the
-    contiguous one: a column argmax reading ``h[i0, i1]`` down each column ``i1``."""
+def contiguous_indexing_axis(
+    state: SDFGState, body: nodes.MapEntry, params: list[str], indexing: set[str]
+) -> str | None:
+    """The axis a fold runs innermost, when it is one of ``indexing``, the axes among ``params`` its output is indexed
+    by: the one along which fewer accesses move by more than one element
+    (:func:`~dace.transformation.passes.minimize_access_strides.strided_accesses`) than along every reduced axis.
+    ``None`` otherwise, a tie included: the register sum over a reduced axis is as contiguous and needs no stripes.
+    ``body`` is the innermost map of the fold, ``params`` all its axes. Also ``None`` without the thread count of the
+    top-level SDFG, which sizes the stripes this axis is cut into."""
     # Ingestion declares the thread count, and pruning drops it again while nothing reads it; a nested SDFG would
     # need it mapped in
     if state.sdfg.parent_sdfg is None:
         SupplyNumThreads().apply_pass(state.sdfg, {})
     if symbolic.NUM_THREADS_SYMBOL not in state.sdfg.symbols:
         return None
-    params = entry.map.params
-    body = state.scope_subgraph(entry, include_entry=True, include_exit=True)
-    scores = score_indexed_strides(body.edges(), state.sdfg, params)
-
-    def finer(p: str, r: str) -> bool:
-        # A tie on the smallest stride (both read a vector contiguously) goes to the sum over all accesses: kmeans'
-        # ``onehot[i0, i1]`` is contiguous in ``i1`` and ``nclusters`` apart in ``i0``, beside ``labels[i0]``
-        if scores[p][0] != scores[r][0]:
-            return stride_difference_sign(scores[p][0], scores[r][0]) <= 0
-        return scores[p][1] != scores[r][1] and stride_difference_sign(scores[p][1], scores[r][1]) < 0
-
-    try:
-        axes = [p for p in params if p in indexing and all(finer(p, r) for r in params if r not in indexing)]
-    except UndecidableStride:
+    edges = state.scope_subgraph(body, include_entry=True, include_exit=True).edges()
+    accesses = [(desc, begins) for desc, unused, begins in access_begins(edges, state.sdfg)]
+    # A fold out of an access node names that node, not the output
+    for edge in state.in_edges(state.exit_node(body)):
+        target = state.memlet_path(edge)[-1].dst
+        if not edge.data.is_empty() and isinstance(target, nodes.AccessNode) and target.data != edge.data.data:
+            desc, subset = state.sdfg.arrays[target.data], edge.data.get_dst_subset(edge, state)
+            if isinstance(desc, data.Array) and subset is not None:
+                accesses.append((desc, [begin for begin, unused, unused2 in subset.ndrange()]))
+    strided = strided_accesses(accesses, params)
+    fewest = min(strided.values())
+    if any(strided[p] == fewest for p in params if p not in indexing):
         return None
-    return axes[-1] if axes else None
+    return [p for p in params if p in indexing and strided[p] == fewest][-1]
 
 
 def stripe_inside_reduced_axes(

@@ -35,6 +35,7 @@ from dace.libraries.blas.blas_helpers import (
 from dace.libraries.blas.nodes.gemm import _cblas_coeff, _host_coeff, device_coeff
 from dace.libraries.blas.nodes.matmul import _get_batchmm_opts, _get_codegen_gemm_opts, _get_matmul_operands
 from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import free_parameters
 from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.symbolic import equal, equal_valued, is_small_extent, symstr
 from dace.transformation import helpers as xfh
@@ -143,13 +144,11 @@ def gathered_operands(node) -> dict[str, str]:
     return {operand: index for operand, index in BATCH_INDEX.items() if index in node.in_connectors}
 
 
-def gathered_sdfg(node, state, sdfg, label: str) -> tuple[dace.SDFG, dict[str, list[str]]]:
-    """The nested SDFG of a gathered product: its operands, output and indices as arrays, and per operand the
-    subscripts ``__p, __m, __k``-style of batch element ``__p``'s matrix (``__g`` for a gathered pool index)."""
+def gathered_sdfg(node, state, sdfg, label: str) -> tuple[dace.SDFG, dict[str, list[str]], tuple[str, str, str, str]]:
+    """The nested SDFG of a gathered product: its operands, output and indices as arrays, per operand the subscripts
+    ``p, m, k``-style of batch element ``p``'s matrix (``__g`` for a gathered pool index), and the index names
+    ``(p, m, n, k)``."""
     nsdfg = dace.SDFG(label)
-    matrices = {"_a": ["__k", "__m"] if node.transA else ["__m", "__k"]}
-    matrices["_b"] = ["__n", "__k"] if node.transB else ["__k", "__n"]
-    matrices["_c"] = ["__m", "__n"]
     gathered = gathered_operands(node)
     operands = list(zip(("_a", "_b", "_c"), _get_matmul_operands(node, state, sdfg)))
     index_sizes = [edge.data.subset.size() for edge in state.in_edges(node) if edge.dst_conn in gathered.values()]
@@ -160,17 +159,20 @@ def gathered_sdfg(node, state, sdfg, label: str) -> tuple[dace.SDFG, dict[str, l
         exprs.extend(list(sizes))
     exprs.extend([node.alpha, node.beta] + sorted(node.free_symbols))
     declare_parent_symbols(nsdfg, state.sdfg, exprs, state, node)
-    subscripts = {}
     for name, operand in operands:
         desc, shape, strides = operand[1:4]
         nsdfg.add_array(name, shape, desc.dtype, strides=strides, storage=desc.storage)
-        batch = ["__g"] if name in gathered else ["__p"] if len(shape) == 3 else []
-        subscripts[name] = batch + matrices[name]
     for edge in state.in_edges(node):
         if edge.dst_conn in gathered.values():
             desc = sdfg.arrays[edge.data.data]
             nsdfg.add_array(edge.dst_conn, edge.data.subset.size(), desc.dtype, storage=desc.storage)
-    return nsdfg, subscripts
+    p, m, n, k = free_parameters(["__p", "__m", "__n", "__k"], [*nsdfg.arrays.values(), node])
+    matrices = {"_a": [k, m] if node.transA else [m, k], "_b": [n, k] if node.transB else [k, n], "_c": [m, n]}
+    subscripts = {}
+    for name, matrix in matrices.items():
+        batch = ["__g"] if name in gathered else [p] if len(nsdfg.arrays[name].shape) == 3 else []
+        subscripts[name] = batch + matrix
+    return nsdfg, subscripts, (p, m, n, k)
 
 
 @dace.library.expansion
@@ -235,14 +237,17 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
         add_scale_scalars(sdfg, node, parent_state, parent_sdfg)
         rt_alpha = "_alpha" in scalars
         rt_beta = "_beta" in scalars
+        used = [*sdfg.arrays.values(), node]
         dtype_c_type = dace.dtype_to_typeclass(dtype_c)
 
         # C is read and written in place through the sole "_c" connector -- BatchedMatMul carries
         # no _cin, mirroring Gemm(cin=False). beta==1 leaves C for the WCR add below to accumulate
         # onto directly (no init state at all); beta==0 zeroes it first; any other beta scales the
         # existing value in an init state, reading and writing the same array.
-        c_dims = {"_o%d" % i: "0:%s" % symstr(d) for i, d in enumerate(shape_c)}
-        c_full_index = ",".join(["_o%d" % i for i in range(len(shape_c))])
+        num_batch_dims = len(shape_c) - 2
+        c_params = free_parameters([f"_o{i}" for i in range(len(shape_c))], used)
+        c_dims = {p: f"0:{symstr(d)}" for p, d in zip(c_params, shape_c)}
+        c_full_index = ",".join(c_params)
         if equal_valued(1, node.beta) and not rt_beta:
             state = sdfg.add_state(node.label + "_state")
         else:
@@ -274,21 +279,19 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
                 )
             state = sdfg.add_state_after(init_state, node.label + "_state")
 
-        # Calculate number of batch dimensions in output
-        num_batch_dims = len(shape_c) - 2
-
         # Build map parameters: batch dimensions + M, N, K
-        map_params = {}
-        for i in range(num_batch_dims):
-            map_params["__i%d" % i] = f"0:{symstr(shape_c[i])}"
+        *batch, im, ik, in_ = free_parameters(
+            [*(f"__i{i}" for i in range(num_batch_dims)), "__im", "__ik", "__in"], used
+        )
+        map_params = {p: f"0:{symstr(extent)}" for p, extent in zip(batch, shape_c)}
 
         # M, N, K dimensions
         # The row-wise form orders them (M, K, N), as ``ExpandGemmPure`` does
-        map_params["__im"] = f"0:{symstr(rows_a)}"
+        map_params[im] = f"0:{symstr(rows_a)}"
         if rowwise:
-            map_params["__ik"] = f"0:{symstr(cols_a)}"
-        map_params["__in"] = f"0:{symstr(cols_b)}"
-        map_params["__ik"] = f"0:{symstr(cols_a)}"
+            map_params[ik] = f"0:{symstr(cols_a)}"
+        map_params[in_] = f"0:{symstr(cols_b)}"
+        map_params[ik] = f"0:{symstr(cols_a)}"
 
         def batch_indices(operand_shape) -> str:
             """The operand's batch subscripts, following NumPy's broadcasting rules.
@@ -302,19 +305,19 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
             subscripts = []
             for j, dim in enumerate(operand_shape[:-2]):
                 broadcast = equal(dim, 1) is True
-                subscripts.append("0" if broadcast else "__i%d" % (offset + j))
+                subscripts.append("0" if broadcast else batch[offset + j])
             return ", ".join(subscripts)
 
         # For A: if 2D, use [M, K]; if 3D+, use [batch_indices..., M, K]
-        matrix_a = "__ik, __im" if node.transA else "__im, __ik"
+        matrix_a = f"{ik}, {im}" if node.transA else f"{im}, {ik}"
         memlet_a = matrix_a if len(array_a.shape) == 2 else f"{batch_indices(array_a.shape)}, {matrix_a}"
 
         # For B: if 2D, use [K, N]; if 3D+, use [batch_indices..., K, N]
-        matrix_b = "__in, __ik" if node.transB else "__ik, __in"
+        matrix_b = f"{in_}, {ik}" if node.transB else f"{ik}, {in_}"
         memlet_b = matrix_b if len(array_b.shape) == 2 else f"{batch_indices(array_b.shape)}, {matrix_b}"
 
         # For C: always has batch dimensions
-        c_indices = ", ".join(["__i%d" % i for i in range(num_batch_dims)]) + ", __im, __in"
+        c_indices = ", ".join([*batch, im, in_])
 
         # Each product is scaled by alpha, so the summed result is alpha * (A @ B).
         product = "__a * __b"
@@ -353,40 +356,33 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
         the index; an operand without an index is batched (3D) or shared (2D)."""
         if not (equal_valued(0, node.beta) or equal_valued(1, node.beta)):
             raise NotImplementedError("A gathered batched product takes beta 0 or 1")
-        sdfg, subscripts = gathered_sdfg(node, parent_state, parent_sdfg, node.label + "_sdfg")
+        sdfg, subscripts, (p, m, n, k) = gathered_sdfg(node, parent_state, parent_sdfg, node.label + "_sdfg")
         scalars = wired_scales(node, parent_state, parent_sdfg)
         add_scale_scalars(sdfg, node, parent_state, parent_sdfg)
         rt_alpha = "_alpha" in scalars
         rt_beta = "_beta" in scalars
         shape_a, shape_c = sdfg.arrays["_a"].shape, sdfg.arrays["_c"].shape
-        extents = {"__p": shape_c[0], "__m": shape_c[1], "__n": shape_c[2], "__k": shape_a[-2 if node.transA else -1]}
+        c_ranges = {var: f"0:{symstr(extent)}" for var, extent in zip((p, m, n), shape_c)}
+        depth = symstr(shape_a[-2 if node.transA else -1])
         state = sdfg.add_state(node.label + "_state")
         if equal_valued(0, node.beta):
             init = sdfg.add_state_before(state, node.label + "_initstate")
             init.add_mapped_tasklet(
                 "batched_matmul_init",
-                {
-                    "__p": f"0:{symstr(extents['__p'])}",
-                    "__m": f"0:{symstr(extents['__m'])}",
-                    "__n": f"0:{symstr(extents['__n'])}",
-                },
+                c_ranges,
                 {},
                 "out = 0",
-                {"out": dace.Memlet.simple("_c", "__p, __m, __n")},
+                {"out": dace.Memlet.simple("_c", f"{p}, {m}, {n}")},
                 external_edges=True,
             )
         elif rt_beta:
             init = sdfg.add_state_before(state, node.label + "_initstate")
             init.add_mapped_tasklet(
                 "batched_matmul_beta_scale",
-                {
-                    "__p": f"0:{symstr(extents['__p'])}",
-                    "__m": f"0:{symstr(extents['__m'])}",
-                    "__n": f"0:{symstr(extents['__n'])}",
-                },
-                {"inp": dace.Memlet.simple("_c", "__p, __m, __n"), "__beta": dace.Memlet.simple("_beta", "0")},
+                c_ranges,
+                {"inp": dace.Memlet.simple("_c", f"{p}, {m}, {n}"), "__beta": dace.Memlet.simple("_beta", "0")},
                 "out = __beta * inp",
-                {"out": dace.Memlet.simple("_c", "__p, __m, __n")},
+                {"out": dace.Memlet.simple("_c", f"{p}, {m}, {n}")},
                 external_edges=True,
             )
         inputs, factors = {}, []
@@ -394,7 +390,7 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
             index = BATCH_INDEX[name]
             if index in sdfg.arrays:
                 pool = symstr(sdfg.arrays[name].shape[0])
-                inputs[f"{conn}_at"] = dace.Memlet.simple(index, "__p")
+                inputs[f"{conn}_at"] = dace.Memlet.simple(index, p)
                 inputs[conn] = dace.Memlet.simple(name, ", ".join([f"0:{pool}", *subscripts[name][1:]]))
                 factors.append(f"{conn}[{conn}_at]")
             else:
@@ -411,10 +407,10 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
             product = f"{format_scalar_literal(node.alpha, sdfg.arrays['_c'].dtype)} * {product}"
         state.add_mapped_tasklet(
             "_BatchedMatMult_",
-            {var: f"0:{symstr(extent)}" for var, extent in extents.items()},
+            {**c_ranges, k: f"0:{depth}"},
             inputs,
             f"__c = {product}",
-            {"__c": dace.Memlet.simple("_c", "__p, __m, __n", wcr_str="lambda x, y: x + y")},
+            {"__c": dace.Memlet.simple("_c", f"{p}, {m}, {n}", wcr_str="lambda x, y: x + y")},
             external_edges=True,
         )
         return sdfg
@@ -477,22 +473,25 @@ class ExpandBatchedMatMulCUDABlock(ExpandTransformation):
         ExpandBatchedMatMulCUDABlock.require_supported(node, parent_state, parent_sdfg)
         sdfg = ExpandBatchedMatMulCUDABlock.lane_sdfg(node, parent_state, parent_sdfg)
         shape_a, shape_b, shape_c = (sdfg.arrays[name].shape for name in ("_a", "_b", "_c"))
-        batch = [(f"__b{i}", extent) for i, extent in enumerate(shape_c[:-2])]
+        *batch_params, m, n, k = free_parameters(
+            [*(f"__b{i}" for i in range(len(shape_c) - 2)), "__m", "__n", "__k"], [*sdfg.arrays.values(), node]
+        )
+        batch = list(zip(batch_params, shape_c))
 
         def indices(shape, matrix: list[str]) -> list[str]:
             """Batch subscripts aligned to the RIGHT against the output's; an extent of 1 is read at 0."""
             offset = len(batch) - (len(shape) - 2)
             return ["0" if equal(d, 1) is True else batch[offset + j][0] for j, d in enumerate(shape[:-2])] + matrix
 
-        a = block.at(sdfg, "_a", *indices(shape_a, ["__k", "__m"] if node.transA else ["__m", "__k"]))
-        b = block.at(sdfg, "_b", *indices(shape_b, ["__n", "__k"] if node.transB else ["__k", "__n"]))
-        c = block.at(sdfg, "_c", *(var for var, extent in batch), "__m", "__n")
+        a = block.at(sdfg, "_a", *indices(shape_a, [k, m] if node.transA else [m, k]))
+        b = block.at(sdfg, "_b", *indices(shape_b, [n, k] if node.transB else [k, n]))
+        c = block.at(sdfg, "_c", *(var for var, extent in batch), m, n)
         result = "__alpha * __acc" if equal_valued(0, node.beta) else f"__alpha * __acc + __beta * {c}"
         values = {"alpha": node.alpha} if equal_valued(0, node.beta) else {"alpha": node.alpha, "beta": node.beta}
         dtype = sdfg.arrays["_c"].dtype
         code = block.coefficients(dtype, **values) + block.block_contraction_code(
-            batch + [("__m", shape_c[-2]), ("__n", shape_c[-1])],
-            [("__k", shape_a[-2] if node.transA else shape_a[-1])],
+            batch + [(m, shape_c[-2]), (n, shape_c[-1])],
+            [(k, shape_a[-2] if node.transA else shape_a[-1])],
             f"{a} * {b}",
             f"{c} = {result};",
             dtype.ctype,
@@ -829,7 +828,7 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
     @classmethod
     def unsupported(cls, node, state, sdfg):
         if gathered_operands(node):
-            nsdfg, _ = gathered_sdfg(node, state, sdfg, node.label + "_gathered")
+            nsdfg, _, _ = gathered_sdfg(node, state, sdfg, node.label + "_gathered")
             if not all(desc.storage == dtypes.StorageType.GPU_Global for desc in nsdfg.arrays.values()):
                 return "the gathered pointer arrays need every operand in GPU_Global"
             if not (equal_valued(0, node.beta) or equal_valued(1, node.beta)):
@@ -845,7 +844,7 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
     @classmethod
     def gathered_expansion(cls, node, state, sdfg):
         """One ``<T>gemmBatched`` over device pointer arrays that a GPU map fills from the batch indices."""
-        nsdfg, subscripts = gathered_sdfg(node, state, sdfg, node.label + "_gathered")
+        nsdfg, subscripts, (p, *_) = gathered_sdfg(node, state, sdfg, node.label + "_gathered")
         scalars = wired_scales(node, state, sdfg)
         add_scale_scalars(nsdfg, node, state, sdfg)
         device_mode = device_scales(scalars, alpha=node.alpha, beta=node.beta)
@@ -866,14 +865,14 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
             x, y, lda, ldb, ta, tb, rows, cols = y, x, ldb, lda, tb, ta, cols, rows
 
         fill = nsdfg.add_state(node.label + "_pointers")
-        entry, exit_node = fill.add_map(node.label + "_pointers", {"__p": f"0:{batch}"}, dtypes.ScheduleType.GPU_Device)
+        entry, exit_node = fill.add_map(node.label + "_pointers", {p: f"0:{batch}"}, dtypes.ScheduleType.GPU_Device)
         tasklet = fill.add_tasklet(node.label + "_pointers", {}, {}, "", language=dtypes.Language.CPP)
         code, writes = [], []
         # Inputs first: a tasklet the entry does not yet reach is outside the map scope
         for name in operands:
             desc = nsdfg.arrays[name]
             base = f"__base{name}"
-            at = {"__g": f"__at{name}", "__p": "__p"}.get(subscripts[name][0], "0")
+            at = {"__g": f"__at{name}", p: p}.get(subscripts[name][0], "0")
             code.append(f"*__out{name} = ({dtype.ctype} *){base} + ({at}) * ({symstr(desc.strides[0])});")
             whole = dace.Memlet.from_array(name, desc)
             if name == "_c":
@@ -888,13 +887,13 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
                 tasklet.add_in_connector(at)
                 index = BATCH_INDEX[name]
                 fill.add_memlet_path(
-                    fill.add_read(index), entry, tasklet, dst_conn=at, memlet=dace.Memlet(f"{index}[__p]")
+                    fill.add_read(index), entry, tasklet, dst_conn=at, memlet=dace.Memlet(f"{index}[{p}]")
                 )
             pointers, _ = nsdfg.add_array(
                 f"__ptr{name}", [batch], dtypes.pointer(dtype), dtypes.StorageType.GPU_Global, transient=True
             )
             tasklet.add_out_connector(f"__out{name}", dtypes.pointer(dtypes.pointer(dtype)))
-            writes.append((f"__out{name}", pointers, dace.Memlet(f"{pointers}[__p]")))
+            writes.append((f"__out{name}", pointers, dace.Memlet(f"{pointers}[{p}]")))
         for conn, data, memlet in writes:
             fill.add_memlet_path(tasklet, exit_node, fill.add_write(data), src_conn=conn, memlet=memlet)
         tasklet.code = properties.CodeBlock("\n".join(code), dtypes.Language.CPP)
