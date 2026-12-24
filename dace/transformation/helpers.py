@@ -1091,10 +1091,10 @@ def isolate_nested_sdfg(
         middle_nodes.add(oedge.dst)
 
     # Pre-state nodes: backward walk from inputs, plus same-data writers in separate subgraphs; exclude middle outputs.
-    data_writers: dict[str, set[nodes.AccessNode]] = {}
+    data_writers: dict[str, list[nodes.AccessNode]] = {}
     for n in state.nodes():
         if isinstance(n, nodes.AccessNode) and state.in_degree(n) != 0 and n not in middle_nodes:
-            data_writers.setdefault(n.data, set()).add(n)
+            data_writers.setdefault(n.data, []).append(n)
 
     # Forward successors of the nested SDFG stay in post; real output ordering overrides same-array name heuristics.
     forward_from_nsdfg: OrderedSet[nodes.Node] = OrderedSet()
