@@ -23,6 +23,8 @@ import numpy as np
 import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap, read_before_written
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.undefined_stores import DropUndefinedStores
 
 N, M, F = (dace.symbol(s) for s in "NMF")
 
@@ -57,6 +59,18 @@ def level_above_in_a_map_body(A: dace.float64[N, M, F], B: dace.float64[N, M, F]
 def level_above_from_the_first_level(A: dace.float64[N, M, F], B: dace.float64[N, M, F]):
     for b in range(N):
         prev = np.ndarray((F,), dtype=np.float64)
+        for k in range(M):
+            if k < M:
+                for l in range(F):
+                    B[b, k, l] = prev[l] + A[b, k, l]
+            for l in dace.map[0:F]:
+                prev[l] = A[b, k, l]
+
+
+@dace.program
+def level_above_created_outside(A: dace.float64[N, M, F], B: dace.float64[N, M, F]):
+    prev = np.zeros((F,), dtype=np.float64)
+    for b in range(N):
         for k in range(M):
             if k < M:
                 for l in range(F):
@@ -155,6 +169,14 @@ def transients(sdfg: dace.SDFG) -> set[str]:
     return {name for name, desc in sdfg.arrays.items() if desc.transient}
 
 
+def graph(program) -> dace.SDFG:
+    """The simplified SDFG of ``program``, whose scratch the proof itself has to show private: the store that says an array
+    created in the loop body starts undefined would settle that."""
+    sdfg = program.to_sdfg(simplify=True)
+    DropUndefinedStores().apply_pass(sdfg, {})
+    return sdfg
+
+
 def lifts(sdfg: dace.SDFG) -> bool:
     loop = block_loop(sdfg)
     xform = LoopToMap()
@@ -164,8 +186,8 @@ def lifts(sdfg: dace.SDFG) -> bool:
 
 def lift_and_compare(program, arrays: dict[str, np.ndarray], symbols: dict[str, int]) -> None:
     """Lift the block loop, run both SDFGs on copies of ``arrays``, and compare every array."""
-    sequential = program.to_sdfg(simplify=True)
-    lifted = program.to_sdfg(simplify=True)
+    sequential = graph(program)
+    lifted = graph(program)
     lifted.name = f"{lifted.name}_lifted"
     assert read_before_written(block_loop(lifted), transients(lifted)) == set()
     assert lifts(lifted)
@@ -197,9 +219,20 @@ def test_a_level_recurrence_read_in_a_map_body_stays_inside_the_block():
 
 
 def test_a_guard_true_on_the_first_iteration_reads_the_previous_block():
-    sdfg = level_above_from_the_first_level.to_sdfg(simplify=True)
+    sdfg = graph(level_above_from_the_first_level)
     assert "prev" in read_before_written(block_loop(sdfg), transients(sdfg))
     assert not lifts(sdfg)
+
+
+def test_scratch_created_ahead_of_the_blocks_is_carried_in_the_graph_users_get():
+    sdfg = level_above_created_outside.to_sdfg(simplify=True)
+    assert "prev" in read_before_written(block_loop(sdfg), transients(sdfg))
+    assert not lifts(sdfg)
+    a, b = np.random.default_rng(2).random((4, 5, 3)), np.zeros((4, 5, 3))
+    canonicalize(sdfg, validate=True, target="cpu")
+    sdfg(A=a, B=b, N=4, M=5, F=3)
+    rows = a.reshape(20, 3)
+    assert np.array_equal(b.reshape(20, 3), rows + np.vstack([np.zeros(3), rows[:-1]]))
 
 
 def guarded_arrays() -> dict[str, np.ndarray]:
@@ -216,7 +249,7 @@ def test_a_store_covers_a_read_a_map_body_guards_more_strongly():
 
 
 def test_a_read_under_a_weaker_guard_than_its_store_is_carried():
-    sdfg = read_under_a_weaker_guard.to_sdfg(simplify=True)
+    sdfg = graph(read_under_a_weaker_guard)
     assert "t" in read_before_written(block_loop(sdfg), transients(sdfg))
     assert not lifts(sdfg)
 
@@ -227,7 +260,7 @@ def test_an_in_place_map_body_that_writes_first_reads_nothing_from_outside():
 
 
 def test_an_in_place_map_body_that_reads_first_is_carried():
-    sdfg = updated_in_place.to_sdfg(simplify=True)
+    sdfg = graph(updated_in_place)
     assert "t" in read_before_written(block_loop(sdfg), transients(sdfg))
     assert not lifts(sdfg)
 

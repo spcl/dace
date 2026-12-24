@@ -28,12 +28,18 @@ from dace.libraries.blas.blas_helpers import (
     host_scale,
     on_device,
     packed_unit_extent,
+    stepped_strides,
     to_blastype,
     to_cublas_computetype,
     wired_scales,
 )
 from dace.libraries.blas.nodes.gemm import _cblas_coeff, _host_coeff, device_coeff
-from dace.libraries.blas.nodes.matmul import _get_batchmm_opts, _get_codegen_gemm_opts, _get_matmul_operands
+from dace.libraries.blas.nodes.matmul import (
+    _get_batchmm_opts,
+    _get_codegen_gemm_opts,
+    _get_matmul_operands,
+    batch_stride,
+)
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import free_parameters
 from dace.sdfg.symbol_repo import declare_parent_symbols
@@ -49,41 +55,27 @@ OPENBLAS_MAX_CONCURRENT_INLINE_WORK = 4096
 OPENBLAS_MAX_INLINE_DIM = 16
 
 
-def refuse_broadcast_batches(node, state, sdfg) -> None:
-    """Refuse a broadcast batch dimension for the fixed-stride BLAS lowerings.
+def unwalkable_batch(node, state, sdfg) -> str | None:
+    """Why no fixed stride per operand visits the matrices of ``node``, as every BLAS lowering does, or None.
 
-    ``cublas*StridedBatched`` and ``*gemm_batch`` advance each operand by one matrix per batch
-    element. A dimension of extent 1 on one side must instead be re-read for every element, which
-    no single stride expresses, so such a call would read past the end of the smaller operand.
-    The pure expansion handles it by indexing that dimension at 0.
-
-    Refused on the dimensions where broadcasting is what the pairing MEANS: one side provably 1,
-    or the two provably different. Two dimensions whose equality is merely unprovable -- distinct
-    symbols, ``a: [B, M, K] @ b: [L, K, N]`` -- are not a broadcast. numpy pairs those only when
-    they are equal at run time, the same thing the frontend assumed when it gave the result its
-    batch shape; refusing them sends every symbolically-batched matmul to a failed expansion.
-
-    :param node: The library node being expanded.
-    :param state: The state the node lives in.
-    :param sdfg: The SDFG the state belongs to.
-    :raise ValueError: If either operand carries a batch dimension that must broadcast.
+    A single matrix read by every batch element has stride 0, and an input slice is copied dense first
+    (``densify_matrix_operands``). Left are an input stretched in some batch dimensions only, and an output that is a
+    slice in several of them. Two extents whose equality is merely unprovable (``a: [B, M, K] @ b: [L, K, N]``) are no
+    broadcast: numpy pairs those only when they are equal at run time.
     """
-    (_, _, shape_a, _, _, _), (_, _, shape_b, _, _, _), _ = _get_matmul_operands(node, state, sdfg)
-    batch_a, batch_b = shape_a[:-2], shape_b[:-2]
-    if not batch_a or not batch_b:
-        return
-    offset = len(batch_a) - len(batch_b)
-    paired = zip(batch_a[offset:], batch_b) if offset >= 0 else zip(batch_a, batch_b[-offset:])
-    for d0, d1 in paired:
-        same = equal(d0, d1)
-        if same is True:
-            continue
-        if same is False or equal(d0, 1) is True or equal(d1, 1) is True:
-            raise ValueError(
-                f"{type(node).__name__} cannot broadcast batch dimensions {batch_a} against {batch_b}: "
-                'this expansion walks a fixed batch stride. Use the "pure" implementation, or '
-                "materialize both operands at the same batch shape."
-            )
+    lhs, rhs, out = _get_matmul_operands(node, state, sdfg)
+    batch = _get_batchmm_opts(*lhs[2:4], *rhs[2:4], *out[2:4])
+    if not batch:
+        return None
+    dims = batch["batch_dims"]
+    for shape in (lhs[2], rhs[2]):
+        # Of a dense copy, which has the strides of its extents
+        dense = dt.Array(dace.float64, shape).strides
+        if batch_stride(shape, dense, dims) is None:
+            return f"no single stride can broadcast batch dimensions {shape[:-2]} against {dims}"
+    if batch["sc"] is None:
+        return f"no single stride visits the output matrices of batch dimensions {dims}, strides {out[3][:-2]}"
+    return None
 
 
 def shares_out_batch(node, state, sdfg) -> bool:
@@ -105,9 +97,8 @@ def shares_out_batch(node, state, sdfg) -> bool:
 
     if libnode_is_sequential(node, state, sdfg) or not libnode_runs_multicore(node):
         return False
-    (_, _, shape_a, strides_a, _, _), (_, _, shape_b, strides_b, _, _), _ = _get_matmul_operands(node, state, sdfg)
-    cdesc = sdfg.arrays[data_out_edges(node, state)[0].data.data]
-    bopt = _get_batchmm_opts(shape_a, strides_a, shape_b, strides_b, cdesc.shape, cdesc.strides)
+    lhs, rhs, out = _get_matmul_operands(node, state, sdfg)
+    bopt = _get_batchmm_opts(*lhs[2:4], *rhs[2:4], *out[2:4])
     return bool(bopt) and not is_small_extent(bopt["b"], sdfg.facts())
 
 
@@ -189,7 +180,7 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
         ) = _get_matmul_operands(node, parent_state, parent_sdfg)
         outedge = data_out_edges(node, parent_state)[0]
         cdesc = parent_sdfg.arrays[outedge.data.data]
-        bopt = _get_batchmm_opts(shape_a, strides_a, shape_b, strides_b, cdesc.shape, cdesc.strides)
+        bopt = _get_batchmm_opts(shape_a, strides_a, shape_b, strides_b, *cdata[2:4])
 
         rows_a, cols_a = shape_a[-1:-3:-1] if node.transA else shape_a[-2:]
         rows_b, cols_b = shape_b[-1:-3:-1] if node.transB else shape_b[-2:]
@@ -508,7 +499,7 @@ def vendor_unsupported(node, state, sdfg, library: str, supported_types: tuple) 
     dtype = sdfg.arrays[data_out_edges(node, state)[0].data.data].dtype.base_type
     if dtype not in supported_types:
         return f"{library} has no batched gemm for {dtype}"
-    return None
+    return unwalkable_batch(node, state, sdfg)
 
 
 @dace.library.expansion
@@ -525,7 +516,6 @@ class ExpandBatchedMatMulMKL(ExpandTransformation):
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
         ExpandBatchedMatMulMKL.require_supported(node, state, sdfg)
-        refuse_broadcast_batches(node, state, sdfg)
         (_, adesc, ashape, astrides, _, _), (_, bdesc, bshape, bstrides, _, _), _ = _get_matmul_operands(
             node, state, sdfg
         )
@@ -641,7 +631,6 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
         ExpandBatchedMatMulOpenBLAS.require_supported(node, state, sdfg)
-        refuse_broadcast_batches(node, state, sdfg)
         (_, adesc, ashape, astrides, _, _), (_, bdesc, bshape, bstrides, _, _), cdata = _get_matmul_operands(
             node, state, sdfg
         )
@@ -681,6 +670,10 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
             raise ValueError("Unsupported type for BLAS dot product: " + str(dtype))
         opt = _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, cdesc.dtype.ctype, func)
         opt["decls"] = decls
+        # Re-read operands in case ``densify_matrix_operands`` replaced a strided input with a dense transient.
+        adata, bdata, cdata = _get_matmul_operands(node, state, sdfg)
+        ashape, astrides = adata[2], adata[3]
+        bshape, bstrides = bdata[2], bdata[3]
 
         # Adaptations for MKL/BLAS API
         opt["ta"] = "CblasNoTrans" if opt["ta"] == "N" else "CblasTrans"
@@ -759,7 +752,6 @@ class ExpandBatchedMatMulLIBXSMM(ExpandTransformation):
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
         ExpandBatchedMatMulLIBXSMM.require_supported(node, state, sdfg)
-        refuse_broadcast_batches(node, state, sdfg)
         (_, adesc, _, _, _, _), (_, bdesc, _, _, _, _), _ = _get_matmul_operands(node, state, sdfg)
         cdesc = sdfg.arrays[data_out_edges(node, state)[0].data.data]
         dtype = cdesc.dtype.base_type
@@ -835,7 +827,7 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
             cuda_ctype(dtype)
         except ValueError as ex:
             return str(ex)
-        return None
+        return unwalkable_batch(node, state, sdfg)
 
     @classmethod
     def gathered_expansion(cls, node, state, sdfg):
@@ -967,7 +959,6 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
         cls.require_supported(node, state, sdfg)
         if gathered_operands(node):
             return cls.gathered_expansion(node, state, sdfg)
-        refuse_broadcast_batches(node, state, sdfg)
 
         # Find inputs and output
         adesc, bdesc, cdesc = None, None, None
@@ -1095,6 +1086,16 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
 
         # If buffers are not on the GPU, copy them
         if wrapped:
+            # Each nested array is the box its connector's memlet names, in the strides of the array it is in now
+            # (``densify_matrix_operands`` may have rewired an input): the connector points at the box's first element
+            edges = {e.dst_conn: e for e in state.in_edges(node) if e.dst_conn in ("_a", "_b")}
+            edges["_c"] = data_out_edges(node, state)[0]
+            boxes = {}
+            for name, edge in edges.items():
+                desc = sdfg.arrays[edge.data.data]
+                boxes[name] = desc.as_array() if isinstance(desc, dt.View) else dc(desc)
+                boxes[name].set_shape(edge.data.subset.size(), strides=stepped_strides(desc, edge.data.subset))
+            adesc, bdesc, cdesc = (boxes[name] for name in ("_a", "_b", "_c"))
             nsdfg = dace.SDFG("nested_batched_matmul")
             declare_parent_symbols(
                 nsdfg,
@@ -1124,10 +1125,7 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
             )
 
             for name, desc in [("_a", adesc), ("_b", bdesc), ("_c", cdesc)]:
-                if isinstance(desc, dt.View):
-                    dcopy = desc.as_array()
-                else:
-                    dcopy = dc(desc)
+                dcopy = dc(desc)
                 dcopy.transient = False
                 dcopy.lifetime = dtypes.AllocationLifetime.Scope
                 dcopy_gpu = dc(dcopy)
@@ -1314,7 +1312,7 @@ class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
         # dimension of extent 1 stretches. Only a genuine mismatch is rejected here -- whether a
         # given expansion can express a broadcast is the expansion's business, not the node's
         # (the pure lowering indexes a broadcast dimension at 0; the BLAS ones walk a fixed batch
-        # stride and refuse, see ``refuse_broadcast_batches``).
+        # stride, see ``unwalkable_batch``).
         batch0, batch1 = size0[:-2], size1[:-2]
         if gathered:
             # The index, not the pool, sets the batch: a gathered operand is a pool of matrices

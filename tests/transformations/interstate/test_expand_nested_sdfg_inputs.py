@@ -1,3 +1,5 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for :class:`ExpandNestedSDFGInputs`."""
 
 import copy
@@ -587,7 +589,7 @@ def _nest_then_expand(sdfg):
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
     from dace.transformation.passes.vectorization.nest_innermost_map_body import NestInnermostMapBodyIntoNSDFG
 
-    canonicalize(sdfg, validate=True, peel_limit=4, unroll_limit=4)
+    canonicalize(sdfg, validate=True)
     NestInnermostMapBodyIntoNSDFG(nest_provably_divisible=True).apply_pass(sdfg, {})
     PatternMatchAndApplyRepeated([ExpandNestedSDFGInputs()]).apply_pass(sdfg, {})
     sdfg.validate()

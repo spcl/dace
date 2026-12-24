@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``OffloadToAccelerator`` over the whole corpus: polybench, tsvc and tsvc_2_5.
 
 ``tests/passes/offload_to_accelerator_test.py`` and ``offload_taskloop_test.py`` pin the pass's rules
@@ -18,6 +19,7 @@ Two levels, because they cost three orders of magnitude apart:
 import pytest
 
 import dace
+from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import (
     finalize_for_target,
@@ -75,12 +77,16 @@ def test_the_offloaded_kernel_validates_and_emits(kind: str, name: str):
     assert sdfg.generate_code(), f"{kind}/{name} offloaded to nothing"
 
 
-def test_doitgen_runs_its_products_inside_a_kernel():
-    """Every BLAS node has an in-kernel block lowering, so doitgen's map around one product per ``r`` is a kernel."""
+def test_doitgen_launches_its_products_from_the_host():
+    """One product writes ``NQ x NP`` elements, more than the map around it has iterations: a device-wide library call
+    per ``r`` from a host loop, and no kernel in which one thread block runs the whole product."""
     sdfg = offloaded_sdfg(suite.make("poly", "doitgen"))
-    libraries = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.LibraryNode)]
-    assert offloaded(sdfg) and not host_calls_only(sdfg)
-    assert libraries and not {n.implementation for n in libraries} & {"cuBLAS", "hipBLAS", "rocBLAS", "OpenBLAS"}
+    calls = [(node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.LibraryNode)]
+    assert calls and {node.implementation for node, state in calls} <= {"cuBLAS", "hipBLAS", "rocBLAS"}
+    for node, state in calls:
+        scopes = get_parent_map_and_loop_scopes(state.sdfg, node, state)
+        maps = [scope.map for scope in scopes if isinstance(scope, dace.nodes.MapEntry)]
+        assert maps and not any(m.schedule in dace.dtypes.GPU_SCHEDULES for m in maps)
 
 
 @pytest.mark.gpu

@@ -1,9 +1,14 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+import copy
+from unittest import mock
+
 import numpy as np
 import pytest
 
 import dace
 from dace.transformation.dataflow import MapExpansion
+from dace.transformation.passes.canonicalize.pipeline import ExpandLoweredMaps
 
 
 def test_expand_with_inputs():
@@ -284,7 +289,28 @@ def test_a_split_leaving_no_dimension_on_one_side_is_refused(split_at):
     assert [n.map.params for n in state.nodes() if isinstance(n, dace.nodes.MapEntry)] == [["i", "j", "k"]]
 
 
+def test_the_maps_the_lowering_expands_share_one_record_of_the_facts():
+    sdfg = dace.SDFG("many_maps")
+    size = dace.symbol("N", dace.int64)
+    state = sdfg.add_state()
+    for k in range(6):
+        sdfg.add_array(f"a{k}", (size, size), dace.float64)
+        state.add_mapped_tasklet(
+            f"m{k}", {"i": "0:N", "j": "0:N"}, {}, "o = 1.0", {"o": dace.Memlet(f"a{k}[i, j]")}, external_edges=True
+        )
+    reference = copy.deepcopy(sdfg)
+    for entry in [node for node in reference.start_block.nodes() if isinstance(node, dace.nodes.MapEntry)]:
+        MapExpansion.apply_to(reference, map_entry=entry)
+    with mock.patch.object(dace.SDFG, "facts", autospec=True, side_effect=dace.SDFG.facts) as derived:
+        assert ExpandLoweredMaps().apply_pass(sdfg, {}) == 6
+    assert derived.call_count == 1
+    sdfg.validate()
+    edges = [[(str(e.src), str(e.dst), str(e.data)) for e in g.start_block.edges()] for g in (sdfg, reference)]
+    assert edges[0] == edges[1]
+
+
 if __name__ == "__main__":
+    test_the_maps_the_lowering_expands_share_one_record_of_the_facts()
     test_expand_with_inputs()
     test_expand_without_inputs()
     test_expand_without_dynamic_inputs()

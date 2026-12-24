@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Simplification pass that removes ``ConditionalBlock`` nodes whose condition is provably constant."""
 
 import ast
@@ -483,7 +484,7 @@ class LiftTrivialIf(ppl.Pass):
                 # cartesian product a conditional-fusion emits for identical
                 # guards back to the minimal chain. A chain with an else stops at
                 # if-else, which the cases below handle; one without an else (an
-                # ``if/elif`` MergeGuards flattened) stops at one arm.
+                # ``if/elif`` ``NormalizeGuards`` flattened) stops at one arm.
                 floor = 2 if any(cnd is None for cnd, _ in cfb.branches) else 1
                 if len(cfb.branches) > floor:
                     for cnd, cfg in list(cfb.branches):

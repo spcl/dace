@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Privatize a loop-local transient buffer by expanding it with an extra dimension.
 
 A transient array that is reused as a scratch buffer inside a loop -- fully (re)written
@@ -35,15 +36,15 @@ from typing import Any
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.state import LoopRegion, SDFGState, is_written
+from dace.sdfg.state import LoopRegion, SDFGState, is_read, is_written
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
 from dace.transformation.passes.scalar_fission import (
     AccessIndex,
+    DefiniteWrites,
     MustDefinition,
     RegionShapes,
-    SubsetAccesses,
     has_wcr_write,
 )
 
@@ -102,16 +103,7 @@ def iteration_private_buffers(sdfg: SDFG, loop: LoopRegion, only: set[str]) -> t
         and sdfg.arrays[name].transient
         and sdfg.arrays[name].lifetime in _REINDEXABLE_LIFETIMES
     }
-    # A nested SDFG's connector must see a descriptor equal to its own: ``x[i]`` of an expanded ``x`` would need a view
-    nested_operands = {
-        e.data.data
-        for state in loop.states()
-        for node in state.nodes()
-        if isinstance(node, nodes.NestedSDFG)
-        for e in state.all_edges(node)
-        if e.data is not None and e.data.data is not None
-    }
-    buffers = expander._privatizable_buffers(sdfg, loop, scalars=scalars, names=only - nested_operands)
+    buffers = expander._privatizable_buffers(sdfg, loop, scalars=scalars, names=only)
     return (buffers, ix[0]) if buffers else None
 
 
@@ -340,6 +332,8 @@ class BufferExpansion(ppl.Pass):
             loop_states = set(loop.states())
         candidates: list[str] = []
         library_operands: set[str] | None = None
+        nested_operands: set[str] | None = None
+        varying = loop_analysis.assigned_symbols(loop)
         shapes = RegionShapes()
         # Nothing changes while the buffers are judged, so every cover test shares the facts of the SDFG.
         with memoize_facts(sdfg):
@@ -361,6 +355,9 @@ class BufferExpansion(ppl.Pass):
                     continue
                 if len(desc.shape) < 1:
                     continue
+                # One slot per iteration needs slots of one size (stockham_fft's ``tmp[R, R**i]``)
+                if loop_analysis.sized_by(desc, varying):
+                    continue
                 if not index.confined_to(name, loop_states):
                     continue
                 # Do not expand a buffer that feeds (or is produced by) a library node. It
@@ -374,6 +371,19 @@ class BufferExpansion(ppl.Pass):
                 if library_operands is None:
                     library_operands = self._library_node_operands(loop_states)
                 if name in library_operands:
+                    continue
+                # A nested SDFG's connector must see a descriptor equal to its own: ``x[i]`` of an expanded ``x``
+                # would need a view
+                if nested_operands is None:
+                    nested_operands = {
+                        e.data.data
+                        for state in loop_states
+                        for node in state.nodes()
+                        if isinstance(node, nodes.NestedSDFG)
+                        for e in state.all_edges(node)
+                        if e.data is not None and e.data.data is not None
+                    }
+                if name in nested_operands:
                     continue
                 if self.defined_before_read(loop, name, index, loop_states, shapes):
                     candidates.append(name)
@@ -418,7 +428,7 @@ class BufferExpansion(ppl.Pass):
         :param shapes: The region structure the queries of one unchanged graph share.
         """
         index = index or AccessIndex(loop.sdfg)
-        accesses = SubsetAccesses(name, loop.sdfg.facts())
+        accesses = DefiniteWrites(name, loop.sdfg.facts())
         saw_read = saw_write = False
         if loop_states is None:
             loop_states = loop.states()
@@ -431,7 +441,7 @@ class BufferExpansion(ppl.Pass):
                 if has_wcr_write(state, node):
                     return False  # reduction edge -> genuine accumulation, not a scratch buffer
                 saw_write = saw_write or bool(accesses.writes(state, node))
-                saw_read = saw_read or state.out_degree(node) > 0
+                saw_read = saw_read or is_read(state, node)
         if not (saw_read and saw_write):
             return False  # a reused buffer is both written and read inside the loop
         return not MustDefinition(accesses, index, shapes).exposed(loop)

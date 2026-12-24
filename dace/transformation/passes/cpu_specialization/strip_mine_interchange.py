@@ -1310,8 +1310,8 @@ def same_extent(left: Any, right: Any) -> bool:
     return str(left) == str(right) or symbolic.equal(left, right) is True
 
 
-def tile_size(cut: Cut) -> Any:
-    """How many positions of the cut axis one tile owns.
+def tile_size(cut: Cut, team: Any = THREADS_SYMBOL, one_per_thread: bool = False) -> Any:
+    """How many positions of the cut axis one tile owns, when the axis has ``team`` threads to give work to.
 
     An axis moved outside the carry whole takes one position per tile: the innermost axis inside is the
     vector, and many tiles per thread balance the load. An innermost axis is strip-mined: the tile is the
@@ -1324,6 +1324,8 @@ def tile_size(cut: Cut) -> Any:
     237 ms on 24); the cache tile alone leaves threads idle -- 768 columns are three tiles of 256 for twelve
     threads on ``s231``, twice as slow -- or a round half full: 4096 columns are sixteen for twelve. An axis with
     fewer than ``MIN_TILE`` positions per thread takes ``ceil(size / P)`` instead, so every thread gets a tile.
+
+    :param one_per_thread: leave the cache out (``r = 1``), for a body that gains nothing from a tile that fits it.
     """
     if not cut.innermost:
         return 1
@@ -1331,13 +1333,13 @@ def tile_size(cut: Cut) -> Any:
     tile = MIN_TILE
     while tile * 2 <= min(positions, MAX_TILE):
         tile *= 2
-    rounds = symbolic.int_ceil(cut.size, THREADS_SYMBOL * tile)
+    rounds = 1 if one_per_thread else symbolic.int_ceil(cut.size, team * tile)
     # A tile of ``MIN_TILE * ceil(size / (P * r * MIN_TILE))`` positions: one ceiling, as
     # ceil(ceil(size / (P * r)) / MIN_TILE) is ceil(size / (P * r * MIN_TILE)) for positive divisors. Where a thread's
     # share is below ``MIN_TILE`` positions the vector is that share instead (rounding it up left 4 tiles of 16 for
     # 53 levels, four threads of 24 busy), and the tile is the share itself.
-    vector = symbolic.sympy.Min(MIN_TILE, symbolic.int_ceil(cut.size, THREADS_SYMBOL * rounds))
-    return vector * symbolic.int_ceil(cut.size, THREADS_SYMBOL * rounds * vector)
+    vector = symbolic.sympy.Min(MIN_TILE, symbolic.int_ceil(cut.size, team * rounds))
+    return vector * symbolic.int_ceil(cut.size, team * rounds * vector)
 
 
 def cut_into_tiles(statement: Statement, tile: Any, size: Any) -> None:
@@ -1441,6 +1443,7 @@ class StripMineInterchange(HoistParallelRegion):
         size = tile_size(cut)
         # Asked before the narrowing, over the cut parameter's whole range
         owned = injectively_owned_folds(cut)
+        tile_owned = owned | column_owned_folds(cut)
         for statement in cut.statements:
             # Narrowed BEFORE outlining, while the maps are still reachable from here: the outlining
             # moves these states into a nested SDFG and the node handles would go stale.
@@ -1492,8 +1495,9 @@ class StripMineInterchange(HoistParallelRegion):
         for edge in [*required(state).in_edges(team_exit), *required(state).out_edges(team_exit)]:
             if edge.data.data in cut.folds:
                 edge.data.wcr = cut.folds[edge.data.data]
-                # No two tiles store one element of an injective scatter: no private copies, no atomics
-                edge.data.wcr_nonatomic = edge.data.data in owned
+            # No two tiles store one element: no private copies, no atomics
+            if edge.data.wcr is not None:
+                edge.data.wcr_nonatomic = edge.data.data in tile_owned
         # The narrowed maps sit inside the nested SDFG the outlining made, so the tile parameter
         # has to be handed across that boundary like any other symbol.
         for node in required(state).scope_subgraph(team).nodes():
@@ -1558,6 +1562,28 @@ def injectively_owned_folds(cut: Cut) -> set[str]:
                 owns = owns and (decided or target.param in injective_scatter_params(state, target.owner, edge))
                 found.setdefault(str(name), []).append(owns)
     return {name for name, owns in found.items() if name in cut.folds and owns == [True]}
+
+
+def column_owned_folds(cut: Cut) -> set[str]:
+    """The containers of ``cut`` every fold of which names its target's cut parameter: :func:`tile_local` holds all
+    accesses of such a fold to one position of that axis, so each element is one tile's."""
+    owned: set[str] = set()
+    shared: set[str] = set()
+    for statement in cut.statements:
+        for target in statement.targets:
+            state = target_state(statement, target)
+            for edge in state.scope_subgraph(target.owner).edges():
+                if edge.data.wcr is None or isinstance(edge.src, (nodes.MapEntry, nodes.MapExit)):
+                    continue
+                name = state.memlet_path(edge)[-1].dst.data
+                if target.nested is not None:
+                    outer = [e.data.data for e in statement.state.out_edges(target.nested) if e.src_conn == name]
+                    if not outer:
+                        continue
+                    name = outer[0]
+                subset = edge.data.get_dst_subset(edge, state)
+                (owned if owned_by_iteration(subset, [target.param]) else shared).add(name)
+    return owned - shared
 
 
 def mark_stores_nonatomic(sdfg: SDFG, names: set[str], states: list[SDFGState]) -> None:

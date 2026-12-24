@@ -1,18 +1,27 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains classes that implement the trivial-map-elimination transformation."""
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING, Optional
 
 import dace
+from dace import graphlib as nx
 from dace.memlet import Memlet
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation
 
+if TYPE_CHECKING:
+    from dace.transformation.interstate.multistate_inline import OuterNames
 
-def inline_freed_nested_sdfgs(sdfg: SDFG, freed: Iterable[nodes.NestedSDFG]) -> int:
-    """Inline freed nested SDFGs (single-state via InlineSDFG, else multistate where legal); returns count."""
+
+def inline_freed_nested_sdfgs(
+    sdfg: SDFG, freed: Iterable[nodes.NestedSDFG], names: Optional["OuterNames"] = None
+) -> int:
+    """Inline freed nested SDFGs (single-state via InlineSDFG, else multistate where legal); returns count. ``names``
+    are those of ``sdfg``, for a caller that keeps them."""
     from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG
 
     inlined = 0
@@ -23,11 +32,22 @@ def inline_freed_nested_sdfgs(sdfg: SDFG, freed: Iterable[nodes.NestedSDFG]) -> 
             state = next((st for st in sdfg.states() if node in st.nodes()), None)
         if state is None or state.entry_node(node) is not None:
             continue
-        for inline in (InlineSDFG, InlineMultistateSDFG):
-            if inline.can_be_applied_to(state.sdfg, nested_sdfg=node):
-                inline.apply_to(state.sdfg, verify=False, nested_sdfg=node)
-                inlined += 1
-                break
+        for inline in (InlineSDFG(), InlineMultistateSDFG()):
+            match = {type(inline).nested_sdfg: state.node_id(node)}
+            inline.setup_match(state.sdfg, state.parent_graph.cfg_id, state.block_id, match, 0)
+            if not inline.can_be_applied(state, 0, state.sdfg):
+                continue
+            if isinstance(inline, InlineMultistateSDFG):
+                inline.names = names
+                inline.apply_pattern()
+            else:
+                if names is not None:
+                    names.discard(state)
+                inline.apply_pattern()
+                if names is not None:
+                    names.add(state)
+            inlined += 1
+            break
     return inlined
 
 
@@ -42,6 +62,7 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
 
     There are some special cases:
     - GPU maps are ignored as they are syntactically needed.
+    - A ``CPU_Persistent`` map is a thread team, whatever it iterates: each thread runs its body once.
     - If all map ranges are trivial and the map has dynamic map ranges,
         the map is not removed, and one map parameter is retained.
     """
@@ -59,7 +80,7 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         map_entry = self.map_entry
 
-        if map_entry.map.schedule in dace.dtypes.GPU_SCHEDULES:
+        if map_entry.map.schedule in (*dace.dtypes.GPU_SCHEDULES, dace.dtypes.ScheduleType.CPU_Persistent):
             return False
         if not any(r[0] == r[1] for r in map_entry.map.range):
             return False
@@ -68,7 +89,31 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
         ):
             # There is only one map parameter and there are dynamic map ranges, this can not be resolved.
             return False
+        if all(r[0] == r[1] for r in map_entry.map.range) and self.written_order_closes_a_cycle(graph, map_entry):
+            return False
         return True
+
+    def written_order_closes_a_cycle(self, graph, map_entry) -> bool:
+        """Whether the orders :meth:`written_pairs` adds cannot all hold: each fits alone, two can contradict."""
+        pairs = self.written_pairs(graph, graph.exit_node(map_entry))
+        if not pairs:
+            return False
+        order = nx.DiGraph([(e.src, e.dst) for e in graph.edges()])
+        order.add_edges_from(pairs)
+        return not nx.is_directed_acyclic_graph(order)
+
+    @staticmethod
+    def written_pairs(graph, map_exit):
+        """``(written, waiting)``: what waited for the exit waits for each outer access node the exit wrote, unless the
+        graph already puts it before that node. The write happens behind the node that produced the value, so waiting
+        for the producer is not enough."""
+        outs = graph.out_edges(map_exit)
+        written = [e.dst for e in outs if not e.data.is_empty() and isinstance(e.dst, nodes.AccessNode)]
+        pairs = []
+        for waiting in (e.dst for e in outs if e.data.is_empty()):
+            later = closure(graph, [waiting], True)
+            pairs += [(dst, waiting) for dst in written if dst not in later]
+        return pairs
 
     def apply(self, graph, sdfg):
         map_entry = self.map_entry
@@ -172,6 +217,7 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
         for e in graph.in_edges(map_exit):
             if e.data.is_empty() and e.src is not map_entry:
                 pairs += [(e.src, succ) for succ in succs]
+        pairs += TrivialMapElimination.written_pairs(graph, map_exit)
         return [
             (src, dst) for src, dst in pairs if src not in (map_entry, map_exit) and dst not in (map_entry, map_exit)
         ]

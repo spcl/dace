@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``DistributeLoops`` may separate two statements that share an array, by ORDERING the loops.
 
 The sibling split (``rmw_confined`` + ``_split``) puts every clone in one state, so it may only
@@ -166,7 +167,7 @@ def test_contradictory_directions_are_refused():
 def test_canonicalize_parallelizes_the_split_pair(program, maps, scans):
     """End to end: the fused loop has no Map at all, and after the split neither half is a loop."""
     sdfg = program.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     sdfg.validate()
 
     assert not _loops(sdfg), "no sequential loop may survive"
@@ -188,7 +189,7 @@ def test_carried_scalar_keeps_the_running_sum():
     n = 64
     a = np.random.default_rng(7).random(n)
     sdfg = carried_scalar.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     sdfg.validate()
     got = np.zeros(n)
     sdfg(a=a.copy(), b=got, N=n)

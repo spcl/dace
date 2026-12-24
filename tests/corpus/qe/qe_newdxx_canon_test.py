@@ -34,11 +34,12 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 pytestmark = [pytest.mark.long, pytest.mark.llvm22]
 
-#: Maps after canonicalization: three of them fill ``auxvc``, one per ``flag`` case, of which the frontend's constant
-#: folding of ``flag == 'c'`` leaves two unreachable.
-MAP_COUNT = 12
-#: Loops the rendering's header lists as parallel, the two unreachable ``auxvc`` maps among them.
-PARALLEL_LOOPS = 13
+#: Maps after canonicalization. The frontend folds ``flag == 'c'``, so ``add_complex``, ``add_real`` and
+#: ``add_imaginary`` each hold one literal, and of the three ``flag`` cases that fill ``auxvc`` only the complex one
+#: is left.
+MAP_COUNT = 10
+#: Loops the rendering's header lists as parallel.
+PARALLEL_LOOPS = 11
 #: Library nodes left: the complex ``DOT_PRODUCT`` stays a BLAS dot; the 3-element ``SUM`` of ``eigqts`` is a loop.
 LIBRARY_NODES = {"Dot": 1}
 #: Symbols the Fortran recomputes in every iteration of the block loop, from symbols alone.

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Domain-matched thread-block size selection for GPU device maps.
 
 A ``GPU_Device`` map with no explicit ``gpu_block_size`` and no inner
@@ -13,17 +14,19 @@ This pass picks a thread-block **shaped like the iteration domain**: the nicest 
 line of a fixed thread count that the domain can fill. ``threadIdx.x`` maps to the last
 (contiguous) map dimension -- codegen reverses the map range into grid order -- so
 ``gpu_block_size`` is stored in CUDA ``(x, y, z)`` order, i.e. reversed map-parameter order.
+:class:`~dace.transformation.passes.gpu_specialization.order_kernel_axes.OrderKernelAxes` runs before and puts the
+axes of the smallest strides last, the contiguous one on ``x``.
 
     * 1-D domain              -> a line of 256          (``[256, 1, 1]``)
     * 2-D domain              -> a rectangle of 256     (``N x N`` -> ``[32, 8, 1]`` on AMD, ``[16, 16, 1]`` on NVIDIA)
     * 3-D domain              -> a box of 512           (``N x N x N`` -> ``[32, 4, 4]`` on AMD, ``[16, 8, 4]`` on NVIDIA)
     * a constant unit-stride axis from the coalesced floor to :data:`WHOLE_AXIS_LANES` -> that axis whole, padded with
       the other axes only up to one wavefront (``nblocks x 64`` -> ``[64, 1, 1]`` on AMD)
+    * more than three axes    -> the box of the last three, the other axes in the grid
 
 The coalesced axis -- the one indexing the most accesses at unit stride, ``x`` on a tie -- starts
 at half a warp (:func:`coalesced_lane_floor`: 16 on NVIDIA, 32 on a CDNA wavefront), so a warp's
 load covers at most two contiguous runs; a square or cube would split it into 8-element pieces.
-``compiler.cuda.block_min_lanes`` raises the floor, never lowers it.
 
 The block is grown one doubling at a time, always on the axis with the most domain left to cover
 (``extent / block``), so a skewed domain gets a matching rectangle (``8 x 1024`` ->
@@ -167,15 +170,16 @@ def unit_stride_counts(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) 
 
 def pick_gpu_block_size(
     gpu_map: nodes.Map, unit_stride: list[int] | None = None, min_lanes: int | None = None
-) -> list[int] | None:
+) -> list[int]:
     """Domain-matched ``gpu_block_size`` for a ``GPU_Device`` ``map``, in CUDA ``(x, y, z)`` order
     (:func:`domain_matched_block` of its reversed range sizes, so the last, contiguous map dimension is
-    ``threadIdx.x``). ``None`` past three dimensions, which keeps the configured default."""
-    if len(gpu_map.params) > 3:
-        return None
+    ``threadIdx.x``). Past three dimensions, the block covers the three innermost map dimensions -- the ones
+    ``AddThreadBlockMap`` maps to ``(x, y, z)`` -- while the outer dimensions stay in the grid."""
     # ``gpu_block_size`` is read in CUDA (x, y, z) order, which is reversed map order: codegen builds
     # ``grid_size = map.range.size()[::-1]`` and zips it with the block.
-    return domain_matched_block(gpu_map.range.size()[::-1], unit_stride, min_lanes)
+    extents = gpu_map.range.size()[::-1][:3]
+    counts = unit_stride[:3] if unit_stride is not None else None
+    return domain_matched_block(extents, counts, min_lanes)
 
 
 def is_block_reduce(node) -> bool:
@@ -242,6 +246,17 @@ def scope_owns_capacities(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
     )
 
 
+def row_block(state: SDFGState, map_entry: nodes.MapEntry) -> list[int] | None:
+    """The one-row block of a map whose block follows from its body rather than from its domain: a tree reduction's, or
+    that of a map whose threads own arrays on their stack. ``None`` for a map with a domain-matched block."""
+    # The block-reduce folds along the flattened block, so more threads = more reduction per block.
+    if map_is_tree_reduction(state, map_entry):
+        return list(TREE_REDUCTION_BLOCK_SIZE)
+    if scope_owns_capacities(state, map_entry):
+        return list(STACK_OWNING_BLOCK_SIZE)
+    return None
+
+
 def owns_the_thread_block(node) -> bool:
     """True iff ``node`` is a map that gives its enclosing kernel a thread-block level of its own.
 
@@ -279,9 +294,10 @@ class SelectGPUDeviceBlockSize(ppl.Pass):
         # New/rescheduled scopes may introduce device maps that still need a block size.
         return bool(modified & ppl.Modifies.Scopes)
 
-    def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> dict[str, list[int]] | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, list[int]] | None:
         """Set ``gpu_block_size`` on eligible device maps. Returns ``{map label: block size}``
         for the maps it assigned, or ``None`` if it assigned none."""
+        del pipeline_results
         assigned: dict[str, list[int]] = {}
         for node, state in sdfg.all_nodes_recursive():
             if not isinstance(node, nodes.MapEntry):
@@ -293,17 +309,9 @@ class SelectGPUDeviceBlockSize(ppl.Pass):
                 continue
             if scope_contains_threadblock_map(state, node):
                 continue
-            # A tree-reduction map wants a deep block regardless of its domain rank -- the
-            # block-reduce folds along the flattened block, so more threads = more reduction
-            # per block. A plain map falls back to the domain-matched shape.
-            if map_is_tree_reduction(state, node):
-                block_size = list(TREE_REDUCTION_BLOCK_SIZE)
-            elif scope_owns_capacities(state, node):
-                block_size = list(STACK_OWNING_BLOCK_SIZE)
-            else:
+            block_size = row_block(state, node)
+            if block_size is None:
                 block_size = pick_gpu_block_size(gpu_map, unit_stride_counts(state.sdfg, state, node))
-                if block_size is None:
-                    continue
             gpu_map.gpu_block_size = block_size
             assigned[gpu_map.label] = block_size
         return assigned or None

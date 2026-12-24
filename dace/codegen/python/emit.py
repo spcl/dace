@@ -580,7 +580,7 @@ class Emitter:
         grid = [tiles(begin, end, step) for begin, end, step in reversed(entry.map.range)]
         if len(grid) > dialect.max_grid_axes:
             grid[dialect.max_grid_axes - 1 :] = [" * ".join(f"({size})" for size in grid[dialect.max_grid_axes - 1 :])]
-        self.kernels.append(dialect.define(name, kernel, arrays, symbols, grid))
+        self.kernels.append(dialect.define(name, kernel, arrays, symbols))
         # An empty map launches nothing; cuTile refuses a grid of zero programs
         with self.block(f"if {' and '.join(f'{size} > 0' for size in grid)}:"):
             values = [f"{s}[0]" if s in kernel.values else s for s in symbols]

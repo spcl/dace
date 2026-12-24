@@ -7,7 +7,7 @@ or private copies (Quantum ESPRESSO ``addusxx_g``, ``rhoc[nl[ig]] += aux[na, ig]
 import numpy as np
 
 import dace
-from dace import symbolic
+from dace import PremiseKind as P
 from dace.codegen.cpf import render
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
@@ -19,7 +19,7 @@ NAT = dace.symbol("NAT", dtype=dace.int64, positive=True)
 NTYP = dace.symbol("NTYP", dtype=dace.int64, positive=True)
 NH = dace.symbol("NH", dtype=dace.int64, positive=True)
 
-FACTS = {"nl": [symbolic.Premise(symbolic.PremiseKind.DISTINCT)]}
+FACTS = {"nl": [P.INJECTIVE]}
 
 
 def g_outer(rhoc: dace.float64[NNR], aux: dace.float64[NAT, NGMS], nl: dace.int64[NGMS]):
@@ -94,7 +94,7 @@ def species_flagged(
 
 def lowered(function, name: str) -> tuple[dace.SDFG, str]:
     """The CPU CPF of ``function`` with ``nl`` injective."""
-    sdfg = dace.program(facts=FACTS)(function).to_sdfg(simplify=True)
+    sdfg = dace.program(premises=FACTS)(function).to_sdfg(simplify=True)
     sdfg.name = name
     canonicalize(sdfg, validate=True, validate_all=False, target="cpu")
     finalize_for_target(sdfg, "cpu", validate=True)

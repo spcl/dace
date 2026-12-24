@@ -3,15 +3,14 @@
 """SDFG canonicalization pipeline."""
 
 import contextlib
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, data, nodes, properties, symbolic
+from dace import SDFG, nodes, properties, symbolic
 from dace.libraries.fft.hermitian import MarkHermitianInputs
-from dace.sdfg.state import ControlFlowRegion
-from dace.sdfg.utils import specialize_scalars, specialize_symbols
+from dace.sdfg.state import ControlFlowRegion, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_collapse import MapCollapse
@@ -28,7 +27,7 @@ from dace.transformation.passes.analysis.float_to_discrete import FloatToDiscret
 from dace.transformation.passes.analysis.infer_premises import InferPremises
 from dace.transformation.passes.array_elimination import ArrayElimination
 from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
-    AssignmentAndCopyKernelToMemsetAndMemcpy,
+    LiftFillAndCopyMaps,
 )
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
@@ -63,10 +62,7 @@ from dace.transformation.passes.canonicalize.normalization.normalize_map_body im
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import RevertNonReductionWCR
 from dace.transformation.passes.canonicalize.one_element_copies_to_tasklets import OneElementCopiesToTasklets
-from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import (
-    AssumeSymbolConstraints,
-    declare_nonnegative_symbols,
-)
+from dace.transformation.passes.canonicalize.premises.declare_map_premises import DeclareMapPremises
 from dace.transformation.passes.canonicalize.prune_and_inline_nested_sdfgs import PruneAndInlineNestedSDFGs
 from dace.transformation.passes.canonicalize.reduce_absorbs_init import ReduceAbsorbsInit
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import RedundantOrderingEdgeElimination
@@ -111,7 +107,6 @@ from dace.transformation.passes.parallelization_prep import (
     DEFAULT_PEEL_LIMIT,
     LoopPeelingPass,
     ModuloBandSplit,
-    ShortLoopUnroll,
 )
 from dace.transformation.passes.pattern_matching import (
     PatternApplyOnceEverywhere,
@@ -130,6 +125,7 @@ from dace.transformation.passes.simplification.prune_empty_conditional_branches 
 from dace.transformation.passes.simplify import SimplifyPass
 from dace.transformation.passes.symbol_propagation import SymbolPropagation
 from dace.transformation.passes.symbol_ssa import SymbolSSA
+from dace.transformation.passes.undefined_stores import DropUndefinedStores
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 from dace.transformation.passes.vectorization.tasklet_preprocessing_passes import RewriteModuloToPyMod
 
@@ -230,6 +226,29 @@ class DeadStateEliminationEverywhere(ppl.Pass):
 
 @properties.make_properties
 @transformation.explicit_cf_compatible
+class LowerMaps(PatternApplyOnceEverywhere):
+    """Turns every map whose parallelism can be proven again on a loop into that loop."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def __init__(self) -> None:
+        lower = MapToForLoop()
+        lower.keep_external_proofs = True
+        super().__init__([lower], state_local=True)
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, list[Any]] | None:
+        # Nothing but the lowering changes the SDFG during the sweep, so it may keep the names it collected
+        [lower] = self.transformations
+        lower.keep_names = True
+        try:
+            return super().apply_pass(sdfg, pipeline_results)
+        finally:
+            lower.keep_names = False
+            lower.names = None
+
+
+@properties.make_properties
+@transformation.explicit_cf_compatible
 class ExpandLoweredMaps(ppl.Pass):
     """One map per dimension for every map the lowering takes, so each dimension lowers to its own loop; a map whose
     proof no loop redoes (:func:`proven_beyond_loops`) stays whole."""
@@ -247,11 +266,17 @@ class ExpandLoweredMaps(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         expanded = 0
+        # Nothing but the expanded maps changes, so all expansions read one record of the facts
+        symbols = SymbolResolver()
         for sd in sdfg.all_sdfgs_recursive():
             for state in sd.states():
                 for entry in [n for n in state.nodes() if isinstance(n, nodes.MapEntry) and len(n.map.params) > 1]:
                     if not proven_beyond_loops(state, entry):
-                        MapExpansion.apply_to(sd, map_entry=entry, verify=False)
+                        expansion = MapExpansion()
+                        expansion.symbols = symbols
+                        match = {MapExpansion.map_entry: state.node_id(entry)}
+                        expansion.setup_match(sd, state.parent_graph.cfg_id, state.block_id, match, 0)
+                        expansion.apply_pattern()
                         expanded += 1
         return expanded or None
 
@@ -414,17 +439,7 @@ def dead_dataflow_units() -> list[ppl.Pass]:
     ]
 
 
-def parallelize_lift(reduce_updates: bool = True) -> ParallelizeLoops:
-    """The one ParallelizeLoops configuration: LoopToMap on every loop it accepts, sibling chains held for
-    ``WavefrontSkew``; a loop refused on a scratch buffer lifts with the buffer expanded per iteration, and with
-    ``reduce_updates`` one refused only on in-place updates lifts with the updates as WCR at the map boundary."""
-    parallelize = ParallelizeLoops(propagate=False, hold_sibling_chains=True)
-    parallelize.expand_buffers = True
-    parallelize.reduce_updates = reduce_updates
-    return parallelize
-
-
-def statement_round(target: str = "cpu", peel_limit: int = 4) -> list[ppl.Pass]:
+def statement_round(target: str = "cpu") -> list[ppl.Pass]:
     """One round of statement normalization: IV substitution, split, privatize, invariant motion, WCR normalization,
     dead dataflow."""
     promote = ScalarToSymbolPromotion()
@@ -436,27 +451,27 @@ def statement_round(target: str = "cpu", peel_limit: int = 4) -> list[ppl.Pass]:
     # Folding re-joins the counter chains SSA split; close each joined counter in the same round.
     units += [ClosedFormSubstitution()]
     units += [RemoveUnusedSymbols(), PropagateAndPrune()]
-    units += [ForwardValues(scopes=False), DistributeLoops(target=target, peel_limit=peel_limit)]
+    units += [ForwardValues(scopes=False), DistributeLoops(target=target, peel_limit=DEFAULT_PEEL_LIMIT)]
     units += clean_anti_dependency_units()
     units += [LoopInvariantCodeMotion()]
     units += dead_dataflow_units()
     return units
 
 
-def normalize_symbols(peel_limit: int = 4) -> list[ppl.Pass]:
-    """One spelling for loop-carried symbols: unique iterators, SSA, closed forms, LICM, then every symbol that
-    neither accesses data nor shapes it becomes a scalar."""
+def normalize_symbols(copies: list | None = None) -> list[ppl.Pass]:
+    """One spelling for loop-carried symbols: unique iterators (of the loops in ``copies`` when given), SSA, closed
+    forms, LICM, then every symbol that neither accesses data nor shapes it becomes a scalar."""
     return [
-        UniqueLoopIterators(),
+        UniqueLoopIterators(only=copies),
         SymbolSSA(),
         ClosedFormSubstitution(),
-        LoopCarriedRotationSubstitution(peel_limit),
+        LoopCarriedRotationSubstitution(DEFAULT_PEEL_LIMIT),
         HoistInterstateAssignments(),
         DemoteNonStructuralSymbols(),
     ]
 
 
-def ingest(target: str) -> Stages:
+def ingest() -> Stages:
     """Raise control flow and settle one spelling, then first SimplifyPass and cleanup."""
     s: Stages = [
         # Frontend integer ``/`` is C's, not sympy's.
@@ -470,6 +485,8 @@ def ingest(target: str) -> Stages:
         # Pure maps from the start so normalization sees maps, not opaque library nodes.
         (INGEST, ExpandIndexRemaps()),
         (INGEST, SimplifyPass(pass_options=CANON_SIMPLIFY_OPTIONS)),
+        # A parallel map promises that its iterations store apart; the loop it lowers to is proven from that promise.
+        (INGEST, DeclareMapPremises()),
         # Constant table before fusion moves its fill into a loop.
         (INGEST, ConstantTables(expand=False)),
         # Scalar constants read as literals for folding and index tests.
@@ -486,12 +503,8 @@ def ingest(target: str) -> Stages:
     return s + [(INGEST, LiftSymmetrize(pairs=True))]
 
 
-def normalize_statements(
-    unroll_limit: int,
-    target: str,
-    peel_limit: int = 4,
-) -> Stages:
-    """Lower maps to loops, reroll/untile/unroll, statement fixpoint, perfect nesting, then SimplifyPass."""
+def normalize_statements(target: str) -> Stages:
+    """Lower maps to loops, reroll/untile, statement fixpoint, perfect nesting, then SimplifyPass."""
     label = NORMALIZE_STATEMENTS
     # One container per value before a guard is normalized: a guard nested with a scalar two statements share ties them.
     s: Stages = [(label, PrivatizeScalarsAndArrays())]
@@ -501,14 +514,15 @@ def normalize_statements(
         # Frontend ``+=`` in a map body is WCR; conflict-free ones are plain updates.
         (label, RevertNonReductionWCR()),
     ]
-    lower_maps = MapToForLoop()
-    lower_maps.keep_external_proofs = True
     # While updates are still maps, so lowering cannot strand add and copy-back in different states.
     s += [(label, ForwardValues())]
+    # A gather through a flat View (``np.take(A.reshape(-1), idx)``) splits while its iterator is a map's: lowered, the
+    # body is a nested SDFG that neither the split nor the inliner enters as long as it reads the View.
+    s += [(label, NormalizeIterationDomains(normalize_origin=False)), (label, RemoveViews())]
     s += [
         # One map per dimension, so every dimension lowers to its own loop.
         (label, ExpandLoweredMaps()),
-        (label, PatternApplyOnceEverywhere([lower_maps], state_local=True)),
+        (label, LowerMaps()),
         (label, PruneAndInlineNestedSDFGs(multistate=True)),
         # Maps are loops now: every update is plain, and ParallelizeLoops makes the WCR again where a map needs it.
         (label, RevertNonReductionWCR()),
@@ -518,12 +532,10 @@ def normalize_statements(
         (label, StructuralCleanup()),
         (label, ppl.Pipeline([FuseScopes(adjacent_only=True)])),
     ]
-    if unroll_limit > 0:
-        s += [(label, ShortLoopUnroll(unroll_limit))]
     # Constant table reads as values so no index reads data that is not data.
     s += [(label, ConstantTables())]
     # IV substitution closes multi-bumped counters only in SSA form.
-    s += [(label, unit) for unit in normalize_symbols(peel_limit)]
+    s += [(label, unit) for unit in normalize_symbols()]
     # Scratch arrays overwritten per iteration split per loop.
     s += [(label, SplitLocalTransients())]
     # Unrolling copied the statements with the scalars they write.
@@ -535,9 +547,7 @@ def normalize_statements(
     s += [
         (
             label,
-            PhaseFixpoint(
-                "statements", lambda: statement_round(target, peel_limit), NORMALIZE_ROUNDS, drivers=NORMALIZE_DRIVERS
-            ),
+            PhaseFixpoint("statements", lambda: statement_round(target), NORMALIZE_ROUNDS, drivers=NORMALIZE_DRIVERS),
         )
     ]
     # Split stores one chain per element: each is a select now.
@@ -546,7 +556,7 @@ def normalize_statements(
     s += [(label, HoistInterstateAssignments())]
     # Unrolled bodies show ``a[4*i + c]`` copies only once IV substitution closed the counter.
     s += [(label, RerollUnrolledLoops())]
-    s += [(label, DistributeLoops(target=target, peel_limit=peel_limit))]
+    s += [(label, DistributeLoops(target=target, peel_limit=DEFAULT_PEEL_LIMIT))]
     s += [(label, PatternApplyOnceEverywhere([TrivialLoopElimination()]))]
     s += [(label, MinimizeAccessStrides())]
     s += [(label, NormalizeIterationDomains())]
@@ -555,19 +565,12 @@ def normalize_statements(
     return s
 
 
-def lift_semantics(lift: bool, interchange_carry_with_map: bool, target: str) -> Stages:
+def lift_semantics(target: str) -> Stages:
     """Recognize library operators on the normalized loop nests."""
-    return [(LIFT_SEMANTICS, IdiomRecognition(target, lift, interchange_carry_with_map))]
+    return [(LIFT_SEMANTICS, IdiomRecognition(target))]
 
 
-def derive_parallelism(
-    peel_limit: int,
-    interchange_carry_with_map: bool,
-    target: str,
-    validate: bool = False,
-    wavefront: bool = True,
-    lift: bool = True,
-) -> Stages:
+def derive_parallelism(target: str, validate: bool = False, wavefront: bool = True) -> Stages:
     """ParallelizeLoops, rescue the loops it refused, ParallelizeLoops again, guarded and reduction loops, wavefront skew."""
     label = DERIVE_PARALLELISM
     s: Stages = []
@@ -587,56 +590,44 @@ def derive_parallelism(
     # Constant slot rewritten each iteration is private, copied out from the last writer.
     s += [(label, PromoteConstantIndexAccess(last_write=True))]
     # Conditionally stored scalar read later splits at the store around a max-scan.
-    s += [(label, DistributeLoops(target=target, peel_limit=peel_limit))]
+    s += [(label, DistributeLoops(target=target, peel_limit=DEFAULT_PEEL_LIMIT))]
     # Wrapping modulo maps as affine bands after splitting.
     segments: list = []
     # Symbol units tidy what a split, rotation or peel left; on an untouched graph they leave it as it is.
-    if peel_limit > 0:
-        s += [(label, ModuloBandSplit(peel_limit, segments=segments, validate=validate))]
-    # An update stays in place until the peel split its loop and the segment lift below made it a Reduce.
-    s += [(label, parallelize_lift(reduce_updates=False))]
-    if peel_limit > 0:
-        s += [(label, LoopPeelingPass(peel_limit, segments=segments, validate=validate))]
+    s += [(label, ModuloBandSplit(DEFAULT_PEEL_LIMIT, segments=segments, validate=validate))]
+    s += [(label, LoopPeelingPass(DEFAULT_PEEL_LIMIT, segments=segments, validate=validate))]
     s += [(label, unit) for unit in dead_dataflow_units()]
     s += [(label, PrivatizeScalarsAndArrays())]
-    # Peeling copies a loop with the symbols its body assigns
-    s += [(label, PropagateSymbols()), *((label, unit) for unit in normalize_symbols(peel_limit))]
+    # Peeling copies a loop with the symbols its body assigns. The parts of a distributed loop keep the source's
+    # iterator: they become maps, whose parameters are their own.
+    s += [(label, PropagateSymbols()), *((label, unit) for unit in normalize_symbols(copies=segments))]
     # Split/peel recurrences lift on the split segments only, before levels sequentialize them.
-    s += [
-        (LIFT_SEMANTICS, IdiomRecognition(target, interchange_carry_with_map=interchange_carry_with_map, only=segments))
-    ]
-    # Versioning that yields a map without atomics runs before the reducing lift, which would give the update
-    # atomics: whole segments on a disjointness check, whole columns on a per-column injectivity check, and a strided
-    # update on its stride (``a[i * inc] += b[i]`` is 7 to 10 times slower as an atomic map on one thread).
+    s += [(LIFT_SEMANTICS, IdiomRecognition(target, only=segments))]
+    # Lift what the splits and the segment lifts above left, then version the loops refused on another write or read:
+    # whole segments on a disjointness check, columns on an injectivity check, the rest on an algebraic constraint.
+    s += [(label, ParallelizeLoops(propagate=False))]
     s += [(label, VersionUnderDisjointPremises())]
     s += [(label, VersionUnderColumnPremises())]
-    s += [(label, VersionUnderConstraintPremises(lift_reductions=lift))]
-    # The updates left are WCR maps, which need no conflict check, before the premises below version their loops.
-    s += [(label, parallelize_lift())]
+    s += [(label, VersionUnderConstraintPremises())]
+    # A map whose results nobody reads goes, and a symbol that only bounded it becomes a scalar the proofs read through
+    s += [(label, unit) for unit in (*dead_dataflow_units(), DemoteNonStructuralSymbols())]
     # First lift nests scratch scalars as symbols so dependence tests read table lookups.
     s += [(label, PropagateAndPrune())]
-    # CPU: scatter updates versioned on distinct slots before reductions; GPU: reductions first, guard the rest.
+    # A plain scatter lifts behind a check that its slots are distinct; on GPU after every other lift was tried.
     guarded_scatters: Stages = [
         (label, PropagateSymbols()),
-        (
-            label,
-            ScatterToGuardedMaps(
-                emit_unparallelized_else_branch=True,
-                check_key_rows=True,
-                version_updates=target == "cpu",
-            ),
-        ),
+        (label, ScatterToGuardedMaps(target=target)),
     ]
     if target == "cpu":
         s += guarded_scatters
     # Accumulators become reduction loops, then derive again.
-    s += [(label, CollapseAccumulatorChains()), (label, parallelize_lift())]
+    s += [(label, CollapseAccumulatorChains()), (label, ParallelizeLoops(propagate=False))]
     # Inlined bodies expose in-place accumulations.
     s += [*_inline_single_state(label)]
     s += [(label, StructuralCleanup())]
     # A map the program declares reducing keeps its WCR: it moves to the map boundary, as a lift's does.
     s += [(label, NormalizeWCR())]
-    s += [(label, parallelize_lift()), (label, PrivatizeScalarsAndArrays())]
+    s += [(label, ParallelizeLoops(propagate=False)), (label, PrivatizeScalarsAndArrays())]
     if target != "cpu":
         s += guarded_scatters
     # Segment loops lift behind the guard checking their confinement facts.
@@ -649,7 +640,12 @@ def derive_parallelism(
     s += [*_inline_single_state(label)]
     s += [(label, EliminateTrivialTasklets())]
     s += [(label, ppl.Pipeline([FuseScopes(perform_map_fusion=False)]))]
-    s += [(label, Parallelize(target=target, hold_sibling_chains=False, wavefront=wavefront))]
+    # Guards computed twice get one name, so a scratch stored under one and loaded under its twin is private.
+    s += [(label, EliminateCommonSubexpressions(reads=False))]
+    s += [(label, Parallelize(target=target, wavefront=wavefront))]
+    # The last loops are lifted: ``np.empty`` in a loop body has nothing more to say, and its store would hold up fusion.
+    # A guard around such a store alone is left without an arm.
+    s += [(label, DropUndefinedStores()), (label, PruneEmptyConditionalBranches())]
     return s
 
 
@@ -663,7 +659,7 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             FuseStates(aggressive_merges=True, order_array_seeds=True),
             # A guard operand loaded between the two maps of a nest rides into the inner one so the nest collapses.
             PatternApplyOnceEverywhere([SinkLoadIntoMap()]),
-            PatternApplyOnceEverywhere([MapCollapse()]),
+            PatternApplyOnceEverywhere([MapCollapse()], state_local=True),
             DetachDisjointReads(),
             # Free tasklets blocking fusion distribute first.
             ppl.Pipeline([FuseScopes(partial_reduce_fusion=True)]),
@@ -689,13 +685,11 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
     return PhaseFixpoint("maximal_fusion", outer_round, FUSION_OUTER_ROUNDS)
 
 
-def after_fusion_units(lift: bool, target: str) -> list[ppl.Pass]:
+def after_fusion_units(target: str) -> list[ppl.Pass]:
     """Lift and tidy what fusion exposed; closes each maximal-fusion round."""
-    units: list[ppl.Pass] = [EliminateCommonSubexpressions(reads=False)]
-    units += [PatternApplyOnceEverywhere([TrivialMapElimination()])]
+    units: list[ppl.Pass] = [PatternApplyOnceEverywhere([TrivialMapElimination()])]
     # Fused map form needed before these matchers fire.
-    if lift:
-        units += [LiftContractions(after_fusion=target)]
+    units += [LiftContractions(after_fusion=target)]
     # Fusion joined a slice update's map with its result copy across frontend states.
     units += [
         ForwardValues(),
@@ -707,12 +701,12 @@ def after_fusion_units(lift: bool, target: str) -> list[ppl.Pass]:
         RematerializeDerivedTemporaries(),
         # Zero-seeded scalar sum into one element collapses the outer map.
         ForwardToElement(),
-        PatternApplyOnceEverywhere([MapCollapse()]),
+        PatternApplyOnceEverywhere([MapCollapse()], state_local=True),
     ]
     return units
 
 
-def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
+def recompose(target: str) -> Stages:
     """Maximal fusion to a fixpoint; lift what fusion exposed; final tidy."""
     label = RECOMPOSE
     # Propagated memlets show always-executed accesses for fusion to prove with.
@@ -727,7 +721,7 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
         (label, EmptyLoopElimination()),
         # Lifted maps are one-dimensional nests: collapse them so arms merge into one selecting map before the guards
         # sink into each.
-        (label, PatternApplyOnceEverywhere([MapCollapse()])),
+        (label, PatternApplyOnceEverywhere([MapCollapse()], state_local=True)),
         (label, NormalizeGuards(rows=(1, 4, 5))),
         (label, NormalizeGuards(final_distribute=True)),
     ]
@@ -739,10 +733,7 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     # Leftover fills/copies become maps so fusion joins them with producers/consumers.
     s += [(label, ExpandFillCopy()), (label, StructuralCleanup())]
 
-    s += [(FUSE, maximal_fusion(target, lambda: after_fusion_units(lift, target)))]
-    # One slot for the fill/copy lift, after maximal fusion has joined every producer and consumer.
-    if lift_copy:
-        s += [(RECOMPOSE, AssignmentAndCopyKernelToMemsetAndMemcpy())]
+    s += [(FUSE, maximal_fusion(target, lambda: after_fusion_units(target)))]
     return s
 
 
@@ -760,7 +751,6 @@ def finish() -> Stages:
         # Fusion writes later overwritten in the same map body.
         (FINISH, EliminateDeadStores()),
         (FINISH, InlineControlFlowRegions()),
-        (FINISH, AssumeSymbolConstraints()),
         # ``//`` on compound sympy leaves a floor; renormalize.
         (FINISH, NormalizeIntegerDivision()),
         # Runtime call opaque to symbolic/SMT reasoning; spell for codegen once analysis is done.
@@ -773,7 +763,7 @@ def finish() -> Stages:
         # Forwarding leaves one-element copies as tasklets; lowering earlier blocks perfect-nest collapse.
         (FINISH, OneElementCopiesToTasklets()),
         # Terminal inlining leaves nests perfect that fusion saw imperfect.
-        (FINISH, PatternApplyOnceEverywhere([MapCollapse()])),
+        (FINISH, PatternApplyOnceEverywhere([MapCollapse()], state_local=True)),
         # Collapsed row-write-only nests shrink their row axis.
         (FINISH, EliminateDeadStores()),
         # Cut rows leave one-iteration maps; drop the trivial parameter.
@@ -789,36 +779,21 @@ def finish() -> Stages:
         # ``x = max(x, Reduce(max, A))`` is the Reduce folding onto x (velocity's max_vcfl_dyn)
         (FINISH, FoldCombines()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
+        # The one fill/copy lift: fusion has joined every producer and consumer, and the seeds above are fills. A map that
+        # also computes keeps its fills.
+        (FINISH, LiftFillAndCopyMaps()),
     ]
     return s
 
 
-def build_stages(
-    unroll_limit: int = 0,
-    peel_limit: int = DEFAULT_PEEL_LIMIT,
-    interchange_carry_with_map: bool = True,
-    target: str = "cpu",
-    lift: bool = True,
-    lift_copy: bool = False,
-    semantic_lifting: bool = True,
-    validate: bool = False,
-    wavefront: bool = True,
-) -> Stages:
+def build_stages(*, target: str = "cpu", validate: bool = False, wavefront: bool = True) -> Stages:
     """Build the canonicalization recipe: the paper's phases in order (see the section comment above)."""
-    lift, lift_copy = semantic_lifting and lift, semantic_lifting and lift_copy
-    s = ingest(target)
-    s += normalize_statements(unroll_limit, target, peel_limit)
-    s += lift_semantics(lift, interchange_carry_with_map, target)
+    s = ingest()
+    s += normalize_statements(target)
+    s += lift_semantics(target)
     s += rail()
-    s += derive_parallelism(
-        peel_limit,
-        interchange_carry_with_map,
-        target,
-        validate,
-        wavefront,
-        lift=lift,
-    )
-    s += recompose(lift, lift_copy, target)
+    s += derive_parallelism(target, validate, wavefront)
+    s += recompose(target)
     s += finish()
     prepared([unit for stage_label, unit in s])
     return s
@@ -826,10 +801,10 @@ def build_stages(
 
 def disable_unit_validation(unit: ppl.Pass) -> None:
     """Turn off a stage unit's own validation, nested pipeline members included."""
-    if isinstance(unit, (PatternMatchAndApply, FuseScopes)):
+    if isinstance(unit, PatternMatchAndApply):
         unit.validate = False
         unit.validate_all = False
-    if isinstance(unit, NormalizeWCR):
+    if isinstance(unit, (FuseScopes, NormalizeWCR)):
         unit.validate = False
     if isinstance(unit, ppl.Pipeline):
         for member in unit.passes:
@@ -930,21 +905,8 @@ class CanonicalizationPipeline(ppl.Pass):
         "it watches. Turn it on to bisect a stage that produced "
         "an invalid SDFG; the end-of-pipeline ``validate`` still catches the break either way.",
     )
-    unroll_limit = properties.Property(
-        dtype=int,
-        default=0,
-        desc="Unroll constant-trip loops <= this many iterations (0, the default, leaves them to the specializations).",
-    )
-    peel_limit = properties.Property(
-        dtype=int, default=DEFAULT_PEEL_LIMIT, desc="Loop peeling before parallelize (0 disables)."
-    )
     target = properties.Property(
-        dtype=str, default="cpu", choices=["cpu", "gpu"], desc="Per-target knob preset selector ('cpu' or 'gpu')."
-    )
-    interchange_carry_with_map = properties.Property(
-        dtype=bool,
-        default=True,
-        desc="LiftScans: relocate the carry LoopRegion INTO the per-column Map (on for CPU, off for GPU).",
+        dtype=str, default="cpu", choices=["cpu", "gpu"], desc="The device kind the form is for ('cpu' or 'gpu')."
     )
     wavefront = properties.Property(
         dtype=bool,
@@ -953,26 +915,6 @@ class CanonicalizationPipeline(ppl.Pass):
         "loops, for a caller that applies the skew itself. On by default.",
     )
 
-    lift = properties.Property(
-        dtype=bool,
-        default=True,
-        desc="Lift tensor-contraction (matmul) maps to Einsum library nodes (False keeps them as WCR loop nests).",
-    )
-    lift_copy = properties.Property(
-        dtype=bool,
-        default=False,
-        desc="Lift contiguous copy/zero-init maps to Copy/Fill library nodes. Off by default: a map fuses with its "
-        "producers and consumers and runs in parallel, a memset or memcpy does neither.",
-    )
-    semantic_lifting = properties.Property(
-        dtype=bool,
-        default=True,
-        desc="Master gate for the post-LoopToMap map->library-node lifts (Einsum + Copy/Fill). "
-        "False (set by the vectorizer) keeps the residual as raw maps it can lower.",
-    )
-    specialize_constants = properties.Property(
-        dtype=dict, default={}, desc="Symbol and scalar argument values baked in before canonicalization."
-    )
     stages = properties.ListProperty(
         element_type=str,
         allow_none=True,
@@ -983,36 +925,20 @@ class CanonicalizationPipeline(ppl.Pass):
 
     def __init__(
         self,
-        validate: bool = False,
-        validate_all: bool = False,
-        unroll_limit: int = 0,
-        peel_limit: int | None = None,
+        *,
         target: str = "cpu",
-        interchange_carry_with_map: bool | None = None,
-        specialize_constants: dict[str, int] | None = None,
-        lift: bool = True,
-        lift_copy: bool = False,
-        semantic_lifting: bool = True,
         stages: Sequence[str] | None = None,
         wavefront: bool = True,
+        validate: bool = False,
+        validate_all: bool = False,
     ) -> None:
         if target not in ("cpu", "gpu"):
             raise ValueError(f"target must be one of ['cpu', 'gpu']; got {target!r}")
-        self.validate = validate
-        self.validate_all = validate_all
-        self.unroll_limit = unroll_limit
         self.target = target
-        self.peel_limit = DEFAULT_PEEL_LIMIT if peel_limit is None else peel_limit
-        # ``None`` selects the target's default: on for CPU, off for GPU.
-        self.interchange_carry_with_map = (
-            target == "cpu" if interchange_carry_with_map is None else interchange_carry_with_map
-        )
-        self.lift = lift
-        self.lift_copy = lift_copy
-        self.semantic_lifting = semantic_lifting
         self.stages = list(stages) if stages is not None else None
         self.wavefront = wavefront
-        self.specialize_constants = dict(specialize_constants or {})
+        self.validate = validate
+        self.validate_all = validate_all
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -1024,32 +950,12 @@ class CanonicalizationPipeline(ppl.Pass):
         return []
 
     def build_stages(self) -> list[tuple[str, ppl.Pass]]:
-        """Build this pipeline's flat recipe, honoring every knob property."""
-        return build_stages(
-            unroll_limit=self.unroll_limit,
-            peel_limit=self.peel_limit,
-            interchange_carry_with_map=self.interchange_carry_with_map,
-            target=self.target,
-            lift=self.lift,
-            lift_copy=self.lift_copy,
-            semantic_lifting=self.semantic_lifting,
-            validate=self.validate,
-            wavefront=self.wavefront,
-        )
+        """This pipeline's flat recipe."""
+        return build_stages(target=self.target, validate=self.validate, wavefront=self.wavefront)
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
         """Canonicalize ``sdfg`` in place."""
         disable_openmp_sections(sdfg)
-        # Specialize first so symbolic trip counts become concrete and unroll.
-        if self.specialize_constants:
-            # Scalar arguments fold through scalars; symbols through symbols.
-            scalars = {
-                name: value
-                for name, value in self.specialize_constants.items()
-                if isinstance(sdfg.arrays.get(name), data.Scalar)
-            }
-            specialize_scalars(sdfg, scalars)
-            specialize_symbols(sdfg, {n: v for n, v in self.specialize_constants.items() if n not in scalars})
         stages = self.build_stages()
         if self.stages is not None:
             known_labels = OrderedSet(label for label, _ in stages)
@@ -1106,48 +1012,28 @@ def stage_labels(target: str = "cpu") -> list[str]:
 
 def canonicalize(
     sdfg: SDFG,
+    *,
+    target: str = "cpu",
+    stages: Sequence[str] | None = None,
+    wavefront: bool = True,
+    stats: dict | str | None = None,
     validate: bool = False,
     validate_all: bool = False,
-    unroll_limit: int = 0,
-    peel_limit: int | None = None,
-    target: str = "cpu",
-    interchange_carry_with_map: bool | None = None,
-    specialize_constants: dict[str, int] | None = None,
-    lift: bool = True,
-    lift_copy: bool = False,
-    semantic_lifting: bool = True,
-    stages: Sequence[str] | None = None,
-    nonnegative_symbols: Iterable[str] | None = None,
-    stats: dict | str | None = None,
-    wavefront: bool = True,
 ) -> SDFG:
     """Canonicalize ``sdfg`` in place and return it."""
-    arguments = (
-        validate,
-        validate_all,
-        unroll_limit,
-        peel_limit,
-        target,
-        interchange_carry_with_map,
-        specialize_constants,
-        lift,
-        lift_copy,
-        semantic_lifting,
-        stages,
-        wavefront,
+    pipeline = CanonicalizationPipeline(
+        target=target, stages=stages, wavefront=wavefront, validate=validate, validate_all=validate_all
     )
     recorder = canon_stats.CanonStats(sdfg.name) if stats is not None else None
     recording = recorder.recording(sdfg) if recorder is not None else contextlib.nullcontext()
     with recording:
-        if nonnegative_symbols is not None:
-            declare_nonnegative_symbols(sdfg, nonnegative_symbols)
         InferPremises().apply_pass(sdfg, {})
         # Loop bounds are string-backed; re-parse them under the SDFG's symbol dtypes.
         authority = {name: dtype for nested in sdfg.all_sdfgs_recursive() for name, dtype in nested.symbols.items()}
         with symbolic.serialization_symbol_dtypes(authority):
-            result = canonicalize_under_authority(sdfg, *arguments)
+            canonicalize_under_authority(sdfg, pipeline)
     if recorder is None:
-        return result
+        return sdfg
     recorder.finish(sdfg)
     if isinstance(stats, dict):
         stats.update(recorder.as_dict())
@@ -1156,37 +1042,10 @@ def canonicalize(
     return sdfg
 
 
-def canonicalize_under_authority(
-    sdfg: SDFG,
-    validate: bool,
-    validate_all: bool,
-    unroll_limit: int,
-    peel_limit: int | None,
-    target: str,
-    interchange_carry_with_map: bool | None,
-    specialize_constants: dict[str, int] | None,
-    lift: bool,
-    lift_copy: bool,
-    semantic_lifting: bool,
-    stages: Sequence[str] | None = None,
-    wavefront: bool = True,
-) -> SDFG:
+def canonicalize_under_authority(sdfg: SDFG, pipeline: CanonicalizationPipeline) -> None:
     """The body of :func:`canonicalize`, run with the SDFG's symbol dtypes already in scope."""
-    with private_large_fills(target == "cpu"):
-        CanonicalizationPipeline(
-            validate=validate,
-            validate_all=validate_all,
-            unroll_limit=unroll_limit,
-            peel_limit=peel_limit,
-            target=target,
-            interchange_carry_with_map=interchange_carry_with_map,
-            specialize_constants=specialize_constants,
-            lift=lift,
-            lift_copy=lift_copy,
-            semantic_lifting=semantic_lifting,
-            stages=stages,
-            wavefront=wavefront,
-        ).apply_pass(sdfg, {})
+    with private_large_fills(pipeline.target == "cpu"):
+        pipeline.apply_pass(sdfg, {})
     # Guard stage runs last, so nothing cleans its redundant empty states here; a rerun does.
     EmptyStateElimination().apply_pass(sdfg, {})
     DeadStateElimination().apply_pass(sdfg, {})
@@ -1197,4 +1056,3 @@ def canonicalize_under_authority(
             region._cached_start_block = None
     # Pipeline opts out of omp sections; a global opt-in must not undo it.
     assert not any(nested.openmp_sections for nested in sdfg.all_sdfgs_recursive())
-    return sdfg

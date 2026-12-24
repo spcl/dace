@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``HoistInterstateAssignments``: folds assignment-only conditionals into conditional-expression assignments, then moves
 interstate assignments up, one block or one nesting level at a time, until none moves.
 
@@ -8,8 +9,10 @@ interstate assignments up, one block or one nesting level at a time, until none 
 - Out of a loop body or a conditional branch: ``x = rhs`` on the edge after the body's or branch's first block moves
   onto the edges into the loop or conditional, through a new state when there is none or when such an edge assigns
   what ``rhs`` reads. ``rhs`` must read nothing the loop or conditional changes. The body or branch may not run, so
-  ``x`` must have no other definition and no reader outside the body or branch, and every array element ``rhs`` reads
-  must be provably in bounds.
+  ``x`` must have no other definition and no reader outside the body or branch, every array element ``rhs`` reads
+  must be provably in bounds, and every transient ``rhs`` reads must be written on every path to the loop or
+  conditional. A transient written only under the guard the assignment sits in is unset where the guard fails, and a
+  read there counts as one of an earlier iteration's value, which keeps an enclosing loop sequential.
 
 In single-assignment form (``SymbolSSA``), this gathers the bounds a sequence of loops or maps reads at the head of the
 sequence, so no state with only assignments stands between them.
@@ -25,8 +28,10 @@ from ordered_set import OrderedSet
 from dace import SDFG, InterstateEdge, SDFGState, dtypes, properties, symbolic
 from dace.frontend.python import astutils
 from dace.sdfg import state as cf
+from dace.sdfg import utils as sdutil
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import analysis
 
 #: Names a block reads (symbols and data) and changes (data it writes, symbols it assigns, loop variables)
@@ -90,13 +95,12 @@ def floating(node: ast.expr, sdfg: SDFG) -> bool:
 
 def provably_nonzero(node: ast.expr, sdfg: SDFG) -> bool:
     """Whether ``node`` is a nonzero literal or proven nonzero under the SDFG's symbol facts."""
-    try:
-        expr = symbolic.pystr_to_symbolic(ast.unparse(node))
-        if expr.is_number:
-            return expr.is_zero is False
-        return symbolic.holds(symbolic.Relation(symbolic.RelationKind.NE, expr, sympy.Integer(0)), sdfg.facts())
-    except Exception:
+    expr = parse_or_none.parse_or_none(ast.unparse(node))
+    if expr is None:
         return False
+    if expr.is_number:
+        return expr.is_zero is False
+    return symbolic.holds(symbolic.Relation(symbolic.RelationKind.NE, expr, sympy.Integer(0)), sdfg.facts())
 
 
 def arithmetic_safe(rhs: str, sdfg: SDFG) -> bool:
@@ -186,10 +190,10 @@ def fold_conditional(parent: cf.ControlFlowRegion, block: cf.ConditionalBlock) -
     return True
 
 
-def fold_all(sdfg: SDFG) -> int:
-    """Folds every assignment-only conditional of ``sdfg`` (not its nested SDFGs). Innermost first, in one pass: a fold
+def fold_all(region: cf.ControlFlowRegion) -> int:
+    """Folds every assignment-only conditional in ``region`` (not in nested SDFGs). Innermost first, in one pass: a fold
     can only make the conditional around it foldable."""
-    blocks = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, cf.ConditionalBlock)]
+    blocks = [b for b in region.all_control_flow_blocks() if isinstance(b, cf.ConditionalBlock)]
     return sum(fold_conditional(block.parent_graph, block) for block in reversed(blocks))
 
 
@@ -291,7 +295,7 @@ class Hoister:
     """The moves of one SDFG (not its nested SDFGs). A move only adds read sites and only drops changes from the block
     it leaves, so the analyses stay valid but for that block's effects."""
 
-    __slots__ = ("sdfg", "single", "sites", "memo")
+    __slots__ = ("sdfg", "single", "sites", "memo", "idoms")
 
     def __init__(self, sdfg: SDFG) -> None:
         self.sdfg = sdfg
@@ -306,6 +310,8 @@ class Hoister:
         self.single = OrderedSet(name for name, rhs in values.items() if len(rhs) == 1 and name not in loop_variables)
         self.sites: dict[str, list[cf.ControlFlowBlock]] | None = None
         self.memo: dict[cf.ControlFlowBlock, Effects] = {}
+        #: Immediate dominators per region, dropped where a move adds a state
+        self.idoms: dict[cf.ControlFlowRegion, dict[cf.ControlFlowBlock, cf.ControlFlowBlock]] = {}
 
     def effects(self, block: cf.ControlFlowBlock) -> Effects:
         if block not in self.memo:
@@ -316,6 +322,34 @@ class Hoister:
         if self.sites is None:
             self.sites = read_sites(self.sdfg)
         return any(not within(site, region) for site in self.sites[name])
+
+    def dominators(self, region: cf.ControlFlowRegion) -> dict[cf.ControlFlowBlock, cf.ControlFlowBlock]:
+        if region not in self.idoms:
+            self.idoms[region] = sdutil.immediate_dominators(region.nx, region.start_block)
+        return self.idoms[region]
+
+    def writes(self, block: cf.ControlFlowBlock, name: str) -> bool:
+        """Whether running ``block`` writes ``name``; a loop counts as its body."""
+        if isinstance(block, SDFGState):
+            return name in block.read_and_write_sets()[1]
+        if isinstance(block, cf.ConditionalBlock):
+            return block.branches[-1][0] is None and all(self.writes(region, name) for _, region in block.branches)
+        exits = [b for b in block.nodes() if block.out_degree(b) == 0]
+        return bool(exits) and all(self.written_up_to(block, b, name) for b in exits)
+
+    def written_up_to(self, region: cf.ControlFlowRegion, block: cf.ControlFlowBlock, name: str) -> bool:
+        """Whether a block of ``region`` that every path to the end of ``block`` runs writes ``name``."""
+        return any(self.writes(b, name) for b in analysis.dominator_chain(self.dominators(region), block))
+
+    def written_before(self, block: cf.ControlFlowBlock, name: str) -> bool:
+        """Whether every path from the start of the SDFG to ``block`` writes ``name``."""
+        while not isinstance(block, SDFG):
+            region = block.parent_graph
+            if not isinstance(region, cf.ConditionalBlock) and block is not region.start_block:
+                if self.written_up_to(region, self.dominators(region)[block], name):
+                    return True
+            block = region
+        return False
 
     def movable(
         self,
@@ -341,14 +375,22 @@ class Hoister:
             # onto an initializer; hoisting it only inserts a barrier between earlier states.
             if name in sees or name in rhs_reads or rhs_reads & changes:
                 continue
-            if leaving is not None and not (
-                name in self.single
-                and not self.read_outside(name, leaving)
-                and speculation_safe(str(rhs), leaving.sdfg)
-            ):
+            if leaving is not None and not self.may_run_unguarded(name, str(rhs), leaving):
                 continue
             names.append(name)
         return names
+
+    def may_run_unguarded(self, name: str, rhs: str, region: cf.ControlFlowRegion) -> bool:
+        """Whether ``name = rhs`` may run even where the loop body or branch ``region`` does not."""
+        if name not in self.single or self.read_outside(name, region) or not speculation_safe(rhs, region.sdfg):
+            return False
+        outer = region.parent_graph if isinstance(region.parent_graph, cf.ConditionalBlock) else region
+        arrays = region.sdfg.arrays
+        return all(
+            self.written_before(outer, read)
+            for read in analysis.names_read_by_text(rhs)
+            if read in arrays and arrays[read].transient
+        )
 
     def land(
         self, region: cf.ControlFlowRegion, block: cf.ControlFlowBlock, after: InterstateEdge, names: list[str]
@@ -362,8 +404,10 @@ class Hoister:
         # One suffix: a hoist state fused into ``block`` comes back as its label
         label = f"{block.label.split('_hoist')[0]}_hoist"
         if not in_edges:
+            self.idoms.pop(region, None)
             region.add_edge(region.add_state(label, is_start_block=True), block, InterstateEdge(assignments=moved))
         elif any(reads & e.data.assignments.keys() for e in in_edges):
+            self.idoms.pop(region, None)
             region.add_state_before(block, label, assignments=moved)
         else:
             for e in in_edges:
@@ -381,7 +425,7 @@ class Hoister:
         parent = outer.parent_graph
         if not parent.in_edges(outer) and parent.start_block is not outer:
             return False
-        if not (name in self.single and not self.read_outside(name, region) and speculation_safe(rhs, region.sdfg)):
+        if not self.may_run_unguarded(name, rhs, region):
             return False
         reads = self.effects(region)[0] | OrderedSet(outer.used_symbols(all_symbols=True, with_contents=False))
         if name in reads:

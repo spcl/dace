@@ -23,6 +23,8 @@ STRUCTURE -- how many nests, which of their levels are parallel -- plus the valu
 speedup.
 """
 
+import weakref
+
 import numpy as np
 import pytest
 import sympy as sp
@@ -34,6 +36,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
+from dace.transformation.passes.canonicalize import loop_distribution
 from dace.transformation.passes.canonicalize.dependences import (
     Dependence,
     DepKind,
@@ -47,8 +50,6 @@ from dace.transformation.passes.canonicalize.loop_distribution import (
     dependence_component_groups,
     distribute_loops,
     eliminate_trivial_loops,
-    level_parallel,
-    parallel_level_diagnostic,
 )
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_fission import LoopFission, linear_blocks
@@ -74,16 +75,6 @@ SEPARABLE_IMPERFECT = ["s2275", "s235"]
 #: read off the SDFG rather than assumed -- see :func:`test_induction_variable_decides_the_verdict`.
 INDUCTION_VARIABLE_NESTS = ["s126", "s141"]
 
-
-#: ``kernel -> (fused, distributed)`` parallel levels AT THE PARENT LEVEL, reported by
-#: :func:`parallel_level_diagnostic` for the split the pass performs. A diagnostic, not a gate:
-#: ``s2233`` / ``s233`` gain a level, ``s2275`` / ``s235`` do not, and the pass splits all four.
-PARENT_LEVEL_DIAGNOSTIC = {
-    "s2233": (0, 1),
-    "s233": (0, 1),
-    "s2275": (1, 2),
-    "s235": (1, 2),
-}
 
 #: ``kernel -> ((parallel, total), (parallel, total))`` loop-nest levels of the WHOLE kernel,
 #: fused against distributed, once every liftable loop has become a Map. The two induction-variable
@@ -286,32 +277,12 @@ def test_separable_imperfect_nests_distribute_though_they_free_no_level(name):
     the finest legal partition and leaves the recombining to the fusion stages, because a
     "distribute only when it pays" rule is a cost decision and there is no cost model here."""
     kernel, sdfg = build(name, f"separable_{name}")
-    loop = only_loop(sdfg)
-    blocks = body_blocks(loop)
-    assert level_parallel(blocks, loop.loop_variable, loop.sdfg.arrays), (
-        "the fused parent level is already parallel for the whole body"
-    )
     assert DistributeLoops().apply_pass(sdfg, {}) is not None
     sdfg.validate()
     assert top_level_nests(sdfg) == 2
     assert all(is_perfect_nest(r) for r in sdfg.nodes() if isinstance(r, LoopRegion)), (
         "each product must be a PERFECT nest -- that is the shape the later phases collapse"
     )
-
-
-@pytest.mark.parametrize("name", sorted(PARENT_LEVEL_DIAGNOSTIC))
-def test_parallel_level_diagnostic_is_reported_per_split(name):
-    """The parallel-level comparison survives as a REPORTED number, not a decision. Recorded per
-    split so a sweep can see which kernels a distribution actually freed a level for."""
-    kernel, sdfg = build(name, f"diag_{name}")
-    loop = only_loop(sdfg)
-    groups = dependence_component_groups(loop)
-    assert groups is not None
-    assert parallel_level_diagnostic(loop, groups) == PARENT_LEVEL_DIAGNOSTIC[name]
-
-    records = []
-    assert distribute_loops(sdfg, records) == 1
-    assert [(fused, distributed) for label, fused, distributed in records] == [PARENT_LEVEL_DIAGNOSTIC[name]]
 
 
 @pytest.mark.parametrize("name", sorted(WHOLE_KERNEL_LEVELS))
@@ -523,10 +494,6 @@ def test_parent_carried_cross_child_read_is_refused():
     loop = only_loop(sdfg)
     blocks = body_blocks(loop)
     assert len(blocks) == 2
-    assert not level_parallel(blocks, loop.loop_variable, loop.sdfg.arrays), "the fused level is carried"
-    assert all(level_parallel([block], loop.loop_variable, loop.sdfg.arrays) for block in blocks), (
-        "each child alone is parent-parallel -- the diagnostic would call this split a gain"
-    )
     assert dependence_component_groups(loop) is None, "but the cross-child dependence runs backwards"
 
     before = sdfg.to_json()
@@ -863,6 +830,31 @@ def test_distributes_forward_carried():
 
 
 @dace.program
+def guarded_recurrence(x: dace.float64[N, N], y: dace.float64[N, N], b: dace.float64[N, N]):
+    for i in range(N):
+        if i == 0:
+            for j in range(N):
+                x[i, j] = b[i, j]
+        else:
+            for k in range(N):
+                x[i, k] = 0.5 * x[i - 1, k] + b[i, k]
+        for m in range(N):
+            y[i, m] = x[i, m] * 2.0
+
+
+def test_distributes_a_reader_of_a_guarded_recurrence():
+    """The loops inside a conditional bind their own iterators: ``x[i, k]`` written there and ``x[i, m]`` read after it
+    meet in the same ``i``, so the reader leaves the recurrence."""
+    sdfg = guarded_recurrence.to_sdfg(simplify=True)
+    groups = dependence_component_groups(only_loop(sdfg))
+    assert groups is not None and [len(group) for group in groups] == [1, 1]
+    assert DistributeLoops().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    assert top_level_nests(sdfg) == 2
+    assert run_matches_untransformed(guarded_recurrence, sdfg)
+
+
+@dace.program
 def raveled_row_table(a: dace.float64[N_RAVEL, 2, M_RAVEL], out: dace.float64[2 * M_RAVEL]):
     for j in range(N_RAVEL):
         table = np.empty((2, M_RAVEL), dtype=np.float64)
@@ -885,6 +877,27 @@ def test_a_copy_that_names_only_its_target_still_reads_its_source():
         expected = expected * 0.5 + 2.0 * row.ravel()
     sdfg(a=a, out=out, N_RAVEL=4, M_RAVEL=5)
     np.testing.assert_allclose(out, expected)
+
+
+def test_a_loop_that_stays_whole_is_analysed_once(monkeypatch):
+    """The first round repeats neither the split nor the guard motion that just left the graph as it was."""
+
+    @dace.program
+    def recurrence(x: dace.float64[20]):
+        for i in range(1, 20):
+            x[i] = x[i - 1] * 0.5 + x[i]
+
+    sdfg = recurrence.to_sdfg(simplify=True)
+    asked = []
+    judge = loop_distribution.dependence_component_groups
+
+    def counted(loop, *args, **kwargs):
+        asked.append(loop)
+        return judge(loop, *args, **kwargs)
+
+    monkeypatch.setattr(loop_distribution, "dependence_component_groups", counted)
+    DistributeLoops().distribution_fixpoint(sdfg, weakref.WeakSet(), {})
+    assert len(asked) == 1
 
 
 if __name__ == "__main__":

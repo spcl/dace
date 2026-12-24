@@ -55,6 +55,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
     SymbolResolver,
+    is_written,
 )
 from dace.sdfg.utils import value_edges
 from dace.symbolic import as_basic, as_expr
@@ -115,10 +116,7 @@ if TYPE_CHECKING:
 
 def const_pos_int(value: symbolic.SymbolicType) -> int | None:
     """``value`` as a positive Python ``int`` if constant, else ``None``."""
-    try:
-        s = symbolic.simplify(symbolic.pystr_to_symbolic(str(value)))
-    except Exception:
-        return None
+    s = symbolic.simplify(symbolic.pystr_to_symbolic(str(as_basic(value))))
     return int(as_expr(s)) if as_basic(s).is_Integer and int(as_expr(s)) > 0 else None
 
 
@@ -146,11 +144,8 @@ def axis_affine(
     if len(used) != 1:
         return None
     v = used[0]
-    try:
-        coeff = symbolic.simplify(sympy.diff(idx, v))
-        off = symbolic.simplify(idx - coeff * v)
-    except Exception:
-        return None
+    coeff = symbolic.simplify(sympy.diff(idx, v))
+    off = symbolic.simplify(idx - coeff * v)
     if not (as_basic(coeff).is_Integer and int(as_expr(coeff)) > 0):
         return None
     if any(lv in as_basic(off).free_symbols for lv in loop_var_syms):
@@ -784,7 +779,7 @@ def loads_only(blocks: Sequence[ControlFlowBlock], sdfg: dace.SDFG) -> bool:
 
 def written_in(region: ControlFlowRegion) -> set[str]:
     """The containers written inside ``region``."""
-    return {n.data for st in region.states() for n in st.data_nodes() if st.in_degree(n) > 0}
+    return {n.data for st in region.states() for n in st.data_nodes() if is_written(st, n)}
 
 
 def safe_guard_bindings(
@@ -999,6 +994,8 @@ def match_gathered_product(nest: LoopRegion) -> Product | None:
             return None
     if isinstance(node, Gemm) and not same_in_every_iteration(node.alpha, nest):
         return None
+    if state.out_degree(node) != 1:
+        return None  # an ordering edge leaves it too, which the lifted product would not keep
     (out,) = state.out_edges(node)
     result = out.dst
     sdfg = state.sdfg
@@ -1024,7 +1021,7 @@ def match_gathered_product(nest: LoopRegion) -> Product | None:
     for region in nest.all_control_flow_regions():
         if region is not guard:
             other_reads.update(loop_analysis.control_reads(region, nested=False))
-    outside_loads = {n.data for st in nest.states() if st not in loads for n in st.data_nodes() if st.in_degree(n)}
+    outside_loads = {n.data for st in nest.states() if st not in loads for n in st.data_nodes() if is_written(st, n)}
     if (
         (loop_analysis.control_reads(nest) - loaded) & written_in(nest)
         or load_reads & written_in(nest)
@@ -1243,7 +1240,7 @@ def nest_transient_escapes(
     written: dict[str, None] = {}
     for state in nest_states:
         for node in state.data_nodes():
-            if node in nest_nodes and state.in_degree(node) > 0 and node.data != output_array:
+            if node in nest_nodes and is_written(state, node) and node.data != output_array:
                 desc = sdfg.arrays.get(node.data)
                 if desc is not None and desc.transient:
                     written[node.data] = None
@@ -1626,7 +1623,7 @@ class LiftContractions(ppl.Pass):
             subsets.Range(in_ranges),
             subsets.Range(out_ranges),
         )
-        self.replace_nest(cfg, outer, sdfg, plan, in_desc, out_desc, d)
+        self.replace_nest(cfg, outer, plan, in_desc, d)
         return True
 
     def try_rank_k(self, cfg: ControlFlowRegion, outer: LoopRegion, sdfg: dace.SDFG) -> bool:
@@ -1780,10 +1777,8 @@ class LiftContractions(ppl.Pass):
         self,
         cfg: ControlFlowRegion,
         outer: LoopRegion,
-        sdfg: dace.SDFG,
         plan: Plan,
         in_desc: dace.data.Data,
-        out_desc: dace.data.Data,
         d: int,
     ) -> None:
         """Splice ``outer`` out, replacing the nest with a state holding the

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Ordering invariants of the vectorizer pipeline, and its entry canonicalization.
 
 The canonicalize recipe used to own ``LowerITEToFpFactor`` and ``SplitTasklets``; the ordering
@@ -13,7 +14,7 @@ import warnings
 import pytest
 
 import dace
-from dace.libraries.standard.nodes.fill import FillLibraryNode
+from dace.libraries.blas import Dot
 from dace.transformation.passes.canonicalize.pipeline import StructuralCleanup
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
@@ -94,23 +95,19 @@ def test_the_semantic_lifts_do_not_run_inside_the_vectorizer():
         assert lift not in names
 
 
-def fill_lifted_memset(name: str) -> dace.SDFG:
-    """``for i: A[i, 0:N] = 0.0`` with the row store already a ``FillLibraryNode`` -- the shape
-    canonicalize's ``lift_copy`` stage leaves behind for a pure zero-init nest."""
+def row_dots(name: str) -> dace.SDFG:
+    """``for i: r[i] = dot(A[i, 0:N], B[i, 0:N])`` -- a map whose body is one library node the tiler does not open."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [N_SYM, N_SYM], dace.float64)
+    sdfg.add_array("B", [N_SYM, N_SYM], dace.float64)
+    sdfg.add_array("r", [N_SYM], dace.float64)
     state = sdfg.add_state()
     entry, exit_node = state.add_map("rows", {"i": "0:N"})
-    node = FillLibraryNode(name="memsetLib_A_0")
-    state.add_node(node)
-    state.add_nedge(entry, node, dace.Memlet())
-    state.add_memlet_path(
-        node,
-        exit_node,
-        state.add_write("A"),
-        src_conn=FillLibraryNode.OUTPUT_CONNECTOR_NAME,
-        memlet=dace.Memlet("A[i, 0:N]"),
-    )
+    dot = Dot("dot")
+    for operand, connector in (("A", "_x"), ("B", "_y")):
+        row = dace.Memlet(f"{operand}[i, 0:N]")
+        state.add_memlet_path(state.add_read(operand), entry, dot, dst_conn=connector, memlet=row)
+    state.add_memlet_path(dot, exit_node, state.add_write("r"), src_conn="_result", memlet=dace.Memlet("r[i]"))
     return sdfg
 
 
@@ -140,7 +137,7 @@ def test_a_kernel_the_tiler_leaves_untouched_says_so():
     pass skips it and the orchestrator emits nothing -- and it must SAY it emitted nothing. The
     silence read exactly like a successful vectorization, which is how a caller ended up comparing
     a kernel against itself."""
-    messages = vectorize_and_collect_warnings(fill_lifted_memset("untiled_memset"))
+    messages = vectorize_and_collect_warnings(row_dots("untiled_dots"))
     assert any("tiled nothing" in m for m in messages), messages
     # Not a refusal: nothing was restored, and the callers that audit refusals grep that phrase.
     assert not any("refusing to vectorize" in m for m in messages), messages

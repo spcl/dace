@@ -4802,6 +4802,16 @@ static inline void dace_blas_team_grid(int64_t m, int64_t n, int64_t min_tile, i
 """
 
 
+#: The initialization of the ``OpenBLASLapack`` environment, which has the reason, as a load-time constructor.
+OPENBLAS_LAPACK_DEFINITION = """\
+// Compute LAPACK's machine constants ahead of any team: their first computation is not thread-safe in every OpenBLAS.
+__attribute__((constructor)) static void cpf_compute_lapack_constants(void) {
+    LAPACKE_dlamch('E');
+    LAPACKE_slamch('E');
+}
+"""
+
+
 def openblas_link(code: str) -> tuple[str, ...]:
     """OpenBLAS, after the separate LAPACKE of a distro that packages it apart (Debian, Ubuntu: liblapacke); an OpenBLAS
     that bundles LAPACKE has no such library."""
@@ -4923,6 +4933,7 @@ VENDOR_LIBRARIES: dict[str, VendorLibrary] = {
     "OpenBLAS": VendorLibrary(
         ("<cblas.h>", "<lapacke.h>"), openblas_link, OPENBLAS_THREADS_DEFINITION, families=("blas", "lapack")
     ),
+    "OpenBLASLapack": VendorLibrary((), (), OPENBLAS_LAPACK_DEFINITION, families=("lapack",)),
     # The expansion refuses an unplannable layout by throwing.
     "FFTW3": VendorLibrary(
         ("<fftw3.h>",), fftw3_link, cxx_headers=("<stdexcept>",), wrapper=FFT_PLANS_WRAPPER, families=("fftw",)

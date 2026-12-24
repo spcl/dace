@@ -1,4 +1,5 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import os
 import tempfile
 
@@ -243,10 +244,10 @@ def test_hash_cache_differs_for_another_backend_dialect(unlaunched, tmp_path):
     with dace.config.set_temporary("cache", value="hash"):
         with dace.config.set_temporary("compiler", "python", "tile_dialect", value="triton"):
             triton_folder = sdfg.build_folder
-        with dace.config.set_temporary("compiler", "python", "tile_dialect", value="tilelang"):
-            tilelang_folder = sdfg.build_folder
-            assert sdfg.build_folder == tilelang_folder
-    assert triton_folder != tilelang_folder
+        with dace.config.set_temporary("compiler", "python", "tile_dialect", value="cutile"):
+            cutile_folder = sdfg.build_folder
+            assert sdfg.build_folder == cutile_folder
+    assert triton_folder != cutile_folder
 
 
 def test_hash_cache_differs_for_a_different_program(unlaunched, tmp_path):

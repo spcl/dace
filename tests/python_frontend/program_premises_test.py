@@ -1,0 +1,91 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""``@dace.program(premises=...)`` records facts of the arguments' contents on the parsed SDFG. They serialize, and
+``ParallelizeLoops`` uses them without proving them."""
+
+import numpy as np
+import pytest
+import sympy
+
+import dace
+from dace import PremiseKind as P
+from dace.sdfg.state import LoopRegion
+from dace.symbolic import DistinctGroup, FactKind, Premise, permutation
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+
+M = dace.symbol("M")
+N = dace.symbol("N")
+NNZ = dace.symbol("NNZ")
+
+
+def loop_variables(sdfg: dace.SDFG) -> set[str]:
+    return {
+        r.loop_variable
+        for sd in sdfg.all_sdfgs_recursive()
+        for r in sd.all_control_flow_regions()
+        if isinstance(r, LoopRegion)
+    }
+
+
+@dace.program(premises={"perm": [P.PERMUTATION, P.NONNEGATIVE]})
+def scatter_through_permutation(perm: dace.int64[M], val: dace.float64[M], out: dace.float64[M]):
+    for r in range(M):
+        out[perm[r]] = val[r] * 2.0
+
+
+@dace.program(premises={"indptr": [P.NONDECREASING], "indices": [P.SEGMENT_INJECTIVE(segments="indptr")]})
+def scatter_rows(
+    indptr: dace.int64[M + 1], indices: dace.int64[NNZ], vals: dace.float64[NNZ], dense: dace.float64[M, N]
+):
+    for i in range(M):
+        for k in range(indptr[i], indptr[i + 1]):
+            dense[i, indices[k]] = vals[k]
+
+
+@dace.program(premises={"missing": [P.NONNEGATIVE]})
+def names_no_argument(A: dace.float64[M]):
+    A[:] = 1.0
+
+
+def test_declared_premises_serialize_and_map_the_scatter():
+    sdfg = scatter_through_permutation.to_sdfg(simplify=True)
+    assert sdfg.premises("perm") == (permutation(0, M - 1), Premise(FactKind.BOUND, sympy.Integer(0)))
+    assert dace.SDFG.from_json(sdfg.to_json()).premises("perm") == sdfg.premises("perm")
+    ParallelizeLoops().apply_pass(sdfg, {})
+    assert "r" not in loop_variables(sdfg)
+    perm = np.random.default_rng(0).permutation(20).astype(np.int64)
+    val, out = np.arange(20, dtype=np.float64), np.zeros(20)
+    sdfg(perm=perm, val=val, out=out, M=20)
+    ref = np.zeros(20)
+    ref[perm] = val * 2.0
+    assert np.array_equal(out, ref)
+
+
+def test_csr_premises_declare_nondecreasing_row_pointers_and_unique_columns_per_row():
+    sdfg = scatter_rows.to_sdfg(simplify=True)
+    ((ptr_fact,), (col_fact,)) = sdfg.premises("indptr"), sdfg.premises("indices")
+    assert ptr_fact.kind is FactKind.ORDER and (str(ptr_fact.lo), str(ptr_fact.hi)) == ("0", "M")
+    assert col_fact == Premise(FactKind.DISTINCT, group=DistinctGroup.SEGMENT, segments="indptr")
+    assert not sdfg.premises("vals")
+    ParallelizeLoops().apply_pass(sdfg, {})
+    assert not loop_variables(sdfg)
+    indptr = np.array([0, 2, 2, 5], dtype=np.int64)
+    indices = np.array([3, 0, 1, 4, 2], dtype=np.int64)
+    vals = np.arange(5, dtype=np.float64) + 1
+    dense = np.zeros((3, 5))
+    sdfg(indptr=indptr, indices=indices, vals=vals, dense=dense, M=3, N=5, NNZ=5)
+    ref = np.zeros((3, 5))
+    for i in range(3):
+        ref[i, indices[indptr[i] : indptr[i + 1]]] = vals[indptr[i] : indptr[i + 1]]
+    assert np.array_equal(dense, ref)
+
+
+def test_a_fact_of_no_argument_is_refused():
+    with pytest.raises(KeyError):
+        names_no_argument.to_sdfg(simplify=False)
+
+
+if __name__ == "__main__":
+    test_declared_premises_serialize_and_map_the_scatter()
+    test_csr_premises_declare_nondecreasing_row_pointers_and_unique_columns_per_row()
+    test_a_fact_of_no_argument_is_refused()

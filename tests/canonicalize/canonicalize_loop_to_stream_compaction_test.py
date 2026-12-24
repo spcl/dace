@@ -19,11 +19,11 @@ import numpy as np
 import pytest
 
 import dace
+from dace import PremiseKind as P
 from dace import subsets, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.symbolic import permutation
 from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import (
     IDX_PREFIX,
@@ -769,6 +769,21 @@ def test_refuse_break():
     assert not lifted(build(has_break))
 
 
+# Reproducer: counting the accesses required both sides of a copy, "TypeError" where its memlet names one
+def test_a_copy_naming_one_side_only_does_not_stop_the_compaction():
+    """``w -(v[0:4])-> v`` in the guarded body reads all of ``w``."""
+    sdfg = s341_kernel.to_sdfg(simplify=True)
+    sdfg.add_array("w", [4], dace.float64)
+    sdfg.add_transient("v", [4], dace.float64)
+    (guard,) = [b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, ConditionalBlock)]
+    state = next(b for b in guard.branches[0][1].all_control_flow_blocks() if isinstance(b, dace.SDFGState))
+    state.add_edge(state.add_read("w"), None, state.add_write("v"), None, dace.Memlet("v[0:4]"))
+    (loop,) = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+    cursor_written, cursor_read, plain_written, read = LiftScans().cursor_accesses(loop, "j", sdfg)
+    assert read["w"] == 1 and plain_written["v"] == 1
+    assert "w" not in cursor_read and "v" not in cursor_written
+
+
 def test_refuse_non_unit_stride():
     """``rank`` is indexed by ``i - start`` in unit steps, so a strided loop mis-indexes the mask."""
 
@@ -1328,7 +1343,7 @@ def filter_clearing_through_the_state(
         enabled[s] = 0
 
 
-@dace.program(facts={"front": permutation(0, NV - 1)})
+@dace.program(premises={"front": [P.INJECTIVE(low=0, high="NV - 1")]})
 def filter_clearing_through_a_permutation(
     front: dace.int64[NF], keep: dace.int64[NV], out: dace.int64[NF], enabled: dace.int64[NV]
 ):
@@ -1399,7 +1414,7 @@ def test_refuse_cursor_read_in_the_tail():
     assert np.array_equal(out, want_out) and np.array_equal(last, want_last)
 
 
-@dace.program(premises={"row_ptr": ["nondecreasing"], "col_idx": [{"segment_injective": {"segments": "row_ptr"}}]})
+@dace.program(premises={"row_ptr": [P.NONDECREASING], "col_idx": [P.SEGMENT_INJECTIVE(segments="row_ptr")]})
 def csr_children_append(
     rows: dace.int64[NF],
     row_ptr: dace.int64[NV + 1],
@@ -1538,6 +1553,7 @@ if __name__ == "__main__":
     test_refuse_guard_read_array_written_anywhere_by_the_body()
     test_refuse_continue_in_guard()
     test_refuse_break()
+    test_a_copy_naming_one_side_only_does_not_stop_the_compaction()
     test_refuse_non_unit_stride()
     test_refuse_side_effecting_body()
     test_refuse_a_count_the_cursor_indexes_nothing_with()

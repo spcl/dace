@@ -44,6 +44,7 @@ from dace.transformation.passes.length_one_array_scalar_conversion import Conver
 from dace.transformation.passes.lower_consume import LowerConsumeScopes
 from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
 from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
+from dace.transformation.passes.lower_symbol_mapping_reads import LowerSymbolMappingReads
 from dace.transformation.passes.mark_simd_maps import MarkSIMDMaps
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
 from dace.transformation.passes.multiple_buffering import LowerMultipleBuffering
@@ -53,6 +54,7 @@ from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
 from dace.transformation.passes.returns_to_output_buffers import ReturnsToOutputBuffers
 from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
+from dace.transformation.passes.undefined_stores import DropUndefinedStores
 from dace.transformation.passes.unique_names import UniqueNames
 
 
@@ -385,11 +387,16 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     # of this SDFG, and the failure it causes is a silent wrong number much later.
     warn_if_cxx_miscompiles_inline_selects()
 
+    # A store without contents (``np.empty`` in a loop body) informs passes only: no target gets code for it
+    DropUndefinedStores().apply_pass(sdfg, {})
     # Convert mismatched nested SDFG arguments before the copies they introduce are inferred and expanded.
     CastNestedSDFGArguments().apply_pass(sdfg, {})
 
     if validate:
         sdfg.validate()
+
+    # An array read in a symbol mapping has no edge: no generator knows the container's name there, or hands it over
+    LowerSymbolMappingReads().apply_pass(sdfg, {})
 
     if Config.get("compiler", "backend") == "python":
         from dace.codegen.python import PythonTarget, emit, prepare

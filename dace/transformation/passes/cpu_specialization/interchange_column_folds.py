@@ -37,7 +37,7 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
 from dace.sdfg import dealias, nodes, propagation
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, LoopRegion, ReturnBlock, SDFGState
+from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, LoopRegion, ReturnBlock, SDFGState, is_written
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
 from dace.transformation.interstate import map_loop_interchange as mli
@@ -257,7 +257,7 @@ def share_maximum(state: SDFGState, column: str, source: str) -> bool:
             continue
         if node.axes is None or list(node.axes) != [0]:
             continue
-        (src,), (dst,) = state.in_edges(node), state.out_edges(node)
+        src, dst = node.input_edge(state), node.output_edge(state)
         if not isinstance(src.src, nodes.AccessNode) or src.src.data != source or state.in_degree(src.src) != 0:
             continue
         if not isinstance(dst.dst, nodes.AccessNode) or src.data.subset != subsets.Range.from_array(
@@ -267,15 +267,18 @@ def share_maximum(state: SDFGState, column: str, source: str) -> bool:
         out_desc = sdfg.arrays[dst.dst.data]
         if dst.data.subset != subsets.Range.from_array(out_desc) or out_desc.shape != sdfg.arrays[column].shape:
             continue
-        if any(isinstance(n, nodes.AccessNode) and n.data == column and state.in_degree(n) > 0 for n in state.nodes()):
+        if any(isinstance(n, nodes.AccessNode) and n.data == column and is_written(state, n) for n in state.nodes()):
             continue
         reader = src.src
+        before, after = state.ordering_neighbors(node)
         state.remove_node(node)
         if state.degree(reader) == 0:
             state.remove_node(reader)
         copy_memlet = Memlet.from_array(column, sdfg.arrays[column])
         copy_memlet.other_subset = subsets.Range.from_array(out_desc)
-        state.add_edge(state.add_read(column), None, dst.dst, None, copy_memlet)
+        copied = state.add_read(column)
+        state.add_edge(copied, None, dst.dst, None, copy_memlet)
+        state.carry_order(before, after, [copied], [dst.dst])
         return True
     return False
 
@@ -421,7 +424,7 @@ def interchange(m: Match) -> list[SDFGState]:
     drop_unused(init_body, init_used | set(m.carried))
     init_state = state.parent_graph.add_state_before(state, f"{state.label}_init")
     ins = {c: None for c in nsdfg.in_connectors if c in init_used}
-    init_written = {n.data for n in m.init.data_nodes() if m.init.in_degree(n) > 0}
+    init_written = {n.data for n in m.init.data_nodes() if is_written(m.init, n)}
     outs = {c: None for c in nsdfg.out_connectors if c in init_written}
     outs.update(dict.fromkeys(m.carried))
     init_node = init_state.add_nested_sdfg(init_body, ins, outs, symbol_mapping=dict(nsdfg.symbol_mapping))
@@ -464,7 +467,7 @@ def interchange(m: Match) -> list[SDFGState]:
             else:
                 nsdfg.remove_out_connector(conn)
     drop_unused(nsdfg.sdfg, fold_used | set(m.carried))
-    fold_written = {n.data for st in loop_states(m.loop) for n in st.data_nodes() if st.in_degree(n) > 0}
+    fold_written = {n.data for st in loop_states(m.loop) for n in st.data_nodes() if is_written(st, n)}
     for name in m.carried:
         nsdfg.add_in_connector(name)
         carry_in(state, nsdfg, entry, name)

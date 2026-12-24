@@ -23,6 +23,8 @@ is never rounded up. A kernel stays unchanged, with the reason in the pass resul
 * has a write-conflict-resolved output, is a tree reduction, or is already tiled into thread blocks,
 * spans fewer elements of ``threadIdx.x`` than one word holds,
 * branches on data that differs per lane,
+* holds a loop in its body while the tiled extent is not provably divisible by ``w`` (the branched remainder
+  would duplicate the loop and run both arms serially in the last warp),
 * holds a body the vectorizer refuses (an inner map, a library node, per-lane control flow), or one whose nested
   SDFG body flattening cannot inline and that indexes by the lane (the vectorizer then leaves the map scalar, which
   only the vectorization shows).
@@ -41,7 +43,7 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, dtypes, properties, symbolic
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock
+from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
 from dace.subsets import as_range
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
@@ -50,6 +52,7 @@ from dace.transformation.passes.canonicalize.annotate_loop_kinds import label_lo
 from dace.transformation.passes.gpu_block_size_selection import map_is_tree_reduction, scope_contains_threadblock_map
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import is_kernel
 from dace.transformation.passes.privatize_transients import privatize_interior_transients
+from dace.transformation.passes.vectorization.split_map_for_tile_remainder import unproven_strides
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     NO_VECTORIZE_MARKER,
     is_vectorizable_map,
@@ -86,6 +89,26 @@ def inner_lane_names(node: nodes.NestedSDFG, outer: OrderedSet[str]) -> OrderedS
     )
 
 
+def kernel_has_inner_loop(state: SDFGState, kernel: nodes.MapEntry) -> bool:
+    """Whether ``kernel``'s body holds a ``LoopRegion`` at any nesting depth."""
+    for node in state.scope_subgraph(kernel, include_entry=False, include_exit=False).nodes():
+        if isinstance(node, nodes.NestedSDFG) and any(
+            isinstance(region, LoopRegion) for region in node.sdfg.all_control_flow_regions(recursive=True)
+        ):
+            return True
+    return False
+
+
+def extent_divisible_by(state: SDFGState, kernel: nodes.MapEntry, width: int) -> bool:
+    """Whether the innermost dimension of ``kernel`` is provably a multiple of ``width``."""
+    lb, ub, step = kernel.map.range.ranges[-1]
+    if symbolic.simplify(step) != 1:
+        return True
+    trip = symbolic.simplify(ub - lb + 1)
+    facts = SymbolResolver().facts_at(state, kernel)
+    return symbolic.ask(symbolic.Relation(symbolic.RelationKind.DIVIDES, width, trip), facts) is symbolic.Truth.TRUE
+
+
 def vector_width(
     state: SDFGState, kernel: nodes.MapEntry, tile_widths: dict[nodes.MapEntry, tuple[int, ...]]
 ) -> int | str:
@@ -120,6 +143,12 @@ def vector_width(
             coefficient = symbolic.simplify(begin.diff(free[lane]))
             if not unit or coefficient != 1:
                 return f"{memlet.data} is not unit stride along {lane}"
+            unproven = unproven_strides(desc)
+            if unproven:
+                stride, chunk = unproven[0]
+                return (
+                    f"the row length {stride} of {memlet.data} may be no multiple of the {chunk} elements a load takes"
+                )
             offsets.setdefault(memlet.data, OrderedSet()).add(symbolic.simplify(begin))
             widest = max(widest, desc.dtype.bytes)
     stencils = [name for name, begins in offsets.items() if len(begins) > 1]
@@ -140,6 +169,8 @@ def vector_width(
     width = WORD_BYTES // widest
     if map_tile_widths(state, kernel, (width,), tile_widths) != (width,):
         return f"{lane} spans fewer than {width} elements"
+    if kernel_has_inner_loop(state, kernel) and not extent_divisible_by(state, kernel, width):
+        return f"its body holds a loop and {lane}'s extent is not provably divisible by {width}"
     return width
 
 

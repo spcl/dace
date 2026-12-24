@@ -53,6 +53,8 @@ from dace.transformation import helpers as xfh
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
 from dace.transformation.passes import analysis as ap
 from dace.transformation.passes import gpu_shared_memory, move_array_out_of_kernel
+from dace.transformation.passes.gpu_specialization.read_range_elements_on_host import ReadRangeElementsOnHost
+from dace.transformation.passes.gpu_specialization.tile_unsized_thread_block_maps import TileUnsizedThreadBlockMaps
 from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
 from dace.transformation.passes.shared_memory_synchronization import (
     DefaultSharedMemorySync,
@@ -64,8 +66,9 @@ if TYPE_CHECKING:
     from dace.codegen.targets.framecode import DaCeCodeGenerator
 
 #: Host flags a device compiler must not be handed: warnings that only fire inside the CUDA headers,
-#: and position-independent code, which CMake already adds itself for a shared library.
-HOST_FLAGS_NOT_FORWARDED = frozenset({"-Wall", "-Wextra", "-fPIC"})
+#: position-independent code, which CMake already adds itself for a shared library, and GCC's switch for loops that
+#: several threads share, which hipcc refuses and no device unit holds.
+HOST_FLAGS_NOT_FORWARDED = frozenset({"-Wall", "-Wextra", "-fPIC", compiler_family.GNU_NO_STORE_RACES})
 
 
 def forwarded_host_args() -> list[str]:
@@ -309,6 +312,9 @@ class CUDACodeGen(TargetCodeGenerator):
             sdfg.name + "_" + "cuda", "", self.language, CUDACodeGen, "CUDA", target_type=target_type
         )
 
+        # Before the streams and events are assigned, which order the copy of an element from the device
+        ReadRangeElementsOnHost().apply_pass(sdfg, {})
+
         # Maps that run in strides of the thread block or the grid become loops in maps of the block or grid. Before
         # arrays move out of the kernel, so that they get a slice per thread rather than one per iteration, whose number
         # may be unknown at launch.
@@ -322,6 +328,9 @@ class CUDACodeGen(TargetCodeGenerator):
             # The moved arrays bring new connectors and access nodes, which code generation already typed for the rest.
             infer_types.infer_connector_types(sdfg)
             infer_types.set_default_schedule_and_storage_types(sdfg, None)
+
+        # A launch evaluates the size of every thread-block map
+        TileUnsizedThreadBlockMaps().apply_pass(sdfg, {})
 
         # TODO: Below implementation is a bit wasteful to iterate over all nodes.
         # Better: Do this in a dedicated pass and do not e.g. recurse further into

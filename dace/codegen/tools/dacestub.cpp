@@ -107,12 +107,10 @@ DACE_EXPORTED void unload_library(void *hLibrary) {
         if (dladdr(query, &owner) && owner.dli_fname)
             dlopen(owner.dli_fname, RTLD_NOW | RTLD_NODELETE);
     }
-    // Other libraries that must outlive the program are pinned the same way:
-    // - the GPU runtime: unmapped with the last library that loaded it, HIP/HSA cannot start again in this
-    //   process, so any later user (CuPy, the next program) finds no device.
-    // - mimalloc: it registers a destructor for every thread that allocated, and does not take it back when it is
-    //   unmapped. The next OpenMP pool thread to exit, when a team shrinks, would call into unmapped memory.
-    const char *kept_symbols[] = {"hipGetDevice", "cudaGetDevice", "mi_malloc_aligned"};
+    // The GPU runtime must outlive the program too, and is pinned the same way: unmapped with the last library that
+    // loaded it, HIP/HSA cannot start again in this process, so any later user (CuPy, the next program) finds no
+    // device.
+    const char *kept_symbols[] = {"hipGetDevice", "cudaGetDevice"};
     for (const char *kept_symbol : kept_symbols) {
         void *query = dlsym(hLibrary, kept_symbol);
         Dl_info owner;

@@ -1799,7 +1799,7 @@ class LibraryNode(CodeNode):
     #: The connectors an expansion reads as matrices: a 2-D subset keeps both its dimensions, whatever their extent.
     matrix_connectors: tuple[str, ...] = ()
 
-    def operand_dims(self, connector: str, subset: sbs.Subset, array, operand) -> list[int] | None:
+    def operand_dims(self, connector: str, subset: sbs.Subset, array, operand, state=None) -> list[int] | None:
         """The dimensions of ``subset`` of ``array`` that are the operand on ``connector`` of descriptor ``operand`` (a
         View of that slice), read under :attr:`operand_subsets`: every dimension of extent other than 1 and, of the
         unit dimensions, the first ones that leave the operand's rank. ``None`` where the node cannot read the subset
@@ -2072,8 +2072,10 @@ class LibraryNode(CodeNode):
         transformation.setup_match(sdfg, cfg_id, state_id, subgraph, 0)
         if not transformation.can_be_applied(actual_state, 0, sdfg):
             raise RuntimeError("Library node expansion applicability check failed.")
-        sdfg.append_transformation(transformation)
+        entry = sdfg.append_transformation(transformation)
         transformation.apply(actual_state, sdfg, **expansion_kwargs)
+        if entry is not None:
+            entry.record(transformation)
         return target_implementation
 
     @classmethod

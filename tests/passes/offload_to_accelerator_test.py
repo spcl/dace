@@ -61,15 +61,14 @@ def tsvc_sdfg(name: str) -> dace.SDFG:
     return tsvc.to_sdfg(kernel, name, simplify=True)
 
 
-def canonicalized_with_gpu_inputs(sdfg: dace.SDFG, lift: bool = True) -> dace.SDFG:
+def canonicalized_with_gpu_inputs(sdfg: dace.SDFG) -> dace.SDFG:
     """``sdfg`` after ``canonicalize``, with every signature array pinned to the device.
 
     Pinning is what makes the assertions below about copy PLACEMENT rather than copy count: with
     the inputs already on the GPU, the only copies left in the graph are the ones some branch
-    genuinely asked for. ``lift=False`` keeps a guard's ``inc == 0`` arm the sequential loop that the guard tests place
-    copies around; lifting turns it into a parallel Reduce.
+    genuinely asked for.
     """
-    canonicalize(sdfg, validate=False, validate_all=False, peel_limit=4, lift=lift)
+    canonicalize(sdfg, validate=False)
     for desc in sdfg.arrays.values():
         if not desc.transient:
             desc.storage = dtypes.StorageType.GPU_Global
@@ -112,7 +111,7 @@ def guard_block(sdfg: dace.SDFG) -> ConditionalBlock:
 def test_the_guarded_kernel_still_canonicalizes_to_a_parallel_and_a_sequential_arm():
     """Guard on the fixture itself: everything below is vacuous if the shape stops appearing, and a
     silently-vacuous placement test is worse than no test."""
-    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
+    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
     branches = guard_block(sdfg).branches
     assert len(branches) == 2, f"expected a parallel arm and a fallback; got {len(branches)} branches"
 
@@ -120,7 +119,7 @@ def test_the_guarded_kernel_still_canonicalizes_to_a_parallel_and_a_sequential_a
 def test_the_fallback_arm_owns_its_copies():
     """The sequential arm round-trips through the host; the parallel arm and the enclosing region
     stay clear of it."""
-    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
+    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
     sdfg.validate()
 
@@ -153,7 +152,7 @@ def test_the_fallback_copies_in_before_it_runs_and_out_after():
     """Placement is not enough -- the copy has to be ORDERED against the loop. A copy-in scheduled
     after the loop feeds it whatever the device buffer held, and a copy-out scheduled before it
     publishes a stale result."""
-    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
+    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
 
     sequential = next(
@@ -184,7 +183,7 @@ def test_apply_gpu_transformations_offloads_with_the_pass():
     one; the transformation it replaced started on the host and never needed such a copy, so the
     ``_host`` name is the signature of which offloader ran.
     """
-    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
+    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
     sdfg.apply_gpu_transformations(validate=False, simplify=False)
     sdfg.validate()
 
@@ -202,8 +201,8 @@ def test_simplify_is_honoured_by_the_offloading(monkeypatch):
     calls = []
     original = dace.SDFG.simplify
     # Built before the counter is in place: canonicalize simplifies on its own
-    plain = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
-    simplified = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
+    plain = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
+    simplified = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
 
     def counting_simplify(self, *args, **kwargs):
         calls.append(self)
@@ -1509,7 +1508,7 @@ def test_the_sequential_arm_of_a_guarded_loop_keeps_its_host_copies():
     """
     from dace.transformation.passes.offloading.offload_to_accelerator import in_sequential_specialization_arm
 
-    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
+    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
     conditionals = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
     assert conditionals, "the kernel lost its guard, so this test would pass without checking one"
 
@@ -1863,14 +1862,15 @@ def test_a_library_node_folding_onto_its_output_has_it_copied_in():
     assert copied_in == {"A", "B", "C"}
 
 
-def flags_from_array_elements() -> dace.SDFG:
-    """``flag = on[0]; active = flag != 0 and w[0] > 0``, then a map that reads ``active``."""
+def flags_from_array_elements(blocks: bool) -> dace.SDFG:
+    """``flag = on[0]; active = flag != 0 and w[0] > 0``, then a map that reads ``active``, in a map over ``blocks``."""
     sdfg = dace.SDFG("flags_from_array_elements")
     sdfg.add_array("on", [1], dace.int32)
     sdfg.add_array("A", [20], dace.float64)
     sdfg.add_array("B", [20], dace.float64)
     sdfg.add_scalar("flag", dace.int32, transient=True)
     sdfg.add_scalar("active", dace.bool_, transient=True)
+    sdfg.add_array("C", [2, 20], dace.float64)
     state = sdfg.add_state()
     flag, active = state.add_access("flag"), state.add_access("active")
     load = state.add_tasklet("load_flag", {"inp"}, {"out"}, "out = inp")
@@ -1880,6 +1880,16 @@ def flags_from_array_elements() -> dace.SDFG:
     state.add_edge(flag, None, combine, "inp", dace.Memlet("flag[0]"))
     state.add_edge(state.add_read("A"), None, combine, "w", dace.Memlet("A[0]"))
     state.add_edge(combine, "out", active, None, dace.Memlet("active[0]"))
+    if blocks:
+        scale = state.add_tasklet("scale", {"a", "c"}, {"b"}, "b = a if c else 0.0")
+        outer_entry, outer_exit = state.add_map("blocks", {"b": "0:2"})
+        entry, exit_node = state.add_map("scale_map", {"i": "0:20"})
+        for node, connector, memlet in ((state.add_read("A"), "a", "A[i]"), (active, "c", "active[0]")):
+            state.add_memlet_path(node, outer_entry, entry, scale, dst_conn=connector, memlet=dace.Memlet(memlet))
+        state.add_memlet_path(
+            scale, exit_node, outer_exit, state.add_write("C"), src_conn="b", memlet=dace.Memlet("C[b, i]")
+        )
+        return sdfg
     state.add_mapped_tasklet(
         "scale",
         {"i": "0:20"},
@@ -1892,18 +1902,25 @@ def flags_from_array_elements() -> dace.SDFG:
     return sdfg
 
 
-def test_scalar_flags_computed_from_array_elements_stay_on_the_host():
-    """A kernel takes a scalar by value, so the tasklets that compute the flags need no kernel of their own."""
-    sdfg = flags_from_array_elements()
+@pytest.mark.parametrize("blocks", (False, True))
+def test_scalar_flags_computed_from_array_elements_stay_on_the_host(blocks):
+    """A kernel takes a scalar by value, so the tasklets that compute the flags need no kernel of their own, also where a
+    host map launches the kernels."""
+    sdfg = flags_from_array_elements(blocks)
     # The signature arrays arrive on the device, as a GPU caller passes them
-    for name in ("on", "A", "B"):
+    for name in ("on", "A", "B", "C"):
         sdfg.arrays[name].storage = dtypes.StorageType.GPU_Global
+    host = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and n.map.label == "blocks"]
 
-    OffloadToAccelerator().apply_pass(sdfg, {})
+    OffloadToAccelerator(host_maps=host).apply_pass(sdfg, {})
     sdfg.validate()
 
-    maps = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
-    assert [entry.map.label for entry in maps] == ["scale_map"]
+    kernels = [
+        node.map.label
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and node.map.schedule in dtypes.GPU_SCHEDULES
+    ]
+    assert kernels == ["scale_map"]
     assert isinstance(sdfg.arrays["flag"], dace.data.Scalar)
     assert isinstance(sdfg.arrays["active"], dace.data.Scalar)
 
@@ -2053,6 +2070,72 @@ def test_a_guarded_element_load_runs_only_under_its_guard(n):
     assert out.tolist() == [10, 15 if n > 5 else -1]
 
 
+def loads_per_iteration_sdfg(end: str) -> dace.SDFG:
+    """``for i in range(4): s = table[1, i]; out[i] = s`` beside a kernel over ``B``. The memlet of the load names the
+    ``end`` of the copy."""
+    sdfg = dace.SDFG(f"loads_per_iteration_{end}")
+    sdfg.add_array("table", [2, 4], dace.int32, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("B", [20], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("out", [4], dace.int32)
+    sdfg.add_scalar("s", dace.int32, transient=True)
+    loop = LoopRegion("rows", "i < 4", "i", "i = 0", "i = i + 1", sdfg=sdfg)
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("load", is_start_block=True)
+    element = state.add_access("s")
+    memlet = {"source": "table[1, i] -> [0]", "target": "s[0] -> [1, i]"}[end]
+    state.add_edge(state.add_read("table"), None, element, None, dace.Memlet(memlet))
+    state.add_edge(element, None, state.add_write("out"), None, dace.Memlet("out[i]"))
+    kernel = sdfg.add_state_after(loop, "kernel")
+    kernel.add_mapped_tasklet(
+        "scale",
+        {"i": "0:20"},
+        {"a": dace.Memlet("B[i]")},
+        "b = 2 * a",
+        {"b": dace.Memlet("B[i]")},
+        external_edges=True,
+        schedule=dace.ScheduleType.GPU_Device,
+    )
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("end", ("source", "target"))
+def test_a_load_indexed_by_a_loop_stays_in_the_loop(end):
+    """gromacs_lincs loads ``a1 = bla[0, b]`` per row by a memlet that names ``a1``. The load was taken for ``a1[0]``,
+    which no loop changes, and ran once at entry with an iterator that had no value yet."""
+    sdfg = loads_per_iteration_sdfg(end)
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    loads = [
+        state for state in sdfg.states() for node in state.data_nodes() if node.data == "s" and state.in_degree(node)
+    ]
+    assert loads and all(isinstance(state.parent_graph, LoopRegion) for state in loads)
+
+
+def test_a_load_indexed_by_a_reassigned_argument_stays_behind_the_assignment():
+    """``n`` is an argument, but ``table[n]`` after ``n = n + 1`` is not the element that ``n`` names at entry."""
+    sdfg = dace.SDFG("reassigned_index")
+    sdfg.add_symbol("n", dace.int32)
+    sdfg.add_array("table", [10], dace.int32, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("out", [1], dace.int32)
+    sdfg.add_scalar("s", dace.int32, transient=True)
+    first = sdfg.add_state("first", is_start_block=True)
+    state = sdfg.add_state("load")
+    sdfg.add_edge(first, state, dace.InterstateEdge(assignments={"n": "n + 1"}))
+    element = state.add_access("s")
+    state.add_edge(state.add_read("table"), None, element, None, dace.Memlet("table[n]"))
+    state.add_edge(element, None, state.add_write("out"), None, dace.Memlet("out[0]"))
+    sdfg.validate()
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    (loading,) = [s for s in sdfg.states() for node in s.data_nodes() if node.data == "s" and s.in_degree(node)]
+    assert "n" in {name for edge in sdfg.in_edges(loading) for name in edge.data.assignments} or loading is state
+
+
 def test_a_guard_the_kernel_does_not_vary_leaves_no_state_unknown_to_the_later_steps():
     """Trying to hoist ``flag > 0`` splits the state beside the kernel; the steps after it have to see the split."""
     sdfg = bound_loads_sdfg(optional=False, flag="flag")
@@ -2060,4 +2143,28 @@ def test_a_guard_the_kernel_does_not_vary_leaves_no_state_unknown_to_the_later_s
 
     OffloadToAccelerator().apply_pass(sdfg, {})
 
+    sdfg.validate()
+
+
+@dace.program
+def bisect_rows(grid: dace.float64[LEN], x: dace.float64[LEN], out: dace.int64[LEN]):
+    for i in dace.map[0:LEN]:
+        lo = 0
+        hi = LEN - 1
+        for step in range(20):
+            mid = (lo + hi) // 2
+            if grid[mid] > x[i]:
+                hi = mid
+            else:
+                lo = mid
+        out[i] = lo
+
+
+def test_a_kernel_loading_single_elements_reads_the_argument_itself():
+    """The one element ``grid[mid]`` a kernel loads per step was taken for a host load that reads the copy made at
+    entry, and the whole kernel read ``grid_host`` (xsbench's bisection)."""
+    sdfg = canonicalized_with_gpu_inputs(bisect_rows.to_sdfg(simplify=True))
+    OffloadToAccelerator().apply_pass(sdfg, {})
+
+    assert "grid_host" not in sdfg.arrays
     sdfg.validate()

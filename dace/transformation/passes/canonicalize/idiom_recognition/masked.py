@@ -27,9 +27,17 @@ from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import (
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SDFGState,
+    is_written,
+)
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
 from dace.transformation.passes.canonicalize.guard_values import guard_source
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
@@ -81,6 +89,12 @@ def same_element(memlet: Memlet, array: str, index: tuple[sympy.Basic, ...]) -> 
     return len(points) == len(index) and all(symbolic.simplify(p - i) == 0 for p, i in zip(points, index))
 
 
+def element_read(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> Memlet:
+    """What ``edge`` reads of the access node it leaves. A copy's memlet may name its destination (``x[1]``, the source
+    in ``other_subset``); the subset is ``None`` where the memlet does not say."""
+    return Memlet(data=edge.src.data, subset=copy.deepcopy(edge.data.get_src_subset(edge, state)))
+
+
 def value_of(
     state: SDFGState,
     edge: MultiConnectorEdge[Memlet],
@@ -93,8 +107,7 @@ def value_of(
     ``staged`` values of scalars set in earlier states, and an opaque symbol per other read."""
     source = edge.src
     if isinstance(source, nodes.AccessNode):
-        # The element read from ``source``: a copy's memlet may name its destination (``x[1]``, source in other_subset)
-        read = Memlet(data=source.data, subset=copy.deepcopy(edge.data.get_src_subset(edge, state)))
+        read = element_read(state, edge)
         if same_element(read, *coeff):
             return COEFF
         if prior is not None and same_element(read, prior.data, tuple(b for b, end, step in prior.subset.ndrange())):
@@ -102,7 +115,7 @@ def value_of(
         desc = state.sdfg.arrays[source.data]
         if desc.transient and desc.total_size == 1 and state.in_degree(source) == 1:
             return value_of(state, state.in_edges(source)[0], coeff, prior, leaves, staged)
-        if state.in_degree(source) == 0 and source.data in staged:
+        if not is_written(state, source) and source.data in staged:
             return staged[source.data]  # set by a hoisted invariant (a loop preheader)
         leaves.append(sympy.Symbol(f"__masked_leaf{len(leaves)}"))
         return leaves[-1]
@@ -132,28 +145,39 @@ def readers_follow_writer(
     dominators: dict[ControlFlowBlock, set[ControlFlowBlock]],
 ) -> bool:
     """Whether one writer reaches every bare read of ``name`` on every control-flow path."""
-    readers = [
-        state
-        for state in states
-        if any(
-            node.data == name and state.in_degree(node) == 0 and state.out_degree(node) > 0
-            for node in state.data_nodes()
-        )
-    ]
+    readers = [state for state in states if name in loop_analysis.upward_exposed_reads(state)]
     return write_state not in readers and all(write_state in dominators.get(state, ()) for state in readers)
 
 
-def staged_values(states: list[SDFGState], coeff: tuple[str, tuple[sympy.Basic, ...]]) -> dict[str, sympy.Basic]:
+#: Per SDFG, its interstate edges by the symbol they assign, and the dominators of its blocks
+GuardFlow = dict[SDFG, tuple[dict[str, list[Any]], dict[ControlFlowBlock, set[ControlFlowBlock]]]]
+
+
+def flow_of(sdfg: SDFG, flow: GuardFlow) -> tuple[dict[str, list[Any]], dict[ControlFlowBlock, set[ControlFlowBlock]]]:
+    """The entry of ``sdfg`` in ``flow``, collected on first use. It holds while the control flow and its assignments
+    stay as they are."""
+    if sdfg not in flow:
+        assignments: dict[str, list[Any]] = {}
+        for edge in sdfg.all_interstate_edges():
+            for name in edge.data.assignments:
+                assignments.setdefault(name, []).append(edge)
+        dominators: dict[ControlFlowBlock, set[ControlFlowBlock]] = {}
+        sdutil.get_control_flow_block_dominators(sdfg, all_dom=dominators)
+        flow[sdfg] = assignments, dominators
+    return flow[sdfg]
+
+
+def staged_values(
+    states: list[SDFGState], coeff: tuple[str, tuple[sympy.Basic, ...]], flow: GuardFlow
+) -> dict[str, sympy.Basic]:
     """The value of each transient scalar that exactly one access node of ``states`` writes, by one edge."""
     writers: dict[str, list] = {}
     for state in states:
         for node in state.data_nodes():
             desc = state.sdfg.arrays[node.data]
-            if desc.transient and desc.total_size == 1 and state.in_degree(node):
+            if desc.transient and desc.total_size == 1 and is_written(state, node):
                 writers.setdefault(node.data, []).append((state, node))
-    dominators = {}
-    if writers and states:
-        sdutil.get_control_flow_block_dominators(states[0].sdfg, all_dom=dominators)
+    dominators = flow_of(states[0].sdfg, flow)[1] if writers and states else {}
     staged: dict[str, sympy.Basic] = {}
     for round_index in range(2):  # a staged value may read one staged before it
         for name, found in writers.items():
@@ -229,10 +253,10 @@ def access_checked(
     """Whether read ``edge`` needs no guard at a loaded index: the branch never writes the data, and each such
     index matches the guard's element in a same-extent dimension (QE ``vkb[ig, ikb]`` by ``deexx[ikb]``)."""
     arrays = state.sdfg.arrays
-    if edge.data.data in written or coeff[0] not in arrays:
+    if edge.src.data in written or coeff[0] not in arrays:
         return False
     guard_extents = arrays[coeff[0]].shape
-    shape = arrays[edge.data.data].shape
+    shape = arrays[edge.src.data].shape
     for (begin, end, step), extent in zip(read_subset.ndrange(), shape):
         index = symbolic.pystr_to_symbolic(begin)
         if not {str(f) for f in index.free_symbols} & loaded:
@@ -257,11 +281,13 @@ def vanishes(
     written: set[str] | None = None,
 ) -> bool:
     """Whether every store in ``state`` keeps its element when the coefficient is zero; a loaded index is read
-    only when access-checked (:func:`access_checked`)."""
+    only when access-checked (:func:`access_checked`). A copy that does not say what it reads or writes may not."""
     for edge in state.edges():
         if not isinstance(edge.src, nodes.AccessNode) or edge.data.is_empty():
             continue
         read_subset = edge.data.get_src_subset(edge, state)
+        if read_subset is None:
+            return False
         expressions = [bound for dimension in read_subset.ndrange() for bound in dimension]
         indirect = {str(s) for expr in expressions for s in expr.free_symbols} & loaded
         if edge.data.dynamic or (
@@ -276,18 +302,19 @@ def vanishes(
         return False  # a map, nested SDFG or library node: not checked
     for node in state.data_nodes():
         desc = state.sdfg.arrays[node.data]
-        if state.in_degree(node) == 0 or (desc.transient and desc.total_size == 1):
+        if not is_written(state, node) or (desc.transient and desc.total_size == 1):
             continue  # a read, or a staged value
         for edge in state.in_edges(node):
             if edge.data.is_empty():
                 continue  # an ordering edge stores nothing
-            if edge.data.dynamic or {str(f) for f in edge.data.subset.free_symbols} & loaded:
+            # The stored element is the destination's: a copy ``x_slice[0] -> x[1]`` names its source in ``data``
+            element = edge.data.get_dst_subset(edge, state)
+            if element is None or edge.data.dynamic or {str(f) for f in element.free_symbols} & loaded:
                 return False  # a scatter through an index array
             wcr = edge.data.wcr is not None
             if wcr and detect_reduction_type(edge.data.wcr) != dtypes.ReductionType.Sum:
                 return False
-            # The stored element is the destination's: a copy ``x_slice[0] -> x[1]`` names its source in ``data``
-            stored = Memlet(data=node.data, subset=copy.deepcopy(edge.data.get_dst_subset(edge, state)))
+            stored = Memlet(data=node.data, subset=copy.deepcopy(element))
             value = value_of(state, edge, coeff, None if wcr else stored, [], staged)
             try:
                 if value is None or symbolic.simplify(value.xreplace({COEFF: 0}) - (0 if wcr else PRIOR)) != 0:
@@ -344,7 +371,12 @@ def mask_reads(
     """Route every read of the coefficient element in ``state`` through ``__out = __in if P else 0``; ``P`` reads the
     ``scalars`` through connectors ``__in_<name>``."""
     sdfg = state.sdfg
-    for edge in [e for e in state.edges() if isinstance(e.src, nodes.AccessNode) and same_element(e.data, *coeff)]:
+    for edge in list(state.edges()):
+        if not isinstance(edge.src, nodes.AccessNode) or edge.data.is_empty():
+            continue
+        read = element_read(state, edge)
+        if not same_element(read, *coeff):
+            continue
         name, desc = sdfg.add_scalar("masked_coeff", sdfg.arrays[coeff[0]].dtype, transient=True, find_new_name=True)
         mask = state.add_tasklet(
             "mask_coeff",
@@ -355,15 +387,13 @@ def mask_reads(
         for scalar in scalars:
             state.add_edge(state.add_access(scalar), None, mask, f"__in_{scalar}", Memlet(f"{scalar}[0]"))
         masked = state.add_access(name)
-        # A copy's ``other_subset`` indexes its destination: the tasklet reads the source element only
-        state.add_edge(
-            edge.src, edge.src_conn, mask, "__in", Memlet(data=edge.data.data, subset=copy.deepcopy(edge.data.subset))
-        )
+        state.add_edge(edge.src, edge.src_conn, mask, "__in", read)
         state.add_edge(mask, "__out", masked, None, Memlet(f"{name}[0]"))
         destination = (
             copy.deepcopy(edge.data.get_dst_subset(edge, state)) if isinstance(edge.dst, nodes.AccessNode) else None
         )
-        state.add_edge(masked, None, edge.dst, edge.dst_conn, Memlet(data=name, subset="0", other_subset=destination))
+        value = Memlet(data=name, subset="0", other_subset=destination, wcr=edge.data.wcr)
+        state.add_edge(masked, None, edge.dst, edge.dst_conn, value)
         state.remove_edge(edge)
 
 
@@ -383,11 +413,14 @@ def names_used(sdfg: SDFG, skip: ConditionalBlock) -> set[str]:
 def mask_guards(sdfg: SDFG) -> int:
     """Replace guards on accumulation coefficients by masked reads; return how many guards were removed."""
     regions = []
+    # What ``guard_predicate`` reads of each SDFG, until a guard goes
+    flow: GuardFlow = {}
     # all_control_flow_blocks(recursive=True) also enters nested SDFGs: each block is unguarded in its own SDFG
     for block in [b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, ConditionalBlock)]:
-        region = unguard(block.sdfg, block)
+        region = unguard(block.sdfg, block, flow)
         if region is not None:
             regions.append(region)
+            flow.clear()
     if regions:
         # The guard's own computation is dead now: drop it, so a branch left alone in a loop body can be hoisted
         ppl.Pipeline([DeadDataflowElimination(), EmptyStateElimination()]).apply_pass(sdfg, {})
@@ -404,20 +437,18 @@ def spelled(source: str) -> sympy.Basic:
     return symbolic.pystr_to_symbolic(astutils.unparse(SympyCalls().visit(ast.parse(source, mode="eval").body)))
 
 
-def guard_predicate(sdfg: SDFG, cond: ConditionalBlock) -> tuple[sympy.Basic, list[tuple[Any, str]], list[str]] | None:
+def guard_predicate(
+    sdfg: SDFG, cond: ConditionalBlock, flow: GuardFlow
+) -> tuple[sympy.Basic, list[tuple[Any, str]], list[str]] | None:
     """The condition of ``cond`` over array elements and scalar arguments, or ``None``.
 
     A boolean symbol the SDFG assigns once, on an edge that precedes ``cond`` on every path, stands for its value,
     and so does any symbol the edge into ``cond`` assigns (an index symbol elsewhere stays one). A transient scalar
     written once, by a state that precedes ``cond``, stands for what that write stores. The result holds the
-    predicate, the (edge, name) assignments it read and the non-transient scalars it reads.
+    predicate, the (edge, name) assignments it read and the non-transient scalars it reads. ``flow`` is that of
+    :func:`flow_of`.
     """
-    assignments: dict[str, list[Any]] = {}
-    for edge in sdfg.all_interstate_edges():
-        for name in edge.data.assignments:
-            assignments.setdefault(name, []).append(edge)
-    dominators: dict[ControlFlowBlock, set[ControlFlowBlock]] = {}
-    sdutil.get_control_flow_block_dominators(sdfg, all_dom=dominators)
+    assignments, dominators = flow_of(sdfg, flow)
     preceding = dominators[cond]
     predicate = symbolic.pystr_to_symbolic(cond.branches[0][0].as_string)
     used: list[tuple[Any, str]] = []
@@ -471,8 +502,9 @@ class MaskGuards(ppl.Pass):
         return mask_guards(sdfg) or None
 
 
-def unguard(sdfg: SDFG, cond: ConditionalBlock) -> ControlFlowRegion | None:
-    """Mask a guard on an accumulation coefficient and drop it; returns the region ``cond`` sat in, else ``None``."""
+def unguard(sdfg: SDFG, cond: ConditionalBlock, flow: GuardFlow) -> ControlFlowRegion | None:
+    """Mask a guard on an accumulation coefficient and drop it; returns the region ``cond`` sat in, else ``None``.
+    ``flow`` is that of :func:`flow_of`."""
     region = cond.parent_graph
     if not isinstance(region, ControlFlowRegion) or len(cond.branches) != 1 or region.in_degree(cond) > 1:
         return None
@@ -480,7 +512,7 @@ def unguard(sdfg: SDFG, cond: ConditionalBlock) -> ControlFlowRegion | None:
     in_edges = region.in_edges(cond)
     if condition is None or any(not edge.data.is_unconditional() for edge in in_edges):
         return None
-    resolved = guard_predicate(sdfg, cond)
+    resolved = guard_predicate(sdfg, cond, flow)
     if resolved is None:
         return None
     predicate, used, scalars = resolved
@@ -495,9 +527,9 @@ def unguard(sdfg: SDFG, cond: ConditionalBlock) -> ControlFlowRegion | None:
     states = [b for b in branch.all_control_flow_blocks(recursive=True) if isinstance(b, SDFGState)]
     if not states or live_out_scalar_write(sdfg, states):
         return None
-    staged = staged_values(states, coeff)
+    staged = staged_values(states, coeff, flow)
     loaded = loaded_symbols(sdfg)
-    written = {n.data for state in states for n in state.data_nodes() if state.in_degree(n)}
+    written = {n.data for state in states for n in state.data_nodes() if is_written(state, n)}
     if set(scalars) & written:
         return None  # the masked read would see an operand the body has changed
     assigned = {
@@ -505,7 +537,7 @@ def unguard(sdfg: SDFG, cond: ConditionalBlock) -> ControlFlowRegion | None:
     }
     if not all(vanishes(state, coeff, staged, loaded, assigned, written) for state in states):
         return None
-    if any(node.data == coeff[0] and state.in_degree(node) for state in states for node in state.data_nodes()):
+    if any(node.data == coeff[0] and is_written(state, node) for state in states for node in state.data_nodes()):
         return None  # the body writes the coefficient array
     # The guard's symbols die with it unless something else reads them
     read = names_used(sdfg, cond)

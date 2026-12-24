@@ -400,6 +400,32 @@ def test_a_symbol_one_branch_assigns_and_the_join_reads_stays_free():
     assert "k" in sdfg.free_symbols
 
 
+def loop_assignment(name: str, guarded: bool) -> dace.SDFG:
+    """``for i in range(4)`` assigns ``k``, under ``a[0] > i`` if ``guarded``; a state after the loop reads ``k``."""
+    sdfg = symbol_sdfg(name)
+    loop = dace.sdfg.state.LoopRegion("loop", "i < 4", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop
+    if guarded:
+        block = dace.sdfg.state.ConditionalBlock("if_region", sdfg=sdfg)
+        body = dace.sdfg.state.ControlFlowRegion("then", sdfg=sdfg, parent=block)
+        block.add_branch(dace.sdfg.state.CodeBlock("a[0] > i"), body)
+        loop.add_node(block, is_start_block=True)
+    first = body.add_state("first", is_start_block=True)
+    body.add_edge(first, body.add_state("second"), dace.InterstateEdge(assignments={"k": "i"}))
+    sdfg.add_edge(loop, read_into(sdfg, "after", "k"), dace.InterstateEdge())
+    return sdfg
+
+
+def test_a_symbol_a_branch_in_a_loop_assigns_and_the_code_after_it_reads_stays_free():
+    """A search that finds nothing leaves ``k`` as the caller passed it (the pivot row of mixed_precision_ir)."""
+    assert "k" in loop_assignment("guarded_in_loop", guarded=True).free_symbols
+
+
+def test_a_symbol_every_iteration_assigns_is_not_asked_of_the_user():
+    assert "k" not in loop_assignment("every_iteration", guarded=False).free_symbols
+
+
 def branch_assignments(name: str, conditions: tuple[str, ...]) -> dace.SDFG:
     """Each of ``conditions`` guards a branch that assigns ``k``; a state after the block reads ``k``."""
     sdfg = symbol_sdfg(name)

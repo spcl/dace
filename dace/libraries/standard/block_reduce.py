@@ -164,8 +164,8 @@ def add_block_lane_map(state, label: str, lanes: int = BLOCK_COLLECTIVE_THREADS,
 #: reduce-shaped node (``Reduce``, ``Scan``, ``Dot``) reduces along one axis whose extent is bounded
 #: by the problem's feature width, so a thread block is the right amount of machine to point at it.
 #: Every BLAS node has one too (:mod:`dace.libraries.blas.block`), so a map around one product per iteration
-#: (doitgen) is a kernel rather than a host loop; the price is a device-scale product left in a map, which one
-#: block runs slowly (measured ~5e9 FLOP for one in-kernel BatchedMatMul), so a product wider than its map stays a
+#: is a kernel rather than a host loop; the price is a device-scale product left in a map, which one
+#: block runs slowly (measured ~5e9 FLOP for one in-kernel BatchedMatMul), so a product wider than its map (doitgen) stays a
 #: host call (:func:`~dace.transformation.passes.offloading.taskloop.result_wider_than_its_maps`). A node with none
 #: belongs in a device-wide call issued from the host.
 #:
@@ -658,20 +658,9 @@ def block_tasklet_sdfg(
     return nsdfg
 
 
-def select_implementation_by_schedule(node: nodes.LibraryNode, parent_state: SDFGState) -> str:
-    """The lowering an ``'Auto'`` node takes: a thread-block collective inside a GPU kernel, else
-    :func:`implementation_by_schedule`. A query; :func:`schedule_dispatch` commits the pick.
-
-    :param node: the library node being expanded.
-    :param parent_state: state containing ``node``.
-    :returns: a key of the node's ``implementations``.
-    """
-    return in_kernel_block_implementation(node, parent_state) or implementation_by_schedule(node)
-
-
 def schedule_dispatch(node: nodes.LibraryNode, parent_state: SDFGState):
-    """Expand ``node`` through the lowering :func:`select_implementation_by_schedule` picks. The pick is a
-    delegation, so the expanded node carries the picked lowering's environments.
+    """Expand ``node`` through the thread-block collective inside a GPU kernel, else the lowering of its schedule.
+    The pick is a delegation, so the expanded node carries the picked lowering's environments.
 
     :param node: the library node being expanded.
     :param parent_state: state containing ``node``.

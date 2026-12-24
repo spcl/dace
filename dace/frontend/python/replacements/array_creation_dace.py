@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Contains definitions of new data containers (arrays, locals, streams) as per DaCe's API, as well as several
 array creation functions for NumPy that reuse the same functionality.
@@ -16,6 +17,7 @@ from dace import SDFG, Memlet, SDFGState, data, dtypes, symbolic
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.common import DaceSyntaxError, StringLiteral
 from dace.frontend.python.replacements.utils import ProgramVisitor, Shape, Size
+from dace.sdfg.state import ControlFlowRegion, LoopRegion
 
 
 def promote_size_scalars_in_shape(pv: ProgramVisitor, sdfg: SDFG, shape: Shape) -> Shape:
@@ -35,6 +37,26 @@ def promote_size_scalars_in_shape(pv: ProgramVisitor, sdfg: SDFG, shape: Shape) 
     # sorted(): deterministic promotion states
     replacements = {symbolic.pystr_to_symbolic(n): pv.promote_scalar_to_symbol(n) for n in sorted(names)}
     return [e.subs(replacements) if isinstance(e, sympy.Basic) else e for e in resolved]
+
+
+def in_a_loop_body(region: ControlFlowRegion | None) -> bool:
+    """Whether ``region`` is, or lies in, the body of a loop of its SDFG."""
+    while region is not None and not isinstance(region, SDFG):
+        if isinstance(region, LoopRegion):
+            return True
+        region = region.parent_graph
+    return False
+
+
+def store_undefined(pv: ProgramVisitor, sdfg: SDFG, name: str) -> None:
+    """Stores undefined contents into the whole array ``name`` with a tasklet that has no code: the program creates it here,
+    in every iteration anew, so nothing from an earlier one may be read."""
+    # Behind the state that assigned a symbol its size uses
+    state = pv.last_block
+    tasklet = state.add_tasklet(
+        f"create_{name}", set(), {"_undefined"}, "", language=dtypes.Language.CPP, side_effects=False
+    )
+    state.add_edge(tasklet, "_undefined", state.add_write(name), None, Memlet.from_array(name, sdfg.arrays[name]))
 
 
 @oprepo.replaces("dace.define_local")
@@ -61,6 +83,8 @@ def _define_local_ex(
     name, _ = sdfg.add_transient(
         name, shape, dtype, strides=strides, storage=storage, lifetime=lifetime, find_new_name=True
     )
+    if in_a_loop_body(pv.cfg_target):
+        store_undefined(pv, sdfg, name)
     return name
 
 

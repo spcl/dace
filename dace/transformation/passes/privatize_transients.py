@@ -340,28 +340,48 @@ def apply_privatization(sdfg: SDFG, plan: Privatization) -> None:
     )
 
 
-def privatize_interior_transients(
+def may_read_from_scope(
+    state: SDFGState, node: nodes.AccessNode, others: Collection[nodes.AccessNode], entry: nodes.MapEntry
+) -> bool:
+    """Whether ``node``, a use of a transient outside ``entry``'s scope, may read an element that only that scope set.
+    A guarded, partial or accumulating write keeps what the container held. That is safe where one of the ``others``
+    before it sets the elements read, and the scope does not run in between."""
+    facts = state.sdfg.facts()
+
+    def reads_are_set_by(writers: Collection[nodes.AccessNode]) -> bool:
+        sure = [
+            e.data.get_dst_subset(e, state)
+            for writer in writers
+            for e in state.in_edges(writer)
+            if not e.data.is_empty() and not e.data.dynamic and e.data.wcr is None
+        ]
+        reads = [e.data.get_src_subset(e, state) for e in state.out_edges(node) if not e.data.is_empty()]
+        return all(
+            read is not None and any(w is not None and w.covers_precise(read, facts) for w in sure) for read in reads
+        )
+
+    if reads_are_set_by([node]):
+        return False
+    before: OrderedSet[nodes.Node] = OrderedSet()
+    pending: list[nodes.Node] = [node]
+    while pending:
+        for edge in state.in_edges(pending.pop()):
+            if edge.src not in before:
+                before.add(edge.src)
+                pending.append(edge.src)
+    return entry in before or not reads_are_set_by([other for other in others if other in before])
+
+
+def interior_transients_to_privatize(
     owner: SDFG,
     state: SDFGState,
     entry: nodes.MapEntry,
     data_storages: Collection[dtypes.StorageType] = (),
-) -> bool:
-    """Give every transient the inside of ``entry``'s scope shares with another scope a descriptor of its own, so
-    a parallel schedule allocates it per iteration; ``False`` (and nothing renamed) if one of them is read there
-    before the scope writes it, or elsewhere at an access nothing writes.
-
-    Code generation allocates a transient at the scope common to all of its access nodes. Under a sequential
-    parent, map fusion's per-element scalars may share one name across two maps of the same body, and are then
-    declared once outside both: harmless while each map runs on one thread, a data race once one is shared out
-    (``cloudsc_monolith``'s peeled level, ``__map_fusion_zmfdn_0``). A copy that every use in the scope writes
-    before reading carries no value in from the other scope, and one that every other use writes too carries none
-    out, so renaming it there is exact. An inout connector of a nested SDFG binds one container: a use in the scope
-    that is one side of it, where the other side enters or leaves the scope, keeps its name.
-
-    :param data_storages: A container in one of these storages is data every scope shares by design, no per-iteration
-        temporary, and is left alone.
-    """
+) -> list[tuple[str, list[nodes.AccessNode], list[MultiConnectorEdge[Memlet]]]] | None:
+    """The transients :func:`privatize_interior_transients` renames, each with its accesses inside ``entry``'s scope
+    and the edges that name it there; ``None`` if it refuses. Nothing is changed."""
     interior = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
+    exit_node = state.exit_node(entry)
     names: dict[str, list[nodes.AccessNode]] = {}
     for node in interior:
         if not isinstance(node, nodes.AccessNode):
@@ -377,10 +397,17 @@ def privatize_interior_transients(
             continue
         # An access elsewhere that nothing writes may read what this scope left
         if any(all(e.data.is_empty() for e in st.in_edges(n)) for st, n in others):
-            return False
+            return None
+        if any(may_read_from_scope(st, n, [o for t, o in others if t is st], entry) for st, n in others):
+            # An array the scope also writes through its exit is its output: each iteration sets elements of its own
+            if owner.arrays[name].total_size != 1 and any(
+                isinstance(e.dst, nodes.AccessNode) and e.dst.data == name for e in state.out_edges(exit_node)
+            ):
+                continue
+            return None
         written = [n for n in local if any(not e.data.is_empty() for e in state.in_edges(n))]
         if isinstance(owner.arrays[name], data.View) or len(written) != len(local):
-            return False
+            return None
         # A memlet names its container on every edge of its path (a copy ``s -> map entry -> t`` is named ``t``
         # through the entry), so the whole tree is renamed; one ending at an access of the container outside the
         # scope would then name the wrong container.
@@ -396,7 +423,7 @@ def privatize_interior_transients(
             for e in path_edges
             for end in (e.src, e.dst)
         ):
-            return False
+            return None
         renamed = {id(e) for e in path_edges}
         if any(
             id(bound) not in renamed
@@ -405,8 +432,36 @@ def privatize_interior_transients(
             if isinstance(end, nodes.NestedSDFG)
             for bound in state.edges_by_connector(end, conn)
         ):
-            return False
+            return None
         shared.append((name, local, path_edges))
+    return shared
+
+
+def privatize_interior_transients(
+    owner: SDFG,
+    state: SDFGState,
+    entry: nodes.MapEntry,
+    data_storages: Collection[dtypes.StorageType] = (),
+) -> bool:
+    """Give every transient the inside of ``entry``'s scope shares with another scope a descriptor of its own, so
+    a parallel schedule allocates it per iteration; ``False`` (and nothing renamed) if one of them is read there
+    before the scope writes it, or elsewhere at an access nothing writes.
+
+    Code generation allocates a transient at the scope common to all of its access nodes. Under a sequential
+    parent, map fusion's per-element scalars may share one name across two maps of the same body, and are then
+    declared once outside both: harmless while each map runs on one thread, a data race once one is shared out
+    (``cloudsc_monolith``'s peeled level, ``__map_fusion_zmfdn_0``). A copy that every use in the scope writes
+    before reading carries no value in from the other scope. It carries none out if no other use may read what the
+    scope set (:func:`may_read_from_scope`), so renaming it there is exact. An inout connector of a nested SDFG binds
+    one container: a use in the scope that is one side of it, where the other side enters or leaves the scope, keeps
+    its name. So does an array the scope also writes through its exit, where a use may read what the scope set.
+
+    :param data_storages: A container in one of these storages is data every scope shares by design, no per-iteration
+        temporary, and is left alone.
+    """
+    shared = interior_transients_to_privatize(owner, state, entry, data_storages)
+    if shared is None:
+        return False
     for name, local, path_edges in shared:
         fresh = owner.add_datadesc(name, copy.deepcopy(owner.arrays[name]), find_new_name=True)
         for node in local:

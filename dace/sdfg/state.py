@@ -1348,6 +1348,14 @@ class ControlGraphView(BlockGraphView, abc.ABC):
                 symbolic.symbol(k): symbolic.pystr_to_symbolic(v) if isinstance(k, str) else v for k, v in repl.items()
             }
 
+        # What a run-time check states inside this region names the same symbols and containers as its blocks
+        if self.sdfg is not None:
+            self.sdfg.premise_repo.replace_at(
+                self,
+                {str(k): v for k, v in symrepl.items()},
+                {k: str(v) for k, v in repl.items() if dtypes.validate_name(str(v))},
+            )
+
         if replace_in_graph:
             # Replace in inter-state edges
             for edge in self.edges():
@@ -1582,6 +1590,21 @@ def sdfg_scope_symbols(sdfg) -> dict[str, dtypes.typeclass]:
     return symbols
 
 
+#: What a state holds of its graph alone: the nodes and edges, their positions, and the scopes read off them.
+GRAPH_CONTENTS = (
+    "_nx",
+    "_nodes",
+    "_edges",
+    "_node_indices",
+    "_node_list",
+    "_scope_dict_toparent_cached",
+    "_scope_dict_tochildren_cached",
+    "_scope_tree_cached",
+    "_scope_leaves_cached",
+    "_entry_nodes_cached",
+)
+
+
 @make_properties
 class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlock, DataflowGraphView):
     """An acyclic dataflow multigraph in an SDFG, corresponding to a
@@ -1705,6 +1728,14 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         """Orders ``src`` before ``dst`` by an empty edge."""
         self.add_nedge(src, dst, mm.Memlet())
 
+    def add_order_if_needed(self, src: nd.Node, dst: nd.Node) -> None:
+        """Orders ``src`` before ``dst`` where :meth:`keep_order_through` would, had a removed node ordered them: for a
+        data edge between the two that left."""
+        between = self.add_tasklet("removed_edge", {}, {}, "")
+        self.add_order(src, between)
+        self.add_order(between, dst)
+        self.remove_node(between)
+
     def ordering_neighbors(self, node: nd.Node) -> tuple[list[nd.Node], list[nd.Node]]:
         """The nodes ordered before and after ``node`` by empty edges alone. A node that replaces ``node`` takes this
         order over through :meth:`carry_order`."""
@@ -1757,17 +1788,20 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
     def keep_order_through(self, removed: Sequence[nd.Node]) -> None:
         """Before ``removed`` leave the state: order each live node before the live nodes it reached only through
         them, by empty edges (one predecessor or successor) or through one empty ``order_hub`` tasklet. Skips pairs
-        with no conflict (:meth:`order_needed`), predecessors that are access nodes nothing live writes, successors
-        that are access nodes nothing live reads, pairs another path already orders, and pairs that would cross a
-        scope boundary.
+        another path already orders, pairs that would cross a scope boundary, and pairs without a conflict: neither
+        between the two (:meth:`order_needed`, where an access node nothing live writes, or reads as the successor,
+        orders nothing) nor between what comes before the first and what follows the second
+        (:func:`~dace.sdfg.node_order.orders_a_removal_loses`).
         """
+        from dace.sdfg.node_order import orders_a_removal_loses  # Avoid cyclic import
+
         gone = set(removed)
         reached: dict[nd.Node, OrderedSet] = {}
         touched: dict[nd.Node, tuple[set[str], set[str]] | None] = {}
         for dead in removed:
             for edge in self.in_edges(dead):
                 src = edge.src
-                if src in gone or src in reached or self.unordered_access(src, gone, incoming=True):
+                if src in gone or src in reached:
                     continue
                 found, seen = OrderedSet(), set()
                 stack = [(e.dst, 0) for e in self.out_edges(src) if e.dst in gone]
@@ -1780,15 +1814,27 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
                     for e in self.out_edges(node):
                         if e.dst in gone:
                             stack.append((e.dst, level))
-                        elif level == 0 and e.dst is not src and not self.unordered_access(e.dst, gone, incoming=False):
+                        elif level == 0 and e.dst is not src:
                             found.add(e.dst)
-                found = self.not_reached_without(src, found, gone)
-                found = OrderedSet(dst for dst in found if self.order_needed(src, dst, touched))
-                if found:
-                    reached[src] = found
+                reached[src] = self.not_reached_without(src, found, gone)
+        needed: set[tuple[nd.Node, nd.Node]] = set()
+        open_pairs: list[tuple[nd.Node, nd.Node]] = []
+        for src, found in reached.items():
+            unwritten = self.unordered_access(src, gone, incoming=True)
+            for dst in found:
+                ordered = not unwritten and not self.unordered_access(dst, gone, incoming=False)
+                if ordered and self.order_needed(src, dst, touched):
+                    needed.add((src, dst))
+                else:
+                    open_pairs.append((src, dst))
+        # A detached state (a deepcopy) has no descriptors to compare accesses by
+        if open_pairs and self.sdfg is not None:
+            needed.update(orders_a_removal_loses(self, gone, open_pairs))
         groups: dict[tuple, list[nd.Node]] = {}
         for src, found in reached.items():
-            groups.setdefault(tuple(found), []).append(src)
+            kept = tuple(dst for dst in found if (src, dst) in needed)
+            if kept:
+                groups.setdefault(kept, []).append(src)
         for found, sources in groups.items():
             if len(sources) == 1 or len(found) == 1:
                 for src in sources:
@@ -1874,16 +1920,25 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         unregister_regions(self, node, released)
 
     def move_contents_to(self, target: "SDFGState") -> None:
-        """Moves every node and edge of this state into ``target`` of the same SDFG. A move removes nothing: no
-        ordering is added (as :meth:`remove_node` adds for a removed node)."""
-        edges = [(e.src, e.src_conn, e.dst, e.dst_conn, e.data) for e in self.edges()]
-        moved = list(self.nodes())
-        for node in moved:
-            self.release_node(node)
-        for node in moved:
-            target.add_node(node)
-        for edge in edges:
-            target.add_edge(*edge)
+        """Moves every node and edge of this state into ``target``, an empty state of the same SDFG. The two exchange
+        their graphs whole, so nothing is removed and no ordering is added (as :meth:`remove_node` adds for a removed
+        node)."""
+        if target.sdfg is not self.sdfg or not target.is_empty():
+            raise ValueError(f"Cannot move {self.label} into {target.label}: not an empty state of the same SDFG")
+        nested = [
+            (node, subtree_regions(node))
+            for node in self.nodes()
+            if isinstance(node, nd.NestedSDFG) and node.sdfg is not None
+        ]
+        for node, regions in nested:
+            unregister_regions(self, node, regions)
+        for name in GRAPH_CONTENTS:
+            mine, theirs = getattr(self, name), getattr(target, name)
+            setattr(self, name, theirs)
+            setattr(target, name, mine)
+        for node, regions in nested:
+            node.sdfg.parent = target
+            register_regions(target, node, regions)
 
     def add_edge(self, u, u_connector, v, v_connector, memlet):
         if not isinstance(u, nd.Node):
@@ -3221,7 +3276,8 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
 
 def numeric_expression(value: Any) -> sympy.Expr | None:
-    """``value`` as a number-valued expression facts can relate, or None (a comparison, a ternary, a library call)."""
+    """``value`` as an integer expression facts can relate, or None: a comparison, a ternary, a library call, or a
+    division such as ``N / 2``, which the generated code truncates. Array elements count as integers."""
     try:
         # A sympy value keeps its symbols: parsing its text again would mint symbols the outer facts do not name
         expression = value if isinstance(value, sympy.Basic) else symbolic.pystr_to_symbolic(str(value))
@@ -3240,7 +3296,19 @@ def numeric_expression(value: Any) -> sympy.Expr | None:
     )
     if not isinstance(expression, sympy.Expr) or isinstance(expression, boolean):
         return None
-    return expression
+    reads = {read: sympy.Dummy(integer=True) for read in expression.atoms(symbolic.Subscript)}
+    return expression if symbolic.integral_quotient(expression.xreplace(reads)) else None
+
+
+def range_relations(name: str, low: Any, high: Any) -> list[symbolic.Relation]:
+    """``low <= name <= high``, without a side that truncates (see :func:`numeric_expression`)."""
+    iterator = symbolic.symbol(name)
+    sides = ((low, low, iterator), (high, iterator, high))
+    return [
+        symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(lhs), sympy.sympify(rhs))
+        for bound, lhs, rhs in sides
+        if numeric_expression(sympy.sympify(bound)) is not None
+    ]
 
 
 class SymbolResolver:
@@ -3391,10 +3459,7 @@ class SymbolResolver:
                 low, high = (low, high) if sign.is_positive else (high, low) if sign.is_negative else (None, None)
                 # Skips provably empty ranges
                 if low is not None and not (sympy.sympify(high) - sympy.sympify(low)).is_negative:
-                    bounds = [
-                        symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(low), symbolic.symbol(name)),
-                        symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol(name), sympy.sympify(high)),
-                    ]
+                    bounds = range_relations(name, low, high)
                     relations += bounds
                     from_ranges += bounds
             if owner in sdfg.symbol_repo.scopes:
@@ -3436,6 +3501,20 @@ class SymbolResolver:
             if not value.atoms(symbolic.UndefinedSymbol)
         ]
         return relations, {f"outer:{name}" for name in outer.integers}
+
+    def fuse_states(self, first: "SDFGState", second: "SDFGState") -> None:
+        """Keeps the resolver valid across a fusion of ``second`` into ``first``, its only successor, before the graph
+        changes: what ran before ``second`` now runs before ``first``, so ``first`` takes what was resolved for
+        ``second`` outside its scopes. No other block sees a change."""
+        facts = self._facts.pop((second, None), None)
+        if facts is None:
+            self._facts.pop((first, None), None)
+        else:
+            self._facts[(first, None)] = facts
+        for per_sdfg in (self._per_state, self._per_scope):
+            last = per_sdfg.get(first.sdfg)
+            if last is not None and last[0] in (first, second):
+                del per_sdfg[first.sdfg]
 
     def forget(self, sdfg: "SDFG") -> None:
         """Drops what was resolved for the states of an SDFG, after its symbols or data descriptors changed.
@@ -4345,7 +4424,9 @@ class AbstractControlFlowRegion(
                     state_symbols = block.used_symbols(all_symbols, keep_defined_in_mapping, with_contents)
                     free_syms |= state_symbols
                     # A block reading a symbol nothing has assigned yet needs the caller's value
-                    used_before_assignment.update(state_symbols - (defined_syms - partially_defined))
+                    used_before_assignment.update(
+                        s for s in state_symbols if s not in defined_syms or s in partially_defined
+                    )
 
                 # Add free inter-state symbols
                 for e in self.out_edges(block):
@@ -4358,7 +4439,7 @@ class AbstractControlFlowRegion(
                     for d in dsyms:
                         efsyms |= {str(sym) for sym in self.sdfg.arrays[d].used_symbols(all_symbols)}
                     assigned = set(e.data.assignments.keys()) - (efsyms | state_symbols)
-                    used_before_assignment.update(efsyms - (defined_syms - partially_defined))
+                    used_before_assignment.update(s for s in efsyms if s not in defined_syms or s in partially_defined)
                     defined_syms |= assigned
                     partially_defined -= assigned
                     free_syms |= efsyms
@@ -5102,14 +5183,23 @@ class LoopRegion(ControlFlowRegion):
         if self.loop_variable and self.loop_variable in cond_free_syms:
             cond_free_syms.remove(self.loop_variable)
 
+        partially_defined = set() if partially_defined is None else partially_defined
+        partial_in_body: set[str] = set()
         b_free_symbols, b_defined_symbols, b_used_before_assignment = super()._used_symbols_internal(
-            all_symbols, keep_defined_in_mapping=keep_defined_in_mapping, with_contents=with_contents
+            all_symbols,
+            keep_defined_in_mapping=keep_defined_in_mapping,
+            with_contents=with_contents,
+            partially_defined=partial_in_body,
         )
-        outside_defined = (
-            defined_syms - used_before_assignment - (set() if partially_defined is None else partially_defined)
-        )
+        outside_defined = defined_syms - used_before_assignment - partially_defined
         used_before_assignment |= (b_used_before_assignment - {self.loop_variable}) - outside_defined
         free_syms |= b_free_symbols
+        # After the loop a read still needs the value from before it where no iteration assigned the symbol: one that
+        # only some paths of the body assign, and, if the caller passes a value, any (the loop may run no iteration)
+        nest = self.sdfg.parent_nsdfg_node if self.sdfg is not None else None
+        passed = nest.symbol_mapping.keys() if nest is not None and not self.inverted else ()
+        unassigned = partial_in_body | {name for name in b_defined_symbols if name in passed}
+        partially_defined |= unassigned - outside_defined
         defined_syms |= b_defined_symbols
 
         defined_syms -= used_before_assignment

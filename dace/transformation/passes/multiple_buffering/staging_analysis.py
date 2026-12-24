@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Find the buffers of a loop that can be used for staging.
 
 These are the transients each iteration fills with a copy before it reads them.
@@ -15,7 +16,8 @@ from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import ControlFlowBlock, LoopRegion
+from dace.sdfg.state import ControlFlowBlock, LoopRegion, is_written
+from dace.transformation.passes.analysis import loop_analysis
 
 
 @dataclasses.dataclass
@@ -51,6 +53,7 @@ def find_staged_buffers(
     - The copy sources are not written in the loop, and the copy subsets use no symbol the loop body assigns.
     - Every access to ``T`` in the loop comes after the copies in the same iteration, and ``T`` is not accessed outside
       the loop.
+    - The size of ``T`` is the same in every iteration.
 
     :param loop: The loop to analyze.
     :param sdfg: The SDFG that holds ``loop``.
@@ -58,7 +61,7 @@ def find_staged_buffers(
     :return: The staged buffers, and the reason each rejected candidate is not staged.
     """
     loop_states = set(loop.states())
-    written = {node.data for state in loop_states for node in state.data_nodes() if state.in_degree(node) > 0}
+    written = {node.data for state in loop_states for node in state.data_nodes() if is_written(state, node)}
     assigned = {sym for edge in loop.all_interstate_edges() for sym in edge.data.assignments}
     assigned |= {region.loop_variable for region in loop.all_control_flow_regions() if isinstance(region, LoopRegion)}
     assigned.discard(loop.loop_variable)
@@ -82,6 +85,9 @@ def find_staged_buffers(
         desc = sdfg.arrays[name]
         if not desc.transient or not isinstance(desc, data.Array) or isinstance(desc, (data.View, data.Reference)):
             rejected[name] = "not a transient array"
+            continue
+        if loop_analysis.sized_by(desc, assigned | {loop.loop_variable}):
+            rejected[name] = "its size changes between iterations"
             continue
         if name in accessed_outside:
             rejected[name] = "accessed outside the loop"

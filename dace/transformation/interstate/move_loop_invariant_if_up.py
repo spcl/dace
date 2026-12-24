@@ -49,11 +49,12 @@ from dace import SDFG, properties
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, rehome_claimed_block
-from dace.symbolic import pystr_to_symbolic, simplify
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, is_written, rehome_claimed_block
+from dace.symbolic import simplify
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.block_fusion import splice_empty_state
+from dace.transformation.passes import parse_or_none
 
 # Shared soundness kernel for the loop distribution below -- the same import route
 # ``fuse_loops.py`` uses, so fission, fusion and this hoist can never disagree.
@@ -105,55 +106,35 @@ def _enclosing_loops(loop: LoopRegion, sdfg: SDFG) -> list[LoopRegion]:
     while g is not None and g is not sdfg:
         if isinstance(g, LoopRegion):
             out.append(g)
-        g = getattr(g, "parent_graph", None)
+        g = g.parent_graph
     return out
 
 
-def _reads_outside(loop: LoopRegion, cb: ConditionalBlock) -> set[str]:
-    """Symbols read anywhere in ``loop`` outside the conditional block ``cb``.
+def _reads_outside(loop: LoopRegion, guards: list[ConditionalBlock]) -> set[str]:
+    """Symbols read anywhere in ``loop`` outside the conditional blocks ``guards``, which leave it together.
 
     Covers other body blocks, iedge conditions and RHSes, and the loop's own
     init/condition/update. Used to decide which non-invariant iedge
-    assignments may stay in the loop body when the guard ``cb`` is hoisted
+    assignments may stay in the loop body when ``guards`` are hoisted
     out: an assignment ``key = rhs`` whose ``key`` is NOT in this set is dead
-    outside ``cb`` s branch, so its per-iteration value would be unused under
+    outside their branches, so its per-iteration value would be unused under
     ``not cond`` and keeping it in the loop body is safe.
 
     :param loop: The loop being analyzed.
-    :param cb: The guarding conditional block being considered for hoisting.
-    :returns: The set of symbol names read outside ``cb``.
+    :param guards: The guarding conditional blocks being considered for hoisting.
+    :returns: The set of symbol names read outside ``guards``.
     """
     reads: set[str] = set()
     for blk in loop.nodes():
-        if blk is cb:
-            continue
-        if isinstance(blk, SDFGState):
-            try:
-                reads |= {str(s) for s in blk.free_symbols}
-            except Exception:
-                pass
+        if blk not in guards:
+            reads |= {str(s) for s in blk.free_symbols}
     for e in loop.edges():
-        if not e.data.is_unconditional():
-            try:
-                reads |= {str(s) for s in e.data.condition.get_free_symbols()}
-            except Exception:
-                pass
+        reads |= {str(s) for s in e.data.condition.get_free_symbols()}
         for rhs_val in e.data.assignments.values():
             reads |= _free(rhs_val)
-    try:
-        reads |= {str(s) for s in loop.loop_condition.get_free_symbols()}
-    except Exception:
-        pass
-    if loop.init_statement is not None:
-        try:
-            reads |= {str(s) for s in loop.init_statement.get_free_symbols()}
-        except Exception:
-            pass
-    if loop.update_statement is not None:
-        try:
-            reads |= {str(s) for s in loop.update_statement.get_free_symbols()}
-        except Exception:
-            pass
+    for code in (loop.loop_condition, loop.init_statement, loop.update_statement):
+        if code is not None:
+            reads |= {str(s) for s in code.get_free_symbols()}
     return reads
 
 
@@ -178,13 +159,18 @@ def strippable_prep(loop: LoopRegion, hoisted: list[tuple[str, str]]) -> dict[st
                 conflicting.add(lhs)
     for st in loop.states():
         for n in st.nodes():
-            if isinstance(n, nodes.AccessNode) and st.in_degree(n) > 0:
+            if isinstance(n, nodes.AccessNode) and is_written(st, n):
                 conflicting.add(n.data)
     return {lhs: rhs for lhs, rhs in hoisted if lhs not in conflicting}
 
 
 def _hoistable(
-    sdfg: SDFG, loop: LoopRegion, cb: ConditionalBlock, require_full_hoist: bool, loop_w: set[str] | None = None
+    sdfg: SDFG,
+    loop: LoopRegion,
+    cb: ConditionalBlock,
+    require_full_hoist: bool,
+    loop_w: set[str] | None = None,
+    guards: list[ConditionalBlock] | None = None,
 ) -> tuple[CodeBlock, list[tuple[str, str]]] | None:
     """Whether the guard ``cb`` is loop-invariant enough to leave ``loop``.
 
@@ -201,6 +187,8 @@ def _hoistable(
         references that loop's variable or data it writes), do nothing at
         all. Used by the canonicalize pipeline, where a guard left stranded
         between not-perfectly-collapsed map levels is worse than not moving.
+    :param guards: The guards that leave the loop together with ``cb``, ``cb`` included; only ``cb`` when ``None``.
+        Each is judged by a call of its own.
     :returns: ``(cond, hoist_interstate_assignments)`` or ``None``. ``hoist_interstate_assignments``
         is the list of invariant ``(lhs, rhs)`` pairs that must move to the
         outer-guard's incoming edge; per-iteration assignments stay where they
@@ -214,7 +202,7 @@ def _hoistable(
     lvar = str(loop.loop_variable)
     if loop_w is None:
         loop_w = loop_analysis.written_names(loop)
-    outside_reads = _reads_outside(loop, cb)
+    outside_reads = _reads_outside(loop, guards or [cb])
     # Interstate-edge assignments on the loop's own chain. Split into:
     #   - invariant: hoist with the guard;
     #   - per-iteration: must be DEAD outside the branch (lhs not read
@@ -314,20 +302,16 @@ def match_loop(
 def guards_equal(first: str, second: str) -> bool:
     """Whether two branch guards are provably the same predicate (``C > 0`` and ``0 < C`` too). ``False`` when
     unknown or unparsable."""
-    try:
-        a, b = pystr_to_symbolic(first), pystr_to_symbolic(second)
-        return bool(a == b) or simplify(sympy.Equivalent(a, b)) == sympy.true
-    except Exception:  # noqa: BLE001 -- an unparsable guard is simply not provably equal
+    a, b = parse_or_none.parse_or_none(first), parse_or_none.parse_or_none(second)
+    if a is None or b is None:
         return False
+    return bool(a == b) or simplify(sympy.Equivalent(a, b)) == sympy.true
 
 
 def guards_opposite(first: str, second: str) -> bool:
     """Whether ``second`` is provably the negation of ``first``. ``False`` when unknown or unparsable."""
-    try:
-        a, b = pystr_to_symbolic(first), pystr_to_symbolic(second)
-        return simplify(sympy.Equivalent(sympy.Not(a), b)) == sympy.true
-    except Exception:  # noqa: BLE001 -- an unparsable guard is simply not provably opposite
-        return False
+    a, b = parse_or_none.parse_or_none(first), parse_or_none.parse_or_none(second)
+    return a is not None and b is not None and simplify(sympy.Equivalent(sympy.Not(a), b)) == sympy.true
 
 
 def match_equal_guards(
@@ -346,7 +330,7 @@ def match_equal_guards(
     written = loop_analysis.written_names(loop)
     hoisted: list[tuple[str, str]] = []
     for guard in guards:
-        verdict = _hoistable(sdfg, loop, guard, require_full_hoist, written)
+        verdict = _hoistable(sdfg, loop, guard, require_full_hoist, written, guards)
         if verdict is None:
             return None
         hoisted = verdict[1]
@@ -468,9 +452,9 @@ def assigns_any(region: ControlFlowRegion, names: frozenset[str]) -> bool:
 
 def writes_any(region: ControlFlowRegion, names: frozenset[str]) -> bool:
     """Whether a state of ``region`` writes a container named in ``names``; a nested SDFG's or a library node's output
-    reaches an access node of the state that holds it, so an access node with an in-edge is every write."""
+    reaches an access node of the state that holds it, so the written access nodes are every write."""
     for state in region.states():
-        if any(isinstance(n, nodes.AccessNode) and n.data in names and state.in_degree(n) > 0 for n in state.nodes()):
+        if any(isinstance(n, nodes.AccessNode) and n.data in names and is_written(state, n) for n in state.nodes()):
             return True
     return False
 

@@ -13,6 +13,7 @@ from dace.sdfg.state import SDFGState
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.fuse_iteration_chains import FuseIterationChains
 from dace.transformation.passes.finalize.finalize import finalize_for_target
+from tests.helpers.premises import nonnegative
 
 N = dace.symbol("N", dtype=dace.int64, positive=True)
 O = dace.symbol("O", dtype=dace.int64)
@@ -97,7 +98,7 @@ def particle_sized_transients(sdfg: dace.SDFG) -> list[str]:
 def test_guarded_per_particle_maps_fuse_into_one_map():
     sdfg = guarded_shape_gather.to_sdfg(simplify=True)
     sdfg.set_symbol_scale("O", symbolic.Scale.SMALL)
-    canonicalize(sdfg, target="cpu", nonnegative_symbols=["N", "O"])
+    canonicalize(nonnegative(sdfg, ["N", "O"]), target="cpu")
     finalize_for_target(sdfg, "cpu", validate=True)
 
     top = [
@@ -182,8 +183,134 @@ def test_a_scalar_load_fuses_only_when_the_chain_never_writes_its_source(source:
     assert np.allclose(out, 2.0 * a + (a[3] if source == "a" else 2.0 * a[3]))
 
 
+# Reproducer: the two sweeps of a vertical solve ran as two maps over the columns, with every column of the coefficients
+# in memory between them (vadv, 1.6x the time of 1.1.10 on 64 cores)
+def test_two_column_sweeps_in_one_state_keep_one_column_of_coefficients():
+    rows, columns, levels = (dace.symbol(s, dtype=dace.int64, positive=True) for s in "IJK")
+
+    @dace.program
+    def column_sweeps(a: dace.float64[rows, columns, levels], x: dace.float64[rows, columns, levels]):
+        c = np.empty_like(a)
+        c[:, :, 0] = a[:, :, 0]
+        for k in range(1, levels):
+            c[:, :, k] = a[:, :, k] / (2.0 + c[:, :, k - 1])
+        x[:, :, levels - 1] = c[:, :, levels - 1]
+        for k in range(levels - 2, -1, -1):
+            x[:, :, k] = c[:, :, k] - 0.5 * x[:, :, k + 1]
+
+    sdfg = column_sweeps.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    finalize_for_target(sdfg, "cpu", validate=True)
+    planes = {
+        name
+        for name, desc in sdfg.arrays.items()
+        if desc.transient and {"I", "J"} & {str(s) for size in desc.shape for s in symbolic.symlist(size)}
+    }
+    assert not planes, planes
+    top = [n for state in sdfg.states() for n in state.scope_children()[None] if isinstance(n, nodes.MapEntry)]
+    assert [(len(n.map.params), n.map.collapse) for n in top] == [(2, 2)], [str(n.map) for n in top]
+
+    a, x = np.random.default_rng(3).random((5, 4, 9)), np.zeros((5, 4, 9))
+    c, expected = a.copy(), np.zeros_like(a)
+    for k in range(1, 9):
+        c[:, :, k] = a[:, :, k] / (2.0 + c[:, :, k - 1])
+    expected[:, :, 8] = c[:, :, 8]
+    for k in range(7, -1, -1):
+        expected[:, :, k] = c[:, :, k] - 0.5 * expected[:, :, k + 1]
+    sdfg(a=a, x=x, I=5, J=4, K=9)
+    np.testing.assert_allclose(x, expected, rtol=1e-12)
+
+
+@dace.program
+def guarded_updates_then_a_sum(
+    a: dace.float64[N], b: dace.float64[N], c: dace.float64[N], d: dace.float64[N], e: dace.float64[N]
+):
+    for i in range(N):
+        if a[i] > 0.0:
+            c[i] = -c[i] + e[i] * e[i]
+        else:
+            b[i] = -b[i] + d[i] * d[i]
+            if b[i] > a[i]:
+                c[i] = c[i] + d[i] * e[i]
+        a[i] = b[i] + c[i] * d[i]
+
+
+# Reproducer: tsvc_2_s279, its arrays taken through memory by two loops where 1.1.10 had one, 1.5x slower
+def test_a_map_reading_what_another_writes_under_a_condition_joins_it():
+    sdfg = guarded_updates_then_a_sum.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True)
+    finalize_for_target(sdfg, "cpu")
+
+    assert sum(isinstance(node, nodes.MapEntry) for node, parent in sdfg.all_nodes_recursive()) == 1
+    a, b, c, d, e = (row.copy() for row in np.random.default_rng(7).uniform(-1.0, 1.0, (5, 1000)))
+    b_ref = np.where(a > 0.0, b, -b + d * d)
+    c_ref = np.where(a > 0.0, -c + e * e, np.where(b_ref > a, c + d * e, c))
+    got = [a.copy(), b.copy(), c.copy()]
+    sdfg(a=got[0], b=got[1], c=got[2], d=d, e=e, N=1000)
+    np.testing.assert_allclose(got[1], b_ref, rtol=0, atol=1e-15)
+    np.testing.assert_allclose(got[2], c_ref, rtol=0, atol=1e-15)
+    np.testing.assert_allclose(got[0], b_ref + c_ref * d, rtol=0, atol=1e-15)
+
+
+def two_maps(name: str, conditional: bool, read: str, second_range: str = "0:N") -> dace.SDFG:
+    """``for i: if x[i] > 0: y[i] = x[i]`` (always with ``conditional`` off), then ``for i: z[i] = y[read]``."""
+    sdfg = dace.SDFG(name)
+    for array in "xyz":
+        sdfg.add_array(array, [N], dace.float64)
+    state = sdfg.add_state("body", is_start_block=True)
+    y = state.add_access("y")
+    code = "if _x > 0.0:\n    _y = _x" if conditional else "_y = _x"
+    state.add_mapped_tasklet(
+        "store",
+        {"i": "0:N"},
+        {"_x": dace.Memlet("x[i]")},
+        code,
+        {"_y": dace.Memlet("y[i]", dynamic=conditional)},
+        external_edges=True,
+        output_nodes={"y": y},
+    )
+    state.add_mapped_tasklet(
+        "load",
+        {"i": second_range},
+        {"_y": dace.Memlet(f"y[{read}]")},
+        "_z = 2.0 * _y",
+        {"_z": dace.Memlet("z[i]")},
+        external_edges=True,
+        input_nodes={"y": y},
+    )
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize(
+    "conditional, read, second_range, fused",
+    [
+        (True, "i", "0:N", 1),
+        (False, "i", "0:N", None),  # vertical map fusion's case, decided before this pass
+        (True, "N - 1 - i", "0:N", None),
+        (True, "i", "0:N - 1", None),
+    ],
+    ids=["conditional", "unconditional", "element of another iteration", "other range"],
+)
+def test_only_a_conditional_write_the_same_iteration_reads_joins_two_maps(conditional, read, second_range, fused):
+    sdfg = two_maps(f"two_maps_{conditional}_{len(read)}_{len(second_range)}", conditional, read, second_range)
+
+    assert FuseIterationChains().apply_pass(sdfg, {}) == fused
+
+    sdfg.validate()
+    x, y, z = (row.copy() for row in np.random.default_rng(8).uniform(-1.0, 1.0, (3, 100)))
+    y_ref = np.where(x > 0.0, x, y) if conditional else x.copy()
+    z_ref = z.copy()
+    last = 100 if second_range == "0:N" else 99
+    z_ref[:last] = 2.0 * (y_ref if read == "i" else y_ref[::-1])[:last]
+    sdfg(x=x, y=y, z=z, N=100)
+    np.testing.assert_array_equal(y, y_ref)
+    np.testing.assert_array_equal(z, z_ref)
+
+
 if __name__ == "__main__":
     test_guarded_per_particle_maps_fuse_into_one_map()
     test_an_ordering_edge_between_access_nodes_is_no_copy_and_the_chain_fuses()
     test_a_scalar_load_fuses_only_when_the_chain_never_writes_its_source("a", 1)
     test_a_scalar_load_fuses_only_when_the_chain_never_writes_its_source("t", None)
+    test_two_column_sweeps_in_one_state_keep_one_column_of_coefficients()

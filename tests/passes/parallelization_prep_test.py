@@ -166,7 +166,7 @@ def test_a_floored_modulo_on_a_mapped_loop_is_left_to_py_mod(program):
     # The remaining loop, and the peeled iteration only when its body holds a loop that could keep a wrap.
     assert len(peel._peel_segments(loop, 1, "back")) == (2 if nested else 1)
     before = _json_digest(sdfg)
-    assert peel._best_modulo_peel_for(loop, sdfg) is None
+    assert peel._best_modulo_peel_for(loop) is None
     assert peel.apply_pass(sdfg, {}) is None
     assert _json_digest(sdfg) == before
 
@@ -194,7 +194,7 @@ def test_a_negative_truncating_modulo_is_peeled_even_when_the_loop_maps():
     assert loop_parallelizes(loop)
     peel = ModuloBandSplit(peel_limit=4)
     assert peel.has_negative_truncating_wrap(loop)
-    assert peel._best_modulo_peel_for(loop, sdfg)[:2] == (1, "front")
+    assert peel._best_modulo_peel_for(loop)[:2] == (1, "front")
     assert peel.apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert not any(
@@ -219,8 +219,8 @@ def test_a_floored_symbolic_wrap_on_a_mapped_loop_is_left_alone():
     peel = ModuloBandSplit(peel_limit=4)
     before = _json_digest(sdfg)
     assert loop_parallelizes(loop)
-    assert peel._best_modulo_peel_for(loop, sdfg) is None
-    assert peel._best_modulo_split_for(loop, sdfg) is None
+    assert peel._best_modulo_peel_for(loop) is None
+    assert peel._best_modulo_split_for(loop) is None
     assert peel.apply_pass(sdfg, {}) is None
     assert _json_digest(sdfg) == before
 
@@ -318,8 +318,8 @@ def test_a_truncating_symbolic_wrap_splits_at_its_band_crossing_and_keeps_the_va
     peel = ModuloBandSplit(peel_limit=4)
     before = _json_digest(sdfg)
     assert loop_parallelizes(loop)
-    assert peel._best_modulo_peel_for(loop, sdfg) is None
-    found = peel._best_modulo_split_for(loop, sdfg)
+    assert peel._best_modulo_peel_for(loop) is None
+    found = peel._best_modulo_split_for(loop)
     assert _json_digest(sdfg) == before
     assert found is not None
     x, relations = found
@@ -336,6 +336,26 @@ def test_a_truncating_symbolic_wrap_splits_at_its_band_crossing_and_keeps_the_va
         got = np.zeros(n)
         sdfg(A=got, B=b.copy(), N=n, K=k)
         assert np.array_equal(got, expected), (n, k)
+
+
+# Reproducer: the band loop of QE vexx (``wegrp = MOD(iegrp + my_egrp_id - 1, negrp) + 1``), sequential in every band
+def test_a_truncating_wrap_in_a_loop_that_stays_sequential_is_not_split():
+    """Every iteration reads the ``C`` the one before it wrote, so neither band maps: a split only copies the body."""
+    sdfg, loop = cmod_loop_sdfg("cmod_sequential", "CMod(i + K, N)")
+    sdfg.add_array("C", [N + 1], dace.float64)
+    state = loop.add_state_after(loop.start_block, "carry")
+    add = state.add_tasklet("add", {"before"}, {"out"}, "out = before * 0.5 + 1.0")
+    state.add_edge(state.add_access("C"), None, add, "before", dace.Memlet("C[i]"))
+    state.add_edge(add, "out", state.add_access("C"), None, dace.Memlet("C[i + 1]"))
+    peel = ModuloBandSplit(peel_limit=4)
+    assert peel.has_negative_truncating_wrap(loop) and not loop_parallelizes(loop)
+    before = _json_digest(sdfg)
+    assert peel.apply_pass(sdfg, {}) is None
+    assert _json_digest(sdfg) == before
+    n, k = 8, 3
+    b, a, c = np.arange(n) + 0.5, np.zeros(n), np.zeros(n + 1)
+    sdfg(A=a, B=b.copy(), C=c, N=n, K=k)
+    assert np.array_equal(a, np.roll(b, k)) and c[n] == 2.0 - 0.5 ** (n - 1)
 
 
 @dace.program
@@ -438,6 +458,7 @@ if __name__ == "__main__":
     test_a_wrap_shifted_by_an_inner_counter_does_not_map()
     test_a_split_keeps_the_wrap_of_a_descending_loop_beside_it()
     test_a_truncating_symbolic_wrap_splits_at_its_band_crossing_and_keeps_the_values()
+    test_a_truncating_wrap_in_a_loop_that_stays_sequential_is_not_split()
     test_a_loop_whose_guarded_store_no_iteration_reads_maps_without_a_split()
     test_a_split_point_near_the_end_adds_no_iteration_to_a_short_loop()
     for offset in (2, -2):

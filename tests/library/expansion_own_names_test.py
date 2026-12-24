@@ -381,39 +381,39 @@ CASES = {
     "symmetrize_box": Case(
         lambda n: Symmetrize(n, row_hi="3", col_hi="3"), "bounding_box", ["__i", "__jj"], matrix("_in"), matrix("_out")
     ),
-    "fill_block": in_kernel(FillLibraryNode, BLOCK, ["__i0", "__i1", "__lane"], {}, {"_fill_out": MAT}),
-    "copy_block": in_kernel(CopyLibraryNode, BLOCK, ["__lane"], {"_cpy_in": MAT}, {"_cpy_out": MAT}),
+    "fill_block": in_kernel(
+        FillLibraryNode, BLOCK, ["__i0", "__i1", "__lane"], {}, {FillLibraryNode.OUTPUT_CONNECTOR_NAME: MAT}
+    ),
+    "copy_block": in_kernel(
+        CopyLibraryNode,
+        BLOCK,
+        ["__lane"],
+        {CopyLibraryNode.INPUT_CONNECTOR_NAME: MAT},
+        {CopyLibraryNode.OUTPUT_CONNECTOR_NAME: MAT},
+    ),
     "copy_reshaped": Case(
         CopyLibraryNode,
         "MappedTasklet",
         ["__b_i"],
-        {"_cpy_in": (P, 4, F64)},
-        {"_cpy_out": (f"4*{P}", F64)},
+        {CopyLibraryNode.INPUT_CONNECTOR_NAME: (P, 4, F64)},
+        {CopyLibraryNode.OUTPUT_CONNECTOR_NAME: (f"4*{P}", F64)},
         packed=True,
     ),
     "copy_rows": on_device(
         CopyLibraryNode,
         "MemcpyCUDANDStrided",
         ["__cpy_i0"],
-        {"_cpy_in": (2, 3, 4, 5, F64)},
-        {"_cpy_out": (2, 3, 4, 5, F64)},
+        {CopyLibraryNode.INPUT_CONNECTOR_NAME: (2, 3, 4, 5, F64)},
+        {CopyLibraryNode.OUTPUT_CONNECTOR_NAME: (2, 3, 4, 5, F64)},
         rows=True,
-    ),
-    "copy_staged": on_device(
-        CopyLibraryNode,
-        "MemcpyCUDAStaged",
-        ["__cpy_i0", "__cpy_i1"],
-        {"_cpy_in": MAT},
-        {"_cpy_out": MAT},
-        stored={"_cpy_in": dace.StorageType.CPU_Heap},
     ),
     "copy_collective": in_kernel(
         CopyLibraryNode,
         "SharedMemoryCollective",
         ["__cpy_o0"],
-        {"_cpy_in": (2, 3, 4, 5, F64)},
-        {"_cpy_out": (2, 3, 4, 5, F64)},
-        stored={"_cpy_out": dace.StorageType.GPU_Shared},
+        {CopyLibraryNode.INPUT_CONNECTOR_NAME: (2, 3, 4, 5, F64)},
+        {CopyLibraryNode.OUTPUT_CONNECTOR_NAME: (2, 3, 4, 5, F64)},
+        stored={CopyLibraryNode.OUTPUT_CONNECTOR_NAME: dace.StorageType.GPU_Shared},
     ),
     "cshift": Case(lambda n: CShift(n, dim=2, shift=1), "pure", ["__i0", "__i1"], {"_x": MAT}, {"_out": MAT}),
     "reduce_contiguous": on_device(

@@ -1,15 +1,19 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``InterchangeLoopsIntoLaneMaps``: a level loop over block maps becomes one block map with the loop inside."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace import nodes
+from dace.libraries.standard.nodes import Reduce
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import (
     InterchangeLoopsIntoLaneMaps,
     iterator_indexes,
+    unfold_small_maps,
 )
 
 NB, NK, NL = (dace.symbol(name) for name in ("NB", "NK", "NL"))
@@ -226,6 +230,47 @@ def test_the_whole_body_becomes_one_block_map():
     assert np.allclose(q, ref_q) and np.allclose(s, 3.0 * ref_s)
 
 
+def test_a_thread_team_is_no_small_map_to_unfold():
+    """qe_cegterg: one small map of the loop is unfolded, the team of a scatter beside it keeps its threads."""
+    sdfg = dace.SDFG("team_beside_a_small_map")
+    sdfg.add_array("a", [2, NL], dace.float64)
+    sdfg.add_array("b", [NL], dace.float64)
+    loop = LoopRegion("steps", "k < 3", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    small = loop.add_state("small", is_start_block=True)
+    outer, outer_exit = small.add_map("pair", {"p": "0:2"}, schedule=dace.ScheduleType.Sequential)
+    inner, inner_exit = small.add_map("row", {"l": "0:NL"}, schedule=dace.ScheduleType.CPU_Multicore)
+    one = small.add_tasklet("one", {}, {"o"}, "o = 1")
+    small.add_nedge(outer, inner, dace.Memlet())
+    small.add_nedge(inner, one, dace.Memlet())
+    small.add_memlet_path(
+        one, inner_exit, outer_exit, small.add_write("a"), src_conn="o", memlet=dace.Memlet("a[p, l]")
+    )
+    shared = dace.SDFG("shared")
+    shared.add_array("b", [NL], dace.float64)
+    state = shared.add_state()
+    state.add_mapped_tasklet(
+        "fill",
+        {"l": "0:NL"},
+        {},
+        "o = 2",
+        {"o": dace.Memlet("b[l]")},
+        schedule=dace.ScheduleType.CPU_Multicore,
+        external_edges=True,
+    )
+    teamed = loop.add_state_after(small, "teamed")
+    team, team_exit = teamed.add_map("team", {"t": "0:1"}, schedule=dace.ScheduleType.CPU_Persistent)
+    nest = teamed.add_nested_sdfg(shared, {}, {"b"}, symbol_mapping={"NL": NL})
+    teamed.add_nedge(team, nest, dace.Memlet())
+    teamed.add_memlet_path(nest, team_exit, teamed.add_write("b"), src_conn="b", memlet=dace.Memlet("b[0:NL]"))
+    sdfg.validate()
+
+    assert unfold_small_maps(loop, None, sdfg.facts()) == 1
+
+    schedules = [n.map.schedule for n, state in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert schedules.count(dace.ScheduleType.CPU_Persistent) == 1, schedules
+
+
 if __name__ == "__main__":
     test_level_loop_moves_into_one_block_map()
     test_a_lane_parameter_named_apart_does_not_refuse_the_loop()
@@ -233,3 +278,61 @@ if __name__ == "__main__":
     test_a_loop_whose_iterator_bounds_an_inner_loop_indexes_its_cells()
     test_stencil_time_steps_stay_outside_the_lanes()
     test_the_whole_body_becomes_one_block_map()
+    test_a_thread_team_is_no_small_map_to_unfold()
+
+
+def total_of_all_blocks(through_view: bool) -> dace.SDFG:
+    """``for k: t[b] = q[b, k]; s = sum(t); acc[b] += s * q[b, k]``: the sum reads every block of ``t``, with
+    ``through_view`` by a view of it."""
+    sdfg = dace.SDFG(f"total_of_all_blocks_{through_view}")
+    sdfg.add_array("q", [NB, NK], dace.float64)
+    sdfg.add_array("acc", [NB], dace.float64)
+    sdfg.add_transient("t", [NB], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    loop = LoopRegion("levels", "k < NK", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    first = loop.add_state("load", is_start_block=True)
+    first.add_mapped_tasklet(
+        "load",
+        {"b": "0:NB"},
+        {"x": dace.Memlet("q[b, k]")},
+        "y = x",
+        {"y": dace.Memlet("t[b]")},
+        external_edges=True,
+    )
+    second = loop.add_state_after(first, "total")
+    total = Reduce("total", "lambda x, y: x + y", None, identity=0)
+    second.add_node(total)
+    read = second.add_read("t")
+    if through_view:
+        sdfg.add_view("v", [NB, 1], dace.float64)
+        view = second.add_access("v")
+        second.add_edge(read, None, view, "views", dace.Memlet("t[0:NB]"))
+        second.add_edge(view, None, total, "_in", dace.Memlet("v[0:NB, 0]"))
+    else:
+        second.add_edge(read, None, total, "_in", dace.Memlet("t[0:NB]"))
+    second.add_edge(total, "_out", second.add_write("s"), None, dace.Memlet("s[0]"))
+    third = loop.add_state_after(second, "accumulate")
+    third.add_mapped_tasklet(
+        "accumulate",
+        {"b": "0:NB"},
+        {"x": dace.Memlet("q[b, k]"), "f": dace.Memlet("s[0]"), "a": dace.Memlet("acc[b]")},
+        "o = a + f * x",
+        {"o": dace.Memlet("acc[b]")},
+        external_edges=True,
+    )
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: conv2d_relu_hswish, its product over the whole batch, read through a view, ran once per batch entry on
+# data the other entries were still writing
+@pytest.mark.parametrize("through_view", [False, True])
+def test_a_library_node_over_all_lanes_keeps_the_loop_outside(through_view: bool):
+    sdfg = total_of_all_blocks(through_view)
+
+    assert InterchangeLoopsIntoLaneMaps().apply_pass(sdfg, {}) is None
+
+    q, acc = np.random.default_rng(6).random((500, 7)), np.zeros(500)
+    sdfg(q=q, acc=acc, NB=500, NK=7)
+    np.testing.assert_allclose(acc, q @ q.sum(axis=0), rtol=1e-12)

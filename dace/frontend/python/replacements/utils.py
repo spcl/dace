@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Contains utility functions and types for replacements in the DaCe Python frontend.
 """
@@ -8,6 +9,7 @@ import itertools
 import math
 from collections.abc import Mapping, Sequence
 from numbers import Integral, Number
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import ml_dtypes
@@ -149,7 +151,7 @@ def operand_read(
     array, memlet = views.get(source, (None, None))
     parent = sdfg.arrays.get(array)
     if isinstance(parent, data.Array) and not isinstance(parent, data.View) and memlet.wcr is None:
-        dims = node.operand_dims(connector, memlet.subset, parent, desc)
+        dims = node.operand_dims(connector, memlet.subset, parent, desc, state=state)
         if dims is not None:
             node.rebind_operand(connector, dims)
             return state.add_read(array), Memlet(data=array, subset=copy.deepcopy(memlet.subset))
@@ -181,6 +183,27 @@ def broadcast_to(target_shape, operand_shape, facts: symbolic.Facts | None = Non
     assert all(i == o for i, o in zip(target_shape, results[0]))
 
     return results
+
+
+def extents_need_facts(shape1, shape2, sdfg: SDFG, equal_under: Mapping = MappingProxyType({})) -> bool:
+    """Whether comparing two shapes of ``sdfg`` extent by extent, from the last, may depend on facts: an extent names a
+    symbol and is not the very one it is compared with. ``equal_under`` is that of :func:`broadcast_together`."""
+
+    def is_no_one(dim) -> bool:
+        """Whether nothing can prove ``dim`` to be 1: a symbol of which at most a sign is known."""
+        return (
+            isinstance(dim, symbolic.symbol)
+            and dim not in equal_under
+            and not any(dim.name in symbolic.relation_names(rel) for rel in sdfg.symbol_repo.params.relations)
+        )
+
+    return any(
+        dim1 != dim2
+        and (symbolic.issymbolic(dim1) or symbolic.issymbolic(dim2))
+        and not (dim1 == 1 and is_no_one(dim2))
+        and not (dim2 == 1 and is_no_one(dim1))
+        for dim1, dim2 in itertools.zip_longest(reversed(shape1), reversed(shape2))
+    )
 
 
 def broadcast_together(

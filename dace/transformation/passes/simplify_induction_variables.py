@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Simplify derived induction variables in LoopRegions.
 
 For each ``LoopRegion``, classify its induction variables (basic + affine-derived)
@@ -386,8 +387,12 @@ def shared_container_uses_symbol(loop: LoopRegion, name: str) -> bool:
 
 def names_containers(sdfg: SDFG, value: symbolic.SymbolicType | str) -> bool:
     """Whether ``value`` reads a data container. An interstate edge may (``hi = Min(N, p + 3)`` over a scalar argument
-    ``p``); a memlet or a descriptor's shape, where a fold puts the closed form, names only symbols."""
-    return any(str(sym) in sdfg.arrays for sym in symbolic.pystr_to_symbolic(value).free_symbols)
+    ``p``); a memlet, a descriptor's shape or a nested SDFG's symbol mapping, where a fold puts the closed form, names
+    only symbols."""
+    expr = symbolic.pystr_to_symbolic(value)
+    # The container of ``offs[lv]`` is no free symbol of the expression
+    names = {str(sym) for sym in expr.free_symbols} | symbolic.arrays(expr)
+    return any(name in sdfg.arrays for name in names)
 
 
 def fold_into_loop_local_descriptors(loop: LoopRegion, name: str, replacement: str) -> bool:

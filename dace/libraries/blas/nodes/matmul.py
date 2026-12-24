@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import warnings
 from copy import deepcopy as dc
 from math import prod
@@ -6,7 +7,13 @@ from typing import Any
 
 import dace
 from dace import properties, symbolic
-from dace.libraries.blas.blas_helpers import collapsed_matrix, folds_by_beta, matrix_view, stepped_strides
+from dace.libraries.blas.blas_helpers import (
+    collapsed_matrix,
+    collapsible,
+    folds_by_beta,
+    matrix_view,
+    stepped_strides,
+)
 
 
 def _matrix_subset_size(subset):
@@ -108,6 +115,20 @@ def _get_matmul_operands(node, state, sdfg, name_lhs="_a", name_rhs="_b", name_o
     return res_lhs, res_rhs, res_out
 
 
+def batch_stride(shape, strides, batch_dims):
+    """The one stride from each matrix of a batched operand to the next, over the flattened ``batch_dims`` of the
+    product: 0 for a single matrix every element reads, ``None`` when no single stride visits them all, be it a slice
+    of a larger array (``a[:, 1:H + 1, 1:W + 1, :]``) or a batch stretched in some dimensions only."""
+    missing = len(batch_dims) - (len(shape) - 2)
+    extents, steps = [1] * missing + list(shape[:-2]), [0] * missing + list(strides[:-2])
+    walked = [i for i, extent in enumerate(batch_dims) if not symbolic.equal_valued(1, extent)]
+    extents, steps = [extents[i] for i in walked], [steps[i] for i in walked]
+    stretched = [symbolic.equal_valued(1, extent) for extent in extents]
+    if all(stretched):
+        return 0
+    return steps[-1] if not any(stretched) and collapsible(extents, steps, 0, len(steps)) else None
+
+
 def _get_batchmm_opts(a_shape, a_strides, b_shape, b_strides, c_shape, c_strides) -> dict[str, Any]:
     """
     Detects whether a matrix multiplication is a batched matrix multiplication
@@ -128,7 +149,7 @@ def _get_batchmm_opts(a_shape, a_strides, b_shape, b_strides, c_shape, c_strides
     :param c_shape: Shape of the output tensor (optional).
     :param c_strides: Strides of the output tensor (optional).
     :return: A dictionary with the following keys: sa,sb,sc (strides for a, b,
-             and c); and b (batch size). Empty dict if not batched.
+             and c, see :func:`batch_stride`); and b (batch size). Empty dict if not batched.
     """
     # Both inputs must be at least 2D, and at least one must have batch dimensions
     if len(a_shape) <= 2 and len(b_shape) <= 2:
@@ -168,24 +189,7 @@ def _get_batchmm_opts(a_shape, a_strides, b_shape, b_strides, c_shape, c_strides
     # Calculate total flattened batch size
     batch_size = prod(result_batch_dims) if result_batch_dims else 1
 
-    # Calculate strides for batched operations
-    # For a tensor with shape [B1, B2, ..., M, K], the stride for batched operations
-    # should be M*K (the size of each matrix) to iterate through all matrices in the flattened batch
-    stride_a = 0
-    stride_b = 0
-    stride_c = 0
-
-    if len(a_shape) > 2:
-        # Stride for accessing each matrix: product of last two dimensions (M x K)
-        stride_a = prod(a_shape[-2:])
-
-    if len(b_shape) > 2:
-        # Stride for accessing each matrix: product of last two dimensions (K x N)
-        stride_b = prod(b_shape[-2:])
-
     if c_shape and len(c_shape) > 2:
-        # Stride for accessing each matrix: product of last two dimensions (M x N)
-        stride_c = prod(c_shape[-2:])
         # Validate output batch dimensions
         for i, (c_dim, r_dim) in enumerate(zip(c_batch_dims, result_batch_dims)):
             res = symbolic.equal(c_dim, r_dim)
@@ -195,17 +199,30 @@ def _get_batchmm_opts(a_shape, a_strides, b_shape, b_strides, c_shape, c_strides
     if batch_size == 1 and not result_batch_dims:
         return {}
 
-    return {"sa": stride_a, "sb": stride_b, "sc": stride_c, "b": batch_size, "batch_dims": result_batch_dims}
+    return {
+        "sa": batch_stride(a_shape, a_strides, result_batch_dims),
+        "sb": batch_stride(b_shape, b_strides, result_batch_dims),
+        "sc": batch_stride(c_shape, c_strides, result_batch_dims) if c_shape else None,
+        "b": batch_size,
+        "batch_dims": result_batch_dims,
+    }
 
 
 def densify_matrix_operands(node: dace.nodes.LibraryNode, state: dace.SDFGState, sdfg: dace.SDFG) -> None:
-    """Copy every input whose matrix view has no unit stride into a dense transient read by ``node`` instead. BLAS
-    needs one unit stride, and a copy made before lowering does not survive: simplify turns a copy of a slice such
-    ``w[:, :, 1, 2]`` back into a view of it."""
-    lhs, rhs, _ = _get_matmul_operands(node, state, sdfg)
-    for operand in (lhs, rhs):
-        edge, desc, shape, strides = _matrix_operand(operand)
-        if any(stride == 1 for stride in strides[-2:]):
+    """Copy every input whose matrix view has no unit stride, or whose matrices no single stride visits
+    (:func:`batch_stride`), into a dense transient read by ``node`` instead. BLAS needs both, and a copy made before
+    lowering does not survive: simplify turns a copy of a slice such as ``w[:, :, 1, 2]`` back into a view of it."""
+    from dace.libraries.blas.blas_helpers import packed_unit_extent
+    from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
+
+    lhs, rhs, out = _get_matmul_operands(node, state, sdfg)
+    batched = isinstance(node, BatchedMatMul)
+    view = (lambda operand: operand[:4]) if batched else _matrix_operand
+    batch = _get_batchmm_opts(*lhs[2:4], *rhs[2:4], *out[2:4]) if batched else {}
+    for operand, walk in ((lhs, "sa"), (rhs, "sb")):
+        edge, desc, shape, strides = view(operand)
+        one_stride = not batch or batch[walk] is not None
+        if one_stride and any(stride == 1 for stride in packed_unit_extent(shape, strides)[-2:]):
             continue
         name, dense = sdfg.add_transient(
             f"{edge.data.data}_dense", shape, desc.dtype, storage=desc.storage, find_new_name=True
@@ -225,8 +242,7 @@ def _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, 
     from dace.libraries.blas.blas_helpers import get_gemm_opts, packed_unit_extent
     from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
 
-    if not isinstance(node, BatchedMatMul):
-        densify_matrix_operands(node, state, sdfg)
+    densify_matrix_operands(node, state, sdfg)
     # M/N/K and the leading dimensions come from the matrix view the dispatcher matched. A batched
     # product keeps its batch dimensions, which that view's squeeze would fold into rows: the
     # (A, 1, B) row block an ``abij,ab->aij`` einsum lowers to became an (A, B) matrix, and every batch
@@ -238,11 +254,11 @@ def _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, 
     _, _, cshape, cstride = view(cdata)
 
     if node.transA:
-        ashape = list(reversed(ashape))
-        astride = list(reversed(astride))
+        ashape = [*ashape[:-2], ashape[-1], ashape[-2]]
+        astride = [*astride[:-2], astride[-1], astride[-2]]
     if node.transB:
-        bshape = list(reversed(bshape))
-        bstride = list(reversed(bstride))
+        bshape = [*bshape[:-2], bshape[-1], bshape[-2]]
+        bstride = [*bstride[:-2], bstride[-1], bstride[-2]]
 
     opt = get_gemm_opts(
         packed_unit_extent(ashape, astride), packed_unit_extent(bshape, bstride), packed_unit_extent(cshape, cstride)
@@ -421,6 +437,20 @@ class MatMul(dace.sdfg.nodes.LibraryNode):
     GEMV, and DOT."""
 
     operand_subsets = "squeeze"
+
+    def operand_dims(self, connector, subset, array, operand, state=None):
+        if state is not None and isinstance(subset, dace.subsets.Range):
+            from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
+
+            in_conns = {edge.dst_conn for edge in state.in_edges(self)}
+            out_edges = list(state.out_edges(self))
+            if {"_a", "_b"} <= in_conns and any(edge.src_conn == "_c" for edge in out_edges):
+                batched = specialized_type(self, state, state.sdfg) is BatchedMatMul
+            else:
+                batched = any(edge.src_conn == "_c" and len(edge.data.subset) >= 3 for edge in out_edges)
+            if batched and len(subset.size()) != len(operand.shape):
+                return None
+        return super().operand_dims(connector, subset, array, operand, state=state)
 
     # Global properties
     implementations = {

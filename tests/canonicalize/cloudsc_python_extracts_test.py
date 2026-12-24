@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalization tests over mid-size loop nests extracted from
 ``dwarf-p-cloudsc/src/cloudsc_python/src/cloudscf2py/cloudsc_py.py``.
 
@@ -95,7 +96,7 @@ def test_init_loc_tendencies_2d_elementwise_multi_array():
     # Five sibling constant stores over the same 2-D box: the nest lifts away entirely, each store
     # becoming one whole-array assignment. A no-op canonicalize would leave the jk/jl loop pair.
     assert nloops(sdfg) == 0, f"the elementwise zero-init kept a LoopRegion: {nloops(sdfg)}"
-    # Fills stay maps (lift_copy off): the five constant stores fuse into one nest over the box, not five memsets
+    # Fills stay maps: the five constant stores fuse into one nest over the box, not five memsets
     top = [
         n for n, state in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and state.entry_node(n) is None
     ]

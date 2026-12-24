@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace import PremiseKind as P
 from dace import symbolic
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
 from dace.transformation.passes.analysis import array_facts
@@ -15,6 +16,7 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderDisjointPremises
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from tests.helpers.premises import stored_facts
 
 N = dace.symbol("N", positive=True)
 W = dace.symbol("W", positive=True)
@@ -60,11 +62,11 @@ def conditionals(sdfg: dace.SDFG) -> list[ConditionalBlock]:
 def test_disjoint_segments_needs_a_vector_and_serializes_its_width():
     sdfg = dace.program(segment_update).to_sdfg(simplify=False)
     fact = symbolic.disjoint_segments(0, N - 1, W)
-    with pytest.raises(symbolic.InconsistentAssumptionsError, match="one-dimensional"):
-        sdfg.add_data_assumption("x", fact)
-    sdfg.add_data_assumption("offs", fact)
+    with pytest.raises(symbolic.InconsistentPremisesError, match="one-dimensional"):
+        sdfg.add_premise("x", P.DISJOINT_SEGMENTS(width="W"))
+    sdfg.add_premise("offs", P.DISJOINT_SEGMENTS(width="W"))
     loaded = dace.SDFG.from_json(sdfg.to_json())
-    assert loaded.data_assumptions("offs") == (fact,)
+    assert loaded.premises("offs") == (fact,)
     assert fact.text("offs") == "offs starts ascending disjoint segments of width W on [0, N - 1]"
 
 
@@ -78,6 +80,9 @@ def test_an_undeclared_segment_update_is_versioned_on_one_entry_check():
     (conditional,) = conditionals(sdfg)
     assert len(checks) == 1 and not [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
     owner, fallback = (branch for unused, branch in conditional.branches)
+    # The caller declared nothing: what the owner arm assumes of ``offs``, the check established
+    segments = [fact for fact in stored_facts(sdfg) if fact.kind is symbolic.FactKind.ORDER]
+    assert segments and {fact.source for fact in segments} == {symbolic.PremiseSource.CHECKED}
     # Overlapping segments still map, with atomic updates
     assert not wcr_writes(owner) and wcr_writes(fallback)
     rng = np.random.default_rng(0)
@@ -90,8 +95,8 @@ def test_an_undeclared_segment_update_is_versioned_on_one_entry_check():
 
 # Reproducer: schedule choice, declared segments revert the block WCR to owner-computes (lavamd facts, scifix-segments)
 def test_declared_disjoint_segments_make_the_block_loop_owner_computes():
-    facts = {"offs": symbolic.disjoint_segments(0, N - 1, W)}
-    sdfg = dace.program(facts=facts)(segment_update).to_sdfg(simplify=True)
+    premises = {"offs": [P.DISJOINT_SEGMENTS(width=W)]}
+    sdfg = dace.program(premises=premises)(segment_update).to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")
     assert not wcr_writes(sdfg) and not conditionals(sdfg)
     assert not [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
@@ -104,8 +109,8 @@ def test_declared_disjoint_segments_make_the_block_loop_owner_computes():
 
 # Reproducer: the pass versioned a loop on segments the program declares
 def test_declared_segments_get_no_entry_check():
-    facts = {"offs": symbolic.disjoint_segments(0, N - 1, W)}
-    sdfg = dace.program(facts=facts)(segment_update).to_sdfg(simplify=True)
+    premises = {"offs": [P.DISJOINT_SEGMENTS(width=W)]}
+    sdfg = dace.program(premises=premises)(segment_update).to_sdfg(simplify=True)
     assert VersionUnderDisjointPremises().apply_pass(sdfg, {}) is None and not conditionals(sdfg)
 
 
@@ -159,7 +164,7 @@ def test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once():
     (conditional,) = conditionals(sdfg)
     fast, fallback = (branch for unused, branch in conditional.branches)
     fast_facts = SymbolResolver().data_facts_at(next(iter(fast.all_control_flow_blocks())), "offs")
-    assert len(fast_facts) == 1 and fast_facts[0].kind is symbolic.PremiseKind.ORDER
+    assert len(fast_facts) == 1 and fast_facts[0].kind is symbolic.FactKind.ORDER
     assert fast_facts[0].source is symbolic.PremiseSource.CHECKED
     assert not SymbolResolver().data_facts_at(next(iter(fallback.all_control_flow_blocks())), "offs")
     # The scoped CHECKED claim survives a JSON round trip (the region owner serializes).
@@ -167,7 +172,7 @@ def test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once():
     (loaded_conditional,) = conditionals(loaded)
     loaded_fast = loaded_conditional.branches[0][1]
     loaded_facts = SymbolResolver().data_facts_at(next(iter(loaded_fast.all_control_flow_blocks())), "offs")
-    assert len(loaded_facts) == 1 and loaded_facts[0].kind is symbolic.PremiseKind.ORDER
+    assert len(loaded_facts) == 1 and loaded_facts[0].kind is symbolic.FactKind.ORDER
     assert loaded_facts[0].source is symbolic.PremiseSource.CHECKED
     assert loaded_facts[0] == fast_facts[0]
 
@@ -185,8 +190,8 @@ def test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once():
     fast_arm = only.branches[0][1]
     for block in fast_arm.all_control_flow_blocks():
         seen = SymbolResolver().data_facts_at(block, "B")
-        assert any(f.kind is symbolic.PremiseKind.ORDER for f in seen)
-        assert all(f.source is symbolic.PremiseSource.CHECKED for f in seen if f.kind is symbolic.PremiseKind.ORDER)
+        assert any(f.kind is symbolic.FactKind.ORDER for f in seen)
+        assert all(f.source is symbolic.PremiseSource.CHECKED for f in seen if f.kind is symbolic.FactKind.ORDER)
     slow_arm = only.branches[1][1]
     for block in slow_arm.all_control_flow_blocks():
         assert not SymbolResolver().data_facts_at(block, "B")
@@ -197,7 +202,41 @@ def test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once():
     loaded_fast_arm = loaded_only.branches[0][1]
     for block in loaded_fast_arm.all_control_flow_blocks():
         seen = SymbolResolver().data_facts_at(block, "B")
-        assert any(f.kind is symbolic.PremiseKind.ORDER and f.source is symbolic.PremiseSource.CHECKED for f in seen)
+        assert any(f.kind is symbolic.FactKind.ORDER and f.source is symbolic.PremiseSource.CHECKED for f in seen)
+
+
+def segments_from_a_base() -> dace.SDFG:
+    """``fv[off[l] + base : off[l] + base + W] = x[l]`` over ``l``, with ``base`` a scalar argument."""
+    sdfg = dace.SDFG("segments_from_a_base")
+    for name in ("N", "M", "W", "first"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_scalar("base", dace.int64)
+    sdfg.add_array("off", ["N"], dace.int64)
+    sdfg.add_array("x", ["N"], dace.float64)
+    sdfg.add_array("fv", ["M"], dace.float64)
+    loop = LoopRegion("segments", "l < N", "l", "l = 0", "l = l + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    head, body = loop.add_state("head", is_start_block=True), loop.add_state("body")
+    loop.add_edge(head, body, dace.InterstateEdge(assignments={"first": "off[l] + base"}))
+    store = dace.Memlet("fv[first + k]")
+    body.add_mapped_tasklet(
+        "store", {"k": "0:W"}, {"a": dace.Memlet("x[l]")}, "b = a", {"b": store}, external_edges=True
+    )
+    return sdfg
+
+
+# Reproducer: QE init_us_2_acc, whose proven atom loop got a second check, on segments of width jkb + nhnt
+def test_a_loop_its_facts_already_prove_gets_no_check():
+    sdfg = segments_from_a_base()
+    sdfg.add_premise("off", P.DISJOINT_SEGMENTS(width="W"))
+    assert VersionUnderDisjointPremises().apply_pass(sdfg, {}) is None
+    assert not conditionals(sdfg)
+
+
+def test_a_segment_width_that_reads_a_scalar_states_no_fact():
+    sdfg = segments_from_a_base()
+    (loop,) = (r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion))
+    assert array_facts.segment_hypotheses(sdfg, loop, "fv") == []
 
 
 if __name__ == "__main__":
@@ -208,3 +247,5 @@ if __name__ == "__main__":
     test_declared_disjoint_segments_make_the_block_loop_owner_computes()
     test_an_in_program_cumulative_table_proves_its_segments()
     test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once()
+    test_a_loop_its_facts_already_prove_gets_no_check()
+    test_a_segment_width_that_reads_a_scalar_states_no_fact()

@@ -1,11 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Scalar SDFG constants read as their literals after normalization; values without a faithful literal stay."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace.codegen import cpf
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.passes.canonicalize.inline_scalar_constants import InlineScalarConstants
+from dace.transformation.passes.canonicalize.pipeline import INGEST, canonicalize
 
 
 def constant_sdfg(name: str, scale: np.generic) -> dace.SDFG:
@@ -72,6 +76,67 @@ def test_a_float_constant_keeps_its_declaration():
     np.testing.assert_array_equal(z, [np.float32(0.1) + np.float32(1)])
 
 
+def flag_sdfg(name: str, dtype: dace.typeclass, stores: tuple[str, ...]) -> dace.SDFG:
+    """Each of ``stores`` into the scalar ``flag`` in turn, then ``cond = flag != 0`` on an edge, then ``y[0] = 1`` if
+    ``cond`` and ``y[0] = 2`` otherwise."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("y", [1], dace.float64)
+    sdfg.add_array("x", [1], dtype)
+    sdfg.add_scalar("flag", dtype, transient=True)
+    sdfg.add_symbol("cond", dace.bool_)
+    last = None
+    for index, value in enumerate(stores):
+        state = sdfg.add_state(f"set_{index}")
+        reads = {"i"} if value == "i" else {}
+        tasklet = state.add_tasklet(f"set_{index}", reads, {"o"}, f"o = {value}")
+        if reads:
+            state.add_edge(state.add_read("x"), None, tasklet, "i", dace.Memlet("x[0]"))
+        state.add_edge(tasklet, "o", state.add_write("flag"), None, dace.Memlet("flag[0]"))
+        if last is not None:
+            sdfg.add_edge(last, state, dace.InterstateEdge())
+        last = state
+    branch = ConditionalBlock("branch")
+    sdfg.add_node(branch)
+    sdfg.add_edge(last, branch, dace.InterstateEdge(assignments={"cond": "(flag != 0)"}))
+    for value, condition in ((1, "cond"), (2, None)):
+        region = ControlFlowRegion(f"arm_{value}", sdfg=sdfg)
+        state = region.add_state(f"put_{value}", is_start_block=True)
+        tasklet = state.add_tasklet(f"put_{value}", {}, {"o"}, f"o = {value}")
+        state.add_edge(tasklet, "o", state.add_write("y"), None, dace.Memlet("y[0]"))
+        branch.add_branch(condition, region)
+    sdfg.validate()
+    return sdfg
+
+
+def branches(sdfg: dace.SDFG) -> int:
+    return sum(1 for region in sdfg.all_control_flow_regions() if isinstance(region, ConditionalBlock))
+
+
+# Reproducer: QE newdxx_g's ``add_complex = .TRUE.`` (``flag == 'c'`` of an inlined call) guarded a dead arm for good, and
+# the scratch the arms fill looked carried over the bands: a scalar no longer promoted to a symbol never folded
+@pytest.mark.parametrize("dtype", [dace.bool_, dace.int32])
+@pytest.mark.parametrize("value, want", [("True", 1), ("False", 2)])
+def test_a_branch_on_a_scalar_that_holds_one_literal_folds(dtype: dace.typeclass, value: str, want: int):
+    sdfg = flag_sdfg(f"literal_flag_{dtype.to_string()}_{value}", dtype, (value, value))
+    canonicalize(sdfg, validate=True, stages=(INGEST,))
+    assert branches(sdfg) == 0
+    y = np.zeros(1)
+    sdfg(x=np.zeros(1, dtype.type), y=y)
+    assert y[0] == want
+
+
+@pytest.mark.parametrize("stores", [("1", "0"), ("1", "i"), ("i",)])
+def test_a_scalar_that_can_hold_another_value_keeps_its_branch(stores: tuple[str, ...]):
+    sdfg = flag_sdfg("varying_flag", dace.int32, stores)
+    assert InlineScalarConstants().apply_pass(sdfg, {}) is None
+    assert branches(sdfg) == 1
+
+
 if __name__ == "__main__":
     test_a_double_and_an_integer_constant_read_as_literals()
     test_a_float_constant_keeps_its_declaration()
+    for flag_type in (dace.bool_, dace.int32):
+        for literal, arm in (("True", 1), ("False", 2)):
+            test_a_branch_on_a_scalar_that_holds_one_literal_folds(flag_type, literal, arm)
+    for writes in (("1", "0"), ("1", "i"), ("i",)):
+        test_a_scalar_that_can_hold_another_value_keeps_its_branch(writes)

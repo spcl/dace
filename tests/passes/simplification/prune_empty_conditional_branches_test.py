@@ -1,11 +1,15 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import copy
+import itertools
 
 import numpy as np
+import pytest
 
 import dace
-from dace.sdfg.state import ConditionalBlock
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.passes.simplification.prune_empty_conditional_branches import PruneEmptyConditionalBranches
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
@@ -111,6 +115,42 @@ def test_prune_empty_if_with_else():
 
     assert np.allclose(A1, verif1)
     assert np.allclose(A2, verif2)
+
+
+def taken(conditional: ConditionalBlock, i: int) -> str | None:
+    """The label of the branch with contents that runs for ``i``."""
+    for condition, branch in conditional.branches:
+        if condition is None or eval(condition.as_string, {"i": i}):
+            return None if all(state.is_empty() for state in branch.nodes()) else branch.label
+    return None
+
+
+# Reproducer: ``if i > 0: pass`` ahead of ``elif i > -5`` left ``if i > -5``, which then ran for i = 3 as well
+@pytest.mark.parametrize("has_else", [False, True])
+@pytest.mark.parametrize("filled", list(itertools.product([False, True], repeat=3)))
+def test_the_branches_behind_an_empty_one_run_only_where_its_condition_fails(filled, has_else):
+    sdfg = dace.SDFG("prune_chain")
+    sdfg.add_symbol("i", dace.int64)
+    sdfg.add_array("a", [1], dace.float64)
+    conditional = ConditionalBlock("chain")
+    sdfg.add_node(conditional, is_start_block=True)
+    for index, (condition, contents) in enumerate(zip(["i > 0", "i > -5", None if has_else else "i > -9"], filled)):
+        branch = ControlFlowRegion(f"branch_{index}", sdfg=sdfg)
+        conditional.add_branch(None if condition is None else CodeBlock(condition), branch)
+        state = branch.add_state(is_start_block=True)
+        if contents:
+            store = state.add_tasklet("store", {}, {"o"}, f"o = {index}")
+            state.add_edge(store, "o", state.add_write("a"), None, dace.Memlet("a[0]"))
+    values = (-20, -7, -2, 3)
+    expected = [taken(conditional, i) for i in values]
+
+    PruneEmptyConditionalBranches().apply_pass(sdfg, {})
+
+    assert [taken(conditional, i) for i in values] == expected
+    # An empty branch stays only ahead of two others
+    empty = [index for index, (unused, b) in enumerate(conditional.branches) if all(s.is_empty() for s in b.nodes())]
+    assert empty == ([0] if filled == (False, True, True) else [])
+    sdfg.validate()
 
 
 if __name__ == "__main__":

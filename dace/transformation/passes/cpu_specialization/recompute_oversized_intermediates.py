@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Recompute a producer map inside its consumer maps (``OTFMapFusion``) wherever that is legal and deletes the
 intermediate.
 
@@ -15,7 +16,7 @@ from typing import Any
 from dace import SDFG, properties
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import forget_facts, memoize_facts
-from dace.sdfg.state import SDFGState
+from dace.sdfg.state import SDFGState, is_read
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import OTFMapFusion
 
@@ -25,7 +26,7 @@ def reader_counts(sdfg: SDFG) -> dict[str, int]:
     counts: dict[str, int] = {}
     for state in sdfg.states():
         for node in state.data_nodes():
-            if state.out_degree(node) > 0:
+            if is_read(state, node):
                 counts[node.data] = counts.get(node.data, 0) + 1
     return counts
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A carried scalar fed through SEVERAL pure stages is still rematerialized, and only then.
 
 ``LoopCarriedRotationSubstitution`` closes a delay line whose carried value was computed by cloning
@@ -145,7 +146,7 @@ def deep_producer_accumulates_oracle(a: np.ndarray, b: np.ndarray, c: np.ndarray
 def canonicalized(program, name: str) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = name
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     return sdfg
 
 

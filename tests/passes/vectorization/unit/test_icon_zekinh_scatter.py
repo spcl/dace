@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ICON ``zekinh``-style SCATTER mirror — K-dim tile-only contract.
 
 Symmetric to :file:`test_icon_zekinh_gather.py`: the destination is
@@ -15,8 +16,8 @@ import pytest
 
 import dace
 from dace.libraries.tileops import TileScatter
+from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 from dace.transformation.passes.vectorization.bypass_trivial_assign_tasklets import is_assign_tasklet
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
@@ -78,7 +79,7 @@ def test_icon_zekinh_scatter_descent_to_tile_only():
     # The tiler's input contract -- canonical (or dace-parallelized) form.
     canonicalize(sdfg, validate=True)
     # Only the test knows the scatter index is injective; the vectorizer parallelizes nothing.
-    ParallelizeLoops(permissive=True).apply_pass(sdfg, {})
+    sdfg.apply_transformations_repeated(LoopToMap, permissive=True, validate=False)
 
     VectorizeCPUMultiDim(
         VectorizeConfig(

@@ -347,7 +347,7 @@ required:
                         type: str
                         default: triton
                         title: Tile kernel dialect
-                        enum: [triton, cutile, tilelang]
+                        enum: [triton, cutile]
                         description: >
                             The tile DSL a GPU map over BLOCK tile nodes is written in by the
                             Python backend (``compiler.backend: python``).
@@ -371,7 +371,9 @@ required:
                             ``compiler.build_type``) and no ``-fPIC`` (CMake adds it for every
                             language, from ``CMAKE_POSITION_INDEPENDENT_CODE``).
                             ``default_<family>`` applies for that host compiler, since nvc++
-                            rejects several switches below.
+                            rejects several switches below. GCC always gets
+                            ``-fno-predictive-commoning`` in addition: that optimization can
+                            lose the writes of other threads in a parallel loop.
                         default: '-Wall -Wextra -march=native -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -fcx-limited-range -Wno-unused-parameter -Wno-unused-label'
                         default_nvhpc: '-Wall -Wextra -march=native -fno-signed-zeros -Mfprelaxed=recip -Wno-unused-parameter'
                         default_Windows: '/fp:precise /arch:AVX2 /D_USRDLL /D_WINDLL /D__restrict__=__restrict'
@@ -805,8 +807,8 @@ required:
                 default: 'anthropic'
                 title: Model provider
                 description: >
-                    "anthropic" (Messages API, dace[agent-anthropic]), "openai" (Responses API,
-                    dace[agent-openai]), or "manual", which writes the prompt to a file and reads
+                    "anthropic" (Messages API, dace-extended[agent-anthropic]), "openai" (Responses API,
+                    dace-extended[agent-openai]), or "manual", which writes the prompt to a file and reads
                     the reply from the terminal.
 
             api_key_envvar:

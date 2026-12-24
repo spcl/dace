@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``HoistInterstateAssignments``: assignment-only conditionals fold, and interstate assignments move up through the blocks that
 neither read their symbol nor change what they read, and out of the loops and branches they do not depend on."""
 
@@ -10,6 +11,7 @@ import dace
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.hoist_interstate_assignments import HoistInterstateAssignments
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 from dace.transformation.passes.scalar_to_symbol import ScalarToSymbolPromotion
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from tests.cfg_tree import assert_tree_matches_a_reset
@@ -73,6 +75,7 @@ def loop_with_assignment(name: str, key: str, rhs: str, loop_var: str = "i") -> 
 
 def nested_loops(sdfg: dace.SDFG, key: str, rhs: str, loop_vars: list[str]) -> LoopRegion:
     """``for v0: for v1: ...: { body_pre -[key = rhs]-> body_post }`` directly under ``sdfg``; the innermost loop."""
+    sdfg.add_symbol("N", dace.int64)
     parent: ControlFlowRegion = sdfg
     for var in loop_vars:
         loop = LoopRegion(f"loop_{var}", f"{var} < N", var, f"{var} = 0", f"{var} = {var} + 1")
@@ -310,6 +313,7 @@ def test_a_branch_assignment_read_nowhere_else_leaves_the_branch_and_the_loop():
     sdfg.add_symbol("K", dace.int64)
     sdfg.add_symbol("c", dace.int64)
     sdfg.add_symbol("kp1", dace.int64)
+    sdfg.add_symbol("N", dace.int64)
     loop = LoopRegion("guard_loop", "i < N", "i", "i = 0", "i = i + 1")
     branch = ControlFlowRegion("branch_body")
     bs0 = branch.add_state("bs0", is_start_block=True)
@@ -345,6 +349,7 @@ def test_a_transitive_chain_leaves_the_loop():
     sdfg = dace.SDFG("transitive_chain")
     for name in ("K", "s1", "s2"):
         sdfg.add_symbol(name, dace.int64)
+    sdfg.add_symbol("N", dace.int64)
     loop = LoopRegion("chain_loop", "i < N", "i", "i = 0", "i = i + 1")
     s0, s1, s2 = loop.add_state("s0", is_start_block=True), loop.add_state("s1"), loop.add_state("s2")
     loop.add_edge(s0, s1, InterstateEdge(assignments={"s1": "K + 1"}))
@@ -774,6 +779,64 @@ def test_a_self_updating_recurrence_stays_at_the_end_of_its_loop():
     assert loop.edges_between(s1, post)[0].data.assignments == {"j": "j >> 1"}
 
 
+def guarded_scratch_read(guarded_write: bool) -> tuple[dace.SDFG, LoopRegion]:
+    """``for i: (if flag:) idx[0] = i % 2; if flag: k = idx[0]; out[i, k] += 1``; returns the SDFG and the loop."""
+    sdfg = dace.SDFG(f"guarded_scratch_read_{guarded_write}")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("flag", dace.int64)
+    sdfg.add_array("out", [N, 2], dace.float64)
+    sdfg.add_array("idx", [1], dace.int64, transient=True)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+
+    def guarded(label: str) -> ControlFlowRegion:
+        block = ConditionalBlock(label)
+        region = ControlFlowRegion(f"{label}_body")
+        block.add_branch("flag > 0", region)
+        loop.add_node(block)
+        return region
+
+    if guarded_write:
+        region = guarded("fill")
+        fill = region.add_state("fill_state", is_start_block=True)
+        first = region.parent_graph
+    else:
+        fill = first = loop.add_state("fill_state")
+    loop.start_block = loop.node_id(first)
+    tasklet = fill.add_tasklet("index", {}, {"o"}, "o = i % 2")
+    fill.add_edge(tasklet, "o", fill.add_write("idx"), None, dace.Memlet("idx[0]"))
+    use = guarded("use")
+    head = use.add_state("head", is_start_block=True)
+    body = use.add_state("body")
+    use.add_edge(head, body, InterstateEdge(assignments={"k": "idx[0]"}))
+    body.add_mapped_tasklet(
+        "add", {"j": "0:1"}, {}, "o = 1", {"o": dace.Memlet("out[i, k]", wcr="lambda x, y: x + y")}, external_edges=True
+    )
+    loop.add_edge(first, use.parent_graph, InterstateEdge())
+    sdfg.validate()
+    return sdfg, loop
+
+
+# Reproducer: QE vexx_k read its per-band ``ikb`` scratch outside the guard that fills it, which kept the band loop
+# sequential (16.7x slower than 1.1.10)
+def test_a_read_of_a_transient_written_under_the_guard_stays_under_it():
+    sdfg, loop = guarded_scratch_read(guarded_write=True)
+    apply(sdfg)
+    assert [(lhs, rhs) for _, lhs, rhs in all_assignments(sdfg)] == [("k", "idx[0]")]
+    assert assignments_inside_loops(sdfg)[0][0] == "use_body"
+    ParallelizeLoops().apply_pass(sdfg, {})
+    assert not any(isinstance(b, LoopRegion) for b in sdfg.all_control_flow_blocks(recursive=True))
+    out = np.zeros((5, 2))
+    sdfg(out=out, N=5, flag=1)
+    assert np.array_equal(out, np.eye(2)[np.arange(5) % 2])
+
+
+def test_a_read_of_a_transient_written_on_every_path_leaves_the_branch():
+    sdfg, loop = guarded_scratch_read(guarded_write=False)
+    apply(sdfg)
+    assert [region for region, _, _ in all_assignments(sdfg)] == ["loop"]
+
+
 if __name__ == "__main__":
     test_an_assignment_moves_to_the_head_of_the_chain()
     test_an_assignment_stops_below_a_state_writing_what_it_reads()
@@ -814,3 +877,5 @@ if __name__ == "__main__":
     test_an_argument_assigned_in_a_branch_and_read_after_it_stays_in_the_branch()
     test_an_element_read_not_provably_in_bounds_stays_in_a_zero_trip_loop()
     test_a_self_updating_recurrence_stays_at_the_end_of_its_loop()
+    test_a_read_of_a_transient_written_under_the_guard_stays_under_it()
+    test_a_read_of_a_transient_written_on_every_path_leaves_the_branch()

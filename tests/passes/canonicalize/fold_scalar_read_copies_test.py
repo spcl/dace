@@ -3,6 +3,7 @@
 """A scalar read copy folds into its tasklet exactly when no write can land between the copy and the read."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace import data
@@ -370,6 +371,41 @@ def test_a_device_element_broadcast_into_a_kernel_folds():
 def test_a_device_element_broadcast_by_a_host_map_stays():
     sdfg = broadcast_by_a_map("broadcast_device_on_host", storage=dace.StorageType.GPU_Global)
     assert ForwardValues(scopes=True).apply_pass(sdfg, {}) is None
+
+
+@pytest.mark.parametrize("writer, folds", [(None, True), ("between", False), ("ahead", False), ("behind", True)])
+def test_a_scalar_read_in_a_later_state_reads_the_source_unless_it_is_written_ahead_of_the_read(writer, folds):
+    """ICON's ``max_vcfl_dyn``: ``s = m[0]``, a branch, then ``m[0] = max(s, v[0])``."""
+    sdfg = dace.SDFG(f"scalar_read_later_{writer}")
+    for name in ("m", "v", "other"):
+        sdfg.add_array(name, [1], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    first = sdfg.add_state("first", is_start_block=True)
+    middle = sdfg.add_state_after(first, "middle")
+    last = sdfg.add_state_after(middle, "last")
+    first.add_edge(first.add_read("m"), None, first.add_write("s"), None, dace.Memlet("m[0]"))
+
+    def store(state, value, order_ahead_of=None):
+        tasklet, node = state.add_tasklet("store", {}, {"o"}, f"o = {value}"), state.add_write("m")
+        state.add_edge(tasklet, "o", node, None, dace.Memlet("m[0]"))
+        if order_ahead_of is not None:
+            state.add_nedge(node, order_ahead_of, dace.Memlet())
+
+    largest = last.add_tasklet("largest", {"a", "b"}, {"o"}, "o = max(a, b)")
+    last.add_edge(last.add_read("s"), None, largest, "a", dace.Memlet("s[0]"))
+    last.add_edge(last.add_read("v"), None, largest, "b", dace.Memlet("v[0]"))
+    target = "m" if writer == "behind" else "other"
+    last.add_edge(largest, "o", last.add_write(target), None, dace.Memlet(f"{target}[0]"))
+    if writer == "between":
+        store(middle, 100.0)
+    if writer == "ahead":
+        store(last, 100.0, order_ahead_of=largest)
+    ForwardValues(scopes=False).apply_pass(sdfg, {})
+    sdfg.validate()
+    assert ("s" not in {node.data for node in last.data_nodes()}) == folds
+    m, v, other = np.array([3.0]), np.array([2.0]), np.zeros(1)
+    sdfg(m=m, v=v, other=other)
+    assert (m if writer == "behind" else other)[0] == 3.0
 
 
 if __name__ == "__main__":

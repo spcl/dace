@@ -13,6 +13,12 @@ level, in order:
    iterations than a team has threads (:func:`few_trips`) leaves threads idle when a map in its body shares out
    more (:func:`wider`). Either runs sequentially and its body maps become the top-level ones: the peeled first
    vertical level of ``cloudsc_monolith``, and ``newdxx_g``'s map over 5 atoms around its ``ngms`` maps.
+   A map of unknown length that only reduces what maps in its body each own the elements of (contour_integral's
+   ``Tz[i, j] += zz[n] * Ham[n, i, j]`` over ``n``) is versioned: on no more iterations than threads it runs
+   sequentially and those maps share out, without a copy or an atomic (:func:`owning_body_maps`). It also runs
+   sequentially when the buffers an iteration fills, divided by the threads, exceed
+   ``compiler.max_stack_array_size`` (a convolution's product over the whole batch, per tap of its kernel): every
+   thread would hold them all.
 2. **A reducing map.** A map whose write-conflict-resolved outputs are indexed by some of its axes shares those
    out, all of them (an OpenMP ``collapse``), and walks the reduced ones in an inner sequential map, so no write
    needs an atomic (tsvc ``s176``: 7.1 s of ``omp atomic`` against numba's 1.0 s; gem's blocks and points). When
@@ -44,20 +50,22 @@ implementation selection does (:func:`~dace.libraries.standard.helper.transfer_r
 """
 
 import copy
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 import sympy
 
-from dace import SDFG, cpf_lowering, dtypes, properties, subsets, symbolic
+from dace import SDFG, cpf_lowering, data, dtypes, properties, subsets, symbolic
+from dace.config import Config
 from dace.libraries.standard.helper import is_reentered_cpu_transfer
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg import nodes
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT, prove
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.dataflow import MapCollapse, MapDimShuffle, MapExpansion, StripMining
+from dace.transformation.dataflow import MapCollapse, MapDimShuffle, MapExpansion, MapToForLoop, StripMining
 from dace.transformation.dataflow.wcr_conversion import enclosing_map_ranges, outer_maps_vary_index
 from dace.transformation.helpers import (
     get_parent_map_and_loop_scopes,
@@ -65,6 +73,7 @@ from dace.transformation.helpers import (
     share_out_past_leading_small_axes,
     small_map_axes,
 )
+from dace.transformation.interstate.loop_to_map import problem_sized
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.analysis.owner_axes import (
@@ -72,6 +81,7 @@ from dace.transformation.passes.analysis.owner_axes import (
     injective_scatters,
     owned_by_iteration,
     reduction_output_params,
+    rows_owned,
 )
 from dace.transformation.passes.canonicalize import libnode_parallelism
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
@@ -82,12 +92,11 @@ from dace.transformation.passes.canonicalize.libnode_parallelism import (
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
 from dace.transformation.passes.cpu_specialization.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.loop_specialization import version_block
-from dace.transformation.passes.minimize_access_strides import (
-    UndecidableStride,
-    score_indexed_strides,
-    stride_difference_sign,
+from dace.transformation.passes.minimize_access_strides import access_begins, as_basic, strided_accesses
+from dace.transformation.passes.privatize_transients import (
+    interior_transients_to_privatize,
+    privatize_interior_transients,
 )
-from dace.transformation.passes.privatize_transients import privatize_interior_transients
 from dace.transformation.passes.split_reduced_axes import mark_nonatomic, split_off_reduced_axes
 
 #: Schedules a CPU map or library node still parallelizes under. ``Default`` is included because
@@ -387,33 +396,140 @@ def wider(count: Any, outer: Any, facts_of: Callable[[], symbolic.Facts]) -> boo
 
 def release_few_trips(
     state: SDFGState, wrapper: nodes.MapEntry, children: dict[Any, list[nodes.Node]], resolver: SymbolResolver
-) -> bool:
-    """Make the unscheduled top-level map ``wrapper`` ``Sequential``, and the maps directly in its body (or at the
-    top of a nested SDFG there) ``CPU_Multicore``, when it runs at most one iteration, or fewer than a team has
+) -> list[tuple[SDFGState, nodes.MapEntry]] | None:
+    """Make the unscheduled top-level map ``wrapper`` ``Sequential``, and hand the team to the maps directly in its body
+    (or at the top of a nested SDFG there), when it runs at most one iteration, or fewer than a team has
     threads (:func:`few_trips`) or indexes ``SMALL`` dimensions only (:func:`~dace.transformation.helpers.small_map_axes`),
-    and one of those maps shares out more (:func:`wider`): the team goes to the inner maps. A body map whose scope reads a shared transient before writing it stays unscheduled, and so sequential
-    (:func:`privatize_interior_transients`).
+    and one of those maps shares out more (:func:`wider`). A body map whose scope reads a shared transient before
+    writing it stays unscheduled, and so sequential (:func:`privatize_interior_transients`).
 
-    :returns: whether ``wrapper`` was released.
+    :returns: the body maps to schedule, each with its state, or ``None`` when ``wrapper`` keeps the team.
     """
     count = wrapper.map.range.num_elements()
     facts_of = lambda: resolver.facts_at(state)
     one_trip = at_most_one_trip(count, facts_of)
     # A block map over ``start_blk:end_blk``, read from data, is as small as the block dimension it indexes
     if not one_trip and not few_trips(count, facts_of) and not all(small_map_axes(state, wrapper, resolver)):
-        return False
+        return None
     # Only unscheduled maps can take the team: one already ``Sequential`` (a split-off reduced axis) cannot
-    body = [(state.sdfg, state, n) for n in children[wrapper] if unscheduled_map(n)]
-    for nested in [n for n in children[wrapper] if isinstance(n, nodes.NestedSDFG) and n.sdfg is not None]:
-        for inner_state in nested.sdfg.states():
-            body += [(nested.sdfg, inner_state, n) for n in inner_state.scope_children()[None] if unscheduled_map(n)]
-    if not one_trip and not any(wider(e.map.range.num_elements(), count, facts_of) for _, _, e in body):
-        return False
+    body = body_maps(state, wrapper, children)
+    if not one_trip and not any(wider(e.map.range.num_elements(), count, facts_of) for _, e in body):
+        return None
     note_sequential(state, wrapper, ONE_TRIP_REASON if one_trip else FEW_TRIPS_REASON.format(count=count))
-    for owner, body_state, entry in body:
-        if privatize_interior_transients(owner, body_state, entry):
-            entry.map.schedule = dtypes.ScheduleType.CPU_Multicore
-    return True
+    return [
+        (body_state, entry)
+        for body_state, entry in body
+        if privatize_interior_transients(body_state.sdfg, body_state, entry)
+    ]
+
+
+def nested_nodes(node: nodes.Node) -> list[nodes.Node]:
+    """``node`` and, for a nested SDFG, every node inside it."""
+    if not isinstance(node, nodes.NestedSDFG) or node.sdfg is None:
+        return [node]
+    return [node, *(inner for inner, _ in node.sdfg.all_nodes_recursive())]
+
+
+def holds_library_nodes(state: SDFGState, wrapper: nodes.MapEntry) -> bool:
+    """Whether the body of ``wrapper`` holds a library node, at any depth."""
+    body = [node for child in state.scope_children()[wrapper] for node in nested_nodes(child)]
+    return any(isinstance(node, nodes.LibraryNode) for node in body)
+
+
+def map_to_loops(sdfg: SDFG, entry: nodes.MapEntry) -> None:
+    """Turn the map at ``entry``, at the top of a state of ``sdfg``, into one loop per dimension."""
+    # MapToForLoop takes one dimension. The innermost goes first: the wrapper it leaves under a map goes with that map
+    entries = MapExpansion.apply_to(sdfg, map_entry=entry) if len(entry.map.params) > 1 else [entry]
+    for level in reversed(entries):
+        MapToForLoop.apply_to(sdfg, map_entry=level)
+
+
+def body_maps(
+    state: SDFGState, wrapper: nodes.MapEntry, children: dict[Any, list[nodes.Node]]
+) -> list[tuple[SDFGState, nodes.MapEntry]]:
+    """The unscheduled maps directly in the body of ``wrapper``, or at the top of a nested SDFG there, with their
+    states."""
+    maps = [(state, node) for node in children[wrapper] if unscheduled_map(node)]
+    for nested in [n for n in children[wrapper] if isinstance(n, nodes.NestedSDFG) and n.sdfg is not None]:
+        for inner in nested.sdfg.states():
+            maps += [(inner, node) for node in inner.scope_children()[None] if unscheduled_map(node)]
+    return maps
+
+
+def folds_in_owning_maps(state: SDFGState, edge: MultiConnectorEdge, maps: list[nodes.MapEntry]) -> bool:
+    """Whether every write behind ``edge``, an output of a map's body, is a fold that one of ``maps`` makes into
+    elements its iterations own; ``edge`` leaves that map, or a nested SDFG whose states hold them."""
+    if edge.data.wcr is None:
+        return False
+    if isinstance(edge.src, nodes.NestedSDFG):
+        name = edge.src_conn
+        writes = [
+            (inner, write)
+            for inner in edge.src.sdfg.states()
+            for node in inner.data_nodes()
+            if node.data == name and inner.entry_node(node) is None
+            for write in inner.in_edges(node)
+            if not write.data.is_empty()
+        ]
+    else:
+        name, writes = edge.data.data, [(state, edge)]
+    return bool(writes) and all(
+        write.data.wcr is not None
+        and isinstance(write.src, nodes.MapExit)
+        and owner.entry_node(write.src) in maps
+        and rows_owned(owner, owner.entry_node(write.src), name)
+        for owner, write in writes
+    )
+
+
+def owning_body_maps(
+    state: SDFGState, wrapper: nodes.MapEntry, children: dict[Any, list[nodes.Node]], resolver: SymbolResolver
+) -> list[tuple[SDFGState, nodes.MapEntry]]:
+    """The maps in the body of ``wrapper`` (:func:`body_maps`) when each of its outputs is a fold that one of them makes
+    into elements its iterations own, no iteration of ``wrapper`` provably owns what it folds into, and each map is long
+    enough for a team; else none. Shared out, ``wrapper`` needs atomics or a copy per thread: qe_cegterg's
+    ``hpsi[:, ip * npwx:ip * npwx + npw]`` over ``ip < npol``, one or two spinor components."""
+    maps = body_maps(state, wrapper, children)
+    entries = [entry for _, entry in maps]
+    ranges = dict(zip(wrapper.map.params, wrapper.map.range.ndrange(), strict=True))
+    for edge in state.in_edges(state.exit_node(wrapper)):
+        if edge.data.is_empty():
+            continue
+        if owned_by_iteration(edge.data.subset, wrapper.map.params, ranges, allow_slice=True):
+            return []
+        if not folds_in_owning_maps(state, edge, entries):
+            return []
+    if any(small_count(entry.map.range.num_elements(), resolver.facts_at(inner)) for inner, entry in maps):
+        return []
+    return maps
+
+
+def filled_bytes(state: SDFGState, entry: nodes.MapEntry, children: dict[Any, list[nodes.Node]]) -> Any:
+    """The bytes an iteration of ``entry`` fills in transient arrays of a size neither literal nor ``SMALL``, directly
+    in its body or in a nested SDFG there (qe_cegterg's grids per spinor component). One whose size only the nested SDFG
+    or the iteration knows cannot be in a condition ahead of the map and does not count."""
+    total = array_bytes(state.sdfg, {node.data for node in children[entry] if isinstance(node, nodes.AccessNode)})
+    for nested in [n for n in children[entry] if isinstance(n, nodes.NestedSDFG) and n.sdfg is not None]:
+        names = {node.data for inner in nested.sdfg.states() for node in inner.data_nodes()}
+        for name in sorted(names):
+            size = symbolic.pystr_to_symbolic(array_bytes(nested.sdfg, {name}))
+            mapped = nested.symbol_mapping
+            mapping = {s: symbolic.pystr_to_symbolic(mapped[s.name]) for s in size.free_symbols if s.name in mapped}
+            if len(mapping) != len(size.free_symbols):
+                continue
+            size = size.subs(mapping, simultaneous=True)
+            if not {s.name for s in size.free_symbols} & set(entry.map.params):
+                total += size
+    return total
+
+
+def array_bytes(sdfg: SDFG, names: Collection[str]) -> Any:
+    """The bytes of those of ``names`` that are transient arrays of a size neither literal nor ``SMALL``."""
+    return sum(
+        sdfg.arrays[name].total_size * sdfg.arrays[name].dtype.bytes
+        for name in sorted(names)
+        if sdfg.arrays[name].transient and type(sdfg.arrays[name]) is data.Array and problem_sized(sdfg, name)
+    )
 
 
 def fills_team(trips: Any, team: int, facts: symbolic.Facts) -> bool:
@@ -612,9 +728,9 @@ def share_out_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: s
     """
     inverted = small_indexing_axes(state, entry, indexing)
     distinct = [] if inverted else injective_scatters(state, entry, indexing)
-    axis = stripe_axis(state, entry, indexing)
-    if axis is not None:
-        return stripe_inside_reduced_axes(state, entry, indexing, axis)
+    block = stripe_block(state, entry, indexing)
+    if block:
+        return stripe_inside_reduced_axes(state, entry, indexing, block)
     if inverted:
         order = [p for p in entry.map.params if p in indexing] + [p for p in entry.map.params if p not in indexing]
         if order != entry.map.params:
@@ -636,13 +752,13 @@ def share_out_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: s
     return entry
 
 
-def stripe_axis(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> str | None:
-    """The indexing axis :func:`share_out_indexing_axes` cuts into stripes, or ``None`` for another split: not when
-    the indexing axes are SMALL (inverted) or an injective scatter keeps the plain split, which writes it without
-    atomics (``mark_nonatomic``)."""
+def stripe_block(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> list[str]:
+    """The indexing axes :func:`share_out_indexing_axes` walks inside the reduced ones, the last one cut into stripes,
+    or none for another split: not when the indexing axes are SMALL (inverted) or an injective scatter keeps the plain
+    split, which writes it without atomics (``mark_nonatomic``)."""
     if small_indexing_axes(state, entry, indexing) or injective_scatters(state, entry, indexing):
-        return None
-    return contiguous_indexing_axis(state, entry, indexing)
+        return []
+    return contiguous_indexing_axes(state, entry, entry.map.params, indexing)
 
 
 def copies_pay(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> bool:
@@ -657,18 +773,27 @@ def copies_pay(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> b
     return not any(isinstance(state.memlet_path(e)[0].src, nodes.NestedSDFG) for e in folds)
 
 
-def stripe_tile(state: SDFGState, entry: nodes.MapEntry, axis: str) -> Any:
-    """The stripe width :func:`stripe_inside_reduced_axes` cuts ``axis`` into: the strip-mined tile of
-    :func:`~dace.transformation.passes.cpu_specialization.strip_mine_interchange.tile_size`."""
-    from dace.transformation.passes.cpu_specialization.strip_mine_interchange import Cut, tile_size
+def stripe_tile(state: SDFGState, entry: nodes.MapEntry, shared: list[str], block: list[str]) -> Any:
+    """The stripe width :func:`stripe_inside_reduced_axes` cuts the last axis of ``block`` into: the strip-mined tile of
+    :func:`~dace.transformation.passes.cpu_specialization.strip_mine_interchange.tile_size`. The ``shared``
+    axes are shared out with the stripes, so that axis serves only the threads they leave idle: cut for the whole team,
+    a stencil's rows of 96 became eight strips, each of them a walk over the whole grid.
 
+    With a second axis in ``block``, each step of the reduced axes walks a plane, and a narrower stripe starts more and
+    shorter rows in it without a reuse of the cache. The stripe is then one share per idle thread, the whole row if
+    there is none (conv_3d with rows of 287, 1 thread: 1716 ms in stripes of 144, 1245 ms whole)."""
+    from dace.transformation.passes.cpu_specialization.strip_mine_interchange import THREADS_SYMBOL, Cut, tile_size
+
+    axis = block[-1]
     body = state.scope_subgraph(entry)
     per_position = sum(
         state.sdfg.arrays[e.data.data].dtype.bytes
         for e in body.edges()
         if not e.data.is_empty() and axis in {str(s) for s in e.data.subset.free_symbols}
     )
-    return tile_size(Cut([], entry.map.range.size()[entry.map.params.index(axis)], True, per_position))
+    sizes = dict(zip(entry.map.params, entry.map.range.size(), strict=True))
+    team = symbolic.int_ceil(THREADS_SYMBOL, sympy.Mul(*(sizes[p] for p in shared)))
+    return tile_size(Cut([], sizes[axis], True, per_position), team, one_per_thread=len(block) > 1)
 
 
 def share_out_reduced_axes(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> nodes.MapEntry:
@@ -692,60 +817,92 @@ def share_out_reduced_axes(state: SDFGState, entry: nodes.MapEntry, indexing: se
     return entry
 
 
-def contiguous_indexing_axis(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> str | None:
-    """The indexing axis of ``entry`` the body reads at a smaller stride than every reduced axis (by the scores of
-    :func:`~dace.transformation.passes.minimize_access_strides.min_stride_order`: at most, and not the same
-    stride, since an extent may be one), when the top-level SDFG's
-    thread count sizes its stripes; else ``None``. Sharing it out whole walks the reduced axes across the
-    contiguous one: a column argmax reading ``h[i0, i1]`` down each column ``i1``."""
+def contiguous_indexing_axes(
+    state: SDFGState, body: nodes.MapEntry, params: list[str], indexing: set[str]
+) -> list[str]:
+    """The axes a fold runs inside its reduced ones, innermost last, all of ``indexing``, the axes among ``params`` its
+    output is indexed by. The innermost is the one along which fewer accesses move by more than one element
+    (:func:`~dace.transformation.passes.minimize_access_strides.strided_accesses`) than along every reduced axis. None
+    otherwise: the register sum over a reduced axis is as contiguous and needs no stripes. ``body`` is the innermost
+    map of the fold, ``params`` all its axes. Also none without the thread count of the top-level SDFG, which sizes the
+    stripes the innermost axis is cut into.
+
+    A reduced axis may also move a read to another row, as in a stencil's sum over its neighbours. A register sum then
+    opens all those rows for every element, so the output's axis wins a tie. The next indexing axis joins it if an
+    indexing axis is left to share out: each step of the innermost axis alone opens every such row anew, where a walk
+    over both axes streams along them (vector_stencil_4d with rows of 8, 1 thread: 165 to 69 ms)."""
     # Ingestion declares the thread count, and pruning drops it again while nothing reads it; a nested SDFG would
     # need it mapped in
     if state.sdfg.parent_sdfg is None:
         SupplyNumThreads().apply_pass(state.sdfg, {})
     if symbolic.NUM_THREADS_SYMBOL not in state.sdfg.symbols:
-        return None
-    params = entry.map.params
-    body = state.scope_subgraph(entry, include_entry=True, include_exit=True)
-    scores = score_indexed_strides(body.edges(), state.sdfg, params)
-
-    def finer(p: str, r: str) -> bool:
-        # A tie on the smallest stride (both read a vector contiguously) goes to the sum over all accesses: kmeans'
-        # ``onehot[i0, i1]`` is contiguous in ``i1`` and ``nclusters`` apart in ``i0``, beside ``labels[i0]``
-        if scores[p][0] != scores[r][0]:
-            return stride_difference_sign(scores[p][0], scores[r][0]) <= 0
-        return scores[p][1] != scores[r][1] and stride_difference_sign(scores[p][1], scores[r][1]) < 0
-
-    try:
-        axes = [p for p in params if p in indexing and all(finer(p, r) for r in params if r not in indexing)]
-    except UndecidableStride:
-        return None
-    return axes[-1] if axes else None
+        return []
+    edges = state.scope_subgraph(body, include_entry=True, include_exit=True).edges()
+    accesses = [(desc, begins) for desc, unused, begins in access_begins(edges, state.sdfg)]
+    # A fold out of an access node names that node, not the output
+    for edge in state.in_edges(state.exit_node(body)):
+        target = state.memlet_path(edge)[-1].dst
+        if not edge.data.is_empty() and isinstance(target, nodes.AccessNode) and target.data != edge.data.data:
+            desc, subset = state.sdfg.arrays[target.data], edge.data.get_dst_subset(edge, state)
+            if isinstance(desc, data.Array) and subset is not None:
+                accesses.append((desc, [begin for begin, unused, unused2 in subset.ndrange()]))
+    strided = strided_accesses(accesses, params)
+    fewest = min(strided.values())
+    owners = [p for p in params if p in indexing and strided[p] == fewest]
+    if not owners:
+        return []
+    axis = owners[-1]
+    others = [p for p in params if p in indexing and p != axis]
+    reduced = [p for p in params if p not in indexing]
+    moved = any(
+        any(strided_accesses([access], reduced).values())
+        for access in accesses
+        if any(axis in {str(s) for s in as_basic(index).free_symbols} for index in access[1])
+    )
+    if not moved and any(strided[p] == fewest for p in reduced):
+        return []
+    return [others[-1], axis] if moved and len(others) > 1 else [axis]
 
 
 def stripe_inside_reduced_axes(
-    state: SDFGState, entry: nodes.MapEntry, indexing: set[str], axis: str
+    state: SDFGState, entry: nodes.MapEntry, indexing: set[str], block: list[str]
 ) -> nodes.MapEntry:
-    """Share ``entry``'s indexing axes out with ``axis`` cut into stripes (the strip-mined tile of
-    :func:`~dace.transformation.passes.cpu_specialization.strip_mine_interchange.tile_size`), and walk the reduced
-    axes, then the stripe of ``axis``, in an inner ``Sequential`` map: every write stays in the one iteration owning
-    its stripe, and the innermost loop runs along the contiguous axis.
+    """Share ``entry``'s indexing axes outside ``block`` out with the last axis of ``block`` cut into stripes (the
+    strip-mined tile of :func:`~dace.transformation.passes.cpu_specialization.strip_mine_interchange.tile_size`), and
+    walk the reduced axes, then ``block``, in an inner ``Sequential`` map: every write stays in the one iteration
+    owning its stripe, and the innermost loop runs along the contiguous axis.
 
     :returns: the map entry sharing out the stripes and the other indexing axes.
     """
-    sdfg, params, schedule = state.sdfg, entry.map.params, entry.map.schedule
+    sdfg, params, schedule, axis = state.sdfg, entry.map.params, entry.map.schedule, block[-1]
+    shared = [p for p in params if p in indexing and p not in block]
     ranges = dict(zip(params, entry.map.range.ndrange()))
-    tile = stripe_tile(state, entry, axis)
-    StripMining.apply_to(sdfg, map_entry=entry, options={"dim_idx": params.index(axis), "tile_size": tile}, save=False)
+    # Computed once, before the map: written out in the bound of the innermost loop, the divisions of the width run on
+    # every iteration (conv_3d, 1 thread: 284 to 7585 ms when the width became longer)
+    width = sdfg.find_new_symbol(f"{axis}_stripe_width")
+    sdfg.add_symbol(width, sdfg.symbols[symbolic.NUM_THREADS_SYMBOL])
+    region = state.parent_graph
+    region.add_state_before(
+        state,
+        f"{state.label}_stripe_width",
+        is_start_block=region.start_block is state,
+        assignments={width: symbolic.symstr(stripe_tile(state, entry, shared, block))},
+    )
+    StripMining.apply_to(
+        sdfg,
+        map_entry=entry,
+        options={"dim_idx": params.index(axis), "tile_size": symbolic.pystr_to_symbolic(width)},
+        save=False,
+    )
     stripes = state.entry_node(entry)
-    others = [p for p in entry.map.params if p in indexing and p != axis]
-    order = others + [p for p in entry.map.params if p not in indexing] + [axis]
+    order = shared + [p for p in entry.map.params if p not in indexing] + block
     MapDimShuffle.apply_to(sdfg, map_entry=entry, options={"parameters": order}, save=False)
     inner = entry
-    if others:
+    if shared:
         MapExpansion.apply_to(
             sdfg,
             map_entry=entry,
-            options={"inner_schedule": dtypes.ScheduleType.Sequential, "split_at": len(others)},
+            options={"inner_schedule": dtypes.ScheduleType.Sequential, "split_at": len(shared)},
             save=False,
         )
         inner = next(e.dst for e in state.out_edges(entry) if isinstance(e.dst, nodes.MapEntry))
@@ -754,7 +911,7 @@ def stripe_inside_reduced_axes(
         entry.map.schedule = stripes.map.schedule
         stripes, _ = MapCollapse.apply_to(sdfg, outer_map_entry=stripes, inner_map_entry=entry, save=False)
     stripes.map.schedule = schedule
-    stripes.map.collapse = len(indexing)
+    stripes.map.collapse = len(shared) + 1
     inner.map.schedule = dtypes.ScheduleType.Sequential
     # The stripes cut ``axis`` into disjoint ranges, so a fold into an element the indexing axes name has one writer
     owned = [
@@ -773,6 +930,38 @@ def stripe_inside_reduced_axes(
         state, stripes, [(e.src, e.src_conn, name) for e, name in sources if isinstance(e.src, nodes.NestedSDFG)]
     )
     return stripes
+
+
+def version_map(
+    state: SDFGState, entry: nodes.MapEntry, condition: str, label: str, first: str, second: str
+) -> tuple[ControlFlowRegion, ControlFlowRegion]:
+    """Move the map ``entry`` into a nested SDFG whose one state becomes two copies of it, the first run where
+    ``condition``, over the thread count, holds; ``label`` ends the name of the conditional.
+
+    :returns: the regions of the two copies, labeled ``first`` and ``second``.
+    """
+    sdfg = state.sdfg
+    nested = nest_state_subgraph(sdfg, state, state.scope_subgraph(entry), name=f"{entry.map.label}_versions")
+    inner = nested.sdfg
+    if symbolic.NUM_THREADS_SYMBOL not in inner.symbols:
+        inner.add_symbol(symbolic.NUM_THREADS_SYMBOL, sdfg.symbols[symbolic.NUM_THREADS_SYMBOL])
+    nested.symbol_mapping[symbolic.NUM_THREADS_SYMBOL] = symbolic.pystr_to_symbolic(symbolic.NUM_THREADS_SYMBOL)
+    body = inner.start_block
+    conditional, first_region, second_region = version_block(
+        body,
+        f"{entry.map.label}_{label}",
+        (condition, copy.deepcopy(body), first),
+        (None, copy.deepcopy(body), second),
+    )
+    # The versions are exclusive, but a pass reading per-state transients would see one
+    # name in two states, so the copied version gets its own transients
+    local = [name for name, desc in inner.arrays.items() if desc.transient]
+    renamed = {
+        name: inner.add_datadesc(f"{name}_copies", copy.deepcopy(inner.arrays[name]), find_new_name=True)
+        for name in local
+    }
+    second_region.start_block.replace_dict(renamed)
+    return first_region, second_region
 
 
 @properties.make_properties
@@ -804,7 +993,13 @@ class DecideCpuParallelAxes(ppl.Pass):
         # transfer under the same loop.
         self.loop_cache: dict[int, bool] = {}
         self.varying_cache: dict[int, set[str]] = {}
+        # The maps that gave up the team with library nodes in their body, each with its SDFG
+        self.in_order: list[tuple[SDFG, nodes.MapEntry]] = []
         self.visit_region(sdfg, False, None)
+        # A library node expands to sequential maps under any map, to a team's under a loop. The inner ones first: a
+        # loop around them moves them to another SDFG. After the walk, which holds the states a loop splits.
+        for owner, entry in reversed(self.in_order):
+            map_to_loops(owner, entry)
         candidates = [
             (node, state)
             for node, state in sdfg.all_nodes_recursive()
@@ -884,49 +1079,64 @@ class DecideCpuParallelAxes(ppl.Pass):
             elif isinstance(node, nodes.NestedSDFG) and node.sdfg is not None:
                 self.visit_region(node.sdfg, in_parallel, enclosing)
 
-    def version_stripes(self, state: SDFGState, entry: nodes.MapEntry, indexing: set[str], axis: str) -> None:
-        """Version the fold at ``entry`` on the stripe count: stripes of ``axis``, times the other indexing axes they
-        collapse with, give every thread work only when they are many (s176's ``a[i]``), and a short ``axis`` alone
+    def version_stripes(self, state: SDFGState, entry: nodes.MapEntry, indexing: set[str], block: list[str]) -> None:
+        """Version the fold at ``entry`` on the stripe count: stripes of ``block``, times the indexing axes they
+        collapse with, give every thread work only when they are many (s176's ``a[i]``), and a short axis alone
         (kmeans' clusters) would run on a few threads. The map
         goes into a nested SDFG whose one state becomes ``if (stripes >= threads) {stripes} else {reduced axes
         shared out}`` (:func:`stripe_inside_reduced_axes`, :func:`share_out_reduced_axes`): one check, before
         the map."""
         sdfg = state.sdfg
         sizes = dict(zip(entry.map.params, entry.map.range.size(), strict=True))
-        tile = stripe_tile(state, entry, axis)
+        axis, shared_axes = block[-1], [p for p in entry.map.params if p in indexing and p not in block]
+        tile = stripe_tile(state, entry, shared_axes, block)
         # The other indexing axes collapse with the stripes and share out with them: qe_regterg's S[k, i] over k and
         # a few stripes of i fills the team
         shares = [f"int_ceil({symbolic.symstr(sizes[axis])}, {symbolic.symstr(tile)})"]
-        shares += [f"({symbolic.symstr(sizes[p])})" for p in entry.map.params if p in indexing and p != axis]
+        shares += [f"({symbolic.symstr(sizes[p])})" for p in shared_axes]
         condition = f"{' * '.join(shares)} >= {symbolic.NUM_THREADS_SYMBOL}"
-        nested = nest_state_subgraph(sdfg, state, state.scope_subgraph(entry), name=f"{entry.map.label}_versions")
-        inner = nested.sdfg
-        if symbolic.NUM_THREADS_SYMBOL not in inner.symbols:
-            inner.add_symbol(symbolic.NUM_THREADS_SYMBOL, sdfg.symbols[symbolic.NUM_THREADS_SYMBOL])
-        nested.symbol_mapping[symbolic.NUM_THREADS_SYMBOL] = symbolic.pystr_to_symbolic(symbolic.NUM_THREADS_SYMBOL)
-        body = inner.start_block
-        _, striped, shared = version_block(
-            body,
-            f"{entry.map.label}_stripes_or_copies",
-            (condition, copy.deepcopy(body), "stripes"),
-            (None, copy.deepcopy(body), "per_thread_copies"),
-        )
-        # The versions are exclusive, but a pass reading per-state transients would see one
-        # name in two states, so the copied version gets its own transients
-        local = [name for name, desc in inner.arrays.items() if desc.transient]
-        renamed = {
-            name: inner.add_datadesc(f"{name}_copies", copy.deepcopy(inner.arrays[name]), find_new_name=True)
-            for name in local
-        }
-        shared.start_block.replace_dict(renamed)
+        striped, shared = version_map(state, entry, condition, "stripes_or_copies", "stripes", "per_thread_copies")
         for region, share in ((striped, None), (shared, share_out_reduced_axes)):
             version = region.start_block
             top = next(n for n in version.nodes() if isinstance(n, nodes.MapEntry) and version.entry_node(n) is None)
             if share is None:
-                top = stripe_inside_reduced_axes(version, top, indexing, axis)
+                top = stripe_inside_reduced_axes(version, top, indexing, block)
             else:
                 top = share(version, top, indexing)
             self.visit_scope(version, version.scope_children(), top, True, dtypes.ScheduleType.CPU_Multicore)
+
+    def version_few_trips(self, state: SDFGState, entry: nodes.MapEntry) -> SDFG | None:
+        """Version ``entry`` when it holds the maps of :func:`owning_body_maps`: on no more iterations than
+        threads it runs in order and those maps share out, else it shares its own iterations out as any other map.
+        Buffers larger than ``compiler.max_stack_array_size`` per thread (:func:`filled_bytes`) keep it in order too.
+
+        :returns: the nested SDFG of the two versions, not yet visited, or ``None`` when ``entry`` is no such map.
+        """
+        children = state.scope_children()
+        maps = owning_body_maps(state, entry, children, self.resolver)
+        if not maps or any(interior_transients_to_privatize(inner.sdfg, inner, entry) is None for inner, entry in maps):
+            return None
+        for inner, body_map in maps:
+            privatize_interior_transients(inner.sdfg, inner, body_map)
+        SupplyNumThreads().apply_pass(state.sdfg, {})
+        condition = f"{symbolic.symstr(entry.map.range.num_elements())} <= {symbolic.NUM_THREADS_SYMBOL}"
+        if (filled := filled_bytes(state, entry, children)) != 0:
+            limit = Config.get("compiler", "max_stack_array_size")
+            condition += f" or {symbolic.symstr(filled)} > {limit} * {symbolic.NUM_THREADS_SYMBOL}"
+        few, many = version_map(state, entry, condition, "few_or_many_trips", "few_trips", "many_trips")
+        for region in (few, many):
+            version = region.start_block
+            children = version.scope_children()
+            [top] = [n for n in children[None] if isinstance(n, nodes.MapEntry)]
+            if region is many:
+                top.map.schedule = dtypes.ScheduleType.CPU_Multicore
+                continue
+            note_sequential(version, top, FEW_TRIPS_REASON.format(count=top.map.range.num_elements()))
+            for unused_state, inner in body_maps(version, top, children):
+                inner.map.schedule = dtypes.ScheduleType.CPU_Multicore
+            if holds_library_nodes(version, top):
+                self.in_order.append((version.sdfg, top))
+        return few.sdfg
 
     def loop_serializes(self, state: SDFGState, node: nodes.LibraryNode) -> bool:
         """Whether the sequential loops around ``node`` make its own region unprofitable. A transfer counts a long
@@ -966,14 +1176,23 @@ class DecideCpuParallelAxes(ppl.Pass):
             note_sequential(state, node, NESTED_REASON)
             self.pinned += 1
             return True, False, node
-        # Only the root SDFG's own top-level maps: a released one hands the team to its body
-        if (
-            schedule == dtypes.ScheduleType.Default
-            and state.sdfg.parent_nsdfg_node is None
-            and release_few_trips(state, node, children, self.resolver)
-        ):
-            self.pinned += 1
-            return False, False, node
+        # Only the root SDFG's own top-level maps: a released one hands the team to its body, whose maps may again have
+        # few iterations (contour_integral's three slabs inside its 32 points)
+        if schedule == dtypes.ScheduleType.Default and state.sdfg.parent_nsdfg_node is None:
+            released = release_few_trips(state, node, children, self.resolver)
+            if released is not None:
+                self.pinned += 1
+                if holds_library_nodes(state, node):
+                    self.in_order.append((state.sdfg, node))
+                whole = [body_map for body_map in released if self.version_few_trips(*body_map) is None]
+                for body_map in whole:
+                    body_map[1].map.schedule = dtypes.ScheduleType.CPU_Multicore
+                return False, len(whole) < len(released), node
+            versions = self.version_few_trips(state, node)
+            if versions is not None:
+                self.pinned += 1
+                self.visit_region(versions, False, None)
+                return False, True, None
         reshaped = False
         # Counted before a split, which moves trips into the inner maps and not out of the region (a stripe count is
         # the thread count alone)
@@ -983,9 +1202,9 @@ class DecideCpuParallelAxes(ppl.Pass):
             if merged is not node:
                 node, reshaped, children = merged, True, state.scope_children()
         if node.map.collapse <= 1 and (indexing := reduction_output_params(state, node)) is not None:
-            axis = stripe_axis(state, node, indexing)
-            if axis is not None and state.entry_node(node) is None and copies_pay(state, node, indexing):
-                self.version_stripes(state, node, indexing, axis)
+            block = stripe_block(state, node, indexing)
+            if block and state.entry_node(node) is None and copies_pay(state, node, indexing):
+                self.version_stripes(state, node, indexing, block)
                 self.pinned += 1
                 return False, True, None
             node = share_out_indexing_axes(state, node, indexing)

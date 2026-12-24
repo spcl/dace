@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A transient that lives inside one map scope and leaves it only through one copy into a slice of an outer array
 becomes that slice: every access inside the scope indexes the outer array, strided where the slice is.
 
@@ -15,6 +16,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.dealias import rebase_connector
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.utils import data_in_edges, data_out_edges
 
 
 def copy_map_input(state: SDFGState, exit_node: nodes.MapExit) -> MultiConnectorEdge[Memlet] | None:
@@ -40,7 +42,7 @@ def copies_in_order(
     """Whether the copy map ``entry`` copies element ``e`` of its source to ``e + shift`` in the kept dimensions
     ``kept`` of its destination: each read index plus its shift is the write index of the matching kept dimension."""
     (tasklet,) = [n for n in state.scope_children()[entry] if isinstance(n, nodes.Tasklet)]
-    (read,), (write,) = state.in_edges(tasklet), state.out_edges(tasklet)
+    (read,), (write,) = data_in_edges(state, tasklet), data_out_edges(state, tasklet)
     read_at, write_at = read.data.get_src_subset(read, state), write.data.get_dst_subset(write, state)
     if not isinstance(read_at, subsets.Range) or not isinstance(write_at, subsets.Range) or read_at.dims() != len(kept):
         return False

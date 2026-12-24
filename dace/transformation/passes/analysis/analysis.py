@@ -30,7 +30,7 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
 )
-from dace.sdfg.utils import data_in_edges
+from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.subsets import Range
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -1568,8 +1568,9 @@ def covers_full_extent(subset: Range | None, desc: dt.Data) -> bool:
 
 def nested_sdfg_writes_exactly(edge: Edge[Memlet]) -> bool:
     """Whether the ``NestedSDFG`` at the source of ``edge`` writes all of ``edge``'s subset on every run: its body is
-    one chain of states, and one of them stores that subset, under the symbol mapping, from a tasklet, with no WCR and
-    not dynamically (QE init_us_2's ``sk(ig) = ...`` per map iteration)."""
+    one chain of states, and one of them stores that subset, under the symbol mapping, from a tasklet or as a copy of an
+    array, with no WCR and not dynamically (QE init_us_2's ``sk(ig) = ...`` per map iteration, cegterg's
+    ``gmap(ig) = nlk(ig, ik)``)."""
     node: nd.NestedSDFG = edge.src
     inner = node.sdfg
     outer = edge.data.subset
@@ -1597,8 +1598,13 @@ def nested_sdfg_writes_exactly(edge: Edge[Memlet]) -> bool:
             for write in state.in_edges(access):
                 memlet = write.data
                 subset = memlet.get_dst_subset(write, state)
+                copies = isinstance(write.src, nd.AccessNode) and type(inner.arrays[write.src.data]) in (
+                    dt.Array,
+                    dt.Scalar,
+                )
                 if (
-                    not isinstance(write.src, nd.Tasklet)
+                    not (copies or isinstance(write.src, nd.Tasklet))
+                    or memlet.is_empty()
                     or not stores_whole_subset(write)
                     or not isinstance(subset, Range)
                     or len(subset) != len(outer)
@@ -1612,6 +1618,26 @@ def nested_sdfg_writes_exactly(edge: Edge[Memlet]) -> bool:
                 ):
                     return True
     return False
+
+
+def stores_undefined(state: SDFGState, node: nd.Node) -> bool:
+    """Whether ``node`` is a tasklet that stores without computing or reading anything (``np.empty`` in a loop body). A
+    container of an opaque type is left alone: its elements may have a constructor and a destructor, so that it exists
+    at all has an effect."""
+    if not isinstance(node, nd.Tasklet) or node.code.as_string.strip() or data_in_edges(state, node):
+        return False
+    stores = data_out_edges(state, node)
+    return (
+        bool(stores)
+        and not any(isinstance(state.sdfg.arrays[edge.data.data].dtype, dtypes.opaque) for edge in stores)
+        and not node.has_side_effects(state.sdfg)
+    )
+
+
+def left_undefined(state: SDFGState, node: nd.AccessNode) -> bool:
+    """Whether all that ``node`` is written with is undefined contents, which no read may see."""
+    writes = data_in_edges(state, node)
+    return bool(writes) and all(stores_undefined(state, edge.src) for edge in writes)
 
 
 def stores_whole_subset(edge: Edge[Memlet]) -> bool:

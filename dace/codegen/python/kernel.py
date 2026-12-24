@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Tile kernels: a GPU map over BLOCK tile nodes, written in a tile DSL (Triton, cuTile, TileLang).
+"""Tile kernels: a GPU map over BLOCK tile nodes, written in a tile DSL (Triton, cuTile).
 
 One program of the kernel runs one iteration of the map, whose parameters it recovers from its program id. The body is
 walked as the host function is (:class:`~dace.codegen.python.emit.Emitter`), with three differences: a register
@@ -50,7 +50,7 @@ from dace.libraries.tileops.ops import TYPECLASS_BY_NAME
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import interstate_bound_names
-from dace.sdfg.state import LoopRegion, SDFGState
+from dace.sdfg.state import LoopRegion, SDFGState, is_read
 from dace.transformation.passes.unique_names import (
     NameRenamer,
     fresh_name,
@@ -229,8 +229,6 @@ class Dialect:
     integer_ops: dict[str, str] = {}
     #: The axes of a kernel launch; a map with more dims fuses the rest into the last axis.
     max_grid_axes = MAX_GRID_AXES
-    #: The indentation of the kernel body: one under the ``def``, more under a launch context.
-    body_depth = 1
     #: Whether a double scalar argument arrives as a single-precision one (Triton types every Python float so).
     narrows_doubles = False
     #: Whether the DSL splits a pair tile ``(widths..., 2)`` into its two parts and joins two tiles into one.
@@ -238,15 +236,10 @@ class Dialect:
 
     @property
     def emitter_type(self) -> type["KernelEmitter"]:
-        """The walker of a kernel body; a dialect that holds tiles in buffers walks its own way."""
+        """The walker of a kernel body; a dialect that writes C++ walks its own way."""
         return KernelEmitter
 
-    @property
-    def statement_type(self) -> type["TileStatement"]:
-        """The statement a tile node is; a dialect that holds tiles in buffers writes its own."""
-        return TileStatement
-
-    def define(self, name: str, kernel: "KernelEmitter", arrays: list[str], symbols: list[str], grid: list[str]) -> str:
+    def define(self, name: str, kernel: "KernelEmitter", arrays: list[str], symbols: list[str]) -> str:
         """The source of the kernel function ``name`` around the body ``kernel`` wrote."""
         return "\n".join([self.decorator, f"def {name}({', '.join(arrays + symbols)}):", *kernel.lines])
 
@@ -510,7 +503,7 @@ class KernelEmitter(Emitter):
                 continue
             for edge in state.out_edges(node):
                 if any(
-                    isinstance(n, nodes.AccessNode) and n.data == edge.src_conn and parent.out_degree(n) > 0
+                    isinstance(n, nodes.AccessNode) and n.data == edge.src_conn and is_read(parent, n)
                     for n, parent in node.sdfg.all_nodes_recursive()
                 ):
                     self.rewritten.add(edge.data.data)
@@ -524,7 +517,7 @@ class KernelEmitter(Emitter):
                 self.doubles.add(name)
             else:
                 self.values.add(name)
-        self.depth = self.dialect.body_depth
+        self.depth = 1
         # A double host scalar a register holds is read from its array once
         for name in sorted(self.doubles):
             if is_register(sdfg.arrays[name]):
@@ -605,7 +598,7 @@ class KernelEmitter(Emitter):
             return
         if not isinstance(node, TileOp):
             raise CodegenError(f"Python backend: no tile kernel form for {type(node).__name__} {node.label!r}")
-        self.dialect.statement_type(self, sdfg, state, node).emit()
+        TileStatement(self, sdfg, state, node).emit()
 
     def map(self, sdfg, state, scope, order, entry) -> None:
         if entry.map.schedule in dtypes.GPU_SCHEDULES:
@@ -998,6 +991,9 @@ class KernelAccesses(ast.NodeTransformer):
         func = node.func
         if isinstance(func, ast.Name) and func.id == "ITE" and len(node.args) == 3:
             return ast.Call(ast.parse(self.dialect["where"], mode="eval").body, node.args, [])
+        # A DSL has no truncating division: the tile printer floors where the operands prove it agrees, else refuses
+        if isinstance(func, ast.Name) and func.id == "int_floor" and len(node.args) == 2:
+            return ast.parse(scalar(ast.unparse(node), self.dialect), mode="eval").body
         # A tensor has no builtin extremum or abs; a DSL extremum takes two operands, so Max(a, b, c) nests
         if isinstance(func, ast.Name) and func.id in ("min", "max", "Min", "Max") and len(node.args) >= 2:
             name = ast.Name(func.id.capitalize(), ast.Load())

@@ -1,6 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`~dace.transformation.passes.parallelization_prep.ShortLoopUnroll`.
 SDFGs are produced through the DaCe Python frontend."""
+
+import unittest.mock
 
 import numpy as np
 import pytest
@@ -8,6 +11,7 @@ import pytest
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.transformation.passes import parallelization_prep
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.parallelization_prep import ShortLoopUnroll
@@ -146,7 +150,8 @@ def test_short_loop_unroll_at_most_doubles_the_program() -> None:
     """Each loop clones 2 x 6 tasklets into a 12-tasklet program: the first spends the whole allowance, the second
     stays rolled, and the result still matches."""
     sdfg = two_short_loops.to_sdfg(simplify=True)
-    assert ShortLoopUnroll(10, 6).apply_pass(sdfg, {}) == 1
+    with unittest.mock.patch.object(parallelization_prep, "UNROLL_TASKLET_BUDGET", 6):
+        assert ShortLoopUnroll(10).apply_pass(sdfg, {}) == 1
     assert _num_loops(sdfg) == 1
     rng = np.random.default_rng(2)
     A, B, C = (rng.random(3) for count in range(3))
@@ -198,7 +203,7 @@ def species_inputs(n: int) -> dict:
 def offloaded_species_sdfg() -> dace.SDFG:
     sdfg = species_sum.to_sdfg(simplify=True)
     sdfg.name = "species_sum_gpu"
-    canonicalize(sdfg, target="gpu", validate=True, nonnegative_symbols=[])
+    canonicalize(sdfg, target="gpu", validate=True)
     offload_to_gpu(sdfg)
     finalize_for_target(sdfg, target="gpu")
     return sdfg

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Triton: a kernel takes pointers, a tile is a ``tl.tensor`` over ``tl.arange`` lanes."""
 
 import ast
@@ -90,15 +91,15 @@ class Triton(Dialect):
     max_grid_axes = 1
     module = "tl"
 
-    def define(self, name: str, kernel: KernelEmitter, arrays: list[str], symbols: list[str], grid: list[str]) -> str:
+    def define(self, name: str, kernel: KernelEmitter, arrays: list[str], symbols: list[str]) -> str:
         # A parameter the binder shadows takes another name and is rebound to its own first
         shadowed = [p for p in arrays + symbols if p in BINDER_LOCALS]
         if not shadowed:
-            return super().define(name, kernel, arrays, symbols, grid)
+            return super().define(name, kernel, arrays, symbols)
         taken = set(arrays + symbols)
         alias = {p: fresh_name(f"{p}_arg", taken) for p in shadowed}
         parameters = [alias.get(p, p) for p in arrays + symbols]
-        rebinds = [f"{' ' * 4 * self.body_depth}{p} = {alias[p]}" for p in shadowed]
+        rebinds = [f"    {p} = {alias[p]}" for p in shadowed]
         return "\n".join([self.decorator, f"def {name}({', '.join(parameters)}):", *rebinds, *kernel.lines])
 
     functions = {

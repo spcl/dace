@@ -22,7 +22,7 @@ from dace.symbolic_facts import Relation, RelationKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
-from dace.transformation.passes.analysis.loop_analysis import control_reads, innermost_loop, without_names
+from dace.transformation.passes.analysis.loop_analysis import control_reads, innermost_loop
 
 #: A write or read of the whole container (the subset of every access to a scalar).
 WHOLE = "whole"
@@ -363,11 +363,13 @@ class SlotAccesses(Accesses):
 
 class SubsetAccesses(Accesses):
     """Memlet subsets of an array: every incoming memlet writes its destination subset, every outgoing one
-    reads its source subset, and a read is covered when the writes together tile it (:func:`subsets_cover`)."""
+    reads its source subset, and a read is covered when the writes together tile it (:func:`subsets_cover`).
+    With ``one_element``, the container holds one element, so code that names it reads that element."""
 
-    def __init__(self, name: str, facts: symbolic.Facts) -> None:
+    def __init__(self, name: str, facts: symbolic.Facts, one_element: bool = False) -> None:
         super().__init__(name)
         self.facts = facts
+        self.named = subsets.Range([(0, 0, 1)]) if one_element else ANY_ELEMENT
 
     def writes(self, state: SDFGState, node: nd.AccessNode) -> list:
         found = (edge_subset(state, e, node) for e in state.in_edges(node) if not e.data.is_empty())
@@ -378,7 +380,7 @@ class SubsetAccesses(Accesses):
         return [r for r in found if r is not None]
 
     def read_by(self, names: set[str]) -> list:
-        return [ANY_ELEMENT] if self.name in names else []
+        return [self.named] if self.name in names else []
 
     def covered(self, writes: list, read) -> bool:
         return read is not ANY_ELEMENT and subsets_cover(writes, read, self.facts)
@@ -408,17 +410,18 @@ class SubsetAccesses(Accesses):
 
 
 class DefiniteWrites(SubsetAccesses):
-    """Subset accesses whose writes only count when they surely happen in full."""
+    """Subset accesses whose writes only count when they surely happen in full. The memlet around a map or a nested SDFG
+    bounds what is stored, so there the stores inside count."""
 
     def writes(self, state: SDFGState, node: nd.AccessNode) -> list:
+        # Imports this module
+        from dace.transformation.interstate.loop_to_map import stored_in_edge
+
         return [
-            edge_subset(state, e, node)
+            box
             for e in state.in_edges(node)
             if not e.data.is_empty()
-            and all(
-                isinstance(leaf.src, (nd.Tasklet, nd.AccessNode)) and ap.stores_whole_subset(leaf)
-                for leaf in state.memlet_tree(e).leaves()
-            )
+            for box in stored_in_edge(state, e, self.facts, lambda condition: False)
         ]
 
     def reads(self, state: SDFGState, node: nd.AccessNode) -> list:
@@ -530,6 +533,8 @@ class MustDefinition:
         self.index = index
         self.shapes = RegionShapes() if shapes is None else shapes
         self.gen_cache: dict[ControlFlowBlock, dict] = {}
+        #: Per write, by :meth:`Accesses.key`, the names its subset reads.
+        self.names_cache: dict[str, set[str]] = {}
 
     def exposed(self, region: ControlFlowRegion, defined: dict | None = None) -> bool:
         """Whether a read in ``region`` may see a value from before ``region`` was entered.
@@ -542,10 +547,44 @@ class MustDefinition:
         """The writes every path through ``region`` has made at its exit."""
         return self.analyze(region, defined or {})[0]
 
+    def before(self, block: ControlFlowBlock) -> dict:
+        """The writes every path from the start of the SDFG to ``block`` has made."""
+        region = block.parent_graph
+        if isinstance(region, SDFG):
+            return self.flow(region, {})[0][block]
+        entry = self.before(region)
+        if isinstance(region, ConditionalBlock):
+            return entry
+        # Later iterations see the names the loop assigns in earlier ones
+        if isinstance(region, LoopRegion):
+            entry = self.unmoved(entry, self.shapes.assigned_by(region))
+        return self.flow(region, entry)[0][block]
+
+    def through(self, block: ControlFlowBlock) -> dict:
+        """The writes every path from the start of the SDFG to the end of ``block`` has made."""
+        return self.after(block, {block: self.before(block)}, {block: self.gen(block)})
+
     def analyze(self, region: ControlFlowRegion, entry: dict) -> tuple[dict, bool]:
-        blocks, start, entering, order, sinks = self.shapes.of(region)
+        blocks, *unused_order, sinks = self.shapes.of(region)
         if not blocks:
             return dict(entry), False
+        defs, gen = self.flow(region, entry)
+        exposed = any(self.block_exposed(b, defs[b]) for b in blocks)
+        if not exposed:
+            for edge in region.edges():
+                reads = self.accesses.read_by(self.shapes.edge_names(edge))
+                if not reads:
+                    continue
+                after = list(self.after(edge.src, defs, gen).values())
+                if any(not self.accesses.covered(after, r) for r in reads):
+                    exposed = True
+                    break
+        exit_defs = self.meet([self.after(b, defs, gen) for b in sinks]) if sinks else {}
+        return exit_defs, exposed
+
+    def flow(self, region: ControlFlowRegion, entry: dict) -> tuple[dict, dict]:
+        """Per block of ``region``, the writes made on every path to it from ``entry`` on, and those it makes itself."""
+        blocks, start, entering, order, unused_sinks = self.shapes.of(region)
         gen = {b: self.gen(b) for b in blocks}
         defs: dict[ControlFlowBlock, dict] = {b: {} for b in blocks}
         # A cycle may enter the start block again, with other values of the names the region assigns
@@ -568,24 +607,23 @@ class MustDefinition:
                     changed = True
             if not changed:
                 break
-        exposed = any(self.block_exposed(b, defs[b]) for b in blocks)
-        if not exposed:
-            for edge in region.edges():
-                reads = self.accesses.read_by(self.shapes.edge_names(edge))
-                after = list(self.after(edge.src, defs, gen).values())
-                if any(not self.accesses.covered(after, r) for r in reads):
-                    exposed = True
-                    break
-        exit_defs = self.meet([self.after(b, defs, gen) for b in sinks]) if sinks else {}
-        return exit_defs, exposed
+        return defs, gen
 
-    @staticmethod
-    def unmoved(defined: dict, assigned: set[str]) -> dict:
+    def names_of(self, key: str, write: subsets.Range) -> set[str]:
+        """The symbols of ``write`` and the containers its bounds read."""
+        names = self.names_cache.get(key)
+        if names is None:
+            names = {str(x) for x in write.free_symbols}
+            names.update(*(symbolic.arrays(bound) for bounds in write.ndrange() for bound in bounds))
+            self.names_cache[key] = names
+        return names
+
+    def unmoved(self, defined: dict, assigned: set[str]) -> dict:
         """``defined`` without the writes whose subset names one of ``assigned``. The dictionaries are never updated in
         place, so one that keeps every write is returned as it is."""
         if not assigned or not defined:
             return defined
-        kept = {k: w for k, w in defined.items() if w is WHOLE or without_names([w], assigned)}
+        kept = {k: w for k, w in defined.items() if w is WHOLE or not assigned & self.names_of(k, w)}
         return defined if len(kept) == len(defined) else kept
 
     def after(self, block: ControlFlowBlock, defs: dict, gen: dict) -> dict:
@@ -846,7 +884,8 @@ class ScalarFission(ppl.Pass):
             # One dominating scope needs no fission unless undominated accesses share its name: a dead
             # initializer before a loop that rewrites the temporary every iteration keeps the loop's
             # accesses tied to the outer scope, and LoopToMap refuses them.
-            dominated = [w for w in write_scope_dict if w is not None]
+            # A store of undefined contents gives no version: the values stored after it keep the name.
+            dominated = [w for w in write_scope_dict if w is not None and not ap.left_undefined(*w)]
             if len(dominated) == 0 or (len(dominated) == 1 and not undominated):
                 continue
 
@@ -1105,7 +1144,8 @@ class ArrayFission(ScalarFission):
         for name, desc in list(sdfg.arrays.items()):
             if type(desc) is not data.Array or not self.accepts(desc) or desc.may_alias:
                 continue
-            states = index.states(name)
+            # A state that only leaves the array undefined holds no value a version could keep
+            states = [s for s in index.states(name) if not all(ap.left_undefined(s, n) for n in index.nodes(s, name))]
             writers = [s for s in states if any(s.in_degree(n) > 0 for n in index.nodes(s, name))]
             if desc.lifetime != dtypes.AllocationLifetime.Scope or len(writers) < 2:
                 continue

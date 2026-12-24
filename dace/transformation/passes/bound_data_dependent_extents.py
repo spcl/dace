@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Size a transient whose extent names a symbol read from data by the largest extent that symbol allows.
 
 ``cum_x[order - dil_index - diu_index + 2]``, with ``dil_index = dil[p]`` assigned per particle, has a new extent
@@ -30,6 +31,7 @@ from dace import data as dt
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import array_facts, loop_analysis
@@ -47,8 +49,9 @@ def parsed(text: Any) -> Any:
 def stored_value(state: SDFGState, edge: Any) -> tuple[Any, nodes.Tasklet] | None:
     """The value a chain of one-assignment tasklets leaves on ``edge``, and the first of them."""
     source, _ = array_facts.producer(state, edge)
-    if isinstance(source, nodes.AccessNode) and state.in_degree(source) == 1:
-        return stored_value(state, state.in_edges(source)[0])
+    if isinstance(source, nodes.AccessNode):
+        stores = data_in_edges(state, source)
+        return stored_value(state, stores[0]) if len(stores) == 1 else None
     if not isinstance(source, nodes.Tasklet) or array_facts.assignment_value(source) is None:
         return None
     value = parsed(array_facts.assignment_value(source))
@@ -57,9 +60,10 @@ def stored_value(state: SDFGState, edge: Any) -> tuple[Any, nodes.Tasklet] | Non
             continue
         # Through the scope entry a fission left between the tasklet and the array it reads
         origin = state.memlet_path(inner)[0].src
-        if not isinstance(origin, nodes.AccessNode) or state.in_degree(origin) != 1:
+        stores = data_in_edges(state, origin)
+        if not isinstance(origin, nodes.AccessNode) or len(stores) != 1:
             return None
-        operand = stored_value(state, state.in_edges(origin)[0])
+        operand = stored_value(state, stores[0])
         if operand is None:
             return None
         value = value.subs(symbolic.symbol(inner.dst_conn), operand[0])

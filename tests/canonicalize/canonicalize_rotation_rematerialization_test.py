@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A carried scalar holding the PREVIOUS iteration's computed value is rematerialized, not folded.
 
 TSVC s252's carry is not a shifted array read -- it is the previous iteration's value of a computed
@@ -97,7 +98,7 @@ def reference(kernel: str, a, b, c):
 def canonicalized(program, name: str) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = name
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     return sdfg
 
 

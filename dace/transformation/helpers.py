@@ -535,6 +535,7 @@ def nest_state_subgraph(
     scope_dict_children = state.scope_children()
     top_scopenode = -1  # Initialized to -1 since "None" already means top-level
 
+    members = set(subgraph.nodes())
     for node in subgraph.nodes():
         if node not in scope_dict:
             raise KeyError("Node not found in state")
@@ -542,16 +543,16 @@ def nest_state_subgraph(
         # If scope entry/exit, ensure entire scope is in subgraph
         if isinstance(node, nodes.EntryNode):
             scope_nodes = scope_dict_children[node]
-            if any(n not in subgraph.nodes() for n in scope_nodes):
+            if any(n not in members for n in scope_nodes):
                 raise ValueError("Subgraph contains partial scopes (entry)")
         elif isinstance(node, nodes.ExitNode):
             entry = state.entry_node(node)
             scope_nodes = scope_dict_children[entry] + [entry]
-            if any(n not in subgraph.nodes() for n in scope_nodes):
+            if any(n not in members for n in scope_nodes):
                 raise ValueError("Subgraph contains partial scopes (exit)")
 
         scope_node = scope_dict[node]
-        if scope_node not in subgraph.nodes():
+        if scope_node not in members:
             if top_scopenode != -1 and top_scopenode != scope_node:
                 raise ValueError("Subgraph is contained in more than one scope")
             top_scopenode = scope_node
@@ -568,8 +569,8 @@ def nest_state_subgraph(
     inputs: list[MultiConnectorEdge] = []
     outputs: list[MultiConnectorEdge] = []
     for node in snodes:
-        inputs.extend(edge for edge in state.in_edges(node) if edge.src not in snodes)
-        outputs.extend(edge for edge in state.out_edges(node) if edge.dst not in snodes)
+        inputs.extend(edge for edge in state.in_edges(node) if edge.src not in members)
+        outputs.extend(edge for edge in state.out_edges(node) if edge.dst not in members)
 
     # Ordered dicts as sets for deterministic descriptor/connector insertion independent of PYTHONHASHSEED.
     data_in_subgraph = dict.fromkeys(n.data for n in subgraph.nodes() if isinstance(n, nodes.AccessNode))
@@ -650,7 +651,7 @@ def nest_state_subgraph(
             if node.has_reads(state):
                 input_arrays[node.data] = None
             if node.has_writes(state):
-                output_arrays[node.data] = state.in_edges(node)[0].data.wcr
+                output_arrays[node.data] = utils.data_in_edges(state, node)[0].data.wcr
     # One connector per (container, direction); a second interface would leave writebacks unordered.
     for edge in inputs:
         input_arrays.pop(edge.data.data, None)
@@ -763,14 +764,16 @@ def nest_state_subgraph(
             node.sdfg.parent_sdfg = nsdfg
             node.sdfg.parent_nsdfg_node = node
 
-    def reads_the_connector(edge: MultiConnectorEdge, name: str) -> bool:
-        """Whether boundary input already ends on an AccessNode of ``name``; no second copy is needed."""
-        return isinstance(edge.dst, nodes.AccessNode) and edge.dst.data == name
+    def is_the_connector(end: nodes.Node, memlet: Memlet, name: str) -> bool:
+        """Whether ``end``, the moved end of a boundary edge, is ``name`` at the elements the edge carries. An edge that
+        copies some elements of a container onto others of it (``a[k, :] = a[r, :]``) is still a copy inside."""
+        moves = memlet.other_subset is not None and memlet.other_subset != memlet.subset
+        return isinstance(end, nodes.AccessNode) and end.data == name and not moves
 
     # Add access nodes and edges with the outer names their memlet trees used.
     edges_to_rename = []
     for edge, name in input_names.items():
-        if reads_the_connector(edge, name):
+        if is_the_connector(edge.dst, edge.data, name):
             continue
         node = nstate.add_read(name)
         new_edge = copy.deepcopy(edge.data)
@@ -778,7 +781,7 @@ def nest_state_subgraph(
         edges_to_rename.append((nstate.add_edge(node, None, edge.dst, edge.dst_conn, new_edge), edge.data.data))
     for edge, name in output_names.items():
         # A connector's own access node already writes it; skip a redundant name->name copy.
-        if isinstance(edge.src, nodes.AccessNode) and edge.src.data == name:
+        if is_the_connector(edge.src, edge.data, name):
             continue
         node = nstate.add_write(name)
         new_edge = copy.deepcopy(edge.data)
@@ -1060,7 +1063,7 @@ def isolate_nested_sdfg(
     """Split ``state`` into pre/middle/post states around ``nested_sdfg``; optionally only test applicability."""
 
     # Isolate only at global scope; a map scope cannot be split.
-    if state.scope_dict()[nsdfg_node] is not None:
+    if state.entry_node(nsdfg_node) is not None:
         if test_if_applicable:
             return False
         raise ValueError(f'Cannot isolate NestedSDFG "{nsdfg_node}" because it is within a scope.')
@@ -1090,10 +1093,10 @@ def isolate_nested_sdfg(
         middle_nodes.add(oedge.dst)
 
     # Pre-state nodes: backward walk from inputs, plus same-data writers in separate subgraphs; exclude middle outputs.
-    data_writers: dict[str, set[nodes.AccessNode]] = {}
+    data_writers: dict[str, list[nodes.AccessNode]] = {}
     for n in state.nodes():
         if isinstance(n, nodes.AccessNode) and state.in_degree(n) != 0 and n not in middle_nodes:
-            data_writers.setdefault(n.data, set()).add(n)
+            data_writers.setdefault(n.data, []).append(n)
 
     # Forward successors of the nested SDFG stay in post; real output ordering overrides same-array name heuristics.
     forward_from_nsdfg: OrderedSet[nodes.Node] = OrderedSet()
@@ -1271,10 +1274,9 @@ def isolate_nested_sdfg(
                 memlet = copy.deepcopy(edge.data) if edge.src in kept and node in kept else edge.data
                 target.add_edge(old_to_new[edge.src], edge.src_conn, old_to_new[node], edge.dst_conn, memlet)
 
-    # What stays is the kept part; removing the rest drops its edges with it.
-    for node in list(state.nodes()):
-        if node not in kept:
-            state.remove_node(node)
+    # What stays is the kept part; removing the rest drops its edges with it. At once: the order through one removed
+    # node would otherwise be handed to the next node to remove.
+    state.remove_nodes_from([node for node in state.nodes() if node not in kept])
     if post_state is state:
         # A replicated token went with the code it ordered when that code moved out
         for node in (n for n in replicated if n in state):

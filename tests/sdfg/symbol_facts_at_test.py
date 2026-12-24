@@ -1,5 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from typing import cast
+from unittest import mock
 
 import pytest
 import sympy
@@ -68,7 +70,7 @@ def test_step_of_unknown_sign_gives_no_range():
 
 def test_step_positive_by_the_sdfg_facts_gives_the_range():
     sdfg, state, _, tasklet = map_state("S")
-    sdfg.set_symbol_assumptions("S", frozenset({symbolic.Predicate.POSITIVE}))
+    sdfg.set_symbol_predicates("S", frozenset({symbolic.Predicate.POSITIVE}))
     facts = SymbolResolver().facts_at(state, tasklet)
     assert symbolic.ask(le("0", "j"), facts) is symbolic.Truth.TRUE
     assert symbolic.ask(le("j", "N - 1"), facts) is symbolic.Truth.TRUE
@@ -78,7 +80,7 @@ def test_step_negative_by_the_sdfg_facts_gives_the_reversed_range():
     sdfg = dace.SDFG("facts_at_map_negative_step")
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("S", dace.int64)
-    sdfg.set_symbol_assumptions("S", frozenset({symbolic.Predicate.NEGATIVE}))
+    sdfg.set_symbol_predicates("S", frozenset({symbolic.Predicate.NEGATIVE}))
     sdfg.add_array("A", ["N"], dace.float64)
     state = sdfg.add_state(is_start_block=True)
     tasklet, entry, _ = state.add_mapped_tasklet(
@@ -600,7 +602,73 @@ def test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact(mapped):
     assert symbolic.ask(le("1", "N"), SymbolResolver().facts_at(inner_state)) is symbolic.Truth.TRUE
 
 
+def test_an_assigned_division_is_no_exact_fact():
+    """Reproducer: ``i = N / 2`` truncates, yet the facts proved ``2 * i == N``."""
+    sdfg = dace.SDFG("truncated_assignment")
+    for name in ("i", "N"):
+        sdfg.add_symbol(name, dace.int64)
+    first, second = sdfg.add_state(is_start_block=True), sdfg.add_state()
+    sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"i": "N / 2"}))
+    facts = SymbolResolver().facts_at(second)
+    doubled, extent = (symbolic.pystr_to_symbolic(side) for side in ("2 * i", "N"))
+    exact = symbolic.Relation(symbolic.RelationKind.EQ, doubled, extent)
+    assert symbolic.ask(exact, facts) is symbolic.Truth.UNKNOWN
+
+
+@pytest.mark.parametrize("scope", ["loop", "map"])
+@pytest.mark.parametrize("low, high, claim", [("N / 2", "N", ("N", "2 * i")), ("0", "N / 2", ("2 * i + 2", "N"))])
+def test_a_truncated_range_bound_is_no_fact(scope: str, low: str, high: str, claim: tuple[str, str]):
+    sdfg = dace.SDFG("truncated_bound")
+    sdfg.add_symbol("N", dace.int64)
+    if scope == "loop":
+        loop = LoopRegion("loop", f"i < {high}", "i", f"i = {low}", "i = i + 1")
+        sdfg.add_node(loop, is_start_block=True)
+        facts = SymbolResolver().facts_at(loop.add_state("body", is_start_block=True))
+    else:
+        state = sdfg.add_state(is_start_block=True)
+        entry, _ = state.add_map("map", {"i": f"{low}:{high}"})
+        facts = SymbolResolver().facts_in_scope(state, entry)
+    assert symbolic.ask(le(*claim), facts) is symbolic.Truth.UNKNOWN
+
+
+@pytest.mark.parametrize("text, exact", [("N / 2", False), ("N // 2", True), ("idx[i] + 1", True)])
+def test_a_truncating_division_is_no_numeric_expression(text: str, exact: bool):
+    assert (numeric_expression(text) is not None) is exact
+
+
+def test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact():
+    sdfg = dace.SDFG("facts_at_float_enclosing")
+    outer = LoopRegion("outer", "x < 10.0", "x", "x = 0.0", "x = x + 0.25")
+    sdfg.add_node(outer, is_start_block=True)
+    outer_body = outer.add_state("outer_body", is_start_block=True)
+    inner = LoopRegion("inner", "j < x", "j", "j = 0", "j = j + 1")
+    outer.add_node(inner)
+    outer.add_edge(outer_body, inner, dace.InterstateEdge())
+    inner_body = inner.add_state("inner_body", is_start_block=True)
+    tasklet = inner_body.add_tasklet("t", {}, {}, "pass")
+    facts = SymbolResolver().facts_at(inner_body, tasklet)
+    assert symbolic.ask(le("j", "x - 1"), facts) is symbolic.Truth.UNKNOWN
+
+
+def test_the_facts_at_a_node_do_not_copy_the_scopes_of_its_state():
+    state, tasklet = map_state("1")[1::2]
+    state.scope_dict()
+    with mock.patch.object(
+        dace.SDFGState, "scope_dict", autospec=True, side_effect=dace.SDFGState.scope_dict
+    ) as copied:
+        assert SymbolResolver().facts_at(state, tasklet).relations
+    assert not copied.called
+
+
 if __name__ == "__main__":
+    test_the_facts_at_a_node_do_not_copy_the_scopes_of_its_state()
+    test_an_assigned_division_is_no_exact_fact()
+    for scope_kind in ("loop", "map"):
+        test_a_truncated_range_bound_is_no_fact(scope_kind, "N / 2", "N", ("N", "2 * i"))
+        test_a_truncated_range_bound_is_no_fact(scope_kind, "0", "N / 2", ("2 * i + 2", "N"))
+    test_a_truncating_division_is_no_numeric_expression("N / 2", False)
+    test_a_truncating_division_is_no_numeric_expression("N // 2", True)
+    test_a_truncating_division_is_no_numeric_expression("idx[i] + 1", True)
     test_loop_body_knows_the_iterator_range()
     test_loop_header_does_not_know_the_iterator_range()
     test_map_body_knows_the_parameter_range()
@@ -659,6 +727,7 @@ if __name__ == "__main__":
     test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact()
     test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact("N < 5")
     test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact("N > 2 ? N : 2")
+    test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact()
 
 
 @pytest.mark.parametrize("text", ["la[k - 1] != 0 or k == 2", "k == 2 and la[0] > 0", "la is None", "la is not None"])

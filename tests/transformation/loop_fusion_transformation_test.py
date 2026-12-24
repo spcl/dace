@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LoopFusion`` transformation unit tests -- the single-pair loop-fusion transformation form (the agent
 arm; the ``FuseLoops`` pass is this transformation applied to a fixpoint).
 
@@ -284,8 +285,8 @@ def doall_2d_map_pair(a: f64[N, N], b: f64[N, N], c: f64[N, N]):
 
 def test_doall_map_bodied_pair_is_refused_and_fuses_only_on_opt_in():
     # Their only shared array (a) is read by both, so the dependence check clears the pair -- but the
-    # second loop is DOALL, and serializing a loop LoopToMap could map is not LoopFusion' call unless
-    # ``defer_doall`` is off.
+    # second loop is DOALL, and serializing a loop LoopToMap could map is not LoopFusion's call
+    # unless ``defer_doall`` is off, as Tactics sets it for its for-fusion.
     before, after, applied, exact = run_fused(doall_2d_map_pair, mk2d(names=("a", "b", "c")), 24)
     assert exact
     assert applied == 0 and after == before
@@ -980,7 +981,7 @@ def test_provable_read_behind_symbolic_still_fuses():
 
     sd = prog_provable_read_behind_symbolic_still_fuses.to_sdfg(simplify=True)
     # ``K`` is known nonnegative (the caller's declaration); of unknown sign, ``a[i - K]`` may read ahead
-    sd.set_symbol_assumptions("K", frozenset({dace.symbolic.Predicate.NONNEGATIVE}))
+    sd.set_symbol_predicates("K", frozenset({dace.symbolic.Predicate.NONNEGATIVE}))
     pairs = adjacent_loop_pairs(sd)
     assert any(LoopFusion.can_be_applied_to(sd, first=f, second=s) for f, s in pairs), (
         "provable read-behind a[i-K] must remain fusable"

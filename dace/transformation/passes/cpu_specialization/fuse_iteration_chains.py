@@ -12,6 +12,15 @@ guard keeps the maps in different blocks, and a container two guarded maps write
 Scalar work between the maps (a tasklet or a copy that writes single elements from what the chain never writes, such
 as the load of a guard) runs in every iteration on the iteration's own scalar.
 Under a loop only scalars written this way become private: a previous trip may leave an element an iteration reads.
+
+Maps whose bodies each run a long loop of their own (vadv's forward and backward column sweeps) form a chain in one
+state too, and fuse over every dimension they share: vertical map fusion refuses the column buffer between them, whose
+size is a symbol, and no such map vectorizes over its own dimensions, so none is worth keeping inside.
+
+So do maps of one state over the same ranges of which one reads what another writes under a condition (``if a[i] > 0:
+c[i] = ...`` ahead of ``a[i] = b[i] + c[i]``): vertical map fusion refuses them in the canonical form, where the guard
+would spread over the reader's statements, and apart they take the arrays they share through memory twice. An element
+the condition skips keeps its value in the array, which the same iteration then reads as the second map did.
 """
 
 from typing import Any
@@ -31,13 +40,16 @@ from dace.sdfg.state import (
     ControlFlowRegion,
     LoopRegion,
     SDFGState,
+    SymbolResolver,
 )
 from dace.sdfg.utils import data_out_edges
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
+from dace.transformation.dataflow.map_fusion_vertical import writes_conditionally
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import nested_loop_work
 from dace.transformation.passes.cpu_specialization.hoist_parallel_region import expand_in_place
 from dace.utils import find_new_name
 
@@ -351,15 +363,48 @@ def item_edges(state: SDFGState, item: Item) -> list[MultiConnectorEdge[Memlet]]
     return [item]
 
 
-#: What :func:`fusable_chain` found: the range, the element marks, the containers made private.
-Fusion = tuple[Dim, dict[str, tuple], OrderedSet[str]]
+def runs_loops(work: list[tuple[SDFGState, Item]]) -> bool:
+    """Whether every item of ``work`` that iterates is a map whose body runs a long loop of its own."""
+    resolver = SymbolResolver()
+    iterating = [(state, item) for state, item in work if not runs_once(state, item)]
+    return bool(iterating) and all(
+        isinstance(item, nodes.MapEntry) and nested_loop_work(state, item, resolver.facts_at(state, item))
+        for state, item in iterating
+    )
+
+
+def passes_conditional_writes(work: list[tuple[SDFGState, Item]]) -> bool:
+    """Whether ``work`` is maps over the same ranges, and one of them reads what another one writes conditionally."""
+    if not all(isinstance(item, nodes.MapEntry) for state, item in work):
+        return False
+    if any(item_dims(*pair) != item_dims(*work[0]) for pair in work):
+        return False
+    written = [
+        {e.data.data for e in state.in_edges(state.exit_node(item)) if writes_conditionally(state, e)}
+        for state, item in work
+    ]
+    return any(
+        edge.data.data in names
+        for reader, (state, item) in enumerate(work)
+        for edge in state.in_edges(item)
+        for writer, names in enumerate(written)
+        if writer != reader
+    )
+
+
+#: What :func:`fusable_chain` found: each range fused over with its element marks, and the containers made private.
+Fusion = tuple[list[tuple[Dim, dict[str, tuple]]], OrderedSet[str]]
 
 
 def fusable_chain(sdfg: SDFG, region: ControlFlowRegion, chain: list[ControlFlowBlock]) -> Fusion | None:
-    """The range ``chain`` fuses over, when every check of the module docstring holds and some private transient
-    flows from one item to another, which is what the fusion keeps per iteration."""
+    """The ranges ``chain`` fuses over, when every check of the module docstring holds and some private transient
+    flows from one item to another, which is what the fusion keeps per iteration: the first range that passes, or
+    every one when the bodies run loops of their own. Maps that pass conditional writes on need no such transient, but
+    every one of their ranges has to pass."""
     work = [pair for block in chain for pair in block_items(block)]
-    if sum(1 for block in chain if block_items(block)) < 2:
+    loops = runs_loops(work)
+    conditional = passes_conditional_writes(work)
+    if (len(work) if loops or conditional else sum(1 for block in chain if block_items(block))) < 2:
         return None
     candidates: list[Dim] | None = None
     for state, item in work:
@@ -368,6 +413,7 @@ def fusable_chain(sdfg: SDFG, region: ControlFlowRegion, chain: list[ControlFlow
             candidates = [d for d in (dims if candidates is None else candidates) if d in dims]
     outside = data_outside(sdfg, chain)
     local = OrderedSet(name for name, desc in sdfg.arrays.items() if desc.transient and name not in outside)
+    axes: list[tuple[Dim, dict[str, tuple]]] = []
     for rng in candidates or []:
         accesses = chain_accesses(work, rng)
         marks = None if accesses is None else element_marks(accesses, local)
@@ -375,7 +421,9 @@ def fusable_chain(sdfg: SDFG, region: ControlFlowRegion, chain: list[ControlFlow
             continue
         private = private_containers(sdfg, region, chain, marks)
         read = OrderedSet(data for data, element, is_write in accesses if not is_write)
-        if not any(mark is not CONSTANT for data, mark in marks.items() if data in private and data in read):
+        if not conditional and not any(
+            mark is not CONSTANT for data, mark in marks.items() if data in private and data in read
+        ):
             continue
         # A scalar every iteration loads for itself reads the same in each
         written = OrderedSet(data for data, mark in marks.items() if mark is not CONSTANT)
@@ -390,8 +438,12 @@ def fusable_chain(sdfg: SDFG, region: ControlFlowRegion, chain: list[ControlFlow
         assigned = chain_assignments(region, chain)
         if assigned and not assigned.isdisjoint(names_outside(sdfg, chain)):
             return None
-        return rng, marks, private
-    return None
+        axes.append((rng, marks))
+        if not (loops or conditional):
+            break
+    if conditional and len(axes) != len(candidates or []):
+        return None
+    return (axes, private_containers(sdfg, region, chain, axes[0][1])) if axes else None
 
 
 def chains(region: ControlFlowRegion) -> list[list[ControlFlowBlock]]:
@@ -495,23 +547,32 @@ def at_zero(subset: subsets.Range, dim: int) -> subsets.Range:
 
 
 def fuse_chain(sdfg: SDFG, region: ControlFlowRegion, chain: list[ControlFlowBlock], fusion: Fusion) -> None:
-    """Nest ``chain`` into one map over the fusion's range whose iteration runs each item of it once."""
-    rng, marks, private = fusion
+    """Nest ``chain`` into one map over the fusion's ranges whose iteration runs each item of it once."""
+    axes, private = fusion
+    marks = axes[0][1]
     taken = OrderedSet([*sdfg.symbols, *sdfg.arrays, *(str(s) for s in sdfg.free_symbols)])
-    param = find_new_name("chain_i", taken)
-    sym = symbolic.pystr_to_symbolic(param)
-    point_items([pair for block in chain for pair in block_items(block)], rng, (sym, sym, 1))
+    ranges: dict[str, subsets.Range] = {}
+    for rng, unused in axes:
+        param = find_new_name("chain_i", taken)
+        taken.add(param)
+        ranges[param] = subsets.Range([rng])
+        sym = symbolic.pystr_to_symbolic(param)
+        point_items([pair for block in chain for pair in block_items(block)], rng, (sym, sym, 1))
     # The rest of the chain's own transients live inside map bodies: one iteration's, as before
     outside = data_outside(sdfg, chain)
     shared = [n for n, d in sdfg.arrays.items() if d.transient and (n in outside or (n in marks and n not in private))]
+    if len(chain) == 1 and isinstance(chain[0], SDFGState):
+        # A lone state would be its own host instead of a nest
+        chain = [region.add_state_before(chain[0], is_start_block=chain[0] is region.start_block), chain[0]]
     host = xfh.nest_sdfg_subgraph(sdfg, SubgraphView(region, chain), start=chain[0], keep_outside=shared)
     nsdfg = next(n for n in host.nodes() if isinstance(n, nodes.NestedSDFG))
-    if param in sdfg.symbols:
-        sdfg.remove_symbol(param)
-    if param not in nsdfg.sdfg.symbols:
-        nsdfg.sdfg.add_symbol(param, dtypes.int64)
-    nsdfg.symbol_mapping[param] = sym
-    entry, exit_node = host.add_map("chain", {param: subsets.Range([rng])})
+    for param in ranges:
+        if param in sdfg.symbols:
+            sdfg.remove_symbol(param)
+        if param not in nsdfg.sdfg.symbols:
+            nsdfg.sdfg.add_symbol(param, dtypes.int64)
+        nsdfg.symbol_mapping[param] = symbolic.pystr_to_symbolic(param)
+    entry, exit_node = host.add_map("chain", ranges)
     for edge in list(host.in_edges(nsdfg)):
         host.remove_edge(edge)
         host.add_memlet_path(edge.src, entry, nsdfg, memlet=edge.data, src_conn=edge.src_conn, dst_conn=edge.dst_conn)
@@ -523,7 +584,8 @@ def fuse_chain(sdfg: SDFG, region: ControlFlowRegion, chain: list[ControlFlowBlo
     if host.in_degree(entry) == 0:
         host.add_nedge(entry, nsdfg, Memlet())
     eliminate_point_maps(nsdfg.sdfg)
-    shrink_private(nsdfg.sdfg, marks, private)
+    for unused, marks in axes:
+        shrink_private(nsdfg.sdfg, marks, private)
     propagate_memlets_nested_sdfg(sdfg, host, nsdfg)
     propagate_memlets_state(sdfg, host)
 

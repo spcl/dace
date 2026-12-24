@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Drop ordering edges whose happens-before is already implied by another path."""
 
 import collections
@@ -11,11 +12,11 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.node_order import StateFacts
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.canonicalize.route_ordering_through_data import (
-    StateFacts,
     blocking_ordering_edges,
     guards_nothing,
     lost_conflicts,

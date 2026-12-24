@@ -21,13 +21,13 @@ from dace.sdfg import SDFG
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.nodes import AccessNode, Map, NestedSDFG, Tasklet
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, SDFGState
+from dace.sdfg.state import ConditionalBlock, SDFGState, is_read
 from dace.subsets import as_range
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
-from dace.transformation.passes.analysis import scopes
+from dace.transformation.passes.analysis import array_facts, scopes
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import (
@@ -142,6 +142,81 @@ def an_side_reads_lane_dependent(
         sym_defs=sym_defs,
     )
     return not record.per_dim_kind or not all(k == PerDimKind.CONSTANT for k in record.per_dim_kind)
+
+
+class LaneTrace:
+    """Where the containers of one tile map's body get their values: from data that differs per lane, and through a
+    tasklet whose result is no integer term over array elements (:func:`array_facts.scalar_term`), such as a cast."""
+
+    def __init__(self, iter_vars: tuple[str, ...]) -> None:
+        self.iter_vars = iter_vars
+        self.scan_caches: dict[SDFG, dict[int, Any]] = {}
+        self.state_defs: dict[int, dict[str, Any]] = {}
+        self.known: dict[tuple[SDFG, str], tuple[bool, bool]] = {}
+        self.visited: set[tuple[SDFG, str]] = set()
+
+    def of(self, sdfg: SDFG, name: str) -> tuple[bool, bool]:
+        """``(varies, computed)``: whether some value stored in ``name`` differs per lane, and whether such a
+        value has no term over array elements."""
+        while True:  # a fixed point: a loop feeds a container from itself
+            before = dict(self.known)
+            self.visited = set()
+            result = self.value(sdfg, name)
+            if self.known == before:
+                return result
+
+    def value(self, sdfg: SDFG, name: str) -> tuple[bool, bool]:
+        """One round of :meth:`of`."""
+        key = (sdfg, name)
+        if key in self.visited:
+            return self.known.get(key, (False, False))
+        self.visited.add(key)
+        stores = [self.along(state, edge) for state in sdfg.states() for edge in self.stores_to(state, name)]
+        if not sdfg.arrays[name].transient and sdfg.parent_nsdfg_node is not None:
+            outer = sdfg.parent.in_edges_by_connector(sdfg.parent_nsdfg_node, name)
+            stores += [self.along(sdfg.parent, edge) for edge in outer]
+        self.known[key] = (any(varies for varies, _ in stores), any(computed for _, computed in stores))
+        return self.known[key]
+
+    @staticmethod
+    def stores_to(state: SDFGState, name: str) -> list[MultiConnectorEdge[Memlet]]:
+        return [e for n in state.data_nodes() if n.data == name for e in state.in_edges(n) if not e.data.is_empty()]
+
+    def along(self, state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> tuple[bool, bool]:
+        """One round of :meth:`of` for the value ``edge`` carries."""
+        source, sdfg = edge.src, state.sdfg
+        if isinstance(source, AccessNode):
+            defs = _state_defs(sdfg, state, self.state_defs, self.scan_caches.setdefault(sdfg, {}))
+            varies, computed = self.value(sdfg, source.data)
+            return varies or an_side_reads_lane_dependent(edge, source, sdfg, state, self.iter_vars, defs), computed
+        if isinstance(source, NestedSDFG):
+            return self.value(source.sdfg, edge.src_conn)
+        if isinstance(source, Tasklet):
+            inputs = [self.along(state, e) for e in state.in_edges(source) if not e.data.is_empty()]
+            varies = any(v for v, _ in inputs) or bool(source.free_symbols & set(self.iter_vars))
+            term = array_facts.scalar_term(state, edge, sdfg.arrays[edge.data.data].dtype)
+            return varies, varies if term is None else any(c for _, c in inputs)
+        # The map entry: one element of an array outside
+        return bool(edge.data.free_symbols & set(self.iter_vars)), False
+
+
+def computed_symbol_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, Map]]:
+    """Every interstate assignment in an innermost tile map's body that reads a scalar computed per lane (``t = int(x[i])
+    + lo``, ``j = t``, ``A[j]``), as ``(message, map)``: one symbol holds one value, and only an index that is a term
+    over array elements (``t = k[i] - 1``, which :class:`InlineHeldIndexLoads` writes into ``j``) has a form per lane."""
+    for _, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
+        trace = LaneTrace(iter_vars)
+        for nested in (n for n in map_body_nodes(state, entry) if isinstance(n, NestedSDFG)):
+            for body in nested.sdfg.all_sdfgs_recursive():
+                for edge in body.all_interstate_edges():
+                    for symbol, rhs in edge.data.assignments.items():
+                        for name in sorted(symbolic.free_symbols_and_functions(rhs) & body.arrays.keys()):
+                            if trace.of(body, name)[1]:
+                                yield (
+                                    f"{body.name}: the symbol ``{symbol}`` takes ``{name}``, which a tasklet computes "
+                                    f"per lane, and one symbol holds one value for every lane",
+                                    entry.map,
+                                )
 
 
 def _find_iedge_defining_symbol(inner_sdfg: SDFG, sym_name: str) -> tuple[Edge[InterstateEdge] | None, str | None]:
@@ -846,7 +921,7 @@ class WidenAccesses(ppl.Pass):
                     m = edge.data
                     if m is None or m.wcr is not None or m.subset is None:
                         continue
-                    if not (isinstance(edge.dst, AccessNode) and edge.dst.data == oc and ist.out_degree(edge.dst) == 0):
+                    if not (isinstance(edge.dst, AccessNode) and edge.dst.data == oc and not is_read(ist, edge.dst)):
                         continue
                     if not isinstance(edge.src, AccessNode):
                         continue

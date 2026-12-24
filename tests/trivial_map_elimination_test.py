@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import unittest
 
 import networkx
@@ -420,6 +421,62 @@ def test_an_ordering_edge_out_of_the_removed_map_still_orders_its_body():
     assert networkx.has_path(state.nx, t1, t3)
 
 
+def test_what_waited_for_the_removed_map_waits_for_the_write_behind_its_exit():
+    """``map[i=0] { A -> t1 -> s } -> B; (exit) -(empty)-> B -> t2 -> C``: the second ``B`` node reads what the map
+    wrote, so it follows the write into the first one, and not only the tasklet that produced the value."""
+    sdfg = dace.SDFG("ordering_after_the_write")
+    for name in "ABC":
+        sdfg.add_array(name, [1], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    state = sdfg.add_state()
+    me, mx = state.add_map("trivial", {"i": "0:1"})
+    t1 = state.add_tasklet("t1", {"x"}, {"y"}, "y = x + 1")
+    inner = state.add_access("s")
+    written = state.add_access("B")
+    read = state.add_access("B")
+    state.add_memlet_path(state.add_access("A"), me, t1, dst_conn="x", memlet=dace.Memlet("A[0]"))
+    state.add_edge(t1, "y", inner, None, dace.Memlet("s[0]"))
+    state.add_memlet_path(inner, mx, written, memlet=dace.Memlet("B[0]"))
+    state.add_edge(mx, None, read, None, dace.Memlet())
+    t2 = state.add_tasklet("t2", {"x"}, {"y"}, "y = x")
+    state.add_edge(read, None, t2, "x", dace.Memlet("B[0]"))
+    state.add_edge(t2, "y", state.add_access("C"), None, dace.Memlet("C[0]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(TrivialMapElimination) == 1
+    sdfg.validate()
+    assert networkx.has_path(state.nx, written, read)
+    a, b, c = np.full(1, 4.0), np.zeros(1), np.zeros(1)
+    sdfg(A=a, B=b, C=c)
+    assert b[0] == 5.0 and c[0] == 5.0
+
+
+def test_a_map_whose_two_writes_would_wait_for_each_other_stays():
+    """``map[i=0] { t1 -> s -> D1, t2 -> u -> D2 }; (exit) -(empty)-> e1 -(empty)-> D2`` and the same from ``e2`` to
+    ``D1``: ``D1`` before ``e1`` and ``D2`` before ``e2`` each fit alone and together form a cycle."""
+    sdfg = dace.SDFG("crossed_orders")
+    state = sdfg.add_state()
+    me, mx = state.add_map("trivial", {"i": "0:1"})
+    written, waiting = [], []
+    for n in "12":
+        sdfg.add_array("D" + n, [1], dace.float64)
+        sdfg.add_scalar("s" + n, dace.float64, transient=True)
+        t = state.add_tasklet("t" + n, {}, {"o"}, "o = " + n)
+        inner = state.add_access("s" + n)
+        written.append(state.add_access("D" + n))
+        state.add_edge(me, None, t, None, dace.Memlet())
+        state.add_edge(t, "o", inner, None, dace.Memlet(f"s{n}[0]"))
+        state.add_memlet_path(inner, mx, written[-1], memlet=dace.Memlet(f"D{n}[0]"))
+        waiting.append(state.add_tasklet("e" + n, {}, {}, ""))
+        state.add_edge(mx, None, waiting[-1], None, dace.Memlet())
+    state.add_edge(waiting[0], None, written[1], None, dace.Memlet())
+    state.add_edge(waiting[1], None, written[0], None, dace.Memlet())
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(TrivialMapElimination) == 0
+    sdfg.validate()
+
+
 def test_the_order_reaches_a_nested_scope_at_its_entry():
     """The removed map's body is a nested map: its order attaches to the nested entry, never inside the scope."""
     sdfg = dace.SDFG("ordering_nested_scope")
@@ -492,6 +549,17 @@ def test_the_body_a_removed_lane_map_unwraps_is_inlined_over_its_states():
     assert b[3] == 2 * a[3] + 1 and not np.any(np.delete(b, 3))
 
 
+def test_a_thread_team_of_one_iteration_survives():
+    """A ``CPU_Persistent`` map opens the parallel region: every thread of the team runs its body."""
+    sdfg = trivial_map_sdfg()
+    (entry,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    entry.map.schedule = dace.ScheduleType.CPU_Persistent
+
+    assert sdfg.apply_transformations_repeated(TrivialMapElimination) == 0
+
+    assert [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)] == [entry]
+
+
 def test_a_body_still_inside_a_map_stays_nested():
     sdfg = lane_map_sdfg(outer_map=True)
     assert sdfg.apply_transformations(TrivialMapElimination) == 1
@@ -510,7 +578,10 @@ if __name__ == "__main__":
     test_an_ordering_edge_into_the_removed_map_still_orders_its_body()
     test_a_body_node_the_entry_reaches_only_by_an_ordering_edge_stays_after_the_inputs()
     test_an_ordering_edge_out_of_the_removed_map_still_orders_its_body()
+    test_what_waited_for_the_removed_map_waits_for_the_write_behind_its_exit()
+    test_a_map_whose_two_writes_would_wait_for_each_other_stays()
     test_the_order_reaches_a_nested_scope_at_its_entry()
     test_the_body_a_removed_lane_map_unwraps_is_inlined_over_its_states()
+    test_a_thread_team_of_one_iteration_survives()
     test_a_body_still_inside_a_map_stays_nested()
     unittest.main()

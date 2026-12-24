@@ -197,97 +197,6 @@ def pitched_axes(src_strides, dst_strides) -> int:
     return 2
 
 
-def strided_copy_calls(
-    shape: list[symbolic.SymExpr],
-    src_strides: list[symbolic.SymExpr],
-    dst_strides: list[symbolic.SymExpr],
-    pitched: bool = True,
-) -> symbolic.SymExpr:
-    """How many ``gpuMemcpy*`` calls ``MemcpyCUDA2D`` / ``MemcpyCUDANDStrided`` issue for a collapsed region: one
-    pitched call per box of the innermost axes, or, without ``pitched`` (HIP, pooled operand), one call per row."""
-    if len(shape) <= 1:
-        return 1
-    rows = [d for d in range(len(shape)) if src_strides[d] == 1 and dst_strides[d] == 1]
-    if pitched and len(shape) == 2 and cuda2d_pitch_params(shape, src_strides, dst_strides) is not None:
-        return 1
-    if pitched and rows and rows[-1] == len(shape) - 1:
-        return functools.reduce(operator.mul, shape[: len(shape) - pitched_axes(src_strides, dst_strides)], 1)
-    chunk = rows[-1] if rows else len(shape) - 1
-    return functools.reduce(operator.mul, (n for d, n in enumerate(shape) if d != chunk), 1)
-
-
-def hull_elements(shape: list[symbolic.SymExpr], strides: list[symbolic.SymExpr]) -> symbolic.SymExpr:
-    """Elements from the first element of a ``shape`` box laid out with nonnegative ``strides`` to its last."""
-    return 1 + sum((n - 1) * s for n, s in zip(shape, strides))
-
-
-def span_is_bounded(shape: list[symbolic.SymExpr], strides: list[symbolic.SymExpr], facts: symbolic.Facts) -> bool:
-    """Whether the span a region occupies (:func:`hull_elements`) is provably at most twice the region, so moving the
-    span costs at most twice the region's bytes."""
-    if not all(symbolic.provably_nonnegative(s, facts) for s in strides):
-        return False
-    count = functools.reduce(operator.mul, shape, 1)
-    return symbolic.provably_le(hull_elements(shape, strides), 2 * count, facts)
-
-
-def hull_copy_is_safe(node: "CopyLibraryNode", parent_state: dace.SDFGState) -> bool:
-    """Whether one flat copy of the span the region occupies (``MemcpyCUDAHull``) has the effect of the copy.
-
-    It does when:
-
-    * both sides lay the region out alike (equal collapsed shapes and nonnegative strides), so every element of the
-      region lands in its own slot;
-    * nothing observes the destination elements between the rows: it is a transient of this SDFG, no view aliases
-      it, and every read of it -- memlets, write-conflict resolutions, interstate and control flow code -- lies in
-      the copied region. The source's elements in between are read, which is harmless: the span lies inside its
-      allocation;
-    * the span is at most twice the region, from the facts of the SDFG, so the extra bytes cannot outweigh the calls
-      a strided copy needs.
-    """
-    sdfg = parent_state.sdfg
-    _, inp, in_subset, _, out, out_subset = node.validate(sdfg, parent_state, allow_cross_storage=True)
-    # Inside a scope, other iterations write the elements between this iteration's rows: the span would clobber them.
-    if parent_state.entry_node(node) is not None:
-        return False
-    out_name = next(e.data.data for e in parent_state.out_edges(node) if e.src_conn == OUTPUT_CONNECTOR_NAME)
-    in_shape, in_strides = collapse_shape_and_strides(in_subset, inp.strides)
-    out_shape, out_strides = collapse_shape_and_strides(out_subset, out.strides)
-    facts = sdfg.facts()
-    if len(in_shape) != len(out_shape) or len(in_shape) < 2:
-        return False
-    if not all(symbolic.equal(a, b) is True for a, b in zip(in_shape + in_strides, out_shape + out_strides)):
-        return False
-    if not span_is_bounded(in_shape, in_strides, facts):
-        return False
-    if not out.transient or isinstance(out, data.View):
-        return False
-    for state in sdfg.states():
-        for access in state.data_nodes():
-            if access.data != out_name:
-                continue
-            for edge in state.all_edges(access):
-                other = edge.dst if edge.src is access else edge.src
-                if isinstance(other, nodes.AccessNode) and isinstance(sdfg.arrays[other.data], data.View):
-                    return False
-            reads = [(e, e.data.get_src_subset(e, state)) for e in state.out_edges(access)]
-            reads += [(e, e.data.get_dst_subset(e, state)) for e in state.in_edges(access) if e.data.wcr is not None]
-            for edge, subset in reads:
-                if edge.data.is_empty():
-                    continue
-                if subset is None or not out_subset.covers_precise(subset, facts):
-                    return False
-    for edge in sdfg.all_interstate_edges(recursive=False):
-        if out_name in edge.data.free_symbols:
-            return False
-    for block in sdfg.all_control_flow_blocks(recursive=False):
-        if isinstance(block, dace.SDFGState):
-            continue
-        for code in block.get_meta_codeblocks():
-            if out_name in code.get_free_symbols():
-                return False
-    return True
-
-
 def _make_expansion_sdfg(
     node: "CopyLibraryNode", parent_state: dace.SDFGState, allow_cross_storage: bool = False
 ) -> CopyExpansion:
@@ -667,16 +576,10 @@ def _build_shmem_collective_copy_code(
 ) -> str:
     """Build the C++ code for ``ExpandSharedMemoryCollective``.
 
-    A static 1-D transfer inside a kernel uses DaCe's block-collective runtime helpers
-    (``dace::GlobalToShared1D`` / ``dace::SharedToGlobal1D``), which split the elements across the
-    thread block -- the same call plain copy-edge codegen emits. Every other shape up to rank 3
-    (after collapsing singleton dimensions) uses ``dace::BlockCollective3D``, which hands each
-    wavefront one contiguous run of the fastest-varying axis; a higher rank loops over its outer axes
-    around rank-3 collectives, and a node with ``aligned_words`` whose rows are contiguous on both
-    sides uses ``dace::BlockCollective3DVec`` (aligned 16-byte words on the global side). Nothing here
-    emits ``dace::CopyND``:
-    a per-thread loop nest makes every thread of the block copy the whole region, measured at
-    50-142 GB/s against 780-3010 GB/s for the collective on MI300A.
+    One ``dace::BlockCollective3D`` call splits a region of rank up to 3 (after singleton dimensions collapse) across
+    the thread block, in either direction; a higher rank loops over its outer axes around rank-3 collectives. Nothing
+    here emits ``dace::CopyND``: a per-thread loop nest makes every thread of the block copy the whole region, measured
+    at 50-142 GB/s against 780-3010 GB/s for the collective on MI300A.
 
     :param node: the :class:`CopyLibraryNode` being expanded.
     :param parent_state: state containing ``node`` (supplies the enclosing thread-block size).
@@ -695,25 +598,8 @@ def _build_shmem_collective_copy_code(
     in_conn = INPUT_CONNECTOR_NAME
     out_conn = OUTPUT_CONNECTOR_NAME
     block_dims = _collective_block_dims(parent_state, node)
-    if (
-        not node.aligned_words
-        and ndims == 1
-        and block_dims is not None
-        and not any(symbolic.issymbolic(s) for s in (copy_shape[0], src_strides[0], dst_strides[0]))
-    ):
-        bdims = ", ".join(sym2cpp(b) for b in block_dims)
-        args = f"{inp.dtype.ctype}, {bdims}, {sym2cpp(copy_shape[0])}"
-        if out.storage == dtypes.StorageType.GPU_Shared:
-            return (
-                f"dace::GlobalToShared1D<{args}, {sym2cpp(dst_strides[0])}, false>"
-                f"({in_conn}, {sym2cpp(src_strides[0])}, {out_conn});"
-            )
-        return (
-            f"dace::SharedToGlobal1D<{args}, false>::Copy"
-            f"({in_conn}, {sym2cpp(src_strides[0])}, {out_conn}, {sym2cpp(dst_strides[0])});"
-        )
 
-    # Everything below linearizes the thread index, so the block geometry has to be known.
+    # The copy linearizes the thread index, so the block geometry has to be known.
     if block_dims is None:
         raise ValueError(
             f"SharedMemoryCollective for '{node.label}' in state '{parent_state.label}' needs an "
@@ -765,27 +651,15 @@ def _build_shmem_collective_copy_code(
     bdims = ", ".join(sym2cpp(b) for b in block_dims)
     # ``sync`` is per node: a staging pass chains several copies and leaves the barrier to the last.
     is_async = "false" if node.sync and outer == 0 else "true"
-    if node.aligned_words and symbolic.equal(src_ord[-1], 1) is True and symbolic.equal(dst_ord[-1], 1) is True:
-        direction = "Store" if inp.storage == dtypes.StorageType.GPU_Shared else "Load"
-        call_args = (
-            [src_off]
-            + [sym2cpp(v) for v in src_ord[:2]]
-            + [dst_off]
-            + [sym2cpp(v) for v in dst_ord[:2]]
-            + [sym2cpp(v) for v in shape]
-        )
-        call = (
-            f"dace::BlockCollective3DVec<{inp.dtype.ctype}, {bdims}, {is_async}>::{direction}({', '.join(call_args)});"
-        )
-    else:
-        call_args = (
-            [src_off]
-            + [sym2cpp(v) for v in src_ord]
-            + [dst_off]
-            + [sym2cpp(v) for v in dst_ord]
-            + [sym2cpp(v) for v in shape]
-        )
-        call = f"dace::BlockCollective3D<{inp.dtype.ctype}, {bdims}, {is_async}>::Copy({', '.join(call_args)});"
+    direction = "Store" if inp.storage == dtypes.StorageType.GPU_Shared else "Load"
+    call_args = (
+        [src_off]
+        + [sym2cpp(v) for v in src_ord]
+        + [dst_off]
+        + [sym2cpp(v) for v in dst_ord]
+        + [sym2cpp(v) for v in shape]
+    )
+    call = f"dace::BlockCollective3D<{inp.dtype.ctype}, {bdims}, {is_async}>::{direction}({', '.join(call_args)});"
     if outer == 0:
         return call
     loops = "".join(

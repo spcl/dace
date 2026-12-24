@@ -36,6 +36,7 @@ from dace.config import Config
 from dace.data.distributed import ProcessGrid, RedistrArray, SubArray
 from dace.dtypes import validate_name
 from dace.frontend.python import astutils
+from dace.premises import PremiseKind, PremiseUse, as_use
 from dace.properties import (
     CodeBlock,
     CodeProperty,
@@ -661,7 +662,9 @@ class InterstateEdge:
         # Symbols already defined
         rhs_symbols = set()
         for lhs, rhs in self.assignments.items():
-            rhs_symbols |= symbolic.free_symbols_and_functions(rhs)
+            # A right-hand side whose text holds no assigned name reads none, which spares its parse
+            if any(name in str(rhs) for name in self.assignments):
+                rhs_symbols |= symbolic.free_symbols_and_functions(rhs)
             # Only add LHS to the set of candidate newly defined symbols if it has not been defined yet
             if lhs not in rhs_symbols:
                 lhs_symbols[lhs] = None
@@ -928,10 +931,8 @@ class SDFG(ControlFlowRegion):
             fixed = FixNestedSDFGReferences().apply_pass(result, {})
             if fixed:
                 warnings.warn(f"Fixed {fixed} nested SDFG parent references during deep copy.")
-        # A history entry's subgraph view names live graph objects, some of which a later pass removed. Copy it with
-        # its own memo, seeded with this SDFG so the view's back-reference terminates on the live copy: a detached
-        # snapshot must not resolve a shared nested SDFG onto a state that is no longer in the tree.
-        result._transformation_hist = copy.deepcopy(self._transformation_hist, {id(self): result})
+        # An entry holds no graph object (``append_transformation``), so it needs nothing of what was copied above
+        result._transformation_hist = copy.deepcopy(self._transformation_hist)
 
         return result
 
@@ -1016,7 +1017,10 @@ class SDFG(ControlFlowRegion):
         # restored on exit.
         with symbolic.serialization_symbol_dtypes(self.symbols):
             tmp = super().to_json()
-        tmp["attributes"]["symbol_repo"] = self._symbol_repo.to_json(self)
+        repo_json = self._symbol_repo.to_json(self)
+        # Readers of SDFG files, such as the viewer, find the types under ``symbols``
+        tmp["attributes"]["symbols"] = repo_json["params"].pop("types")
+        tmp["attributes"]["symbol_repo"] = repo_json
         tmp["attributes"]["premise_repo"] = self._premise_repo.to_json(self)
         if is_root:
             tmp["source_files"] = source_files
@@ -1061,8 +1065,9 @@ class SDFG(ControlFlowRegion):
             raise TypeError("Class type mismatch")
 
         attrs = dict(json_obj["attributes"])
-        # Supports files with a plain ``symbols`` table
-        repo_json = attrs.pop("symbol_repo", None) or {"params": {"types": attrs.get("symbols", {})}}
+        # A file may hold the types under ``symbols``, inside the repository, or have no repository
+        repo_json = attrs.pop("symbol_repo", None) or {"params": {}}
+        repo_json = {**repo_json, "params": {"types": attrs.pop("symbols", {}), **repo_json["params"]}}
         premise_json = attrs.pop("premise_repo", None) or {}
         json_obj = dict(json_obj)
         json_obj["attributes"] = attrs
@@ -1255,7 +1260,9 @@ class SDFG(ControlFlowRegion):
                 reserved,
             )
             self._premise_repo.replace(
-                {name: symrepl[symbolic.pystr_to_symbolic(name)] for name in repldict_filtered}, renames
+                {name: symrepl[symbolic.pystr_to_symbolic(name)] for name in repldict_filtered},
+                renames,
+                in_scopes=not replace_in_graph,
             )
             renames = {name: new_name for name, new_name in repldict_filtered.items() if validate_name(str(new_name))}
             for d in (self._arrays, self.constants_prop, self.callback_mapping):
@@ -1283,6 +1290,7 @@ class SDFG(ControlFlowRegion):
         find_new_name: bool = False,
         predicates: frozenset[symbolic.Predicate] = frozenset(),
         scale: symbolic.Scale | None = None,
+        scope_bound: Iterable[str] | None = None,
     ):
         """Adds a symbol to the SDFG. Adding a symbol again with the same type, predicates and scale does nothing.
 
@@ -1292,20 +1300,31 @@ class SDFG(ControlFlowRegion):
         :param predicates: Sign predicates assumed for the symbol.
         :param scale: ``Scale.SMALL`` makes the symbol much smaller than every default one; see ``set_symbol_scale``.
                       None keeps the scale of an existing symbol, and is ``Scale.DEFAULT`` for a new one.
-        :raise NameCollisionError: If the name is used by a data descriptor.
-        :raise InconsistentAssumptionsError: If the symbol exists with another type, other predicates or another
+        :param scope_bound: ``scope_bound_names(self)``, when the caller keeps it up to date; walked otherwise.
+        :raise NameCollisionError: If the name is used by a data descriptor, or a loop or map scope binds it.
+        :raise InconsistentPremisesError: If the symbol exists with another type, other predicates or another
                                              scale, or the predicates contradict the SDFG's facts.
-        :raise ValueError: If ``name`` is a symbol object and ``scale`` is not its declared one.
+        :raise ValueError: If ``name`` is a symbol object and ``stype``, ``predicates`` or ``scale`` contradict its
+                           declaration.
         """
         if isinstance(name, symbolic.symbol):
-            if scale not in (None, name.declaration.scale):
-                raise ValueError(f'Symbol "{name}" is declared {name.declaration.scale}, not added with scale {scale}')
+            declared_as = name.declaration
+            if stype is not None and declared_as.dtype != (
+                stype if isinstance(stype, dtypes.typeclass) else dtypes.dtype_to_typeclass(stype)
+            ):
+                raise ValueError(f'Symbol "{name}" is declared {declared_as.dtype}, not {stype}')
+            if predicates and predicates != declared_as.predicates:
+                raise ValueError(
+                    f'Symbol "{name}" is declared with {set(declared_as.predicates)}, not {set(predicates)}'
+                )
+            if scale not in (None, declared_as.scale):
+                raise ValueError(f'Symbol "{name}" is declared {declared_as.scale}, not added with scale {scale}')
             # A symbol object not declared SMALL states no scale: one made SMALL by ``set_symbol_scale`` stays so
             name, stype, predicates, scale = (
                 name.name,
-                name.declaration.dtype,
-                name.declaration.predicates,
-                name.declaration.scale if name.declaration.scale is symbolic.Scale.SMALL else None,
+                declared_as.dtype,
+                declared_as.predicates,
+                declared_as.scale if declared_as.scale is symbolic.Scale.SMALL else None,
             )
         dtype = stype if isinstance(stype, dtypes.typeclass) else dtypes.dtype_to_typeclass(stype)
         if not isinstance(dtype, dtypes.typeclass):
@@ -1315,13 +1334,19 @@ class SDFG(ControlFlowRegion):
         elif name in self.arrays:
             # Data constants are not checked, as they are linked to the data descriptors.
             raise NameCollisionError(f'Cannot create symbol "{name}", the name is used by a data descriptor.')
+        elif name not in self.symbols and (
+            is_scope_bound_name(self, name) if scope_bound is None else name in scope_bound
+        ):
+            raise NameCollisionError(
+                f'Cannot create symbol "{name}", a loop or map scope binds it; its facts come from the scope.'
+            )
         existing = name in self._symbol_repo.params.types
         self._symbol_repo.add(name, dtype, predicates)
         if scale is None:
             return name
         declared = symbolic.Scale.SMALL if name in self._symbol_repo.small else symbolic.Scale.DEFAULT
         if existing and scale is not declared:
-            raise symbolic.InconsistentAssumptionsError(name, [f"declared {declared}", f"re-added as {scale}"])
+            raise symbolic.InconsistentPremisesError(name, [f"declared {declared}", f"re-added as {scale}"])
         self._symbol_repo.set_scale(name, scale)
         return name
 
@@ -1340,44 +1365,75 @@ class SDFG(ControlFlowRegion):
         """
         self._symbol_repo.set_scale(name, scale)
 
-    def set_symbol_assumptions(self, name: str, predicates: frozenset[symbolic.Predicate]) -> None:
+    def set_symbol_predicates(self, name: str, predicates: frozenset[symbolic.Predicate]) -> None:
         """Replaces the sign predicates assumed for a declared symbol.
 
         :raise KeyError: If the symbol is not declared.
-        :raise InconsistentAssumptionsError: If the predicates contradict the SDFG's facts.
+        :raise InconsistentPremisesError: If the predicates contradict the SDFG's facts.
         """
         self._symbol_repo.set_predicates(name, predicates)
 
-    def add_symbol_relation(self, relation: symbolic.Relation) -> None:
+    def add_symbol_relation(self, relation: symbolic.Relation | sympy.Basic | str) -> None:
         """Assumes a relation between declared symbols; adding a known relation again does nothing.
 
+        For example, ``sdfg.add_symbol_relation(A > B)``, ``sdfg.add_symbol_relation(A > 2)`` or
+        ``sdfg.add_symbol_relation("A == B")``. The compiled program checks it on entry.
+
+        :param relation: A comparison of two symbolic expressions, its text, or a ``Relation``.
+        :raise ValueError: If ``relation`` is not a comparison.
         :raise KeyError: If the relation names an undeclared symbol.
-        :raise InconsistentAssumptionsError: If the relation contradicts the SDFG's facts.
+        :raise InconsistentPremisesError: If the relation contradicts the SDFG's facts.
         """
-        self._symbol_repo.add_relation(relation)
+        self._symbol_repo.add_relation(symbolic.as_relation(relation))
 
-    def add_data_assumption(self, name: str, fact: symbolic.Premise) -> None:
-        """Assumes ``fact`` of the contents of the non-transient container ``name`` when the program is called (see
-        :class:`~dace.symbolic_facts.PremiseKind`); adding a known fact again does nothing.
+    def add_premise(self, name: str, premise: PremiseKind | PremiseUse) -> None:
+        """States an input contract of the program. The name decides what it is about: a premise of a symbol is a
+        fact of the symbol repository, checked on every call, and one of a data container is a fact of the premise
+        repository, trusted without a check, so a wrong one gives wrong results. Stating a premise again does nothing.
 
-        :raise KeyError: If the container does not exist.
-        :raise InconsistentAssumptionsError: If the fact cannot hold for the container (see :meth:`check_data_fact`).
+        :param name: A symbol, or a non-transient data container.
+        :param premise: The kind, called with its arguments if it takes any: ``PremiseKind.BOUNDED(low=0, high='N')``.
+        :raise KeyError: If the SDFG has no such symbol or container.
+        :raise TypeError: If ``premise`` is no premise kind.
+        :raise ValueError: If the kind is not one a symbol, or a container, can have.
+        :raise InconsistentPremisesError: If the premise contradicts what is known of the symbol, or cannot hold
+                                             for the container (see :meth:`check_premise`).
         """
-        self.check_data_fact(name, fact)
-        self._premise_repo.add(name, fact)
+        use = as_use(name, premise)
+        if name not in self.symbols:
+            for container, fact in self.container_facts(name, use):
+                self._premise_repo.add(container, fact)
+            return
+        record = use.kind.spec.symbol
+        if record is None:
+            raise ValueError(f'{use.kind} is a premise of a data container, "{name}" is a symbol of "{self.name}"')
+        record(self, name, use.args)
 
-    def set_data_assumptions(self, name: str, facts: Iterable[symbolic.Premise]) -> None:
-        """Replaces the facts assumed of container ``name`` when the program is called.
+    def set_premises(self, name: str, premises: Iterable[PremiseKind | PremiseUse]) -> None:
+        """Replaces the facts assumed of data container ``name`` when the program is called by those ``premises``
+        state (see :meth:`add_premise`)."""
+        facts = [fact for premise in premises for fact in self.container_facts(name, as_use(name, premise))]
+        self._premise_repo.set(name, [])
+        for container, fact in facts:
+            self._premise_repo.add(container, fact)
 
-        :raise KeyError: If the container does not exist.
-        :raise InconsistentAssumptionsError: If a fact cannot hold for the container.
-        """
-        facts = list(facts)
-        for fact in facts:
-            self.check_data_fact(name, fact)
-        self._premise_repo.set(name, facts)
+    def container_facts(self, name: str, use: PremiseUse) -> list[tuple[str, symbolic.Premise]]:
+        """The checked facts ``use`` states of data container ``name``, with the container each is about."""
+        if name not in self._arrays:
+            raise KeyError(f'Premise {use.kind.name}: "{name}" is no symbol or data container of SDFG "{self.name}"')
+        if use.kind.spec.container is None:
+            raise ValueError(
+                f'{use.kind} is a premise of a symbol, "{name}" is a data container of "{self.name}": declare it as a '
+                "dace.symbol"
+            )
+        facts = use.kind.spec.container(self, name, use.args)
+        if not facts:
+            warnings.warn(f'{use.kind} on "{name}" of SDFG "{self.name}" has no effect: no analysis records it yet')
+        for container, fact in facts:
+            self.check_premise(container, fact)
+        return facts
 
-    def check_data_fact(self, name: str, fact: symbolic.Premise) -> None:
+    def check_premise(self, name: str, fact: symbolic.Premise) -> None:
         """Raises if ``fact`` cannot hold for container ``name``: a fact not stated for any rank (see
         :meth:`~dace.symbolic_facts.Premise.any_rank`) on a container that is not one-dimensional
         (``SYMMETRIC_ADJACENCY``: not at least two-dimensional, or a block table of another shape), a ``COLUMN``
@@ -1387,33 +1443,33 @@ class SDFG(ControlFlowRegion):
         ``DISTINCT`` whose value range is provably smaller than the container's extent.
 
         :raise KeyError: If the container does not exist.
-        :raise InconsistentAssumptionsError: If the fact cannot hold.
+        :raise InconsistentPremisesError: If the fact cannot hold.
         """
         desc = self._arrays.get(name)
         if desc is None:
             raise KeyError(f'Container "{name}" does not exist')
         problems = []
-        if fact.kind is symbolic.PremiseKind.SYMMETRIC_ADJACENCY:
+        if fact.kind is symbolic.FactKind.SYMMETRIC_ADJACENCY:
             blocks = self._arrays.get(fact.segments) if fact.segments is not None else desc
             if len(desc.shape) < 2 or (blocks is not None and list(blocks.shape) != list(desc.shape)):
                 problems.append(
                     f"a neighbour table needs shape (degree, *entities) shared by its blocks, not {desc.shape}"
                 )
-        elif fact.kind is symbolic.PremiseKind.SYMMETRIC_LAST_TWO_AXES:
+        elif fact.kind is symbolic.FactKind.SYMMETRIC_LAST_TWO_AXES:
             if len(desc.shape) < 2 or symbolic.holds(
                 symbolic.Relation(symbolic.RelationKind.NE, desc.shape[-2], desc.shape[-1]), self.facts()
             ):
                 problems.append(f"{fact.kind.name} needs two equal last axes, not shape {desc.shape}")
         elif not fact.any_rank() and len(desc.shape) != 1:
             problems.append(f"{fact.kind.name} needs a one-dimensional container, not shape {desc.shape}")
-        distinct = fact.kind is symbolic.PremiseKind.DISTINCT
+        distinct = fact.kind is symbolic.FactKind.DISTINCT
         if distinct and fact.group is symbolic.DistinctGroup.COLUMN and len(desc.shape) != 2:
             problems.append(f"a COLUMN DISTINCT needs a two-dimensional container, not shape {desc.shape}")
         problems += [f'"{other}" is not a container' for other in fact.containers() if other not in self._arrays]
         coloring = self._arrays.get(fact.segments) if distinct and fact.group is symbolic.DistinctGroup.COLOR else desc
         if coloring is None or (coloring is not desc and list(coloring.shape) != list(desc.shape)):
             problems.append(f"a coloring needs a color container of shape {desc.shape}")
-        if fact.kind is symbolic.PremiseKind.HERMITIAN and (fact.partners is None or not fact.grid):
+        if fact.kind is symbolic.FactKind.HERMITIAN and (fact.partners is None or not fact.grid):
             problems.append("HERMITIAN needs its partner index arrays and the grid shape")
         if (
             distinct
@@ -1427,9 +1483,9 @@ class SDFG(ControlFlowRegion):
         ):
             problems.append(f"{desc.shape[0]} distinct entries cannot lie in [{fact.lo}, {fact.hi}]")
         if problems:
-            raise symbolic.InconsistentAssumptionsError(name, [fact.text(name), *problems])
+            raise symbolic.InconsistentPremisesError(name, [fact.text(name), *problems])
 
-    def data_assumptions(self, name: str) -> tuple[symbolic.Premise, ...]:
+    def premises(self, name: str) -> tuple[symbolic.Premise, ...]:
         """The facts assumed of the contents of container ``name`` when the program is called."""
         return self._premise_repo.get(name)
 
@@ -1509,7 +1565,7 @@ class SDFG(ControlFlowRegion):
     @property
     def symbols(self) -> Mapping[str, dtypes.typeclass]:
         """Read-only view of the symbol types. Change symbols with ``add_symbol``, ``remove_symbol``,
-        ``set_symbol_type``, ``set_symbol_assumptions`` and ``add_symbol_relation``."""
+        ``set_symbol_type``, ``set_symbol_predicates`` and ``add_symbol_relation``."""
         return types.MappingProxyType(self._symbol_repo.params.types)
 
     def remove_symbol(self, name):
@@ -1646,25 +1702,28 @@ class SDFG(ControlFlowRegion):
 
     def append_transformation(self, transformation):
         """
-        Appends a transformation to the transformation history of this SDFG.
+        Appends a record of a transformation to the transformation history of this SDFG.
         If this is the first transformation being applied, it also saves the
         initial state of the SDFG to return to and play back the history.
 
         :param transformation: The transformation to append.
+        :return: The history entry (``TransformationBase.record``), or None if no history is kept.
         """
         if Config.get_bool("store_history") is False:
-            return
+            return None
         # Make sure the transformation is appended to the root SDFG.
         if self.cfg_id != 0:
-            self.cfg_list[0].append_transformation(transformation)
-            return
+            return self.cfg_list[0].append_transformation(transformation)
 
         if not self.orig_sdfg:
             clone = copy.deepcopy(self)
             clone.transformation_hist = []
             clone.orig_sdfg = None
             self.orig_sdfg = clone
-        self.transformation_hist.append(transformation)
+        entry = type(transformation).__new__(type(transformation))
+        entry.record(transformation)
+        self.transformation_hist.append(entry)
+        return entry
 
     ##########################################
     # Instrumentation-related methods
@@ -2553,10 +2612,9 @@ class SDFG(ControlFlowRegion):
         find_new_name=False,
         alignment=0,
         may_alias=False,
-        assumptions: Iterable[symbolic.Premise] = (),
+        premises: Iterable[PremiseKind | PremiseUse] = (),
     ) -> tuple[str, dt.Array]:
-        """Adds an array to the SDFG data descriptor store; ``assumptions`` are facts assumed of its contents when the
-        program is called (:meth:`add_data_assumption`)."""
+        """Adds an array to the SDFG data descriptor store; ``premises`` are stated of its contents (:meth:`add_premise`)."""
 
         shape = [normalize_shape_entry(s) for s in shape]
         strides = strides or None
@@ -2589,8 +2647,8 @@ class SDFG(ControlFlowRegion):
             )
 
         name = self.add_datadesc(name, desc, find_new_name=find_new_name)
-        for fact in assumptions:
-            self.add_data_assumption(name, fact)
+        for premise in premises:
+            self.add_premise(name, premise)
         return name, desc
 
     def add_view(
@@ -3603,6 +3661,7 @@ class SDFG(ControlFlowRegion):
         :param xforms: One or more PatternTransformation objects or classes.
         :param options: Zero or more transformation initialization option dictionaries.
         :return: List of PatternTransformation objects inititalized with their properties.
+        :raises ValueError: If an option names no property of its transformation.
         """
         from dace.transformation import PatternTransformation  # Avoid import loops
 
@@ -3630,6 +3689,8 @@ class SDFG(ControlFlowRegion):
                     t = xftype()
                     # Set manually
                     for oname, oval in opts.items():
+                        if oname not in xftype.__properties__:
+                            raise ValueError(f'Property "{oname}" not found in transformation {xftype.__name__}')
                         setattr(t, oname, oval)
                     result.append(t)
 
@@ -3816,7 +3877,9 @@ class SDFG(ControlFlowRegion):
             OffloadToAccelerator,
             fold_constant_tables,
         )
+        from dace.transformation.passes.undefined_stores import DropUndefinedStores
 
+        DropUndefinedStores().apply_pass(self, {})  # it would become a kernel of its own
         fold_constant_tables(self, host_maps)
         # The pipeline runs ControlFlowRaising first, which the offloading depends on.
         results = ppl.Pipeline([OffloadToAccelerator(host_maps=host_maps)]).apply_pass(self, {}) or {}
