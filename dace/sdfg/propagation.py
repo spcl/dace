@@ -264,7 +264,8 @@ class AffineSMemlet(SeparableMemletPattern):
 
         # Special case: multiplier < 0
         if (self.multiplier < 0) == True:
-            result_begin, result_end = result_end, result_begin
+            result_begin = rb.subs(self.param, node_rlast).expand()
+            result_end = re.subs(self.param, node_rb).expand()
 
         # Special case: a contiguously tiled access, i.e. a per-iteration extent equal to the map stride
         # (e.g. ``A[i:i+T]`` over ``i in [0:N:T]``, where ``re - rb + 1 == node_rs``). Consecutive tiles abut, so
@@ -539,7 +540,7 @@ def _maybe_affine_transform(expr: sympy.Basic) -> bool:
     Used as a guard before actually trying to sympy.match() affine transformation
     coefficients. Matching is kind of slow compared to checking a couple
     properties."""
-    return expr.is_Add and expr.args[0].is_Mul
+    return expr.is_Mul or (expr.is_Add and any(arg.is_Mul for arg in expr.args))
 
 
 def _subexpr(dexpr, repldict):

@@ -71,9 +71,7 @@ def _check_range(
 ) -> bool:
     """Whether a dimension of ``subset`` moves with ``itersym``; given ``extents``, without overlap of iterations."""
     found = False
-    for rb, re, rs in subset.ndrange():
-        if (rs < 0) == True:  # The range runs downwards
-            rb, re = re, rb
+    for rb, re, _ in subset.ndrange():
         if rb != 0:
             m = rb.match(a * itersym + b)
             if m is None:
@@ -807,7 +805,7 @@ class LoopToMap(xf.MultiStateTransformation):
         return True
 
     def apply(self, graph: ControlFlowRegion, sdfg: sd.SDFG):
-        from dace.sdfg.propagation import align_memlet
+        from dace.sdfg.propagation import _positive_step_range, align_memlet
 
         # Obtain loop information
         itervar = self.loop.loop_variable
@@ -1003,9 +1001,8 @@ class LoopToMap(xf.MultiStateTransformation):
             if sym not in nsdfg.symbols and sym in sdfg.symbols:
                 nsdfg.symbols[sym] = sdfg.symbols[sym]
 
-        if (step < 0) == True:
-            # If step is negative, we have to flip start and end to produce a correct map with a positive increment.
-            start, end, step = end, start, -step
+        # Maps are ascending
+        start, end, step = _positive_step_range(start, end, step)
 
         source_nodes = body.source_nodes()
         sink_nodes = body.sink_nodes()
