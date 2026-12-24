@@ -299,7 +299,7 @@ def by_dropped_fill_map(state, first, bystander):
     )
     state.add_nedge(first, entry, Memlet())
     state.add_nedge(zeroed, bystander, Memlet())
-    dead_stores.narrow_fill_map(state, entry, zeroed, (-1, None))
+    dead_stores.narrow_fill_map(state, entry, (-1, None))
 
 
 REMOVALS = (
