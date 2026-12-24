@@ -132,6 +132,13 @@ def _make_sdfg(node, parent_state, parent_sdfg, implementation):
         schedule=dtypes.ScheduleType.GPU_Device if storage in GPU_RESIDENT_STORAGES else dtypes.ScheduleType.Default,
     )
 
+    if implementation in GPU_SOLVERS:
+        # A vendor transpose reads and writes contiguous rows only; a stepped operand takes the element-wise map
+        vendor = Transpose.implementations[SOLVER_BLAS[implementation]]
+        for transpose in (transpose_ain, transpose_out):
+            if vendor.unsupported(transpose, state, sdfg) is not None:
+                transpose.implementation = "pure"
+
     state.add_memlet_path(binout1, potrf_node, dst_conn="_xin", memlet=Memlet.from_array(*binout_arr))
     state.add_memlet_path(potrf_node, info, src_conn="_res", memlet=Memlet.from_array(*info_arr))
     state.add_memlet_path(potrf_node, binout2, src_conn="_xout", memlet=Memlet.from_array(*binout_arr))
