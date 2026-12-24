@@ -1705,6 +1705,14 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         """Orders ``src`` before ``dst`` by an empty edge."""
         self.add_nedge(src, dst, mm.Memlet())
 
+    def add_order_if_needed(self, src: nd.Node, dst: nd.Node) -> None:
+        """Orders ``src`` before ``dst`` where :meth:`keep_order_through` would, had a removed node ordered them: for a
+        data edge between the two that left."""
+        between = self.add_tasklet("removed_edge", {}, {}, "")
+        self.add_order(src, between)
+        self.add_order(between, dst)
+        self.remove_node(between)
+
     def ordering_neighbors(self, node: nd.Node) -> tuple[list[nd.Node], list[nd.Node]]:
         """The nodes ordered before and after ``node`` by empty edges alone. A node that replaces ``node`` takes this
         order over through :meth:`carry_order`."""
@@ -1757,17 +1765,20 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
     def keep_order_through(self, removed: Sequence[nd.Node]) -> None:
         """Before ``removed`` leave the state: order each live node before the live nodes it reached only through
         them, by empty edges (one predecessor or successor) or through one empty ``order_hub`` tasklet. Skips pairs
-        with no conflict (:meth:`order_needed`), predecessors that are access nodes nothing live writes, successors
-        that are access nodes nothing live reads, pairs another path already orders, and pairs that would cross a
-        scope boundary.
+        another path already orders, pairs that would cross a scope boundary, and pairs without a conflict: neither
+        between the two (:meth:`order_needed`, where an access node nothing live writes, or reads as the successor,
+        orders nothing) nor between what comes before the first and what follows the second
+        (:func:`~dace.sdfg.node_order.orders_a_removal_loses`).
         """
+        from dace.sdfg.node_order import orders_a_removal_loses  # Avoid cyclic import
+
         gone = set(removed)
         reached: dict[nd.Node, OrderedSet] = {}
         touched: dict[nd.Node, tuple[set[str], set[str]] | None] = {}
         for dead in removed:
             for edge in self.in_edges(dead):
                 src = edge.src
-                if src in gone or src in reached or self.unordered_access(src, gone, incoming=True):
+                if src in gone or src in reached:
                     continue
                 found, seen = OrderedSet(), set()
                 stack = [(e.dst, 0) for e in self.out_edges(src) if e.dst in gone]
@@ -1780,15 +1791,27 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
                     for e in self.out_edges(node):
                         if e.dst in gone:
                             stack.append((e.dst, level))
-                        elif level == 0 and e.dst is not src and not self.unordered_access(e.dst, gone, incoming=False):
+                        elif level == 0 and e.dst is not src:
                             found.add(e.dst)
-                found = self.not_reached_without(src, found, gone)
-                found = OrderedSet(dst for dst in found if self.order_needed(src, dst, touched))
-                if found:
-                    reached[src] = found
+                reached[src] = self.not_reached_without(src, found, gone)
+        needed: set[tuple[nd.Node, nd.Node]] = set()
+        open_pairs: list[tuple[nd.Node, nd.Node]] = []
+        for src, found in reached.items():
+            unwritten = self.unordered_access(src, gone, incoming=True)
+            for dst in found:
+                ordered = not unwritten and not self.unordered_access(dst, gone, incoming=False)
+                if ordered and self.order_needed(src, dst, touched):
+                    needed.add((src, dst))
+                else:
+                    open_pairs.append((src, dst))
+        # A detached state (a deepcopy) has no descriptors to compare accesses by
+        if open_pairs and self.sdfg is not None:
+            needed.update(orders_a_removal_loses(self, gone, open_pairs))
         groups: dict[tuple, list[nd.Node]] = {}
         for src, found in reached.items():
-            groups.setdefault(tuple(found), []).append(src)
+            kept = tuple(dst for dst in found if (src, dst) in needed)
+            if kept:
+                groups.setdefault(kept, []).append(src)
         for found, sources in groups.items():
             if len(sources) == 1 or len(found) == 1:
                 for src in sources:
