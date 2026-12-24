@@ -427,16 +427,14 @@ def test_allocation_outside_of_loops(in_map):
     assert _lifetime(tree.as_sdfg(simplify=False)) is dace.AllocationLifetime.Automatic
 
 
-@pytest.mark.parametrize("lifetime", (dace.AllocationLifetime.SDFG, dace.AllocationLifetime.Region(levels_up=-1)))
 @pytest.mark.parametrize("in_map", (False, True))
-def test_sdfg_lifetime_in_tree(in_map, lifetime):
-    """Both names of the lifetime of an SDFG are kept."""
+def test_sdfg_lifetime_in_tree(in_map):
+    """The lifetime of an SDFG is kept, although the allocation is not in a region."""
     sdfg = _nested_loops(in_map)
     for nested in sdfg.all_sdfgs_recursive():
         if "local" in nested.arrays:
-            nested.arrays["local"].lifetime = lifetime
-    result = _lifetime(sdfg.as_schedule_tree().as_sdfg(simplify=False))
-    assert result.is_region and result.levels_up == -1
+            nested.arrays["local"].lifetime = dace.AllocationLifetime.SDFG
+    assert _lifetime(sdfg.as_schedule_tree().as_sdfg(simplify=False)) is dace.AllocationLifetime.SDFG
 
 
 def test_allocation_after_use():
@@ -508,8 +506,7 @@ if __name__ == "__main__":
         test_position_is_region_lifetime(1, tn.ForScope, map_around)
         test_position_is_region_lifetime(2, tn.ForScope, map_around)
         test_allocation_outside_of_loops(map_around)
-        test_sdfg_lifetime_in_tree(map_around, dace.AllocationLifetime.SDFG)
-        test_sdfg_lifetime_in_tree(map_around, dace.AllocationLifetime.Region(levels_up=-1))
+        test_sdfg_lifetime_in_tree(map_around)
     test_negative_level_in_tree()
     test_allocation_after_use()
     test_allocation_in_one_branch()

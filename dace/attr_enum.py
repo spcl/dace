@@ -303,6 +303,33 @@ class ExtensibleAttributeEnum(Enum, metaclass=_ExtensibleAttributeEnumMeta):
         return cls.register(name, dataclass_type)
 
     @classmethod
+    def register_alias(cls, name: str, member: "ExtensibleAttributeEnum") -> "ExtensibleAttributeEnum":
+        """
+        Add another name for a member or for an instance of a template. As with the aliases of other enumerations, both
+        names refer to the same object, which keeps its own name, and iteration does not include the alias.
+
+        :param name: The additional name.
+        :param member: The member or template instance to refer to.
+        :return: The given member.
+        :raises TypeError: If the member belongs to another enumeration.
+        :raises ValueError: If a member with the given name already exists.
+
+
+        Examples
+        --------
+        >>> Vehicle.register_alias("MY_CAR", Vehicle.CAR(vin="123", make="ABC"))
+        >>> Vehicle.MY_CAR is Vehicle.CAR(vin="123", make="ABC")
+        True
+        """
+        if not isinstance(member, cls):
+            raise TypeError(f"{member} is not a member of {cls.__name__}")
+        if name in cls._member_map_:
+            raise ValueError(f"Member '{name}' already exists")
+        cls._member_map_[name] = member
+        type.__setattr__(cls, name, member)
+        return member
+
+    @classmethod
     def from_json(cls, json_obj: dict[str, Any], context=None):
         """
         Deserialize an ExtensibleAttributeEnum member from a JSON object.

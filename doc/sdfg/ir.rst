@@ -246,8 +246,8 @@ loop around it, carries values of the container from one iteration to the next.
     allocated outside of the kernel. Global GPU memory cannot be allocated in a kernel, but it can be allocated outside of
     it, where each thread receives its own part. Code generation raises a warning with the reason in such cases.
 
-The older options ``State`` and ``SDFG`` are the same as ``Scope(levels_up=-1)`` and ``Region(levels_up=-1)``. As several
-options can have the same meaning, use the properties of a lifetime in transformations instead of comparing it to an option:
+The older options ``State`` and ``SDFG`` are aliases of ``Scope(levels_up=-1)`` and ``Region(levels_up=-1)``. Use the
+properties of a lifetime in transformations instead of comparing it to an option:
 ``is_automatic``, ``is_scope``, ``is_region``, and ``levels_up``. The property ``outlives_sdfg`` is True if the container is
 allocated outside of its SDFG, and ``outlives_call`` if it also keeps its contents between calls:
 

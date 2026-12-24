@@ -1535,7 +1535,7 @@ def in_unstructured_loop(states: list[SDFGState], sizes: set[str]) -> bool:
 def warn_adjusted_lifetime(name: str, desc: data.Data, reason: str) -> None:
     """Warns that a data container is allocated at a different level than its lifetime requests."""
     lifetime = str(desc.lifetime).removeprefix("AllocationLifetime.")
-    if desc.lifetime == dtypes.AllocationLifetime.Scope or desc.lifetime == dtypes.AllocationLifetime.Region:
+    if desc.lifetime.is_scope or desc.lifetime.is_region:
         lifetime = f"{desc.lifetime.name}(levels_up={desc.lifetime.levels_up})"
     warnings.warn(f'Container "{name}" cannot have the lifetime {lifetime}, using the closest one: {reason}.')
 
