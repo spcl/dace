@@ -415,6 +415,57 @@ when dividend is nonpositive and divisor negative). Otherwise ``Mod`` and ``py_f
 printed back, so a serialized SDFG loads with the meaning it was saved with.
 
 
+.. _negative-indices:
+
+Negative Indices
+~~~~~~~~~~~~~~~~
+
+Programming languages disagree on what a negative index means. Python and NumPy count it from the back of the
+dimension: ``A[-1]`` is the last element, ``A[-5:-1]`` the four elements before the last. C, C++ and Fortran have no
+such convention -- ``A[-1]`` is simply the element one before the start of the dimension, so it is out of bounds.
+Because SDFGs can be constructed by different frontends, manipulated symbolically, or built directly through the
+Python API, a negative index has a different meaning depending on where it is written:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Context
+     - Negative literal index (``A[-1]``, ``A[-5:-1]``)
+     - Negative index from a pass or at run time
+   * - SDFG IR symbolic expression (memlet subsets, map ranges, inter-state edges)
+     - plain index, never wrapped
+     - plain index, never wrapped
+   * - Hand-written Python tasklet (``add_tasklet``)
+     - plain index, never wrapped
+     - plain index, never wrapped
+   * - Python frontend (``@dace.program``)
+     - cleaned at parse time (the dimension size is added)
+     - plain index, never wrapped
+   * - Fortran frontend (``dace-fortran``)
+     - plain index (offset-relative), never wrapped
+     - plain index, never wrapped
+
+**A bare negative index in an SDFG is never wrapped.** An index such as ``A[-1]`` or ``A[(-1) + (-9)]`` in a memlet
+subset, a map range or an inter-state edge denotes exactly that element; if it falls outside the data container the
+access is out of range and the program is invalid. No pass and no code generator adds the array's shape. In
+particular, an index that only becomes negative at run time, or that constant or symbol propagation rewrites into a
+negative constant, is left as it is: the passes fold the value and the code generator emits the index it reads.
+
+The Python frontend preserves Python and NumPy semantics by rewriting the program while it parses it: for a
+negative literal index or a negative literal slice bound (``A[-1]``, ``A[1:-1]``, ``A[-5:-1]``) it adds the size of
+the dimension right away, while symbols are still unspecialized. A negative constant folded from the user's own
+constant arithmetic (``A[-5 + 2]``) is cleaned the same way, since a value that is negative before any symbol is
+bound can only come from what the user wrote. This is the same pattern as the modulo section above: the SDFG IR
+gives each spelling one meaning, and a frontend that has to match its source language rewrites the program into
+that meaning before it emits any IR. The rewriting lives in
+``dace.frontend.python.memlet_parser._fill_missing_slices``; nothing downstream may add a shape.
+
+Hand-written tasklet code does not inherit Python semantics -- a tasklet created with
+:func:`~dace.sdfg.state.SDFGState.add_tasklet` whose code reads ``A[-1]`` indexes one element before the start of the
+container, exactly as the equivalent C++ would. The Fortran frontend needs no rewriting: its offset-relative
+arithmetic is plain indexing, which is what the SDFG IR guarantees.
+
+
 .. _connectors:
 
 Connectors

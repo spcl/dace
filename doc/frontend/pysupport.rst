@@ -123,8 +123,10 @@ Similarly to atoms, Python primaries are parsed. However, their intended usage m
 - Slicing: Supported on DaCe/Numpy arrays
 - Calls: Supported for other DaCe programs, and a subset of methods from the DaCe and NumPy modules
 
-One caveat of subscripts with NumPy arrays is that NumPy allows negative indices to wrap around the array. In DaCe
-this is not supported.
+One caveat of subscripts with NumPy arrays is that NumPy allows negative indices to wrap around the array. The Python
+frontend keeps that meaning for negative literal indices and slice bounds (``A[-1]``, ``A[-5:-1]``) by adding the
+dimension size at parse time. An index that only becomes negative at run time -- or after a pass rewrites the
+expression -- is not wrapped: see :ref:`negative-indices`.
 
 6.4 Await expression
 ^^^^^^^^^^^^^^^^^^^^
