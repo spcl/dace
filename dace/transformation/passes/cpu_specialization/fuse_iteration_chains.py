@@ -617,7 +617,7 @@ class FuseIterationChains(ppl.Pass):
                 if isinstance(region, ConditionalBlock):
                     continue
                 for chain in chains(region):
-                    fusion = fusable_chain(owner, region, chain)
+                    fusion = self.fusion(owner, region, chain)
                     if fusion is not None:
                         fuse_chain(owner, region, chain, fusion)
                         fused += 1
@@ -626,3 +626,18 @@ class FuseIterationChains(ppl.Pass):
                 if progress:
                     break
         return fused or None
+
+    def fusion(self, sdfg: SDFG, region: ControlFlowRegion, chain: list[ControlFlowBlock]) -> Fusion | None:
+        """What to fuse ``chain`` over, or ``None``."""
+        return fusable_chain(sdfg, region, chain)
+
+
+@properties.make_properties
+class FuseConditionalWriters(FuseIterationChains):
+    """The one join of :class:`FuseIterationChains` a GPU program takes: maps over the same ranges of which one reads
+    what another writes under a condition, which vertical map fusion leaves as one kernel launch each."""
+
+    def fusion(self, sdfg: SDFG, region: ControlFlowRegion, chain: list[ControlFlowBlock]) -> Fusion | None:
+        if not passes_conditional_writes([pair for block in chain for pair in block_items(block)]):
+            return None
+        return fusable_chain(sdfg, region, chain)

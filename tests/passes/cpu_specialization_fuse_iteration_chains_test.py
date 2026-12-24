@@ -12,7 +12,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.fuse_iteration_chains import FuseIterationChains
-from dace.transformation.passes.finalize.finalize import finalize_for_target
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from tests.helpers.premises import nonnegative
 
 N = dace.symbol("N", dtype=dace.int64, positive=True)
@@ -252,6 +252,33 @@ def test_a_map_reading_what_another_writes_under_a_condition_joins_it():
     np.testing.assert_allclose(got[0], b_ref + c_ref * d, rtol=0, atol=1e-15)
 
 
+# Reproducer: tsvc_2_s279 on the GPU, two kernels that take the arrays they share through memory twice, 1.3x slower
+@pytest.mark.gpu
+def test_a_gpu_program_is_one_kernel_where_a_map_reads_what_another_writes_under_a_condition():
+    import cupy  # optional: only a machine with a GPU has it
+
+    sdfg = guarded_updates_then_a_sum.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu", validate=True)
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu")
+
+    kernels = [
+        n
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, nodes.MapEntry) and n.map.schedule == dace.ScheduleType.GPU_Device
+    ]
+    assert len(kernels) == 1
+    a, b, c, d, e = (row.copy() for row in np.random.default_rng(7).uniform(-1.0, 1.0, (5, 1000)))
+    b_ref = np.where(a > 0.0, b, -b + d * d)
+    c_ref = np.where(a > 0.0, -c + e * e, np.where(b_ref > a, c + d * e, c))
+    got = [cupy.asarray(row) for row in (a, b, c)]
+    sdfg(a=got[0], b=got[1], c=got[2], d=cupy.asarray(d), e=cupy.asarray(e), N=1000)
+    a_got, b_got, c_got = (cupy.asnumpy(row) for row in got)
+    np.testing.assert_allclose(b_got, b_ref, rtol=0, atol=1e-15)
+    np.testing.assert_allclose(c_got, c_ref, rtol=0, atol=1e-15)
+    np.testing.assert_allclose(a_got, b_ref + c_ref * d, rtol=0, atol=1e-15)
+
+
 def two_maps(name: str, conditional: bool, read: str, second_range: str = "0:N") -> dace.SDFG:
     """``for i: if x[i] > 0: y[i] = x[i]`` (always with ``conditional`` off), then ``for i: z[i] = y[read]``."""
     sdfg = dace.SDFG(name)
@@ -309,6 +336,7 @@ def test_only_a_conditional_write_the_same_iteration_reads_joins_two_maps(condit
 
 
 if __name__ == "__main__":
+    test_a_gpu_program_is_one_kernel_where_a_map_reads_what_another_writes_under_a_condition()
     test_guarded_per_particle_maps_fuse_into_one_map()
     test_an_ordering_edge_between_access_nodes_is_no_copy_and_the_chain_fuses()
     test_a_scalar_load_fuses_only_when_the_chain_never_writes_its_source("a", 1)
