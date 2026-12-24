@@ -315,7 +315,7 @@ class AffineSMemlet(SeparableMemletPattern):
                 and not symbolic.holds(windows_divide_map, facts)
                 and not symbolic.provably_le(sympy.sympify(array.shape[self.dim_index] - 1), node_re, facts)
             ):
-                node_re = node_rb + (symbolic.int_floor(node_re - node_rb, node_rs) + 1) * node_rs - 1
+                node_re = node_rb + symbolic.int_floor(node_rlen + node_rs - 1, node_rs) * node_rs - 1
             return (node_rb, node_re, 1, 1)
 
         # Experimental

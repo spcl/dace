@@ -36,7 +36,7 @@ def test_strided_windows_are_covered_exactly(map_range):
     assert elements(propagated("i:i+2", map_range)) == accessed("i:i+2", map_range)
 
 
-@pytest.mark.parametrize("size", [6, 7])
+@pytest.mark.parametrize("size", [1, 6, 7])
 def test_strided_windows_with_a_symbolic_size(size):
     subset = propagated("i:i+2", "1:N:2")
     subset.replace({"N": size})
@@ -57,7 +57,7 @@ def test_shifted_tiles_are_covered(access):
 if __name__ == "__main__":
     for strided_range in ("1:6:2", "0:6:2", "0:7:2", "0:9:2"):
         test_strided_windows_are_covered_exactly(strided_range)
-    for map_end in (6, 7):
+    for map_end in (1, 6, 7):
         test_strided_windows_with_a_symbolic_size(map_end)
     test_the_end_of_the_map_stays_the_end_of_the_subset("0:4*N:4", "M")
     test_the_end_of_the_map_stays_the_end_of_the_subset("0:N:4", "N")
