@@ -16,6 +16,7 @@ from typing import Any, Literal, NamedTuple
 
 import numpy
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import data, dtypes, subsets, symbolic, utils
@@ -2571,6 +2572,10 @@ class ProgramVisitor(ExtNodeVisitor):
         elif iterator == "range":
             # Create an extra typed symbol for the loop iterate
             sym_name = indices[0]
+            # An existing Python variable used as iterator is written each iteration
+            shadowed = self.variables.pop(sym_name) if self.variables.get(sym_name) in self.sdfg.arrays else None
+            variable = shadowed
+            loop_var = sym_name if variable is None else self.sdfg.find_new_symbol(sym_name)
             nonnegative = None
             positive = None
 
@@ -2597,13 +2602,22 @@ class ProgramVisitor(ExtNodeVisitor):
             }
             data_dtypes.update(self.sdfg.symbols)
             sym_obj = symbolic.symbol(
-                sym_name,
+                loop_var,
                 infer_iteration_symbol_type(ranges[0][0], ranges[0][1], ranges[0][2], symbols=data_dtypes),
                 nonnegative=nonnegative,
                 positive=positive,
             )
 
-            extra_syms = {sym_name: sym_obj}
+            extra_syms = {sym_name: sym_obj, loop_var: sym_obj}
+            bound_names = {str(s) for rng in ranges[0] for s in pystr_to_symbolic(rng).free_symbols}
+            if variable is not None and (
+                variable in bound_names
+                or not isinstance(self.sdfg.arrays[variable], data.Scalar)
+                or not self.sdfg.arrays[variable].transient
+            ):
+                variable, _ = self.sdfg.add_scalar(
+                    f"{sym_name}_value", sym_obj.declaration.dtype, transient=True, find_new_name=True
+                )
 
             self.symbols[sym_obj] = subsets.Range([(start, stop + eoff, step)])
 
@@ -2624,14 +2638,14 @@ class ProgramVisitor(ExtNodeVisitor):
 
             # Add loop to SDFG
             loop_cond = ">" if ((pystr_to_symbolic(ranges[0][2]) < 0) == True) else "<"
-            loop_cond_expr = f"{indices[0]} {loop_cond} {astutils.unparse(ast_ranges[0][1])}"
-            incr = {indices[0]: f"{indices[0]} = {indices[0]} + {astutils.unparse(ast_ranges[0][2])}"}
+            loop_cond_expr = f"{loop_var} {loop_cond} {astutils.unparse(ast_ranges[0][1])}"
+            incr = {loop_var: f"{loop_var} = {loop_var} + {astutils.unparse(ast_ranges[0][2])}"}
             loop_region = self._add_loop_region(
                 loop_cond_expr,
                 label=f"for_{node.lineno}",
-                loop_var=indices[0],
-                init_expr=f"{indices[0]} = {astutils.unparse(ast_ranges[0][0])}",
-                update_expr=incr[indices[0]],
+                loop_var=loop_var,
+                init_expr=f"{loop_var} = {astutils.unparse(ast_ranges[0][0])}",
+                update_expr=incr[loop_var],
                 inverted=False,
             )
 
@@ -2654,8 +2668,27 @@ class ProgramVisitor(ExtNodeVisitor):
             )
             loop_region.start_block = loop_region.node_id(first_subblock)
             self._connect_break_blocks(loop_region)
-            self.ended_loops.setdefault(sym_name, []).append(loop_region)
-            self.iterator_copies.pop(sym_name, None)
+            if variable is None:
+                self.ended_loops.setdefault(sym_name, []).append(loop_region)
+                self.iterator_copies.pop(sym_name, None)
+            else:
+                # Writes the last value back; keeps the old value if the loop never runs
+                self.variables.setdefault(sym_name, variable)
+                write_back = loop_region.add_state(f"{sym_name}_write_back")
+                kept = self.cfg_target.add_state_before(loop_region, f"{sym_name}_keep")
+                for target in OrderedSet([variable, self.variables[sym_name]]):
+                    if not isinstance(self.sdfg.arrays[target], data.Scalar):
+                        continue
+                    tasklet = write_back.add_tasklet("write_back", {}, {"out"}, f"out = {loop_var}")
+                    write_back.add_edge(
+                        tasklet, "out", write_back.add_write(target), None, Memlet(data=target, subset="0")
+                    )
+                    if target != shadowed and isinstance(self.sdfg.arrays[shadowed], data.Scalar):
+                        kept.add_nedge(
+                            kept.add_read(shadowed), kept.add_write(target), Memlet(data=shadowed, subset="0")
+                        )
+                loop_region.add_edge(write_back, first_subblock, dace.InterstateEdge())
+                loop_region.start_block = loop_region.node_id(write_back)
             # Handle else clause
             if node.orelse:
                 # Continue visiting body
