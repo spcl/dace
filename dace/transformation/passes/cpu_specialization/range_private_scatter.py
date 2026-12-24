@@ -14,11 +14,12 @@ elements than the share updates, else straight into the target with atomics::
         CPU_Multicore map (``omp for``, static):
             if private: copy[...] (op)= v        # the copy's offset keeps the row indices
             else: A[...] (op)= v                 # one atomic per write
-        Sequential map: A[lo_sym:lo_sym + n_sym] (op)= copy[...]           # one atomic per element
+        a sum: the team deals out blocks of A, each thread adds the copies of all threads to its blocks, no atomics
+        another op or a shifted A, Sequential map: A[lo_sym:lo_sym + n_sym] (op)= copy[...]           # one atomic per element
 
 Both worksharing loops are ``schedule(static)`` over the same iterations, so a thread runs the same share in both.
 The threads may choose differently: every write to the target inside the region is an atomic of one operator, and
-nothing in the region reads it. The test is inside the loop body, as all threads must meet the same worksharing loops.
+nothing in the region reads it. The barrier behind the fold ends the atomics before the rows are shared out. The test is inside the loop body, as all threads must meet the same worksharing loops.
 """
 
 import copy
@@ -498,6 +499,70 @@ def version_fold(
     version_block(direct, "private_or_atomic", (flag, private_state, "private_copy"), (None, direct, "atomics"))
 
 
+#: Elements of a target one thread adds up before the next thread's block starts: whole cache lines, and few enough that a
+#: short span is still shared out.
+COMMIT_BLOCK = 256
+
+
+def add_commit_by_rows(
+    state: SDFGState, folded: nodes.AccessNode, target: nodes.AccessNode, rows: tuple[str, str]
+) -> None:
+    """Add the copies ``folded`` of all threads to ``target``, its blocks dealt out over the team: every element has one
+    writer, so none needs an atomic. A thread visits its blocks inside each copy's rows alone, so the size of the target
+    costs nothing, and the elements read are at most half the updates of the threads. With one atomic per element, threads
+    whose rows overlap waited for each other's cache lines (gromacs_nbnxm, 64 cores: 1.0 ms, 0.57 ms by rows). Rows ``[lo, hi)`` are the elements ``lo * strides[0]`` to ``hi * strides[0]``:
+    :func:`contiguous_rows` holds for ``target`` (:func:`range_unsupported`), and its rows count from 0."""
+    desc = state.sdfg.arrays[target.data]
+    ctype = desc.dtype.ctype
+    lo, count = (symbolic.pystr_to_symbolic(r) for r in rows)
+    row = desc.strides[0]
+    code = f"""
+const {ctype} **copies;
+long long *spans;
+#pragma omp single copyprivate(copies, spans)
+{{
+    copies = (const {ctype} **)malloc(sizeof(const {ctype} *) * omp_get_num_threads());
+    spans = (long long *)malloc(sizeof(long long) * 2 * omp_get_num_threads());
+}}
+const int team = omp_get_num_threads();
+const int me = omp_get_thread_num();
+copies[me] = __copy;
+spans[2 * me] = {symbolic.symstr(lo * row, cpp_mode=True)};
+spans[2 * me + 1] = {symbolic.symstr((lo + count) * row, cpp_mode=True)};
+#pragma omp barrier
+for (int t = 0; t < team; ++t) {{
+    const {ctype} *copy = copies[t];
+    const long long first = spans[2 * t];
+    const long long last = spans[2 * t + 1];
+    long long block = first / {COMMIT_BLOCK};
+    block += (me - block % team + team) % team;
+    for (; block * {COMMIT_BLOCK} < last; block += team) {{
+        const long long begin = block * {COMMIT_BLOCK} > first ? block * {COMMIT_BLOCK} : first;
+        const long long next = (block + 1) * {COMMIT_BLOCK};
+        const long long end = next < last ? next : last;
+        #pragma omp simd
+        for (long long k = begin; k < end; ++k)
+            __target[k] += copy[k - first];
+    }}
+}}
+#pragma omp barrier
+#pragma omp single nowait
+{{
+    free((void *)copies);
+    free(spans);
+}}
+"""
+    pointer = dtypes.pointer(desc.dtype)
+    commit = state.add_tasklet(
+        f"{folded.data}_commit", {"__copy": pointer}, {"__target": pointer}, code, language=dtypes.Language.CPP
+    )
+    span = subsets.Range([(lo, lo + count - 1, 1), *[(0, size - 1, 1) for size in desc.shape[1:]]])
+    state.add_edge(folded, None, commit, "__copy", Memlet(data=folded.data, subset=span))
+    whole = Memlet.from_array(target.data, desc)
+    whole.dynamic = True
+    state.add_edge(commit, "__target", target, None, whole)
+
+
 def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: set[str]) -> SDFG:
     """``body`` with each of ``targets`` folded into a copy per thread of only the rows the thread writes, or with
     atomics where the thread makes fewer than ``UPDATES_PER_COPIED_ELEMENT`` updates per element of those rows, nested
@@ -522,5 +587,9 @@ def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: 
     for name, private in privates.items():
         folded = next(n for n in state.data_nodes() if n.data == private and state.out_degree(n) == 0)
         commit_wcr, target = commits[name]
-        tps.add_commit(state, folded, target, commit_wcr, rows[name])
+        from_zero = not any(shift != 0 for shift in inner.arrays[name].offset)
+        if from_zero and operations.detect_reduction_type(commit_wcr) is dtypes.ReductionType.Sum:
+            add_commit_by_rows(state, folded, target, rows[name])
+        else:
+            tps.add_commit(state, folded, target, commit_wcr, rows[name])
     return tps.in_team(body.name, inner, entry, inputs, outputs)
