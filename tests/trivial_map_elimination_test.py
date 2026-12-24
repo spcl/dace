@@ -421,6 +421,36 @@ def test_an_ordering_edge_out_of_the_removed_map_still_orders_its_body():
     assert networkx.has_path(state.nx, t1, t3)
 
 
+def test_what_waited_for_the_removed_map_waits_for_the_write_behind_its_exit():
+    """``map[i=0] { A -> t1 -> s } -> B; (exit) -(empty)-> B -> t2 -> C``: the second ``B`` node reads what the map
+    wrote, so it follows the write into the first one, and not only the tasklet that produced the value."""
+    sdfg = dace.SDFG("ordering_after_the_write")
+    for name in "ABC":
+        sdfg.add_array(name, [1], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    state = sdfg.add_state()
+    me, mx = state.add_map("trivial", {"i": "0:1"})
+    t1 = state.add_tasklet("t1", {"x"}, {"y"}, "y = x + 1")
+    inner = state.add_access("s")
+    written = state.add_access("B")
+    read = state.add_access("B")
+    state.add_memlet_path(state.add_access("A"), me, t1, dst_conn="x", memlet=dace.Memlet("A[0]"))
+    state.add_edge(t1, "y", inner, None, dace.Memlet("s[0]"))
+    state.add_memlet_path(inner, mx, written, memlet=dace.Memlet("B[0]"))
+    state.add_edge(mx, None, read, None, dace.Memlet())
+    t2 = state.add_tasklet("t2", {"x"}, {"y"}, "y = x")
+    state.add_edge(read, None, t2, "x", dace.Memlet("B[0]"))
+    state.add_edge(t2, "y", state.add_access("C"), None, dace.Memlet("C[0]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(TrivialMapElimination) == 1
+    sdfg.validate()
+    assert networkx.has_path(state.nx, written, read)
+    a, b, c = np.full(1, 4.0), np.zeros(1), np.zeros(1)
+    sdfg(A=a, B=b, C=c)
+    assert b[0] == 5.0 and c[0] == 5.0
+
+
 def test_the_order_reaches_a_nested_scope_at_its_entry():
     """The removed map's body is a nested map: its order attaches to the nested entry, never inside the scope."""
     sdfg = dace.SDFG("ordering_nested_scope")
@@ -522,6 +552,7 @@ if __name__ == "__main__":
     test_an_ordering_edge_into_the_removed_map_still_orders_its_body()
     test_a_body_node_the_entry_reaches_only_by_an_ordering_edge_stays_after_the_inputs()
     test_an_ordering_edge_out_of_the_removed_map_still_orders_its_body()
+    test_what_waited_for_the_removed_map_waits_for_the_write_behind_its_exit()
     test_the_order_reaches_a_nested_scope_at_its_entry()
     test_the_body_a_removed_lane_map_unwraps_is_inlined_over_its_states()
     test_a_thread_team_of_one_iteration_survives()
