@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalize on the GPU runs a kernel one block per outer iteration and its inner work across the lanes.
 
 An inner reduction folds with ``gpucub::BlockReduce``, an in-kernel ``Dot`` / ``Gemm`` / ``Reduce`` takes its
@@ -14,6 +15,7 @@ import dace
 from dace import dtypes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.gpu_block_size_selection import TREE_REDUCTION_BLOCK_SIZE
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import (
     BlockTileKernels,
     strided_maps,
@@ -90,7 +92,10 @@ def batched_gemm(A: dace.float64[NB, M, K], B: dace.float64[NB, K, N], C: dace.f
 
 
 @dace.program
-def gathered_gemm(A: dace.float64[NB, M, K], B: dace.float64[NB, K, N], idx: dace.int64[NB], C: dace.float64[NB, M, N]):
+def gathered_gemm(
+    A: dace.float64[NB, 8, K], B: dace.float64[NB, K, 16], idx: dace.int64[NB], C: dace.float64[NB, 8, 16]
+):
+    """A product no wider than its map, so the map is the kernel: the host would issue an ``M x N`` one."""
     for b in dace.map[0:NB]:
         C[b] = A[idx[b]] @ B[b]
 
@@ -374,15 +379,22 @@ def test_a_body_that_accumulates_outside_the_inner_map_keeps_one_thread_per_iter
 
 
 # Reproducer: VT's cfl_clipping level kernel walked every column of its level in one thread
-def test_a_maximum_folded_outside_the_inner_maps_still_tiles_the_kernel():
-    """``vmax = max(vmax, row max)`` once per lane is once: a max (min, and, or) is idempotent. The offload splits the
-    level kernel into one kernel over (levels, columns) per column loop, and each of them tiles."""
+def test_a_maximum_folded_outside_the_inner_maps_gives_each_level_a_block():
+    """The offload splits the level kernel into one kernel over (levels, columns) per column loop. Each folds a value
+    per level (the count, the level's maximum) and stores every iteration, so a block takes one level with the columns
+    across its threads, and reduces their partials before its one atomic. A block over several levels would add to
+    the level's element once per thread."""
     sdfg = canonical_gpu(clip_levels)
     level_column_kernels = [
         entry for entry in maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_Device) if len(entry.map.params) == 2
     ]
     assert len(level_column_kernels) == 2
-    assert len(maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)) == 2
+    assert [entry.map.gpu_block_size for entry in level_column_kernels] == [TREE_REDUCTION_BLOCK_SIZE] * 2
+    assert not maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
+    assert not maps_by_schedule(sdfg, dtypes.ScheduleType.Sequential)  # no thread walks the columns alone
+    code = "\n".join(unit.clean_code for unit in sdfg.generate_code())
+    # The count and the maximum of a level, and the maximum over the levels
+    assert code.count("typedef gpucub::BlockReduce<") == 3
 
 
 @pytest.mark.gpu

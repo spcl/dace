@@ -820,7 +820,10 @@ def test_a_promoted_negative_zero_keeps_its_sign():
     assert "constexpr double a = -0.0;" in code
 
     out = np.ones(1)
-    negative_zero_copied_out()(B=out)
+    # The default flags let the compiler drop the sign (GCC does on ARM)
+    flags = dace.Config.get("compiler", "cpu", "args") + " -fsigned-zeros"
+    with dace.config.set_temporary("compiler", "cpu", "args", value=flags):
+        negative_zero_copied_out()(B=out)
     assert out[0] == 0.0 and np.signbit(out[0])
 
 

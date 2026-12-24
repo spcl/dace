@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Structural tests for domain-matched GPU device-map block-size selection.
 
 None of these need a GPU: they build SDFGs, run the selection pass, and inspect
@@ -182,10 +183,12 @@ def test_the_coalesced_axis_starts_at_half_a_warp(backend: str, lanes: int):
         assert domain_matched_block([N, N], min_lanes=64) == [64, 4, 1]
 
 
-# Reproducer: Canon fixes and performance work (canon-wip WIP 1-32) (eabfcf9196)
-def test_pick_block_size_4d_leaves_default():
-    m = make_device_map(["i", "j", "k", "l"], [(0, N - 1, 1)] * 4)
-    assert pick_gpu_block_size(m) is None
+# Reproducer (stencil_4d_vc, vector_stencil_4d_vc): >3-D GPU maps previously returned None and fell back to [128, 1, 1]
+@pytest.mark.parametrize("backend, expected", [("cuda", [16, 8, 4]), ("hip", [32, 4, 4])])
+def test_pick_block_size_4d_sizes_the_three_innermost_axes(backend: str, expected: list[int]):
+    with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
+        m = make_device_map(["i", "j", "k", "l"], [(0, N - 1, 1)] * 4)
+        assert pick_gpu_block_size(m) == expected
 
 
 # Reproducer: Canon fixes and performance work (canon-wip WIP 1-32) (eabfcf9196)
@@ -211,6 +214,7 @@ def test_every_block_stays_in_the_thread_band():
         (["i", "j"], [(0, 1023, 1), (0, 7, 1)]),
         (["i", "j"], [(0, 7, 1), (0, 1023, 1)]),
         (["i", "j", "k"], [(0, N - 1, 1), (0, 63, 1), (0, 1, 1)]),
+        (["i", "j", "k", "l"], [(0, N - 1, 1)] * 4),
     ):
         block = pick_gpu_block_size(make_device_map(params, ranges))
         assert 256 <= block[0] * block[1] * block[2] <= 512, block
@@ -401,7 +405,8 @@ if __name__ == "__main__":
     test_pick_block_size_3d_is_a_cube()
     test_the_coalesced_axis_starts_at_half_a_warp("cuda", 16)
     test_the_coalesced_axis_starts_at_half_a_warp("hip", 32)
-    test_pick_block_size_4d_leaves_default()
+    test_pick_block_size_4d_sizes_the_three_innermost_axes("cuda", [16, 8, 4])
+    test_pick_block_size_4d_sizes_the_three_innermost_axes("hip", [32, 4, 4])
     test_a_small_axis_hands_its_threads_to_the_unit_stride_axis()
     test_a_domain_smaller_than_the_block_keeps_only_the_threads_it_uses()
     test_every_block_stays_in_the_thread_band()

@@ -20,11 +20,11 @@ A write whose slot takes MORE THAN ONE index (``out[xi[j], yi[j]]``) is keyed ac
 all of its dimensions instead (see :func:`joint_scatter_writes_for_loop`): per-array
 guards would ask each index to be a permutation on its own, stronger than the loop
 needs. An indirect write carrying a WCR is skipped: an accumulation is correct under
-colliding indices, so demanding a permutation of it would abort on inputs the program
+colliding indices, so demanding a permutation of it would serialize inputs the map
 computes correctly.
 
-The ordering is intentional: guards are emitted *before* permissive lifts, so on
-collision the abort fires before any consumer reads the corrupted output.
+The ordering is intentional: guards are emitted *before* permissive lifts, so a
+collision runs the original loop instead of the map.
 """
 
 import ast
@@ -45,13 +45,17 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import (
+    BreakBlock,
     ConditionalBlock,
+    ContinueBlock,
     ControlFlowBlock,
     ControlFlowRegion,
     LoopRegion,
+    ReturnBlock,
     is_read,
     is_written,
 )
+from dace.sdfg.symbol_repo import interstate_bound_names
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
@@ -73,8 +77,12 @@ from dace.transformation.passes.scalar_fission import edge_subset
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
     build_guard_states,
+    guard_region,
+    guard_window,
+    index_definitions,
     insert_row_injective_guard,
     insert_scatter_guard,
+    split_definitions_from_readers,
     value_is_injective_affine,
 )
 from dace.transformation.passes.vectorization.utils.map_predicates import NO_VECTORIZE_MARKER
@@ -85,73 +93,24 @@ from dace.transformation.passes.vectorization.utils.map_predicates import NO_VEC
 class ScatterToGuardedMaps(ppl.Pass):
     """Detect scatter loops, insert per-array runtime guards, then permissively lift to maps.
 
-    Two collision policies are supported via :attr:`emit_unparallelized_else_branch`:
-
-    - ``True`` (default): the guard emits only the sort + duplicate-count steps (no trap)
-      and the scatter loop is wrapped in a ``ConditionalBlock`` keyed on the
-      duplicate-count symbol. The ``True`` branch keeps a deep copy of the
-      original sequential ``LoopRegion``; the ``False`` branch holds the
-      ``LoopToMap``-lifted parallel Map. The check tasklet routes at runtime,
-      so collisions degrade to sequential execution rather than aborting.
-    - ``False``: the guard's check tasklet calls ``std::abort()``
-      whenever a duplicate is detected; the parallelised Map runs unconditionally
-      afterwards. The contract is "permutation or abort" -- callers committed to
-      that contract get the simpler CFG.
+    The guard emits the sort and duplicate-count steps, and the scatter loop is wrapped in a ``ConditionalBlock`` keyed
+    on the duplicate-count symbol. The ``True`` branch keeps a deep copy of the original sequential ``LoopRegion``; the
+    ``False`` branch holds the parallel Map. A collision found at runtime runs the sequential branch.
 
     Idempotence: a guarded loop is a map in one arm and pinned in the other, so a second run finds no scatter
     loop to guard. A new loop that scatters through a window already checked reads the count of that check.
+
+    On the GPU, a loop whose check could only run inside a map stays sequential: in a kernel the check compares every
+    pair of indices on one thread.
     """
 
     CATEGORY: str = "Optimization Preparation"
 
-    emit_unparallelized_else_branch = properties.Property(
-        dtype=bool,
-        default=True,
-        desc="When True, emit a ``ConditionalBlock`` dispatching at runtime on "
-        "the duplicate-count symbol: the True branch runs a sequential clone "
-        "of the original scatter loop; the False branch runs the parallel "
-        "Map lift. The duplicate-trap is suppressed; collisions degrade to "
-        "sequential execution instead of ``std::abort()``.",
-    )
+    target = properties.Property(dtype=str, default="cpu", choices=["cpu", "gpu"], desc="The device the maps run on")
 
-    assume_no_conflicts = properties.Property(
-        dtype=bool,
-        default=False,
-        desc="When True, ASSUME every scatter ``idx`` array is a permutation "
-        "(no duplicate targets): skip the sort + duplicate-count guard entirely "
-        "and lift the scatter loop to an unconditional parallel Map. Unsound if "
-        "the assumption is violated at runtime (write races); the caller owns "
-        "that contract. Takes precedence over ``emit_unparallelized_else_branch``.",
-    )
-
-    check_key_rows = properties.Property(
-        dtype=bool,
-        default=True,
-        desc="When True, a joint write whose key has row axes (``A[k, idx[k, i]]`` under a parallel ``k``) is "
-        "checked row by row (on the device, one hash table keyed by row and value). When False its loop is left "
-        "sequential inside the parallel rows, with no check.",
-    )
-
-    version_updates = properties.Property(
-        dtype=bool,
-        default=True,
-        desc="When True, a top-level scatter UPDATE (``A[idx[i]] += v``) is versioned on the check too: distinct "
-        "slots take a plain map, a repeated one the reduction. When False it is left to the reduction passes "
-        "(the GPU form: atomics, no entry check).",
-    )
-
-    def __init__(
-        self,
-        emit_unparallelized_else_branch: bool = True,
-        assume_no_conflicts: bool = False,
-        check_key_rows: bool = True,
-        version_updates: bool = True,
-    ):
+    def __init__(self, target: str = "cpu"):
         super().__init__()
-        self.emit_unparallelized_else_branch = emit_unparallelized_else_branch
-        self.assume_no_conflicts = assume_no_conflicts
-        self.check_key_rows = check_key_rows
-        self.version_updates = version_updates
+        self.target = target
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -182,11 +141,11 @@ class ScatterToGuardedMaps(ppl.Pass):
                 loop
                 for loop in scatter_loops
                 if not writes_own_index(loop, _owning_sdfg(sdfg, loop))
-                and needs_contract(sdfg, loop, joint_writes, session, self.version_updates)
+                and needs_contract(sdfg, loop, joint_writes, session)
             ]
-        if not self.check_key_rows:
-            rowed = {id(loop) for loop, write in joint_writes if key_has_rows(sdfg, loop, write)}
-            scatter_loops = [loop for loop in scatter_loops if id(loop) not in rowed]
+        if self.target == "gpu":
+            keyed = {id(write[0]) for write in joint_writes}
+            scatter_loops = [loop for loop in scatter_loops if id(loop) in keyed or not checked_in_a_map(sdfg, loop)]
         kept = set(map(id, scatter_loops))
         sliced_guards = [g for g in sliced_guards if id(g[0]) in kept]
         joint_writes = [w for w in joint_writes if id(w[0]) in kept]
@@ -196,20 +155,6 @@ class ScatterToGuardedMaps(ppl.Pass):
             for name, (_targets, window) in _scatter_idx_targets_for_loop(loop, _owning_sdfg(sdfg, loop)).items()
             if window is None
         } & idx_arrays
-
-        if self.assume_no_conflicts:
-            # Caller asserts every idx array is a permutation: skip the sort +
-            # duplicate-count guard entirely and lift each scatter loop to an
-            # unconditional parallel Map (no ConditionalBlock, no trap).
-            for loop in scatter_loops:
-                parent = loop.parent_graph
-                if parent is None or loop not in parent.nodes():
-                    continue
-                targets = frozenset(scatter_targets(sdfg, loop, joint_writes))
-                parallelize_loop(sdfg, loop, proven=True, contract_arrays=targets, propagate=False)
-            if scatter_loops:
-                propagate_memlets_sdfg(sdfg)
-            return (len(idx_arrays) + len(sliced_guards) + len(joint_writes)) or None
 
         # A multi-dimensional indirect write is keyed across ALL of its dimensions and guarded on
         # that key, right before its own loop -- the key is recomputed whenever the loop is
@@ -225,7 +170,7 @@ class ScatterToGuardedMaps(ppl.Pass):
             # own sdfg does not have ("Data descriptor _scatter_joint_key_... not defined in SDFG"
             # -- npbench mandelbrot2 under the canonicalize+vectorize pipeline).
             plan = joint_guard_plan(sdfg, loop, write)
-            trap_sym = guard_joint_scatter_write(sdfg, loop, write, emit_trap=not self.emit_unparallelized_else_branch)
+            trap_sym = guard_joint_scatter_write(sdfg, loop, write)
             if trap_sym is not None:
                 joint_dup_syms.setdefault(id(loop), []).append(trap_sym)
                 guarded_joint_writes.setdefault(id(loop), []).append((loop, write))
@@ -236,42 +181,49 @@ class ScatterToGuardedMaps(ppl.Pass):
         # A whole copy of one row of a two-dimensional input nothing writes (qe_cegterg's ``gmap = nlk[k, :npw]``)
         # is injective when every row of that input is: checked once at the entry, O(rows * cols), not per copy.
         row_guarded: dict[tuple[int, str], str] = {}
-        if self.emit_unparallelized_else_branch:
-            for loop in scatter_loops:
-                if _owning_sdfg(sdfg, loop) is not sdfg:
-                    continue
-                for idx_name in sorted(_scatter_idx_arrays_for_loop(loop, sdfg) & idx_arrays):
-                    source = row_guard_source(sdfg, loop, idx_name)
-                    if source is not None:
-                        row_guarded[(id(loop), idx_name)] = insert_row_injective_guard(sdfg, source)
+        for loop in scatter_loops:
+            if _owning_sdfg(sdfg, loop) is not sdfg:
+                continue
+            for idx_name in sorted(_scatter_idx_arrays_for_loop(loop, sdfg) & idx_arrays):
+                source = row_guard_source(sdfg, loop, idx_name)
+                if source is not None:
+                    row_guarded[(id(loop), idx_name)] = insert_row_injective_guard(sdfg, source)
 
         # An index array rewritten inside a loop that also encloses its scatter is checked right
         # before that scatter, on the window it reads: a guard hoisted to the definition would run
-        # once, after the enclosing loop, on a stale array (nfa_frontier).
-        rebuilt_guards = []
-        hoisted_names = set()
+        # once, after the enclosing loop, on a stale array (nfa_frontier). With the scatter inside a
+        # map, the check runs once before the state holding the map (qe_cegterg's band map).
+        # A loop with an index array that is written on every path to no such place stays sequential.
+        placed: list[tuple[LoopRegion, str, IndexSite | None]] = []
         for loop in scatter_loops:
             owner_sdfg = _owning_sdfg(sdfg, loop)
-            for idx_name, (_targets, window) in _scatter_idx_targets_for_loop(loop, owner_sdfg, window_1d=True).items():
-                if idx_name not in idx_arrays or (id(loop), idx_name) in row_guarded:
-                    continue
-                if (
-                    idx_name not in sdfg.arrays
-                    or scratch_scatter(owner_sdfg, idx_name, _targets)
-                    or index_rebuilt_around(owner_sdfg, loop, idx_name)
-                ):
-                    rebuilt_guards.append((loop, idx_name, window))
-                else:
-                    hoisted_names.add(idx_name)
+            for idx_name, (targets, window) in _scatter_idx_targets_for_loop(loop, owner_sdfg, window_1d=True).items():
+                if idx_name in idx_arrays and (id(loop), idx_name) not in row_guarded:
+                    placed.append((loop, idx_name, index_site(sdfg, loop, idx_name, window, targets)))
+        for loop, idx_name, index_slice in sliced_guards:
+            placed.append((loop, idx_name, index_site(sdfg, loop, idx_name, index_slice)))
+        uncheckable = {id(loop) for loop, idx_name, site in placed if site is None}
+        scatter_loops = [loop for loop in scatter_loops if id(loop) not in uncheckable]
+        sites = {(id(loop), idx_name): site for loop, idx_name, site in placed if id(loop) not in uncheckable}
+        rebuilt_guards = [
+            (loop, idx_name, site)
+            for loop, idx_name, site in placed
+            if site is not None and site.anchor is not None and id(loop) not in uncheckable
+        ]
+        sliced = {(id(loop), idx_name) for loop, idx_name, index_slice in sliced_guards}
+        hoisted_names = {
+            idx_name
+            for (loop, idx_name), site in sites.items()
+            if site.anchor is None and (loop, idx_name) not in sliced
+        }
 
         # Track each idx_array's duplicate-count symbol so the else-branch
-        # dispatcher knows which symbol to gate on per scatter loop. None when
-        # the trap mode is on.
+        # dispatcher knows which symbol to gate on per scatter loop.
         dup_count_syms: dict = {}
-        # Index arrays that need no count: proven distinct at compile time, or checked by a trap
+        # Index arrays that need no count: proven distinct at compile time
         distinct: set[str] = set()
         for idx_name in sorted(hoisted_names):
-            trap_sym = insert_scatter_guard(sdfg, idx_name, emit_trap=not self.emit_unparallelized_else_branch)
+            trap_sym = insert_scatter_guard(sdfg, idx_name, emit_trap=False)
             if trap_sym is not None:
                 dup_count_syms[idx_name] = trap_sym
             else:
@@ -288,35 +240,38 @@ class ScatterToGuardedMaps(ppl.Pass):
         # map nest.
         sliced_dup_syms: dict = dict(row_guarded)
         for loop, idx_name, index_slice in sliced_guards:
-            owner_sdfg = _owning_sdfg(sdfg, loop)
-            host_region = _hoist_slice_region(sdfg, owner_sdfg, index_slice)
-            host_sdfg = host_region.sdfg
-            if idx_name not in host_sdfg.arrays:
-                host_region, host_sdfg = owner_sdfg, owner_sdfg
+            site = sites.get((id(loop), idx_name))
+            if site is None or site.anchor is not None:
+                continue
+            host_region = slice_region(sdfg, loop, idx_name, index_slice)
             trap_sym = insert_scatter_guard(
-                host_sdfg,
+                host_region.sdfg,
                 idx_name,
-                emit_trap=not self.emit_unparallelized_else_branch,
+                emit_trap=False,
                 index_slice=index_slice,
                 region=host_region,
             )
             if trap_sym is not None:
                 sliced_dup_syms[(id(loop), idx_name)] = trap_sym
-                # The dispatcher reading the count sits in owner_sdfg, below the hoisted guard.
-                pass_symbol_down_to(owner_sdfg, host_sdfg, trap_sym)
 
-        for loop, idx_name, window in rebuilt_guards:
-            owner_sdfg = _owning_sdfg(sdfg, loop)
-            guard = build_guard_states(
-                owner_sdfg,
-                idx_name,
-                emit_trap=not self.emit_unparallelized_else_branch,
-                index_slice=window,
-                region=loop.parent_graph,
-            )
-            splice_guard_before(loop.parent_graph, loop, *guard)
-            if self.emit_unparallelized_else_branch:
-                sliced_dup_syms[(id(loop), idx_name)] = guard[3]
+        counted: dict[tuple[int, str, str], str] = {}
+        for loop, idx_name, site in rebuilt_guards:
+            anchor = required(site.anchor)
+            key = (id(anchor), site.name, str(site.window))
+            if key not in counted:
+                region = anchor.parent_graph
+                split_definitions_from_readers(region, site.name, {anchor})
+                guard = build_guard_states(
+                    anchor.sdfg,
+                    site.name,
+                    emit_trap=False,
+                    index_slice=site.window,
+                    region=region,
+                    derive_domain=anchor is loop,
+                )
+                splice_guard_before(region, anchor, *guard)
+                counted[key] = guard[3]
+            sliced_dup_syms[(id(loop), idx_name)] = counted[key]
 
         for loop in scatter_loops:
             parent = loop.parent_graph
@@ -325,7 +280,7 @@ class ScatterToGuardedMaps(ppl.Pass):
             owner_sdfg = _owning_sdfg(sdfg, loop)
             targets = frozenset(scatter_targets(sdfg, loop, joint_writes))
 
-            if self.emit_unparallelized_else_branch and joint_dup_syms.get(id(loop)):
+            if joint_dup_syms.get(id(loop)):
                 # A joint key already answers for every dimension of this loop's writes, so its
                 # counts alone decide the branch -- the per-array symbols below are empty here.
                 cond = " + ".join(joint_dup_syms[id(loop)]) + " > 0"
@@ -337,29 +292,28 @@ class ScatterToGuardedMaps(ppl.Pass):
                 )
                 continue
 
-            if self.emit_unparallelized_else_branch:
-                # Find the dup-count symbol for any idx array this loop
-                # scatters into. Loops with multiple idx arrays would need ALL
-                # of them to be conflict-free for the parallel branch to be
-                # safe; we OR the counts together so any positive count routes
-                # to the sequential branch.
-                loop_idx = _scatter_idx_arrays_for_loop(loop, owner_sdfg)
-                loop_idx_syms = [
-                    dup_count_syms[i] for i in loop_idx if i in dup_count_syms and (id(loop), i) not in sliced_dup_syms
-                ]
-                # A hoisted guard binds its count in the root; a dispatcher in a nested owner reads it passed down
+            # Find the dup-count symbol for any idx array this loop
+            # scatters into. Loops with multiple idx arrays would need ALL
+            # of them to be conflict-free for the parallel branch to be
+            # safe; we OR the counts together so any positive count routes
+            # to the sequential branch.
+            loop_idx = _scatter_idx_arrays_for_loop(loop, owner_sdfg)
+            loop_idx_syms = [
+                dup_count_syms[i] for i in loop_idx if i in dup_count_syms and (id(loop), i) not in sliced_dup_syms
+            ]
+            loop_idx_syms += [sliced_dup_syms[(id(loop), i)] for i in loop_idx if (id(loop), i) in sliced_dup_syms]
+            if loop_idx_syms:
+                # Not before the loops above are lifted: a lift drops every mapping its nest does not read yet
                 for sym in loop_idx_syms:
-                    pass_symbol_down_to(owner_sdfg, sdfg, sym)
-                loop_idx_syms += [sliced_dup_syms[(id(loop), i)] for i in loop_idx if (id(loop), i) in sliced_dup_syms]
-                if loop_idx_syms:
-                    cond = " + ".join(loop_idx_syms) + " > 0"
-                    guarded = [i for i in loop_idx if i in dup_count_syms or (id(loop), i) in sliced_dup_syms]
-                    meaning = guard_meaning(loop_idx_syms, f"{' or '.join(guarded)} holds a value twice")
-                    premises = index_guard_premises(loop, owner_sdfg, dup_count_syms)
-                    _wrap_loop_in_dispatcher(parent, loop, cond, targets, meaning=meaning, premises=premises)
-                    continue
-                unchecked = [i for i in loop_idx if i not in distinct]
-                assert not unchecked, f"{loop.label} scatters through {unchecked}, which no guard checks"
+                    pass_symbol_down_to(owner_sdfg, sym)
+                cond = " + ".join(loop_idx_syms) + " > 0"
+                guarded = [i for i in loop_idx if i in dup_count_syms or (id(loop), i) in sliced_dup_syms]
+                meaning = guard_meaning(loop_idx_syms, f"{' or '.join(guarded)} holds a value twice")
+                premises = index_guard_premises(loop, owner_sdfg, dup_count_syms)
+                _wrap_loop_in_dispatcher(parent, loop, cond, targets, meaning=meaning, premises=premises)
+                continue
+            unchecked = [i for i in loop_idx if i not in distinct]
+            assert not unchecked, f"{loop.label} scatters through {unchecked}, which no guard checks"
 
             parallelize_loop(sdfg, loop, proven=True, contract_arrays=targets, propagate=False)
         # One propagation for the whole pass: every lift above skips its own (45 whole-SDFG runs on ls3df_scf).
@@ -373,13 +327,11 @@ def needs_contract(
     loop: LoopRegion,
     joint_writes: list,
     session: ProbeSession,
-    version_updates: bool = True,
 ) -> bool:
     """Whether ``loop`` is parallel exactly under the scatter contract: refused as it stands (a loop already
     parallel needs no runtime check), and lifted once only its scatter targets' conflicts are waived (any other
     carried dependence, such as a compaction counter, keeps it sequential). A refusal for another reason than a
-    scatter conflict ends the question, wherever the ``session`` got the verdict. Without
-    ``version_updates`` an update loop is left to the reduction passes."""
+    scatter conflict ends the question, wherever the ``session`` got the verdict."""
     owner = _owning_sdfg(root, loop)
     verdict = session.verdict(loop)
     if verdict.accepted or (verdict.refusal is not None and verdict.refusal.kind not in SCATTER_REFUSALS):
@@ -393,7 +345,7 @@ def needs_contract(
 
     # An update's unchecked form is already parallel (a reduction): its check pays only where it runs once, outside
     # every enclosing loop and map
-    if updates_only(loop, targets) and (not version_updates or get_parent_map_and_loop_scopes(root, loop, None)):
+    if updates_only(loop, targets) and get_parent_map_and_loop_scopes(root, loop, None):
         return False
     reads = own_slot_reads(loop, owner, targets, bindings)
     return not stores_may_meet(loop, targets, apart) and session.verdict(loop, frozenset(targets), reads).accepted
@@ -1285,12 +1237,6 @@ def project_independent_map_dims(
     return tuple(active_dims), kept_target_dims, tuple(row_dims)
 
 
-def key_has_rows(root: SDFG, loop: LoopRegion, write: JointScatterWrite) -> bool:
-    """Whether the guard of ``write`` would check its key row by row (see :func:`project_independent_map_dims`)."""
-    plan = joint_guard_plan(root, loop, write)
-    return plan is not None and bool(project_independent_map_dims(plan, loop, write)[2])
-
-
 def compact_projected_layout(
     desc: data.Array, kept_target_dims: tuple[int, ...]
 ) -> tuple[list[symbolic.SymbolicType], symbolic.SymbolicType]:
@@ -1424,7 +1370,7 @@ def joint_scatter_key(
     return key_name, (domain if write.mask_expr is None else symbolic.simplify(domain + entries)), rows
 
 
-def guard_joint_scatter_write(root: SDFG, loop: LoopRegion, write: JointScatterWrite, emit_trap: bool) -> str | None:
+def guard_joint_scatter_write(root: SDFG, loop: LoopRegion, write: JointScatterWrite) -> str | None:
     """Key ``write`` across all of its dimensions and splice a conflict check in before it runs.
 
     The guard sits between the key fill and the guarded block rather than at the earliest point the
@@ -1433,7 +1379,7 @@ def guard_joint_scatter_write(root: SDFG, loop: LoopRegion, write: JointScatterW
     stale key. How far out "before it runs" is comes from :func:`joint_guard_plan`.
 
     :param root: the top-level SDFG the loop is somewhere inside; the plan resolves the rest.
-    :returns: The duplicate-count symbol when ``emit_trap`` is False, else ``None``.
+    :returns: The duplicate-count symbol, or ``None`` when the write has no plan or no key.
     """
     plan = joint_guard_plan(root, loop, write)
     if plan is None:
@@ -1444,12 +1390,12 @@ def guard_joint_scatter_write(root: SDFG, loop: LoopRegion, write: JointScatterW
     key_name, bound, rows = built
     parent, anchor = plan.host_region, plan.anchor
     check_state, trap_state, count_name, trap_sym = build_guard_states(
-        plan.host_sdfg, key_name, emit_trap=emit_trap, region=parent, domain=bound, rows=rows
+        plan.host_sdfg, key_name, emit_trap=False, region=parent, domain=bound, rows=rows
     )
     # ``joint_scatter_key`` already put the fill immediately before ``anchor``, so the order is
-    # fill -> check -> [trap] -> anchor.
+    # fill -> check -> anchor.
     splice_guard_before(parent, anchor, check_state, trap_state, count_name, trap_sym)
-    return None if emit_trap else trap_sym
+    return trap_sym
 
 
 def splice_guard_before(
@@ -1474,32 +1420,191 @@ def splice_guard_before(
         parent.start_block = parent.node_id(check_state)
 
 
-def index_rebuilt_around(owner_sdfg: SDFG, loop: LoopRegion, idx_name: str) -> bool:
-    """Whether a loop enclosing ``loop`` or a block after it writes ``idx_name``: a hoisted guard would run too late."""
+class IndexSite(NamedTuple):
+    """Where the values of a scatter's index array are checked: right before ``anchor``, on ``window`` of the array
+    ``name`` of its SDFG (``None``: all of it). Without an ``anchor`` a guard hoisted to the definition is in time."""
+
+    anchor: ControlFlowBlock | None
+    name: str
+    window: ScatterIndexSlice | None
+
+
+def index_site(
+    root: SDFG, loop: LoopRegion, idx_name: str, window: ScatterIndexSlice | None, targets: Iterable[str] = ()
+) -> IndexSite | None:
+    """Where to check ``window`` of the index array ``idx_name`` of ``loop``'s SDFG. The array is followed outwards
+    through the connectors that pass it in, under the name it has in each SDFG, to the innermost one where it is
+    rebuilt around the scatter. Right before ``loop`` is always in time: the site of an array that no connector passes
+    in, that an enclosing SDFG names differently, or whose window there each map iteration has for itself, and of a
+    transient that scatters into one of ``targets`` that is a transient too (:func:`scratch_scatter`). ``None`` when
+    neither place has every element to compare written on every path to it (:func:`holds_index`)."""
+    here = IndexSite(loop, idx_name, window)
+    for site in (outermost_site(root, loop, here, targets), here):
+        if holds_index(root, loop, site):
+            return site
+    return None
+
+
+def holds_index(root: SDFG, loop: LoopRegion, site: IndexSite) -> bool:
+    """Whether every element the check at ``site`` compares is written on every path to it. A check anywhere else would
+    read what the heap held: wrong conflicts, or a tag buffer sized by a random value."""
+    if site.anchor is None:
+        desc = root.arrays[site.name]
+        sliced = site.window if len(desc.shape) > 1 else None
+        host = root if sliced is None else slice_region(root, loop, site.name, sliced)
+        return guard_region(host.sdfg, host, site.name, guard_window(host.sdfg.arrays[site.name], sliced)) is not None
+    if site.anchor is loop and site.window is not None and reads_every_iteration(loop, site.name):
+        return True  # the loop reads the same elements itself
+    anchor, name, window = site
+    while True:
+        sdfg = anchor.sdfg
+        definitions = index_definitions(sdfg, name)
+        if definitions is None:
+            return True
+        # The writes of a state that holds the scatter's map are split off in front of the check
+        split = isinstance(anchor, SDFGState)
+        written = definitions.through(anchor) if split else definitions.before(anchor)
+        if definitions.accesses.covered(list(written.values()), guard_window(sdfg.arrays[name], window)):
+            return True
+        # A connector may bring the elements in written
+        source = passed_array(sdfg, name) if sdfg is not root else None
+        if source is None:
+            return False
+        window = window_outside(sdfg, window)
+        if window is None and len(sdfg.arrays[name].shape) != 1:
+            return False
+        anchor, name = sdfg.parent, source
+
+
+def reads_every_iteration(loop: LoopRegion, name: str) -> bool:
+    """Whether every iteration of ``loop`` reads ``name``: outside every branch, and no jump leaves the body early."""
+    if any(isinstance(b, (BreakBlock, ContinueBlock, ReturnBlock)) for b in loop.all_control_flow_blocks()):
+        return False
+    if any(loop.out_degree(b) > 1 for b in loop.nodes()):
+        return False
+    if any(m.data == name for e in loop.edges() for m in e.data.get_read_memlets(loop.sdfg.arrays)):
+        return True
+    return any(
+        not e.data.is_empty() and not e.data.dynamic
+        for state in loop.nodes()
+        if isinstance(state, SDFGState)
+        for node in state.data_nodes()
+        if node.data == name
+        for e in state.out_edges(node)
+    )
+
+
+def outermost_site(root: SDFG, loop: LoopRegion, here: IndexSite, targets: Iterable[str]) -> IndexSite:
+    """The site :func:`index_site` finds outwards from ``here``, by where the array is rebuilt alone."""
+    idx_name, window = here.name, here.window
+    site, anchor, name = here, loop, idx_name
+    while not rebuilt_around(anchor, name):
+        inner = anchor.sdfg
+        if inner is root:
+            # A hoisted guard and its dispatchers know the array by one name
+            hoisted = name == idx_name and not scratch_scatter(loop.sdfg, idx_name, set(targets))
+            return IndexSite(None, name, here.window) if hoisted else here
+        source = passed_array(inner, name)
+        if source is None:
+            return here
+        anchor, name = inner.parent, source
+        window = window_outside(inner, window)
+        # Of a one-dimensional array all elements can be checked instead
+        all_of_it = window is None and len(anchor.sdfg.arrays[name].shape) == 1
+        site = IndexSite(anchor, name, window) if window is not None or all_of_it else here
+    return site
+
+
+def checked_in_a_map(root: SDFG, loop: LoopRegion) -> bool:
+    """Whether an index array of ``loop`` can only be checked inside a map around it (:func:`index_site`)."""
+    for name, (targets, window) in _scatter_idx_targets_for_loop(loop, loop.sdfg, window_1d=True).items():
+        one_dimensional = len(loop.sdfg.arrays[name].shape) == 1
+        site = index_site(root, loop, name, window, targets if one_dimensional else ())
+        if site is not None and site.anchor is not None and in_a_map(site.anchor.sdfg, root):
+            return True
+    return False
+
+
+def in_a_map(sdfg: SDFG, root: SDFG) -> bool:
+    """Whether a scope of a state between ``sdfg`` and ``root`` holds ``sdfg``."""
+    while sdfg is not root:
+        if sdfg.parent.entry_node(sdfg.parent_nsdfg_node) is not None:
+            return True
+        sdfg = sdfg.parent_sdfg
+    return False
+
+
+def rebuilt_around(anchor: ControlFlowBlock, idx_name: str) -> bool:
+    """Whether a loop enclosing ``anchor`` or a block after it writes ``idx_name``: a hoisted guard would run too late."""
     enclosing = set()
-    block, region = loop, loop.parent_graph
+    block, region = anchor, anchor.parent_graph
     while True:
         enclosing.update(b for b in region.bfs_nodes(block) if b is not block)
         if isinstance(region, SDFG):
             break
         enclosing.add(region)
         block, region = region, region.parent_graph
-    for state in owner_sdfg.states():
-        if not any(n.data == idx_name and state.in_degree(n) > 0 for n in state.data_nodes()):
+    for state in region.states():
+        if not any(n.data == idx_name and is_written(state, n) for n in state.data_nodes()):
             continue
-        region = state
-        while not isinstance(region, SDFG):
-            if region in enclosing:
+        held = state
+        while not isinstance(held, SDFG):
+            if held in enclosing:
                 return True
-            region = region.parent_graph
+            held = held.parent_graph
     return False
+
+
+def passed_array(inner: SDFG, name: str) -> str | None:
+    """The array of the enclosing SDFG that a connector passes into ``inner`` as ``name``. ``None`` for a transient, and
+    for an input that is not that array as a whole: a view, a value computed in the map, or a connector of another
+    shape or other strides."""
+    if inner.arrays[name].transient:
+        return None
+    state = inner.parent
+    edges = list(state.in_edges_by_connector(inner.parent_nsdfg_node, name))
+    if len(edges) != 1 or edges[0].data.is_empty():
+        return None
+    source = state.memlet_path(edges[0])[0].src
+    if not isinstance(source, nodes.AccessNode) or edges[0].data.data != source.data:
+        return None
+    desc = state.sdfg.arrays[source.data]
+    # An index inside names the same element outside only while both describe one container: its shape and strides
+    whole = inner.arrays[name].is_equivalent(desc, symbol_mapping=inner.parent_nsdfg_node.symbol_mapping)
+    return source.data if type(desc) is data.Array and whole else None
+
+
+def window_outside(inner: SDFG, window: ScatterIndexSlice | None) -> ScatterIndexSlice | None:
+    """``window`` in the symbols of the SDFG around ``inner``, whose connectors describe the whole container. ``None``
+    when a bound of it is computed inside ``inner`` or differs between the iterations of a map around it."""
+    scopes = map_scope_chain(inner.parent, inner.parent_nsdfg_node)
+    if window is None or scopes is None:
+        return None
+    moving = {param for entry in scopes for param in (*entry.map.params, *entry.in_connectors)}
+    assigned = interstate_bound_names(inner)
+    mapping = {str(k): symbolic.pystr_to_symbolic(v) for k, v in inner.parent_nsdfg_node.symbol_mapping.items()}
+
+    def outside(expression: str) -> str | None:
+        inside = symbolic.pystr_to_symbolic(expression)
+        names = symbolic.symlist(inside)
+        if any(name not in mapping or name in assigned for name in names):
+            return None
+        found = inside.subs({symbol: mapping[name] for name, symbol in names.items()}, simultaneous=True)
+        return None if moving & set(symbolic.symlist(found)) else str(found)
+
+    bounds = [outside(expression) for expression in (window.offset, window.extent, window.stride)]
+    fixed = {d: outside(expression) for d, expression in window.fixed.items()}
+    if None in bounds or None in fixed.values():
+        return None
+    offset, extent, stride = bounds
+    return ScatterIndexSlice(dim=window.dim, offset=offset, extent=extent, stride=stride, fixed=fixed)
 
 
 def writes_own_index(loop: LoopRegion, owner_sdfg: SDFG) -> bool:
     """Whether ``loop`` writes an index array it scatters through: no check ahead of it sees the values it reads."""
     indices = _scatter_idx_arrays_for_loop(loop, owner_sdfg)
     return any(
-        isinstance(node, nodes.AccessNode) and node.data in indices and parent.in_degree(node) > 0
+        isinstance(node, nodes.AccessNode) and node.data in indices and is_written(parent, node)
         for node, parent in loop.all_nodes_recursive()
     )
 
@@ -1578,22 +1683,30 @@ def _owning_sdfg(root: SDFG, loop: LoopRegion) -> SDFG:
     return root  # defensive fallback
 
 
-def pass_symbol_down_to(inner: SDFG, outer: SDFG, name: str) -> None:
-    """Forward the symbol ``name``, defined in ``outer``, unrenamed through every nested SDFG node
-    between ``outer`` and ``inner`` (an SDFG nested somewhere below ``outer``, or ``outer`` itself).
+def pass_symbol_down_to(inner: SDFG, name: str) -> None:
+    """Forward the symbol ``name`` unrenamed to ``inner`` from the innermost SDFG around it, or ``inner`` itself, whose
+    interstate edges bind it.
 
-    ``name`` is bound by an interstate edge in ``outer``; a nested SDFG only sees a symbol of an
-    enclosing SDFG through its ``symbol_mapping``, so each level on the way down declares it and
-    maps it to the same name one level up.
+    A nested SDFG only sees a symbol of an enclosing SDFG through its ``symbol_mapping``, so each level on the way down
+    declares it and maps it to the same name one level up.
     """
-    dtype = outer.symbols[name]
-    current = inner
-    while current is not outer:
-        nsdfg = current.parent_nsdfg_node
+    below: list[SDFG] = []
+    outer = inner
+    while not any(name in edge.data.assignments for edge in outer.all_interstate_edges()):
+        below.append(outer)
+        outer = required(outer.parent_sdfg)
+    for current in below:
         if name not in current.symbols:
-            current.add_symbol(name, dtype)
-        nsdfg.symbol_mapping[name] = symbolic.pystr_to_symbolic(name)
-        current = current.parent_sdfg
+            current.add_symbol(name, outer.symbols[name])
+        current.parent_nsdfg_node.symbol_mapping[name] = symbolic.pystr_to_symbolic(name)
+
+
+def slice_region(root: SDFG, loop: LoopRegion, idx_name: str, index_slice: ScatterIndexSlice) -> ControlFlowRegion:
+    """The region a hoisted guard of a window of ``idx_name`` goes into: the outermost one with its symbols, unless the
+    SDFG there does not have the array."""
+    owner = _owning_sdfg(root, loop)
+    region = _hoist_slice_region(root, owner, index_slice)
+    return region if idx_name in region.sdfg.arrays else owner
 
 
 def _hoist_slice_region(sdfg: SDFG, owner_sdfg: SDFG, index_slice: ScatterIndexSlice):
@@ -1866,9 +1979,7 @@ def joint_guard_premises(
                 symbolic.simplify(end_expr + 1 - symbolic.pystr_to_symbolic(str(desc.shape[0]))) != 0 for desc in descs
             ):
                 continue
-            fact = symbolic.Premise(
-                symbolic.PremiseKind.DISTINCT, group=symbolic.DistinctGroup.COLOR, segments=arrays[1]
-            )
+            fact = symbolic.Premise(symbolic.FactKind.DISTINCT, group=symbolic.DistinctGroup.COLOR, segments=arrays[1])
             if (arrays[0], fact) not in premises:
                 premises.append((arrays[0], fact))
     return premises
@@ -1883,7 +1994,7 @@ def index_guard_premises(loop: LoopRegion, owner: SDFG, dup_count_syms: dict) ->
         desc = owner.arrays.get(idx_name)
         if desc is None or len(desc.shape) != 1:
             continue
-        found.append((idx_name, symbolic.Premise(symbolic.PremiseKind.DISTINCT)))
+        found.append((idx_name, symbolic.Premise(symbolic.FactKind.DISTINCT)))
     return found
 
 

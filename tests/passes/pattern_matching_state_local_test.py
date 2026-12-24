@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``state_local`` matching applies what the plain matcher applies, in its order, without re-walking."""
 
 import copy
@@ -8,7 +9,11 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
+from dace.transformation.dataflow.map_collapse import MapCollapse
+from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
+from dace.transformation.interstate.multistate_inline import OuterNames
+from dace.transformation.passes.canonicalize.pipeline import LowerMaps, after_fusion_units
 from dace.transformation.passes.pattern_matching import PatternApplyOnceEverywhere
 
 N = dace.symbol("N")
@@ -119,3 +124,106 @@ def test_state_local_refuses_an_interstate_transformation():
         PatternApplyOnceEverywhere([ConditionFusion()], state_local=True).apply_pass(
             dace.SDFG("x_state_local_refuses_an_interstate_transformation"), {}
         )
+
+
+@dace.program
+def smooth(row: dace.float64[N], first: dace.int64):
+    for k in range(first, N - 1):
+        if row[k] > 0.0:
+            row[k] = row[k + 1] * 0.5
+        else:
+            row[k] = 1.0
+
+
+@dace.program
+def bodies_with_control_flow(c: dace.float64[N, N], b: dace.float64[N]):
+    for i in dace.map[0:N]:
+        smooth(c[i], i)
+    for i in dace.map[0:N]:
+        t = b[i]
+        for j in range(3):
+            t = t * 2.0 + j
+        b[i] = t
+    for i in dace.map[0:N]:
+        for j in dace.map[0:N]:
+            smooth(c[j], 1)
+
+
+NAME_FIELDS = ("labels", "assigned", "defined", "connectors", "scoped")
+
+
+@pytest.mark.parametrize("program", [branchy, bodies_with_control_flow], ids=lambda program: program.name)
+def test_the_lowering_sweep_keeps_the_names_a_fresh_walk_finds(program, monkeypatch):
+    """One walk per swept SDFG, however many maps it lowers, and the graph of a sweep that walks for every map."""
+    sdfg = program.to_sdfg(simplify=True)
+    reference = copy.deepcopy(sdfg)
+    lowering(True).apply_pass(reference, {})
+
+    built = []
+    build, apply = OuterNames.__init__, MapToForLoop.apply
+
+    def counted(self, owner):
+        built.append(owner)
+        build(self, owner)
+
+    def checked(self, graph, owner):
+        result = apply(self, graph, owner)
+        fresh = object.__new__(OuterNames)
+        build(fresh, owner)
+        for field in NAME_FIELDS:
+            assert getattr(self.names, field) == getattr(fresh, field), field
+        return result
+
+    monkeypatch.setattr(OuterNames, "__init__", counted)
+    monkeypatch.setattr(MapToForLoop, "apply", checked)
+    assert len(LowerMaps().apply_pass(sdfg, {})["MapToForLoop"]) > 2
+    sdfg.validate()
+    assert built == [sdfg]
+    assert layout(sdfg) == layout(reference)
+
+
+def test_a_change_while_the_names_are_counted_is_an_error():
+    sdfg = chain_with_refused_head(1)
+    names = OuterNames(sdfg)
+    state = sdfg.node(1)
+    state.label = "renamed"
+    with pytest.raises(RuntimeError, match="renamed"):
+        names.discard(state)
+
+
+def test_the_pipeline_collapses_nests_without_walking_the_program_again(monkeypatch):
+    """A nest that cannot collapse was probed again after every nest that did."""
+    sdfg = dace.SDFG("nests")
+    last = sdfg.add_state("start")
+    for name, inner in [("refused", "0:i + 1"), ("a", "0:N"), ("b", "0:N"), ("c", "0:N")]:
+        sdfg.add_array(name, [N, N], dace.float64)
+        last = sdfg.add_state_after(last, f"in_{name}")
+        last.add_mapped_tasklet(
+            name,
+            {"i": "0:N", "j": inner},
+            {},
+            "o = 1.0",
+            {"o": dace.Memlet(f"{name}[i, j]")},
+            external_edges=True,
+        )
+        # One schedule for both maps: nests of two schedules do not collapse
+        (entry,) = [node for node in last.nodes() if isinstance(node, nodes.MapEntry)]
+        MapExpansion.apply_to(sdfg, options={"inner_schedule": None}, map_entry=entry)
+    reference = copy.deepcopy(sdfg)
+    PatternApplyOnceEverywhere([MapCollapse()]).apply_pass(reference, {})
+    probes = []
+    original = MapCollapse.can_be_applied
+
+    def counted(self, *args, **kwargs):
+        probes.append(self.outer_map_entry.map.label)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(MapCollapse, "can_be_applied", counted)
+    (collapse,) = [
+        unit
+        for unit in after_fusion_units("cpu")
+        if isinstance(unit, PatternApplyOnceEverywhere) and isinstance(unit.transformations[0], MapCollapse)
+    ]
+    assert len(collapse.apply_pass(sdfg, {})["MapCollapse"]) == 3
+    assert len(probes) == len(set(probes)) == 4, probes
+    assert layout(sdfg) == layout(reference)

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LiftScans (COUNTER row): a loop-carried counter ``c = c + s(i)`` becomes an exclusive scan of its increments.
 
 The lifts run through the whole canonicalize pipeline and are checked against NumPy; each refusal applies the pass alone
@@ -19,6 +20,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import
     RANK_PREFIX,
     LiftScans,
 )
+from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import demote_symbol_to_scalar
 from dace.transformation.passes.canonicalize.pipeline import INGEST, NORMALIZE_STATEMENTS, canonicalize
 from tests.corpus import corpus_suite as suite
 from tests.corpus.gpu_offload_corpus_test import canon_gpu
@@ -355,7 +357,7 @@ def test_the_scanned_counter_states_the_segments_each_iteration_owns():
         found += [f for loop in loops_after for f in array_facts.facts_at(sd, loop, ranks) if f.element]
     assert found, "no segment fact on the counter's ranks"
     for fact in found:
-        assert fact.kind is dace.symbolic.PremiseKind.ORDER
+        assert fact.kind is dace.symbolic.FactKind.ORDER
         widths = [dace.symbolic.replace_symbols(fact.width, {fact.element: x}) for x in range(3)]
         assert widths == [3, 5, 7], widths
 
@@ -416,6 +418,8 @@ def pairs_in_numpy(nh: np.ndarray, tvanp: np.ndarray, rows: int, columns: int) -
 def test_a_counter_bumped_in_inner_loops_scans_the_sum_of_each_iterations_bumps():
     sdfg = canonical(pair_segments)
     assert scanned(sdfg) and not guarded(sdfg)
+    # Reproducer: a width left as a symbol in a map body hid that the segments of two iterations are apart
+    assert not [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     rng = np.random.default_rng(6)
     nsp, nh_max, p = 9, 4, 5
     nh, tvanp = rng.integers(0, nh_max + 1, nsp), rng.integers(0, 2, nsp)
@@ -563,6 +567,26 @@ def test_the_checked_species_segments_prove_the_atom_loop_conflict_free():
     assert all(proofs) and all(name.startswith(RANK_PREFIX) for proof in proofs for name, fact in proof)
 
 
+# Reproducer: QE qvan_init_nt and init_us_2_acc_na. Fortran's guard ``ityp(na) == nt`` is a scalar, which both the
+# increments loop and the segment loop fill: the segment loop saw it as shared and stayed in order, and the premise on
+# its segments named the scalar as a symbol
+def test_a_segment_counter_under_a_scalar_guard_lifts_and_states_its_segments_over_the_array():
+    sdfg = projector_segments_per_species.to_sdfg(simplify=True)
+    demote_symbol_to_scalar(sdfg, "ityp_index")
+    assert LiftScans(lift_compaction=False).apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert maps(sdfg) == 1
+    facts = [
+        fact
+        for scope in sdfg.premise_repo.scopes.values()
+        for name, found in scope.items()
+        if name.startswith(RANK_PREFIX)
+        for fact in found
+    ]
+    assert len(facts) == 1
+    assert {str(load.args[0]) for load in facts[0].width.atoms(dace.symbolic.Subscript)} == {"ityp", "nh"}
+
+
 @dace.program
 def projector_segments_through_scratch(
     ityp: dace.int64[NAT], nh: dace.int64[NSP], sk: dace.float64[NAT, P], vkb: dace.float64[NAT * NH, P]
@@ -638,3 +662,4 @@ if __name__ == "__main__":
     for seed in (1, 2):
         test_a_segment_counter_through_a_shared_scratch_runs_the_atom_loop_in_parallel(seed)
     test_the_checked_species_segments_prove_the_atom_loop_conflict_free()
+    test_a_segment_counter_under_a_scalar_guard_lifts_and_states_its_segments_over_the_array()

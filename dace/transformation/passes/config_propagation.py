@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Specialize an SDFG for every combination of finite configuration domains and dispatch to the variants.
 
 A configuration variable (a namelist flag, a mode switch) takes few values in a deployment. Baking each
@@ -132,11 +133,6 @@ class ConfigPropagation(ppl.Pass):
         names = list(self.domains)
         return [dict(zip(names, combo)) for combo in itertools.product(*(self.domains[n] for n in names))]
 
-    def check_variants(self, sdfg: SDFG) -> None:
-        """Raise the ``ValueError`` :meth:`apply_pass` would raise for ``sdfg``, before it builds or writes anything."""
-        for values in self.variant_values():
-            check_specializable(sdfg, values)
-
     def build_variant(self, sdfg: SDFG, values: dict[str, Value]) -> SDFG:
         variant = copy.deepcopy(sdfg)
         # Singletons too: two runs into one directory must not overwrite each other's variants
@@ -179,14 +175,16 @@ class ConfigPropagation(ppl.Pass):
         # with what the program assumes of them, which the variants rely on
         assumed = sdfg.symbol_repo.params
         for name in sorted(str(s) for s in sdfg.free_symbols):
-            root.add_symbol(name, sdfg.symbols[name], predicates=assumed.predicates.get(name, frozenset()))
+            scale = symbolic.Scale.SMALL if name in sdfg.symbol_repo.small else symbolic.Scale.DEFAULT
+            root.add_symbol(name, sdfg.symbols[name], predicates=assumed.predicates.get(name, frozenset()), scale=scale)
         for relation in assumed.relations:
             if symbolic.relation_names(relation) <= root.symbols.keys():
-                root.add_symbol_relation(relation)
+                root.symbol_repo.add_relation(relation, source=assumed.source(relation))
         for name, desc in sdfg.arrays.items():
             if not desc.transient:
                 root.add_datadesc(name, copy.deepcopy(desc))
-                root.set_data_assumptions(name, sdfg.data_assumptions(name))
+                # The stored facts with their source, not premises stated anew
+                root.premise_repo.set(name, sdfg.premises(name))
         os.makedirs(self.output_dir, exist_ok=True)
         cond = ConditionalBlock("config_dispatch")
         root.add_node(cond, is_start_block=True)

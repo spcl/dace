@@ -1099,7 +1099,7 @@ class ScalarToSymbolPromotion(passes.Pass):
         for scalar in [name for name in sdfg.arrays if name in to_promote]:
             desc = sdfg.arrays[scalar]
             # A scalar argument its caller declared nonnegative carries that fact on as a symbol
-            declared = sdfg.parent_sdfg is None and any(fact.is_nonnegative() for fact in sdfg.data_assumptions(scalar))
+            declared = sdfg.parent_sdfg is None and any(fact.is_nonnegative() for fact in sdfg.premises(scalar))
             sdfg.remove_data(scalar, validate=False)
             # If the scalar is already a symbol (e.g., as part of an array size),
             # do not re-add the symbol
@@ -1108,7 +1108,7 @@ class ScalarToSymbolPromotion(passes.Pass):
                 if desc.transient:
                     new_local_symbols.add(scalar)
                 if declared:
-                    sdfg.set_symbol_assumptions(scalar, frozenset({symbolic.Predicate.NONNEGATIVE}))
+                    sdfg.set_symbol_predicates(scalar, frozenset({symbolic.Predicate.NONNEGATIVE}))
 
         # Step 6: Inter-state edge cleanup
         cleanup_re = {s: re.compile(rf"\b{re.escape(s)}\[.*?\]") for s in to_promote}

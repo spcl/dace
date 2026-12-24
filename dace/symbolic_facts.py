@@ -9,7 +9,7 @@ import enum
 import functools
 from collections.abc import Callable, Iterable
 from collections.abc import Set as AbstractSet
-from typing import Generic, NamedTuple, TypeVar, cast
+from typing import NamedTuple, cast
 
 import sympy
 from ordered_set import OrderedSet
@@ -60,7 +60,7 @@ class Relation(NamedTuple):
         )
 
 
-class PremiseKind(enum.Enum):
+class FactKind(enum.Enum):
     """The form of a fact about the entries of a container ``A``."""
 
     #: Every entry lies in ``[lo, hi]``; a side that is None is open, and ``strict`` makes ``lo`` exclusive. ``lo = 0``
@@ -115,24 +115,39 @@ class DistinctGroup(enum.Enum):
     #: the pairs ``(A[x], segments[x])`` are distinct (a COO list after ``sum_duplicates``, a mesh edge list): a store
     #: into ``C[A[x], B[x]]`` meets no other iteration's.
     COLOR = enum.auto()
+    #: The entries at the positions ``lo <= x <= hi`` (what a parallel map that covers part of the container declares).
+    SPAN = enum.auto()
 
 
 #: The fields a premise of each kind, or of each distinct group, cannot do without; the others default to the whole
 #: container or are unused.
-REQUIRED_FIELDS: dict[PremiseKind | DistinctGroup, tuple[str, ...]] = {
+REQUIRED_FIELDS: dict[FactKind | DistinctGroup, tuple[str, ...]] = {
     DistinctGroup.SEGMENT: ("segments",),
     DistinctGroup.COLOR: ("segments",),
-    PremiseKind.LEVEL_SCHEDULE: ("segments",),
-    PremiseKind.HERMITIAN: ("partners", "grid"),
+    DistinctGroup.SPAN: ("lo", "hi"),
+    FactKind.LEVEL_SCHEDULE: ("segments",),
+    FactKind.HERMITIAN: ("partners", "grid"),
 }
 
 
 class PremiseSource(enum.Enum):
     """Who establishes a premise; ordered from strongest to weakest."""
 
+    #: The caller.
     DECLARED = 1
-    INFERRED = 2
-    CHECKED = 3
+    #: The descriptor's dtype: no rewrite of the program can break it.
+    DTYPE = 2
+    #: The program alone, as long as the accesses it is proven from stay.
+    INFERRED = 3
+    #: The program together with a declared premise.
+    DERIVED = 4
+    #: A run-time check, in the branch it guards.
+    CHECKED = 5
+
+    @property
+    def by_program(self) -> bool:
+        """Whether the program establishes the premise at every point its proof covers, not only on entry."""
+        return self in (PremiseSource.DTYPE, PremiseSource.INFERRED, PremiseSource.DERIVED)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -141,7 +156,7 @@ class Premise:
     and ``partners`` name containers. An ``ORDER`` premise without ``width`` has width 0, a ``DISTINCT`` premise
     without ``group`` the group ``ALL``."""
 
-    kind: PremiseKind
+    kind: FactKind
     lo: sympy.Expr | None = None
     hi: sympy.Expr | None = None
     sentinel: int | None = None
@@ -154,12 +169,13 @@ class Premise:
     #: The symbol ``width`` names for the segment's own index: ``A[x] + width(x) <= A[y]``; ``None`` for a fixed width.
     element: str | None = None
     source: PremiseSource = dataclasses.field(default=PremiseSource.DECLARED, compare=False)
+    #: How it was established, for display only.
     origin: str = dataclasses.field(default="", compare=False)
 
     def __post_init__(self) -> None:
-        if self.kind is PremiseKind.ORDER and self.width is None:
+        if self.kind is FactKind.ORDER and self.width is None:
             object.__setattr__(self, "width", sympy.Integer(0))
-        if self.kind is PremiseKind.DISTINCT and self.group is None:
+        if self.kind is FactKind.DISTINCT and self.group is None:
             object.__setattr__(self, "group", DistinctGroup.ALL)
 
     def replaced(self, mapping, renames: dict[str, str] | None = None) -> "Premise":
@@ -196,7 +212,7 @@ class Premise:
             "partners": self.partners,
             "grid": self.grid,
         }
-        form = self.group if self.kind is PremiseKind.DISTINCT else self.kind
+        form = self.group if self.kind is FactKind.DISTINCT else self.kind
         return [name for name in REQUIRED_FIELDS.get(form, ()) if values[name] is None]
 
     def containers(self) -> list[str]:
@@ -205,36 +221,36 @@ class Premise:
 
     def is_distinct(self, group: DistinctGroup) -> bool:
         """Whether this is a ``DISTINCT`` premise of ``group``."""
-        return self.kind is PremiseKind.DISTINCT and self.group is group
+        return self.kind is FactKind.DISTINCT and self.group is group
 
     def is_nonnegative(self) -> bool:
         """Whether this says every entry is ``>= 0``: a ``BOUND`` from a nonnegative number."""
-        return self.kind is PremiseKind.BOUND and self.lo is not None and self.lo.is_number and self.lo >= 0
+        return self.kind is FactKind.BOUND and self.lo is not None and self.lo.is_number and self.lo >= 0
 
     def any_rank(self) -> bool:
         """Whether the fact is stated for a container of any rank, not only a one-dimensional one."""
-        if self.kind is PremiseKind.DISTINCT:
+        if self.kind is FactKind.DISTINCT:
             return self.group in (DistinctGroup.ROW, DistinctGroup.COLUMN)
         return self.kind in (
-            PremiseKind.BOUND,
-            PremiseKind.SYMMETRIC_ADJACENCY,
-            PremiseKind.HERMITIAN,
-            PremiseKind.ZERO_TAIL,
+            FactKind.BOUND,
+            FactKind.SYMMETRIC_ADJACENCY,
+            FactKind.HERMITIAN,
+            FactKind.ZERO_TAIL,
         )
 
     def text(self, array: str) -> str:
-        if self.kind is PremiseKind.BOUND:
+        if self.kind is FactKind.BOUND:
             if self.lo == 0 and self.hi is None:
                 return f"{array} positive" if self.strict else f"{array} nonnegative"
             opening = "(" if self.strict or self.lo is None else "["
             closing = ")" if self.hi is None else "]"
             return f"{array} in {opening}{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}{closing}"
-        if self.kind is PremiseKind.ORDER:
+        if self.kind is FactKind.ORDER:
             if self.width == 0:
                 return f"{array} nondecreasing on [{self.lo}, {self.hi}]"
             at = "" if self.element is None else f" (segment {self.element})"
             return f"{array} starts ascending disjoint segments of width {self.width}{at} on [{self.lo}, {self.hi}]"
-        if self.kind is PremiseKind.DISTINCT:
+        if self.kind is FactKind.DISTINCT:
             if self.group is DistinctGroup.ROW:
                 return f"{array} injective within each row"
             if self.group is DistinctGroup.COLUMN:
@@ -243,31 +259,33 @@ class Premise:
                 return f"{array} injective within each segment of {self.segments}"
             if self.group is DistinctGroup.COLOR:
                 return f"{array} injective within each color of {self.segments}"
+            if self.group is DistinctGroup.SPAN:
+                return f"{array} injective on [{self.lo}, {self.hi}]"
             values = f" with values in [{self.lo}, {self.hi}]" if self.lo is not None else ""
             off = f" apart from {self.sentinel}" if self.sentinel is not None else ""
             return f"{array} injective{off}{values}"
-        if self.kind is PremiseKind.LEVEL_SCHEDULE:
+        if self.kind is FactKind.LEVEL_SCHEDULE:
             return f"{array} level-scheduled with {self.segments}"
-        if self.kind is PremiseKind.SYMMETRIC_ADJACENCY:
+        if self.kind is FactKind.SYMMETRIC_ADJACENCY:
             blocks = f" with blocks {self.segments}" if self.segments is not None else ""
             return f"{array} a symmetric adjacency{blocks}"
-        if self.kind is PremiseKind.HERMITIAN and self.partners is not None:
+        if self.kind is FactKind.HERMITIAN and self.partners is not None:
             plus, minus = self.partners
             return f"{array} conjugate-symmetric through {plus} (G) and {minus} (-G) on the grid {self.grid}"
-        if self.kind is PremiseKind.SYMMETRIC_LAST_TWO_AXES:
+        if self.kind is FactKind.SYMMETRIC_LAST_TWO_AXES:
             return f"{array} symmetric in its last two axes"
         return f"{array} zero from its first zero on, on [{self.lo}, {self.hi}] of its last axis"
 
 
 def permutation(lo: sympy.Expr, hi: sympy.Expr) -> Premise:
     """``permutation(lo..hi)``: every value in ``[lo, hi]`` once (over an array of extent ``hi - lo + 1``)."""
-    return Premise(PremiseKind.DISTINCT, sympy.sympify(lo), sympy.sympify(hi))
+    return Premise(FactKind.DISTINCT, sympy.sympify(lo), sympy.sympify(hi))
 
 
 def disjoint_segments(lo: sympy.Expr, hi: sympy.Expr, width: sympy.Expr, element: str | None = None) -> Premise:
     """``A[x] + width <= A[y]`` for ``lo <= x < y <= hi``: the segments ``[A[x], A[x] + width)`` ascend disjoint. A
     width that names ``element`` is the width of segment ``x`` at ``element = x``."""
-    return Premise(PremiseKind.ORDER, sympy.sympify(lo), sympy.sympify(hi), width=sympy.sympify(width), element=element)
+    return Premise(FactKind.ORDER, sympy.sympify(lo), sympy.sympify(hi), width=sympy.sympify(width), element=element)
 
 
 class Truth(enum.Enum):
@@ -276,7 +294,7 @@ class Truth(enum.Enum):
     UNKNOWN = enum.auto()
 
 
-class InconsistentAssumptionsError(ValueError):
+class InconsistentPremisesError(ValueError):
     """Raised when registered facts contradict each other."""
 
     def __init__(self, subject: str, facts: list[str]) -> None:
@@ -312,6 +330,21 @@ def comparison_relation(condition: sympy.Basic) -> Relation | None:
         kind = RelationKind.EQ if isinstance(condition, sympy.Equality) else RelationKind.NE
         return Relation(kind, condition.lhs, condition.rhs)
     return None
+
+
+def as_relation(fact: Relation | sympy.Basic | str) -> Relation:
+    """The relation a fact states: a ``Relation``, a comparison such as ``A > B``, or its text (``"A == B"``).
+
+    :raise ValueError: If the fact is no comparison, or one whose truth no symbol decides. ``A == B`` in Python compares
+                       the two objects, so an equality is written as text or as ``sympy.Eq(A, B)``.
+    """
+    if isinstance(fact, Relation):
+        return fact
+    condition = symbolic.pystr_to_symbolic(fact) if isinstance(fact, str) else fact
+    relation = comparison_relation(condition)
+    if relation is None:
+        raise ValueError(f'"{fact}" is not a comparison of symbolic expressions, such as A > B, A > 2 or "A == B"')
+    return relation
 
 
 @functools.lru_cache(maxsize=1 << 16, typed=True)
@@ -366,7 +399,7 @@ class Facts:
         check: bool = True,
         fallback: Iterable[Relation] | None = None,
     ) -> None:
-        """:param check: Solve the relations now, raising ``InconsistentAssumptionsError`` if they contradict; without,
+        """:param check: Solve the relations now, raising ``InconsistentPremisesError`` if they contradict; without,
         they are solved by the first proof that needs them.
         :param fallback: The relations solved instead when ``relations`` contradict (``check`` off only): a subset that
             is sound to know where they do."""
@@ -392,7 +425,7 @@ class Facts:
             try:
                 self.solution = solve(self.relations, self.integers)
                 self.fallback = None
-            except InconsistentAssumptionsError:
+            except InconsistentPremisesError:
                 if self.fallback is None:
                     raise
                 # ``relations`` stay the key: equal facts share their proofs either way
@@ -505,26 +538,148 @@ class Facts:
         return assumed
 
 
-Result = TypeVar("Result")
+@functools.lru_cache(maxsize=1 << 14, typed=True)
+def expression_shape(expr: sympy.Basic) -> tuple[tuple[object, ...], tuple[sympy.Symbol, ...]] | None:
+    """``expr`` in preorder without the names of its symbols, and those symbols in that order. None when a symbol is
+    not known by its name (a ``Dummy``, an undefined value)."""
+    tokens: list[object] = []
+    symbols: list[sympy.Symbol] = []
+    pending: list[object] = [expr]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, sympy.Symbol):
+            if type(node) not in (sympy.Symbol, symbolic.symbol):
+                return None
+            symbols.append(node)
+            tokens.append((type(node), frozenset(node.assumptions0.items())))
+        elif isinstance(node, sympy.Basic) and node.args:
+            tokens.append((node.func, len(node.args)))
+            pending.extend(reversed(node.args))
+        else:
+            tokens.append((type(node), node))
+    return tuple(tokens), tuple(symbols)
 
 
-class cached_proof(Generic[Result]):
-    """``lru_cache`` for ``function(expr, facts)`` that keeps what the proofs assumed with the result, and records it
-    into ``facts.assumed`` on every call, a cache hit included."""
+@functools.lru_cache(maxsize=1 << 14)
+def generator_order(names: tuple[str, ...]) -> tuple[int, ...]:
+    """The places in ``names`` in the order SymPy gives the generators of a polynomial over them (``i`` before ``N``):
+    the form ``sympy.simplify`` picks follows it."""
+    if len(names) < 2:
+        return tuple(range(len(names)))
+    generators = sympy.Poly(sympy.Add(*map(sympy.Symbol, names))).gens
+    return tuple(names.index(str(generator)) for generator in generators)
 
-    def __init__(self, function: Callable[[sympy.Expr, Facts], Result]) -> None:
+
+class Question:
+    """A question to the prover: an expression, or None for the solution of the relations alone, under facts. Questions
+    that differ only in the names of their symbols are equal (the bounds of two loops of one range), so a cache keyed
+    by them answers all by the first one asked. The prover reads of a name its place in the order of the names, whether
+    it is a renamed outer symbol (its ``:``) and, in ``sympy.simplify``, its place among generators; the key has
+    all three."""
+
+    __slots__ = ("expr", "facts", "names", "symbols", "key")
+
+    expr: sympy.Expr | None
+    facts: Facts
+    names: tuple[str, ...]
+    symbols: dict[str, sympy.Symbol]
+    key: tuple[object, ...]
+
+    def __init__(self, expr: sympy.Expr | None, facts: Facts) -> None:
+        self.expr, self.facts = expr, facts
+        self.names, self.symbols = (), {}
+        self.key = (type(expr), expr, facts)
+        asked = [] if expr is None else [sympy.sympify(expr)]
+        sides = [sympy.sympify(side) for relation in facts.relations for side in (relation.lhs, relation.rhs)]
+        shapes = [expression_shape(side) for side in (*asked, *sides)]
+        if None in shapes:
+            return
+        occurring = [symbol for shape in shapes if shape is not None for symbol in shape[1]]
+        self.names = tuple(sorted({symbol.name for symbol in occurring}))
+        # Those of ``expr`` first: an answer is written in them
+        for symbol in occurring:
+            self.symbols.setdefault(symbol.name, symbol)
+        places = {name: place for place, name in enumerate(self.names)}
+        self.key = (
+            type(expr),
+            tuple(shape[0] for shape in shapes if shape is not None),
+            tuple(places[symbol.name] for symbol in occurring),
+            tuple(":" in name for name in self.names),
+            () if expr is None else generator_order(self.names),
+            tuple(relation.kind for relation in facts.relations),
+            *(
+                frozenset(places.get(name, name) for name in names)
+                for names in (facts.integers, facts.small, facts.parameters)
+            ),
+            facts.assumed is not None,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Question) and self.key == other.key
+
+    def __hash__(self) -> int:
+        return hash(self.key)
+
+    def restated(self, answer: sympy.Expr, asker: "Question") -> sympy.Expr:
+        """``answer``, given to ``asker``, an equal question, in the names of this one."""
+        named = dict(zip(asker.names, self.names))
+        return answer.xreplace(
+            {
+                free: self.renamed(free, named[free.name])
+                # The container of ``a[i]`` is no free symbol, but part of the question
+                for free in answer.atoms(sympy.Symbol)
+                if type(free) in (sympy.Symbol, symbolic.symbol) and free.name in named
+            }
+        )
+
+    def renamed(self, free: sympy.Symbol, name: str) -> sympy.Symbol:
+        """``free`` as ``name``: the symbol this question has of that name, if it is one of the same kind."""
+        own = self.symbols[name]
+        found = symbolic.symbol(name) if type(free) is symbolic.symbol else sympy.Symbol(name, **free.assumptions0)
+        return own if type(own) is type(found) and own == found else found
+
+
+class cached_proof:
+    """``lru_cache`` for ``function(expr, facts)``, an expression, that keeps what the proofs assumed with the result, and
+    records it into ``facts.assumed`` on every call, a cache hit included. A question that differs from an answered one
+    in the names of its symbols only (:class:`Question`) takes that answer."""
+
+    def __init__(self, function: Callable[[sympy.Expr, Facts], sympy.Expr]) -> None:
         functools.update_wrapper(self, function)
 
-        @functools.lru_cache(maxsize=2048, typed=True)
-        def cached(expr: sympy.Expr, facts: Facts) -> tuple[Result, tuple[Relation, ...]]:
+        def prove_now(expr: sympy.Expr, facts: Facts) -> tuple[sympy.Expr, tuple[Relation, ...]]:
             assumed: OrderedSet[Relation] | None = None if facts.assumed is None else OrderedSet()
             return function(expr, facts.recording(assumed)), tuple(assumed or ())
 
+        @functools.lru_cache(maxsize=2048)
+        def proved(question: Question) -> tuple[Question, sympy.Expr, tuple[Relation, ...]]:
+            return question, *prove_now(question.expr, question.facts)
+
+        @functools.lru_cache(maxsize=2048, typed=True)
+        def cached(expr: sympy.Expr, facts: Facts) -> tuple[sympy.Expr, tuple[Relation, ...]]:
+            question = Question(expr, facts)
+            asker, result, assumed = proved(question)
+            if asker.names == question.names:
+                return result, assumed
+            restated = question.restated(result, asker)
+            before, after = expression_shape(result), expression_shape(restated)
+            # An unevaluated answer (a ``Max`` left as built) may evaluate when it is rebuilt
+            if before is None or after is None or before[0] != after[0]:
+                return prove_now(expr, facts)
+            return restated, tuple(
+                Relation(kind, *(question.restated(sympy.sympify(side), asker) for side in sides))
+                for kind, *sides in assumed
+            )
+
+        def cache_clear() -> None:
+            cached.cache_clear()
+            proved.cache_clear()
+
         self.cached = cached
         self.cache_info = cached.cache_info
-        self.cache_clear = cached.cache_clear
+        self.cache_clear = cache_clear
 
-    def __call__(self, expr: sympy.Expr, facts: Facts) -> Result:
+    def __call__(self, expr: sympy.Expr, facts: Facts) -> sympy.Expr:
         # Only the relations connected to the symbols of ``expr`` decide it, so facts that differ elsewhere (the
         # iterators of other loops) share the cached result
         names = {str(free) for free in sympy.sympify(expr).free_symbols}
@@ -626,28 +781,48 @@ def consistent(relations: tuple[Relation, ...], integers: frozenset[str]) -> boo
         for names, members in groups:
             # In the order of ``relations``, as the whole would solve them
             solve(tuple(relations[index] for index in sorted(members)), integers & names)
-    except InconsistentAssumptionsError:
+    except InconsistentPremisesError:
         return False
     return True
 
 
-@functools.lru_cache(maxsize=1 << 14)
-def solve(
-    relations: tuple[Relation, ...], integers: frozenset[str]
-) -> tuple[
+Solution = tuple[
     dict[sympy.Symbol, sympy.Expr], dict[sympy.Dummy, sympy.Expr], tuple[sympy.Expr, ...], tuple[sympy.Expr, ...]
-]:
+]
+
+
+@functools.lru_cache(maxsize=1 << 14)
+def solve(relations: tuple[Relation, ...], integers: frozenset[str]) -> Solution:
     """What ``Facts`` solves its relations into, shared by equal facts and never modified: the substitution, slacks and
-    residuals ``eliminate`` gives, and the ``!=`` facts reduced through the substitution."""
+    residuals ``eliminate`` gives, and the ``!=`` facts reduced through the substitution. Relations that differ from
+    solved ones in the names of their symbols only (:class:`Question`) take their solution."""
+    facts = Facts((), integers, check=False)
+    facts.relations = relations  # In the order given, which decides what is solved for what
+    question = Question(None, facts)
+    asker, solution = solve_question(question)
+    if asker.names == question.names:
+        return solution
+    substitution, slacks, residuals, nonzero = solution
+    return (
+        {question.restated(target, asker): question.restated(value, asker) for target, value in substitution.items()},
+        {slack: question.restated(value, asker) for slack, value in slacks.items()},
+        tuple(question.restated(residual, asker) for residual in residuals),
+        tuple(question.restated(difference, asker) for difference in nonzero),
+    )
+
+
+@functools.lru_cache(maxsize=1 << 14)
+def solve_question(question: Question) -> tuple[Question, Solution]:
+    relations, integers = question.facts.relations, question.facts.integers
     substitution, slacks, residuals = eliminate(relations, integers)
     nonzero = tuple(
         reduced(relation, integers, substitution) for relation in relations if relation.kind is RelationKind.NE
     )
     if any(difference.is_zero for difference in nonzero):
-        raise InconsistentAssumptionsError(
+        raise InconsistentPremisesError(
             "relations", [f"{lhs} != {rhs}" for kind, lhs, rhs in relations if kind is RelationKind.NE]
         )
-    return substitution, slacks, residuals, nonzero
+    return question, (substitution, slacks, residuals, nonzero)
 
 
 def eliminate(
@@ -677,7 +852,7 @@ def eliminate(
             divisor, multiple = (rewritten(side, integers, substitution) for side in (relation.lhs, relation.rhs))
             if divisor.is_number and multiple.is_number:
                 if not (multiple.is_zero if divisor.is_zero else (multiple / divisor).is_integer):
-                    raise InconsistentAssumptionsError("relations", [f"{relation.lhs} DIVIDES {relation.rhs}"])
+                    raise InconsistentPremisesError("relations", [f"{relation.lhs} DIVIDES {relation.rhs}"])
                 continue
             quotient = sympy.Dummy("quotient", integer=True)
             difference = sympy.expand(multiple - divisor * quotient)
@@ -691,7 +866,7 @@ def eliminate(
             difference -= 1
             original -= 1
         if difference.is_negative or (kind is RelationKind.EQ and difference.is_nonzero):
-            raise InconsistentAssumptionsError("relations", [f"{relation.lhs} {relation.kind.name} {relation.rhs}"])
+            raise InconsistentPremisesError("relations", [f"{relation.lhs} {relation.kind.name} {relation.rhs}"])
         # A relation over slacks only constrains earlier relations; solving it for a slack keeps it, and forgetting
         # that slack's own bound only proves less
         linear = linear_symbols(difference) or linear_slacks(difference)
@@ -932,7 +1107,7 @@ def by_cases(expr: sympy.Expr, kind: RelationKind, extremum: sympy.Expr, facts: 
         ]
         try:
             case_facts = facts.with_relations(case)
-        except InconsistentAssumptionsError:
+        except InconsistentPremisesError:
             continue  # The argument is never the extremum
         truths.add(ask(Relation(kind, sympy.Integer(0), cast(sympy.Expr, expr.xreplace({extremum: arg}))), case_facts))
         # An unknown case, or two cases that disagree, decide the answer: the remaining cases cannot change it

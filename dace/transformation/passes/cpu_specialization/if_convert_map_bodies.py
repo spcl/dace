@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """If-convert the per-element ``if``/``else`` in a parallel CPU map's body into ``ITE`` selects.
 
 A data-dependent branch per element (TSVC ``s2710``: ``if a[i] > b[i]: ... else: ...``) mispredicts
@@ -18,6 +19,7 @@ every container an arm of a top-level conditional reads or writes must be touche
 outside it). s2710's arms both read ``d`` and ``e``, and convert. TSVC ``s442``'s ``if k == 1 .. elif k == 4``
 reads ``b``, ``c``, ``d`` or ``e`` on one path each, and has a path through none of them: as selects every element
 streamed all four and stored ``a`` (40.9 ms against 29.2 ms branchy at preset L), so it keeps its branches.
+A conditional every element takes alike predicts perfectly and stays a branch.
 """
 
 import ast
@@ -36,7 +38,10 @@ from dace.transformation.passes.vectorization.demote_data_reading_interstate_sym
 from dace.transformation.passes.vectorization.lower_interstate_conditional_assignments_to_tasklets import (
     LowerInterstateConditionalAssignmentsToTasklets,
 )
-from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import SameWriteSetIfElseToITECFG
+from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
+    SameWriteSetIfElseToITECFG,
+    lanes_agree,
+)
 
 
 def own_element(subset, lanes: set[str]) -> bool:
@@ -105,10 +110,10 @@ def adds_no_streams(body: SDFG, lanes: set[str]) -> bool:
 
 
 def convertible(body: SDFG, lanes: set[str], inputs: set[str]) -> bool:
-    """Whether every arm of every conditional in ``body`` touches only the lanes' own element."""
+    """Whether ``body`` has conditionals the lanes disagree on and their arms touch only the lanes' own element."""
     if any(isinstance(r, LoopRegion) for r in body.all_control_flow_regions()):
         return False
-    blocks = [b for b in body.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
+    blocks = [b for b in body.all_control_flow_blocks() if isinstance(b, ConditionalBlock) and not lanes_agree(b)]
     if not blocks or not adds_no_streams(body, lanes):
         return False
     for block in blocks:
@@ -137,12 +142,12 @@ def convertible(body: SDFG, lanes: set[str], inputs: set[str]) -> bool:
 
 
 def if_convert(node: nodes.NestedSDFG) -> None:
-    """Lower every conditional of ``node``'s SDFG to ITE selects.
+    """Lower every conditional of ``node``'s SDFG the lanes disagree on to ITE selects.
 
     The lowering proves each arm in range from the maps around it, so it runs on the attached body, not on a copy.
     :func:`convertible` has accepted the body, so a conditional that survives is a lowering gap, not a refusal.
 
-    :raises NotImplementedError: when a conditional remains after the lowering.
+    :raises NotImplementedError: when such a conditional remains after the lowering.
     """
     body = node.sdfg
     for step in (
@@ -152,7 +157,7 @@ def if_convert(node: nodes.NestedSDFG) -> None:
         BranchNormalization(),
     ):
         step.apply_pass(body, {})
-    left = [b.label for b in body.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
+    left = [b.label for b in body.all_control_flow_blocks() if isinstance(b, ConditionalBlock) and not lanes_agree(b)]
     if left:
         raise NotImplementedError(
             f"IfConvertParallelMapBodies: conditional(s) {left} of {body.name!r} survive SameWriteSetIfElseToITECFG "

@@ -21,14 +21,18 @@ os.environ.setdefault("OMPI_MCA_pml", "ob1")
 os.environ.setdefault("OMPI_MCA_btl", "self,vader")
 os.environ.setdefault("UCX_VFS_ENABLE", "n")
 
+from unittest import mock
+
 import numpy as np
 
 import dace
 from dace import Memlet
 from dace.libraries.standard.nodes.reduce import Reduce
-from dace.sdfg import nodes
+from dace.sdfg import nodes, propagation
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.parallelization import parallelize_loops
+from dace.transformation.passes.parallelization.contracts import versioning
 from dace.transformation.passes.parallelization.contracts.under_constraint import (
     nondecreasing_check,
     symbolic_stride_condition,
@@ -322,7 +326,37 @@ def test_nondecreasing_check_tolerates_kernel_arrays_named_like_connectors():
     assert np.allclose(out, lo + hi)
 
 
+@dace.program
+def three_stride_stores(a: dace.float64[N], x: dace.float64[S * N], y: dace.float64[S * N], z: dace.float64[S * N]):
+    for i in range(N):
+        x[i * S] = a[i]
+    for i in range(N):
+        y[i * S] = 2 * a[i]
+    for i in range(N):
+        z[i * S] = 3 * a[i]
+
+
+def test_the_pass_propagates_once_for_all_loops_it_versions():
+    """A propagation walks the whole program, and ran after every versioned loop: a third of fv3_dycore's transform."""
+    sdfg = three_stride_stores.to_sdfg(simplify=True)
+    whole = mock.Mock(wraps=propagation.propagate_memlets_sdfg)
+    with (
+        mock.patch.object(versioning, "propagate_memlets_sdfg", whole, create=True),
+        mock.patch.object(parallelize_loops, "propagate_memlets_sdfg", whole),
+    ):
+        assert constraint_pass().apply_pass(sdfg, {}) == 3
+    assert whole.call_count == 1
+    sdfg.validate()
+    n = 9
+    a = np.arange(1.0, n + 1)
+    for stride in (1, 2):
+        x, y, z = (np.zeros(n * stride) for _ in range(3))
+        sdfg(a=a, x=x, y=y, z=z, N=n, S=stride)
+        assert all(np.array_equal(out[::stride], factor * a) for factor, out in ((1, x), (2, y), (3, z)))
+
+
 if __name__ == "__main__":
+    test_the_pass_propagates_once_for_all_loops_it_versions()
     test_symbolic_stride_specializes_if_par_else_seq()
     test_value_preserving_scaled_update_at_every_stride()
     test_a_strided_sum_is_one_wcr_map_without_a_condition()

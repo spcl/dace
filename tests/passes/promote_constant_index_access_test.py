@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`~dace.transformation.passes.promote_constant_index_access.\
 PromoteConstantIndexAccess`. Each test is driven by a small ``@dace.program`` so the SDFG
 shape exercises the actual pass entry point (no hand-built SDFG plumbing)."""
@@ -959,7 +960,7 @@ def test_refuses_loop_varying_guard_and_stays_correct():
     # The two gates that predate the must-def check both say "go ahead" here.
     assert not pcia._slot_has_in_body_rmw(loops[0], "arr", slot)
     assert pcia._not_live_out(loops[0], "arr", slot)
-    assert not pcia.slot_reads_are_must_defined(loops[0], "arr", slot)
+    assert pcia.definition(loops[0], "arr", slot) is None
 
     before = _snapshot(sdfg)
     res = PromoteConstantIndexAccess().apply_pass(sdfg, {})

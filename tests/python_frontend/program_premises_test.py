@@ -1,15 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``@dace.program(facts=...)`` registers facts of the arguments' contents as data assumptions of the parsed SDFG:
-per container; ``premises=`` states a CSR pattern. Both serialize and ``ParallelizeLoops`` uses them without proving
-them."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""``@dace.program(premises=...)`` records facts of the arguments' contents on the parsed SDFG. They serialize, and
+``ParallelizeLoops`` uses them without proving them."""
 
 import numpy as np
 import pytest
 import sympy
 
 import dace
+from dace import PremiseKind as P
 from dace.sdfg.state import LoopRegion
-from dace.symbolic import DistinctGroup, Premise, PremiseKind, permutation
+from dace.symbolic import DistinctGroup, FactKind, Premise, permutation
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 M = dace.symbol("M")
@@ -26,13 +27,13 @@ def loop_variables(sdfg: dace.SDFG) -> set[str]:
     }
 
 
-@dace.program(facts={"perm": [permutation(0, M - 1), Premise(PremiseKind.BOUND, sympy.Integer(0))]})
+@dace.program(premises={"perm": [P.PERMUTATION, P.NONNEGATIVE]})
 def scatter_through_permutation(perm: dace.int64[M], val: dace.float64[M], out: dace.float64[M]):
     for r in range(M):
         out[perm[r]] = val[r] * 2.0
 
 
-@dace.program(premises={"indptr": ["nondecreasing"], "indices": [{"segment_injective": {"segments": "indptr"}}]})
+@dace.program(premises={"indptr": [P.NONDECREASING], "indices": [P.SEGMENT_INJECTIVE(segments="indptr")]})
 def scatter_rows(
     indptr: dace.int64[M + 1], indices: dace.int64[NNZ], vals: dace.float64[NNZ], dense: dace.float64[M, N]
 ):
@@ -41,15 +42,15 @@ def scatter_rows(
             dense[i, indices[k]] = vals[k]
 
 
-@dace.program(facts={"missing": Premise(PremiseKind.BOUND, sympy.Integer(0))})
+@dace.program(premises={"missing": [P.NONNEGATIVE]})
 def names_no_argument(A: dace.float64[M]):
     A[:] = 1.0
 
 
-def test_declared_facts_are_data_assumptions_that_serialize_and_map_the_scatter():
+def test_declared_premises_serialize_and_map_the_scatter():
     sdfg = scatter_through_permutation.to_sdfg(simplify=True)
-    assert sdfg.data_assumptions("perm") == (permutation(0, M - 1), Premise(PremiseKind.BOUND, sympy.Integer(0)))
-    assert dace.SDFG.from_json(sdfg.to_json()).data_assumptions("perm") == sdfg.data_assumptions("perm")
+    assert sdfg.premises("perm") == (permutation(0, M - 1), Premise(FactKind.BOUND, sympy.Integer(0)))
+    assert dace.SDFG.from_json(sdfg.to_json()).premises("perm") == sdfg.premises("perm")
     ParallelizeLoops().apply_pass(sdfg, {})
     assert "r" not in loop_variables(sdfg)
     perm = np.random.default_rng(0).permutation(20).astype(np.int64)
@@ -62,10 +63,10 @@ def test_declared_facts_are_data_assumptions_that_serialize_and_map_the_scatter(
 
 def test_csr_premises_declare_nondecreasing_row_pointers_and_unique_columns_per_row():
     sdfg = scatter_rows.to_sdfg(simplify=True)
-    ((ptr_fact,), (col_fact,)) = sdfg.data_assumptions("indptr"), sdfg.data_assumptions("indices")
-    assert ptr_fact.kind is PremiseKind.ORDER and (str(ptr_fact.lo), str(ptr_fact.hi)) == ("0", "M")
-    assert col_fact == Premise(PremiseKind.DISTINCT, group=DistinctGroup.SEGMENT, segments="indptr")
-    assert not sdfg.data_assumptions("vals")
+    ((ptr_fact,), (col_fact,)) = sdfg.premises("indptr"), sdfg.premises("indices")
+    assert ptr_fact.kind is FactKind.ORDER and (str(ptr_fact.lo), str(ptr_fact.hi)) == ("0", "M")
+    assert col_fact == Premise(FactKind.DISTINCT, group=DistinctGroup.SEGMENT, segments="indptr")
+    assert not sdfg.premises("vals")
     ParallelizeLoops().apply_pass(sdfg, {})
     assert not loop_variables(sdfg)
     indptr = np.array([0, 2, 2, 5], dtype=np.int64)
@@ -85,6 +86,6 @@ def test_a_fact_of_no_argument_is_refused():
 
 
 if __name__ == "__main__":
-    test_declared_facts_are_data_assumptions_that_serialize_and_map_the_scatter()
+    test_declared_premises_serialize_and_map_the_scatter()
     test_csr_premises_declare_nondecreasing_row_pointers_and_unique_columns_per_row()
     test_a_fact_of_no_argument_is_refused()

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Composite-body and scalar-carry scan matchers used by :class:`LiftScans`.
 
 These are separate spellings of the scan idiom, not a separate pass. The family driver
@@ -30,6 +31,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
     SymbolResolver,
+    is_read,
     is_written,
 )
 
@@ -68,6 +70,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import
     _trip,
     contiguous_scan_span,
     descend_to_content_state_candidates,
+    element_parameter,
     match_carrier_slots,
 )
 
@@ -367,7 +370,7 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
     for state in loop.states():
         # Walk back from non-transient AccessNodes to the primary computation tasklet.
         for an in state.data_nodes():
-            if state.in_degree(an) == 0:
+            if not is_written(state, an):
                 continue
             desc = sdfg.arrays.get(an.data)
             if desc is None or desc.transient:
@@ -400,11 +403,7 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
                     continue
                 r_axis, k_r, r_others, r_coef = classify_subset(src_subset, loop_var)
                 if r_axis == w_axis and r_coef == 1 and _same_other_indices(r_others, w_others) and k_r is not None:
-                    try:
-                        diff = int(as_expr(symbolic.simplify(k_w - k_r)))
-                    except Exception:
-                        diff = None
-                    if diff == 1:
+                    if symbolic.simplify(k_w - k_r) == 1:
                         kind = "carry_copy_pure"
                         # No tasklet to mutate; the rewrite replaces this source with a zero emit.
                         carry_anchor = primary_carry_in_edge.src
@@ -427,11 +426,7 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
                 if src_name == carrier and src_subset is not None:
                     r_axis, k_r, r_others, r_coef = classify_subset(src_subset, loop_var)
                     if r_axis == w_axis and r_coef == 1 and _same_other_indices(r_others, w_others) and k_r is not None:
-                        try:
-                            diff = int(as_expr(symbolic.simplify(k_w - k_r)))
-                        except Exception:
-                            diff = None
-                        if diff == 1:
+                        if symbolic.simplify(k_w - k_r) == 1:
                             kind = "carry_copy"
                             in_conn = ie.dst_conn
                             carry_anchor = ie.src
@@ -551,7 +546,7 @@ def _rewrite_composite_body(parent: ControlFlowRegion, loop: LoopRegion, info: _
         parent.remove_edge(e)
         parent.add_edge(s_apply, e.dst, e.data)
 
-    _emit_scan_nested(s_scan, sdfg, synth, delta_buf, scan_buf, trip, inner_var, inner_start, inner_end)
+    _emit_scan_nested(s_scan, synth, delta_buf, scan_buf, trip, inner_start, inner_end)
     _emit_seed_add_nested(s_apply, sdfg, synth, scan_buf, trip, inner_var, inner_start, inner_end)
     return True
 
@@ -676,7 +671,7 @@ def _match_scalar_carry(loop: LoopRegion, sdfg: SDFG) -> _ScalarCarryScan | None
     # 2. Body must not write any non-transient array other than ``info.out_name``. The rewrite drops the loop, so a
     # transient it fills besides the scan is lost too, unless nothing reads it afterwards.
     for n in state.data_nodes():
-        if state.in_degree(n) == 0 or n.data in (info.acc_name, info.out_name):
+        if not is_written(state, n) or n.data in (info.acc_name, info.out_name):
             continue
         desc = sdfg.arrays.get(n.data)
         if desc is None or not desc.transient or _acc_used_outside_body(sdfg, n.data, state):
@@ -699,7 +694,7 @@ def _find_scalar_carry_candidates(state: SDFGState, sdfg: SDFG) -> list[str]:
         candidates.add(n.data)
         if is_written(state, n):
             writes.add(n.data)
-        if state.out_degree(n) > 0:
+        if is_read(state, n):
             reads.add(n.data)
     return sorted(candidates & reads & writes)
 
@@ -1098,12 +1093,14 @@ def _emit_scalar_carry_delta_build(state: SDFGState, sdfg: SDFG, info: _ScalarCa
     """Copy delta gather into ``delta_buf`` over ``[0, trip)``."""
     trip = _trip(info.iter_start, info.iter_end, sdfg.facts())
     delta_desc = sdfg.arrays[info.delta_name]
-    _i = symbolic.pystr_to_symbolic("_i")
+    outside = [expr for _, expr in info.delta_other_indices]
+    i = element_parameter("_i", trip, info.iter_start, info.delta_offset, *outside)
+    _i = symbolic.pystr_to_symbolic(i)
     delta_axis_expr = symbolic.simplify(info.iter_start + _i + info.delta_offset)
     delta_subset = _build_subset(delta_desc, info.delta_scan_axis, delta_axis_expr, info.delta_other_indices)
     state.add_mapped_tasklet(
         f"{state.label}_tasklet",
-        {"_i": f"0:{trip}"},
+        {i: f"0:{trip}"},
         {"__d": mm.Memlet(data=info.delta_name, subset=delta_subset)},
         "__o = __d",
         {"__o": mm.Memlet(data=delta_buf, subset=subsets.Range([(_i, _i, 1)]))},
@@ -1154,7 +1151,9 @@ def _emit_scalar_carry_scan(
 def _emit_scalar_carry_out_write(state: SDFGState, sdfg: SDFG, info: _ScalarCarryScan, scan_buf: str, trip: Any):
     """Copy ``scan_buf`` into ``out`` over ``[0, trip)``."""
     out_desc = sdfg.arrays[info.out_name]
-    _i = symbolic.pystr_to_symbolic("_i")
+    outside = [expr for _, expr in info.out_other_indices]
+    i = element_parameter("_i", trip, info.iter_start, info.out_offset, *outside)
+    _i = symbolic.pystr_to_symbolic(i)
     out_axis_expr = symbolic.simplify(info.iter_start + _i + info.out_offset)
     out_subset = _build_subset(out_desc, info.out_scan_axis, out_axis_expr, info.out_other_indices)
     inputs = {"__v": mm.Memlet(data=scan_buf, subset=subsets.Range([(_i, _i, 1)]))}
@@ -1165,7 +1164,7 @@ def _emit_scalar_carry_out_write(state: SDFGState, sdfg: SDFG, info: _ScalarCarr
         code = f"__o = {_SCAN_OP_TO_EXPR[info.op].format(a='__s', b='__v')}"
     state.add_mapped_tasklet(
         f"{state.label}_tasklet",
-        {"_i": f"0:{trip}"},
+        {i: f"0:{trip}"},
         inputs,
         code,
         {"__o": mm.Memlet(data=info.out_name, subset=out_subset)},

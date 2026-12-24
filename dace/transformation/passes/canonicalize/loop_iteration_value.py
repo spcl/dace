@@ -27,9 +27,11 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
     SDFGState,
+    is_read,
     is_written,
 )
 from dace.sdfg.utils import value_edges
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.loop_fission import linear_blocks
 
@@ -159,10 +161,7 @@ def chain(region: ControlFlowRegion) -> list[ControlFlowBlock]:
 def loop_step(loop: LoopRegion) -> int:
     """``1`` or ``-1``, the step of a counted unit-stride loop; :class:`Refused` otherwise."""
     stride = loop_analysis.get_loop_stride(loop) if loop.loop_variable else None
-    try:
-        step = None if stride is None else symbolic.simplify(stride)
-    except Exception:
-        step = None
+    step = None if stride is None else symbolic.simplify(stride)
     if step not in (1, -1):
         raise Refused("not a unit-stride counted loop")
     return 1 if step == 1 else -1
@@ -188,10 +187,7 @@ def perfect_nest(loop: LoopRegion) -> tuple[list[LoopRegion], SDFGState] | None:
 
 def unit_stride(loop: LoopRegion) -> bool:
     stride = loop_analysis.get_loop_stride(loop)
-    try:
-        return stride is not None and symbolic.simplify(stride) == 1
-    except Exception:
-        return False
+    return stride is not None and symbolic.simplify(stride) == 1
 
 
 def loop_range(loop: LoopRegion, bind: dict[sympy.Symbol, sympy.Expr]) -> tuple[sympy.Expr, sympy.Expr]:
@@ -547,10 +543,10 @@ class StateValues:
         matches = [ln for ln in lines if ln.split("=", 1)[0].strip() == out_conn]
         if len(matches) != 1 or matches[0].count("=") != 1:
             raise Refused(f"no unique assignment to {out_conn!r}")
-        try:
-            expr = plain(symbolic.pystr_to_symbolic(matches[0].split("=", 1)[1].strip()))
-        except Exception as error:  # any construct sympy cannot hold is not an arithmetic statement
-            raise Refused(f"unparsable tasklet: {error}") from error
+        parsed = parse_or_none.parse_or_none(matches[0].split("=", 1)[1].strip())
+        if parsed is None:
+            raise Refused(f"not an arithmetic statement: {matches[0]!r}")
+        expr = plain(parsed)
         # ``not``, a comparison and a truth constant parse to sympy Booleans, which cannot be expanded or subtracted
         if not isinstance(expr, sympy.Expr):
             raise Refused(f"logical statement: {matches[0]!r}")
@@ -717,7 +713,7 @@ def transients_dead_outside(sdfg: SDFG, loop: LoopRegion, summary: Summary) -> b
     for state in sdfg.states():
         if id(state) in inside:
             continue
-        if any(dn.data in scratch and state.out_degree(dn) > 0 for dn in state.data_nodes()):
+        if any(dn.data in scratch and is_read(state, dn) for dn in state.data_nodes()):
             return False
     return True
 

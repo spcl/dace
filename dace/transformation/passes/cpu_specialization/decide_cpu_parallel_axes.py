@@ -52,7 +52,7 @@ from typing import Any
 
 import sympy
 
-from dace import SDFG, cpf_lowering, dtypes, properties, subsets, symbolic
+from dace import SDFG, cpf_lowering, data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.helper import is_reentered_cpu_transfer
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
@@ -86,11 +86,7 @@ from dace.transformation.passes.canonicalize.libnode_parallelism import (
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
 from dace.transformation.passes.cpu_specialization.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.loop_specialization import version_block
-from dace.transformation.passes.minimize_access_strides import (
-    UndecidableStride,
-    score_indexed_strides,
-    stride_difference_sign,
-)
+from dace.transformation.passes.minimize_access_strides import access_begins, as_basic, strided_accesses
 from dace.transformation.passes.privatize_transients import privatize_interior_transients
 from dace.transformation.passes.split_reduced_axes import mark_nonatomic, split_off_reduced_axes
 
@@ -638,9 +634,9 @@ def share_out_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: s
     """
     inverted = small_indexing_axes(state, entry, indexing)
     distinct = [] if inverted else injective_scatters(state, entry, indexing)
-    axis = stripe_axis(state, entry, indexing)
-    if axis is not None:
-        return stripe_inside_reduced_axes(state, entry, indexing, axis)
+    block = stripe_block(state, entry, indexing)
+    if block:
+        return stripe_inside_reduced_axes(state, entry, indexing, block)
     if inverted:
         order = [p for p in entry.map.params if p in indexing] + [p for p in entry.map.params if p not in indexing]
         if order != entry.map.params:
@@ -662,13 +658,13 @@ def share_out_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: s
     return entry
 
 
-def stripe_axis(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> str | None:
-    """The indexing axis :func:`share_out_indexing_axes` cuts into stripes, or ``None`` for another split: not when
-    the indexing axes are SMALL (inverted) or an injective scatter keeps the plain split, which writes it without
-    atomics (``mark_nonatomic``)."""
+def stripe_block(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> list[str]:
+    """The indexing axes :func:`share_out_indexing_axes` walks inside the reduced ones, the last one cut into stripes,
+    or none for another split: not when the indexing axes are SMALL (inverted) or an injective scatter keeps the plain
+    split, which writes it without atomics (``mark_nonatomic``)."""
     if small_indexing_axes(state, entry, indexing) or injective_scatters(state, entry, indexing):
-        return None
-    return contiguous_indexing_axis(state, entry, indexing)
+        return []
+    return contiguous_indexing_axes(state, entry, entry.map.params, indexing)
 
 
 def copies_pay(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> bool:
@@ -683,10 +679,12 @@ def copies_pay(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> b
     return not any(isinstance(state.memlet_path(e)[0].src, nodes.NestedSDFG) for e in folds)
 
 
-def stripe_tile(state: SDFGState, entry: nodes.MapEntry, axis: str) -> Any:
+def stripe_tile(state: SDFGState, entry: nodes.MapEntry, shared: list[str], axis: str) -> Any:
     """The stripe width :func:`stripe_inside_reduced_axes` cuts ``axis`` into: the strip-mined tile of
-    :func:`~dace.transformation.passes.cpu_specialization.strip_mine_interchange.tile_size`."""
-    from dace.transformation.passes.cpu_specialization.strip_mine_interchange import Cut, tile_size
+    :func:`~dace.transformation.passes.cpu_specialization.strip_mine_interchange.tile_size`. The ``shared``
+    axes are shared out with the stripes, so ``axis`` serves only the threads they leave idle: cut for the whole team,
+    a stencil's rows of 96 became eight strips, each of them a walk over the whole grid."""
+    from dace.transformation.passes.cpu_specialization.strip_mine_interchange import THREADS_SYMBOL, Cut, tile_size
 
     body = state.scope_subgraph(entry)
     per_position = sum(
@@ -694,7 +692,9 @@ def stripe_tile(state: SDFGState, entry: nodes.MapEntry, axis: str) -> Any:
         for e in body.edges()
         if not e.data.is_empty() and axis in {str(s) for s in e.data.subset.free_symbols}
     )
-    return tile_size(Cut([], entry.map.range.size()[entry.map.params.index(axis)], True, per_position))
+    sizes = dict(zip(entry.map.params, entry.map.range.size(), strict=True))
+    team = symbolic.int_ceil(THREADS_SYMBOL, sympy.Mul(*(sizes[p] for p in shared)))
+    return tile_size(Cut([], sizes[axis], True, per_position), team)
 
 
 def share_out_reduced_axes(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> nodes.MapEntry:
@@ -718,60 +718,92 @@ def share_out_reduced_axes(state: SDFGState, entry: nodes.MapEntry, indexing: se
     return entry
 
 
-def contiguous_indexing_axis(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> str | None:
-    """The indexing axis of ``entry`` the body reads at a smaller stride than every reduced axis (by the scores of
-    :func:`~dace.transformation.passes.minimize_access_strides.min_stride_order`: at most, and not the same
-    stride, since an extent may be one), when the top-level SDFG's
-    thread count sizes its stripes; else ``None``. Sharing it out whole walks the reduced axes across the
-    contiguous one: a column argmax reading ``h[i0, i1]`` down each column ``i1``."""
+def contiguous_indexing_axes(
+    state: SDFGState, body: nodes.MapEntry, params: list[str], indexing: set[str]
+) -> list[str]:
+    """The axes a fold runs inside its reduced ones, innermost last, all of ``indexing``, the axes among ``params`` its
+    output is indexed by. The innermost is the one along which fewer accesses move by more than one element
+    (:func:`~dace.transformation.passes.minimize_access_strides.strided_accesses`) than along every reduced axis. None
+    otherwise: the register sum over a reduced axis is as contiguous and needs no stripes. ``body`` is the innermost
+    map of the fold, ``params`` all its axes. Also none without the thread count of the top-level SDFG, which sizes the
+    stripes the innermost axis is cut into.
+
+    A reduced axis may also move a read to another row, as in a stencil's sum over its neighbours. A register sum then
+    opens all those rows for every element, so the output's axis wins a tie. The next indexing axis joins it if an
+    indexing axis is left to share out: each step of the innermost axis alone opens every such row anew, where a walk
+    over both axes streams along them (vector_stencil_4d with rows of 8, 1 thread: 165 to 69 ms)."""
     # Ingestion declares the thread count, and pruning drops it again while nothing reads it; a nested SDFG would
     # need it mapped in
     if state.sdfg.parent_sdfg is None:
         SupplyNumThreads().apply_pass(state.sdfg, {})
     if symbolic.NUM_THREADS_SYMBOL not in state.sdfg.symbols:
-        return None
-    params = entry.map.params
-    body = state.scope_subgraph(entry, include_entry=True, include_exit=True)
-    scores = score_indexed_strides(body.edges(), state.sdfg, params)
-
-    def finer(p: str, r: str) -> bool:
-        # A tie on the smallest stride (both read a vector contiguously) goes to the sum over all accesses: kmeans'
-        # ``onehot[i0, i1]`` is contiguous in ``i1`` and ``nclusters`` apart in ``i0``, beside ``labels[i0]``
-        if scores[p][0] != scores[r][0]:
-            return stride_difference_sign(scores[p][0], scores[r][0]) <= 0
-        return scores[p][1] != scores[r][1] and stride_difference_sign(scores[p][1], scores[r][1]) < 0
-
-    try:
-        axes = [p for p in params if p in indexing and all(finer(p, r) for r in params if r not in indexing)]
-    except UndecidableStride:
-        return None
-    return axes[-1] if axes else None
+        return []
+    edges = state.scope_subgraph(body, include_entry=True, include_exit=True).edges()
+    accesses = [(desc, begins) for desc, unused, begins in access_begins(edges, state.sdfg)]
+    # A fold out of an access node names that node, not the output
+    for edge in state.in_edges(state.exit_node(body)):
+        target = state.memlet_path(edge)[-1].dst
+        if not edge.data.is_empty() and isinstance(target, nodes.AccessNode) and target.data != edge.data.data:
+            desc, subset = state.sdfg.arrays[target.data], edge.data.get_dst_subset(edge, state)
+            if isinstance(desc, data.Array) and subset is not None:
+                accesses.append((desc, [begin for begin, unused, unused2 in subset.ndrange()]))
+    strided = strided_accesses(accesses, params)
+    fewest = min(strided.values())
+    owners = [p for p in params if p in indexing and strided[p] == fewest]
+    if not owners:
+        return []
+    axis = owners[-1]
+    others = [p for p in params if p in indexing and p != axis]
+    reduced = [p for p in params if p not in indexing]
+    moved = any(
+        any(strided_accesses([access], reduced).values())
+        for access in accesses
+        if any(axis in {str(s) for s in as_basic(index).free_symbols} for index in access[1])
+    )
+    if not moved and any(strided[p] == fewest for p in reduced):
+        return []
+    return [others[-1], axis] if moved and len(others) > 1 else [axis]
 
 
 def stripe_inside_reduced_axes(
-    state: SDFGState, entry: nodes.MapEntry, indexing: set[str], axis: str
+    state: SDFGState, entry: nodes.MapEntry, indexing: set[str], block: list[str]
 ) -> nodes.MapEntry:
-    """Share ``entry``'s indexing axes out with ``axis`` cut into stripes (the strip-mined tile of
-    :func:`~dace.transformation.passes.cpu_specialization.strip_mine_interchange.tile_size`), and walk the reduced
-    axes, then the stripe of ``axis``, in an inner ``Sequential`` map: every write stays in the one iteration owning
-    its stripe, and the innermost loop runs along the contiguous axis.
+    """Share ``entry``'s indexing axes outside ``block`` out with the last axis of ``block`` cut into stripes (the
+    strip-mined tile of :func:`~dace.transformation.passes.cpu_specialization.strip_mine_interchange.tile_size`), and
+    walk the reduced axes, then ``block``, in an inner ``Sequential`` map: every write stays in the one iteration
+    owning its stripe, and the innermost loop runs along the contiguous axis.
 
     :returns: the map entry sharing out the stripes and the other indexing axes.
     """
-    sdfg, params, schedule = state.sdfg, entry.map.params, entry.map.schedule
+    sdfg, params, schedule, axis = state.sdfg, entry.map.params, entry.map.schedule, block[-1]
+    shared = [p for p in params if p in indexing and p not in block]
     ranges = dict(zip(params, entry.map.range.ndrange()))
-    tile = stripe_tile(state, entry, axis)
-    StripMining.apply_to(sdfg, map_entry=entry, options={"dim_idx": params.index(axis), "tile_size": tile}, save=False)
+    # Computed once, before the map: written out in the bound of the innermost loop, the divisions of the width run on
+    # every iteration (conv_3d, 1 thread: 284 to 7585 ms when the width became longer)
+    width = sdfg.find_new_symbol(f"{axis}_stripe_width")
+    sdfg.add_symbol(width, sdfg.symbols[symbolic.NUM_THREADS_SYMBOL])
+    region = state.parent_graph
+    region.add_state_before(
+        state,
+        f"{state.label}_stripe_width",
+        is_start_block=region.start_block is state,
+        assignments={width: symbolic.symstr(stripe_tile(state, entry, shared, axis))},
+    )
+    StripMining.apply_to(
+        sdfg,
+        map_entry=entry,
+        options={"dim_idx": params.index(axis), "tile_size": symbolic.pystr_to_symbolic(width)},
+        save=False,
+    )
     stripes = state.entry_node(entry)
-    others = [p for p in entry.map.params if p in indexing and p != axis]
-    order = others + [p for p in entry.map.params if p not in indexing] + [axis]
+    order = shared + [p for p in entry.map.params if p not in indexing] + block
     MapDimShuffle.apply_to(sdfg, map_entry=entry, options={"parameters": order}, save=False)
     inner = entry
-    if others:
+    if shared:
         MapExpansion.apply_to(
             sdfg,
             map_entry=entry,
-            options={"inner_schedule": dtypes.ScheduleType.Sequential, "split_at": len(others)},
+            options={"inner_schedule": dtypes.ScheduleType.Sequential, "split_at": len(shared)},
             save=False,
         )
         inner = next(e.dst for e in state.out_edges(entry) if isinstance(e.dst, nodes.MapEntry))
@@ -780,7 +812,7 @@ def stripe_inside_reduced_axes(
         entry.map.schedule = stripes.map.schedule
         stripes, _ = MapCollapse.apply_to(sdfg, outer_map_entry=stripes, inner_map_entry=entry, save=False)
     stripes.map.schedule = schedule
-    stripes.map.collapse = len(indexing)
+    stripes.map.collapse = len(shared) + 1
     inner.map.schedule = dtypes.ScheduleType.Sequential
     # The stripes cut ``axis`` into disjoint ranges, so a fold into an element the indexing axes name has one writer
     owned = [
@@ -942,27 +974,28 @@ class DecideCpuParallelAxes(ppl.Pass):
             elif isinstance(node, nodes.NestedSDFG) and node.sdfg is not None:
                 self.visit_region(node.sdfg, in_parallel, enclosing)
 
-    def version_stripes(self, state: SDFGState, entry: nodes.MapEntry, indexing: set[str], axis: str) -> None:
-        """Version the fold at ``entry`` on the stripe count: stripes of ``axis``, times the other indexing axes they
-        collapse with, give every thread work only when they are many (s176's ``a[i]``), and a short ``axis`` alone
+    def version_stripes(self, state: SDFGState, entry: nodes.MapEntry, indexing: set[str], block: list[str]) -> None:
+        """Version the fold at ``entry`` on the stripe count: stripes of ``block``, times the indexing axes they
+        collapse with, give every thread work only when they are many (s176's ``a[i]``), and a short axis alone
         (kmeans' clusters) would run on a few threads. The map
         goes into a nested SDFG whose one state becomes ``if (stripes >= threads) {stripes} else {reduced axes
         shared out}`` (:func:`stripe_inside_reduced_axes`, :func:`share_out_reduced_axes`): one check, before
         the map."""
         sdfg = state.sdfg
         sizes = dict(zip(entry.map.params, entry.map.range.size(), strict=True))
-        tile = stripe_tile(state, entry, axis)
+        axis, shared_axes = block[-1], [p for p in entry.map.params if p in indexing and p not in block]
+        tile = stripe_tile(state, entry, shared_axes, axis)
         # The other indexing axes collapse with the stripes and share out with them: qe_regterg's S[k, i] over k and
         # a few stripes of i fills the team
         shares = [f"int_ceil({symbolic.symstr(sizes[axis])}, {symbolic.symstr(tile)})"]
-        shares += [f"({symbolic.symstr(sizes[p])})" for p in entry.map.params if p in indexing and p != axis]
+        shares += [f"({symbolic.symstr(sizes[p])})" for p in shared_axes]
         condition = f"{' * '.join(shares)} >= {symbolic.NUM_THREADS_SYMBOL}"
         striped, shared = version_map(state, entry, condition, "stripes_or_copies", "stripes", "per_thread_copies")
         for region, share in ((striped, None), (shared, share_out_reduced_axes)):
             version = region.start_block
             top = next(n for n in version.nodes() if isinstance(n, nodes.MapEntry) and version.entry_node(n) is None)
             if share is None:
-                top = stripe_inside_reduced_axes(version, top, indexing, axis)
+                top = stripe_inside_reduced_axes(version, top, indexing, block)
             else:
                 top = share(version, top, indexing)
             self.visit_scope(version, version.scope_children(), top, True, dtypes.ScheduleType.CPU_Multicore)
@@ -1054,9 +1087,9 @@ class DecideCpuParallelAxes(ppl.Pass):
             if merged is not node:
                 node, reshaped, children = merged, True, state.scope_children()
         if node.map.collapse <= 1 and (indexing := reduction_output_params(state, node)) is not None:
-            axis = stripe_axis(state, node, indexing)
-            if axis is not None and state.entry_node(node) is None and copies_pay(state, node, indexing):
-                self.version_stripes(state, node, indexing, axis)
+            block = stripe_block(state, node, indexing)
+            if block and state.entry_node(node) is None and copies_pay(state, node, indexing):
+                self.version_stripes(state, node, indexing, block)
                 self.pinned += 1
                 return False, True, None
             node = share_out_indexing_axes(state, node, indexing)

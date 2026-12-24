@@ -61,15 +61,14 @@ def tsvc_sdfg(name: str) -> dace.SDFG:
     return tsvc.to_sdfg(kernel, name, simplify=True)
 
 
-def canonicalized_with_gpu_inputs(sdfg: dace.SDFG, lift: bool = True) -> dace.SDFG:
+def canonicalized_with_gpu_inputs(sdfg: dace.SDFG) -> dace.SDFG:
     """``sdfg`` after ``canonicalize``, with every signature array pinned to the device.
 
     Pinning is what makes the assertions below about copy PLACEMENT rather than copy count: with
     the inputs already on the GPU, the only copies left in the graph are the ones some branch
-    genuinely asked for. ``lift=False`` keeps a guard's ``inc == 0`` arm the sequential loop that the guard tests place
-    copies around; lifting turns it into a parallel Reduce.
+    genuinely asked for.
     """
-    canonicalize(sdfg, validate=False, validate_all=False, peel_limit=4, lift=lift)
+    canonicalize(sdfg, validate=False)
     for desc in sdfg.arrays.values():
         if not desc.transient:
             desc.storage = dtypes.StorageType.GPU_Global
@@ -112,7 +111,7 @@ def guard_block(sdfg: dace.SDFG) -> ConditionalBlock:
 def test_the_guarded_kernel_still_canonicalizes_to_a_parallel_and_a_sequential_arm():
     """Guard on the fixture itself: everything below is vacuous if the shape stops appearing, and a
     silently-vacuous placement test is worse than no test."""
-    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
+    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
     branches = guard_block(sdfg).branches
     assert len(branches) == 2, f"expected a parallel arm and a fallback; got {len(branches)} branches"
 
@@ -120,7 +119,7 @@ def test_the_guarded_kernel_still_canonicalizes_to_a_parallel_and_a_sequential_a
 def test_the_fallback_arm_owns_its_copies():
     """The sequential arm round-trips through the host; the parallel arm and the enclosing region
     stay clear of it."""
-    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
+    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
     sdfg.validate()
 
@@ -153,7 +152,7 @@ def test_the_fallback_copies_in_before_it_runs_and_out_after():
     """Placement is not enough -- the copy has to be ORDERED against the loop. A copy-in scheduled
     after the loop feeds it whatever the device buffer held, and a copy-out scheduled before it
     publishes a stale result."""
-    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
+    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
 
     sequential = next(
@@ -184,7 +183,7 @@ def test_apply_gpu_transformations_offloads_with_the_pass():
     one; the transformation it replaced started on the host and never needed such a copy, so the
     ``_host`` name is the signature of which offloader ran.
     """
-    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
+    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
     sdfg.apply_gpu_transformations(validate=False, simplify=False)
     sdfg.validate()
 
@@ -202,8 +201,8 @@ def test_simplify_is_honoured_by_the_offloading(monkeypatch):
     calls = []
     original = dace.SDFG.simplify
     # Built before the counter is in place: canonicalize simplifies on its own
-    plain = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
-    simplified = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
+    plain = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
+    simplified = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
 
     def counting_simplify(self, *args, **kwargs):
         calls.append(self)
@@ -1509,7 +1508,7 @@ def test_the_sequential_arm_of_a_guarded_loop_keeps_its_host_copies():
     """
     from dace.transformation.passes.offloading.offload_to_accelerator import in_sequential_specialization_arm
 
-    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
+    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
     conditionals = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
     assert conditionals, "the kernel lost its guard, so this test would pass without checking one"
 
@@ -2060,4 +2059,28 @@ def test_a_guard_the_kernel_does_not_vary_leaves_no_state_unknown_to_the_later_s
 
     OffloadToAccelerator().apply_pass(sdfg, {})
 
+    sdfg.validate()
+
+
+@dace.program
+def bisect_rows(grid: dace.float64[LEN], x: dace.float64[LEN], out: dace.int64[LEN]):
+    for i in dace.map[0:LEN]:
+        lo = 0
+        hi = LEN - 1
+        for step in range(20):
+            mid = (lo + hi) // 2
+            if grid[mid] > x[i]:
+                hi = mid
+            else:
+                lo = mid
+        out[i] = lo
+
+
+def test_a_kernel_loading_single_elements_reads_the_argument_itself():
+    """The one element ``grid[mid]`` a kernel loads per step was taken for a host load that reads the copy made at
+    entry, and the whole kernel read ``grid_host`` (xsbench's bisection)."""
+    sdfg = canonicalized_with_gpu_inputs(bisect_rows.to_sdfg(simplify=True))
+    OffloadToAccelerator().apply_pass(sdfg, {})
+
+    assert "grid_host" not in sdfg.arrays
     sdfg.validate()

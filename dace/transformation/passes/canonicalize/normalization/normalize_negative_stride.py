@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Rewrite negative-stride loops into positive-stride form."""
 
 from typing import Any
@@ -88,10 +89,7 @@ class NormalizeNegativeStride(ppl.Pass):
         # failing value, so a later read of it would change.
         if read_after_loop(loop, loop.loop_variable):
             return False
-        try:
-            trip = symbolic.simplify(symbolic.py_floor(start - end, -stride) + 1)
-        except Exception:
-            return False
+        trip = symbolic.simplify(symbolic.py_floor(start - end, -stride) + 1)
 
         old_var = loop.loop_variable
         new_var = f"{POS_ITER_PREFIX}{lowest_free_suffix(sdfg, (POS_ITER_PREFIX,), with_free_symbols=True)}"

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import collections
 import copy
 import itertools
@@ -575,6 +576,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         ordered: set[str] = set()
         enclosing_entry = graph.entry_node(first_map_entry)
         second_writes = {e.data.data for e in graph.out_edges(second_map_exit) if not e.data.is_empty()}
+        waiting = [e.dst for e in graph.out_edges(second_map_exit) if e.data.is_empty()]
         for edge in list(pure_outputs):
             into_second = [e for e in graph.out_edges(edge.dst) if e.dst is second_map_entry]
             if (
@@ -685,6 +687,8 @@ class MapFusionVertical(transformation.SingleStateTransformation):
 
         mfhelper.keep_anti_dependences(graph, anti_dependences)
         self.join_in_place_outputs(graph, second_map_exit, in_place | ordered)
+        for node in OrderedSet(e.dst for e in shared_outputs if e.dst.data not in in_place):
+            self.join_ordered_reads(graph, second_map_exit, node, waiting)
         # The fused body now accesses them through nodes of its own: the analysis no longer holds for them.
         self.forget_single_use(sdfg, in_place)
 
@@ -1813,6 +1817,22 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         return False
 
     @staticmethod
+    def join_ordered_reads(
+        state: SDFGState, map_exit: nodes.MapExit, rebuilt: nodes.AccessNode, waiting: list[nodes.Node]
+    ) -> None:
+        """Move the reads of ``rebuilt``'s data that only waited for the second Map (``waiting``) onto ``rebuilt``: the
+        fused Map writes it, so the dataflow orders them, and the next fusion sees one container through one node."""
+        for node in waiting:
+            if (
+                isinstance(node, nodes.AccessNode)
+                and node.data == rebuilt.data
+                and all(e.src is map_exit and e.data.is_empty() for e in state.in_edges(node))
+            ):
+                for edge in state.out_edges(node):
+                    state.add_edge(rebuilt, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
+                state.detach_node(node)
+
+    @staticmethod
     def join_in_place_outputs(state: SDFGState, map_exit: nodes.MapExit, names: AbstractSet[str]) -> None:
         """Give an intermediate fused in place one output node: the node rebuilt behind the fused Map and that of the
         second Map's write, which would make the next fusion see one container through two nodes."""
@@ -2091,7 +2111,8 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         begin: nodes.Node,
         avoid: nodes.Node | None = None,
     ) -> bool:
-        """Whether an AccessNode for ``data`` is reachable downstream of ``begin`` (excluding ``begin``)."""
+        """Whether an AccessNode for ``data`` is reachable downstream of ``begin`` (excluding ``begin``). With ``avoid``,
+        one only counts if it is written and every path to it passes ``avoid``."""
 
         def reached(skip: nodes.Node | None, first_only: bool) -> list[nodes.AccessNode]:
             # Track visited nodes to avoid exponential blowup from visiting
@@ -2114,7 +2135,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         if avoid is None:
             return bool(reached(None, first_only=True))
         around = {id(node) for node in reached(avoid, first_only=False)}
-        return any(id(node) not in around for node in reached(None, first_only=False))
+        return any(id(node) not in around and data_in_edges(graph, node) for node in reached(None, first_only=False))
 
     def get_access_set(
         self,

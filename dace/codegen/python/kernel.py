@@ -50,7 +50,7 @@ from dace.libraries.tileops.ops import TYPECLASS_BY_NAME
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import interstate_bound_names
-from dace.sdfg.state import LoopRegion, SDFGState
+from dace.sdfg.state import LoopRegion, SDFGState, is_read
 from dace.transformation.passes.unique_names import (
     NameRenamer,
     fresh_name,
@@ -510,7 +510,7 @@ class KernelEmitter(Emitter):
                 continue
             for edge in state.out_edges(node):
                 if any(
-                    isinstance(n, nodes.AccessNode) and n.data == edge.src_conn and parent.out_degree(n) > 0
+                    isinstance(n, nodes.AccessNode) and n.data == edge.src_conn and is_read(parent, n)
                     for n, parent in node.sdfg.all_nodes_recursive()
                 ):
                     self.rewritten.add(edge.data.data)
@@ -998,6 +998,9 @@ class KernelAccesses(ast.NodeTransformer):
         func = node.func
         if isinstance(func, ast.Name) and func.id == "ITE" and len(node.args) == 3:
             return ast.Call(ast.parse(self.dialect["where"], mode="eval").body, node.args, [])
+        # A DSL has no truncating division: the tile printer floors where the operands prove it agrees, else refuses
+        if isinstance(func, ast.Name) and func.id == "int_floor" and len(node.args) == 2:
+            return ast.parse(scalar(ast.unparse(node), self.dialect), mode="eval").body
         # A tensor has no builtin extremum or abs; a DSL extremum takes two operands, so Max(a, b, c) nests
         if isinstance(func, ast.Name) and func.id in ("min", "max", "Min", "Max") and len(node.args) >= 2:
             name = ast.Name(func.id.capitalize(), ast.Load())

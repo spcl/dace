@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Normalize an SDFG into the body shape the loop-lifting passes match on.
 
 :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans` and
@@ -107,10 +108,7 @@ def fuse_body_states(loop: LoopRegion) -> int:
             xform = StateFusionExtended()
             xform.first_state = s1
             xform.second_state = s2
-            try:
-                accepts = xform.can_be_applied(loop, expr_index=0, sdfg=owner_sdfg)
-            except Exception:
-                accepts = False
+            accepts = xform.can_be_applied(loop, expr_index=0, sdfg=owner_sdfg)
             # A verdict of True can be CONDITIONAL: the matcher records the WAR / WAW /
             # seed-before-accumulate orderings its own ``apply`` would then wire as empty
             # happens-before edges. ``merge_state_into`` below is a plain node-gluing merge that

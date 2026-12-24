@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """One iterator substitution shared by the iteration-domain normalizers."""
 
 import sympy
@@ -75,6 +76,7 @@ def replace_in_region_body(
     for edge in cfg.all_interstate_edges(recursive=True):
         edge.data.replace_dict(repl, replace_keys=False)
     for region in cfg.all_control_flow_regions(recursive=True):
+        region.sdfg.premise_repo.replace_at(region, {old: new_value}, {})
         if region is cfg or isinstance(region, SDFG):
             continue
         if isinstance(region, LoopRegion):

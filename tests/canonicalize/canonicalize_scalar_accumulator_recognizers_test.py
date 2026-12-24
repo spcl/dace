@@ -103,7 +103,7 @@ def test_lift_scans_lifts_a_guarded_scalar_counter_accumulator():
     """A scalar counter (never an index) under a data guard becomes an exclusive scan of its increments."""
     sdfg = guarded_cell_counter.to_sdfg(simplify=False)
     assert "n" not in sdfg.symbols and isinstance(sdfg.arrays["n"], dace.data.Scalar)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     scans = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Scan)]
     loops = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, LoopRegion) and not node.pinned_by]
     assert len(scans) == 1 and not loops
@@ -127,7 +127,7 @@ def test_a_counter_read_after_its_bump_sees_the_inclusive_value():
     )
     for program, want in wanted:
         sdfg = program.to_sdfg(simplify=False)
-        canonicalize(sdfg, validate=True, peel_limit=4)
+        canonicalize(sdfg, validate=True)
         start, cnt = np.zeros(size, np.int64), np.zeros(1, np.int64)
         sdfg(m=m, start=start, cnt=cnt, N=size)
         assert np.array_equal(start, want)
@@ -139,7 +139,7 @@ def test_a_scalar_staging_the_bump_is_kept_when_the_body_reads_it():
     size = 37
     m = np.random.default_rng(0).uniform(-1.0, 1.0, size)
     sdfg = bumped_counter_staged_and_stored.to_sdfg(simplify=False)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     start = np.zeros(size, np.int64)
     sdfg(m=m, start=start, N=size)
     assert np.array_equal(start, np.cumsum(m > 0.0))

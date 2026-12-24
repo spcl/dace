@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``MegaKernelOptimization``: which chains of GPU kernels one persistent kernel runs, the cooperative kernel and its
 host-side sizing, the grid barriers between dependent stages, and the fused kernel itself."""
 
@@ -970,20 +971,16 @@ N_ROWS, M_COLS = dace.symbol("N_ROWS"), dace.symbol("M_COLS")
 
 
 @dace.program
-def transpose_then_flip(
-    a: dace.float64[N_ROWS, M_COLS, M_COLS],
-    b: dace.float64[N_ROWS, M_COLS, M_COLS],
-    c: dace.float64[N_ROWS, M_COLS, M_COLS],
-):
+def row_sums_then_flip(a: dace.float64[N_ROWS, M_COLS], b: dace.float64[N_ROWS], c: dace.float64[N_ROWS]):
     for i in dace.map[0:N_ROWS]:
-        b[i] = np.transpose(a[i])
+        b[i] = np.sum(a[i])
     for i in dace.map[0:N_ROWS]:
         c[i] = b[N_ROWS - 1 - i] * 2.0
 
 
 def megakernel_with_a_library_node() -> dace.SDFG:
-    """Two kernels, the first holding a ``Transpose`` per iteration, as one cooperative megakernel."""
-    sdfg = transpose_then_flip.to_sdfg(simplify=True)
+    """Two kernels, the first holding a ``Reduce`` per iteration, as one cooperative megakernel."""
+    sdfg = row_sums_then_flip.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True, validate_all=False, target="gpu")
     offload_to_gpu(sdfg)
     sdfg = finalize_for_target(sdfg, "gpu", validate=True) or sdfg
@@ -1014,7 +1011,7 @@ def test_a_library_node_in_a_megakernel_takes_no_block_collective():
         for n, parent in sdfg.all_nodes_recursive()
     ), "the megakernel holds a grid barrier, so its body runs per thread"
     libs = [(n, st) for n, st in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.LibraryNode)]
-    assert libs, "the transpose is still a library node before expansion"
+    assert libs, "the row sum is still a library node before expansion"
     for node, state in libs:
         assert in_kernel_block_implementation(node, state) is None
 

@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """This module contains classes that implement a map->for loop transformation."""
 
+import ast
 import copy
+from typing import TYPE_CHECKING, Optional
 
 import dace
 from dace import dtypes, properties, subsets, symbolic
@@ -14,6 +16,9 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion
 from dace.transformation import transformation
 from dace.transformation.dataflow.trivial_map_elimination import inline_freed_nested_sdfgs
+
+if TYPE_CHECKING:
+    from dace.transformation.interstate.multistate_inline import OuterNames
 
 
 def dynamic_range_ref(sdfg: SDFG, memlet: Memlet) -> str:
@@ -71,15 +76,76 @@ def _map_body_has_data_dependent_wcr(graph: SDFGState, map_entry: nodes.MapEntry
     return False
 
 
+def writes_scanned_segments(state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Whether the body of ``entry`` writes at an offset it reads from a prefix sum whose segments no fact states: the
+    iterations own disjoint segments (a lifted counter's), and nothing on the lowered loop shows it."""
+    # Import cycle: the analyses import the transformations package
+    from dace.libraries.standard.nodes.scan import Scan
+    from dace.transformation.passes.analysis import array_facts
+
+    sdfg = state.sdfg
+    ranks: dict[str, bool] = {}
+
+    def unstated(name: str) -> bool:
+        """Whether ``name`` is an array a scan of ``sdfg`` fills and no fact at ``state`` orders."""
+        if name not in ranks:
+            scans = [writer for writer, e in array_facts.write_edges(sdfg, name) if isinstance(e.src, Scan)]
+            ranks[name] = bool(scans) and not (
+                any(
+                    fact.kind is symbolic.FactKind.ORDER and fact.width != 0
+                    for fact in array_facts.facts_at(sdfg, state, [name])
+                )
+                # The scan may share the state of the map that reads it
+                or array_facts.scan_segments([scans[0], *array_facts.preceding_chain(scans[0])[0]], scans[0], name)
+            )
+        return ranks[name]
+
+    for node in state.scope_subgraph(entry).nodes():
+        if not isinstance(node, nodes.NestedSDFG):
+            continue
+        sources = {e.dst_conn: state.memlet_path(e)[0].src for e in state.in_edges(node) if not e.data.is_empty()}
+        ranked = {c for c, src in sources.items() if isinstance(src, nodes.AccessNode) and unstated(src.data)}
+        if not ranked:
+            continue
+        nested = list(node.sdfg.all_sdfgs_recursive())
+        reads = [
+            (name, {str(s) for s in symbolic.symbols_in_ast(ast.parse(value))})
+            for inner in nested
+            for edge in inner.all_interstate_edges()
+            for name, value in edge.data.assignments.items()
+        ] + [
+            (name, {str(s) for s in symbolic.pystr_to_symbolic(value).free_symbols})
+            for inner in nested[1:]
+            for name, value in inner.parent_nsdfg_node.symbol_mapping.items()
+        ]
+        # An inner counter adds its own rank to the outer one's: every symbol assigned from an offset is one
+        offsets: set[str] = set()
+        while grown := {name for name, used in reads if used & (ranked | offsets)} - offsets:
+            offsets |= grown
+        if any(
+            offsets & {str(s) for s in subset.free_symbols}
+            for inner in nested
+            for inner_state in inner.states()
+            for access in inner_state.data_nodes()
+            for edge in inner_state.in_edges(access)
+            if (subset := edge.data.get_dst_subset(edge, inner_state)) is not None
+        ):
+            return True
+    return False
+
+
 def proven_beyond_loops(state: SDFGState, entry: nodes.MapEntry) -> bool:
     """Whether ``entry``'s parallelism is a proof LoopToMap cannot redo on the lowered loop: a range read from data,
-    a reduction scattered through a computed index, or a reduction the program declares at the map's exit. A hint is
-    never trusted: a wavefront front's independence LoopToMap proves again on the loop."""
+    a reduction scattered through a computed index, segments a prefix sum starts and no fact states, or a reduction the
+    program declares at the map's exit. A hint is never trusted: a wavefront front's independence LoopToMap proves
+    again on the loop."""
     return (
         # The loop's bounds would be no integers fixed before it, which no proof analyzes
         any(not conn.startswith("IN_") for conn in entry.in_connectors)
         # A computed index (``np.add.at``) has no affine accumulator to re-prove
         or _map_body_has_data_dependent_wcr(state, entry)
+        # A segment's start is a data read, opaque to the dependence test without the segments' fact
+        or writes_scanned_segments(state, entry)
         # The boundary form a lift would make
         or any(e.data.wcr is not None for e in state.out_edges(state.exit_node(entry)))
     )
@@ -113,11 +179,16 @@ class MapToForLoop(transformation.SingleStateTransformation):
     #: the wrapper is inlined that is a fresh successor of the state passed in, not the state itself.
     target_state: SDFGState | None = None
 
+    #: Set by a sweep that changes nothing between two applications: the names of the SDFG are collected once then.
+    keep_names: bool = False
+    names: Optional["OuterNames"] = None
+
     keep_external_proofs = properties.Property(
         dtype=bool,
         default=False,
         desc="Refuse a map whose parallelism LoopToMap cannot prove again on the lowered loop: one whose range reads "
-        "data, one whose body scatters a reduction through a data-dependent index, and one that reduces at its exit.",
+        "data, one whose body scatters a reduction through a data-dependent index, one that writes the segments a prefix "
+        "sum starts when no fact states them, and one that reduces at its exit.",
     )
 
     inline_freed = properties.Property(
@@ -217,6 +288,16 @@ class MapToForLoop(transformation.SingleStateTransformation):
 
         # Avoid import loop
         from dace.transformation.helpers import nest_state_subgraph
+        from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNestedSDFGInputs
+        from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG, OuterNames
+
+        names = None
+        if self.keep_names:
+            # A nested SDFG lowered in between changed the labels below this one: only the last SDFG's names are kept
+            if self.names is None or self.names.sdfg is not sdfg:
+                self.names = OuterNames(sdfg)
+            names = self.names
+            names.discard(graph)
 
         # Retrieve map entry and exit nodes.
         map_entry = self.map_entry
@@ -332,9 +413,6 @@ class MapToForLoop(transformation.SingleStateTransformation):
         # state. ``graph`` stays in place as an empty placeholder;
         # the parent CFR sees ``graph -> target_state`` and any
         # external interstate references to ``graph`` remain valid.
-        from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNestedSDFGInputs
-        from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
-
         parent_cfr = graph.parent_graph
 
         expand = ExpandNestedSDFGInputs()
@@ -370,6 +448,11 @@ class MapToForLoop(transformation.SingleStateTransformation):
                 if was_start:
                     parent_cfr.start_block = parent_cfr.node_id(graph)
                 self.target_state = target_state
+            if names is not None:
+                names.add(graph)
+                if target_state is not graph:
+                    names.add(target_state)
+                inline.names = names
             inline.apply(target_state, sdfg)
             # After inline, the NSDFG node is gone and the LoopRegion
             # has been hoisted into the parent CFR. Clear the stale
@@ -377,6 +460,9 @@ class MapToForLoop(transformation.SingleStateTransformation):
             # (it was reparented, not destroyed).
             self.nsdfg = None
 
+        wrapped = self.nsdfg is not None
         if self.inline_freed:
-            inline_freed_nested_sdfgs(sdfg, freed)
+            inline_freed_nested_sdfgs(sdfg, freed, None if wrapped else names)
+        if wrapped and names is not None:
+            names.add(graph)
         return node, nstate

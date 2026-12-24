@@ -13,7 +13,8 @@ from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, is_read, is_written
 from dace.subsets import Subset
-from dace.symbolic import as_expr
+from dace.symbolic import as_basic, as_expr
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import (
     get_init_assignment,
     get_loop_end,
@@ -52,10 +53,7 @@ def _has_outer_carry(subset: Subset | None, iv: str) -> bool:
     iv_sym = symbolic.pystr_to_symbolic(iv)
     for rb, re_, _ in subset.ndrange():
         for expr in (rb, re_):
-            try:
-                e = symbolic.pystr_to_symbolic(str(expr))
-            except Exception:
-                return True  # unparseable -> assume the worst
+            e = symbolic.pystr_to_symbolic(str(as_basic(expr)))
             # Equalized: e is reparsed here while iv_sym is minted from the name, so membership by
             # identity misses the dependence and reports the index as independent of the loop.
             e, iv = symbolic.equalize_symbols_across(e, iv_sym)
@@ -73,7 +71,7 @@ def _outer_axis_independent(outer: LoopRegion, inner: LoopRegion, pre: list[SDFG
     written: OrderedSet[str] = OrderedSet()
     for st in states:
         for n in st.nodes():
-            if isinstance(n, nodes.AccessNode) and st.in_degree(n) > 0:
+            if isinstance(n, nodes.AccessNode) and is_written(st, n):
                 written.add(n.data)
 
     for st in states:
@@ -98,9 +96,7 @@ def _accumulates_across_outer(
             written |= set(_body_written_names(inner))
             continue
         for st in group:
-            for n in st.data_nodes():
-                if st.in_degree(n) == 0 and st.out_degree(n) > 0 and n.data not in written:
-                    exposed.add(n.data)
+            exposed |= loop_analysis.upward_exposed_reads(st) - written
             for n in st.data_nodes():
                 for e in st.in_edges(n):
                     if e.data.is_empty():
@@ -136,7 +132,7 @@ def _body_written_names(inner: LoopRegion) -> OrderedSet[str]:
         names.update(e.data.assignments.keys())
     for st in inner.states():
         for n in st.nodes():
-            if isinstance(n, nodes.AccessNode) and st.in_degree(n) > 0:
+            if isinstance(n, nodes.AccessNode) and is_written(st, n):
                 names.add(n.data)
     return names
 

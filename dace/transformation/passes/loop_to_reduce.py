@@ -110,10 +110,8 @@ class _Reduction(NamedTuple):
     array_subset: subsets.Subset
 
 
-def lift_scalar_reductions(
-    sdfg: SDFG, permissive: bool = False, prefer: str = "reduce-libnode", only: list[LoopRegion] | None = None
-) -> int | None:
-    """Lift scalar-accumulator loops to ``Reduce`` nodes or WCR-scalar loops.
+def lift_scalar_reductions(sdfg: SDFG, permissive: bool = False, only: list[LoopRegion] | None = None) -> int | None:
+    """Lift scalar-accumulator loops to ``Reduce`` nodes.
 
     :returns: The number of reductions lifted, zero for a distributing-only rewrite, or ``None`` for no change.
     """
@@ -132,11 +130,7 @@ def lift_scalar_reductions(
             if info is None:
                 continue
             with memoize_facts(sdfg, active=False):
-                if prefer == "wcr-scalar":
-                    # Carry pinned_by onto the replacement loop to keep nested reductions sequential.
-                    _lift_wcr_scalar(parent, node, info)
-                else:
-                    _lift(parent, node, info)
+                _lift(parent, node, info)
             forget_all_facts(sdfg)
             count += 1
 
@@ -200,6 +194,7 @@ def distribute_accumulator_loops(sdfg: SDFG) -> int:
     changed = True
     while changed:
         changed = False
+        in_order: dict[LoopRegion, bool] = {}  # the loops asked for an early exit, until a split
         for loop in list(sdfg.all_control_flow_regions(recursive=True)):
             if not isinstance(loop, LoopRegion):
                 continue
@@ -209,8 +204,11 @@ def distribute_accumulator_loops(sdfg: SDFG) -> int:
                 continue
             # Splitting inside an outer loop leaves its body sequential unless the outer loop breaks out.
             outer = innermost_loop(nest[-1])
-            if outer is not None and not breaks_out(outer):
-                continue
+            if outer is not None:
+                if outer not in in_order:
+                    in_order[outer] = breaks_out(outer)
+                if not in_order[outer]:
+                    continue
             if writes_only_accumulators(loop) and LoopFission.can_fission(loop) and LoopFission.fission(loop):
                 # Split enclosing levels in turn after the innermost.
                 for level in nest[1:]:
@@ -1370,113 +1368,6 @@ def _lift(parent: ControlFlowRegion, loop: LoopRegion, info: _Reduction):
     red = red_state.add_reduce(info.wcr, axes=list(range(len(info.array_subset))), identity=None)
     red_state.add_edge(arr, None, red, "_in", mm.Memlet(data=info.array, subset=info.array_subset))
     red_state.add_edge(red, "_out", dst, None, mm.Memlet(data=dest_name, subset=dest_subset))
-
-
-def _lift_wcr_scalar(parent: ControlFlowRegion, loop: LoopRegion, info: _Reduction):
-    """Replace ``loop`` with seeded explicit loop carrying a WCR-on-scalar memlet and writeback for mapping."""
-
-    root = _owner_sdfg(parent)
-
-    was_start = parent.start_block is loop
-    in_edges = list(parent.in_edges(loop))
-    out_edges = list(parent.out_edges(loop))
-    extra_assignments: dict[str, str] = {}
-
-    accum_in_arrays = info.accum in root.arrays
-    dtype = root.arrays[info.accum].dtype if accum_in_arrays else root.symbols[info.accum]
-    priv_name, _ = root.add_scalar(f"_priv_{info.accum}", dtype=dtype, transient=True, find_new_name=True)
-
-    init_state = parent.add_state(loop.label + "_priv_init", is_start_block=was_start)
-    if accum_in_arrays:
-        seed_r = init_state.add_read(info.accum)
-        seed_w = init_state.add_write(priv_name)
-        init_state.add_edge(
-            seed_r, None, seed_w, None, mm.Memlet(data=info.accum, subset=copy.deepcopy(info.accum_subset))
-        )
-    else:
-        seed = init_state.add_tasklet("seed", set(), {"_out"}, f"_out = {info.accum}")
-        init_state.add_edge(
-            seed,
-            "_out",
-            init_state.add_write(priv_name),
-            None,
-            mm.Memlet(data=priv_name, subset=subsets.Range([(0, 0, 1)])),
-        )
-
-    new_loop = LoopRegion(
-        loop.label + "_priv",
-        condition_expr=loop.loop_condition.as_string,
-        loop_var=loop.loop_variable,
-        initialize_expr=loop.init_statement.as_string,
-        update_expr=loop.update_statement.as_string,
-    )
-    # Carry the sequential pin so nested reductions stay sequential downstream.
-    new_loop.pinned_by = loop.pinned_by
-    parent.add_node(new_loop, ensure_unique_name=True)  # derived label; wired below by object ref
-
-    body = new_loop.add_state(loop.label + "_body", is_start_block=True)
-    arr_an = body.add_read(info.array)
-    priv_an = body.add_write(priv_name)
-    # Project the widened reduction axis back onto its per-iteration index; invariant axes stay.
-    iter_sym = symbolic.pystr_to_symbolic(loop.loop_variable)
-    loop_start = loop_analysis.get_init_assignment(loop)
-    loop_end = loop_analysis.get_loop_end(loop)
-    loop_stride = loop_analysis.get_loop_stride(loop)
-    facts = SymbolResolver().facts_at(loop)
-    per_iter_ranges = []
-    for axis, (lo, hi, st) in enumerate(info.array_subset.ndrange()):
-        # The reduction axis is the one whose element count matches the iteration count.
-        is_reduction_axis = False
-        coeff = None
-        if loop_start is not None and loop_end is not None and loop_stride is not None and loop_stride != 0 and st != 0:
-            coeff = symbolic.simplify(st / loop_stride, facts)
-            axis_elems = symbolic.simplify((hi - lo) / st + 1, facts)
-            iters = symbolic.simplify((loop_end - loop_start) / loop_stride + 1, facts)
-            if (
-                symbolic.integral_quotient(coeff)
-                and symbolic.ask(symbolic.predicate_relation(symbolic.Predicate.POSITIVE, coeff), facts)
-                is symbolic.Truth.TRUE
-                and not symbolic.inequal_symbols(axis_elems, iters)
-            ):
-                is_reduction_axis = True
-        if is_reduction_axis:
-            idx = symbolic.simplify(coeff * iter_sym + (lo - coeff * loop_start), facts)
-            per_iter_ranges.append((idx, idx, 1))
-        else:
-            per_iter_ranges.append((lo, hi, st))
-    body.add_edge(
-        arr_an,
-        None,
-        priv_an,
-        None,
-        mm.Memlet(
-            data=info.array,
-            subset=subsets.Range(per_iter_ranges),
-            other_subset=subsets.Range([(0, 0, 1)]),
-            wcr=info.wcr,
-        ),
-    )
-
-    wb_state = parent.add_state(loop.label + "_priv_wb")
-    if accum_in_arrays:
-        wb_r = wb_state.add_read(priv_name)
-        wb_w = wb_state.add_write(info.accum)
-        wb_state.add_edge(wb_r, None, wb_w, None, mm.Memlet(data=info.accum, subset=copy.deepcopy(info.accum_subset)))
-    else:
-        extra_assignments[info.accum] = priv_name
-
-    parent.add_edge(init_state, new_loop, dace.InterstateEdge())
-    parent.add_edge(new_loop, wb_state, dace.InterstateEdge())
-    for e in in_edges:
-        parent.add_edge(e.src, init_state, e.data)
-    for e in out_edges:
-        assigns = dict(e.data.assignments or {})
-        assigns.update(extra_assignments)
-        cond = e.data.condition.as_string if e.data.condition is not None else "1"
-        parent.add_edge(wb_state, e.dst, dace.InterstateEdge(condition=cond, assignments=assigns))
-    parent.remove_node(loop)
-    if accum_in_arrays:
-        expose_as_input(root, info.accum)
 
 
 def staged_elsewhere(sdfg: SDFG, loop: LoopRegion, staged: list[nodes.AccessNode]) -> bool:

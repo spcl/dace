@@ -33,7 +33,7 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.subsets import as_range
-from dace.symbolic import as_expr, simplified
+from dace.symbolic import as_expr
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import loop_analysis
@@ -49,6 +49,7 @@ from dace.transformation.passes.canonicalize import guard_values
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.induction_variable_substitution import staged_iedge_rhs
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
+from dace.utils import find_new_name
 
 #: ``(start, end, conditional block, guard, true branch)`` of an ascending, break-free guarded loop.
 LoopSkeleton = tuple[
@@ -142,20 +143,6 @@ class _Match2D(NamedTuple):
     input_array: str
     shape: list[Any]
     last_wins: bool = False
-
-
-class MatchPredIndex(NamedTuple):
-    """A matched "last index at which a predicate holds" loop."""
-
-    loop: LoopRegion
-    parent: ControlFlowRegion
-    idx_carrier: str
-    seed: Any
-    guard_code: str
-    guard_inputs: list[tuple[str, mm.Memlet]]
-    iter_start: Any
-    iter_end: Any
-    offset: Any = 0  # carrier is ``loop_var + offset``
 
 
 class GuardReadWiring(ast.NodeTransformer):
@@ -395,18 +382,11 @@ def neutral_extreme(numeric_type: type, op: dtypes.ReductionType) -> int | float
 class ArgReductionLift:
     """Arg-reduction matching and rewriting mixed into ``LiftReductions``."""
 
-    tie_break: str
     _only: list[LoopRegion] | None
 
     def _resolve_last_wins(self, op_ast: CompareOp, has_index: bool) -> bool:
-        """Whether ties keep the last occurrence (True) or the first (False), from ``tie_break`` or guard strictness."""
-        if not has_index:
-            return False
-        if self.tie_break == "first":
-            return False
-        if self.tie_break == "last":
-            return True
-        return op_ast in (ast.GtE, ast.LtE)
+        """Whether ties keep the last occurrence (True) or the first (False), from the guard's strictness."""
+        return has_index and op_ast in (ast.GtE, ast.LtE)
 
     def _contains_break(self, block: ControlFlowBlock) -> bool:
         """Whether ``block`` contains a :class:`BreakBlock` anywhere beneath it."""
@@ -446,12 +426,6 @@ class ArgReductionLift:
             if m2 is not None:
                 self._rewrite_2d(m2, sd)
                 replaced.update(id(r) for r in region.all_control_flow_regions())
-                rewritten += 1
-                continue
-            # Predicate-index loop with no value carrier.
-            mp = self.match_predicate_index(region, sd, skeleton) if skeleton is not None else None
-            if mp is not None:
-                self.rewrite_predicate_index(mp, sd)
                 rewritten += 1
                 continue
             # Max/min/any/all fold into one element, nested to any depth.
@@ -776,7 +750,6 @@ class ArgReductionLift:
         self,
         rhs: str,
         loop: LoopRegion,
-        sdfg: SDFG,
         array: str,
         base: Any,
         coeff: Any,
@@ -838,7 +811,7 @@ class ArgReductionLift:
         writes = state_scalar_writes(state, sdfg)
         if writes is None or carrier not in writes:
             return False, None, 0
-        if not self.scalar_value_matches(writes[carrier], loop, sdfg, array, base, coeff, transform, prep):
+        if not self.scalar_value_matches(writes[carrier], loop, array, base, coeff, transform, prep):
             return False, None, 0
         others = [name for name in writes if name != carrier]
         if len(others) > 1:
@@ -1893,15 +1866,18 @@ class ArgReductionLift:
 
         buf, _ = sdfg.add_array(f"_argf_buf_{m.loop.label}", [n_elems], arr_dtype, transient=True, find_new_name=True)
 
-        # Materialize ``buf[_j] = f(input_array[slice_lo + _j])``.
+        # Materialize ``buf[_j] = f(input_array[slice_lo + _j])``; a length or an index named ``_j`` is a value from
+        # outside of the map.
         mat_state = m.parent.add_state(m.loop.label + "_argf")
-        gather = self._gather_range(m, slice_lo, slice_lo)[0] + symbolic.symbol("_j")
+        first = self._gather_range(m, slice_lo, slice_lo)[0]
+        element = find_new_name("_j", symbolic.free_symbol_names([first, n_elems]))
+        gather = first + symbolic.symbol(element)
         mat_state.add_mapped_tasklet(
             name="transform_gather",
-            map_ranges={"_j": (0, n_elems - 1, 1)},
+            map_ranges={element: (0, n_elems - 1, 1)},
             inputs={"__in": mm.Memlet(data=m.input_array, subset=subsets.Range([(gather, gather, 1)]))},
             code=f"__out = {m.transform}(__in)",
-            outputs={"__out": mm.Memlet(data=buf, subset="_j")},
+            outputs={"__out": mm.Memlet(data=buf, subset=element)},
             external_edges=True,
         )
 
@@ -1934,217 +1910,6 @@ class ArgReductionLift:
             read, None, node, "_in", mm.Memlet(data=buf, subset=subsets.Range([(0, symbolic.simplify(n_elems - 1), 1)]))
         )
         reduce_state.add_edge(node, "_out", write, None, mm.Memlet(data=out_name, subset=output_subset))
-
-    def match_predicate_index(
-        self, loop: LoopRegion, sdfg: SDFG, skeleton: LoopSkeleton | None = None
-    ) -> MatchPredIndex | None:
-        """Match ``for i: if pred(a[i]): j = i`` with invariant offset and loop-invariant seed."""
-        skeleton = skeleton if skeleton is not None else self.guarded_loop_skeleton(loop, sdfg)
-        if skeleton is None or symbolic.simplify(required(loop_analysis.get_loop_stride(loop))) != 1:
-            return None
-        start, end, cond_block, cond_codeblock, true_branch = skeleton
-
-        written = self.true_branch_writes_index_only(true_branch, loop, sdfg)
-        if written is None or self._classify_carrier(written[0], sdfg)[0] is None:
-            return None
-        idx_carrier, offset = written
-
-        # ``loop.edges()`` is the pre-guard binding chain.
-        bindings: dict[str, str] = {}
-        for e in loop.edges():
-            if not e.data.is_unconditional():
-                return None
-            for lhs, rhs in (e.data.assignments or {}).items():
-                if lhs in bindings or lhs == idx_carrier or lhs == loop.loop_variable:
-                    return None  # rebound in one iteration: order-dependent
-                bindings[lhs] = str(rhs)
-        prep = self.prep_scalar_bindings(loop, sdfg, cond_block)
-        if prep is None:
-            return None
-        for name, text in prep.items():
-            if name in bindings or name == idx_carrier or name == loop.loop_variable:
-                return None
-            bindings[name] = text
-
-        guard_text = self.condition_expression(loop, cond_block, cond_codeblock)
-        wired = self.wire_guard(guard_text, bindings, idx_carrier, loop, sdfg)
-        if wired is None:
-            return None
-        guard_code, guard_inputs = wired
-
-        seed = self.predicate_seed(loop, idx_carrier, bindings, start + offset, sdfg)
-        if seed is None or any(str(sym) in bindings for sym in offset.free_symbols):
-            return None
-        return MatchPredIndex(
-            loop=loop,
-            parent=loop.parent_graph,
-            idx_carrier=idx_carrier,
-            seed=seed,
-            guard_code=guard_code,
-            guard_inputs=guard_inputs,
-            iter_start=start,
-            iter_end=end,
-            offset=offset,
-        )
-
-    def true_branch_writes_index_only(
-        self, true_branch: ControlFlowBlock, loop: LoopRegion, sdfg: SDFG | None = None
-    ) -> tuple[str, Any] | None:
-        """Return the sole index carrier write ``idx = loop_var + c`` when the branch has no other effects."""
-        if not isinstance(true_branch, ControlFlowRegion):
-            return None
-        written = None
-        for e in true_branch.edges():
-            if not e.data.is_unconditional():
-                return None
-            for lhs, rhs in (e.data.assignments or {}).items():
-                offset = self.loop_var_offset(str(rhs).strip(), loop)
-                if written is not None or offset is None:
-                    return None
-                written = (lhs, offset)
-        for n in true_branch.nodes():
-            if not isinstance(n, SDFGState):
-                return None  # nested control flow is refused
-            if len(n.nodes()) == 0:
-                continue
-            if written is not None or sdfg is None:
-                return None  # node work is a side effect
-            writes = state_scalar_writes(n, sdfg)
-            if writes is None or len(writes) != 1:
-                return None
-            name, rhs = next(iter(writes.items()))
-            offset = self.loop_var_offset(rhs, loop)
-            if offset is None:
-                return None
-            written = (name, offset)
-        return written
-
-    def wire_guard(
-        self, guard_str: str, bindings: dict[str, str], idx_carrier: str, loop: LoopRegion, sdfg: SDFG
-    ) -> tuple[str, list[tuple[str, mm.Memlet]]] | None:
-        """Turn the branch guard into mask-tasklet code plus the data inputs it reads."""
-        try:
-            tree = ast.parse(guard_str, mode="eval").body
-        except SyntaxError:
-            return None
-        # One round per binding suffices for an acyclic chain.
-        for round_index in range(len(bindings) + 1):
-            finder = astutils.ASTFindReplace(dict(bindings))
-            tree = finder.visit(tree)
-            if finder.replace_count == 0:
-                break
-        else:
-            return None
-
-        wiring = GuardReadWiring(sdfg, loop)
-        tree = wiring.visit(tree)
-        # A guard that reads the carrier (``and p < 0``) closes after its first hit: no last index
-        if wiring.refused or any(memlet.data == idx_carrier for _, memlet in wiring.reads.values()):
-            return None
-        connectors = OrderedSet(conn for conn, memlet in wiring.reads.values())
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Name):
-                continue
-            if node.id in connectors or node.id == loop.loop_variable:
-                continue
-            if node.id == idx_carrier or node.id in bindings or node.id not in sdfg.symbols:
-                return None
-        code = ast.unparse(ast.fix_missing_locations(tree))
-        return code, list(wiring.reads.values())
-
-    def predicate_seed(
-        self,
-        loop: LoopRegion,
-        idx_carrier: str,
-        bindings: dict[str, str],
-        start: Any,
-        sdfg: SDFG | None = None,
-    ) -> Any | None:
-        """``idx_carrier``'s pre-loop value, iff loop-invariant and provably ``<= start``."""
-        parent = loop.parent_graph
-        cur: ControlFlowBlock = loop
-        rhs: str | None = None
-        walked: OrderedSet[Any] = OrderedSet()
-        while rhs is None:
-            ins = parent.in_edges(cur)
-            if len(ins) != 1:
-                return None
-            edge = ins[0]
-            rhs = (edge.data.assignments or {}).get(idx_carrier)
-            if rhs is None and isinstance(edge.src, SDFGState) and sdfg is not None:
-                writes = state_scalar_writes(edge.src, sdfg)
-                if writes is not None and idx_carrier in writes:
-                    rhs = writes[idx_carrier]
-            if rhs is None:
-                if not isinstance(edge.src, SDFGState) or edge.src in walked:
-                    return None  # cycle has no single pre-loop value
-                walked.add(edge.src)
-                cur = edge.src
-        seed = parse_or_none.parse_or_none(str(rhs))
-        if seed is None:
-            return None
-        blocked = OrderedSet([loop.loop_variable, idx_carrier, *bindings])
-        if any(str(s) in blocked for s in seed.free_symbols):
-            return None
-        try:
-            if not bool(simplified(as_expr(seed) - as_expr(start)) <= 0):
-                return None
-        except TypeError:
-            return None
-        return seed
-
-    def rewrite_predicate_index(self, m: MatchPredIndex, sdfg: SDFG) -> None:
-        """Replace the loop with ``init(seed) -> Map(masked index, WCR max) -> bind``."""
-        desc = sdfg.arrays.get(m.idx_carrier)
-        idx_dtype = desc.dtype if desc is not None else sdfg.symbols[m.idx_carrier]
-        priv, _ = sdfg.add_scalar(f"_pred_index_{m.loop.label}", idx_dtype, transient=True, find_new_name=True)
-        seed_str = symbolic.symstr(m.seed)
-        priv_subset = subsets.Range([(0, 0, 1)])
-
-        init_state = m.parent.add_state(m.loop.label + "_predidx_init")
-        seed_tasklet = init_state.add_tasklet("pred_index_seed", {}, dict.fromkeys(["__out"]), f"__out = {seed_str}")
-        init_state.add_edge(
-            seed_tasklet,
-            "__out",
-            init_state.add_write(priv),
-            None,
-            mm.Memlet(data=priv, subset=copy.deepcopy(priv_subset)),
-        )
-
-        # False mask returns the seed, so all-false ranges leave the scalar untouched.
-        ivar = m.loop.loop_variable
-        map_state = m.parent.add_state(m.loop.label + "_predidx")
-        map_state.add_mapped_tasklet(
-            name="pred_index",
-            map_ranges={ivar: subsets.Range([(symbolic.simplify(m.iter_start), symbolic.simplify(m.iter_end), 1)])},
-            inputs={conn: copy.deepcopy(memlet) for conn, memlet in m.guard_inputs},
-            code=f"__out = (({ivar} + ({symbolic.symstr(m.offset)})) if ({m.guard_code}) else ({seed_str}))",
-            outputs={"__out": with_wcr(mm.Memlet(data=priv, subset=copy.deepcopy(priv_subset)), "max")},
-            external_edges=True,
-        )
-
-        m.parent.add_edge(init_state, map_state, dace.InterstateEdge())
-        if m.idx_carrier in sdfg.arrays:
-            bind_state = m.parent.add_state(m.loop.label + "_predidx_bind")
-            bind_task = bind_state.add_tasklet("pred_index_bind", {"__in": None}, {"__out": None}, "__out = __in")
-            bind_state.add_edge(
-                bind_state.add_read(priv),
-                None,
-                bind_task,
-                "__in",
-                mm.Memlet(data=priv, subset=copy.deepcopy(priv_subset)),
-            )
-            bind_state.add_edge(
-                bind_task,
-                "__out",
-                bind_state.add_write(m.idx_carrier),
-                None,
-                mm.Memlet(data=m.idx_carrier, subset=copy.deepcopy(priv_subset)),
-            )
-            m.parent.add_edge(map_state, bind_state, dace.InterstateEdge())
-            replace_loop(m.parent, m.loop, init_state, bind_state)
-        else:
-            replace_loop(m.parent, m.loop, init_state, map_state, bind={m.idx_carrier: priv})
 
     def _unguarded_nest(self, loop: LoopRegion) -> list[LoopRegion] | None:
         """The perfect nest from ``loop``, each level reached by unconditional edges without assignments."""

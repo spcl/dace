@@ -11,7 +11,6 @@ from .full_map_fusion import FullMapFusion
 from .fuse_maps import FuseMaps
 from .fusion_inline import FuseStates, InlineSDFGs
 from .gpu_block_size_selection import SelectGPUDeviceBlockSize, pick_gpu_block_size, select_gpu_device_block_size
-from .instrument_with_timer import InstrumentWithTimer
 from .loop_local_memory_reduction import LoopLocalMemoryReduction
 from .loop_range_reduction import LoopRangeReduction
 from .memlet_access_policies import AssignLoopCursors

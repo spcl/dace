@@ -16,7 +16,7 @@ import sympy as sp
 import z3
 
 from dace import symbolic
-from dace.transformation.passes.analysis import smt_dependence
+from dace.transformation.passes.analysis import array_facts, smt_dependence
 
 #: ``z3-solver`` is a hard dependency of this branch (``pyproject.toml`` marks it "Not optional":
 #: LoopToMap and the canonicalize parallelization band query the oracle), so an absent solver is a
@@ -375,17 +375,17 @@ def test_a_declared_unbounded_nondecreasing_input_admits_no_decreasing_witness()
     """``p[0] > p[1]`` fires only on a decreasing ``p``: with ``p`` declared nondecreasing (no bounds stated) the
     guard can never hold, so no witness may name it -- the bounded declaration already refused it."""
     assert isinstance(conflict_witness("p[0] > p[1]", None), dict), "undeclared, the guard input can decrease"
-    unbounded = {"p": (symbolic.Premise(symbolic.PremiseKind.ORDER),)}
+    unbounded = {"p": (symbolic.Premise(symbolic.FactKind.ORDER),)}
     assert conflict_witness("p[0] > p[1]", unbounded) is None
-    bounded = {"p": (symbolic.Premise(symbolic.PremiseKind.ORDER, sp.Integer(0), N - 1),)}
+    bounded = {"p": (symbolic.Premise(symbolic.FactKind.ORDER, sp.Integer(0), N - 1),)}
     assert conflict_witness("p[0] > p[1]", bounded) is None
 
 
 def test_a_declared_strict_bound_excludes_its_lower_end_from_the_witness_search():
     """``p[0] < 1`` fires on a nonnegative ``p`` (``p[0] == 0``) but never on a positive one: the strict lower bound
     ``p > 0`` of an integer entry is ``p >= 1``."""
-    nonnegative = {"p": (symbolic.Premise(symbolic.PremiseKind.BOUND, sp.Integer(0)),)}
-    positive = {"p": (symbolic.Premise(symbolic.PremiseKind.BOUND, sp.Integer(0), strict=True),)}
+    nonnegative = {"p": (symbolic.Premise(symbolic.FactKind.BOUND, sp.Integer(0)),)}
+    positive = {"p": (symbolic.Premise(symbolic.FactKind.BOUND, sp.Integer(0), strict=True),)}
     assert isinstance(conflict_witness("p[0] < 1", nonnegative), dict)
     assert conflict_witness("p[0] < 1", positive) is None
 
@@ -393,7 +393,7 @@ def test_a_declared_strict_bound_excludes_its_lower_end_from_the_witness_search(
 def test_a_declared_order_with_a_width_admits_no_closer_witness():
     """``p[1] < p[0] + 2`` never holds when ``p[0] + 2 <= p[1]``, and does when only ``p[0] <= p[1]``."""
     wide = {"p": (symbolic.disjoint_segments(0, N - 1, 2),)}
-    plain = {"p": (symbolic.Premise(symbolic.PremiseKind.ORDER, sp.Integer(0), N - 1),)}
+    plain = {"p": (symbolic.Premise(symbolic.FactKind.ORDER, sp.Integer(0), N - 1),)}
     assert isinstance(conflict_witness("p[1] < p[0] + 2", plain), dict)
     assert conflict_witness("p[1] < p[0] + 2", wide) is None
 
@@ -402,7 +402,7 @@ def test_a_declared_order_with_a_width_admits_no_closer_witness():
 def test_a_declared_order_with_a_width_per_segment_admits_no_closer_witness():
     """Segment ``x`` is ``2x + 1`` wide: ``p[2] < p[1] + 3`` never holds, ``p[2] < p[1] + 4`` can."""
     width = symbolic.pystr_to_symbolic("2 * x + 1")
-    ragged = {"p": (symbolic.Premise(symbolic.PremiseKind.ORDER, sp.Integer(0), None, width=width, element="x"),)}
+    ragged = {"p": (symbolic.Premise(symbolic.FactKind.ORDER, sp.Integer(0), None, width=width, element="x"),)}
     assert conflict_witness("p[2] < p[1] + 3", ragged) is None
     assert conflict_witness("p[1] < p[0] + 1", ragged) is None
     assert isinstance(conflict_witness("p[2] < p[1] + 4", ragged), dict)
@@ -413,7 +413,7 @@ def test_a_declared_fact_of_an_unencoded_kind_refuses_the_witness_search():
     naming a model (``p[i] == 0`` at two iterations) it never checked against the premise."""
     assert isinstance(conflict_witness("p[i] == 0", None), dict), "undeclared, both iterations can read 0"
     segment = {
-        "p": (symbolic.Premise(symbolic.PremiseKind.DISTINCT, group=symbolic.DistinctGroup.SEGMENT, segments="rows"),)
+        "p": (symbolic.Premise(symbolic.FactKind.DISTINCT, group=symbolic.DistinctGroup.SEGMENT, segments="rows"),)
     }
     assert conflict_witness("p[i] == 0", segment) is None
 
@@ -422,8 +422,20 @@ def test_a_declared_fact_on_a_two_dimensional_guard_input_refuses_the_witness_se
     """``p[i, i] < 0`` never fires on a nonnegative ``p``, but the read indices of a two-dimensional input do not
     name its elements to the one-dimensional encoding, so the search refuses rather than choosing ``p[i, i] < 0``."""
     assert isinstance(conflict_witness("p[i, i] < 0", None), dict), "undeclared, the guard input can be negative"
-    nonnegative = {"p": (symbolic.Premise(symbolic.PremiseKind.BOUND, sp.Integer(0)),)}
+    nonnegative = {"p": (symbolic.Premise(symbolic.FactKind.BOUND, sp.Integer(0)),)}
     assert conflict_witness("p[i, i] < 0", nonnegative) is None
+
+
+@pytest.mark.parametrize("name", ["M", "i_1", "i_2", "i_w", "i_r"])
+def test_a_symbol_named_like_an_iteration_copy_is_its_own_value(name: str):
+    """``A[i]`` meets ``A[s + 1]`` once ``i`` gets there, whatever ``s`` is called. An outer ``i_1`` was the solver's own
+    name for the first ``i``, which made the two accesses disjoint."""
+    fixed = symbolic.pystr_to_symbolic(name) + 1
+    assert smt_dependence.prove_disjoint_access_boxes([(I, I)], [(fixed, fixed)], "i", 0, N, 1) is False
+    assert smt_dependence.prove_read_ahead(fixed, I, "i", 0, N) is not True
+    assert smt_dependence.prove_no_write_after_read(fixed, I, "i", 0, N) is not True
+    stores = ([(I, I)], None), ([(fixed, fixed)], None)
+    assert array_facts.prove_disjoint_under_facts(*stores, "i", 0, N, 1, []) is False
 
 
 if __name__ == "__main__":

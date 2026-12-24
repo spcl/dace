@@ -259,7 +259,7 @@ def test_real_kernels_tile_exactly_their_lane_uniform_maps_and_stay_correct(name
 
     base, checker = mp.CORPORA["poly"][1](name)
     sd = copy.deepcopy(base)
-    mp.apply_config(sd, "canon+vec", mp.cpu_params(4))
+    mp.apply_config(sd, "canon+vec")
 
     maps, loops = REAL_KERNEL_SHAPES[name]
     assert map_shapes(sd) == maps

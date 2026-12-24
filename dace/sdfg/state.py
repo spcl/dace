@@ -1348,6 +1348,14 @@ class ControlGraphView(BlockGraphView, abc.ABC):
                 symbolic.symbol(k): symbolic.pystr_to_symbolic(v) if isinstance(k, str) else v for k, v in repl.items()
             }
 
+        # What a run-time check states inside this region names the same symbols and containers as its blocks
+        if self.sdfg is not None:
+            self.sdfg.premise_repo.replace_at(
+                self,
+                {str(k): v for k, v in symrepl.items()},
+                {k: str(v) for k, v in repl.items() if dtypes.validate_name(str(v))},
+            )
+
         if replace_in_graph:
             # Replace in inter-state edges
             for edge in self.edges():
@@ -1580,6 +1588,21 @@ def sdfg_scope_symbols(sdfg) -> dict[str, dtypes.typeclass]:
         for e in sdfg.edges():
             symbols.update(e.data.new_symbols(sdfg, symbols))
     return symbols
+
+
+#: What a state holds of its graph alone: the nodes and edges, their positions, and the scopes read off them.
+GRAPH_CONTENTS = (
+    "_nx",
+    "_nodes",
+    "_edges",
+    "_node_indices",
+    "_node_list",
+    "_scope_dict_toparent_cached",
+    "_scope_dict_tochildren_cached",
+    "_scope_tree_cached",
+    "_scope_leaves_cached",
+    "_entry_nodes_cached",
+)
 
 
 @make_properties
@@ -1874,16 +1897,25 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         unregister_regions(self, node, released)
 
     def move_contents_to(self, target: "SDFGState") -> None:
-        """Moves every node and edge of this state into ``target`` of the same SDFG. A move removes nothing: no
-        ordering is added (as :meth:`remove_node` adds for a removed node)."""
-        edges = [(e.src, e.src_conn, e.dst, e.dst_conn, e.data) for e in self.edges()]
-        moved = list(self.nodes())
-        for node in moved:
-            self.release_node(node)
-        for node in moved:
-            target.add_node(node)
-        for edge in edges:
-            target.add_edge(*edge)
+        """Moves every node and edge of this state into ``target``, an empty state of the same SDFG. The two exchange
+        their graphs whole, so nothing is removed and no ordering is added (as :meth:`remove_node` adds for a removed
+        node)."""
+        if target.sdfg is not self.sdfg or not target.is_empty():
+            raise ValueError(f"Cannot move {self.label} into {target.label}: not an empty state of the same SDFG")
+        nested = [
+            (node, subtree_regions(node))
+            for node in self.nodes()
+            if isinstance(node, nd.NestedSDFG) and node.sdfg is not None
+        ]
+        for node, regions in nested:
+            unregister_regions(self, node, regions)
+        for name in GRAPH_CONTENTS:
+            mine, theirs = getattr(self, name), getattr(target, name)
+            setattr(self, name, theirs)
+            setattr(target, name, mine)
+        for node, regions in nested:
+            node.sdfg.parent = target
+            register_regions(target, node, regions)
 
     def add_edge(self, u, u_connector, v, v_connector, memlet):
         if not isinstance(u, nd.Node):
@@ -3221,7 +3253,8 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
 
 def numeric_expression(value: Any) -> sympy.Expr | None:
-    """``value`` as a number-valued expression facts can relate, or None (a comparison, a ternary, a library call)."""
+    """``value`` as an integer expression facts can relate, or None: a comparison, a ternary, a library call, or a
+    division such as ``N / 2``, which the generated code truncates. Array elements count as integers."""
     try:
         # A sympy value keeps its symbols: parsing its text again would mint symbols the outer facts do not name
         expression = value if isinstance(value, sympy.Basic) else symbolic.pystr_to_symbolic(str(value))
@@ -3240,7 +3273,19 @@ def numeric_expression(value: Any) -> sympy.Expr | None:
     )
     if not isinstance(expression, sympy.Expr) or isinstance(expression, boolean):
         return None
-    return expression
+    reads = {read: sympy.Dummy(integer=True) for read in expression.atoms(symbolic.Subscript)}
+    return expression if symbolic.integral_quotient(expression.xreplace(reads)) else None
+
+
+def range_relations(name: str, low: Any, high: Any) -> list[symbolic.Relation]:
+    """``low <= name <= high``, without a side that truncates (see :func:`numeric_expression`)."""
+    iterator = symbolic.symbol(name)
+    sides = ((low, low, iterator), (high, iterator, high))
+    return [
+        symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(lhs), sympy.sympify(rhs))
+        for bound, lhs, rhs in sides
+        if numeric_expression(sympy.sympify(bound)) is not None
+    ]
 
 
 class SymbolResolver:
@@ -3391,10 +3436,7 @@ class SymbolResolver:
                 low, high = (low, high) if sign.is_positive else (high, low) if sign.is_negative else (None, None)
                 # Skips provably empty ranges
                 if low is not None and not (sympy.sympify(high) - sympy.sympify(low)).is_negative:
-                    bounds = [
-                        symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(low), symbolic.symbol(name)),
-                        symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol(name), sympy.sympify(high)),
-                    ]
+                    bounds = range_relations(name, low, high)
                     relations += bounds
                     from_ranges += bounds
             if owner in sdfg.symbol_repo.scopes:
@@ -3436,6 +3478,20 @@ class SymbolResolver:
             if not value.atoms(symbolic.UndefinedSymbol)
         ]
         return relations, {f"outer:{name}" for name in outer.integers}
+
+    def fuse_states(self, first: "SDFGState", second: "SDFGState") -> None:
+        """Keeps the resolver valid across a fusion of ``second`` into ``first``, its only successor, before the graph
+        changes: what ran before ``second`` now runs before ``first``, so ``first`` takes what was resolved for
+        ``second`` outside its scopes. No other block sees a change."""
+        facts = self._facts.pop((second, None), None)
+        if facts is None:
+            self._facts.pop((first, None), None)
+        else:
+            self._facts[(first, None)] = facts
+        for per_sdfg in (self._per_state, self._per_scope):
+            last = per_sdfg.get(first.sdfg)
+            if last is not None and last[0] in (first, second):
+                del per_sdfg[first.sdfg]
 
     def forget(self, sdfg: "SDFG") -> None:
         """Drops what was resolved for the states of an SDFG, after its symbols or data descriptors changed.
@@ -4345,7 +4401,9 @@ class AbstractControlFlowRegion(
                     state_symbols = block.used_symbols(all_symbols, keep_defined_in_mapping, with_contents)
                     free_syms |= state_symbols
                     # A block reading a symbol nothing has assigned yet needs the caller's value
-                    used_before_assignment.update(state_symbols - (defined_syms - partially_defined))
+                    used_before_assignment.update(
+                        s for s in state_symbols if s not in defined_syms or s in partially_defined
+                    )
 
                 # Add free inter-state symbols
                 for e in self.out_edges(block):
@@ -4358,7 +4416,7 @@ class AbstractControlFlowRegion(
                     for d in dsyms:
                         efsyms |= {str(sym) for sym in self.sdfg.arrays[d].used_symbols(all_symbols)}
                     assigned = set(e.data.assignments.keys()) - (efsyms | state_symbols)
-                    used_before_assignment.update(efsyms - (defined_syms - partially_defined))
+                    used_before_assignment.update(s for s in efsyms if s not in defined_syms or s in partially_defined)
                     defined_syms |= assigned
                     partially_defined -= assigned
                     free_syms |= efsyms

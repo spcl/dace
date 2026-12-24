@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The masked-reduction row drops a guard only where the guarded body is an accumulation whose term vanishes with the
 coefficient. A guarded store of another value keeps its guard."""
 
@@ -8,6 +9,7 @@ import dace
 from dace import subsets, symbolic
 from dace.libraries.standard.nodes.arg_reduce import ArgReduce
 from dace.properties import CodeBlock
+from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize.idiom_recognition.masked import MaskGuards
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -301,6 +303,34 @@ def test_a_shifted_guard_masks_the_accumulation_with_the_shift_operator():
     y = np.zeros(1, np.int64)
     sdfg(y=y, c=np.array([7, 3, 7], np.int64), K=3, N=3)
     np.testing.assert_array_equal(y, [14])
+
+
+@dace.program
+def two_guarded_copies(a: dace.float64[N], b: dace.float64[N], x: dace.float64[4]):
+    for i in range(N):
+        if a[i] > 0.5:
+            x[1] = a[i]
+        b[i] = x[1] * 3.0
+    for i in range(N):
+        if b[i] > 0.5:
+            x[2] = b[i]
+        a[i] = x[2] * 3.0
+
+
+def test_guards_that_stay_share_one_walk_of_the_control_flow(monkeypatch):
+    sdfg = two_guarded_copies.to_sdfg(simplify=True)
+    guards = [b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, ConditionalBlock)]
+    assert len(guards) == 2
+    walked = []
+    walk = sdutil.get_control_flow_block_dominators
+
+    def counted(owner, *args, **kwargs):
+        walked.append(owner)
+        return walk(owner, *args, **kwargs)
+
+    monkeypatch.setattr(sdutil, "get_control_flow_block_dominators", counted)
+    assert MaskGuards().apply_pass(sdfg, {}) is None
+    assert walked == [sdfg]
 
 
 if __name__ == "__main__":

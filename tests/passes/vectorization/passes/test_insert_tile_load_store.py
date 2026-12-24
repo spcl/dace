@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for :class:`InsertTileLoadStore`.
 
 Validates the staging-first replacement chain end-to-end:
@@ -294,3 +295,23 @@ def test_a_copy_into_a_scalar_keeps_its_destination_element_on_the_bridge():
 
     (edge,) = [e for e in state.edges() if isinstance(e.dst, dace.nodes.AccessNode) and e.dst.data == "s"]
     assert str(edge.data.get_dst_subset(edge, state)) == "0"
+
+
+def test_identity_self_copy_becomes_ordering_edge_before_read_staging():
+    """An identity self-copy ``ux[i:i+2] -> ux`` (left by unswitching an in-place guard) must turn into an empty
+    ordering edge before read staging, otherwise read staging tries to stage a TileLoad/TileStore onto ``0:N``."""
+    N = dace.symbol("N", dace.int64, positive=True)
+    inner = dace.SDFG("body_identity_self_copy")
+    inner.add_symbol("N", dace.int64)
+    inner.add_symbol("i", dace.int64)
+    inner.add_array("ux", [N], dace.float64)
+    state = inner.add_state("s", is_start_block=True)
+    src = state.add_access("ux")
+    dst = state.add_access("ux")
+    state.add_nedge(src, dst, dace.Memlet(data="ux", subset="i:i + 2", dynamic=True))
+
+    InsertTileLoadStore(widths=(2,)).stage_inner_body(inner, ("i",))
+
+    assert len(state.edges()) == 1
+    (edge,) = state.edges()
+    assert edge.src is src and edge.dst is dst and edge.data.is_empty()

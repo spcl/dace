@@ -13,7 +13,14 @@ from dace.sdfg import SDFG, nodes
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.nodes import NestedSDFG
-from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.replace import replace_properties_dict
+from dace.sdfg.state import (
+    AbstractControlFlowRegion,
+    ConditionalBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SDFGState,
+)
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
@@ -77,6 +84,104 @@ def loop_local_names(loop: LoopRegion, sdfg: SDFG) -> OrderedSet[str]:
     return names
 
 
+def written_in_iteration(loop: LoopRegion, state: SDFGState, node: nodes.AccessNode) -> bool:
+    """Whether the iteration of ``loop`` writes what ``node`` holds before ``state`` reads it: into ``node`` itself,
+    or in a block of the body that every path to ``state`` runs first. A resized buffer holds no value from before, so
+    any write counts, as code generation's ``written_before_read`` asks; a WCR write reads the old value."""
+
+    def writes(graph: SDFGState, access: nodes.AccessNode) -> bool:
+        return any(edge.data.wcr is None for edge in data_in_edges(graph, access))
+
+    if writes(state, node):
+        return True
+    reader = state
+    while reader.parent_graph is not loop:
+        reader = reader.parent_graph
+    for block in loop.nodes():
+        if block is reader:
+            continue
+        # Every path runs the start block; a walk begins in it, so leaving it out of the successors would not skip it
+        if block is not loop.start_block and reader in loop_analysis.reachable(
+            loop.start_block, lambda b: (s for s in loop.successors(b) if s != block)
+        ):
+            continue  # a path skips the block
+        states = [block] if isinstance(block, SDFGState) else block.states()
+        for other_state in states:
+            # A write in a branch may not run
+            graph = other_state.parent_graph
+            while graph is not loop and not isinstance(graph, ConditionalBlock):
+                graph = graph.parent_graph
+            if graph is loop and any(n.data == node.data and writes(other_state, n) for n in other_state.data_nodes()):
+                return True
+    return False
+
+
+def per_iteration_sizes(loop: LoopRegion, sdfg: SDFG) -> tuple[OrderedSet[str], OrderedSet[str]] | None:
+    """The containers of ``loop`` whose size changes with the iteration, and the symbols the body assigns that size
+    them. Each copy of an iteration needs its own of both: a shared one would be allocated at two sizes.
+
+    :returns: ``(containers, symbols)``, or None if the copies would have to share one: it is used outside the loop,
+              read before the iteration writes it, or its size symbol is read before the iteration assigns it.
+    """
+    assigned = OrderedSet(key for edge in loop.all_interstate_edges() for key in edge.data.assignments)
+    varying = assigned | OrderedSet([loop.loop_variable])
+    body = set(loop.states())
+    containers: OrderedSet[str] = OrderedSet()
+    symbols: OrderedSet[str] = OrderedSet()
+    for state in loop.states():
+        for node in state.data_nodes():
+            sizes = OrderedSet(sorted(str(s) for s in sdfg.arrays[node.data].free_symbols))
+            if sizes & varying:
+                containers.add(node.data)
+                symbols |= sizes & assigned
+    if not containers:
+        return containers, symbols
+    if any(node.data in containers for state in sdfg.states() if state not in body for node in state.data_nodes()):
+        return None
+    inside = set(loop.all_interstate_edges())
+    if any(containers & {str(s) for s in edge.data.free_symbols} for edge in sdfg.all_interstate_edges()):
+        return None
+    for state in loop.states():
+        for node in state.data_nodes():
+            if node.data not in containers or isinstance(sdfg.arrays[node.data], data.View):
+                continue
+            if any(not e.data.is_empty() for e in state.out_edges(node)):
+                if not written_in_iteration(loop, state, node):
+                    return None
+    # What the body reads before assigning it comes from the previous iteration
+    _, _, read_first = ControlFlowRegion._used_symbols_internal(loop, all_symbols=True)
+    if symbols & read_first:
+        return None
+    return containers, symbols
+
+
+def own_sizes(
+    block: ControlFlowRegion | SDFGState,
+    sdfg: SDFG,
+    containers: OrderedSet[str],
+    symbols: OrderedSet[str],
+    iterator: str,
+    value: symbolic.SymbolicType,
+) -> None:
+    """Give ``block``, a copy of the iteration ``iterator = value``, its own size symbols and containers (see
+    :func:`per_iteration_sizes`)."""
+    renamed: dict[str, str] = {}
+    for name in symbols:
+        if name not in sdfg.symbols:
+            sdfg.add_symbol(name, dtypes.int64)
+        renamed[name] = sdfg.add_symbol(name, sdfg.symbols[name], find_new_name=True)
+    sizes = {**renamed, iterator: symbolic.symstr(value)}
+    for name in containers:
+        desc = sdfg.arrays[name].clone()
+        replace_properties_dict(desc, sizes, sdfg=sdfg)
+        renamed[name] = sdfg.add_datadesc(name, desc, find_new_name=True)
+    if isinstance(block, SDFGState):
+        block.replace_dict(renamed)
+    else:
+        # A region keeps assignment targets unless told otherwise
+        block.replace_dict(renamed, replace_keys=True)
+
+
 @make_properties
 @xf.explicit_cf_compatible
 class LoopUnroll(xf.MultiStateTransformation):  # type: ignore[type-var]  # typed for instances, applied to classes
@@ -125,7 +230,7 @@ class LoopUnroll(xf.MultiStateTransformation):  # type: ignore[type-var]  # type
         # If loop range diff is not constant-sized, fail
         if symbolic.issymbolic(end - start, sdfg.constants):
             return False
-        return True
+        return per_iteration_sizes(self.loop, sdfg) is not None
 
     def apply(self, graph: ControlFlowRegion, sdfg: SDFG) -> None:  # type: ignore[override]  # narrows the graph type
         # Loop must be fully unrollable for now.
@@ -166,7 +271,11 @@ class LoopUnroll(xf.MultiStateTransformation):  # type: ignore[type-var]  # type
 
         # Create states for loop subgraph
         # A state is returned as a replacement when the loop body is empty
-        local_names = loop_local_names(self.loop, sdfg)
+        sized = per_iteration_sizes(self.loop, sdfg)
+        if sized is None:
+            raise ValueError(f"{self.loop.label}: its iterations share a container whose size they change")
+        containers, symbols = sized
+        local_names = loop_local_names(self.loop, sdfg) - containers
         unrolled_iterations: list[ControlFlowRegion | SDFGState] = []
         for position, i in enumerate(offsets):
             # Instantiate loop contents as a new control flow region with iterate value.
@@ -179,6 +288,13 @@ class LoopUnroll(xf.MultiStateTransformation):  # type: ignore[type-var]  # type
                 # Copy 0 keeps the originals; later copies need one binding each.
                 repl = {v: sdfg.add_datadesc(v, sdfg.arrays[v].clone(), find_new_name=True) for v in local_names}  # type: ignore[attr-defined]  # every concrete Data defines clone, the base does not
                 iteration_region.replace_dict(repl)
+            # The last copy keeps the names, so that what follows the loop reads the last iteration's symbols
+            if position < len(offsets) - 1:
+                own_sizes(iteration_region, sdfg, containers, symbols, self.loop.loop_variable, current_index)
+            else:
+                for name in containers:
+                    last = {self.loop.loop_variable: symbolic.symstr(current_index)}
+                    replace_properties_dict(sdfg.arrays[name], last, sdfg=sdfg)
             iteration_region.replace_dict({self.loop.loop_variable: current_index}, replace_keys=True)  # type: ignore[dict-item]  # replace_dict takes symbolic values, its annotation says str
             iteration_region.replace_meta_accesses({self.loop.loop_variable: symbolic.symstr(current_index)})
 

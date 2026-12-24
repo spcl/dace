@@ -1,15 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ParallelizeLoops`` maps a loop that stores through an index array when the array's producer proves the stores
 disjoint: a counting-sort permutation (``INJECTIVE``) and prefix-sum row pointers (``NONDECREASING`` over
 nonnegative counts). Each negative breaks one premise of a proof and keeps the loop sequential."""
-
-import dataclasses
 
 import numpy as np
 import pytest
 import sympy
 
 import dace
+from dace import PremiseKind as P
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
@@ -255,7 +255,7 @@ def test_segments_of_a_scan_over_caller_widths_stay_sequential_after_canonicaliz
 def test_a_declared_permutation_maps_a_store_through_a_caller_array():
     """The caller's ``perm`` is declared ``permutation(0..M-1)``: the store ``out[perm[r]]`` needs no producer."""
     sdfg = caller_supplied_index_array.to_sdfg(simplify=True)
-    sdfg.add_data_assumption("perm", dace.symbolic.permutation(0, M - 1))
+    sdfg.add_premise("perm", P.PERMUTATION)
     ParallelizeLoops().apply_pass(sdfg, {})
     assert "r" not in loop_variables(sdfg)
     assert any("perm injective with values in [0, M - 1] (declared)" in n for n in fact_notes(sdfg))
@@ -280,7 +280,7 @@ def tasklet_indexed_scatter(injective: bool) -> dace.SDFG:
     state.add_edge(state.add_read("val"), None, tasklet, "__inp", dace.Memlet("val[r]"))
     state.add_edge(tasklet, "__out", state.add_write("out"), None, dace.Memlet("out[0:N]", dynamic=True))
     if injective:
-        sdfg.add_data_assumption("idx", dace.symbolic.Premise(dace.symbolic.PremiseKind.DISTINCT))
+        sdfg.add_premise("idx", P.INJECTIVE)
     return sdfg
 
 
@@ -332,7 +332,7 @@ def test_a_guarded_update_of_the_stored_element_maps_under_a_sentinel_fact():
     """``perm`` holds distinct entries apart from the sentinel -1, and the update runs only where ``perm[r] >= 0``: its
     read sees the element its own iteration stores, so the loop maps without the sort-and-count scatter guard."""
     sdfg = guarded_update_through_caller_index.to_sdfg(simplify=True)
-    sdfg.add_data_assumption("perm", dataclasses.replace(dace.symbolic.permutation(0, M - 1), sentinel=-1))
+    sdfg.add_premise("perm", P.INJECTIVE(low=0, high="M - 1", sentinel=-1))
     ParallelizeLoops().apply_pass(sdfg, {})
     assert "r" not in loop_variables(sdfg)
     rng = np.random.default_rng(5)
@@ -347,7 +347,7 @@ def test_a_guarded_update_of_the_stored_element_maps_under_a_sentinel_fact():
 
 def declared_permutation(program) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
-    sdfg.add_data_assumption("perm", dace.symbolic.permutation(0, M - 1))
+    sdfg.add_premise("perm", P.PERMUTATION)
     ParallelizeLoops().apply_pass(sdfg, {})
     return sdfg
 
@@ -391,12 +391,7 @@ def test_unique_column_indices_per_row_map_the_row_scatter():
     one row collision-free, so the loop over the row's entries maps too; the fact reaches the nested SDFG the row
     loop's lift creates."""
     sdfg = scatter_rows.to_sdfg(simplify=True)
-    sdfg.add_data_assumption(
-        "indices",
-        dace.symbolic.Premise(
-            dace.symbolic.PremiseKind.DISTINCT, group=dace.symbolic.DistinctGroup.SEGMENT, segments="indptr"
-        ),
-    )
+    sdfg.add_premise("indices", P.SEGMENT_INJECTIVE(segments="indptr"))
     ParallelizeLoops().apply_pass(sdfg, {})
     assert not loop_variables(sdfg)
     assert any("indices injective within each segment of indptr" in n for n in fact_notes(sdfg))
@@ -418,38 +413,38 @@ def test_row_scatter_without_the_canonical_csr_fact_stays_sequential():
     assert "k" in loop_variables(sdfg)
 
 
-def test_data_assumptions_serialize_rename_and_validate():
+def test_premises_serialize_rename_and_validate():
     """Data facts survive a JSON round trip, follow a container and a symbol rename, and only name non-transient
     containers."""
     sdfg = caller_supplied_index_array.to_sdfg(simplify=True)
-    sdfg.add_data_assumption("perm", dace.symbolic.permutation(0, M - 1))
+    sdfg.add_premise("perm", P.PERMUTATION)
     loaded = dace.SDFG.from_json(sdfg.to_json())
-    assert loaded.data_assumptions("perm") == sdfg.data_assumptions("perm")
+    assert loaded.premises("perm") == sdfg.premises("perm")
     loaded.replace_dict({"perm": "order", "M": "K"})
-    (fact,) = loaded.data_assumptions("order")
-    assert str(fact.hi) == "K - 1" and not loaded.data_assumptions("perm")
+    (fact,) = loaded.premises("order")
+    assert str(fact.hi) == "K - 1" and not loaded.premises("perm")
     loaded.validate()
     sdfg.add_transient("scratch", [M], dace.int64)
-    sdfg.add_data_assumption("scratch", dace.symbolic.Premise(dace.symbolic.PremiseKind.BOUND, sympy.Integer(0)))
+    sdfg.add_premise("scratch", P.NONNEGATIVE)
     with pytest.raises(dace.sdfg.InvalidSDFGError):
         sdfg.validate()
 
 
-def test_data_assumptions_follow_the_symbol_registry_api():
-    """Declared at creation (``add_array(..., assumptions=...)``), replaced by ``set_data_assumptions``, re-adding a
+def test_premises_follow_the_symbol_registry_api():
+    """Declared at creation (``add_array(..., premises=...)``), replaced by ``set_premises``, re-adding a
     known fact does nothing, and a permutation with fewer values than entries is refused as inconsistent."""
-    sdfg = dace.SDFG("data_assumptions_api")
+    sdfg = dace.SDFG("premises_api")
     sdfg.add_symbol("M", dace.int64)
-    sdfg.add_array("perm", [M], dace.int64, assumptions=[dace.symbolic.permutation(0, M - 1)])
-    sdfg.add_data_assumption("perm", dace.symbolic.permutation(0, M - 1))
-    assert sdfg.data_assumptions("perm") == (dace.symbolic.permutation(0, M - 1),)
-    nonneg = dace.symbolic.Premise(dace.symbolic.PremiseKind.BOUND, sympy.Integer(0))
-    sdfg.set_data_assumptions("perm", [nonneg])
-    assert sdfg.data_assumptions("perm") == (nonneg,)
-    with pytest.raises(dace.symbolic.InconsistentAssumptionsError):
-        sdfg.add_data_assumption("perm", dace.symbolic.permutation(0, M - 2))
+    sdfg.add_array("perm", [M], dace.int64, premises=[P.PERMUTATION])
+    sdfg.add_premise("perm", P.PERMUTATION)
+    assert sdfg.premises("perm") == (dace.symbolic.permutation(0, M - 1),)
+    nonneg = dace.symbolic.Premise(dace.symbolic.FactKind.BOUND, sympy.Integer(0))
+    sdfg.set_premises("perm", [P.NONNEGATIVE])
+    assert sdfg.premises("perm") == (nonneg,)
+    with pytest.raises(dace.symbolic.InconsistentPremisesError):
+        sdfg.add_premise("perm", P.INJECTIVE(low=0, high="M - 2"))
     with pytest.raises(KeyError):
-        sdfg.add_data_assumption("missing", nonneg)
+        sdfg.add_premise("missing", P.NONNEGATIVE)
 
 
 def test_a_select_of_booleans_is_no_integer_polynomial():
@@ -670,9 +665,7 @@ def test_a_declared_range_maps_a_gather_through_a_caller_index():
     ParallelizeLoops().apply_pass(sdfg, {})
     assert "r" in loop_variables(sdfg)
     sdfg = gather_through_caller_index.to_sdfg(simplify=True)
-    sdfg.add_data_assumption(
-        "idx", dace.symbolic.Premise(dace.symbolic.PremiseKind.BOUND, dace.symbolic.pystr_to_symbolic("0"), N - 1)
-    )
+    sdfg.add_premise("idx", P.BOUNDED(low=0, high="N - 1"))
     ParallelizeLoops().apply_pass(sdfg, {})
     assert "r" not in loop_variables(sdfg)
     assert any("idx in [0, N - 1] (declared)" in n for n in fact_notes(sdfg))
@@ -714,6 +707,71 @@ def test_an_order_out_of_a_nested_sdfg_is_no_container_to_prove():
     assert array_facts.nonnegative_containers(sdfg) == {"o"}
 
 
+def stores_under_a_compared_flag(test: str, flag: str) -> tuple[dace.SDFG, LoopRegion]:
+    """``for i: on = kind[i] == 1; if <test>: a[i] = 1; if kind[i + 1] == 1: a[i + 1] = 1``: where ``test`` holds for
+    kind 1, iterations i and i + 1 both store a[i + 1]. ``on`` is a ``scalar``, a ``symbol`` an edge assigns, or such a
+    symbol in a ``nested`` SDFG."""
+    sdfg = dace.SDFG("stores_under_a_compared_flag")
+    sdfg.add_symbol("N", dace.int64)
+    owner = dace.SDFG("iteration") if flag == "nested" else sdfg
+    for graph in {sdfg.name: sdfg, owner.name: owner}.values():
+        graph.add_array("kind", [N + 1], dace.int64)
+        graph.add_array("a", [N + 1], dace.float64)
+    for name in (
+        "kind_here",
+        "kind_next",
+        *([] if flag == "scalar" else ["on"]),
+        *(["i", "N"] if flag == "nested" else []),
+    ):
+        if name not in owner.symbols:
+            owner.add_symbol(name, dace.int64)
+    loop = LoopRegion("rows", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = owner if flag == "nested" else loop
+    last = body.add_state("compare", is_start_block=True)
+    if flag == "scalar":
+        sdfg.add_scalar("on", dace.int64, transient=True)
+        compare = last.add_tasklet("compare", {"k"}, {"o"}, "o = k == 1")
+        last.add_edge(last.add_read("kind"), None, compare, "k", dace.Memlet("kind[i]"))
+        last.add_edge(compare, "o", last.add_write("on"), None, dace.Memlet("on[0]"))
+    assignments = {"kind_here": "kind[i]", "kind_next": "kind[i + 1]"}
+    if flag != "scalar":
+        assignments["on"] = "kind[i] == 1"
+    for label, condition, element in (("own", test, "i"), ("ahead", "kind_next == 1", "i + 1")):
+        guard = ConditionalBlock(label)
+        body.add_edge(last, guard, dace.InterstateEdge(assignments=assignments if label == "own" else {}))
+        arm = ControlFlowRegion(f"{label}_arm")
+        guard.add_branch(CodeBlock(condition), arm)
+        state = arm.add_state(f"{label}_store", is_start_block=True)
+        one = state.add_tasklet("one", {}, {"o"}, "o = 1.0")
+        state.add_edge(one, "o", state.add_write("a"), None, dace.Memlet(f"a[{element}]"))
+        last = guard
+    if flag == "nested":
+        call = loop.add_state("call", is_start_block=True)
+        node = call.add_nested_sdfg(owner, {"kind"}, {"a"}, {"i": "i", "N": "N"})
+        call.add_edge(call.add_read("kind"), None, node, "kind", dace.Memlet("kind[0:N + 1]"))
+        call.add_edge(node, "a", call.add_write("a"), None, dace.Memlet("a[0:N + 1]"))
+    return sdfg, loop
+
+
+# Reproducer: ``on == 1`` with ``on = kind[i] == 1`` became ``Eq(Eq(kind[i], 1), 1)``, which sympy folds to False. The
+# term left the ``or``, and the two stores counted as exclusive
+@pytest.mark.parametrize("flag", ["scalar", "symbol", "nested"])
+@pytest.mark.parametrize("term", ["on", "on == 1", "on != 0", "on > 0"])
+def test_a_store_under_a_flag_compared_with_a_number_still_counts(term: str, flag: str):
+    sdfg, loop = stores_under_a_compared_flag(f"{term} or kind_here == 5", flag)
+    sdfg.validate()
+    assert array_facts.conflict_free_under_facts(sdfg, loop, "a") is None
+
+
+@pytest.mark.parametrize("flag", ["scalar", "symbol", "nested"])
+@pytest.mark.parametrize("term", ["not on", "on == 0", "on != 1"])
+def test_a_flag_compared_with_a_number_parts_the_stores_it_excludes(term: str, flag: str):
+    sdfg, loop = stores_under_a_compared_flag(term, flag)
+    sdfg.validate()
+    assert array_facts.conflict_free_under_facts(sdfg, loop, "a") is not None
+
+
 def store_at_a_computed_scalar(defect: str | None = None) -> tuple[dace.SDFG, LoopRegion]:
     """``for r: s = perm[r] - 1; j = s + 1; out[j] = val[r]``, ``s`` a transient scalar a tasklet writes and ``perm`` a
     declared permutation. ``defect`` breaks one condition for reading ``s`` as ``perm[r] - 1`` at the store."""
@@ -724,7 +782,7 @@ def store_at_a_computed_scalar(defect: str | None = None) -> tuple[dace.SDFG, Lo
     sdfg.add_scalar("s", dace.int32 if defect == "narrowed" else dace.int64, transient=True)
     for name in ("j", "k"):
         sdfg.add_symbol(name, dace.int64)
-    sdfg.add_data_assumption("perm", dace.symbolic.permutation(0, M - 1))
+    sdfg.add_premise("perm", P.PERMUTATION)
     loop = LoopRegion("scatter", "r < M", "r", "r = 0", "r = r + 1")
     sdfg.add_node(loop, is_start_block=True)
     body = loop

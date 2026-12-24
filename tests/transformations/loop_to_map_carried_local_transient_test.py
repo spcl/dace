@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LoopToMap`` and transients that live only inside the loop body.
 
 ``apply`` privatizes every such transient into the loop-body NestedSDFG, so ``can_be_applied``
@@ -14,17 +15,25 @@ shape where one inner loop fills a scratch row and the next reads it back.
 """
 
 import copy
+from unittest import mock
 
 import numpy as np
 import pytest
+from ordered_set import OrderedSet
 
 import dace
 from dace import dtypes
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.auto.auto_optimize import auto_optimize
-from dace.transformation.interstate.loop_to_map import LoopToMap
+from dace.transformation.interstate.loop_to_map import (
+    LoopToMap,
+    build_lift_context,
+    carried_local_transients,
+    split_loop_containers,
+)
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.parallelization.wavefront.statements import state_accesses
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -498,7 +507,53 @@ def test_a_zero_fill_the_loop_reads_before_writing_keeps_its_value():
     assert np.array_equal(b, np.concatenate(([0.0], a[:-1])))
 
 
+# Reproducer: the copy's memlet names ``t``, so it read as ``t`` handed through the map entry: ``t`` counted as read
+# before it was written, and the wavefront model lost the read of ``A``
+def test_a_copy_through_a_map_entry_stores_into_the_container_its_memlet_names():
+    sdfg = dace.SDFG("copy_named_by_its_target")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", ["N", "N"], dace.float64)
+    sdfg.add_transient("t", [1], dace.float64)
+    loop = LoopRegion("rows", "i < N", "i", "i = 1", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("row", is_start_block=True)
+    entry, exit_ = state.add_map("cells", {"j": "0:N"})
+    scratch = state.add_access("t")
+    halve = state.add_tasklet("halve", {"x": None}, {"y": None}, "y = 0.5 * x")
+    entry.add_in_connector("IN_A")
+    entry.add_out_connector("OUT_A")
+    state.add_edge(state.add_read("A"), None, entry, "IN_A", dace.Memlet("A[i - 1, 0:N]"))
+    state.add_edge(entry, "OUT_A", scratch, None, dace.Memlet(data="t", subset="0", other_subset="i - 1, j"))
+    state.add_edge(scratch, None, halve, "x", dace.Memlet("t[0]"))
+    state.add_memlet_path(halve, exit_, state.add_write("A"), src_conn="y", memlet=dace.Memlet("A[i, j]"))
+    sdfg.validate()
+
+    assert not carried_local_transients(loop, {"t"})
+    accesses = state_accesses(state, list(state.scope_subgraph(entry).edges()), entry, [], [])
+    assert ["i - 1", "j"] in [[str(x) for x in a.lo] for a in accesses if a.data == "A" and not a.write]
+
+
+def test_the_buffers_of_a_loop_are_held_against_one_record_of_the_facts():
+    """The facts walk the whole SDFG, and were derived for every buffer filled ahead of the loop."""
+    sdfg = dace.SDFG("filled_ahead")
+    ahead = sdfg.add_state("ahead")
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(ahead, loop, dace.InterstateEdge())
+    body = loop.add_state("body")
+    for name in ("first", "second", "third"):
+        sdfg.add_transient(name, [M], dace.float64)
+        for state in (ahead, body):
+            fill = state.add_tasklet(f"fill_{name}", {}, {"o"}, "o = 0.0")
+            state.add_edge(fill, "o", state.add_access(name), None, dace.Memlet(f"{name}[0]"))
+    context = build_lift_context(sdfg)
+    with mock.patch.object(dace.SDFG, "derive_facts", autospec=True, side_effect=dace.SDFG.derive_facts) as derived:
+        assert split_loop_containers(sdfg, OrderedSet([body]), context) == ({"first", "second", "third"}, set())
+    assert derived.call_count == 1
+
+
 if __name__ == "__main__":
+    test_the_buffers_of_a_loop_are_held_against_one_record_of_the_facts()
     test_guarded_write_carry_is_refused()
     test_private_scratch_still_maps()
     test_exhaustive_branches_still_map()
@@ -518,3 +573,4 @@ if __name__ == "__main__":
     test_a_problem_sized_buffer_only_zero_filled_outside_the_loop_stays_shared_on_the_gpu()
     test_an_array_produced_outside_the_loop_and_read_in_it_stays_shared()
     test_a_zero_fill_the_loop_reads_before_writing_keeps_its_value()
+    test_a_copy_through_a_map_entry_stores_into_the_container_its_memlet_names()

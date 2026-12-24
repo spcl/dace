@@ -254,6 +254,20 @@ def sink_inner_prep(sdfg: SDFG, state: SDFGState, outer: nodes.MapEntry) -> None
             state.add_edge(node, None, inner_exit, None, Memlet())
 
 
+def split_imperfect_map(state: SDFGState, entry: nodes.MapEntry) -> list[nodes.MapEntry]:
+    """Fission ``entry`` into one map per part of its body, what feeds only its inner map sunk into that first. The CPU
+    splits a fill off a fold with it too (``SplitSeededFolds``). The memlets are left to propagate.
+
+    :returns: The new maps, empty if ``entry`` cannot be split."""
+    sdfg = state.sdfg
+    sink_inner_prep(sdfg, state, entry)
+    if not MapFission.can_be_applied_to(sdfg, map_entry=entry):
+        return []
+    before = OrderedSet(state.nodes())
+    MapFission.apply_to(sdfg, verify=False, annotate=False, map_entry=entry)
+    return [n for n in state.nodes() if isinstance(n, nodes.MapEntry) and n not in before]
+
+
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class FissionImperfectKernels(ppl.Pass):
@@ -344,13 +358,13 @@ class FissionImperfectKernels(ppl.Pass):
             return
         ids = [state.node_id(node) for node in symbolic_kernels]
         split_state = copy.deepcopy(state)
-        own_local_transients(state, [split_state])
         version_block(
             state,
             f"{state.label}_by_threads",
             (condition, state, f"{state.label}_one_kernel"),
             (None, split_state, f"{state.label}_split_fill"),
         )
+        own_local_transients(state, [split_state])
         sdfg.root_sdfg.reset_cfg_list()
         for node_id in ids:
             self.split_kernel(sdfg, split_state, split_state.node(node_id), touched, parts)
@@ -364,10 +378,7 @@ class FissionImperfectKernels(ppl.Pass):
         parts: list[tuple[SDFG, SDFGState, nodes.MapEntry]],
     ) -> None:
         """Fission ``entry`` into one map per part, recording ``sdfg`` in ``touched`` and the new maps in ``parts``."""
-        sink_inner_prep(sdfg, state, entry)
-        if not MapFission.can_be_applied_to(sdfg, map_entry=entry):
-            return
-        before = OrderedSet(state.nodes())
-        MapFission.apply_to(sdfg, verify=False, annotate=False, map_entry=entry)
-        parts.extend((sdfg, state, n) for n in state.nodes() if isinstance(n, nodes.MapEntry) and n not in before)
-        touched.append(sdfg)
+        new_maps = split_imperfect_map(state, entry)
+        if new_maps:
+            parts.extend((sdfg, state, n) for n in new_maps)
+            touched.append(sdfg)

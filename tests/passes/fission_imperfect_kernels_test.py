@@ -257,6 +257,49 @@ def test_each_arm_owns_its_map_local_scalar():
     assert all(held) and not held[0] & held[1], held
 
 
+def test_a_versioned_kernel_in_a_loop_gives_its_copy_its_own_buffer():
+    """Reproducer (never remove): the copy was asked for the buffers a loop carries before it had an SDFG to look them
+    up in, so the pass failed (qe_vexx_k)."""
+    sdfg = dace.SDFG("coalesced_fold_in_a_loop")
+    for name in ("N", "M"):
+        sdfg.add_symbol(name, dace.int64)
+    steps = LoopRegion("steps", "k < 2", "k", "k = 0", "k = k + 1", sdfg=sdfg)
+    sdfg.add_node(steps, is_start_block=True)
+    state = steps.add_state("work", is_start_block=True)
+    add_column_major_row_sum(state, N)
+    sdfg.add_transient("kept", [N], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("out", [N], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    kept = state.add_access("kept")
+    state.add_mapped_tasklet(
+        "fill",
+        {"i": "0:N"},
+        {},
+        "o = i",
+        {"o": dace.Memlet("kept[i]")},
+        schedule=dtypes.ScheduleType.GPU_Device,
+        output_nodes={"kept": kept},
+        external_edges=True,
+    )
+    state.add_nedge(kept, state.add_write("out"), dace.Memlet("kept[0:N]"))
+    sdfg.validate()
+
+    assert FissionImperfectKernels().apply_pass(sdfg, {}) == 1
+
+    sdfg.validate()
+    (conditional,) = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
+    buffers = [
+        {
+            node.data
+            for block in branch.all_control_flow_blocks()
+            if isinstance(block, dace.SDFGState)
+            for node in block.data_nodes()
+            if sdfg.arrays[node.data].transient
+        }
+        for _, branch in conditional.branches
+    ]
+    assert all(buffers) and not buffers[0] & buffers[1], buffers
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("n", [37, 20000])
 def test_both_arms_of_a_versioned_row_sum_compute_the_same_values(n: int):
@@ -374,6 +417,7 @@ if __name__ == "__main__":
     for rows, kernels in [(64, 2), (16383, 2), (16384, 1), (65536, 1)]:
         test_a_constant_thread_count_needs_no_conditional(rows, kernels)
     test_each_arm_owns_its_map_local_scalar()
+    test_a_versioned_kernel_in_a_loop_gives_its_copy_its_own_buffer()
     test_both_arms_of_a_versioned_row_sum_compute_the_same_values(37)
     test_both_arms_of_a_versioned_row_sum_compute_the_same_values(20000)
     test_the_zero_fill_leaves_the_kernel_iff_no_thread_can_fold(["1", "S - K"], 2)

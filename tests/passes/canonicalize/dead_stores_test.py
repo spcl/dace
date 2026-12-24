@@ -746,6 +746,32 @@ def test_scan_sink_stores_analyses_the_parent_once_for_many_outputs():
     assert reads.call_count == 2
 
 
+def test_the_liveness_reads_the_control_flow_of_each_sdfg_once():
+    """Two nests share their parent; the analysis of one is kept for the other and for the parent itself."""
+    outer = dace.SDFG("outer_of_two")
+    state = outer.add_state("o")
+    outer.add_transient("kept", [8], dace.float64)
+    state.add_edge(
+        state.add_tasklet("t", {}, {"o"}, "o = 1"), "o", state.add_write("kept"), None, dace.Memlet("kept[0]")
+    )
+    for name in ("c", "d"):
+        inner = dace.SDFG(f"inner_{name}")
+        inner.add_array(name, [8], dace.float64)
+        inner_state = inner.add_state("i")
+        task = inner_state.add_tasklet("t", {}, {"o"}, "o = 1")
+        inner_state.add_edge(task, "o", inner_state.add_write(name), None, dace.Memlet(f"{name}[0]"))
+        outer.add_transient(f"p_{name}", [8], dace.float64)
+        nested = state.add_nested_sdfg(inner, set(), {name})
+        state.add_edge(nested, name, state.add_write(f"p_{name}"), None, dace.Memlet(f"p_{name}[0:8]"))
+
+    with mock.patch.object(
+        dead_stores, "control_flow_reads", autospec=True, side_effect=dead_stores.control_flow_reads
+    ) as reads:
+        element_liveness(outer)
+
+    assert sorted(call.args[0].name for call in reads.call_args_list) == ["inner_c", "inner_d", "outer_of_two"]
+
+
 @dace.program
 def row_loops(a: dace.float64[N, M], b: dace.float64[N, M]):
     for i in range(N):
@@ -797,4 +823,5 @@ if __name__ == "__main__":
     test_scan_store_moves_after_the_loop_and_values_hold()
     test_loop_carried_argument_store_peels_and_transient_stays()
     test_scan_sink_stores_analyses_the_parent_once_for_many_outputs()
+    test_the_liveness_reads_the_control_flow_of_each_sdfg_once()
     test_one_analysis_derives_the_facts_of_each_sdfg_once()
