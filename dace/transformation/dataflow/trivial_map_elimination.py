@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Optional
 
 import dace
+from dace import graphlib as nx
 from dace.memlet import Memlet
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, SDFGState, nodes
@@ -88,7 +89,31 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
         ):
             # There is only one map parameter and there are dynamic map ranges, this can not be resolved.
             return False
+        if all(r[0] == r[1] for r in map_entry.map.range) and self.written_order_closes_a_cycle(graph, map_entry):
+            return False
         return True
+
+    def written_order_closes_a_cycle(self, graph, map_entry) -> bool:
+        """Whether the orders :meth:`written_pairs` adds cannot all hold: each fits alone, two can contradict."""
+        pairs = self.written_pairs(graph, graph.exit_node(map_entry))
+        if not pairs:
+            return False
+        order = nx.DiGraph([(e.src, e.dst) for e in graph.edges()])
+        order.add_edges_from(pairs)
+        return not nx.is_directed_acyclic_graph(order)
+
+    @staticmethod
+    def written_pairs(graph, map_exit):
+        """``(written, waiting)``: what waited for the exit waits for each outer access node the exit wrote, unless the
+        graph already puts it before that node. The write happens behind the node that produced the value, so waiting
+        for the producer is not enough."""
+        outs = graph.out_edges(map_exit)
+        written = [e.dst for e in outs if not e.data.is_empty() and isinstance(e.dst, nodes.AccessNode)]
+        pairs = []
+        for waiting in (e.dst for e in outs if e.data.is_empty()):
+            later = closure(graph, [waiting], True)
+            pairs += [(dst, waiting) for dst in written if dst not in later]
+        return pairs
 
     def apply(self, graph, sdfg):
         map_entry = self.map_entry
@@ -186,19 +211,13 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
         for e in graph.out_edges(map_entry):
             if e.data.is_empty() and e.dst is not map_exit:
                 pairs += [(pred, e.dst) for pred in preds]
-        # What the exit wrote: the write happens behind the node that produced the value, so waiting for that one is
-        # not enough
-        written = [e.dst for e in graph.out_edges(map_exit) if not e.data.is_empty()]
-        written = [dst for dst in written if isinstance(dst, nodes.AccessNode)]
         for e in graph.out_edges(map_exit):
             if e.data.is_empty():
                 pairs += [(tail, e.dst) for tail in tails]
-                pairs += [
-                    (dst, e.dst) for dst in written if dst is not e.dst and dst not in closure(graph, [e.dst], True)
-                ]
         for e in graph.in_edges(map_exit):
             if e.data.is_empty() and e.src is not map_entry:
                 pairs += [(e.src, succ) for succ in succs]
+        pairs += TrivialMapElimination.written_pairs(graph, map_exit)
         return [
             (src, dst) for src, dst in pairs if src not in (map_entry, map_exit) and dst not in (map_entry, map_exit)
         ]

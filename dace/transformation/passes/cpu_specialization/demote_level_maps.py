@@ -32,19 +32,27 @@ from typing import NamedTuple
 
 from dace import SDFG, cpf_lowering, dtypes, symbolic
 from dace.cpf_lowering import LoopClass
-from dace.sdfg import nodes
+from dace.sdfg import nodes, propagation
+from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic_facts import is_small_extent
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_dim_shuffle import MapDimShuffle
 from dace.transformation.dataflow.map_expansion import MapExpansion
+from dace.transformation.dataflow.map_fission import MapFission
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
-from dace.transformation.helpers import small_dimension_params
+from dace.transformation.helpers import nest_state_subgraph, small_dimension_params
 from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNestedSDFGInputs
 from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
 from dace.transformation.passes.analysis.loop_analysis import innermost_loop
+from dace.transformation.passes.analysis.owner_axes import injective_scatters, rows_owned
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
-from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import fills_team
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
+    at_most_one_trip,
+    few_trips,
+    fills_team,
+    wider,
+)
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
 from dace.transformation.passes.loop_fission import LoopFission, independent_block_groups
 from dace.transformation.passes.minimize_access_strides import (
@@ -254,6 +262,93 @@ def plane_is_more_contiguous(param: str, planes: list[Plane]) -> bool:
     return homed
 
 
+def few_trip_fold(state: SDFGState, entry: nodes.MapEntry, resolver: SymbolResolver) -> nodes.MapEntry | None:
+    """The one long map in the body of the undecided top-level map ``entry`` of few iterations, when every output of
+    ``entry`` is a fold of that map into elements its iterations own and no parameter of ``entry`` indexes, and the rest
+    of the body only computes small values for it; else ``None``."""
+    # Only the maps of the program itself, as for the team a map of few iterations hands on
+    if entry.map.schedule != dtypes.ScheduleType.Default or state.sdfg.parent_nsdfg_node is not None:
+        return None
+    trips = entry.map.range.num_elements()
+    facts_of = lambda: resolver.facts_at(state)
+    if at_most_one_trip(trips, facts_of) or not few_trips(trips, facts_of):
+        return None
+    exit_node = state.exit_node(entry)
+    body = [n for n in state.scope_children()[entry] if n is not exit_node]
+    folds = [n for n in body if isinstance(n, nodes.MapEntry) and wider(n.map.range.num_elements(), trips, facts_of)]
+    if len(folds) != 1 or folds[0].map.schedule != dtypes.ScheduleType.Default:
+        return None
+    (fold,) = folds
+    params = set(entry.map.params)
+    if {str(s) for s in fold.map.range.free_symbols} & params:
+        return None
+    if any(e.dst_conn is not None and not e.dst_conn.startswith("IN_") for e in state.in_edges(fold)):
+        return None
+    scattered = {name for unused, conn, name in injective_scatters(state, fold, set(fold.map.params))}
+    for edge in state.in_edges(exit_node):
+        if edge.data.is_empty():
+            continue
+        written = edge.data.get_dst_subset(edge, state)
+        if edge.src is not state.exit_node(fold) or edge.data.wcr is None or written is None:
+            return None
+        if {str(s) for s in written.free_symbols} & params:
+            return None
+        if edge.data.data not in scattered and not rows_owned(state, fold, edge.data.data):
+            return None
+    # What the split hands from map to map gets an axis for the few iterations
+    held = [state.sdfg.arrays[n.data] for n in body if isinstance(n, nodes.AccessNode)]
+    if any(not desc.transient or not is_small_extent(desc.total_size, facts_of()) for desc in held):
+        return None
+    return fold
+
+
+def split_off_values(state: SDFGState, entry: nodes.MapEntry, fold: nodes.MapEntry) -> bool:
+    """Split the map ``entry`` around ``fold`` into one map that computes the values ``fold`` takes from the body and
+    one around ``fold`` alone, if fission allows it: the graph stays as it is otherwise. Whether ``fold`` is now alone
+    in its map, which it is from the start without values."""
+    exits = (state.exit_node(entry), state.exit_node(fold))
+    body = [n for n in state.scope_children()[entry] if n is not fold and n not in exits]
+    if not body:
+        return True
+    handed = [n for n in body if isinstance(n, nodes.AccessNode) and any(e.dst is fold for e in state.out_edges(n))]
+    inside = [n for part in body if part not in handed for n in scope_nodes(state, part)]
+    if any(e.dst is fold for n in inside for e in state.out_edges(n)):
+        return False
+    # A value the rest of the values reads too would leave the nested values and enter them again
+    if any(e.dst is not fold for n in handed for e in state.out_edges(n)):
+        return False
+    # Asked before the values are nested, which only takes transients and edges out of fission's sight
+    if not MapFission.can_be_applied_to(state.sdfg, map_entry=entry):
+        return False
+    nest_state_subgraph(state.sdfg, state, SubgraphView(state, inside), name=f"{entry.map.label}_values")
+    if not MapFission.can_be_applied_to(state.sdfg, map_entry=entry):
+        raise RuntimeError(f"{entry.map.label}: MapFission refused a nest it had accepted")
+    MapFission.apply_to(state.sdfg, verify=False, annotate=False, map_entry=entry)
+    return True
+
+
+def scope_nodes(state: SDFGState, node: nodes.Node) -> list[nodes.Node]:
+    """``node``, with all of its scope if it is a map entry."""
+    if isinstance(node, nodes.EntryNode):
+        return list(state.scope_subgraph(node).nodes())
+    return [] if isinstance(node, nodes.ExitNode) else [node]
+
+
+def collapse_with_repeated_fold(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Collapse ``entry``'s map of few iterations with the one long fold it repeats; whether it did. QE's sum over the
+    atoms around the G vectors, ``map a: { s = f(a); map g: rho[nl[g]] += s * q[g] }``, becomes a map that fills
+    ``s[a]`` and one map over ``(a, g)``, whose ``g`` is shared out once with ``a`` inside: what the atoms read at one
+    ``g`` is still in the cache for the next atom. As a loop, each atom forked a team and read all of ``q`` from memory
+    again (qe_addusxx_g, preset L, 8 threads: 54 against 25 ms). :func:`collapse_into_plane` does not serve here: it
+    sinks single tasklets only, and the phase of an atom is itself a small sum, a second map in the body."""
+    fold = few_trip_fold(state, entry, SymbolResolver())
+    if fold is None or not split_off_values(state, entry, fold):
+        return False
+    MapCollapse.apply_to(sdfg, outer_map_entry=state.entry_node(fold), inner_map_entry=fold, annotate=False)
+    propagation.propagate_memlets_state(sdfg, state)
+    return True
+
+
 def writes_its_plane(state: SDFGState, entry: nodes.MapEntry) -> bool:
     """Whether every write leaving the map of ``entry`` is a plain store indexed by its innermost parameter: velocity's
     ``z[b, jk, p] = ...`` per level. A write-conflict resolution or an output free of that parameter reduces the map
@@ -365,12 +460,13 @@ def demote(sdfg: SDFG, entry: nodes.MapEntry) -> LoopRegion:
 def demote_strided_level_maps(sdfg: SDFG) -> int:
     """Turn every top-level level map of ``sdfg``'s own states whose parameter is more contiguous than the planes
     its body sweeps into a sequential loop, the nested SDFGs of its body inlined into the loop. Runs while
-    canonicalization's schedules are still ``Default``, before schedule inference.
+    canonicalization's schedules are still ``Default``, before schedule inference. A map that only repeats one long
+    fold collapses with it instead (:func:`collapse_with_repeated_fold`).
 
     :param sdfg: the SDFG to rewrite.
     :returns: how many maps were demoted.
     """
-    return demote_level_maps(sdfg, level_is_more_contiguous, CPU_DEMOTED_REASON)
+    return demote_level_maps(sdfg, level_is_more_contiguous, CPU_DEMOTED_REASON, collapse=collapse_with_repeated_fold)
 
 
 def demote_uncoalesced_level_maps(sdfg: SDFG) -> int:

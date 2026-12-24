@@ -164,8 +164,8 @@ def add_block_lane_map(state, label: str, lanes: int = BLOCK_COLLECTIVE_THREADS,
 #: reduce-shaped node (``Reduce``, ``Scan``, ``Dot``) reduces along one axis whose extent is bounded
 #: by the problem's feature width, so a thread block is the right amount of machine to point at it.
 #: Every BLAS node has one too (:mod:`dace.libraries.blas.block`), so a map around one product per iteration
-#: (doitgen) is a kernel rather than a host loop; the price is a device-scale product left in a map, which one
-#: block runs slowly (measured ~5e9 FLOP for one in-kernel BatchedMatMul), so a product wider than its map stays a
+#: is a kernel rather than a host loop; the price is a device-scale product left in a map, which one
+#: block runs slowly (measured ~5e9 FLOP for one in-kernel BatchedMatMul), so a product wider than its map (doitgen) stays a
 #: host call (:func:`~dace.transformation.passes.offloading.taskloop.result_wider_than_its_maps`). A node with none
 #: belongs in a device-wide call issued from the host.
 #:
