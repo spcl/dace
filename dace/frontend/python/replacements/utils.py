@@ -214,7 +214,7 @@ def broadcast_together(
     equal_under: dict | None = None,
 ):
     """numpy broadcasting of two shapes. ``facts`` are those of the SDFG the shapes belong to: two extents are the
-    same dimension when they are equal under them (:func:`~dace.symbolic.inequal_symbols`). ``equal_under`` maps
+    same dimension when they are equal under them (:func:`~dace.symbolic.inequal_extents`). ``equal_under`` maps
     symbols to values they provably hold (the frontend's proven promotions); extents are compared through them and
     kept as written."""
 
@@ -231,7 +231,7 @@ def broadcast_together(
     for i, (dim1, dim2) in enumerate(itertools.zip_longest(reversed(arr1_shape), reversed(arr2_shape))):
         all_idx.append(get_idx(i))
 
-        if not symbolic.inequal_symbols(proven(dim1), proven(dim2), facts):
+        if not symbolic.inequal_extents(proven(dim1), proven(dim2), facts):
             a1_idx.append(get_idx(i))
             a2_idx.append(get_idx(i))
 
