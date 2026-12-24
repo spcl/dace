@@ -53,6 +53,7 @@ from dace.transformation import helpers as xfh
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
 from dace.transformation.passes import analysis as ap
 from dace.transformation.passes import gpu_shared_memory, move_array_out_of_kernel
+from dace.transformation.passes.gpu_specialization.read_range_elements_on_host import ReadRangeElementsOnHost
 from dace.transformation.passes.gpu_specialization.tile_unsized_thread_block_maps import TileUnsizedThreadBlockMaps
 from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
 from dace.transformation.passes.shared_memory_synchronization import (
@@ -309,6 +310,9 @@ class CUDACodeGen(TargetCodeGenerator):
         self._codeobject = CodeObject(
             sdfg.name + "_" + "cuda", "", self.language, CUDACodeGen, "CUDA", target_type=target_type
         )
+
+        # Before the streams and events are assigned, which order the copy of an element from the device
+        ReadRangeElementsOnHost().apply_pass(sdfg, {})
 
         # Maps that run in strides of the thread block or the grid become loops in maps of the block or grid. Before
         # arrays move out of the kernel, so that they get a slice per thread rather than one per iteration, whose number
