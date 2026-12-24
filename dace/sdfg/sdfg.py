@@ -1292,6 +1292,7 @@ class SDFG(ControlFlowRegion):
         find_new_name: bool = False,
         predicates: frozenset[symbolic.Predicate] = frozenset(),
         scale: symbolic.Scale | None = None,
+        scope_bound: Iterable[str] | None = None,
     ):
         """Adds a symbol to the SDFG. Adding a symbol again with the same type, predicates and scale does nothing.
 
@@ -1301,6 +1302,7 @@ class SDFG(ControlFlowRegion):
         :param predicates: Sign predicates assumed for the symbol.
         :param scale: ``Scale.SMALL`` makes the symbol much smaller than every default one; see ``set_symbol_scale``.
                       None keeps the scale of an existing symbol, and is ``Scale.DEFAULT`` for a new one.
+        :param scope_bound: ``scope_bound_names(self)``, when the caller keeps it up to date; walked otherwise.
         :raise NameCollisionError: If the name is used by a data descriptor, or a loop or map scope binds it.
         :raise InconsistentPremisesError: If the symbol exists with another type, other predicates or another
                                              scale, or the predicates contradict the SDFG's facts.
@@ -1334,7 +1336,9 @@ class SDFG(ControlFlowRegion):
         elif name in self.arrays:
             # Data constants are not checked, as they are linked to the data descriptors.
             raise NameCollisionError(f'Cannot create symbol "{name}", the name is used by a data descriptor.')
-        elif name not in self.symbols and is_scope_bound_name(self, name):
+        elif name not in self.symbols and (
+            is_scope_bound_name(self, name) if scope_bound is None else name in scope_bound
+        ):
             raise NameCollisionError(
                 f'Cannot create symbol "{name}", a loop or map scope binds it; its facts come from the scope.'
             )

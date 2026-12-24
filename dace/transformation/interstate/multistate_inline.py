@@ -546,7 +546,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
             name = sym_replacements.get(inner, inner)
             dtype = nsdfg.symbols.get(name, nsdfg.symbols.get(inner))
             if dtype is not None and name not in sdfg.symbols:
-                sdfg.add_symbol(name, dtype)
+                sdfg.add_symbol(name, dtype, scope_bound=None if names is None else names.scoped)
 
         #######################################################
         # Collect and modify access nodes as necessary
