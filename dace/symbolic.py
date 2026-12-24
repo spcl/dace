@@ -3288,6 +3288,13 @@ def equal(a: SymbolicType, b: SymbolicType, is_length: bool = True) -> bool | No
     if any(args is None for args in args):
         return False
 
+    # Most comparisons are of the same expression or of two numbers, which do not need the solver
+    a, b = (sympy.sympify(arg) for arg in args)
+    if a == b:
+        return True
+    if a.is_Integer and b.is_Integer:
+        return False
+
     facts = []
     if is_length:
         for arg in args:

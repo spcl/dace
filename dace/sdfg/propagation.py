@@ -147,6 +147,25 @@ class SeparableMemlet(MemletPattern):
         return subsets.Range(result)
 
 
+@functools.lru_cache(maxsize=16384)
+def _match_affine(
+    expression: sympy.Expr, parameter: sympy.Symbol, parameters: tuple[sympy.Symbol, ...]
+) -> tuple[sympy.Expr, sympy.Expr] | None:
+    """
+    Finds ``a`` and ``b`` such that an expression is ``a * parameter + b``. The results are cached, as propagation
+    analyzes the same indices for each scope around an access.
+
+    :param expression: The expression.
+    :param parameter: The parameter.
+    :param parameters: All parameters, which ``a`` and ``b`` must not contain.
+    :return: A tuple of ``a`` and ``b``, or None if the expression has another form.
+    """
+    a = sympy.Wild("a", exclude=parameters)
+    b = sympy.Wild("b", exclude=parameters)
+    matches = expression.match(a * parameter + b)
+    return None if matches is None else (matches[a], matches[b])
+
+
 @registry.autoregister
 class AffineSMemlet(SeparableMemletPattern):
     """Separable memlet pattern that matches affine expressions, i.e.,
@@ -157,10 +176,6 @@ class AffineSMemlet(SeparableMemletPattern):
 
         params = variable_context[-1]
         defined_vars = variable_context[-2]
-        # Create wildcards for multiplication and addition
-        a = sympy.Wild("a", exclude=params)
-        b = sympy.Wild("b", exclude=params)
-
         self.param = None
         self.paramind = None
         self.mult = None
@@ -196,14 +211,13 @@ class AffineSMemlet(SeparableMemletPattern):
                 for indp, p in enumerate(params):
                     if p not in subexpr.free_symbols:
                         continue
-                    matches = subexpr.match(a * p + b)
+                    matches = _match_affine(subexpr, p, tuple(params))
                     if param is None and matches is None:
                         continue
                     elif param is not None and matches is not None:
                         return False  # Only one parameter may match
                     elif matches is not None:
-                        multiplier = matches[a]
-                        addition = matches[b]
+                        multiplier, addition = matches
                         param = p
                         pind = indp
 
