@@ -1,4 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+from unittest import mock
 
 import dace
 from dace import nodes as dace_nodes
@@ -1131,7 +1134,34 @@ def test_an_order_read_on_both_sides_of_the_isolated_node_leaves_with_its_writer
     sdfg.validate()
 
 
+def test_the_part_that_moved_out_leaves_at_once():
+    """Removed one by one, each node handed the order it carried to the next node to remove."""
+    sdfg, state, nest = _make_non_empty_pre_set_sdfg()
+    source = next(edge.dst for edge in state.out_edges(nest))
+    for name in "CD":
+        sdfg.add_array(name, [10], dace.float64)
+        target = state.add_access(name)
+        state.add_mapped_tasklet(
+            f"to_{name}",
+            {"i": "0:10"},
+            {"v": dace.Memlet(f"{source.data}[i]")},
+            "o = v",
+            {"o": dace.Memlet(f"{name}[i]")},
+            external_edges=True,
+            input_nodes={source.data: source},
+            output_nodes={name: target},
+        )
+        source = target
+    with mock.patch.object(dace.SDFGState, "keep_order_through", autospec=True) as kept:
+        pre, middle, post = isolate_nested_sdfg(state, nest)
+    assert post is state and kept.call_count == 1
+    sdfg.validate()
+    assert [count_node(part, dace_nodes.MapEntry) for part in (pre, middle, post)] == [1, 0, 2]
+    assert not [node for node in post.nodes() if post.degree(node) == 0]
+
+
 if __name__ == "__main__":
+    test_the_part_that_moved_out_leaves_at_once()
     test_already_isolated_sdfg()
     test_non_empty_pre_set()
     test_non_empty_pre_set_2()
