@@ -347,7 +347,7 @@ required:
                         type: str
                         default: triton
                         title: Tile kernel dialect
-                        enum: [triton, cutile, tilelang]
+                        enum: [triton, cutile]
                         description: >
                             The tile DSL a GPU map over BLOCK tile nodes is written in by the
                             Python backend (``compiler.backend: python``).

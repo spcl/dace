@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The ``CuPy`` expansions run the common library nodes as one array call: NumPy on the host, CuPy on the GPU."""
 
 import contextlib
@@ -51,7 +52,6 @@ def tile_backend(dialect: str) -> Iterator[None]:
 GPU_DIALECTS = [
     pytest.param("triton", marks=pytest.mark.triton),
     pytest.param("cutile", marks=pytest.mark.cutile),
-    pytest.param("tilelang", marks=pytest.mark.tilelang),
 ]
 
 
@@ -1003,10 +1003,8 @@ if __name__ == "__main__":
     test_a_cholesky_factor_and_a_solve_match_numpy()
     test_a_gemm_on_gpu_arrays_runs_as_a_tile_kernel("triton")
     test_a_gemm_on_gpu_arrays_runs_as_a_tile_kernel("cutile")
-    test_a_gemm_on_gpu_arrays_runs_as_a_tile_kernel("tilelang")
     test_host_arrays_cross_to_the_gpu_and_back_around_a_tile_kernel("triton")
     test_host_arrays_cross_to_the_gpu_and_back_around_a_tile_kernel("cutile")
-    test_host_arrays_cross_to_the_gpu_and_back_around_a_tile_kernel("tilelang")
     test_a_batched_matrix_product_matches_numpy()
     test_an_axpy_matches_numpy()
     test_a_rank_one_update_matches_numpy()

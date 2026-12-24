@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The ``TileOps`` expansions run a BLAS or reduction node over GPU arrays as a tile kernel, where the ``CuPy``
 expansion made one array call and left the module without a kernel."""
 
@@ -21,13 +22,11 @@ pytestmark = [
     pytest.mark.gpu,
     pytest.mark.tile,
     pytest.mark.filterwarnings("ignore:AnnAssign.__init__ missing:DeprecationWarning"),
-    pytest.mark.filterwarnings("ignore:Failing to pass a value to the 'type_params':DeprecationWarning"),
 ]
 
 DIALECTS = [
     pytest.param("triton", marks=pytest.mark.triton),
     pytest.param("cutile", marks=pytest.mark.cutile),
-    pytest.param("tilelang", marks=pytest.mark.tilelang),
 ]
 
 GPU = dace.StorageType.GPU_Global
@@ -77,7 +76,7 @@ def launch(sdfg: dace.SDFG, dialect: str, **arrays: np.ndarray) -> dict[str, np.
     body = source.split(f"def {sdfg.name}(", 1)[1]
     body = body.replace("cupy.cuda.get_current_stream()", "")
     assert "cupy." not in body, f"a CuPy call in the {dialect} module"
-    assert {"triton": "TritonPointer(", "cutile": "ct.launch(", "tilelang": "tilelang.compile("}[dialect] in source
+    assert {"triton": "TritonPointer(", "cutile": "ct.launch("}[dialect] in source
     return {name: value.get() for name, value in device.items()}
 
 
@@ -320,16 +319,6 @@ def test_a_reduction_over_any_axes_matches_numpy(dialect, kind, axes):
     rng = np.random.default_rng(8)
     a = 0.99 + 0.02 * rng.random(shape)
 
-    if dialect == "tilelang" and kind == "prod":
-        # TileLang has no tile product reduction: the node runs as a CuPy call
-        import cupy
-
-        with tile_backend(dialect):
-            compiled = sdfg.compile()
-            compiled(A=cupy.asarray(a), out=cupy.zeros(kept or [1]))
-        assert "\ndef kernel_" not in compiled.path.read_text()
-        return
-
     out = launch(sdfg, dialect, A=a, out=np.zeros(kept or [1]))
 
     expected = function(a, axis=None if axes is None else tuple(axes))
@@ -359,7 +348,7 @@ def test_a_reduction_without_an_identity_folds_into_the_output_in_cupy(dialect: 
 
 
 if __name__ == "__main__":
-    for dialect_name in ("triton", "cutile", "tilelang"):
+    for dialect_name in ("triton", "cutile"):
         for dace_type, np_type, tolerance in FLOAT_TYPES:
             for trans_a, trans_b in [(False, False), (True, False), (False, True), (True, True)]:
                 test_a_gemm_of_ragged_transposed_windows_matches_numpy(

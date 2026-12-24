@@ -1684,7 +1684,7 @@ namere = re.compile(r"^[a-zA-Z_][a-zA-Z_0-9]*$")
 
 #: Names the generated module binds or imports, which no SDFG name may shadow.
 PYTHON_RESERVED_NAMES = frozenset(
-    {*dir(builtins), *keyword.kwlist, "np", "numpy", "cupy", "math", "dace", "tl", "triton", "ct", "T", "tilelang"}
+    {*dir(builtins), *keyword.kwlist, "np", "numpy", "cupy", "math", "dace", "tl", "triton", "ct"}
 )
 #: Keywords of C and C++ and the library names a rendered unit may call.
 C_RESERVED_NAMES = frozenset(
