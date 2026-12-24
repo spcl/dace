@@ -19,7 +19,9 @@ elements than the share updates, else straight into the target with atomics::
 
 Both worksharing loops are ``schedule(static)`` over the same iterations, so a thread runs the same share in both.
 The threads may choose differently: every write to the target inside the region is an atomic of one operator, and
-nothing in the region reads it. The barrier behind the fold ends the atomics before the rows are shared out. The test is inside the loop body, as all threads must meet the same worksharing loops.
+nothing in the region reads it. The lowering of a sum places its own barriers behind both loops: a team it is joined to may
+end its loops without one. The one behind the fold ends the atomics before the blocks are dealt out. The test is inside
+the loop body, as all threads must meet the same worksharing loops.
 """
 
 import copy
@@ -32,6 +34,7 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
 from dace.frontend import operations
+from dace.libraries.standard.nodes.sync import OMP_BARRIER
 from dace.libraries.tileops.nodes.tile_scatter import TileScatter
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
@@ -504,8 +507,16 @@ def version_fold(
 COMMIT_BLOCK = 256
 
 
+def add_team_barrier(state: SDFGState, entry: nodes.MapEntry) -> nodes.Tasklet:
+    """A barrier of the team behind the worksharing loop ``entry``, placed by hand: in a team that holds one, as after
+    :func:`~dace.transformation.passes.cpu_specialization.hoist_parallel_region.join_team`, no loop has its own."""
+    barrier = state.add_tasklet(f"{entry.map.label}_barrier", {}, {}, OMP_BARRIER, language=dtypes.Language.CPP)
+    state.add_nedge(state.exit_node(entry), barrier, Memlet())
+    return barrier
+
+
 def add_commit_setup(pre: SDFGState, pre_entry: nodes.MapEntry, pre_edge: Any, shared_names: list[str]) -> str:
-    """Ahead of the pre-pass worksharing loop ``pre_entry`` (whose implicit barrier synchronizes every thread), clear
+    """Ahead of the pre-pass worksharing loop ``pre_entry`` (a barrier behind it synchronizes every thread), clear
     each team-shared ``any_nonempty`` flag on thread 0 and record the stack table size ``3 * team`` on thread 0 (1 on
     other threads) into a new symbol assigned on ``pre_edge``."""
     sdfg = pre.sdfg
@@ -548,7 +559,7 @@ def add_commit_publish(
     shared_name: str,
     slots_sym: str,
 ) -> tuple[nodes.AccessNode, nodes.AccessNode]:
-    """Ahead of the fold worksharing loop ``entry`` (whose implicit barrier synchronizes every thread), allocate thread
+    """Ahead of the fold worksharing loop ``entry`` (a barrier behind it synchronizes every thread), allocate thread
     0's stack commit table, publish its pointer in ``shared_name[1]``, and set ``shared_name[0] = 1`` if this thread
     has a non-empty copy."""
     sdfg = state.sdfg
@@ -598,9 +609,10 @@ def add_commit_by_rows(
     rows: tuple[str, str],
     shared_pub: nodes.AccessNode,
     slots_pub: nodes.AccessNode,
+    folds_done: nodes.Tasklet,
 ) -> None:
     """Add the copies ``folded`` of all threads to ``target``, its blocks dealt out over the team: every element has one
-    writer, so none needs an atomic. A thread visits its blocks inside each copy's rows alone, so the size of the target
+    writer, so none needs an atomic; the barrier ``folds_done`` ends the atomics of the folds. A thread visits its blocks inside each copy's rows alone, so the size of the target
     costs nothing, and the elements read are at most half the updates of the threads. When no thread took a copy
     (``__shared[0] == 0``), the commit returns immediately with zero extra barriers. Rows ``[lo, hi)`` are the elements
     ``lo * strides[0]`` to ``hi * strides[0]``: :func:`contiguous_rows` holds for ``target`` (:func:`range_unsupported`),
@@ -661,6 +673,7 @@ if (__shared[0] != 0) {{
     whole = Memlet.from_array(target.data, desc)
     whole.dynamic = True
     state.add_edge(commit, "__target", target, None, whole)
+    state.add_nedge(folds_done, commit, Memlet())
 
 
 def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: set[str]) -> SDFG:
@@ -692,6 +705,7 @@ def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: 
     ]
     shared_by_target: dict[str, str] = {}
     slots_sym: str | None = None
+    folds_done: nodes.Tasklet | None = None
     if by_rows:
         for name in by_rows:
             shared_by_target[name] = inner.add_array(
@@ -705,15 +719,19 @@ def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: 
             if isinstance(n, nodes.MapEntry) and pre.entry_node(n) is None and n.map.schedule in tps.CPU_PARALLEL
         )
         slots_sym = add_commit_setup(pre, pre_entry, pre_edge, [shared_by_target[n] for n in by_rows])
+        # No thread publishes its copy before thread 0 has cleared the flag, and none adds to a target, without atomics,
+        # while another still folds into it
+        add_team_barrier(pre, pre_entry)
+        folds_done = add_team_barrier(state, entry)
     for name, private in privates.items():
         folded = next(n for n in state.data_nodes() if n.data == private and state.out_degree(n) == 0)
         commit_wcr, target = commits[name]
         if name in shared_by_target:
-            assert slots_sym is not None
+            assert slots_sym is not None and folds_done is not None
             shared_pub, slots_pub = add_commit_publish(
                 state, entry, name, rows[name], shared_by_target[name], slots_sym
             )
-            add_commit_by_rows(state, folded, target, rows[name], shared_pub, slots_pub)
+            add_commit_by_rows(state, folded, target, rows[name], shared_pub, slots_pub, folds_done)
         else:
             tps.add_commit(state, folded, target, commit_wcr, rows[name])
     return tps.in_team(body.name, inner, entry, inputs, outputs, team_shared=list(shared_by_target.values()))
