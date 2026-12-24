@@ -1117,7 +1117,7 @@ class SDFG(ControlFlowRegion):
         :raise FileExistsError: If the name is used by a data descriptor.
         :raise ValueError: If ``stype`` or ``predicates`` disagree with the declaration of a symbol object.
         :raise InconsistentPremisesError: If the symbol exists with another type or other predicates, or the
-                                             predicates contradict the SDFG's facts.
+                                          predicates contradict the SDFG's facts.
         """
         dtype = stype if stype is None or isinstance(stype, dtypes.typeclass) else dtypes.dtype_to_typeclass(stype)
         if isinstance(name, symbolic.symbol):

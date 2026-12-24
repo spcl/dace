@@ -274,15 +274,10 @@ def with_integers(expr: sympy.Expr, integers: frozenset[str]) -> sympy.Expr:
     )
 
 
-def linear_in(difference: sympy.Expr, candidates: list[sympy.Symbol]) -> list[sympy.Symbol]:
-    """The candidates ``difference`` is linear in, with a numeric coefficient."""
-    return [
-        free
-        for free in candidates
-        if cast(sympy.Expr, difference.coeff(free)).is_number
-        and (poly := difference.as_poly(free)) is not None
-        and poly.degree() == 1
-    ]
+def linear_in(difference: sympy.Expr, free: sympy.Symbol) -> bool:
+    """Whether ``difference`` is linear in ``free``, with a numeric coefficient."""
+    poly = difference.as_poly(free) if cast(sympy.Expr, difference.coeff(free)).is_number else None
+    return poly is not None and poly.degree() == 1
 
 
 def elimination_targets(difference: sympy.Expr) -> list[sympy.Symbol]:
@@ -290,8 +285,8 @@ def elimination_targets(difference: sympy.Expr) -> list[sympy.Symbol]:
     symbols = [free for free in difference.free_symbols if not isinstance(free, sympy.Dummy)]
     # Excludes divisibility quotients
     slacks = [free for free in difference.free_symbols if isinstance(free, sympy.Dummy) and free.is_nonnegative]
-    return linear_in(difference, sorted(symbols, key=lambda free: free.name)) or linear_in(
-        difference, sorted(slacks, key=lambda free: free.dummy_index)
+    return sorted((free for free in symbols if linear_in(difference, free)), key=lambda free: free.name) or sorted(
+        (free for free in slacks if linear_in(difference, free)), key=lambda free: free.dummy_index
     )
 
 

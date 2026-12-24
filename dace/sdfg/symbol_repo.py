@@ -212,7 +212,7 @@ class SymbolRepo:
 
         :raise ValueError: If ``at`` does not bind the name.
         :raise InconsistentPremisesError: If the name is declared there with another dtype or other predicates,
-                                             or the predicates contradict the facts there.
+                                          or the predicates contradict the facts there.
         """
         if dtype.type is None:
             raise TypeError(f'Cannot declare symbol "{name}" with no type')
