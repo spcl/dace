@@ -8,7 +8,7 @@ import re
 import warnings
 from collections import OrderedDict
 from numbers import Number
-from typing import TYPE_CHECKING, Generic, TypeVar, Union
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, Union
 
 import numpy as np
 import sympy as sp
@@ -19,7 +19,7 @@ import dace.serialize
 import dace.subsets as sbs
 from dace import symbolic
 from dace.dtypes import DebugInfo, typeclass
-from dace.frontend.python.astutils import TaskletFreeSymbolVisitor, unparse
+from dace.frontend.python.astutils import TaskletFreeSymbolVisitor, copy_tree, unparse
 from dace.symbolic import pystr_to_symbolic
 
 if TYPE_CHECKING:
@@ -1125,6 +1125,14 @@ class CodeBlock:
             self.code = ast.parse(code).body
         else:
             self.code = code
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "CodeBlock":
+        result = type(self).__new__(type(self))
+        memo[id(self)] = result
+        result.__dict__.update(self.__dict__)
+        if isinstance(self.code, (list, ast.AST)):
+            result.code = copy_tree(self.code)
+        return result
 
     def __eq__(self, other):
         if other is None:
