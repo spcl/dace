@@ -105,6 +105,40 @@ def test_every_dimension_covers_its_window():
     assert propagated == accessed
 
 
+@pytest.mark.parametrize("access", ["i:i+4", "i:min(i+4,N)", "i:min(N,i+4)", "i:min(i+6,N)"])
+@pytest.mark.parametrize("size", [1, 9, 12])
+def test_clipped_tiles_end_with_the_map(access, size):
+    """Full tiles run past ``N``, clipped tiles end at it."""
+    propagated, accessed = image([access], ["i"], "0:N:4", {"N": size})
+    assert propagated == accessed
+
+
+@pytest.mark.parametrize("map_range", ["0:N:4", "0:M:4"])
+def test_a_tile_shorter_than_the_step_or_clipped_elsewhere_is_covered(map_range):
+    propagated, accessed = image(["i:min(i+2,N)"], ["i"], map_range, {"N": 9, "M": 7})
+    assert propagated[0] >= accessed[0]
+
+
+@pytest.mark.parametrize("offset", ["j", "15*j", "20*j"])
+def test_nested_strided_windows_keep_an_integer_step(offset):
+    """Reproducer (never remove): A[3*i+j:3*i+j+2] over two nested maps had step 3/2."""
+    access = f"3*i+{offset}:3*i+{offset}+2"
+    array = dace.data.Array(dace.float64, [LENGTH])
+    subset = dace.Memlet(data="A", subset=access)
+    for param, map_range in (("i", "0:5"), ("j", "0:4")):
+        subset = propagate_subset([subset], array, [param], subsets.Range.from_string(map_range), symbolic.Facts.none())
+    accessed = {3 * i + eval(offset, {"j": j}) + k for i in range(5) for j in range(4) for k in range(2)}
+    assert subset.subset[0][2] == 1
+    assert elements(subset.subset) >= accessed
+
+
+@pytest.mark.parametrize("access", ["20-i", "20-2*i", "20-i:22-i", "20-2*i:22-2*i"])
+@pytest.mark.parametrize("map_range", ["0:5", "0:7:2", "0:8:3"])
+def test_negative_factors_are_covered(access, map_range):
+    propagated, accessed = image([access], ["i"], map_range, {})
+    assert propagated[0] >= accessed[0]
+
+
 if __name__ == "__main__":
     for case in STRIDED_WINDOWS:
         test_a_window_moved_by_a_strided_map_is_covered_exactly(*case)
@@ -119,3 +153,13 @@ if __name__ == "__main__":
         for tiled_map in (("0:5", {}), ("3:N", {"N": 5}), ("0:N", {"N": 9})):
             test_shifted_tiles_are_covered(tiled_access, *tiled_map)
     test_every_dimension_covers_its_window()
+    for tile_access in ("i:i+4", "i:min(i+4,N)", "i:min(N,i+4)", "i:min(i+6,N)"):
+        for tiled_size in (1, 9, 12):
+            test_clipped_tiles_end_with_the_map(tile_access, tiled_size)
+    test_a_tile_shorter_than_the_step_or_clipped_elsewhere_is_covered("0:N:4")
+    test_a_tile_shorter_than_the_step_or_clipped_elsewhere_is_covered("0:M:4")
+    for nested_offset in ("j", "15*j", "20*j"):
+        test_nested_strided_windows_keep_an_integer_step(nested_offset)
+    for mirrored_access in ("20-i", "20-2*i", "20-i:22-i", "20-2*i:22-2*i"):
+        for mirrored_range in ("0:5", "0:7:2", "0:8:3"):
+            test_negative_factors_are_covered(mirrored_access, mirrored_range)
