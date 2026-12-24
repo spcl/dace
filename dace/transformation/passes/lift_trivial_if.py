@@ -101,6 +101,15 @@ def contradiction(expr) -> bool:
     return any(sympy.Not(ci) == cj for i, ci in enumerate(conjuncts) for j, cj in enumerate(conjuncts) if i != j)
 
 
+def is_inexact(name: str, sdfg: SDFG) -> bool:
+    """Whether ``name`` is a floating-point or complex symbol or data container of ``sdfg``."""
+    if name in sdfg.arrays:
+        dtype = sdfg.arrays[name].dtype
+    else:
+        dtype = sdfg.symbols.get(name)
+    return dtype is not None and dtype.as_numpy_dtype().kind in "fc"
+
+
 def constant_truth(code: CodeBlock, sdfg: SDFG) -> bool | None:
     """The truth value ``code`` has wherever it is evaluated, or ``None`` when that takes knowing where.
 
@@ -112,6 +121,10 @@ def constant_truth(code: CodeBlock, sdfg: SDFG) -> bool | None:
     :returns: ``True`` or ``False`` when the condition is decided, else ``None``.
     """
     if code.language != dace.dtypes.Language.Python:
+        return None
+    # Symbolic names stand for finite integers, so comparisons of floating-point data fold wrongly: ``x == -inf``
+    # reads as False and ``x != x``, the NaN test, too. Such a condition is decided at run time only.
+    if any(is_inexact(name, sdfg) for name in code.get_free_symbols()):
         return None
     text = code.as_string
     if _trivial_cond_check_cached(text, True):
