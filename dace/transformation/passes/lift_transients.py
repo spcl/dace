@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Promote every non-scalar transient array to the root SDFG.
 
 Downstream users: tactics (lift-transient move, ICON VT recipe), noise (ICON VT stage 3).
@@ -36,7 +37,7 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, subsets, symbolic
 from dace.sdfg import dealias, nodes
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import LoopRegion, is_read, is_written
 from dace.transformation import pass_pipeline as ppl
 
 RangeSuggestions = dict[tuple[str, str], str]
@@ -395,8 +396,8 @@ def inner_reads_writes(inner: SDFG, name: str) -> tuple[bool, bool]:
     for state in inner.states():
         for node in state.data_nodes():
             if node.data == name:
-                writes = writes or state.in_degree(node) > 0
-                reads = reads or state.out_degree(node) > 0
+                writes = writes or is_written(state, node)
+                reads = reads or is_read(state, node)
     return reads, writes
 
 

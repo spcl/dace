@@ -14,7 +14,7 @@ import dace
 from dace import symbolic
 from dace.sdfg import nodes, tasklet_utils
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver, is_read
 from dace.symbolic import as_expr
 from dace.transformation.passes.analysis import loop_analysis
 
@@ -85,22 +85,19 @@ def simplify_extrema(expr: symbolic.SymbolicType, facts: symbolic.Facts | None) 
 
 def symbolically_equal(a: symbolic.SymbolicType, b: symbolic.SymbolicType, facts: symbolic.Facts | None = None) -> bool:
     """Whether two symbolic expressions are provably equal, floor/ceil/facts-aware."""
-    try:
-        pa, pb = symbolic.equalize_symbols_across(symbolic.pystr_to_symbolic(a), symbolic.pystr_to_symbolic(b))
-        diff = symbolic.simplify(as_expr(pa) - as_expr(pb))
-        if diff == 0:
+    pa, pb = symbolic.equalize_symbols_across(as_expr(a), as_expr(b))
+    diff = symbolic.simplify(as_expr(pa) - as_expr(pb))
+    if diff == 0:
+        return True
+    if symbolic.simplify(py_floor_to_sympy(diff)) == 0:
+        return True
+    if facts is not None:
+        sa = simplify_extrema(pa, facts)
+        sb = simplify_extrema(pb, facts)
+        sdiff = symbolic.simplify(as_expr(sa) - as_expr(sb))
+        if sdiff == 0 or symbolic.simplify(py_floor_to_sympy(sdiff)) == 0:
             return True
-        if symbolic.simplify(py_floor_to_sympy(diff)) == 0:
-            return True
-        if facts is not None:
-            sa = simplify_extrema(pa, facts)
-            sb = simplify_extrema(pb, facts)
-            sdiff = symbolic.simplify(as_expr(sa) - as_expr(sb))
-            if sdiff == 0 or symbolic.simplify(py_floor_to_sympy(sdiff)) == 0:
-                return True
-        return False
-    except Exception:
-        return False
+    return False
 
 
 def value_keys(
@@ -332,7 +329,7 @@ def fold_split_accumulator(
     for st in scratch_index.get(acc, ()):
         if st in (s1, post):
             continue
-        if any(isinstance(n, nodes.AccessNode) and n.data == acc and st.out_degree(n) > 0 for n in st.nodes()):
+        if any(isinstance(n, nodes.AccessNode) and n.data == acc and is_read(st, n) for n in st.nodes()):
             return False
 
     # Verify ``s1`` and ``s2`` compute identical bodies once ``tail`` is mapped to ``acc``.

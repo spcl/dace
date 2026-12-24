@@ -16,7 +16,6 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, InterstateEdge, Memlet, data, dtypes, properties, subsets, symbolic
 from dace import graphlib as nx
-from dace.config import Config
 from dace.libraries.standard.nodes import scan
 from dace.optionals import required
 from dace.sdfg import nodes
@@ -82,7 +81,7 @@ def interstate_reads(block: ControlFlowBlock) -> list[str]:
 
 
 def rw_subsets(
-    block: ControlFlowBlock, loop_var: str | None, expanded: dict[str, Any] | None = None, symbols: bool = True
+    block: ControlFlowBlock, loop_var: str | None
 ) -> tuple[dict[str, frozenset[int]], dict[str, frozenset[int]]]:
     """For every container ``block`` writes / reads, the axes ALL of its accesses index at ``loop_var`` itself
     (:func:`~dace.transformation.passes.loop_fission.per_iter_axes`)."""
@@ -90,8 +89,7 @@ def rw_subsets(
     reads: dict[str, frozenset[int]] = {}
 
     def narrow(found: dict[str, frozenset[int]], name: str, subset: Any) -> None:
-        slot = None if expanded is None else expanded.get(name)
-        axes = per_iter_axes(subset, loop_var, slot)
+        axes = per_iter_axes(subset, loop_var)
         found[name] = found[name] & axes if name in found else axes
 
     states = [block] if isinstance(block, SDFGState) else list(block.states())
@@ -115,7 +113,7 @@ def rw_subsets(
     if not isinstance(block, SDFGState):
         for edge in block.all_interstate_edges(recursive=True):
             writes.update(dict.fromkeys(edge.data.assignments, UNALIGNED))
-    for name in map(str, block.free_symbols) if symbols else ():
+    for name in map(str, block.free_symbols):
         if name not in block.sdfg.arrays:
             reads[name] = UNALIGNED
     return writes, reads
@@ -143,14 +141,8 @@ def loop_header(loop: LoopRegion) -> LoopHeader:
 
 def trivial_loop_accepts(xform: TrivialLoopElimination, region: ControlFlowRegion, loop: LoopRegion) -> bool:
     """One ``can_be_applied`` probe, refusing on an exception exactly as the pattern matcher does."""
-    try:
-        xform.setup_match(region.sdfg, -1, -1, {TrivialLoopElimination.loop: loop}, 0, override=True)
-        return bool(xform.can_be_applied(region, 0, region.sdfg, permissive=False))
-    except Exception as err:
-        if Config.get_bool("optimizer", "match_exception"):
-            raise
-        print(f"WARNING: TrivialLoopElimination::can_be_applied triggered a {type(err).__name__} exception: {err}")
-        return False
+    xform.setup_match(region.sdfg, -1, -1, {TrivialLoopElimination.loop: loop}, 0, override=True)
+    return bool(xform.can_be_applied(region, 0, region.sdfg, permissive=False))
 
 
 def first_trivial_loop(
@@ -182,29 +174,6 @@ def eliminate_trivial_loops(sdfg: SDFG, verdicts: dict[LoopHeader, bool]) -> int
         applied += 1
         target = first_trivial_loop(sdfg, xform, verdicts)
     return applied
-
-
-def level_parallel(blocks: list[ControlFlowBlock], loop_var: str | None, arrays: dict[str, Any]) -> bool:
-    """Whether ``loop_var`` carries no dependence for ``blocks`` on their own."""
-    writes: dict[str, frozenset[int]] = {}
-    reads: dict[str, frozenset[int]] = {}
-    for block in blocks:
-        block_writes, block_reads = rw_subsets(block, loop_var)
-        for name, axes in block_writes.items():
-            writes[name] = writes[name] & axes if name in writes else axes
-        for name, axes in block_reads.items():
-            reads[name] = reads[name] & axes if name in reads else axes
-    return all(
-        axes & reads.get(name, axes) for name, axes in writes.items() if name in arrays and not arrays[name].transient
-    )
-
-
-def parallel_level_diagnostic(loop: LoopRegion, groups: list[list[ControlFlowBlock]]) -> tuple[int, int]:
-    """``(fused, distributed)`` parallel levels at ``loop``'s own level, for the split ``groups``."""
-    loop_var = loop.loop_variable
-    arrays = loop.sdfg.arrays
-    fused = int(level_parallel([block for group in groups for block in group], loop_var, arrays))
-    return fused, sum(int(level_parallel(group, loop_var, arrays)) for group in groups)
 
 
 def separates_ordered_side_effects(groups: list[list[ControlFlowBlock]]) -> bool:
@@ -240,7 +209,7 @@ def dependence_component_groups(
     groups = components(statements, deps) if linear_blocks(loop) is not None else []
     expanded_here = expanded_buffers.get(id(loop.sdfg), []) if expanded_buffers is not None else []
     if expanded_here and linear_blocks(loop) is not None:
-        groups = output_merged_components(statements, deps, expanded_here, axes, params_of, bound, smt)
+        groups = output_merged_components(statements, deps, expanded_here, axes, bound, smt)
     if len(groups) < 2:
         if tried is not None and loop in tried:
             return None
@@ -258,7 +227,7 @@ def dependence_component_groups(
         session.forget(loop.sdfg)
         statements, params_of, bound, smt = region_setup(loop, axes)
         deps = statement_dependences(statements, axes, params_of, bound, smt)
-        groups = output_merged_components(statements, deps, expanded[1], axes, params_of, bound, smt)
+        groups = output_merged_components(statements, deps, expanded[1], axes, bound, smt)
         if len(groups) < 2:
             return None
     blocks: list[list[ControlFlowBlock]] = []
@@ -275,7 +244,6 @@ def dependence_component_groups(
 
 def distribute_loops(
     sdfg: SDFG,
-    diagnostics: list[tuple[str, int, int]] | None = None,
     grouping: Callable[[LoopRegion, ProbeSession], list[list[ControlFlowBlock]] | None] = dependence_component_groups,
 ) -> int:
     """Distribute every loop of ``sdfg`` whose body splits into more than one dependence component."""
@@ -293,8 +261,6 @@ def distribute_loops(
             if groups is None or separates_ordered_side_effects(groups):
                 refused.add(loop)
                 continue
-            if diagnostics is not None:
-                diagnostics.append((loop.label,) + parallel_level_diagnostic(loop, groups))
             refused -= set(enclosing_loops(loop, across_nested=True))
             owner = loop.sdfg
             LoopFission._fission_blocks(loop, groups)
@@ -954,18 +920,12 @@ def rmw_analyzable(body: Body) -> bool:
 
 def affine_point_in(subset: subsets.Subset, loop_var: str) -> bool:
     # Each loop-var dimension must be one point with a provably nonzero, non-fractional affine slope.
-    try:
-        point = subset_point(subset)
-    except Exception:
-        return False
+    point = subset_point(subset)
     if point is None:
         return False
     for expr in point:
         if not isinstance(expr, sympy.Basic):
-            try:
-                expr = symbolic.pystr_to_symbolic(str(expr))
-            except Exception:
-                return False
+            expr = symbolic.pystr_to_symbolic(str(expr))
         if loop_var not in (symbol.name for symbol in expr.free_symbols):
             continue
         parts = symbolic.affine_coefficients(expr, loop_var)
@@ -1663,7 +1623,7 @@ def replicate_components(sdfg: SDFG) -> int:
                 groups = independent_output_groups(state, node)
                 if groups is None or len(groups) < 2:
                     continue
-                split_nested_sdfg(nsdfg, state, node, groups, rmw_read_is_dead=True)
+                split_nested_sdfg(state, node, groups, rmw_read_is_dead=True)
                 count += 1
     return count
 
@@ -1701,7 +1661,6 @@ def independent_output_groups(state: SDFGState, node: nodes.NestedSDFG) -> list[
 
 @staticmethod
 def split_nested_sdfg(
-    parent_sdfg: SDFG,
     state: SDFGState,
     node: nodes.NestedSDFG,
     groups: list[dict[str, None]],
@@ -1855,7 +1814,7 @@ def split_one_loop(sdfg: SDFG, loop: LoopRegion, groups: list[dict[str, None]], 
     else:
         # ``rmw_read_is_dead``: ``rmw_confined`` proved an RMW array is read only by its writer, so the read is dead
         # in other clones.
-        split_nested_sdfg(sdfg, outer, node, groups, rmw_read_is_dead=True, cut_other_stores=True)
+        split_nested_sdfg(outer, node, groups, rmw_read_is_dead=True, cut_other_stores=True)
         clones = [n for n in outer.nodes() if isinstance(n, nodes.NestedSDFG) and n not in before]
     for clone in clones:
         InlineMultistateSDFG.apply_to(sdfg, nested_sdfg=clone, save=False, verify=False)
@@ -2090,8 +2049,6 @@ __all__ = [
     "distribute_loops",
     "drop_dataless_access_nodes",
     "eliminate_trivial_loops",
-    "level_parallel",
-    "parallel_level_diagnostic",
     "separates_ordered_side_effects",
     "split_last_values",
     "split_statements",

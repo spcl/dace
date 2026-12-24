@@ -1604,7 +1604,7 @@ def writes_own_index(loop: LoopRegion, owner_sdfg: SDFG) -> bool:
     """Whether ``loop`` writes an index array it scatters through: no check ahead of it sees the values it reads."""
     indices = _scatter_idx_arrays_for_loop(loop, owner_sdfg)
     return any(
-        isinstance(node, nodes.AccessNode) and node.data in indices and parent.in_degree(node) > 0
+        isinstance(node, nodes.AccessNode) and node.data in indices and is_written(parent, node)
         for node, parent in loop.all_nodes_recursive()
     )
 

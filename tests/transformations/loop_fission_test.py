@@ -902,7 +902,7 @@ def test_loop_fission_refuses_constant_slot_intra_iter_carry():
     times and stmt2 then read the LAST value for every iteration --
     breaking the per-iteration interleave.
 
-    ``_is_per_iter_subset`` previously returned ``True`` for a subset that
+    The per-iteration test previously accepted a subset that
     never referenced the loop variable (treating any constant slot as
     "safely sequenceable"). Fix: a per-iter subset must actually USE the
     loop variable; constant slots stay grouped with their producers.

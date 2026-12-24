@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalize must not hand ``LoopToMap`` a scope summary that its own inlining made stale.
 
 A map entry/exit edge summarizes the body it encloses, so it is derived data. ``InlineSDFG``
@@ -10,7 +11,7 @@ loop's write set, and a whole-array write is refused unconditionally.
 Polybench ``covariance`` is where the two meet: ``cov[i, i:M] = data[:, i] @ data[:, i:M]`` lowers
 to a ``MatMul`` inside a map whose exit edge claimed ``cov[0:M, 0:M]`` long after the inline had
 exposed the exact ``cov[i, i:M]``. Both halves have to hold for the loop to lift -- the summary
-must be rebuilt (``PropagateMemlets``), and the mirrored ragged writes must then be certified
+must be rebuilt from the body, and the mirrored ragged writes must then be certified
 disjoint -- so the assertion here is on the pipeline, not on either piece.
 """
 
@@ -18,10 +19,10 @@ import numpy as np
 
 import dace
 from dace.sdfg import nodes
+from dace.sdfg.propagation import propagate_memlets_scope
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import smt_dependence
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.propagate_memlets import PropagateMemlets
 
 #: ``z3-solver`` is a hard dependency of this branch (``pyproject.toml`` marks it "Not optional":
 #: LoopToMap and the canonicalize parallelization band query the oracle), so an absent solver is a
@@ -73,28 +74,12 @@ def test_canonicalize_leaves_the_scope_summaries_at_a_fixpoint():
     sdfg.simplify()
     canonicalize(sdfg, validate_all=False)
     before = scope_summaries(sdfg)
-    PropagateMemlets().apply_pass(sdfg, {})
+    for nested in sdfg.all_sdfgs_recursive():
+        for state in nested.states():
+            propagate_memlets_scope(nested, state, state.scope_leaves())
     assert scope_summaries(sdfg) == before
-
-
-def test_propagating_is_value_preserving():
-    """``PropagateMemlets`` rewrites derived edges only, so running it must not change results."""
-    rng = np.random.default_rng(0)
-    data = rng.random((24, 16))
-    ref = np.zeros((16, 16))
-    for i in range(16):
-        ref[i, i:16] = data[:, i] @ data[:, i:16] / (24.0 - 1.0)
-        ref[i:16, i] = ref[i, i:16]
-
-    sdfg = covariance_columns.to_sdfg(simplify=True)
-    sdfg.simplify()
-    PropagateMemlets().apply_pass(sdfg, {})
-    got = np.zeros((16, 16))
-    sdfg(data=data, cov=got, M=16, N=24)
-    assert np.allclose(got, ref)
 
 
 if __name__ == "__main__":
     test_the_mirrored_column_loop_parallelizes()
     test_canonicalize_leaves_the_scope_summaries_at_a_fixpoint()
-    test_propagating_is_value_preserving()

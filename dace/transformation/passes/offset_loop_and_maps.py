@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import copy
 import re
@@ -202,7 +203,6 @@ class OffsetLoopsAndMaps(ppl.Pass):
     do_not_check_begin = Property(dtype=bool, default=False)
     convert_leq_to_lt = Property(dtype=bool, default=True)
     normalize_loops = Property(dtype=bool, default=False)
-    squeeze = Property(dtype=bool, default=False)
     validate = Property(
         dtype=bool,
         default=True,
@@ -216,7 +216,6 @@ class OffsetLoopsAndMaps(ppl.Pass):
         begin_expr: str | None,
         convert_leq_to_lt: bool = True,
         normalize_loops: bool = False,
-        squeeze: bool = False,
     ):
         self.offset_expr = offset_expr
         if begin_expr is None:
@@ -225,7 +224,6 @@ class OffsetLoopsAndMaps(ppl.Pass):
             self.begin_expr = begin_expr
         self.convert_leq_to_lt = convert_leq_to_lt
         self.normalize_loops = normalize_loops
-        self.squeeze = squeeze
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Tasklets | ppl.Modifies.CFG | ppl.Modifies.Edges
@@ -283,7 +281,6 @@ class OffsetLoopsAndMaps(ppl.Pass):
                         has_matches = False
                         new_range_list = []
                         repldict = dict()
-                        multipliers = []
                         for (b, e, s), param in zip(state_node.map.range, state_node.map.params):
                             if (
                                 self.do_not_check_begin
@@ -299,16 +296,6 @@ class OffsetLoopsAndMaps(ppl.Pass):
                                     dace.symbolic.SymExpr(symstr(e) + " + " + symstr(expr_from_str(self.offset_expr)))
                                 ).simplify()
                                 s_expr = as_basic(dace.symbolic.SymExpr(symstr(s))).simplify()
-                                prev_s_expr = s_expr
-                                if self.squeeze:
-                                    loop_len = as_expr(e_expr) + 1 - b_expr
-                                    loop_step = s_expr
-                                    if isinstance(loop_len / loop_step, (int, sympy.Number)):
-                                        multiplier = dace.symbolic.SymExpr(int(loop_len / loop_step))
-                                        multipliers.append(multiplier)
-                                        assert b_expr == 0
-                                        e_expr = as_expr(b_expr) + multiplier - 1
-                                        s_expr = dace.symbolic.SymExpr(1)
 
                                 new_range_list.append((b_expr, e_expr, s_expr))
 
@@ -316,10 +303,7 @@ class OffsetLoopsAndMaps(ppl.Pass):
                                 # the ``LoopRegion`` branch above): unparenthesized, a compound offset
                                 # (e.g. ``2 - N``) silently flips the sign of its trailing terms.
                                 offset_str = symstr(expr_from_str(self.offset_expr))
-                                if self.squeeze:
-                                    repldict[param] = f"(({param} * {prev_s_expr}) - ({offset_str}))"
-                                else:
-                                    repldict[param] = f"({param} - ({offset_str}))"
+                                repldict[param] = f"({param} - ({offset_str}))"
                             else:
                                 new_range_list.append((b, e, s))
 
@@ -409,11 +393,7 @@ class OffsetLoopsAndMaps(ppl.Pass):
                 and n.init_statement.language == dace.dtypes.Language.Python
             ):
                 old_init = n.init_statement.as_string
-                try:
-                    expr_str = self._split_expr_str_opt_rhs(n.init_statement.as_string, " = ")
-                except Exception as e:
-                    print(str(e))
-                    expr_str = n.init_statement.as_string
+                expr_str = self._split_expr_str_opt_rhs(n.init_statement.as_string, " = ")
                 n.init_statement = CodeBlock(expr_str)
                 if n.init_statement.as_string != old_init:
                     rewrites += 1
