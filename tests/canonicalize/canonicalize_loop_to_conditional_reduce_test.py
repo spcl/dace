@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`LiftReductions`' masked-reduce row (``if cond: acc = acc OP expr``).
 
 Covers TSVC ``s3111`` (the conditional ``+=`` accumulator) and the masked row's refusal
@@ -17,6 +18,9 @@ from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, lift_masked
+from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import (
+    DemoteNonStructuralSymbols,
+)
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
 
@@ -473,6 +477,48 @@ def test_a_symbol_assigned_past_the_guard_is_the_value_of_the_iteration_before()
     sdfg.add_array("b", [4], dace.float64)
     loop.add_edge(block, loop.add_state("after"), dace.InterstateEdge(assignments={"k": "b[p]"}))
     assert lift_masked(sdfg, {}) == 0
+
+
+def test_a_guard_scalar_loaded_in_its_own_state_is_masked():
+    """``x = a[i]`` in a state before ``if x > 0: sum += a[i]``, the form guards take once their symbols are scalars: the
+    load is no work beside the guarded update (TSVC s3111 folded one atomic per element on the GPU)."""
+
+    @dace.program
+    def loaded_guard(a: dace.float64[N], b: dace.float64[1]):
+        total = 0.0
+        for i in range(N):
+            if a[i] > 0.0:
+                total = total + a[i]
+        b[0] = total
+
+    sdfg = loaded_guard.to_sdfg(simplify=True)
+    DemoteNonStructuralSymbols().apply_pass(sdfg, {})
+    (loop,) = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
+    assert any(isinstance(b, dace.SDFGState) and b.number_of_nodes() for b in loop.nodes()), "no load state"
+
+    assert lift_masked(sdfg, {}) == 1
+    sdfg.validate()
+    assert not any(isinstance(r, ConditionalBlock) for r in sdfg.all_control_flow_regions())
+
+    a = np.random.default_rng(3112).standard_normal(64)
+    b = np.zeros(1)
+    sdfg(a=a, b=b, N=64)
+    assert np.isclose(b[0], a[a > 0.0].sum())
+
+
+def test_work_beside_the_guarded_update_is_not_masked():
+    """A state that stores an element beside the guarded update is work of its own, not a load: the row refuses."""
+
+    @dace.program
+    def store_beside(a: dace.float64[N], c: dace.float64[N], b: dace.float64[1]):
+        total = 0.0
+        for i in range(N):
+            c[i] = 2.0 * a[i]
+            if a[i] > 0.0:
+                total = total + a[i]
+        b[0] = total
+
+    assert lift_masked(store_beside.to_sdfg(simplify=True), {}) == 0
 
 
 if __name__ == "__main__":

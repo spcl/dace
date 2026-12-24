@@ -9,7 +9,7 @@ carry into the output if the loop ran over them."""
 import numpy as np
 
 import dace
-from dace import symbolic
+from dace import PremiseKind as P
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize, ingest
 from dace.transformation.passes.parallelization.contracts.versioning import (
@@ -21,16 +21,10 @@ NB = dace.symbol("NB")
 L = dace.symbol("L")
 R = dace.symbol("R")
 
-TAIL = {
-    "occ": [
-        symbolic.Premise(
-            symbolic.PremiseKind.ZERO_TAIL, symbolic.pystr_to_symbolic(0), symbolic.pystr_to_symbolic("NB - 1")
-        )
-    ]
-}
+TAIL = {"occ": [P.ZERO_TAIL]}
 
 
-@dace.program(facts=TAIL)
+@dace.program(premises=TAIL)
 def weighted_sum(occ: dace.float64[NB], x: dace.float64[NB, L], y: dace.float64[L], out: dace.float64[L]):
     for j in range(NB):
         out[:] = out + occ[j] * (x[j, :] * y)
@@ -42,37 +36,37 @@ def weighted_sum_undeclared(occ: dace.float64[NB], x: dace.float64[NB, L], y: da
         out[:] = out + occ[j] * (x[j, :] * y)
 
 
-@dace.program(facts={"occ": TAIL["occ"]})
+@dace.program(premises=TAIL)
 def weighted_rows(occ: dace.float64[R + 2, NB], x: dace.float64[NB, L], y: dace.float64[L], out: dace.float64[L]):
     for j in range(NB):
         out[:] = out + occ[R, j] * (x[j, :] * y)
 
 
-@dace.program(facts=TAIL)
+@dace.program(premises=TAIL)
 def weighted_overwrite(occ: dace.float64[NB], x: dace.float64[NB, L], y: dace.float64[L], out: dace.float64[L]):
     for j in range(NB):
         out[:] = occ[j] * (x[j, :] * y)
 
 
-@dace.program(facts=TAIL)
+@dace.program(premises=TAIL)
 def weighted_shifted(occ: dace.float64[NB], x: dace.float64[NB, L], y: dace.float64[L], out: dace.float64[L]):
     for j in range(1, NB):
         out[:] = out + occ[j - 1] * (x[j, :] * y)
 
 
-@dace.program(facts=TAIL)
+@dace.program(premises=TAIL)
 def offset_weight(occ: dace.float64[NB], x: dace.float64[NB, L], y: dace.float64[L], out: dace.float64[L]):
     for j in range(NB):
         out[:] = out + (occ[j] + 1.0) * (x[j, :] * y)
 
 
-@dace.program(facts=TAIL)
+@dace.program(premises=TAIL)
 def weighted_scalar(occ: dace.float64[NB], v: dace.float64[NB], out: dace.float64[1]):
     for j in range(NB):
         out[0] = out[0] + occ[j] * v[j]
 
 
-@dace.program(facts=TAIL)
+@dace.program(premises=TAIL)
 def stale_prefix(occ: dace.float64[NB], x: dace.float64[NB, L], y: dace.float64[L], out: dace.float64[L]):
     tmp = np.empty([L], dtype=np.float64)
     for j in range(NB):
@@ -80,7 +74,7 @@ def stale_prefix(occ: dace.float64[NB], x: dace.float64[NB, L], y: dace.float64[
         out[0 : j + 1] = out[0 : j + 1] + tmp[0 : j + 1] * y[0 : j + 1]
 
 
-@dace.program(facts=TAIL)
+@dace.program(premises=TAIL)
 def stale_branch(occ: dace.float64[NB], x: dace.float64[NB, L], y: dace.float64[L], out: dace.float64[L]):
     tmp = np.empty([L], dtype=np.float64)
     for j in range(NB):

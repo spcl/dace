@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The EXTRA passes over memory canonicalization buys its parallelism with, pinned per kernel.
 
 Three focus-40 kernels canonicalized into a correct parallel form that measured SLOWER than the
@@ -75,10 +76,6 @@ from dace.transformation.passes.finalize.finalize import finalize_for_target
 from tests.corpus.tsvc import tsvc
 from tests.corpus.tsvc_2_5 import tsvc_2_5
 
-#: The recipe settings the rest of this directory canonicalizes the corpora at.
-PEEL_LIMIT = 4
-UNROLL_LIMIT = 4
-
 #: Kernel-name suffix that routes a name to the TSVC corpus rather than to TSVC-2.5.
 TSVC_SUFFIX = "_d_single"
 
@@ -104,11 +101,11 @@ def canonical_sdfg(name: str) -> dace.SDFG:
     if name.endswith(TSVC_SUFFIX):
         kernel = tsvc.collect(name=name)[0]
         sdfg = tsvc.to_sdfg(kernel, "traversal", simplify=True)
-        canonicalize(sdfg, target="cpu", validate=True, peel_limit=PEEL_LIMIT)
+        canonicalize(sdfg, target="cpu", validate=True)
     else:
         program = next(p for p in tsvc_2_5.collect() if p.f.__name__ == name)
         sdfg = program.to_sdfg(simplify=True)
-        canonicalize(sdfg, target="cpu", validate=True, peel_limit=PEEL_LIMIT, unroll_limit=UNROLL_LIMIT)
+        canonicalize(sdfg, target="cpu", validate=True)
     finalize_for_target(sdfg, "cpu")
     return sdfg
 

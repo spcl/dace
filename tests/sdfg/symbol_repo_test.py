@@ -192,7 +192,7 @@ def declared_program(name: str) -> dace.SDFG:
     sdfg = dace.SDFG(name)
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("M", dace.int64)
-    sdfg.set_symbol_assumptions("N", POSITIVE)
+    sdfg.set_symbol_predicates("N", POSITIVE)
     sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol("M"), symbolic.symbol("N")))
     sdfg.add_array("A", ["N"], dace.float64)
     sdfg.add_array("B", ["N"], dace.float64)
@@ -246,7 +246,7 @@ def test_checked_scoped_data_fact_on_transient_validates_while_declared_refuses(
 
     from dace.sdfg.state import ControlFlowRegion
     from dace.sdfg.validation import InvalidSDFGError
-    from dace.symbolic import Premise, PremiseKind, PremiseSource
+    from dace.symbolic import FactKind, Premise, PremiseSource
 
     sdfg = dace.SDFG("scoped_transient_premise")
     sdfg.add_transient("idx", [8], dace.int64)
@@ -254,7 +254,7 @@ def test_checked_scoped_data_fact_on_transient_validates_while_declared_refuses(
     sdfg.add_node(region, is_start_block=True)
     region.add_state("body", is_start_block=True)
     checked = Premise(
-        PremiseKind.ORDER,
+        FactKind.ORDER,
         lo=sympy.Integer(0),
         hi=sympy.Integer(7),
         width=sympy.Integer(3),
@@ -265,7 +265,7 @@ def test_checked_scoped_data_fact_on_transient_validates_while_declared_refuses(
     sdfg.validate()
 
     declared = Premise(
-        PremiseKind.ORDER,
+        FactKind.ORDER,
         lo=sympy.Integer(0),
         hi=sympy.Integer(7),
         width=sympy.Integer(3),
@@ -280,14 +280,14 @@ def hermitian_sdfg() -> tuple[dace.SDFG, "symbolic.Premise"]:
     """``psi`` declared conjugate-symmetric through the index pair ``plus``/``minus`` on a 4x4 grid."""
     import sympy
 
-    from dace.symbolic import Premise, PremiseKind
+    from dace.symbolic import FactKind, Premise
 
     sdfg = dace.SDFG("hermitian_partners")
     sdfg.add_array("psi", [2, 8], dace.complex128)
     sdfg.add_array("plus", [8], dace.int64)
     sdfg.add_array("minus", [8], dace.int64)
     sdfg.add_state("s", is_start_block=True)
-    fact = Premise(PremiseKind.HERMITIAN, partners=("plus", "minus"), grid=(sympy.Integer(4), sympy.Integer(4)))
+    fact = Premise(FactKind.HERMITIAN, partners=("plus", "minus"), grid=(sympy.Integer(4), sympy.Integer(4)))
     sdfg.premise_repo.add("psi", fact)
     return sdfg, fact
 
@@ -306,12 +306,12 @@ def test_a_fact_missing_a_field_its_kind_needs_is_refused():
     # Reproducer: validate_data_fact checked rank, symbols and containers only, so a SEGMENT DISTINCT without its
     # segments validated and the prover later met ``None``.
     from dace.sdfg.validation import InvalidSDFGError
-    from dace.symbolic import DistinctGroup, Premise, PremiseKind
+    from dace.symbolic import DistinctGroup, FactKind, Premise
 
     sdfg = dace.SDFG("missing_segments")
     sdfg.add_array("starts", [8], dace.int64)
     sdfg.add_state("s", is_start_block=True)
-    sdfg.premise_repo.add("starts", Premise(PremiseKind.DISTINCT, group=DistinctGroup.SEGMENT))
+    sdfg.premise_repo.add("starts", Premise(FactKind.DISTINCT, group=DistinctGroup.SEGMENT))
     with pytest.raises(InvalidSDFGError, match='DISTINCT of "starts" needs segments'):
         sdfg.validate()
     sdfg.premise_repo.set("starts", [symbolic.disjoint_segments(0, 7, 3)])
@@ -322,23 +322,23 @@ def test_every_fact_form_round_trips_and_an_unknown_kind_name_is_refused():
     import sympy
 
     from dace.sdfg.premise_repo import premise_from_json, premise_to_json
-    from dace.symbolic import DistinctGroup, Premise, PremiseKind
+    from dace.symbolic import DistinctGroup, FactKind, Premise
 
     zero, seven = sympy.Integer(0), sympy.Integer(7)
     facts = [
-        Premise(PremiseKind.BOUND, zero),
-        Premise(PremiseKind.BOUND, zero, strict=True),
-        Premise(PremiseKind.BOUND, zero, seven),
-        Premise(PremiseKind.ORDER, zero, seven),
+        Premise(FactKind.BOUND, zero),
+        Premise(FactKind.BOUND, zero, strict=True),
+        Premise(FactKind.BOUND, zero, seven),
+        Premise(FactKind.ORDER, zero, seven),
         symbolic.disjoint_segments(0, 7, 3),
         symbolic.disjoint_segments(0, 7, symbolic.pystr_to_symbolic("2 * x + 1"), "x"),
         symbolic.permutation(0, 7),
-        *(Premise(PremiseKind.DISTINCT, group=group, segments="s") for group in DistinctGroup),
+        *(Premise(FactKind.DISTINCT, group=group, segments="s") for group in DistinctGroup),
     ]
     for fact in facts:
         assert premise_from_json(premise_to_json(fact)) == fact
     assert len(set(facts)) == len(facts)
-    assert Premise(PremiseKind.ORDER).width == 0 and Premise(PremiseKind.DISTINCT).group is DistinctGroup.ALL
+    assert Premise(FactKind.ORDER).width == 0 and Premise(FactKind.DISTINCT).group is DistinctGroup.ALL
     with pytest.raises(KeyError):
         premise_from_json({"kind": "NONNEGATIVE"})
 

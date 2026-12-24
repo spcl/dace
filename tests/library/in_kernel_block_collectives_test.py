@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Reduce-shaped library nodes inside a GPU kernel lower to one thread-block CUB collective by default.
 
 One kernel iteration per row: ``ArgReduce`` and ``FindFirst`` over that row become a ``GPU_ThreadBlock`` lane map
@@ -11,7 +12,7 @@ import pytest
 
 import dace
 from dace import dtypes
-from dace.libraries.standard.block_reduce import select_implementation_by_schedule
+from dace.libraries.standard.block_reduce import in_kernel_block_implementation
 from dace.libraries.standard.nodes.arg_reduce import ArgReduce
 from dace.libraries.standard.nodes.find_first import FindFirst
 from dace.sdfg import nodes
@@ -122,7 +123,7 @@ def test_a_kernel_that_accumulates_beside_the_node_keeps_its_per_thread_lowering
         memlet=dace.Memlet("total[0]", wcr="lambda x, y: x + y"),
     )
 
-    assert select_implementation_by_schedule(node, state) != "CUDA (block)"
+    assert in_kernel_block_implementation(node, state) != "CUDA (block)"
 
 
 def test_a_node_over_small_operands_keeps_its_per_thread_lowering():
@@ -131,7 +132,7 @@ def test_a_node_over_small_operands_keeps_its_per_thread_lowering():
     sdfg.set_symbol_scale("N", dace.symbolic.Scale.SMALL)
     node = next(n for n in state.nodes() if isinstance(n, ArgReduce))
 
-    assert select_implementation_by_schedule(node, state) != "CUDA (block)"
+    assert in_kernel_block_implementation(node, state) != "CUDA (block)"
 
 
 def test_asking_which_lowering_an_in_kernel_node_takes_keeps_the_kernel_block_size():
@@ -141,7 +142,7 @@ def test_asking_which_lowering_an_in_kernel_node_takes_keeps_the_kernel_block_si
     rows.map.gpu_block_size = [128, 1, 1]
     node = next(n for n in state.nodes() if isinstance(n, ArgReduce))
 
-    picked = select_implementation_by_schedule(node, state)
+    picked = in_kernel_block_implementation(node, state)
 
     assert picked == "CUDA (block)" and rows.map.gpu_block_size == [128, 1, 1]
 

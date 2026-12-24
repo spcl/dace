@@ -1426,3 +1426,15 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
         num_lifted_loops = self._lift_loops(sdfg)
 
         return num_rmed_memcpies + num_rmed_memsets + num_lifted_loops + orphans or None
+
+
+@properties.make_properties
+@transformation.explicit_cf_compatible
+class LiftFillAndCopyMaps(AssignmentAndCopyKernelToMemsetAndMemcpy):
+    """Lift the maps that hold one copy or fill and nothing else. A map of several statements keeps them: splitting
+    one off would undo the fusion that joined them, and walk the iteration space twice."""
+
+    def _lift_paths(self, state: dace.SDFGState, node: dace.nodes.MapEntry, *, is_memset: bool, verbose: bool) -> int:
+        if self._get_num_tasklets_within_map(state, node) != 1:
+            return 0
+        return super()._lift_paths(state, node, is_memset=is_memset, verbose=verbose)

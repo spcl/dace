@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``SYMMETRIC_LAST_TWO_AXES``: a pair index table with ``T[..., p, q] == T[..., q, p]`` (QE's ``ijtoh``). A sum over
 ``(i, j)`` that reads ``X[T[j, i], g]`` folds onto ``j >= i``: declared, in place; undeclared, behind one entry check
 of the table; a table that is not symmetric takes the original loops."""
@@ -7,14 +8,15 @@ import numpy as np
 import pytest
 
 import dace
+from dace import PremiseKind
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.symbolic import InconsistentAssumptionsError, Premise, PremiseKind
+from dace.symbolic import FactKind, InconsistentPremisesError, Premise
 from dace.transformation.passes.canonicalize import pipeline
 
 N = dace.symbol("N")
 G = dace.symbol("G")
 P = dace.symbol("P")
-SYMMETRIC = Premise(PremiseKind.SYMMETRIC_LAST_TWO_AXES)
+SYMMETRIC = Premise(FactKind.SYMMETRIC_LAST_TWO_AXES)
 
 
 def bilinear(
@@ -84,8 +86,8 @@ def packed(n: int, symmetric: bool = True) -> np.ndarray:
     return table
 
 
-def ingested(function, facts: dict) -> dace.SDFG:
-    sdfg = dace.program(facts=facts)(function).to_sdfg(simplify=True)
+def ingested(function, premises: dict) -> dace.SDFG:
+    sdfg = dace.program(premises=premises)(function).to_sdfg(simplify=True)
     for stage in pipeline.ingest("cpu"):
         stage[1].apply_pass(sdfg, {})
     sdfg.validate()
@@ -113,19 +115,19 @@ def data(n: int = 5, g: int = 7, symmetric: bool = True) -> dict[str, np.ndarray
 
 
 def test_a_symmetric_fact_needs_two_equal_last_axes_and_serializes():
-    sdfg = dace.program(facts={"T": [SYMMETRIC]})(bilinear).to_sdfg(simplify=True)
-    assert sdfg.data_assumptions("T") == (SYMMETRIC,)
-    assert dace.SDFG.from_json(sdfg.to_json()).data_assumptions("T") == (SYMMETRIC,)
+    sdfg = dace.program(premises={"T": [PremiseKind.SYMMETRIC_LAST_TWO_AXES]})(bilinear).to_sdfg(simplify=True)
+    assert sdfg.premises("T") == (SYMMETRIC,)
+    assert dace.SDFG.from_json(sdfg.to_json()).premises("T") == (SYMMETRIC,)
     assert SYMMETRIC.text("T") == "T symmetric in its last two axes"
-    with pytest.raises(InconsistentAssumptionsError):
-        sdfg.add_data_assumption("b", SYMMETRIC)
+    with pytest.raises(InconsistentPremisesError):
+        sdfg.add_premise("b", PremiseKind.SYMMETRIC_LAST_TWO_AXES)
     sdfg.add_array("R", [3, 4], dace.int64)
-    with pytest.raises(InconsistentAssumptionsError):
-        sdfg.add_data_assumption("R", SYMMETRIC)
+    with pytest.raises(InconsistentPremisesError):
+        sdfg.add_premise("R", PremiseKind.SYMMETRIC_LAST_TWO_AXES)
 
 
 def test_a_declared_symmetric_table_folds_the_bilinear_pair_sum():
-    sdfg = ingested(bilinear, {"T": [SYMMETRIC]})
+    sdfg = ingested(bilinear, {"T": [PremiseKind.SYMMETRIC_LAST_TWO_AXES]})
     assert folded_loops(sdfg)
     assert not any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks())
     values = data()
@@ -135,7 +137,7 @@ def test_a_declared_symmetric_table_folds_the_bilinear_pair_sum():
 
 
 def test_a_declared_symmetric_table_folds_the_contraction_over_g():
-    sdfg = ingested(contraction, {"T": [SYMMETRIC]})
+    sdfg = ingested(contraction, {"T": [PremiseKind.SYMMETRIC_LAST_TWO_AXES]})
     assert folded_loops(sdfg)
     # The pairs stay a rectangle masked to j >= i, so CPU specialization can collapse both axes
     assert any(isinstance(b, ConditionalBlock) and b.label.endswith("_mask") for b in sdfg.all_control_flow_blocks())
@@ -147,7 +149,7 @@ def test_a_declared_symmetric_table_folds_the_contraction_over_g():
 
 
 def test_a_factor_varying_with_g_does_not_fold():
-    sdfg = ingested(varying, {"T": [SYMMETRIC]})
+    sdfg = ingested(varying, {"T": [PremiseKind.SYMMETRIC_LAST_TWO_AXES]})
     assert not folded_loops(sdfg)
 
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Expand fill/copy library nodes and multi-element copies to maps for fusion."""
 
 from typing import Any
@@ -15,6 +16,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.cpu_specialization.hoist_parallel_region import expand_in_place
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
+from dace.transformation.passes.remove_views import RemoveViews
 
 #: The map expansion of each node.
 MAP_EXPANSION = {FillLibraryNode: "pure", CopyLibraryNode: "MappedTasklet"}
@@ -65,9 +67,29 @@ def copy_edge_to_lift(state: SDFGState, edge: MultiConnectorEdge) -> bool:
     )
 
 
+def expand_transfer_nodes(sdfg: SDFG) -> int:
+    """Expand every fill and copy library node :func:`expands_to_map` admits to its map and inline it.
+
+    :returns: how many nodes were expanded.
+    """
+    found = [(n, s) for n, s in sdfg.all_nodes_recursive() if expands_to_map(n, s)]
+    for node, state in found:
+        for entry in expand_in_place(node, state, MAP_EXPANSION[type(node)]):
+            # The expansion picks a schedule for where the node sits (one core inside a parallel map); the
+            # canonical form leaves every host map's schedule to specialization, so fusion sees equal schedules
+            if entry.map.schedule == dtypes.ScheduleType.Sequential and not is_devicelevel_gpu(
+                state.sdfg, state, entry
+            ):
+                entry.map.schedule = dtypes.ScheduleType.Default
+    if found:
+        # Inlining an expansion leaves a view of each operand between the map and the array
+        RemoveViews().apply_pass(sdfg, {})
+    return len(found)
+
+
 @transformation.explicit_cf_compatible
 class ExpandFillCopy(ppl.Pass):
-    """Expand every fill and copy library node :func:`expands_to_map` admits to its map and inline it."""
+    """Make every multi-element copy edge a copy node, then :func:`expand_transfer_nodes`."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -80,13 +102,4 @@ class ExpandFillCopy(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """:returns: How many nodes were expanded, or ``None`` if none was."""
         InsertExplicitCopies(only=copy_edge_to_lift).apply_pass(sdfg, {})
-        found = [(n, s) for n, s in sdfg.all_nodes_recursive() if expands_to_map(n, s)]
-        for node, state in found:
-            for entry in expand_in_place(node, state, MAP_EXPANSION[type(node)]):
-                # The expansion picks a schedule for where the node sits (one core inside a parallel map); the
-                # canonical form leaves every host map's schedule to specialization, so fusion sees equal schedules
-                if entry.map.schedule == dtypes.ScheduleType.Sequential and not is_devicelevel_gpu(
-                    state.sdfg, state, entry
-                ):
-                    entry.map.schedule = dtypes.ScheduleType.Default
-        return len(found) or None
+        return expand_transfer_nodes(sdfg) or None

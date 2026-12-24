@@ -38,9 +38,8 @@ from dace.transformation.interstate.loop_to_map import (
     spans_small_symbols,
     unindex_flow_region,
 )
-from dace.transformation.passes.analysis import array_facts, loop_analysis
+from dace.transformation.passes.analysis import array_facts, canon_stats, loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
-from dace.transformation.passes.canonicalize.guarded_fusion import plan_guarded_fusion
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 
 
@@ -163,9 +162,9 @@ REFUSALS = "ParallelizeLoops.refusals"
 FACTS_NOTE = "stores proven disjoint by array facts: {facts}"
 
 
-def candidate_loops(sdfg: SDFG) -> list[LoopRegion]:
-    """Every loop in ``sdfg`` and its nested SDFGs that carries an iteration variable."""
-    return [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion) and r.loop_variable]
+def candidate_loops(region: ControlFlowRegion) -> list[LoopRegion]:
+    """Every loop in ``region``, itself included, and its nested SDFGs that carries an iteration variable."""
+    return [r for r in region.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion) and r.loop_variable]
 
 
 def edge_assignment_counts(region: ControlFlowRegion) -> Counter[str]:
@@ -279,7 +278,13 @@ def loop_order_key(loop: LoopRegion) -> tuple[int, int]:
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class ParallelizeLoops(ppl.Pass):
-    """Lift every loop ``LoopToMap`` accepts into a Map, top-down, once per level.
+    """Lift every loop ``LoopToMap`` accepts into a Map, top-down, once per level; one refused on a scratch buffer lifts
+    with the buffer expanded by one iteration-indexed dimension.
+
+    A loop refused on in-place updates (``a[f(i)] += v``) has two parallel forms, and the cheaper one is taken: a plain
+    map behind a run-time check that keeps the updates apart, when a premise gives one (:meth:`version_updates`), else a
+    map that reduces with atomics or private copies. ``a[i * inc] += b[i]`` is 7 to 10 times slower as the second on
+    one thread.
 
     Each SDFG's loops are probed once, outermost first; a lifted loop's body becomes a nested SDFG, which the next
     level sweeps with the SDFGs already nested in maps. Outermost first because deepest-first lifts an inner loop
@@ -297,24 +302,6 @@ class ParallelizeLoops(ppl.Pass):
     permissive = properties.Property(
         dtype=bool, default=False, desc="Probe loops in permissive mode, skipping the conservative refusals."
     )
-    expand_buffers = properties.Property(
-        dtype=bool,
-        default=False,
-        desc="Lift a refused loop whose refusal an expansion of its scratch buffers by one iteration-indexed "
-        "dimension removes (BufferExpansion), expanding them",
-    )
-    hold_sibling_chains = properties.Property(
-        dtype=bool,
-        default=False,
-        desc="Leave every sibling of a loop chain that also holds a refused loop a loop, for WavefrontSkew "
-        "(lu's column recurrence and DOALL row update spell one (i, j) wavefront only together).",
-    )
-    reduce_updates = properties.Property(
-        dtype=bool,
-        default=False,
-        desc="Lift a refused loop whose refusal turning its in-place updates into WCR removes, converting them. Off "
-        "before the premise versioning passes, which version an update on a cheaper check first.",
-    )
     propagate = properties.Property(
         dtype=bool,
         default=True,
@@ -322,10 +309,9 @@ class ParallelizeLoops(ppl.Pass):
         "Set False only if the caller propagates itself.",
     )
 
-    def __init__(self, permissive: bool = False, propagate: bool = True, hold_sibling_chains: bool = False):
+    def __init__(self, permissive: bool = False, propagate: bool = True):
         self.permissive = permissive
         self.propagate = propagate
-        self.hold_sibling_chains = hold_sibling_chains
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -334,20 +320,10 @@ class ParallelizeLoops(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """Lift every liftable loop, top-down: the loops of each SDFG once, outermost first, then the SDFGs nested in
-        it, which hold the bodies of its lifted loops; memlets are propagated once, at the end.
+        """Lift the loops that map as they stand, version those refused on updates, then reduce the updates left.
 
-        :returns: The number of loops lifted, or ``None`` if none were.
+        :returns: The number of loops lifted or versioned, or ``None`` if none were.
         """
-        applied = 0
-        # Two lifetimes. The invariants are what a lift cannot change -- the symbol/array types, the
-        # StructureView flag, and every block's free symbols -- so they are built once per SDFG and
-        # never rebuilt. The contexts hold what a lift does change (the access-node index, the block
-        # order, the cfg ids) and are patched or dropped after every lift.
-        invariants: dict[SDFG, LiftInvariants] = {}
-        contexts: dict[SDFG, LiftContext] = {}
-        # loop -> the facts derived from its own body. Only a lift INSIDE a loop invalidates them.
-        loop_facts: dict[Any, LoopFacts] = {}
         # LoopToMap and propagation re-parse bounds from strings; parse every name at the dtype some
         # SDFG of the tree declares, as canonicalize does, or a bound and a shape stop cancelling. An
         # enclosing authority (canonicalize's) already does, and keeps what a lift declares.
@@ -357,33 +333,82 @@ class ParallelizeLoops(ppl.Pass):
                 {name: dtype for nested in sdfg.all_sdfgs_recursive() for name, dtype in nested.symbols.items()}
             )
         with scope:
-            # Every probe reads the facts of its loop's SDFG and of each SDFG nesting it; only a lift changes them,
-            # and ``lift`` drops the lifted SDFG's.
-            with memoize_facts(sdfg):
-                # One instance, reused: setting ``loop`` and probing overwrites every field a probe reads.
-                xform = LoopLift()
-                xform.symbol_resolver = SymbolResolver()
-                # The states of the maps lifted, propagated once the sweeps end
-                unpropagated: list[SDFGState] = []
-                level = [sdfg]
-                while level:
-                    deeper: list[SDFG] = []
-                    for sd in level:
-                        applied += self.sweep(
-                            sd, xform, pipeline_results, contexts, invariants, loop_facts, unpropagated
-                        )
-                        deeper += [
-                            node.sdfg
-                            for state in sd.states()
-                            for node in state.nodes()
-                            if isinstance(node, nodes.NestedSDFG) and node.sdfg
-                        ]
-                    level = deeper
-                if not self.propagate:
-                    propagate_lifted(unpropagated, xform.symbol_resolver)
+            applied = self.lift_all(sdfg, pipeline_results)
+            refusals = pipeline_results[REFUSALS]
+            updating = [loop for loop, refusal in refusals.items() if refused_on_updates(loop, refusal)]
+            if updating:
+                session = ProbeSession(refusals)
+                versioned = self.version_updates(sdfg, session)
+                # Each sweep probes every loop left, so none runs for updates that no reduction rescues
+                if versioned or any(rescuing_reductions(loop, session, refusals[loop]) for loop in updating):
+                    applied += versioned + self.lift_all(sdfg, pipeline_results, reduce_updates=True)
             if applied:
                 finish(sdfg, self.propagate)
         return applied or None
+
+    @staticmethod
+    def version_updates(sdfg: SDFG, session: ProbeSession) -> int:
+        """Version the nests that hold a loop refused on updates under the premises that make them maps with no
+        reduction: segments that do not overlap, distinct columns, a nonzero stride or a carried distance. The outermost
+        loop a premise covers is versioned, whatever it was refused on itself. :returns: how many were versioned."""
+        # avoid an import cycle (the versioning passes lift through this module)
+        from dace.transformation.passes.parallelization.contracts.versioning import (
+            VersionUnderColumnPremises,
+            VersionUnderConstraintPremises,
+            VersionUnderDisjointPremises,
+        )
+
+        def updates(loop: LoopRegion) -> bool:
+            return any(refused_on_updates(inner, session.verdict(inner).refusal) for inner in candidate_loops(loop))
+
+        versioned = 0
+        for premise in (VersionUnderDisjointPremises(), VersionUnderColumnPremises(), VersionUnderConstraintPremises()):
+            with canon_stats.nested_unit(sdfg, premise):
+                versioned += premise.version(sdfg, session, among=updates)
+        return versioned
+
+    def lift_all(self, sdfg: SDFG, pipeline_results: dict[str, Any], reduce_updates: bool = False) -> int:
+        """Lift every liftable loop, top-down: the loops of each SDFG once, outermost first, then the SDFGs nested in
+        it, which hold the bodies of its lifted loops; memlets are propagated once, at the end. With
+        ``reduce_updates``, a loop refused on its updates lifts with them as reductions.
+
+        :returns: The number of loops lifted.
+        """
+        pipeline_results[REFUSALS] = {}
+        applied = 0
+        # Two lifetimes. The invariants are what a lift cannot change -- the symbol/array types, the
+        # StructureView flag, and every block's free symbols -- so they are built once per SDFG and
+        # never rebuilt. The contexts hold what a lift does change (the access-node index, the block
+        # order, the cfg ids) and are patched or dropped after every lift.
+        invariants: dict[SDFG, LiftInvariants] = {}
+        contexts: dict[SDFG, LiftContext] = {}
+        # loop -> the facts derived from its own body. Only a lift INSIDE a loop invalidates them.
+        loop_facts: dict[Any, LoopFacts] = {}
+        # Every probe reads the facts of its loop's SDFG and of each SDFG nesting it; only a lift changes them,
+        # and ``lift`` drops the lifted SDFG's.
+        with memoize_facts(sdfg):
+            # One instance, reused: setting ``loop`` and probing overwrites every field a probe reads.
+            xform = LoopLift()
+            xform.symbol_resolver = SymbolResolver()
+            # The states of the maps lifted, propagated once the sweeps end
+            unpropagated: list[SDFGState] = []
+            level = [sdfg]
+            while level:
+                deeper: list[SDFG] = []
+                for sd in level:
+                    applied += self.sweep(
+                        sd, xform, pipeline_results, contexts, invariants, loop_facts, unpropagated, reduce_updates
+                    )
+                    deeper += [
+                        node.sdfg
+                        for state in sd.states()
+                        for node in state.nodes()
+                        if isinstance(node, nodes.NestedSDFG) and node.sdfg
+                    ]
+                level = deeper
+            if not self.propagate:
+                propagate_lifted(unpropagated, xform.symbol_resolver)
+        return applied
 
     def sweep(
         self,
@@ -394,6 +419,7 @@ class ParallelizeLoops(ppl.Pass):
         invariants: dict[SDFG, LiftInvariants],
         loop_facts: dict[Any, LoopFacts],
         unpropagated: list[SDFGState] | None = None,
+        reduce_updates: bool = False,
     ) -> int:
         """Probe each loop of ``sd`` once, outermost first, and lift the accepted ones; a lifted loop's inner loops
         move with its body into a nested SDFG, which the next level sweeps. A loop refused on an access of an inner
@@ -403,9 +429,10 @@ class ParallelizeLoops(ppl.Pass):
         :param invariants: per-SDFG facts a lift cannot change; built on first use, never rebuilt.
         :param loop_facts: per-loop body facts; dropped for the ancestors of each lift.
         :param unpropagated: collects the states of the lifted maps for the caller to propagate (see :meth:`lift`).
+        :param reduce_updates: lift a loop refused on its updates with them as reductions.
         :returns: the number of loops lifted.
         """
-        refusals: dict[LoopRegion, LoopRefusal | None] = pipeline_results.setdefault(REFUSALS, {})
+        refusals: dict[LoopRegion, LoopRefusal | None] = pipeline_results[REFUSALS]
         # ``sd``'s free symbols as of the end of the last lift in it, handed over by ``apply`` rather than walked again
         # by the next ``build_lift_context``
         fresh_free_symbols = None
@@ -436,11 +463,10 @@ class ParallelizeLoops(ppl.Pass):
                 before_apply=lambda: sites.append(LiftSite.capture(loop)),
                 unpropagated=unpropagated,
                 permissive=self.permissive,
-                expand_buffers=self.expand_buffers,
-                reduce_updates=self.reduce_updates,
-                hold_sibling_chains=self.hold_sibling_chains,
+                expand_buffers=True,
+                reduce_updates=reduce_updates,
             ):
-                # ``None``: accepted, then held back (a SMALL range under a proof, a sibling chain)
+                # ``None``: accepted, then held back (a SMALL range under a proof)
                 refusals[loop] = xform.last_refusal
                 return False
             refusals.pop(loop, None)
@@ -544,7 +570,6 @@ def lift(
     permissive: bool = False,
     expand_buffers: bool = False,
     reduce_updates: bool = False,
-    hold_sibling_chains: bool = False,
 ) -> bool:
     """Probe ``loop`` against the CURRENT graph and lift it if ``LoopToMap`` accepts it.
 
@@ -556,7 +581,6 @@ def lift(
     :param permissive: probe in permissive mode, skipping the conservative refusals.
     :param expand_buffers: lift a refused loop that an iteration-private expansion of its scratch buffers rescues.
     :param reduce_updates: lift a refused loop that turning its in-place updates into WCR rescues.
-    :param hold_sibling_chains: keep a loop of a sibling chain that also holds a refused loop (:func:`held_sibling`).
     :returns: whether ``loop`` was lifted.
     """
     sd = loop.sdfg
@@ -570,8 +594,6 @@ def lift(
         reduced = reduce_updates and expanded is None and reduce_accumulations(xform, loop, facts, vouched, permissive)
         if expanded is None and not reduced:
             return False
-    if not proven and hold_sibling_chains and held_sibling(loop, permissive, xform):
-        return False
     if expanded:
         # avoid an import cycle
         from dace.transformation.passes.buffer_expansion import expand_iteration_private
@@ -651,6 +673,13 @@ def rescuing_buffers(
         xform.assume_private = assumed
 
 
+def refused_on_updates(loop: LoopRegion, refusal: LoopRefusal | None) -> bool:
+    """Whether ``refusal`` of ``loop`` names a container the loop updates in place."""
+    if refusal is None or refusal.container is None:
+        return False
+    return any(updates_of(state, refusal.container) for state in loop.states())
+
+
 def reduce_accumulations(
     xform: LoopLift, loop: LoopRegion, facts: list[array_facts.Fact], vouched: list[str], permissive: bool = False
 ) -> bool:
@@ -660,10 +689,7 @@ def reduce_accumulations(
 
     :param xform: the refused probe of ``loop``, whose context the conversion drops (the body changed under it).
     """
-    refusal = xform.last_refusal
-    if refusal is None or refusal.container is None:
-        return False
-    if not any(updates_of(state, refusal.container) for state in loop.states()):
+    if not refused_on_updates(loop, xform.last_refusal):
         return False
     names = rescuing_reductions(loop)
     if not names or not all_convertible(loop, names):
@@ -969,28 +995,6 @@ def finish(sdfg: SDFG, propagate: bool) -> None:
     sdutil.prune_stale_symbol_mappings(sdfg)
     if propagate:
         propagate_memlets_sdfg(sdfg)
-
-
-def liftable(loop: LoopRegion, permissive: bool, like: LoopLift) -> bool:
-    """Whether LoopToMap accepts ``loop`` as the graph stands, its scale aside (a SMALL loop is no wavefront half);
-    the probe shares ``like``'s analysis."""
-    xform = LoopLift()
-    xform.keep_small_loops_sequential = False
-    xform.lift_context = like.lift_context
-    xform.symbol_resolver = like.symbol_resolver
-    xform.loop = loop
-    return probe(xform, loop, [], permissive=permissive)
-
-
-def held_sibling(loop: LoopRegion, permissive: bool, like: LoopLift) -> bool:
-    """Whether ``loop`` is a sibling of a chain that also holds a loop LoopToMap refuses (see :func:`liftable`)."""
-    parent = loop.parent_graph
-    if not isinstance(parent, LoopRegion):
-        return False
-    plan = plan_guarded_fusion(parent)
-    if plan is None or loop not in plan.loops:
-        return False
-    return any(not liftable(other, permissive, like) for other in plan.loops if other is not loop)
 
 
 def propagate_lifted(states: list[SDFGState], resolver: SymbolResolver, within: SDFG | None = None) -> None:

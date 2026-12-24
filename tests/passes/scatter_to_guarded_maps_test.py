@@ -16,7 +16,7 @@ import pytest
 import dace
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -24,11 +24,13 @@ from dace.transformation.passes.parallelization.contracts.guarded_scatter import
     ScatterToGuardedMaps,
     detect_scatter_idx_arrays,
     detect_scatter_loops_and_idx_arrays,
+    index_site,
     needs_contract,
 )
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, Verdict
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 from tests.corpus.parallelism import guarded_fallback_loop_set
+from tests.helpers.premises import known_nonnegative, nonnegative
 
 N = dace.symbol("N")
 K = dace.symbol("K")
@@ -326,7 +328,7 @@ def test_the_contract_waives_only_the_scatter_and_a_carried_counter_stays_sequen
     """The uniqueness contract answers for the scatter target alone; the compaction counter is a dependence it
     does not cover, so the loop is neither guarded nor lifted, and the kept indices stay in order."""
     sdfg = scatter_with_a_compaction_counter.to_sdfg(simplify=True)
-    assert ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {}) is None
+    assert ScatterToGuardedMaps().apply_pass(sdfg, {}) is None
     assert _count_guard_nodes(sdfg) == 0
 
     n = 64
@@ -353,7 +355,7 @@ def scatter_beside_a_direct_store(a: dace.float64[N], b: dace.float64[N], ip: da
 def test_a_direct_store_beside_the_scatter_is_not_under_its_contract():
     """A permutation keeps ``a[ip[i]]`` apart from itself, not from ``a[i]`` of another iteration."""
     sdfg = scatter_beside_a_direct_store.to_sdfg(simplify=True)
-    assert ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {}) is None
+    assert ScatterToGuardedMaps().apply_pass(sdfg, {}) is None
     assert _count_guard_nodes(sdfg) == 0
 
 
@@ -544,7 +546,7 @@ def test_idempotent_on_already_guarded_sdfg():
     assert _count_guard_nodes(sdfg) == sort_after_first, "Re-running the pass must not duplicate the guard."
 
 
-# emit_unparallelized_else_branch=True: runtime dispatcher tests
+# runtime dispatcher tests
 
 
 def _vas_sequential(b: np.ndarray, ip: np.ndarray, n: int) -> np.ndarray:
@@ -558,13 +560,13 @@ def _vas_sequential(b: np.ndarray, ip: np.ndarray, n: int) -> np.ndarray:
 
 
 def test_else_branch_permutation_takes_parallel_path():
-    """``emit_unparallelized_else_branch=True`` + ``ip`` is a permutation:
+    """``ip`` is a permutation:
     the dup-count is 0, the conditional routes to the parallel branch, and
     the result matches the sequential reference (because no collision means
     sequential and parallel produce the same values).
     """
     sdfg = tsvc_vas.to_sdfg(simplify=True)
-    ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
     sdfg.validate()
 
     n = 32
@@ -578,16 +580,12 @@ def test_else_branch_permutation_takes_parallel_path():
 
 
 def test_else_branch_duplicate_idx_takes_sequential_path():
-    """``emit_unparallelized_else_branch=True`` + ``ip`` has duplicates: the
+    """``ip`` has duplicates: the
     dup-count is positive, the conditional routes to the sequential clone,
     and the result matches the deterministic last-write-wins semantics.
-
-    Without the else-branch (default trap mode) this same input would invoke
-    ``std::abort()`` and abort the process; the dispatcher mode degrades
-    to a correct sequential run instead.
     """
     sdfg = tsvc_vas.to_sdfg(simplify=True)
-    ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
     sdfg.validate()
 
     n = 32
@@ -604,15 +602,14 @@ def test_else_branch_duplicate_idx_takes_sequential_path():
 
 
 def test_else_branch_dispatcher_emits_both_branches():
-    """Structural pin: after ``emit_unparallelized_else_branch=True``, the
-    SDFG contains a ``ConditionalBlock`` with BOTH a sequential branch
+    """Structural pin: the SDFG contains a ``ConditionalBlock`` with BOTH a sequential branch
     (carrying a clone of the original ``LoopRegion``) and a parallel branch
     (where ``LoopToMap`` has lifted the loop to a Map).
     """
     from dace.sdfg.state import ConditionalBlock
 
     sdfg = tsvc_vas.to_sdfg(simplify=True)
-    ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
     sdfg.validate()
 
     cond_blocks = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ConditionalBlock)]
@@ -639,7 +636,7 @@ def test_else_branch_dispatcher_emits_both_branches():
 # Reproducer: the clone was pinned by flipping the original loop around the copy, with no reason
 def test_the_sequential_fallback_clone_is_pinned_by_the_guard():
     sdfg = tsvc_vas.to_sdfg(simplify=True)
-    ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
     (dispatcher,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ConditionalBlock)]
     (clone,) = [n for n in dispatcher.branches[0][1].nodes() if isinstance(n, LoopRegion)]
     assert "scatter guard" in clone.pinned_by
@@ -664,7 +661,7 @@ def test_parallel_branch_keeps_loop_scratch_transients_private_to_each_iteration
     expected[ip] = b + c * d
     a = np.zeros(n)
 
-    ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
 
     sdfg.validate()
     cb = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ConditionalBlock))
@@ -677,67 +674,46 @@ def test_parallel_branch_keeps_loop_scratch_transients_private_to_each_iteration
     assert np.allclose(a, expected)
 
 
-# assume_no_conflicts=True: skip the guard entirely
-
-
-def test_assume_no_conflicts_skips_guard_and_lifts_unconditionally():
-    """``assume_no_conflicts=True``: the caller asserts ``ip`` is a permutation, so the
-    pass emits NO sort/dup-count guard and NO ConditionalBlock -- the scatter loop is
-    lifted straight to an unconditional parallel Map. Values match the sequential
-    reference when ``ip`` really is a permutation (the caller's contract)."""
-    from dace.sdfg.state import ConditionalBlock
-
-    sdfg = tsvc_vas.to_sdfg(simplify=True)
-    loops_before = _count_loop_regions(sdfg)
-    maps_before = _count_map_entries(sdfg)
-
-    ScatterToGuardedMaps(assume_no_conflicts=True).apply_pass(sdfg, {})
-    sdfg.validate()
-
-    assert _count_guard_nodes(sdfg) == 0, "assume mode must emit NO sort guard"
-    assert not [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ConditionalBlock)], (
-        "assume mode must emit NO ConditionalBlock (no if-else fallback)"
-    )
-    assert _count_map_entries(sdfg) > maps_before, "the scatter loop must be lifted to a Map"
-    assert _count_loop_regions(sdfg) < loops_before, "the original LoopRegion must be lifted"
-
-    n = 32
-    b = np.random.default_rng(0).random(n)
-    ip = _make_permutation(n, seed=42)
-    a = np.zeros(n)
-    sdfg(a=a, ip=ip.astype(np.int32), b=b, N=n)
-    assert np.allclose(a, _vas_sequential(b, ip, n)), (
-        "assume-mode parallel Map must match the sequential reference for a permutation idx"
-    )
-
-
 @pytest.mark.parametrize("kernel", [tsvc_s4113, tsvc_s491, tsvc_vas])
 def test_no_conflict_guard_survives_full_canonicalize(kernel):
-    """The runtime no-conflict guard (``ScatterConflictCheck`` + ``std::abort``) must survive
-    the WHOLE canonicalize pipeline -- including the terminal SimplifyPass. The
-    trap tasklet has no data output, so unless it is marked side-effecting,
-    DeadDataflowElimination prunes it and the check/count chain feeding it looks
-    dead too, silently dropping the guard and leaving the scatter Map unguarded.
-    """
-    from dace.transformation.passes.canonicalize.pipeline import canonicalize
-
+    """The conflict check must survive the WHOLE canonicalize pipeline and still choose between the parallel map and the
+    loop in order. The abort this test used to look for was the ``N < 0`` guard state of the symbol premises, never
+    the scatter's: a repeated index takes the loop."""
     sdfg = kernel.to_sdfg(simplify=True)
     # The kernel's sizes, as a caller such as the benchmark declares them
-    canonicalize(sdfg, validate=True, nonnegative_symbols=sdfg.free_symbols)
+    canonicalize(nonnegative(sdfg, known_nonnegative(sdfg)), validate=True)
     sdfg.validate()
 
-    has_check = _count_guard_nodes(sdfg) >= 1
-    has_trap = any(
-        isinstance(n, nodes.Tasklet) and "abort()" in n.code.as_string for st in sdfg.states() for n in st.nodes()
-    )
-    maps = sum(
-        1 for st in sdfg.states() for n in st.nodes() if isinstance(n, nodes.MapEntry) and st.entry_node(n) is None
-    )
-    assert maps >= 1, "the scatter must parallelize into a Map"
-    assert has_check and has_trap, (
-        "the no-conflict guard (ScatterConflictCheck + trap) must survive full "
-        f"canonicalize; got check={has_check} trap={has_trap}"
-    )
+    assert _count_guard_nodes(sdfg) == 1, "the conflict check must survive full canonicalize"
+    (dispatch,) = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
+    (condition, fallback), (otherwise, parallel) = dispatch.branches
+    assert "scatter_guard_count_ip > 0" in condition.as_string and otherwise is None, condition.as_string
+    arms = [
+        [
+            n
+            for st in arm.all_control_flow_blocks()
+            if isinstance(st, SDFGState)
+            for n in st.nodes()
+            if isinstance(n, nodes.MapEntry)
+        ]
+        for arm in (parallel, fallback)
+    ]
+    assert arms[0] and not arms[1], "the scatter is a map only where the check found no conflict"
+
+    n = 64
+    rng = np.random.default_rng(0)
+    inputs = {name: rng.random(n) for name in ("b", "c", "d") if name in sdfg.arrays}
+    b, c, d = (inputs.get(name, np.zeros(n)) for name in ("b", "c", "d"))
+    for ip in (_make_permutation(n, seed=3), rng.integers(0, 8, n).astype(np.int32)):
+        a, expected = np.zeros(n), np.zeros(n)
+        for i in range(n):
+            if kernel is tsvc_s4113:
+                expected[ip[i]] = b[ip[i]] + c[i]
+            else:
+                expected[ip[i]] = b[i] + (c[i] * d[i] if kernel is tsvc_s491 else 0.0)
+        sdfg(a=a, ip=ip, N=n, **inputs)
+        # ``c * d + b`` is one fused operation in the compiled program, two rounded ones here
+        np.testing.assert_allclose(a, expected, rtol=1e-14)
 
 
 NB = dace.symbol("NB")
@@ -818,7 +794,7 @@ def test_a_sliced_guard_hoisted_out_of_a_map_feeds_the_dispatcher_inside_it(repe
     canonicalize(sdfg, validate=True)
     hoist_invariant_guards(
         sdfg, require_full_hoist=False
-    )  # the specialization step hoists; canonicalize keeps guards pushed in
+    )  # the target specialization runs it on the canonical form again
 
     conditions = [
         cond.as_string
@@ -830,6 +806,51 @@ def test_a_sliced_guard_hoisted_out_of_a_map_feeds_the_dispatcher_inside_it(repe
     assert conditions == ["(__scatter_guard_check__scatter_guard_count_idx > 0)"]
     sdfg(idx=idx, src=src, dst=dst, NB=3, NLEV=4, NP=5)
     assert np.allclose(dst, level_scatter_reference(idx, src, level_step=2))
+
+
+@dace.program
+def two_scatters_in_one_map(
+    first: dace.int32[NB, NP], second: dace.int32[NB, NP], src: dace.float64[NB, NLEV, NP], dst: dace.float64[NLEV, NP]
+):
+    for jb in range(NB):
+        for jk in dace.map[0:NLEV]:
+            one = np.zeros(NP)
+            two = np.zeros(NP)
+            for jc in range(NP):
+                one[first[jb, jc]] = src[jb, jk, jc]
+            for jc in range(NP):
+                two[second[jb, jc]] = src[jb, jk, jc]
+            for jc in range(NP):
+                dst[jk, jc] += one[jc] - 2 * two[jc]
+
+
+@pytest.mark.parametrize("repeated", ["first", "second"])
+def test_lifting_one_scatter_of_a_map_keeps_the_count_the_next_one_reads(repeated: str):
+    """Both counts are bound outside the map. The lift of the first scatter drops each symbol mapping its nest does not
+    read, and the dispatcher of the second one was not there yet to read its own."""
+    sdfg = two_scatters_in_one_map.to_sdfg()
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    dispatchers = [b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, ConditionalBlock)]
+    assert len(dispatchers) == 2
+    for name, dispatcher in zip(("first", "second"), dispatchers, strict=True):
+        count = f"__scatter_guard_check__scatter_guard_count_{name}"
+        assert count in dispatcher.branches[0][0].as_string
+        assert dispatcher.sdfg is not sdfg and count in dispatcher.sdfg.parent_nsdfg_node.symbol_mapping
+
+    nb, nlev, n = 3, 4, 5
+    (unique, src), (doubled, _) = (level_scatter_inputs(repeat, nb, nlev, n) for repeat in (False, True))
+    first, second = (doubled, unique) if repeated == "first" else (unique, doubled)
+    dst, expected = np.zeros((nlev, n)), np.zeros((nlev, n))
+    for jb in range(nb):
+        for jk in range(nlev):
+            one, two = np.zeros(n), np.zeros(n)
+            for jc in range(n):
+                one[first[jb, jc]] = src[jb, jk, jc]
+                two[second[jb, jc]] = src[jb, jk, jc]
+            expected[jk] += one - 2 * two
+    sdfg(first=first, second=second, src=src, dst=dst, NB=nb, NLEV=nlev, NP=n)
+    np.testing.assert_allclose(dst, expected, rtol=1e-14)
 
 
 NW = dace.symbol("NW")
@@ -846,13 +867,11 @@ def scatter_through_index_rebuilt_every_round(a: dace.float64[N], b: dace.float6
             a[ip[k]] = b[k] + t
 
 
-@pytest.mark.parametrize("dispatch", [False, True])
-def test_an_index_rebuilt_every_round_is_guarded_before_each_scatter(dispatch: bool):
+def test_an_index_rebuilt_every_round_is_guarded_before_each_scatter():
     """nfa_frontier rebuilds its index array inside the loop that also scatters through it: the guard
     must run right before the scatter on the window it reads (the stale tail of ``ip`` repeats 0)."""
     sdfg = scatter_through_index_rebuilt_every_round.to_sdfg(simplify=True)
-    sdfg.name = f"scatter_index_rebuilt_every_round_{dispatch}"
-    ScatterToGuardedMaps(emit_unparallelized_else_branch=dispatch).apply_pass(sdfg, {})
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
     sdfg.validate()
 
     check_state = next(s for n, s in sdfg.all_nodes_recursive() if isinstance(n, ScatterConflictCheck))
@@ -870,6 +889,201 @@ def test_an_index_rebuilt_every_round_is_guarded_before_each_scatter(dispatch: b
         for k in range(nw):
             ref[(k + shift[t]) % n] = b[k] + t
     assert np.allclose(a, ref)
+
+
+NB2 = dace.symbol("NB2")
+
+
+@dace.program
+def map_through_index_rebuilt_every_round(a: dace.float64[NB2, N], b: dace.float64[NB2, N], ip0: dace.int64[NT, N]):
+    ip = np.zeros(N, dtype=np.int64)
+    for t in range(NT):
+        for i in range(N):
+            ip[i] = ip0[t, i] // 2
+        for band in dace.map[0:NB2:2]:
+            for k in range(N):
+                a[band, ip[k]] = b[band, k] + t
+
+
+def test_an_index_rebuilt_every_round_is_guarded_before_the_map_that_scatters():
+    """qe_cegterg rebuilds its index array each round and scatters through it inside a map over bands. The guard ran
+    after the last round, where nothing read its count, and the count became a program argument."""
+    sdfg = map_through_index_rebuilt_every_round.to_sdfg(simplify=True)
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert not [s for s in sdfg.free_symbols if "scatter_guard" in str(s)]
+    check_state = next(s for n, s in sdfg.all_nodes_recursive() if isinstance(n, ScatterConflictCheck))
+    assert isinstance(check_state.parent_graph, LoopRegion) and check_state.parent_graph.loop_variable == "t"
+
+    rng = np.random.default_rng(5)
+    n, bands = 16, 4
+    # Rounds of distinct slots, of a slot written twice (the last write stays), and of distinct slots again
+    ip0 = 2 * np.array([rng.permutation(n) for _ in range(3)])
+    ip0[1, 3] = ip0[1, 9]
+    b = rng.random((bands, n))
+    a, ref = np.zeros((bands, n)), np.zeros((bands, n))
+    sdfg(a=a, b=b, ip0=ip0, N=n, NB2=bands, NT=3)
+    for t in range(3):
+        for band in range(0, bands, 2):
+            for k in range(n):
+                ref[band, ip0[t, k] // 2] = b[band, k] + t
+    assert np.array_equal(a, ref)
+
+
+ROUNDS, BANDS, SLOTS = 3, 4, 16
+
+
+def rounds_of_nested_scatters(name: str, index: str, shape: list[int], filled: str, read: str) -> dace.SDFG:
+    """``for t: index[filled] = ip0[t, j]; for band in map: for i: a[band, gmap[read]] = b[band, i] + t``. The scatter
+    loop sits in a nested SDFG that names ``index`` ``gmap``."""
+    inner = dace.SDFG("scatter_body")
+    inner.add_array("gmap", shape, dace.int64)
+    for array in "xy":
+        inner.add_array(array, [BANDS, SLOTS], dace.float64)
+    for symbol in ("t", "band"):
+        inner.add_symbol(symbol, dace.int64)
+    scatter = LoopRegion("scatter", f"i < {SLOTS}", "i", "i = 0", "i = i + 1")
+    inner.add_node(scatter, is_start_block=True)
+    bind, store = scatter.add_state("bind", is_start_block=True), scatter.add_state("store")
+    scatter.add_edge(bind, store, dace.InterstateEdge(assignments={"slot": f"gmap[{read}]"}))
+    add = store.add_tasklet("add", {"v"}, {"o"}, "o = v + t")
+    store.add_edge(store.add_read("x"), None, add, "v", dace.Memlet("x[band, i]"))
+    store.add_edge(add, "o", store.add_write("y"), None, dace.Memlet("y[band, slot]"))
+
+    sdfg = dace.SDFG(name)
+    for array in "ab":
+        sdfg.add_array(array, [BANDS, SLOTS], dace.float64)
+    sdfg.add_array("ip0", [ROUNDS, SLOTS], dace.int64)
+    sdfg.add_transient(index, shape, dace.int64)
+    rounds = LoopRegion("rounds", f"t < {ROUNDS}", "t", "t = 0", "t = t + 1")
+    sdfg.add_node(rounds, is_start_block=True)
+    fill, bands = rounds.add_state("fill", is_start_block=True), rounds.add_state("bands")
+    rounds.add_edge(fill, bands, dace.InterstateEdge())
+    ranges = {"j": f"0:{SLOTS}"} | ({"row": f"0:{shape[0]}"} if "row" in filled else {})
+    fill.add_mapped_tasklet(
+        "copy",
+        ranges,
+        {"v": dace.Memlet("ip0[t, j]")},
+        "o = v",
+        {"o": dace.Memlet(f"{index}[{filled}]")},
+        external_edges=True,
+    )
+    entry, exit_node = bands.add_map("bands", {"band": f"0:{BANDS}"})
+    body = bands.add_nested_sdfg(inner, {"gmap", "x"}, {"y"}, {"t": "t", "band": "band"})
+    whole = ", ".join(f"0:{size}" for size in shape)
+    bands.add_memlet_path(bands.add_read(index), entry, body, dst_conn="gmap", memlet=dace.Memlet(f"{index}[{whole}]"))
+    bands.add_memlet_path(bands.add_read("b"), entry, body, dst_conn="x", memlet=dace.Memlet(f"b[band, 0:{SLOTS}]"))
+    bands.add_memlet_path(
+        body, exit_node, bands.add_write("a"), src_conn="y", memlet=dace.Memlet(f"a[band, 0:{SLOTS}]")
+    )
+    return sdfg
+
+
+def checked_windows(sdfg: dace.SDFG) -> list[tuple[str, str]]:
+    """The loop each conflict check runs in and what it reads."""
+    checks = [(n, s) for n, s in sdfg.all_nodes_recursive() if isinstance(n, ScatterConflictCheck)]
+    return [(s.parent_graph.label, str(s.in_edges(n)[0].data)) for n, s in checks]
+
+
+def assert_rounds_are_right(sdfg: dace.SDFG, round_with_duplicate: int = 1, **more: np.ndarray) -> None:
+    """Rounds of distinct slots, and one of a slot written twice (the last write stays)."""
+    rng = np.random.default_rng(11)
+    ip0 = np.array([rng.permutation(SLOTS) for _ in range(ROUNDS)])
+    ip0[round_with_duplicate, 3] = ip0[round_with_duplicate, 9]
+    b = rng.random((BANDS, SLOTS))
+    a, ref = np.zeros((BANDS, SLOTS)), np.zeros((BANDS, SLOTS))
+    sdfg(a=a, b=b, ip0=ip0, **more)
+    for t in range(ROUNDS):
+        for i in range(SLOTS):
+            ref[:, ip0[t, i]] = b[:, i] + t
+    assert np.array_equal(a, ref)
+
+
+def test_a_rebuilt_index_is_checked_under_its_outer_name():
+    """The nest names the index ``gmap``, the loop that rebuilds it ``order``."""
+    sdfg = rounds_of_nested_scatters("rebuilt_under_another_name", "order", [SLOTS], "j", "i")
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert checked_windows(sdfg) == [("rounds", f"order[0:{SLOTS}]")]
+    assert not [s for s in sdfg.free_symbols if "scatter_guard" in str(s)]
+    assert_rounds_are_right(sdfg)
+
+
+def test_an_unrelated_outer_array_of_the_same_name_is_not_checked_instead():
+    """An outer ``gmap`` holds distinct values and feeds nothing: checking it would miss the duplicate in ``order``."""
+    sdfg = rounds_of_nested_scatters("rebuilt_beside_a_namesake", "order", [SLOTS], "j", "i")
+    sdfg.add_array("gmap", [SLOTS], dace.int64)
+    sdfg.add_array("seen", [1], dace.int64)
+    last = sdfg.add_state_after(next(iter(sdfg.nodes())), "last")
+    last.add_nedge(last.add_read("gmap"), last.add_write("seen"), dace.Memlet("gmap[2] -> [0]"))
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert checked_windows(sdfg) == [("rounds", f"order[0:{SLOTS}]")]
+    assert_rounds_are_right(sdfg, gmap=np.arange(SLOTS), seen=np.zeros(1, np.int64))
+
+
+def test_a_rebuilt_index_that_is_one_row_of_a_table_is_checked_on_that_row():
+    sdfg = rounds_of_nested_scatters("rebuilt_row", "order", [2, SLOTS], "1, j", "1, i")
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert checked_windows(sdfg) == [("rounds", f"order[1, 0:{SLOTS}]")]
+    assert_rounds_are_right(sdfg)
+
+
+@pytest.mark.parametrize("round_with_duplicate", [0, 2])
+def test_a_slice_passed_into_the_nest_is_checked_where_the_scatter_reads(round_with_duplicate: int):
+    """The edge names ``order[16:32]``, the scatter reads ``gmap[16 + i]``: a connector describes the whole container,
+    so both are the second half. The first half never holds a duplicate, the second half does in one round."""
+    sdfg = rounds_of_nested_scatters(
+        f"rebuilt_slice_{round_with_duplicate}", "order", [2 * SLOTS], f"j + {SLOTS}", f"i + {SLOTS}"
+    )
+    bands = next(s for s in sdfg.states() if s.label == "bands")
+    for edge in bands.edges():
+        if edge.data.data == "order":
+            edge.data = dace.Memlet(f"order[{SLOTS}:{2 * SLOTS}]")
+    fill = next(s for s in sdfg.states() if s.label == "fill")
+    ones = {"o": dace.Memlet("order[j]")}
+    fill.add_mapped_tasklet("first_half", {"j": f"0:{SLOTS}"}, {}, "o = j", ones, external_edges=True)
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert checked_windows(sdfg) == [("rounds", f"order[{SLOTS}:{2 * SLOTS}]")]
+    assert_rounds_are_right(sdfg, round_with_duplicate)
+
+
+def test_a_connector_that_is_not_the_whole_container_is_checked_in_the_nest():
+    """``order[8:24]`` passed as an array of 16: inner element 0 is outer element 8, so no window translates."""
+    sdfg = rounds_of_nested_scatters("rebuilt_part", "order", [2 * SLOTS], "j", "i")
+    nest = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
+    scatter = next(iter(nest.sdfg.nodes()))
+    whole = index_site(sdfg, scatter, "gmap", None)
+    assert (whole.anchor.label, whole.name) == ("bands", "order")
+    nest.sdfg.arrays["gmap"].set_shape([SLOTS])
+    part = index_site(sdfg, scatter, "gmap", None)
+    assert part.anchor is scatter and part.name == "gmap"
+
+
+def test_a_rebuilt_index_whose_row_moves_with_the_map_is_checked_in_the_map():
+    """Every band scatters through a row of its own: no one window ahead of the map holds them all."""
+    sdfg = rounds_of_nested_scatters("rebuilt_row_per_band", "order", [BANDS, SLOTS], "row, j", "band, i")
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert checked_windows(sdfg) == [("scatter_body", f"gmap[band, 0:{SLOTS}]")]
+    assert_rounds_are_right(sdfg)
+
+
+@pytest.mark.parametrize("read, checks", [("i", 1), ("band, i", 0)])
+def test_on_the_gpu_no_check_runs_inside_a_kernel(read: str, checks: int):
+    """In a kernel the check compares every pair on one thread: the loop whose row moves with the map stays a loop,
+    and the check ahead of the map stays."""
+    shape, filled = ([SLOTS], "j") if checks else ([BANDS, SLOTS], "row, j")
+    sdfg = rounds_of_nested_scatters(f"rebuilt_for_the_gpu_{checks}", "order", shape, filled, read)
+    ScatterToGuardedMaps(target="gpu").apply_pass(sdfg, {})
+    sdfg.validate()
+    assert [where for where, what in checked_windows(sdfg)] == ["rounds"] * checks
+    body = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
+    maps = [n for n, _ in body.sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert len(maps) == checks, "only a checked scatter is lifted"
+    assert_rounds_are_right(sdfg)
 
 
 # Reproducer (never remove): ScatterToGuardedMaps aborted on a colliding index by default instead of running the
@@ -951,7 +1165,7 @@ def test_index_written_after_the_scatter_is_checked_before_it():
         p[:] = q
 
     sdfg = index_rewritten_later.to_sdfg(simplify=False)
-    ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
     assert not any(name.startswith("__scatter_guard_check") for name in sdfg.free_symbols)
 
 
@@ -965,7 +1179,7 @@ def test_scatter_writing_its_own_index_stays_a_loop():
             p[i] = 0
 
     sdfg = own_index.to_sdfg(simplify=False)
-    assert not ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+    assert not ScatterToGuardedMaps().apply_pass(sdfg, {})
 
 
 def test_a_span_between_loaded_bounds_is_not_a_scatter():
@@ -1109,7 +1323,7 @@ def test_an_index_only_a_nested_sdfg_names_is_guarded_there():
     state.add_edge(state.add_read("P"), None, nest, "inner_idx", dace.Memlet("P[0:8]"))
     state.add_edge(state.add_read("B"), None, nest, "inner_b", dace.Memlet("B[0:8]"))
     state.add_edge(nest, "inner_out", state.add_write("O"), None, dace.Memlet("O[0:8]"))
-    ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(outer, {})
+    ScatterToGuardedMaps().apply_pass(outer, {})
     assert any(isinstance(n, ScatterConflictCheck) for st in inner.states() for n in st.nodes())
     out = np.zeros(8)
     outer(P=np.arange(8, dtype=np.int64)[::-1].copy(), B=np.arange(8.0), O=out)
@@ -1335,7 +1549,6 @@ if __name__ == "__main__":
     test_else_branch_duplicate_idx_takes_sequential_path()
     test_else_branch_dispatcher_emits_both_branches()
     test_parallel_branch_keeps_loop_scratch_transients_private_to_each_iteration()
-    test_assume_no_conflicts_skips_guard_and_lifts_unconditionally()
     test_no_conflict_guard_survives_full_canonicalize(tsvc_s4113)
     test_no_conflict_guard_survives_full_canonicalize(tsvc_s491)
     test_no_conflict_guard_survives_full_canonicalize(tsvc_vas)
@@ -1343,8 +1556,7 @@ if __name__ == "__main__":
     test_a_scatter_inside_a_map_is_dispatched_outside_the_map(True)
     test_a_sliced_guard_hoisted_out_of_a_map_feeds_the_dispatcher_inside_it(False)
     test_a_sliced_guard_hoisted_out_of_a_map_feeds_the_dispatcher_inside_it(True)
-    test_an_index_rebuilt_every_round_is_guarded_before_each_scatter(False)
-    test_an_index_rebuilt_every_round_is_guarded_before_each_scatter(True)
+    test_an_index_rebuilt_every_round_is_guarded_before_each_scatter()
     test_a_store_narrowing_its_loaded_index_is_no_scatter()
     test_an_index_read_whose_scale_may_be_zero_is_no_scatter()
     test_two_index_arrays_into_one_target_are_no_scatter()

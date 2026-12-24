@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 
 import networkx as nx
@@ -681,6 +682,85 @@ def test_propagated_memlets_ignore_who_built_the_symbol_table():
     assert outer_subsets(rebuilt) == outer_subsets(precomputed)
 
 
+def test_consolidate_edges_refuses_writes_to_two_access_nodes_when_one_is_read():
+    """icon_graupel_rates: a map writes two disjoint slices of an array to two access nodes, where the second access
+    node feeds a downstream reader of the whole array. Folding the second write onto the first access node leaves the
+    second access node unwritten, severing the dataflow dependence to the downstream reader."""
+    sdfg = dace.SDFG("write_merge_read_dst")
+    sdfg.add_array("A", [2, 8], dace.float64)
+    sdfg.add_array("B", [2, 8], dace.float64)
+    state = sdfg.add_state()
+
+    me, mx = state.add_map("produce", dict(i="0:8"))
+    t0 = state.add_tasklet("w0", {}, {"o": None}, "o = 1.0")
+    t1 = state.add_tasklet("w1", {}, {"o": None}, "o = 2.0")
+    state.add_nedge(me, t0, dace.Memlet())
+    state.add_nedge(me, t1, dace.Memlet())
+    sink = state.add_access("A")
+    read_dst = state.add_access("A")
+    mx.add_scope_connectors("1")
+    mx.add_scope_connectors("2")
+    state.add_edge(t0, "o", mx, "IN_1", dace.Memlet("A[0, i]"))
+    state.add_edge(mx, "OUT_1", sink, None, dace.Memlet("A[0, 0:8]"))
+    state.add_edge(t1, "o", mx, "IN_2", dace.Memlet("A[1, i]"))
+    state.add_edge(mx, "OUT_2", read_dst, None, dace.Memlet("A[1, 0:8]"))
+
+    me2, mx2 = state.add_map("scale", dict(k="0:2", i="0:8"))
+    t2 = state.add_tasklet("mul", {"x": None}, {"y": None}, "y = x * 10.0")
+    state.add_memlet_path(read_dst, me2, t2, dst_conn="x", memlet=dace.Memlet("A[k, i]"))
+    state.add_memlet_path(t2, mx2, state.add_access("B"), src_conn="y", memlet=dace.Memlet("B[k, i]"))
+    sdfg.validate()
+
+    assert consolidate_edges(sdfg, propagate=False) == 0
+    sdfg.validate()
+    assert state.in_degree(read_dst) == 1
+    assert nx.has_path(state.nx, mx, me2)
+
+    a = np.zeros((2, 8), dtype=np.float64)
+    b = np.zeros((2, 8), dtype=np.float64)
+    sdfg(A=a, B=b)
+    expected = np.array([np.full(8, 10.0), np.full(8, 20.0)])
+    assert np.array_equal(b, expected)
+
+
+def test_consolidate_edges_folds_writes_to_one_read_access_node():
+    """Disjoint writes targeting the SAME read access node share its program point, so they still fold."""
+    sdfg = dace.SDFG("write_merge_same_read_dst")
+    sdfg.add_array("A", [2, 8], dace.float64)
+    sdfg.add_array("B", [2, 8], dace.float64)
+    state = sdfg.add_state()
+
+    me, mx = state.add_map("produce", dict(i="0:8"))
+    t0 = state.add_tasklet("w0", {}, {"o": None}, "o = 1.0")
+    t1 = state.add_tasklet("w1", {}, {"o": None}, "o = 2.0")
+    state.add_nedge(me, t0, dace.Memlet())
+    state.add_nedge(me, t1, dace.Memlet())
+    read_dst = state.add_access("A")
+    mx.add_scope_connectors("1")
+    mx.add_scope_connectors("2")
+    state.add_edge(t0, "o", mx, "IN_1", dace.Memlet("A[0, i]"))
+    state.add_edge(mx, "OUT_1", read_dst, None, dace.Memlet("A[0, 0:8]"))
+    state.add_edge(t1, "o", mx, "IN_2", dace.Memlet("A[1, i]"))
+    state.add_edge(mx, "OUT_2", read_dst, None, dace.Memlet("A[1, 0:8]"))
+
+    me2, mx2 = state.add_map("scale", dict(k="0:2", i="0:8"))
+    t2 = state.add_tasklet("mul", {"x": None}, {"y": None}, "y = x * 10.0")
+    state.add_memlet_path(read_dst, me2, t2, dst_conn="x", memlet=dace.Memlet("A[k, i]"))
+    state.add_memlet_path(t2, mx2, state.add_access("B"), src_conn="y", memlet=dace.Memlet("B[k, i]"))
+    sdfg.validate()
+
+    assert consolidate_edges(sdfg, propagate=False) == 1
+    sdfg.validate()
+    assert state.in_degree(read_dst) == 1
+    assert nx.has_path(state.nx, mx, me2)
+
+    a = np.zeros((2, 8), dtype=np.float64)
+    b = np.zeros((2, 8), dtype=np.float64)
+    sdfg(A=a, B=b)
+    expected = np.array([np.full(8, 10.0), np.full(8, 20.0)])
+    assert np.array_equal(b, expected)
+
+
 if __name__ == "__main__":
     test_consolidate_edges()
     for use_non_standard_memlet in [True, False]:
@@ -694,3 +774,5 @@ if __name__ == "__main__":
                 use_non_standard_memlet=use_non_standard_memlet,
             )
     test_consolidate_edges_hands_a_folded_read_s_ordering_to_the_read_that_absorbed_it()
+    test_consolidate_edges_refuses_writes_to_two_access_nodes_when_one_is_read()
+    test_consolidate_edges_folds_writes_to_one_read_access_node()

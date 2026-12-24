@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``BypassTrivialAssignTasklets`` must never touch a dependency edge.
 
 Bypassing ``AN(src) -> [_out = _in] -> AN(dst) -> C`` re-sources each consumer ``C`` directly from
@@ -47,7 +48,7 @@ def read_then_overwrite(
 def _vectorized(tag):
     sdfg = read_then_overwrite.to_sdfg(simplify=True)
     sdfg.name = tag
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), target_isa=ISA.SCALAR)).apply_pass(sdfg, {})
     sdfg.validate()
     return sdfg

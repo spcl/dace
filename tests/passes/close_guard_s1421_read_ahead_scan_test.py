@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Guard-closing regression: the ``s1421`` read-ahead shape must lift to an UNCONDITIONAL Map.
 
 TSVC ``s1421_d_single``::
@@ -38,13 +39,6 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 LEN_1D = dace.symbol("LEN_1D")
-
-#: The corpus' CPU canonicalize knobs (``tests/corpus/parallelism.py`` ``cpu_params``).
-_CPU = dict(
-    target="cpu",
-    peel_limit=4,
-    interchange_carry_with_map=True,
-)
 
 
 def _counts(sdfg):
@@ -96,7 +90,7 @@ def test_s1421_read_ahead_closes_to_unconditional_map():
 
     sdfg = s1421_read_ahead_half.to_sdfg(simplify=True)
     canon = copy.deepcopy(sdfg)
-    canonicalize(canon, validate=True, validate_all=False, **_CPU)
+    canonicalize(canon, validate=True, validate_all=False, target="cpu")
 
     loops, maps, conds = _counts(canon)
     # The guard is CLOSED: no ``if cond: Map else: seq`` conditional, hence no pinned

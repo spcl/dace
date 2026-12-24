@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end NUMERICAL corpus test: ``canonicalize`` must be value-preserving on
 every kernel of the combined polybench + tsvc + tsvc_2_5 corpus.
 
@@ -31,12 +32,6 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 from tests.corpus import corpus_suite as CS
 
-CPU = dict(
-    target="cpu",
-    peel_limit=4,
-    interchange_carry_with_map=True,
-)
-
 # Kernels where the transformed build and the untransformed baseline are the SAME computation
 # but differ only in the C compiler's FMA-contraction placement, which the default ``-ffast-math``
 # leaves free. That ULP difference is harmless on a well-conditioned kernel but amplifies to a
@@ -66,7 +61,7 @@ def _fp_contract(request):
 
 
 def _canon(s):
-    return finalize_for_target(canonicalize(s, validate=True, **CPU), "cpu")
+    return finalize_for_target(canonicalize(s, validate=True, target="cpu"), "cpu")
 
 
 def _preserves(suite, name, transform, tag):

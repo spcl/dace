@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """How a communication node may move: its class decides which rules a reordering must keep."""
 
 import enum
@@ -28,8 +29,6 @@ FIXED_NODES = (
     comm_nodes.Dummy,
 )
 POINT_TO_POINT_STARTS = (comm_nodes.Isend, comm_nodes.Irecv)
-#: The classes that start communication: they keep their order.
-STARTING = frozenset({CommClass.START, CommClass.BLOCKING})
 
 
 def comm_class(node: nodes.Node) -> CommClass | None:

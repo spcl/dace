@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import sys
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,7 @@ from .config import Config
 from .sdfg import SDFG, SDFGState, InterstateEdge, nodes, ControlFlowRegion
 from .sdfg.propagation import propagate_memlets_sdfg, propagate_memlet
 from .memlet import Memlet
+from .premises import PremiseKind
 from .symbolic import symbol
 
 if TYPE_CHECKING:

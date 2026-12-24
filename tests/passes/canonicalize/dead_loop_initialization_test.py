@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A workspace zero-filled ahead of a loop that writes all of it before reading it every iteration loses the fill, and
 the loop then privatizes it; a fill any read can observe stays (quatrex_rgf's energy loop stayed sequential)."""
 
@@ -64,8 +65,7 @@ def accumulated(a: dace.float64[NE, BS], out: dace.float64[NE, BS]):
 
 
 def prepared(program, lifted: bool = True) -> dace.SDFG:
-    """Simplified; ``lifted`` turns the zero-fill maps into ``FillLibraryNode``s, else they stay maps (canonicalization
-    keeps them maps unless ``lift_copy`` is on)."""
+    """Simplified; ``lifted`` turns the zero-fill maps into ``FillLibraryNode``s, else they stay maps."""
     sdfg = program.to_sdfg(simplify=False)
     SimplifyPass().apply_pass(sdfg, {})
     if lifted:
@@ -87,7 +87,7 @@ def fills(sdfg: dace.SDFG) -> int:
 lift_forms = pytest.mark.parametrize("lifted", [True, False], ids=["fill-node", "fill-map"])
 
 
-# Reproducer: quatrex_rgf: the loop rule dropped only a FillLibraryNode, so a fill left a map (lift_copy off) survived
+# Reproducer: quatrex_rgf: the loop rule dropped only a FillLibraryNode, so a fill left a map survived
 @lift_forms
 def test_a_workspace_tiled_every_iteration_loses_its_fill_and_the_loop_maps(lifted: bool):
     sdfg = prepared(sweeps, lifted)

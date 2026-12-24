@@ -40,6 +40,7 @@ from dace.transformation.auto.auto_optimize import (
     set_fast_implementations,
 )
 from dace.transformation.dataflow import OTFMapFusion, RedundantArray, RedundantSecondArray
+from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.nested_map_fission import NestedMapFission
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate import InlineSDFG
@@ -47,6 +48,7 @@ from dace.transformation.passes.analysis.kernel_access import HOST_HEAP, host_to
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.bound_data_dependent_extents import BoundDataDependentExtents
 from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
+from dace.transformation.passes.canonicalize.expand_fill_copy import expand_transfer_nodes
 from dace.transformation.passes.canonicalize.libnode_parallelism import (
     apply_cpu_library_parallelism,
     libnode_is_sequential,
@@ -73,6 +75,7 @@ from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_m
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
+from dace.transformation.passes.decide_index_widths import DecideIndexWidths
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
 from dace.transformation.passes.finalize.beta_fold import BetaFold
 from dace.transformation.passes.finalize.hoist_loop_range_calls import HoistLoopRangeCalls
@@ -729,6 +732,8 @@ def unroll_short_loops(sdfg: SDFG) -> None:
 def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = False, specialize: bool = True) -> None:
     """Move a canonicalized SDFG onto the GPU, in place."""
     Config.set("compiler", "cuda", "max_concurrent_streams", value=-1)
+    # A copy or fill is a map here, which the passes below and the offload place like any other
+    expand_transfer_nodes(sdfg)
     if specialize:
         unroll_short_loops(sdfg)
     # Inside the function: a caller's passes since canonicalize leave the pipeline's own cleanup stale.
@@ -765,11 +770,17 @@ def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = Fal
 
 def specialize_before_offload(sdfg: SDFG) -> None:
     """The GPU rewrites of :func:`offload_to_gpu` that run while the schedules are still ``Default``."""
+    # An int64 index array a loop sweeps is read through an int32 copy where a premise proves that it fits, first, on
+    # the canonical form
+    DecideIndexWidths().apply_pass(sdfg, {})
     # Before the offload reads a map around a device-wide scan as a host loop of launches, and before the fission below
     # splits that map: ``BatchRowScans`` fissions it itself, around the staged rows it expands.
     BatchRowScans().apply_pass(sdfg, {})
     # A map whose body nests a map and other work splits per statement, while the schedules are still Default.
-    PatternApplyOnceEverywhere([NestedMapFission()]).apply_pass(sdfg, {})
+    if PatternApplyOnceEverywhere([NestedMapFission()]).apply_pass(sdfg, {}):
+        # The perfect nests it leaves are one map each. Left nested, the recompute fusion below would put a producer
+        # over the outer axis alone back beside the inner map.
+        sdfg.apply_transformations_repeated(MapCollapse, validate=False)
     # Before the rewrites below split and fuse the maps that define the symbols an extent is read from
     BoundDataDependentExtents().apply_pass(sdfg, {})
     # Before the offload makes each copy of a chain its own transfer: independent copies are one kernel.
@@ -951,6 +962,8 @@ def specialize_schedules(
     # specialization, so small inner scatters take the unguarded lane-parallel loop with zero per-iteration syncs.
     GateInnerLoopScatterGuards().apply_pass(sdfg, {})
     if device == dtypes.DeviceType.CPU:
+        # On the CPU a copy or fill is a map, which the passes below place like any other
+        expand_transfer_nodes(sdfg)
         # While canonicalization's maps are still Default: a demoted level map's plane maps are decided top-level.
         demote_strided_level_maps(sdfg)
         # A sequential loop over maps of one lane axis becomes one parallel map over it, the loop inside

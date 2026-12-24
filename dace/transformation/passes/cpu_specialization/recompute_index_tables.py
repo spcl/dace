@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Recompute an integer index table at each of its element reads instead of storing it.
 
 ``ix = idx_x + np.arange(ntx)`` read as ``vol[ix[a], iy[b], iz[c]]`` keeps ``ix`` as a table one map writes and
@@ -22,7 +23,7 @@ from dace.frontend.python import astutils
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import SDFGState
+from dace.sdfg.state import SDFGState, is_written
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 
@@ -79,7 +80,7 @@ class Table:
                 free = {str(s) for s in edge.data.free_symbols}
                 source = state.memlet_path(edge)[0].src
                 # The reads hang off the writer's source node: only a write into that node may precede them
-                writers = [n for n in state.data_nodes() if n.data == edge.data.data and state.in_degree(n) > 0]
+                writers = [n for n in state.data_nodes() if n.data == edge.data.data and is_written(state, n)]
                 if free & set(self.params) or any(n is not source for n in writers):
                     return False
                 # The reads route from that node through their own map entries only

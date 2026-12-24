@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LoopFusion`` transformation unit tests -- the single-pair loop-fusion transformation form (the agent
 arm; the ``FuseLoops`` pass is this transformation applied to a fixpoint).
 
@@ -980,7 +981,7 @@ def test_provable_read_behind_symbolic_still_fuses():
 
     sd = prog_provable_read_behind_symbolic_still_fuses.to_sdfg(simplify=True)
     # ``K`` is known nonnegative (the caller's declaration); of unknown sign, ``a[i - K]`` may read ahead
-    sd.set_symbol_assumptions("K", frozenset({dace.symbolic.Predicate.NONNEGATIVE}))
+    sd.set_symbol_predicates("K", frozenset({dace.symbolic.Predicate.NONNEGATIVE}))
     pairs = adjacent_loop_pairs(sd)
     assert any(LoopFusion.can_be_applied_to(sd, first=f, second=s) for f, s in pairs), (
         "provable read-behind a[i-K] must remain fusable"

@@ -429,7 +429,7 @@ def test_assumption_system(expr: sp.Expr, assums: list[str], res: sp.Expr):
 
 @pytest.mark.parametrize("assumptions", tests_for_exception)
 def test_assumption_system_contradictions(assumptions):
-    with raises(symbolic.InconsistentAssumptionsError):
+    with raises(symbolic.InconsistentPremisesError):
         symbolic.Facts(assumption_relations(assumptions), frozenset())
 
 

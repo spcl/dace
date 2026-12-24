@@ -133,7 +133,7 @@ def test_break_anti_dependence_symbolic_offset_positive_by_the_facts_renames_wit
             a[i] = a[i + inc] + b[i]
 
     sdfg = s175_nonnegative_offset.to_sdfg(simplify=True)
-    sdfg.set_symbol_assumptions("inc", frozenset({dace.symbolic.Predicate.POSITIVE}))
+    sdfg.set_symbol_predicates("inc", frozenset({dace.symbolic.Predicate.POSITIVE}))
     assert BreakAntiDependence().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     _l2m(sdfg)
@@ -233,8 +233,8 @@ def test_break_anti_dependence_sum_of_symbols_offset_renames():
             a[i] = a[i + K + P] + b[i]
 
     sdfg = sum_offset.to_sdfg(simplify=True)
-    sdfg.set_symbol_assumptions("K", frozenset({dace.symbolic.Predicate.POSITIVE}))
-    sdfg.set_symbol_assumptions("P", frozenset({dace.symbolic.Predicate.NONNEGATIVE}))
+    sdfg.set_symbol_predicates("K", frozenset({dace.symbolic.Predicate.POSITIVE}))
+    sdfg.set_symbol_predicates("P", frozenset({dace.symbolic.Predicate.NONNEGATIVE}))
     assert BreakAntiDependence().apply_pass(sdfg, {}) == 1
     assert any(name.endswith("_antidep_snap") for name in sdfg.arrays), list(sdfg.arrays)
     _l2m(sdfg)

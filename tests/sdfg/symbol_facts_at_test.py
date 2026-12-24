@@ -69,7 +69,7 @@ def test_step_of_unknown_sign_gives_no_range():
 
 def test_step_positive_by_the_sdfg_facts_gives_the_range():
     sdfg, state, _, tasklet = map_state("S")
-    sdfg.set_symbol_assumptions("S", frozenset({symbolic.Predicate.POSITIVE}))
+    sdfg.set_symbol_predicates("S", frozenset({symbolic.Predicate.POSITIVE}))
     facts = SymbolResolver().facts_at(state, tasklet)
     assert symbolic.ask(le("0", "j"), facts) is symbolic.Truth.TRUE
     assert symbolic.ask(le("j", "N - 1"), facts) is symbolic.Truth.TRUE
@@ -79,7 +79,7 @@ def test_step_negative_by_the_sdfg_facts_gives_the_reversed_range():
     sdfg = dace.SDFG("facts_at_map_negative_step")
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("S", dace.int64)
-    sdfg.set_symbol_assumptions("S", frozenset({symbolic.Predicate.NEGATIVE}))
+    sdfg.set_symbol_predicates("S", frozenset({symbolic.Predicate.NEGATIVE}))
     sdfg.add_array("A", ["N"], dace.float64)
     state = sdfg.add_state(is_start_block=True)
     tasklet, entry, _ = state.add_mapped_tasklet(
@@ -635,6 +635,20 @@ def test_a_truncating_division_is_no_numeric_expression(text: str, exact: bool):
     assert (numeric_expression(text) is not None) is exact
 
 
+def test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact():
+    sdfg = dace.SDFG("facts_at_float_enclosing")
+    outer = LoopRegion("outer", "x < 10.0", "x", "x = 0.0", "x = x + 0.25")
+    sdfg.add_node(outer, is_start_block=True)
+    outer_body = outer.add_state("outer_body", is_start_block=True)
+    inner = LoopRegion("inner", "j < x", "j", "j = 0", "j = j + 1")
+    outer.add_node(inner)
+    outer.add_edge(outer_body, inner, dace.InterstateEdge())
+    inner_body = inner.add_state("inner_body", is_start_block=True)
+    tasklet = inner_body.add_tasklet("t", {}, {}, "pass")
+    facts = SymbolResolver().facts_at(inner_body, tasklet)
+    assert symbolic.ask(le("j", "x - 1"), facts) is symbolic.Truth.UNKNOWN
+
+
 if __name__ == "__main__":
     test_an_assigned_division_is_no_exact_fact()
     for scope_kind in ("loop", "map"):
@@ -701,6 +715,7 @@ if __name__ == "__main__":
     test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact()
     test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact("N < 5")
     test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact("N > 2 ? N : 2")
+    test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact()
 
 
 @pytest.mark.parametrize("text", ["la[k - 1] != 0 or k == 2", "k == 2 and la[0] > 0", "la is None", "la is not None"])

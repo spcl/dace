@@ -4,6 +4,7 @@
 
 import enum
 import numbers
+import operator
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -27,8 +28,9 @@ from dace.sdfg.state import (
 from dace.sdfg.validation import InvalidSDFGError
 from dace.symbolic_facts import (
     Facts,
-    InconsistentAssumptionsError,
+    InconsistentPremisesError,
     Predicate,
+    PremiseSource,
     Relation,
     RelationKind,
     Scale,
@@ -53,12 +55,18 @@ class SymbolInfo(NamedTuple):
 
 @dataclass(slots=True)
 class Scope:
-    """The dtypes and sign predicates declared for names a scope opens, and the relations assumed in it. Which scopes
-    enclose which comes from the graph (``SymbolResolver.facts_at``), not from the repository."""
+    """The dtypes and sign predicates declared for names a scope opens, and the relations assumed in it, of which the
+    program itself implies those in ``inferred`` and the caller declared the others. Which scopes enclose which comes
+    from the graph (``SymbolResolver.facts_at``), not from the repository."""
 
     types: dict[str, dtypes.typeclass] = field(default_factory=dict)
     predicates: dict[str, frozenset[Predicate]] = field(default_factory=dict)
     relations: OrderedSet[Relation] = field(default_factory=lambda: OrderedSet[Relation]([]))
+    inferred: OrderedSet[Relation] = field(default_factory=lambda: OrderedSet[Relation]([]))
+
+    def source(self, relation: Relation) -> PremiseSource:
+        """Who establishes ``relation``, one of the scope's."""
+        return PremiseSource.INFERRED if relation in self.inferred else PremiseSource.DECLARED
 
 
 class OwnerKind(enum.Enum):
@@ -226,7 +234,7 @@ def integer_names(types: dict[str, dtypes.typeclass]) -> frozenset[str]:
 def symbol_facts(
     types: dict[str, dtypes.typeclass], predicates: dict[str, frozenset[Predicate]], relations: Iterable[Relation]
 ) -> Facts:
-    """The facts of a symbol table; raises ``InconsistentAssumptionsError`` if they contradict."""
+    """The facts of a symbol table; raises ``InconsistentPremisesError`` if they contradict."""
     integers = integer_names(types)
     for relation in relations:
         if relation.kind is RelationKind.DIVIDES and not relation_names(relation) <= integers:
@@ -276,6 +284,8 @@ def scope_to_json(scope: Scope) -> dict[str, Any]:
         }
     if scope.relations:
         result["relations"] = [relation_to_json(relation) for relation in scope.relations]
+    if scope.inferred:
+        result["inferred"] = [relation_to_json(relation) for relation in scope.inferred]
     return result
 
 
@@ -287,11 +297,12 @@ def scope_from_json(obj: dict[str, Any], context: dict[str, Any] | None) -> Scop
             for name, named in obj.get("predicates", {}).items()
         },
         OrderedSet(relation_from_json(relation) for relation in obj.get("relations", [])),
+        OrderedSet(relation_from_json(relation) for relation in obj.get("inferred", [])),
     )
 
 
-def inconsistent(name: str, declared: SymbolInfo, added: SymbolInfo) -> InconsistentAssumptionsError:
-    return InconsistentAssumptionsError(
+def inconsistent(name: str, declared: SymbolInfo, added: SymbolInfo) -> InconsistentPremisesError:
+    return InconsistentPremisesError(
         name,
         [
             f"declared {declared.dtype} {sorted(p.name for p in declared.predicates)}",
@@ -307,9 +318,10 @@ class SymbolRepo:
     for the names a loop, scope entry or interstate edge opens, only for owners that declare something. Which scopes
     enclose a point, and the facts holding there, come from the graph (``SymbolResolver.facts_at``).
 
-    ``small`` names the parameters of ``Scale.SMALL``; ``runtime_assumptions`` are the orders proofs took from the
-    scales, which the compiled program checks on every call. ``shape_declared`` names the parameters only a data
-    descriptor's shape declared, which a scope binding the name takes over.
+    ``small`` names the parameters of ``Scale.SMALL``. ``runtime_assumptions`` are the relations a pass relied on
+    without a proof (an order taken from the scales, a tile that divides its loop), which the compiled program checks
+    on every call. ``shape_declared`` names the parameters only a data descriptor's shape declared, which a scope
+    binding the name takes over.
     """
 
     params: Scope = field(default_factory=Scope)
@@ -359,7 +371,7 @@ class SymbolRepo:
         """Declares a name in the scope of ``at``. Declaring it again with the same dtype and predicates does nothing.
 
         :raise ValueError: If ``at`` does not bind the name.
-        :raise InconsistentAssumptionsError: If the name is declared there with another dtype or other predicates,
+        :raise InconsistentPremisesError: If the name is declared there with another dtype or other predicates,
                                              or the predicates contradict the facts there.
         """
         if dtype.type is None:
@@ -414,8 +426,11 @@ class SymbolRepo:
             scope_facts(Scope(scope.types, candidate, scope.relations))
         scope.predicates = candidate
 
-    def add_relation(self, relation: Relation, at: ScopeOwner | None = None) -> None:
-        """Assumes a relation in the scope of ``at``; assuming a known relation again does nothing.
+    def add_relation(
+        self, relation: Relation, at: ScopeOwner | None = None, source: PremiseSource = PremiseSource.DECLARED
+    ) -> None:
+        """Assumes a relation in the scope of ``at``, which its caller declared or the program implies (``source``
+        ``INFERRED``). Assuming a known relation again does nothing, but declaring an inferred one makes it declared.
 
         :raise KeyError: If a relation of the parameters names an undeclared parameter.
         """
@@ -423,11 +438,17 @@ class SymbolRepo:
             raise KeyError(f'Symbol "{undeclared[0]}" is not declared')
         if not isinstance(at, (LoopRegion, nodes.EntryNode, type(None))):
             raise NotImplementedError("Facts declared for the names an interstate edge assigns are not supported")
+        if source not in (PremiseSource.DECLARED, PremiseSource.INFERRED):
+            raise ValueError(f"{relation_text(relation)}: a relation is declared or inferred")
         scope = self.scope(at)
         if relation in scope.relations:
+            if source is PremiseSource.DECLARED:
+                scope.inferred.discard(relation)
             return
         scope_facts(Scope(scope.types, scope.predicates, OrderedSet([*scope.relations, relation])))
         scope.relations.add(relation)
+        if source is PremiseSource.INFERRED:
+            scope.inferred.add(relation)
 
     def remove(self, name: str, at: ScopeOwner | None = None) -> None:
         """Removes a declared name.
@@ -466,6 +487,9 @@ class SymbolRepo:
         )
         renames = {name: new_name for name, new_name in names.items() if validate_name(new_name)}
         for owner, scope in [(None, self.params), *self.scopes.items()]:
+            # A relation that becomes a declared one is declared
+            declared = {relation.replaced(replacements) for relation in scope.relations - scope.inferred}
+            scope.inferred = OrderedSet(relation.replaced(replacements) for relation in scope.inferred) - declared
             scope.relations = OrderedSet(relation.replaced(replacements) for relation in scope.relations)
             # All names leave before any arrives, so that a swap (``a -> b``, ``b -> a``) keeps both declarations
             leaving = {
@@ -520,7 +544,7 @@ class SymbolRepo:
             )
         try:
             self.facts()
-        except InconsistentAssumptionsError as error:
+        except InconsistentPremisesError as error:
             raise InvalidSDFGError(str(error), sdfg, None) from error
 
     def to_json(self, sdfg: "SDFG") -> dict[str, Any]:
@@ -582,6 +606,23 @@ def mapped_scales(node: nodes.NestedSDFG, small: AbstractSet[str], parameters: A
     return scales
 
 
+def readable_on_entry(sdfg: "SDFG", names: AbstractSet[str]) -> bool:
+    """Whether a check at the program's entry sees the values ``names`` have everywhere in ``sdfg``: parameters nothing
+    in it rebinds, which a nested SDFG maps to values over such parameters outside. Only a relation over such names
+    may join ``SymbolRepo.runtime_assumptions``."""
+    if not names <= sdfg.symbol_repo.params.types.keys() or names & (
+        scope_bound_names(sdfg) | interstate_bound_names(sdfg)
+    ):
+        return False
+    node = sdfg.parent_nsdfg_node
+    if node is None:
+        return True
+    values = [numeric_expression(node.symbol_mapping[name]) for name in names if name in node.symbol_mapping]
+    if len(values) != len(names) or None in values:
+        return False
+    return readable_on_entry(sdfg.parent_sdfg, {str(free) for value in values for free in value.free_symbols})
+
+
 def reached_on_every_call(state: SDFGState, sdfg: "SDFG") -> bool:
     """Whether ``state`` is reached on every call: no enclosing ConditionalBlock or maybe-zero-trip LoopRegion."""
     from dace.transformation.passes.analysis import loop_analysis  # Avoid import loop
@@ -597,10 +638,10 @@ def reached_on_every_call(state: SDFGState, sdfg: "SDFG") -> bool:
 
 
 def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
-    """The signs and relations declared of the symbols ``sdfg`` takes, its unconditionally reachable nested SDFGs'
-    translated through each nesting node's symbol mapping: what the caller promised, which the program checks on every
-    call alongside the orders proofs took from the scales. One naming a symbol bound inside (a loop iterator) has no
-    value at the call."""
+    """The signs and relations known of the symbols ``sdfg`` takes, declared by the caller or implied by an access that
+    always runs, and those of its unconditionally reachable nested SDFGs, translated through each nesting node's symbol
+    mapping. The program checks them on every call, alongside its runtime assumptions. One naming a symbol bound inside
+    (a loop iterator) has no value at the call."""
     # What the generated code passes (the used symbols), less what a scope binds inside (iterators)
     free = {str(name) for name in sdfg.free_symbols}
     taken = {name for name in sdfg.used_symbols(all_symbols=False) if name in free and not name.startswith("__dace")}
@@ -611,7 +652,10 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
         if name in taken
         for predicate in sorted(named, key=lambda predicate: predicate.name)
     )
-    declared.update(relation for relation in params.relations if relation_names(relation) <= taken)
+    # Constants are substituted first: a fact naming one still binds the symbols the program takes
+    constants = {name: value for name, value in sdfg.constants.items() if name not in sdfg.arrays}
+    substituted = (relation.replaced(constants) for relation in params.relations)
+    declared.update(relation for relation in substituted if relation_names(relation) <= taken)
     for state, node in nested_sdfg_entries(sdfg):
         if not reached_on_every_call(state, sdfg):
             continue
@@ -718,6 +762,27 @@ def relation_cpp(kind: RelationKind, lhs: str, rhs: str) -> str:
     if kind is RelationKind.DIVIDES:
         return f"({lhs}) == 0 ? ({rhs}) == 0 : ({rhs}) % ({lhs}) == 0"
     return f"({lhs}) {RELATION_OPERATORS[kind]} ({rhs})"
+
+
+COMPARISONS = {"<": operator.lt, "<=": operator.le, "==": operator.eq, "!=": operator.ne}
+
+
+def relation_holds(relation: Relation, values: Mapping[str, Any]) -> bool:
+    """Whether ``relation`` holds for the symbol ``values``, as the check of :func:`relation_cpp` decides it."""
+    named = {name: values[name] for name in relation_names(relation)}
+    lhs, rhs = (symbolic.evaluate(side, named) for side in (relation.lhs, relation.rhs))
+    if relation.kind is RelationKind.DIVIDES:
+        return bool(rhs == 0 if lhs == 0 else rhs % lhs == 0)
+    return bool(COMPARISONS[RELATION_OPERATORS[relation.kind]](lhs, rhs))
+
+
+def broken_assumption(program: str, relation: Relation, values: Mapping[str, Any]) -> ValueError:
+    """The error of a call of ``program`` whose symbol ``values`` break ``relation``."""
+    named = ", ".join(f"{name}={value}" for name, value in values.items() if name in relation_names(relation))
+    return ValueError(
+        f'"{program}" was optimized assuming {relation_text(relation)} (a premise, a bound its accesses imply, or an '
+        f"assumption of an optimization), which does not hold for {named}"
+    )
 
 
 def relation_text(relation: Relation) -> str:
