@@ -210,7 +210,8 @@ class WarpTiling(xf.SingleStateTransformation):
                         edge = nstate.add_edge(
                             out_edge.src, out_edge.src_conn, newnode, None, copy.deepcopy(out_edge.data)
                         )
-                        for e in nstate.memlet_path(edge):
+                        # The whole tree: several tasklets may fold into this element through one exit connector
+                        for e in nstate.memlet_tree(edge):
                             e.data.data = name
                             e.data.subset = subsets.Range([(0, 0, 1)])
 

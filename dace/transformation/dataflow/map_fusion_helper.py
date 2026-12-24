@@ -10,8 +10,9 @@ import sympy
 from ordered_set import OrderedSet
 
 import dace
-from dace import subsets, symbolic
+from dace import dtypes, subsets, symbolic
 from dace.cpf_lowering import LoopClass
+from dace.frontend.operations import detect_reduction_type
 from dace.sdfg import graph, propagation, validation
 from dace.sdfg import nodes as nodes
 from dace.sdfg import utils as sdutils
@@ -932,6 +933,17 @@ def scope_accesses(
     return reads, writes
 
 
+def reductions_commute(first: dace.Memlet, second: dace.Memlet) -> bool:
+    """Whether both Memlets reduce with the same built-in operator, so that either may run first."""
+    if first.wcr is None or second.wcr is None:
+        return False
+    kind = detect_reduction_type(first.wcr)
+    return kind is detect_reduction_type(second.wcr) and kind not in (
+        dtypes.ReductionType.Custom,
+        dtypes.ReductionType.Exchange,
+    )
+
+
 def conflicting_accesses(
     state: dace.SDFGState,
     first: tuple[nodes.MapEntry, nodes.MapExit],
@@ -939,7 +951,7 @@ def conflicting_accesses(
 ) -> bool:
     """Whether a write of one of two unordered Maps may meet an access of the other: fused into one scope, the two
     bodies run in no fixed order, so ``x -> first -> y`` beside an in-place ``x -> second -> x'`` may read the new
-    value. Two reductions of one container commute and do not conflict."""
+    value. Two reductions of one container by one operator commute and do not conflict."""
     first_reads, first_writes = scope_accesses(state, *first)
     second_reads, second_writes = scope_accesses(state, *second)
     facts = None
@@ -952,7 +964,7 @@ def conflicting_accesses(
                     continue
                 if written is None or other is None:
                     return True
-                if written.wcr is not None and other.wcr is not None:
+                if reductions_commute(written, other):
                     continue
                 facts = state.sdfg.facts() if facts is None else facts
                 if subsets.intersects(written.subset, other.subset, facts) is not symbolic.Truth.FALSE:
@@ -960,10 +972,20 @@ def conflicting_accesses(
     return False
 
 
-def relays_ordering(state: dace.SDFGState, node: nodes.Node, second_map_entry: nodes.MapEntry) -> bool:
-    """Whether ``node`` is an access that only the second Map reads and nothing but ordering edges write."""
+def is_order_token(node: nodes.Node) -> bool:
+    """Whether ``node`` is an empty tasklet that only carries ordering edges."""
     return (
-        isinstance(node, nodes.AccessNode)
+        isinstance(node, nodes.Tasklet)
+        and not node.in_connectors
+        and not node.out_connectors
+        and not node.code.as_string.strip()
+    )
+
+
+def relays_ordering(state: dace.SDFGState, node: nodes.Node, second_map_entry: nodes.MapEntry) -> bool:
+    """Whether only the second Map follows ``node``, an access or order token that nothing but ordering edges enter."""
+    return (
+        (isinstance(node, nodes.AccessNode) or is_order_token(node))
         and state.out_degree(node) > 0
         and all(e.dst is second_map_entry for e in state.out_edges(node))
         and all(e.data.is_empty() for e in state.in_edges(node))
@@ -1026,8 +1048,8 @@ def find_happens_before_connection(
         if edge.src is first_map_exit and relays_ordering(state, edge.dst, second_map_entry):
             ordering_edges.append(edge)  # ``exit -> a -> entry``: the read of ``a`` only waits for the first Map
             continue
-        if edge.dst is not second_map_entry:
-            continue
+        if edge.dst is not second_map_entry or is_order_token(edge.src):
+            continue  # a token still orders what else enters it; whether it relays the first Map is decided above
         if edge.src is not first_map_exit and edge.src not in own_outputs:
             # Something else orders the second Map as well. Dropping the edge would
             #  silently drop that dependency, so refuse.
@@ -1062,17 +1084,22 @@ def _is_reachable_ignoring(
     return False
 
 
+#: A body node, the subset one iteration accesses through it, and the Memlet of the access.
+BoundaryAccess = tuple[nodes.Node, subsets.Subset, dace.Memlet]
+
+
 def _scope_boundary_accesses(
     state: dace.SDFGState,
     map_entry: nodes.MapEntry,
     param_repl: dict[str, str] | None,
-) -> tuple[dict[str, list[tuple[nodes.Node, subsets.Subset]]], dict[str, list[tuple[nodes.Node, subsets.Subset]]]]:
+) -> tuple[dict[str, list[BoundaryAccess]], dict[str, list[BoundaryAccess]]]:
     """Per-iteration reads and writes of a Map scope, keyed by data name.
 
     The subsets are taken from the edges immediately *inside* the scope nodes, so they
     describe what a single iteration touches (for a nested Map the propagated subset
     covers all of its iterations, which is the conservative and correct thing here).
-    The node returned alongside a subset is the one an ordering edge has to attach to.
+    The node returned alongside a subset is the one an ordering edge has to attach to, the
+    Memlet the one the access goes through.
 
     :param state: The state in which the Map is.
     :param map_entry: The entry node of the Map.
@@ -1081,8 +1108,8 @@ def _scope_boundary_accesses(
     map_exit: nodes.MapExit | None = safe_exit_node(state, map_entry)
     if map_exit is None:
         return None, None
-    reads: dict[str, list[tuple[nodes.Node, subsets.Subset]]] = {}
-    writes: dict[str, list[tuple[nodes.Node, subsets.Subset]]] = {}
+    reads: dict[str, list[BoundaryAccess]] = {}
+    writes: dict[str, list[BoundaryAccess]] = {}
 
     read_side = (state.out_edges(map_entry), lambda e: e.dst, reads)
     write_side = (state.in_edges(map_exit), lambda e: e.src, writes)
@@ -1096,7 +1123,7 @@ def _scope_boundary_accesses(
             subset = copy.deepcopy(subset)
             if param_repl:
                 symbolic.safe_replace(param_repl, subset.replace)
-            target.setdefault(data, []).append((node_of(edge), subset))
+            target.setdefault(data, []).append((node_of(edge), subset, edge.data))
     return reads, writes
 
 
@@ -1308,8 +1335,10 @@ def analyze_happens_before_fusion(
     hazards = [(first_writes, second_writes), (first_writes, second_reads), (first_reads, second_writes)]
     for first_side, second_side in hazards:
         for data, first_accesses in first_side.items():
-            for first_node, first_subset in first_accesses:
-                for second_node, second_subset in second_side.get(data, []):
+            for first_node, first_subset, first_memlet in first_accesses:
+                for second_node, second_subset, second_memlet in second_side.get(data, []):
+                    if first_side is first_writes and reductions_commute(first_memlet, second_memlet):
+                        continue
                     if not _is_iteration_private(first_subset, second_subset, params):
                         return None
                     # A copy from another buffer into the exit runs at the exit: an edge from that buffer orders the
