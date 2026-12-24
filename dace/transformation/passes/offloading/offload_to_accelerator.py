@@ -35,7 +35,6 @@ from dace.sdfg.state import (
     is_read,
     is_written,
 )
-from dace.symbolic import as_expr
 from dace.symbolic_facts import is_small_extent
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, MapFission, TrivialMapElimination
@@ -44,7 +43,7 @@ from dace.transformation.interstate.map_loop_interchange import isolate_map
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes import FuseMaps
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.analysis.analysis import has_wcr_in_edge
+from dace.transformation.passes.analysis.analysis import has_wcr_in_edge, writes_whole_array
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.canonicalize.guards import hoist_map_invariant_guards, move_guards_into_maps
 from dace.transformation.passes.canonicalize.require_structured_control_flow import require_structured_control_flow
@@ -430,28 +429,17 @@ class OffloadToAccelerator(ppl.Pass):
     def written_in_full(self, sdfg: SDFG, name: str) -> bool:
         """Whether one write provably covers every element of ``name``.
 
-        A covering subset is not enough: an indirect write may carry the whole array as its subset, so the volume
-        must also agree with the descriptor. Decline when unsure; partial writes are not combined.
+        A covering subset is not enough: an indirect write may carry the whole array as its subset
+        (:func:`~.analysis.writes_whole_array`). Decline when unsure; partial writes are not combined.
         """
         desc = sdfg.arrays[name]
-        whole = subsets.Range.from_array(desc)
-        for state in sdfg.states():
-            # A write on only some paths leaves the others to copy out what the allocation held
-            if not runs_on_every_path(state):
-                continue
-            for node in state.data_nodes():
-                if node.data != name:
-                    continue
-                for edge in state.in_edges(node):
-                    memlet = edge.data
-                    if memlet.dynamic or memlet.wcr is not None:
-                        continue
-                    written = memlet.get_dst_subset(edge, state)
-                    if written is None or not written.covers(whole, sdfg.facts()):
-                        continue
-                    if symbolic.equal(as_expr(memlet.volume), as_expr(desc.total_size), is_length=False):
-                        return True
-        return False
+        # A write on only some paths leaves the others to copy out what the allocation held
+        return any(
+            node.data == name and any(writes_whole_array(state, edge, desc) for edge in state.in_edges(node))
+            for state in sdfg.states()
+            if runs_on_every_path(state)
+            for node in state.data_nodes()
+        )
 
     def kernel_local_len1_arrays(self, sdfg: SDFG) -> OrderedSet[str]:
         """Length-1 transients written inside a trivial sequential map that a kernel encloses.
