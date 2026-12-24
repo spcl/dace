@@ -73,6 +73,16 @@ def rows_of_updates(ip: dace.int64[N, 64], src: dace.float64[N, 64], bins: dace.
 
 
 @dace.program
+def forces_on_atoms(ip: dace.int64[N, 16], src: dace.float64[N, 16], force: dace.float64[M, 3]):
+    for i in dace.map[0:N]:
+        for j in range(16):
+            atom = ip[i, j]
+            force[atom, 0] += src[i, j]
+            force[atom, 1] += 2 * src[i, j]
+            force[atom, 2] += 3 * src[i, j]
+
+
+@dace.program
 def csr_transpose_sum(ptr: dace.int64[N + 1], ip: dace.int64[K], src: dace.float64[K], bins: dace.float64[M]):
     for i in dace.map[0:N]:
         for j in range(ptr[i], ptr[i + 1]):
@@ -363,6 +373,31 @@ def test_the_copy_takes_two_updates_per_element(rows: int, copied: bool):
     bins = np.full(rows, ABSORBING)
     sdfg(ip=ip, src=np.ones((1, 64)), bins=bins, N=1, M=rows)
     assert (bins[0] > ABSORBING) == copied, bins - ABSORBING
+
+
+# Reproducer: the pre-pass found the row of each of the three components again, a fifth of the whole run (gromacs_nbnxm, 8
+# threads: 2.92 ms, 2.61 ms with one)
+@pytest.mark.parametrize("rows, copied", [(8, True), (9, False)])
+def test_writes_to_one_row_find_it_once_and_all_count(rows: int, copied: bool):
+    """One iteration makes 48 updates, three to each atom: two per element of a copy of 8 atoms, fewer for 9."""
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        sdfg = lowered(forces_on_atoms, f"range_private_forces_{rows}")
+    stated = [
+        n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet) and n.label.endswith("_rows")
+    ]
+    assert len([n for n in stated if not n.label.endswith("_no_rows")]) == 1, stated
+
+    ip = np.maximum(np.arange(16) - (16 - rows), 0).astype(np.int64)[np.newaxis].copy()
+    force = np.full((rows, 3), ABSORBING)
+    sdfg(ip=ip, src=np.ones((1, 16)), force=force, N=1, M=rows)
+    assert (force[0, 0] > ABSORBING) == copied, force - ABSORBING
+
+    # Values: each component of each atom gets its own sum
+    ip, src = np.random.default_rng(7).integers(0, rows, (64, 16)), np.ones((64, 16))
+    force, expected = np.zeros((rows, 3)), np.zeros((rows, 3))
+    np.add.at(expected, ip, src[..., np.newaxis] * [1.0, 2.0, 3.0])
+    sdfg(ip=ip.astype(np.int64), src=src, force=force, N=64, M=rows)
+    np.testing.assert_array_equal(force, expected)
 
 
 @pytest.mark.parametrize("supported", [True, False], ids=["each_thread_chooses", "atomics"])

@@ -105,7 +105,7 @@ def find_map_seed(state: SDFGState, sdfg: SDFG, reduce: Reduce, out: nodes.Node)
         if len(body) != 1 or not isinstance(body[0], nodes.Tasklet) or state.in_degree(body[0]) != 1:
             continue
         tasklet = body[0]
-        (write,) = state.out_edges(tasklet)
+        (write,) = sdutil.data_out_edges(state, tasklet)
         if write.data.data != target.data or write.data.wcr is not None or write.dst is not init_exit:
             continue
         written = write.data.get_dst_subset(write, state)

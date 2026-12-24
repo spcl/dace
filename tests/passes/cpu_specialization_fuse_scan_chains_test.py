@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """FuseScanChains: a producer map feeding a Scan becomes one tiled scan tasklet with the producer inlined."""
 
 import numpy as np
@@ -116,6 +117,59 @@ def test_a_buffer_with_a_second_reader_is_left_alone():
     sdfg = chain_sdfg("fuse_two_readers", ScanOp.SUM, seeded=True, buffer_readers=2)
     assert FuseScanChains().apply_pass(sdfg, {}) is None
     assert "tmp" in sdfg.arrays
+
+
+def counter_sdfg(name: str) -> dace.SDFG:
+    """``b = exclusive_scan(2 * step if c[i] > 0 else step for i in 0:N)``: ``step`` is a scalar computed ahead of the
+    producer map, as the counter lift leaves the step of a conditional increment."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("c", [N], dace.float64)
+    sdfg.add_array("b", [N], dace.int64)
+    sdfg.add_array("tmp", [N], dace.int64, transient=True)
+    sdfg.add_scalar("step", dace.int64, transient=True)
+    sdfg.add_symbol("K", dace.int64)
+    state = sdfg.add_state("body")
+    first = state.add_tasklet("first", {}, {"out"}, "out = K + 1")
+    step = state.add_access("step")
+    state.add_edge(first, "out", step, None, dace.Memlet("step[0]"))
+    entry, exit_node = state.add_map("produce", {"i": "0:N"}, schedule=dtypes.ScheduleType.CPU_Multicore)
+    count = state.add_tasklet("count", {"x", "s"}, {"z"}, "z = (2 * s) if (x > 0.0) else s")
+    state.add_memlet_path(state.add_read("c"), entry, count, dst_conn="x", memlet=dace.Memlet("c[i]"))
+    state.add_memlet_path(step, entry, count, dst_conn="s", memlet=dace.Memlet("step[0]"))
+    tmp = state.add_access("tmp")
+    state.add_memlet_path(count, exit_node, tmp, src_conn="z", memlet=dace.Memlet("tmp[i]"))
+    scan = Scan("scan", op=ScanOp.SUM, exclusive=True, identity=0)
+    state.add_node(scan)
+    state.add_edge(tmp, None, scan, INPUT_CONNECTOR_NAME, dace.Memlet("tmp[0:N]"))
+    state.add_edge(scan, OUTPUT_CONNECTOR_NAME, state.add_write("b"), None, dace.Memlet("b[0:N]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: tsvc_2_s123, its counter's increments written to an array and read back, 1.35x slower than 1.1.10
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_producer_reading_a_scalar_fuses(nested: bool):
+    sdfg = counter_sdfg(f"fuse_scalar_step_{nested}")
+    if nested:  # the scalar is no symbol of the enclosing SDFG
+        outer = dace.SDFG("fuse_scalar_step_outer")
+        outer.add_array("c", [N], dace.float64)
+        outer.add_array("b", [N], dace.int64)
+        outer.add_symbol("K", dace.int64)
+        state = outer.add_state("call")
+        node = state.add_nested_sdfg(sdfg, {"c"}, {"b"}, symbol_mapping={"N": "N", "K": "K"})
+        state.add_edge(state.add_read("c"), None, node, "c", dace.Memlet("c[0:N]"))
+        state.add_edge(node, "b", state.add_write("b"), None, dace.Memlet("b[0:N]"))
+        sdfg = outer
+
+    assert FuseScanChains().apply_pass(sdfg, {}) == 1
+
+    sdfg.validate()
+    assert "step" not in sdfg.symbols
+    assert all(name != "tmp" for nest, name, desc in sdfg.arrays_recursive())
+    c, b = np.random.default_rng(3).uniform(-1.0, 1.0, 300_000), np.zeros(300_000, np.int64)
+    sdfg(c=c, b=b, N=len(c), K=2)
+    increments = np.where(c > 0.0, 6, 3)
+    np.testing.assert_array_equal(b, np.cumsum(increments) - increments)
 
 
 def position_sdfg(name: str) -> dace.SDFG:

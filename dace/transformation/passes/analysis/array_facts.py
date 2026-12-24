@@ -48,6 +48,7 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.sdfg.tasklet_utils import tasklet_assignment
+from dace.sdfg.utils import data_in_edges
 from dace.symbolic import DistinctGroup, FactKind, as_expr
 from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
@@ -343,7 +344,7 @@ def reduced_summand(state: SDFGState, edge: Any) -> Any | None:
         desc = state.sdfg.arrays[node.data]
         if not desc.transient or desc.total_size != 1 or len(write_edges(state.sdfg, node.data)) != 1:
             return None
-        node, inner = producer(state, state.in_edges(node)[0])
+        node, inner = producer(state, data_in_edges(state, node)[0])
     if inner is None or state.entry_node(node) is not state.entry_node(edge.src):
         return None
     if isinstance(node, nodes.NestedSDFG):

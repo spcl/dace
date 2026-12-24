@@ -11,6 +11,7 @@ import pytest
 import dace
 import dace.libraries.fft as fftlib
 from dace import PremiseKind as P
+from dace.libraries.fft.hermitian import mark_hermitian_inputs
 from dace.libraries.fft.nodes import FFT, IFFT
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -209,6 +210,87 @@ def test_the_guarded_fallback_runs_data_the_check_rejects(violation: str):
     np.testing.assert_allclose(got, reference(**data), atol=1e-11)
 
 
+def inverse_of(name: str, size) -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.AccessNode, IFFT]:
+    """An SDFG whose first state is for the writes of the transient ``grid``, which an inverse FFT then reads."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_transient("grid", [size], dace.complex128)
+    sdfg.add_array("out", [size], dace.complex128)
+    writes = sdfg.add_state("writes", is_start_block=True)
+    state = sdfg.add_state_after(writes, "transform")
+    node = IFFT("ifft")
+    whole = dace.Memlet(f"grid[0:{size}]"), dace.Memlet(f"out[0:{size}]")
+    state.add_edge(state.add_read("grid"), None, node, "_inp", whole[0])
+    state.add_edge(node, "_out", state.add_write("out"), None, whole[1])
+    return sdfg, writes, writes.add_access("grid"), node
+
+
+# Reproducer: qe_vexx_k failed in code generation, "'NoneType' object has no attribute 'ndrange'"
+def test_an_edge_that_only_orders_the_tasklet_is_not_its_write():
+    sdfg, state, grid, node = inverse_of("ordered_fill", 6)
+    entry, exit_node = state.add_map("fill", {"k": "0:6"})
+    tasklet = state.add_tasklet("one", {}, {"o"}, "o = 1.0")
+    state.add_edge(entry, None, tasklet, None, dace.Memlet())
+    state.add_edge(tasklet, None, exit_node, None, dace.Memlet())
+    state.add_memlet_path(tasklet, exit_node, grid, src_conn="o", memlet=dace.Memlet("grid[k]"))
+
+    assert mark_hermitian_inputs(sdfg) == 1 and node.input_hermitian
+
+
+@pytest.mark.parametrize("position, symmetric", [("k", True), ("1", False)])
+def test_the_write_of_the_grid_decides_and_not_another_output(position: str, symmetric: bool):
+    """Zeros with a one at point 1 alone are not conjugate-symmetric, whatever else the tasklet fills."""
+    sdfg, state, grid, node = inverse_of(f"two_outputs_{int(symmetric)}", 6)
+    sdfg.add_transient("other", [6], dace.float64)
+    zero = state.add_mapped_tasklet(
+        "zero", {"k": "0:6"}, {}, "o = 0.0", {"o": dace.Memlet("grid[k]")}, external_edges=True
+    )[2]
+    entry, exit_node = state.add_map("fill", {"k": "0:6"})
+    tasklet = state.add_tasklet("ones", {}, {"a", "b"}, "a = 1.0\nb = 1.0")
+    state.add_edge(state.out_edges(zero)[0].dst, None, entry, None, dace.Memlet())
+    state.add_edge(entry, None, tasklet, None, dace.Memlet())
+    state.add_memlet_path(tasklet, exit_node, state.add_access("other"), src_conn="a", memlet=dace.Memlet("other[k]"))
+    state.add_memlet_path(tasklet, exit_node, grid, src_conn="b", memlet=dace.Memlet(f"grid[{position}]"))
+
+    assert (mark_hermitian_inputs(sdfg) == 1) == symmetric
+    assert node.input_hermitian == symmetric
+
+
+@pytest.mark.parametrize("position, symmetric", [("k", True), ("NPW - 1 - k", False)])
+def test_a_conjugate_stored_at_other_points_is_no_mirror(position: str, symmetric: bool):
+    """``grid[minus[k]] = t[k]`` mirrors ``grid[plus[k]] = v[k]`` only where ``t[k]`` is ``conj(v[k])``."""
+    sdfg, state, grid, node = inverse_of(f"mirror_{int(symmetric)}", NR)
+    sdfg.add_array("v", [NPW], dace.complex128)
+    sdfg.add_transient("t", [NPW], dace.complex128)
+    for index in ("plus", "minus"):
+        sdfg.add_array(index, [NPW], dace.int32)
+    sdfg.add_premise("v", P.HERMITIAN(plus="plus", minus="minus", grid=("NR",)))
+    params = {"k": "0:NPW"}
+    fill = state.add_mapped_tasklet(
+        "zero", {"k": "0:NR"}, {}, "o = 0.0", {"o": dace.Memlet("grid[k]")}, external_edges=True
+    )[2]
+    conj = state.add_mapped_tasklet(
+        "conj",
+        params,
+        {"x": dace.Memlet("v[k]")},
+        "o = conj(x)",
+        {"o": dace.Memlet(f"t[{position}]")},
+        external_edges=True,
+    )[2]
+    zeroed, t = state.out_edges(fill)[0].dst, state.out_edges(conj)[0].dst
+    for index, value, source in (("plus", "v", state.add_read("v")), ("minus", "t", t)):
+        entry, exit_node = state.add_map(index, params)
+        tasklet = state.add_tasklet(index, {"p", "x"}, {"o"}, "o[p] = x")
+        state.add_edge(zeroed, None, entry, None, dace.Memlet())
+        state.add_memlet_path(state.add_read(index), entry, tasklet, dst_conn="p", memlet=dace.Memlet(f"{index}[k]"))
+        state.add_memlet_path(source, entry, tasklet, dst_conn="x", memlet=dace.Memlet(f"{value}[k]"))
+        state.add_memlet_path(
+            tasklet, exit_node, grid, src_conn="o", memlet=dace.Memlet("grid[0:NR]", volume=1, dynamic=True)
+        )
+
+    assert (mark_hermitian_inputs(sdfg) == 1) == symmetric
+    assert node.input_hermitian == symmetric
+
+
 if __name__ == "__main__":
     test_hermitian_fact_validates_and_round_trips()
     test_a_declared_premise_runs_every_transform_real()
@@ -221,3 +303,8 @@ if __name__ == "__main__":
     test_the_entry_check_counts_violations_after_canonicalize(True)
     test_the_guarded_fallback_runs_data_the_check_rejects("imaginary_at_g0")
     test_the_guarded_fallback_runs_data_the_check_rejects("point_hit_twice")
+    test_an_edge_that_only_orders_the_tasklet_is_not_its_write()
+    for at, expected in [("k", True), ("1", False)]:
+        test_the_write_of_the_grid_decides_and_not_another_output(at, expected)
+    for at, expected in [("k", True), ("NPW - 1 - k", False)]:
+        test_a_conjugate_stored_at_other_points_is_no_mirror(at, expected)

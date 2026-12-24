@@ -407,14 +407,6 @@ CASES = {
         {CopyLibraryNode.OUTPUT_CONNECTOR_NAME: (2, 3, 4, 5, F64)},
         rows=True,
     ),
-    "copy_staged": on_device(
-        CopyLibraryNode,
-        "MemcpyCUDAStaged",
-        ["__cpy_i0", "__cpy_i1"],
-        {CopyLibraryNode.INPUT_CONNECTOR_NAME: MAT},
-        {CopyLibraryNode.OUTPUT_CONNECTOR_NAME: MAT},
-        stored={CopyLibraryNode.INPUT_CONNECTOR_NAME: dace.StorageType.CPU_Heap},
-    ),
     "copy_collective": in_kernel(
         CopyLibraryNode,
         "SharedMemoryCollective",

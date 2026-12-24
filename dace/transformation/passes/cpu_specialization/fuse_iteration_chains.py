@@ -16,6 +16,11 @@ Under a loop only scalars written this way become private: a previous trip may l
 Maps whose bodies each run a long loop of their own (vadv's forward and backward column sweeps) form a chain in one
 state too, and fuse over every dimension they share: vertical map fusion refuses the column buffer between them, whose
 size is a symbol, and no such map vectorizes over its own dimensions, so none is worth keeping inside.
+
+So do maps of one state over the same ranges of which one reads what another writes under a condition (``if a[i] > 0:
+c[i] = ...`` ahead of ``a[i] = b[i] + c[i]``): vertical map fusion refuses them in the canonical form, where the guard
+would spread over the reader's statements, and apart they take the arrays they share through memory twice. An element
+the condition skips keeps its value in the array, which the same iteration then reads as the second map did.
 """
 
 from typing import Any
@@ -41,6 +46,7 @@ from dace.sdfg.utils import data_out_edges
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
+from dace.transformation.dataflow.map_fusion_vertical import writes_conditionally
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import nested_loop_work
@@ -367,6 +373,25 @@ def runs_loops(work: list[tuple[SDFGState, Item]]) -> bool:
     )
 
 
+def passes_conditional_writes(work: list[tuple[SDFGState, Item]]) -> bool:
+    """Whether ``work`` is maps over the same ranges, and one of them reads what another one writes conditionally."""
+    if not all(isinstance(item, nodes.MapEntry) for state, item in work):
+        return False
+    if any(item_dims(*pair) != item_dims(*work[0]) for pair in work):
+        return False
+    written = [
+        {e.data.data for e in state.in_edges(state.exit_node(item)) if writes_conditionally(state, e)}
+        for state, item in work
+    ]
+    return any(
+        edge.data.data in names
+        for reader, (state, item) in enumerate(work)
+        for edge in state.in_edges(item)
+        for writer, names in enumerate(written)
+        if writer != reader
+    )
+
+
 #: What :func:`fusable_chain` found: each range fused over with its element marks, and the containers made private.
 Fusion = tuple[list[tuple[Dim, dict[str, tuple]]], OrderedSet[str]]
 
@@ -374,10 +399,12 @@ Fusion = tuple[list[tuple[Dim, dict[str, tuple]]], OrderedSet[str]]
 def fusable_chain(sdfg: SDFG, region: ControlFlowRegion, chain: list[ControlFlowBlock]) -> Fusion | None:
     """The ranges ``chain`` fuses over, when every check of the module docstring holds and some private transient
     flows from one item to another, which is what the fusion keeps per iteration: the first range that passes, or
-    every one when the bodies run loops of their own."""
+    every one when the bodies run loops of their own. Maps that pass conditional writes on need no such transient, but
+    every one of their ranges has to pass."""
     work = [pair for block in chain for pair in block_items(block)]
     loops = runs_loops(work)
-    if (len(work) if loops else sum(1 for block in chain if block_items(block))) < 2:
+    conditional = passes_conditional_writes(work)
+    if (len(work) if loops or conditional else sum(1 for block in chain if block_items(block))) < 2:
         return None
     candidates: list[Dim] | None = None
     for state, item in work:
@@ -394,7 +421,9 @@ def fusable_chain(sdfg: SDFG, region: ControlFlowRegion, chain: list[ControlFlow
             continue
         private = private_containers(sdfg, region, chain, marks)
         read = OrderedSet(data for data, element, is_write in accesses if not is_write)
-        if not any(mark is not CONSTANT for data, mark in marks.items() if data in private and data in read):
+        if not conditional and not any(
+            mark is not CONSTANT for data, mark in marks.items() if data in private and data in read
+        ):
             continue
         # A scalar every iteration loads for itself reads the same in each
         written = OrderedSet(data for data, mark in marks.items() if mark is not CONSTANT)
@@ -410,8 +439,10 @@ def fusable_chain(sdfg: SDFG, region: ControlFlowRegion, chain: list[ControlFlow
         if assigned and not assigned.isdisjoint(names_outside(sdfg, chain)):
             return None
         axes.append((rng, marks))
-        if not loops:
+        if not (loops or conditional):
             break
+    if conditional and len(axes) != len(candidates or []):
+        return None
     return (axes, private_containers(sdfg, region, chain, axes[0][1])) if axes else None
 
 

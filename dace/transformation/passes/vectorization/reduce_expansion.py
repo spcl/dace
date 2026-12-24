@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``"vectorized"`` implementation for the standard ``Reduce`` library node.
 
 Schedule-aware dispatcher: Sequential/Default -> vectorized sequential fold;
@@ -74,8 +75,8 @@ _VEC_W = 8
 def _build_vectorized_full_reduction(node: Reduce, state: SDFGState, sdfg: SDFG, opname: str) -> SDFG:
     # Vectorized 1-D full-reduction nested SDFG, ``NotImplementedError`` if out of scope.
     node.validate(sdfg, state)
-    inedge = state.in_edges(node)[0]
-    outedge = state.out_edges(node)[0]
+    inedge = node.input_edge(state)
+    outedge = node.output_edge(state)
     insubset = dcpy(inedge.data.subset)
     isqdim = as_range(insubset).squeeze()
     outsubset = dcpy(outedge.data.subset)

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """One OpenMP team for a whole sequential loop, asserted on the pragmas that reach the compiler.
 
 :class:`~dace.transformation.passes.cpu_specialization.hoist_parallel_region.HoistParallelRegion`
@@ -23,6 +24,7 @@ os.environ.setdefault("UCX_VFS_ENABLE", "n")
 import ctypes
 import ctypes.util
 import re
+import warnings
 
 import numpy as np
 import pytest
@@ -944,6 +946,74 @@ def test_a_private_scalar_statement_runs_on_every_thread_without_a_barrier():
     assert np.allclose(a, 64 * 3.0)
 
 
+def carried_element_sdfg(name: str, read: str, write: str, relayed: bool = False) -> dace.SDFG:
+    """``for it in 0:N-1 { s = a[read]; map i: b[i] = b[i] + s; a[write] = b[N-1] }`` -- tsvc ``s257``'s shape: one
+    element carried from trip to trip, read by every iteration of the map, with ``relayed`` through a node of ``s`` in
+    the map."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("a", [N], dace.float64)
+    sdfg.add_array("b", [N], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    outer = loop_region(sdfg, "outer", "N - 1")
+    head = outer.add_state("head", is_start_block=True)
+    load = head.add_tasklet("load", {"x"}, {"y"}, "y = x")
+    head.add_edge(head.add_read("a"), None, load, "x", dace.Memlet(f"a[{read}]"))
+    head.add_edge(load, "y", head.add_write("s"), None, dace.Memlet("s[0]"))
+    body = sweep_state(outer, "body", "b[i]", "out = in0 + in1", {"i": "0:N"}, ["b[i]", "s[0]"])
+    if relayed:
+        (load_edge,) = [e for e in body.edges() if e.data.data == "s" and isinstance(e.src, nd.MapEntry)]
+        inner = body.add_access("s")
+        body.add_edge(load_edge.src, load_edge.src_conn, inner, None, dace.Memlet("s[0]"))
+        body.add_edge(inner, None, load_edge.dst, load_edge.dst_conn, dace.Memlet("s[0]"))
+        body.remove_edge(load_edge)
+    tail = outer.add_state("tail")
+    store = tail.add_tasklet("store", {"x"}, {"y"}, "y = x")
+    tail.add_edge(tail.add_read("b"), None, store, "x", dace.Memlet("b[N - 1]"))
+    tail.add_edge(store, "y", tail.add_write("a"), None, dace.Memlet(f"a[{write}]"))
+    chain(outer, head, body, tail)
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: tsvc_2_s257, one more barrier per trip than 1.1.10 for a read every thread can make itself (1.2x slower)
+@pytest.mark.parametrize(
+    "read, write, relayed, own_read",
+    [
+        ("it", "it + 1", False, True),
+        ("it", "it + 1", True, True),
+        ("it", "it", False, False),
+        ("it + 1", "it", False, False),
+        ("0", "it + 1", False, False),
+    ],
+    ids=[
+        "written by the trip before",
+        "written by the trip before, read through a node in the map",
+        "written later in the trip",
+        "written by a later trip",
+        "no fixed distance",
+    ],
+)
+def test_every_thread_reads_an_element_no_write_can_reach_any_more(
+    read: str, write: str, relayed: bool, own_read: bool
+):
+    sdfg = carried_element_sdfg(f"carried_element_{len(read)}_{len(write)}_{relayed}", read, write, relayed)
+
+    assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
+
+    maps = [node.map.label for node, parent in sdfg.all_nodes_recursive() if isinstance(node, nd.MapEntry)]
+    singles = {label for label in maps if "_single" in label}
+    assert singles == ({"store_single"} if own_read else {"load_single", "store_single"})
+    a, b = np.random.default_rng(5).random((2, 65))
+    ref_a, ref_b = a.copy(), b.copy()
+    for it in range(64):
+        ref_b += ref_a[eval(read)]
+        ref_a[eval(write)] = ref_b[-1]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        matches_at_every_team_size(sdfg, {"a": ref_a, "b": ref_b}, a=a, b=b, N=65)
+
+
 def test_a_one_element_reduction_in_the_team_reduces_into_the_shared_section():
     """``acc[0] += x[i]`` in the team is an ``omp for`` reducing into the caller's ``acc[0:1]``: a local scalar held
     for it would be declared inside the region, private to each thread, and GCC rejects reducing into it (pagerank's
@@ -1443,9 +1513,8 @@ def test_strip_mine_refuses_a_scalar_statement_reading_what_another_tile_writes(
     assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
     a = np.random.default_rng(9).random((37, 37))
     ref = sweep_reference(a, lambda prev, cur: prev + prev[0])
-    # Intentional notice: the tiled nest trips the conservative check; the oracle proves defined.
-    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "s" in state "nested_sdfg_parent"'):
-        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
+    # Every thread reads ``s`` itself: the read stays in the nest, whose check then finds it defined
+    matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def test_strip_mine_narrows_a_whole_fill_to_what_is_read():

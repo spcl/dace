@@ -24,12 +24,15 @@ nothing in the region reads it. The test is inside the loop body, as all threads
 import copy
 import itertools
 import math
+from dataclasses import dataclass
+from typing import Any
 
 from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
 from dace.frontend import operations
 from dace.libraries.tileops.nodes.tile_scatter import TileScatter
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.construction_utils import copy_state_contents
 from dace.sdfg.state import SDFGState
@@ -113,10 +116,39 @@ def reads_in_scope(state: SDFGState, entry: nodes.MapEntry, name: str) -> bool:
     return any(node.data == name for node in scope.data_nodes())
 
 
-def bound_writes(state: SDFGState, sink: nodes.AccessNode, bounds: tuple[str, str, str]) -> None:
+@dataclass
+class RowsWrite:
+    """A tasklet that states the rows ``first`` to ``last`` for every write to them in its scope, which update
+    ``elements`` together."""
+
+    tasklet: nodes.Tasklet
+    first: Any
+    last: Any
+    elements: Any
+
+    def restate(self) -> None:
+        values = zip(BOUND_WCRS, (self.first, self.last, self.elements), strict=True)
+        # Python, so the symbols the rows read count as used (a C++ tasklet hides them from pruning)
+        self.tasklet.code = CodeBlock("\n".join(f"__{bound} = {symbolic.symstr(value)}" for bound, value in values))
+
+
+def bound_sinks(state: SDFGState, sinks: list[nodes.AccessNode], bounds: tuple[str, str, str]) -> None:
+    """:func:`bound_writes` for each of ``sinks``, the access nodes of one target in ``state``."""
+    stated: dict[tuple[nodes.EntryNode | None, str, str], RowsWrite] = {}
+    for sink in sinks:
+        bound_writes(state, sink, bounds, stated)
+
+
+def bound_writes(
+    state: SDFGState,
+    sink: nodes.AccessNode,
+    bounds: tuple[str, str, str],
+    stated: dict[tuple[nodes.EntryNode | None, str, str], RowsWrite],
+) -> None:
     """Replace ``sink``, an access node of a target, and the writes into it by writes of the first row, the last row and
     the number of elements each would write into the scalars ``bounds`` of the state's SDFG. What ``sink`` was ordered
-    against by empty memlets is ordered against the write of the first row."""
+    against by empty memlets is ordered against the write of the first row. A write to rows that ``stated`` holds for its
+    scope only adds its elements there: the bounds of the x, y and z components of one atom are found once."""
     roots = [edge for edge in state.in_edges(sink) if not edge.data.is_empty()]
     leaves = [leaf for root in roots for leaf in state.memlet_tree(root).leaves()]
     bound_nodes = [state.add_access(name) for name in bounds]
@@ -129,11 +161,16 @@ def bound_writes(state: SDFGState, sink: nodes.AccessNode, bounds: tuple[str, st
         else:
             subset = leaf.data.get_dst_subset(leaf, state)
             first, last, unused_step = subset[0]
-            values = {"__lo": first, "__hi": last, "__count": subset.num_elements()}
-            # Python, so the symbols the rows read count as used (a C++ tasklet hides them from pruning)
-            code = "\n".join(f"{conn} = {symbolic.symstr(value)}" for conn, value in values.items())
-            source, conns = state.add_tasklet(f"{bounds[0]}_rows", {}, set(values), code), tuple(values)
             scope = state.entry_node(leaf.src)
+            key = (scope, symbolic.symstr(first), symbolic.symstr(last))
+            if key in stated:
+                stated[key].elements += subset.num_elements()
+                stated[key].restate()
+                continue
+            conns = tuple(f"__{bound}" for bound in BOUND_WCRS)
+            source = state.add_tasklet(f"{bounds[0]}_rows", {}, set(conns), "")
+            stated[key] = RowsWrite(source, first, last, subset.num_elements())
+            stated[key].restate()
             if scope is not None:
                 state.add_nedge(scope, source, Memlet())
         for conn, dst, wcr in zip(conns, bound_nodes, BOUND_WCRS.values(), strict=True):
@@ -143,11 +180,18 @@ def bound_writes(state: SDFGState, sink: nodes.AccessNode, bounds: tuple[str, st
                 for path_edge in state.memlet_path(edge):
                     path_edge.data.wcr_nonatomic = True
     parents = scope_parents(state)
-    for edge in state.in_edges(sink):
-        if edge.data.is_empty():
-            state.add_nedge(edge.src, bound_nodes[0], Memlet())
-    for edge in state.out_edges(sink):
-        state.add_nedge(bound_nodes[0], edge.dst, Memlet())
+    before = OrderedSet(edge.src for edge in state.in_edges(sink) if edge.data.is_empty())
+    after = OrderedSet(edge.dst for edge in state.out_edges(sink))
+    if state.in_degree(bound_nodes[0]) > 0:
+        for node in before:
+            state.add_nedge(node, bound_nodes[0], Memlet())
+        for node in after:
+            state.add_nedge(bound_nodes[0], node, Memlet())
+    else:
+        state.remove_nodes_from(bound_nodes)
+        for src, dst in itertools.product(before, after):
+            if not state.edges_between(src, dst):
+                state.add_nedge(src, dst, Memlet())
     for leaf in leaves:
         state.remove_memlet_path(leaf)
     if sink in state.nodes():
@@ -185,8 +229,7 @@ def bound_nested(node: nodes.NestedSDFG, conn: str) -> tuple[str, str, str]:
     inner = node.sdfg
     lo, hi, updates = (inner.add_scalar(f"{conn}_{b}", ROW_TYPE, find_new_name=True)[0] for b in BOUND_WCRS)
     for state in inner.states():
-        for sink in [n for n in state.data_nodes() if n.data == conn]:
-            bound_writes(state, sink, (lo, hi, updates))
+        bound_sinks(state, [n for n in state.data_nodes() if n.data == conn], (lo, hi, updates))
     prune_sdfg(inner)
     if conn in inner.arrays and conn not in used_data(inner):
         inner.remove_data(conn, validate=False)
@@ -388,8 +431,7 @@ def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) ->
         if isinstance(node, nodes.NestedSDFG):
             tps.rename_nested(node, "_rows")
     for name, found in bounds.items():
-        for sink in list(dict.fromkeys(e.dst for e in pre.out_edges(pre_exit) if e.data.data == name)):
-            bound_writes(pre, sink, found)
+        bound_sinks(pre, list(dict.fromkeys(e.dst for e in pre.out_edges(pre_exit) if e.data.data == name)), found)
         # Start at an empty span: no row is written until a write says so
         first = (symbolic.symstr(sdfg.arrays[name].shape[0]), "-1", "0")
         start_at(pre, pre_entry, f"{name}_no_rows", dict(zip(found, first, strict=True)))

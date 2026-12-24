@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """This module contains classes that implement the reduce-map transformation."""
 
 from copy import deepcopy as dcpy
@@ -119,15 +120,15 @@ class ReduceExpansion(transformation.SingleStateTransformation):
         """
 
         # get out storage node, might be hidden behind view node
-        out_data = graph.out_edges(reduce_node)[0].data
+        out_data = reduce_node.output_edge(graph).data
         out_storage_node = reduce_node
         while not isinstance(out_storage_node, nodes.AccessNode):
-            out_storage_node = graph.out_edges(out_storage_node)[0].dst
+            out_storage_node = utils.data_out_edges(graph, out_storage_node)[0].dst
 
         if isinstance(sdfg.data(out_storage_node.data), View):
-            out_storage_node = graph.out_edges(out_storage_node)[0].dst
+            out_storage_node = utils.data_out_edges(graph, out_storage_node)[0].dst
             while not isinstance(out_storage_node, nodes.AccessNode):
-                out_storage_node = graph.out_edges(out_storage_node)[0].dst
+                out_storage_node = utils.data_out_edges(graph, out_storage_node)[0].dst
 
         # get other useful quantities from the original reduce node
         wcr = reduce_node.wcr
@@ -294,8 +295,8 @@ class ReduceExpansion(transformation.SingleStateTransformation):
         # taken from legacy expand_reduce.py
 
         node.validate(sdfg, state)
-        inedge: graph.MultiConnectorEdge = state.in_edges(node)[0]
-        outedge: graph.MultiConnectorEdge = state.out_edges(node)[0]
+        inedge: graph.MultiConnectorEdge = node.input_edge(state)
+        outedge: graph.MultiConnectorEdge = node.output_edge(state)
         input_dims = len(inedge.data.subset)
         output_dims = len(outedge.data.subset)
         input_data = sdfg.arrays[inedge.data.data]

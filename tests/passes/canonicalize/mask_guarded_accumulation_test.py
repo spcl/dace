@@ -115,6 +115,101 @@ def test_a_read_at_the_guards_loaded_index_in_another_extent_stays_guarded():
     assert MaskGuards().apply_pass(loaded_index_program(N), {}) is None
 
 
+def guarded_body(name: str, fill, assigned: dict[str, str] | None = None) -> dace.SDFG:
+    """``for k: if c[k] > 0.5: <fill>``, where ``fill`` adds the dataflow of the guarded state and ``assigned`` holds
+    the symbols set before the guard."""
+    sdfg = dace.SDFG(name)
+    for array in ("y", "c", "x"):
+        sdfg.add_array(array, [K], dace.float64)
+    sdfg.add_array("idx", [K], dace.int64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    sdfg.add_symbol("kk", dace.int64)
+    loop = LoopRegion("k_loop", "k < K", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    prep = loop.add_state("prep", is_start_block=True)
+    cond = ConditionalBlock("guard")
+    loop.add_node(cond)
+    loop.add_edge(prep, cond, dace.InterstateEdge(assignments=assigned))
+    branch = ControlFlowRegion("guard_body", sdfg=sdfg)
+    cond.add_branch(CodeBlock("c[k] > 0.5"), branch)
+    fill(branch.add_state("update", is_start_block=True))
+    sdfg.validate()
+    return sdfg
+
+
+def subtract_product(state: dace.SDFGState, coefficient: dace.Memlet, stored: str = "y[k]") -> None:
+    """``t = c[..]; <stored> -= t * x[k]`` with the copy into ``t`` spelled ``coefficient``."""
+    task = state.add_tasklet("update", {"prior", "coeff", "value"}, {"out"}, "out = prior - coeff * value")
+    staged = state.add_access("t")
+    state.add_edge(state.add_read("c"), None, staged, None, coefficient)
+    state.add_edge(staged, None, task, "coeff", dace.Memlet("t[0]"))
+    state.add_edge(state.add_read("y"), None, task, "prior", dace.Memlet(stored))
+    state.add_edge(state.add_read("x"), None, task, "value", dace.Memlet("x[k]"))
+    state.add_edge(task, "out", state.add_write("y"), None, dace.Memlet(stored))
+
+
+COEFFICIENTS = np.array([0.6, 0.1, 0.4, 2.0, 0.3, -1.0])
+
+
+def run_guarded(sdfg: dace.SDFG) -> np.ndarray:
+    """``y``, all ones before, after ``sdfg`` with ``COEFFICIENTS`` in ``c`` and ``1, 2, ..`` in ``x``."""
+    size = len(COEFFICIENTS)
+    y = np.ones(size)
+    sdfg(y=y, c=COEFFICIENTS.copy(), x=np.arange(1.0, size + 1), idx=np.arange(size), K=size)
+    return y
+
+
+# Reproducer: the check asked the unknown source subset for its bounds, "'NoneType' object has no attribute 'ndrange'"
+def test_a_guarded_copy_that_does_not_say_what_it_reads_stays_guarded():
+    """``c -(t[0])-> t`` names its destination only."""
+
+    def fill(state):
+        subtract_product(state, dace.Memlet("t[0]"))
+
+    want = run_guarded(guarded_body("guarded_unknown_source", fill))
+    sdfg = guarded_body("guarded_unknown_source_canonical", fill)
+    assert MaskGuards().apply_pass(sdfg, {}) is None
+    canonicalize(sdfg)
+    np.testing.assert_allclose(run_guarded(sdfg), want)
+
+
+# Reproducer: the guard went and the read stayed unmasked, so every element was updated
+def test_a_coefficient_copy_named_after_its_destination_is_masked():
+    sdfg = guarded_body(
+        "guarded_named_destination",
+        lambda state: subtract_product(state, dace.Memlet(data="t", subset="0", other_subset="k")),
+    )
+    assert MaskGuards().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    x = np.arange(1.0, len(COEFFICIENTS) + 1)
+    np.testing.assert_allclose(run_guarded(sdfg), 1.0 - np.where(COEFFICIENTS > 0.5, COEFFICIENTS, 0.0) * x)
+
+
+# Reproducer: the masked copy lost its reduction and overwrote ``y[k]``
+def test_a_masked_copy_keeps_its_sum():
+    def fill(state):
+        added = dace.Memlet(data="c", subset="k", other_subset="k", wcr="lambda a, b: a + b")
+        state.add_edge(state.add_read("c"), None, state.add_write("y"), None, added)
+
+    sdfg = guarded_body("guarded_sum_copy", fill)
+    assert MaskGuards().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    np.testing.assert_allclose(run_guarded(sdfg), 1.0 + np.where(COEFFICIENTS > 0.5, COEFFICIENTS, 0.0))
+
+
+# Reproducer: only the side a copy's memlet names was checked, here the scalar's
+def test_a_copy_that_scatters_through_a_loaded_index_stays_guarded():
+    """``t = c[k]; y[kk] += t`` with ``kk = idx[k]``: the guard may be what keeps ``kk`` in range."""
+
+    def fill(state):
+        staged = state.add_access("t")
+        state.add_edge(state.add_read("c"), None, staged, None, dace.Memlet("c[k] -> [0]"))
+        scattered = dace.Memlet(data="t", subset="0", other_subset="kk", wcr="lambda a, b: a + b")
+        state.add_edge(staged, None, state.add_write("y"), None, scattered)
+
+    assert MaskGuards().apply_pass(guarded_body("guarded_scatter_copy", fill, {"kk": "idx[k]"}), {}) is None
+
+
 def live_out_scalar_program() -> dace.SDFG:
     sdfg = dace.SDFG("guarded_live_out_scalar")
     sdfg.add_array("y", [1], dace.float64)
@@ -336,6 +431,10 @@ def test_guards_that_stay_share_one_walk_of_the_control_flow(monkeypatch):
 if __name__ == "__main__":
     test_a_read_at_the_guards_loaded_index_in_an_equal_extent_needs_no_guard()
     test_a_read_at_the_guards_loaded_index_in_another_extent_stays_guarded()
+    test_a_guarded_copy_that_does_not_say_what_it_reads_stays_guarded()
+    test_a_coefficient_copy_named_after_its_destination_is_masked()
+    test_a_masked_copy_keeps_its_sum()
+    test_a_copy_that_scatters_through_a_loaded_index_stays_guarded()
     test_an_indirect_read_whose_address_depends_on_the_guard_stays_guarded()
     test_an_address_symbol_assigned_inside_the_guard_stays_guarded()
     test_a_guarded_store_to_a_live_out_scalar_stays_guarded()

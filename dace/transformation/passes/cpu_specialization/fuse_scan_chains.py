@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fuse an elementwise producer map into the ``Scan`` it feeds: one tiled two-pass scan, no buffer between them.
 
 Canonicalization lifts ``b[i] = b[i-1] + c[i]*d[i] + c[i]*e[i]`` into a map that writes the deltas to a transient
@@ -11,7 +12,8 @@ cache. Measured on s323's scan (32M doubles, four x86 cores): 42 ms with the buf
 
 The producer must be a one-dimensional map whose body is a chain of single-assignment Python tasklets (through
 scalar temporaries, which several chain tasklets may share) writing one element of the buffer per iteration; every
-input is a point read of an array the chain does not write. The buffer must have no reader but the scan and no
+input is a point read of an array the chain does not write, or a scalar: the fused tasklet takes its value once, ahead
+of the scan. The buffer must have no reader but the scan and no
 writer but the map. The scan must be a unit-stride, single-chain ``+``, ``*``, ``min`` or ``max`` scan outside any
 parallel scope (one that takes its parallel expansion), and a ``min`` / ``max`` scan must carry a seed or an
 identity. Anything else is left as it is.
@@ -61,11 +63,13 @@ def connector(array: str) -> str:
 
 
 class Producer(NamedTuple):
-    """A fusable producer: its scope, its expression of the scan position ``{i}`` in C, and the arrays it reads."""
+    """A fusable producer: its scope, its expression of the scan position ``{i}`` in C, the names in it other than
+    connectors, and the containers it reads."""
 
     entry: nodes.MapEntry
     exit: nodes.MapExit
     expression: str
+    names: set[str]
     reads: dict[str, nodes.AccessNode]
 
 
@@ -115,6 +119,10 @@ def compose(
         if source is entry:
             name = edge.data.data
             desc = sdfg.arrays[name]
+            if type(desc) is data.Scalar and not edge.data.dynamic and edge.data.wcr is None:
+                replacement[conn] = connector(name)
+                reads[name] = name
+                continue
             if not isinstance(desc, data.Array):
                 return None
             index = point_index(edge.data, desc, param, position)
@@ -192,22 +200,25 @@ def match_producer(state: SDFGState, buffer: nodes.AccessNode, sdfg: SDFG, start
             reads[edge.src.data] = edge.src
     if set(reads) != set(read_names) or buffer.data in reads:
         return None
-    return Producer(entry, exit_node, pyexpr2cpp(expression).replace(POSITION, "{i}"), reads)
+    names = {node.id for node in ast.walk(ast.parse(expression, mode="eval")) if isinstance(node, ast.Name)}
+    names -= {POSITION, *map(connector, reads)}
+    return Producer(entry, exit_node, pyexpr2cpp(expression).replace(POSITION, "{i}"), names, reads)
 
 
-def expose_symbols(state: SDFGState, expressions: list[str]) -> None:
-    """Make every symbol ``expressions`` name visible in ``state``'s SDFG.
+def expose_symbols(state: SDFGState, names: set[str]) -> None:
+    """Make every symbol among ``names`` visible in ``state``'s SDFG; another name is a function's.
 
     A C++ tasklet reports no free symbols (its code is not parsed), so a symbol written into its text is passed to
     no nested SDFG on the way down: declare it in each enclosing nested SDFG that lacks it and map it through, up to
     the first SDFG that already has it.
     """
-    names: set[str] = set()
-    for expression in expressions:
-        names |= {str(s) for s in symbolic.pystr_to_symbolic(expression).free_symbols}
-    sdfg = state.sdfg
+    enclosing = [state.sdfg]
+    while enclosing[-1].parent_sdfg is not None:
+        enclosing.append(enclosing[-1].parent_sdfg)
     for name in sorted(names):
-        current = sdfg
+        if not any(name in sdfg.symbols for sdfg in enclosing):
+            continue
+        current = state.sdfg
         while name not in current.symbols and current.parent_nsdfg_node is not None:
             outer = current.parent_sdfg
             stype = outer.symbols.get(name, dtypes.int64)
@@ -290,7 +301,10 @@ class FuseScanChains(ppl.Pass):
             element=producer.expression,
             store=f"{OUT}[({out_start}) + {{i}}] = acc;",
             # One position reads one element of every array the producer reads: the block holds 512 KB of those.
-            element_bytes=str(sum(sdfg.arrays[name].dtype.bytes for name in producer.reads) or out_desc.dtype.bytes),
+            element_bytes=str(
+                sum(desc.dtype.bytes for desc in map(sdfg.arrays.get, producer.reads) if isinstance(desc, data.Array))
+                or out_desc.dtype.bytes
+            ),
         )
         inclusive = "exclusive" if scan.exclusive else "inclusive"
         code = "\n".join(
@@ -308,8 +322,12 @@ class FuseScanChains(ppl.Pass):
                 "}",
             ]
         )
-        expose_symbols(state, [length, out_start, producer.expression.replace("{i}", "0").replace("in_", "")])
-        in_connectors = {connector(name): dtypes.pointer(sdfg.arrays[name].dtype) for name in producer.reads}
+        in_connectors = {
+            connector(name): dtype if isinstance(sdfg.arrays[name], data.Scalar) else dtypes.pointer(dtype)
+            for name, dtype in ((name, sdfg.arrays[name].dtype) for name in producer.reads)
+        }
+        bounds = [symbolic.pystr_to_symbolic(text).free_symbols for text in (length, out_start)]
+        expose_symbols(state, producer.names.union(*({str(symbol) for symbol in free} for free in bounds)))
         if INIT_CONNECTOR_NAME in inputs:
             in_connectors[SEED] = sdfg.arrays[inputs[INIT_CONNECTOR_NAME].data.data].dtype
         tasklet = state.add_tasklet(

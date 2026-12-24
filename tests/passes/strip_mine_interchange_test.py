@@ -21,6 +21,7 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization import strip_mine_interchange as smi
 from dace.transformation.passes.cpu_specialization.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.finalize.finalize import finalize_for_target
+from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
 
 N = dace.symbol("N")
 
@@ -618,5 +619,23 @@ def test_a_fold_a_nested_sdfg_writes_into_the_tile_s_own_column_needs_no_atomic(
     np.testing.assert_allclose(tmp, expected, rtol=1e-12)
 
 
+# Reproducer: the tile loop's exit kept an atomic fold into a column each tile owns, so finalize copied the whole
+# array once per thread and added it back with one atomic per element (CLOUDSC's zqpretot, once per level)
+def test_a_column_a_tile_owns_takes_no_copy_per_thread():
+    sdfg = column_fold_in_nested_sdfg()
+    SupplyNumThreads().apply_pass(sdfg, {})
+    assert smi.StripMineInterchange().apply_pass(sdfg, {})
+    privatize_cpu_scatters(sdfg)
+    code = emitted(sdfg)
+    assert "__dace_tile" in code and "thread_private" not in code and "atomic" not in code, code
+    rng = np.random.default_rng(0)
+    x = rng.random((37, 5))
+    tmp = rng.random(37)
+    expected = tmp + x.sum(axis=1)
+    sdfg(x=x, tmp=tmp, N=37, K=5)
+    np.testing.assert_allclose(tmp, expected, rtol=1e-12)
+
+
 if __name__ == "__main__":
+    test_a_column_a_tile_owns_takes_no_copy_per_thread()
     test_a_fold_a_nested_sdfg_writes_into_the_tile_s_own_column_needs_no_atomic()

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fuse a Map into the partial Reduce that consumes it as an outer Map over the kept dimensions and an inner reduction.
 
 ``MapReduceFusion`` turns ``Map[i, j, k] -> X -> Reduce(axis k) -> T`` into one Map whose WCR accumulates into ``T``,
@@ -72,7 +73,7 @@ class MapPartialReduceFusion(MapReduceFusion):
         dims = self.dim_params(graph)
         params = list(tmap_exit.map.params)
         kept = [params.index(str(p)) for d, p in enumerate(dims) if d not in axes]
-        out_edge = graph.out_edges(reduce_node)[0]
+        out_edge = reduce_node.output_edge(graph)
         reduce_in = reduce_node.input_edge(graph).data.subset
         in_desc = sdfg.arrays[in_array.data]
 

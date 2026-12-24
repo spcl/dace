@@ -158,7 +158,7 @@ class WarpTiling(xf.SingleStateTransformation):
                         continue  # Memlet path goes out of map
                     if not nsdfg.arrays[dst.data].transient:
                         continue  # Cannot modify non-transients
-                    for edge in nstate.out_edges(dst)[1:]:
+                    for edge in sdutil.data_out_edges(nstate, dst)[1:]:
                         rep_subgraph = xfh.replicate_scope(nsdfg, nstate, subgraph)
                         rep_edge = nstate.out_edges(rep_subgraph.sink_nodes()[0])[0]
                         # Add copy of data
