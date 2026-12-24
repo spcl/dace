@@ -23,6 +23,10 @@ GLOBAL_PRIVATE_ELEMENTS = 8192
 #: Bytes of the largest CPU scatter target a thread copies whole; a larger one takes only the rows the thread writes.
 THREAD_PRIVATE_BYTES = 1 << 20
 
+#: Updates a thread makes per element of its private copy before the copy pays: an element is filled with the identity
+#: and added back with an atomic, an update without a copy is one atomic.
+UPDATES_PER_COPIED_ELEMENT = 2
+
 
 def plain_array(desc: data.Data) -> bool:
     """Whether ``desc`` is a plain array with no start offset, so a copy of ``total_size`` elements takes its strides."""
@@ -127,6 +131,7 @@ __all__ = [
     "SHARED_PRIVATE_ELEMENTS",
     "GLOBAL_PRIVATE_ELEMENTS",
     "THREAD_PRIVATE_BYTES",
+    "UPDATES_PER_COPIED_ELEMENT",
     "plain_array",
     "accumulator_scales_with_map",
     "resolve_root_data",

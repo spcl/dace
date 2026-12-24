@@ -619,6 +619,46 @@ def test_a_flattened_index_is_owned_only_when_the_strides_nest():
     assert not owned_by_iteration(dace.subsets.Range.from_string("4 * i + j"), ["i", "j"]), "extents unknown"
 
 
+def test_a_map_of_few_iterations_hands_the_team_to_the_inner_map_that_owns_the_sums():
+    """contour_integral's ``Tz[i, j] += zz[n] * Ham[n, i, j]`` over three ``n``: each thread copied the whole matrix."""
+    sdfg = dace.SDFG("cpu_reduction_axes_few_trips")
+    for symbol in ("K", "M"):
+        sdfg.add_symbol(symbol, dace.int64)
+    sdfg.add_array("ham", ["K", "M", "M"], dace.float64)
+    sdfg.add_array("weight", ["K"], dace.float64)
+    sdfg.add_array("total", ["M", "M"], dace.float64)
+    sdfg.add_scalar("factor", dace.float64, transient=True)
+    state = sdfg.add_state()
+    outer, outer_exit = state.add_map("terms", {"n": "0:K"})
+    inner, inner_exit = state.add_map("matrix", {"i": "0:M", "j": "0:M"})
+    root = state.add_tasklet("root", {"w"}, {"f"}, "f = w * w")
+    scaled = state.add_tasklet("scaled", {"f", "h"}, {"out"}, "out = f * h")
+    factor = state.add_access("factor")
+    state.add_memlet_path(state.add_read("weight"), outer, root, dst_conn="w", memlet=dace.Memlet("weight[n]"))
+    state.add_edge(root, "f", factor, None, dace.Memlet("factor[0]"))
+    state.add_memlet_path(factor, inner, scaled, dst_conn="f", memlet=dace.Memlet("factor[0]"))
+    state.add_memlet_path(state.add_read("ham"), outer, inner, scaled, dst_conn="h", memlet=dace.Memlet("ham[n, i, j]"))
+    fold = dace.Memlet("total[i, j]", wcr="lambda x, y: x + y")
+    state.add_memlet_path(scaled, inner_exit, outer_exit, state.add_write("total"), src_conn="out", memlet=fold)
+    sdfg.validate()
+
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {})
+    shared = {
+        tuple(node.map.params)
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.CPU_Multicore
+    }
+    assert ("n",) in shared, "many iterations still share out"
+    assert any("i" in params for params in shared), shared
+    privatize_cpu_scatters(sdfg)
+    rng = np.random.default_rng(20261223)
+    for terms in (1, 3, 300):
+        ham, weight, total = rng.random((terms, 20, 20)), rng.random(terms), rng.random((20, 20))
+        expected = total + np.einsum("n,nij->ij", weight**2, ham)
+        sdfg(ham=ham, weight=weight, total=total, K=terms, M=20)
+        np.testing.assert_allclose(total, expected, rtol=1e-12)
+
+
 def test_a_tiled_bound_owns_its_element_by_its_exact_form():
     """CloudSC's finalization: a memlet bound that carries an overapproximation is a ``SymExpr``, which has no
     ``free_symbols``."""
@@ -647,4 +687,5 @@ if __name__ == "__main__":
     for contiguous_axis in ("l", "k"):
         test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic(contiguous_axis)
     test_a_flattened_index_is_owned_only_when_the_strides_nest()
+    test_a_map_of_few_iterations_hands_the_team_to_the_inner_map_that_owns_the_sums()
     test_a_tiled_bound_owns_its_element_by_its_exact_form()
