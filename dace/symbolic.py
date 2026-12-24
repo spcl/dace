@@ -3870,7 +3870,13 @@ def simplify_under(expr: SymbolicType, facts: Facts) -> SymbolicType:
     expr = fold_extrema(sympy.sympify(expr), facts)
     names = {s.name: s for s in expr.free_symbols if isinstance(s, sympy.Symbol) and not isinstance(s, sympy.Dummy)}
     # A symbol an assignment equates to a container read (``K = lengths[i]``) stays itself: no slack writes it back
-    solved = {str(target): value for target, value in facts.substitution.items() if not value.has(Subscript)}
+    # Neither does one solved with a coefficient: ``3 * a <= d + 1`` gives ``a = (d + 1 - s) / 3``, whose terms are an
+    # integer together only, and each division in the result rounds on its own
+    solved = {
+        str(target): value
+        for target, value in facts.substitution.items()
+        if not value.has(Subscript) and all(number.is_Integer for number in value.atoms(sympy.Rational))
+    }
     rewritten = expr.xreplace({s: solved.get(name, s) for name, s in names.items()})
     plain = {s for s in rewritten.free_symbols if isinstance(s, sympy.Symbol) and not isinstance(s, sympy.Dummy)}
     assumed = {s: sympy.Symbol(s.name, **facts.assumptions(s.name)) for s in plain}
