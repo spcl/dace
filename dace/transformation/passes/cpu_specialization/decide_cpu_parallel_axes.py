@@ -14,7 +14,7 @@ level, in order:
    more (:func:`wider`). Either runs sequentially and its body maps become the top-level ones: the peeled first
    vertical level of ``cloudsc_monolith``, and ``newdxx_g``'s map over 5 atoms around its ``ngms`` maps.
    A map of unknown length that only reduces what maps in its body each own the elements of (contour_integral's
-   ``Tz[i, j] += zz[n] * Ham[n, i, j]`` over ``n``) is versioned: on fewer iterations than threads it runs
+   ``Tz[i, j] += zz[n] * Ham[n, i, j]`` over ``n``) is versioned: on no more iterations than threads it runs
    sequentially and those maps share out, without a copy or an atomic (:func:`owning_body_maps`). It also runs
    sequentially when the buffers an iteration fills, divided by the threads, exceed
    ``compiler.max_stack_array_size`` (a convolution's product over the whole batch, per tap of its kernel): every
@@ -1088,7 +1088,7 @@ class DecideCpuParallelAxes(ppl.Pass):
             self.visit_scope(version, version.scope_children(), top, True, dtypes.ScheduleType.CPU_Multicore)
 
     def version_few_trips(self, state: SDFGState, entry: nodes.MapEntry) -> SDFG | None:
-        """Version ``entry`` when it holds the maps of :func:`owning_body_maps`: on fewer iterations than
+        """Version ``entry`` when it holds the maps of :func:`owning_body_maps`: on no more iterations than
         threads it runs in order and those maps share out, else it shares its own iterations out as any other map.
         Buffers larger than ``compiler.max_stack_array_size`` per thread (:func:`filled_bytes`) keep it in order too.
 
@@ -1101,7 +1101,7 @@ class DecideCpuParallelAxes(ppl.Pass):
         for inner, body_map in maps:
             privatize_interior_transients(inner.sdfg, inner, body_map)
         SupplyNumThreads().apply_pass(state.sdfg, {})
-        condition = f"{symbolic.symstr(entry.map.range.num_elements())} < {symbolic.NUM_THREADS_SYMBOL}"
+        condition = f"{symbolic.symstr(entry.map.range.num_elements())} <= {symbolic.NUM_THREADS_SYMBOL}"
         if (filled := filled_bytes(state, entry, children)) != 0:
             limit = Config.get("compiler", "max_stack_array_size")
             condition += f" or {symbolic.symstr(filled)} > {limit} * {symbolic.NUM_THREADS_SYMBOL}"

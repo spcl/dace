@@ -913,8 +913,10 @@ def test_a_map_whose_iterations_fill_large_buffers_runs_in_order_around_the_maps
     sequential, parallel = dtypes.ScheduleType.Sequential, dtypes.ScheduleType.CPU_Multicore
     assert schedules[0] == {"terms": sequential, "fill": parallel, "fold": parallel}
     assert schedules[1]["terms"] == parallel
-    runs_in_order = lambda **sizes: eval(in_order.as_string, {symbolic.NUM_THREADS_SYMBOL: 8, **sizes})
+    runs_in_order = lambda threads=8, **sizes: eval(in_order.as_string, {symbolic.NUM_THREADS_SYMBOL: threads, **sizes})
     assert runs_in_order(K=3, M=20), "few iterations"
+    # Reproducer: qe_cegterg's one spinor component on one thread, a copy and an atomic per element for nothing
+    assert runs_in_order(threads=1, K=1, M=20), "as many iterations as threads"
     assert runs_in_order(K=9, M=2000), "each thread would hold 32 MB"
     assert not runs_in_order(K=100000, M=20), "many iterations of little work"
     privatize_cpu_scatters(sdfg)
