@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ICON velocity tendencies through the pipeline: dace-fortran parses the Fortran, ``ConfigPropagation`` bakes the
 namelist configuration into one external SDFG per combination, and each variant is parallelized -- and offloaded for
 the GPU -- and checked against the gfortran build of the same source.
@@ -17,7 +18,7 @@ import pytest
 import dace
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.config_propagation import ConfigPropagation
-from tests.corpus.velocity.velocity_hook import block_maps, kernels, pipeline
+from tests.corpus.velocity.velocity_hook import block_maps, kernels, pipeline, without_fallbacks
 
 pytestmark = [pytest.mark.long, pytest.mark.dace_fortran, pytest.mark.llvm22]
 
@@ -27,8 +28,14 @@ CONFIG_NAMES = tuple(DOMAINS)
 #: Maps after parallelization per (lvn_only, istep); the unspecialized kernel has 39. Fewer maps is what
 #: pruning the configuration branches buys, so a change here is a change in what the pipeline removes.
 MAPS = {(0, 1): 34, (0, 2): 26, (1, 1): 27, (1, 2): 19}
+#: The one loop with a run-time check ahead of it: the cell loop fills ``z_w_con_c`` and ``cfl_clipping`` for the columns
+#: of one refinement range and reads them for another, which holds on ICON's meshes and is not known when compiling. The
+#: counts are those of the arm that runs when the check holds, and every other loop is a map in both arms.
+FALLBACK = "loop_jb_187"
 #: Block maps kept on the host and the kernels they launch, per (lvn_only, istep).
-OFFLOADED = {(0, 1): (8, 27), (0, 2): (7, 20), (1, 1): (6, 22), (1, 2): (5, 15)}
+#: ``maxvcfl = 0`` and ``vcflmax[jb] = maxvcfl``, one element per block, are statements of the host block loop: the
+#: maximum over ``vcflmax`` is taken on the host, so a kernel for each would only add two launches per block and a copy.
+OFFLOADED = {(0, 1): (8, 25), (0, 2): (7, 18), (1, 1): (6, 20), (1, 2): (5, 13)}
 
 
 def launches(sdfg: dace.SDFG, host: dace.nodes.MapEntry) -> bool:
@@ -104,7 +111,7 @@ def run_against_gfortran(lvn_only: int, istep: int, device: str, monkeypatch) ->
         **patch,
     )
     assert result["passed"], result["output"][-3500:]
-    assert f"VT_PIPELINE maps={MAPS[lvn_only, istep]} loops=0" in result["output"]
+    assert f"VT_PIPELINE maps={MAPS[lvn_only, istep]} loops=0 fallbacks=['{FALLBACK}']" in result["output"]
     assert result["n_changed"] > 0, "no output changed: the kernel did no work"
     return result
 
@@ -141,8 +148,10 @@ def test_gpu_offload_launches_from_the_block_loops(lvn_only, istep, tmp_path):
     pipeline(sdfg, config(lvn_only, istep), "gpu")
     sdfg.validate()
 
+    parallel, fallbacks = without_fallbacks(sdfg)
+    assert fallbacks == [FALLBACK]
+    assert (len(block_maps(parallel)), kernels(parallel)) == OFFLOADED[lvn_only, istep]
     hosts = block_maps(sdfg)
-    assert (len(hosts), kernels(sdfg)) == OFFLOADED[lvn_only, istep]
     # A block loop that launches kernels runs them one block at a time; one left with host work only runs as its CPU
     # form does, threaded unless canonicalization left it sequential
     schedules = {entry.map.label: (entry.map.schedule, launches(sdfg, entry)) for entry in hosts}

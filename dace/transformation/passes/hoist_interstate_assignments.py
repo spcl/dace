@@ -190,10 +190,10 @@ def fold_conditional(parent: cf.ControlFlowRegion, block: cf.ConditionalBlock) -
     return True
 
 
-def fold_all(sdfg: SDFG) -> int:
-    """Folds every assignment-only conditional of ``sdfg`` (not its nested SDFGs). Innermost first, in one pass: a fold
+def fold_all(region: cf.ControlFlowRegion) -> int:
+    """Folds every assignment-only conditional in ``region`` (not in nested SDFGs). Innermost first, in one pass: a fold
     can only make the conditional around it foldable."""
-    blocks = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, cf.ConditionalBlock)]
+    blocks = [b for b in region.all_control_flow_blocks() if isinstance(b, cf.ConditionalBlock)]
     return sum(fold_conditional(block.parent_graph, block) for block in reversed(blocks))
 
 
