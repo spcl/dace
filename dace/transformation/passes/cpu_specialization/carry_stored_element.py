@@ -93,6 +93,8 @@ def find_carry(state: SDFGState, name: str, variable: str, stride: Any) -> Carry
     for node in accesses:
         for edge in data_out_edges(state, node):
             element = one_element(edge.data.get_src_subset(edge, state))
+            if edge.data.wcr is not None:
+                return None  # an update of what it writes: a plain read of the scalar would overwrite it
             if element is not None and not edge.data.dynamic and same_element(element, before):
                 reads.append(edge)
     # The value to keep is that of the write every other one comes before

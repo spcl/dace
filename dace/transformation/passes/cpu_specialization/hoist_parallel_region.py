@@ -113,6 +113,7 @@ point that do not exist yet (``dace/codegen/targets/cpu.py`` carries the matchin
 ``TODO(later): barriers and map_header += " nowait"``).
 """
 
+import ast
 import copy
 from typing import Any
 
@@ -120,10 +121,12 @@ import sympy
 from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, data, dtypes, properties, subsets, symbolic
+from dace.frontend.python import astutils
 from dace.libraries.standard.nodes import FillLibraryNode, MergeLibraryNode, Reduce
 from dace.sdfg import memlet_utils, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
+from dace.sdfg.performance_evaluation.work_depth import call_cost
 from dace.sdfg.propagation import propagate_subset
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -136,12 +139,14 @@ from dace.sdfg.state import (
     SymbolResolver,
     is_written,
 )
+from dace.sdfg.type_inference import KNOWN_FUNCTIONS
 from dace.sdfg.utils import data_in_edges
 from dace.symbolic import as_basic
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import InlineSDFG
 from dace.transformation.interstate.loop_peeling import propagate_memlets_of_states
+from dace.transformation.interstate.loop_to_map import value_interval
 from dace.transformation.interstate.move_loop_into_map import wrap_code_node_in_unit_map
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops, get_loop_stride, upward_exposed_reads
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
@@ -1032,26 +1037,33 @@ def scope_iterations(
     entry: nodes.MapEntry,
     state: SDFGState,
     children: dict[nodes.Node | None, list[nodes.Node]],
-    outer: OrderedSet[str],
-) -> symbolic.SymbolicType:
-    """The iterations ``entry``'s map runs, times the most work its body does per iteration: the most any map in it
-    runs (QE addusxx_g shares out its atoms with a whole G-vector loop in each), or the most elements a library node
-    or tasklet of it reads at once (trmm's dot over a column slice is a tasklet of M elements, not one). An inner
-    extent reading an enclosing map parameter counts once: no bound ahead of the region holds it."""
-    params = outer | OrderedSet(entry.map.params)
-    body = [
-        scope_iterations(c, state, children, params) for c in children.get(entry, []) if isinstance(c, nodes.MapEntry)
+    around: list[tuple[str, Any, Any]],
+    facts: symbolic.Facts,
+) -> symbolic.SymbolicType | None:
+    """An upper bound of the iterations ``entry``'s map runs, times the work its body does per iteration: what the maps
+    in it run (QE addusxx_g shares out its atoms with a whole G-vector loop in each), or the most elements a library
+    node or tasklet of it reads at once (trmm's dot over a column slice is a tasklet of M elements, not one). An extent
+    that reads a parameter of ``around``, the ranges of the enclosing maps from the inside out, counts with its largest
+    value (``0:1000`` rows of ``i:N`` are 1000 * N). ``None`` if no bound is known."""
+    own = [(param, begin, end) for param, (begin, end, _) in zip(entry.map.params, entry.map.range.ndrange())]
+    ranges = own[::-1] + around
+
+    def largest(value: Any) -> symbolic.SymbolicType | None:
+        return value_interval(symbolic.pystr_to_symbolic(value), ranges, facts)[1]
+
+    inside = children.get(entry, [])
+    maps = [scope_iterations(n, state, children, ranges, facts) for n in inside if isinstance(n, nodes.MapEntry)]
+    reads = [
+        largest(edge.data.volume)
+        for node in inside
+        if isinstance(node, (nodes.LibraryNode, nodes.Tasklet))
+        for edge in state.in_edges(node)
     ]
-    for node in children.get(entry, []):
-        if isinstance(node, (nodes.LibraryNode, nodes.Tasklet)):
-            for edge in state.in_edges(node):
-                volume = symbolic.pystr_to_symbolic(edge.data.volume)
-                body.append(
-                    sympy.Integer(1) if any(str(s) in params for s in volume.free_symbols) else sympy.Max(1, volume)
-                )
-    count = symbolic.pystr_to_symbolic(entry.map.range.num_elements())
-    if any(str(s) in outer for s in count.free_symbols):
-        count = sympy.Integer(1)
+    count = largest(entry.map.range.num_elements())
+    if count is None or None in maps or None in reads:
+        return None
+    body = [sympy.Add(*maps)] if maps else []
+    body += [sympy.Max(1, elements) for elements in reads]
     return count * sympy.Max(*body) if body else count
 
 
@@ -1065,10 +1077,48 @@ def nested_library_call(state: SDFGState, entry: nodes.MapEntry) -> bool:
     )
 
 
+def calls_unknown_function(tasklet: nodes.Tasklet) -> bool:
+    """Whether one run of ``tasklet`` may be any amount of work: it is not Python code, loops, or calls a function whose
+    cost is not known."""
+    if tasklet.language != dtypes.Language.Python:
+        return True
+    for node in (inner for statement in tasklet.code.code for inner in ast.walk(statement)):
+        if isinstance(node, (ast.For, ast.While, ast.comprehension)):
+            return True
+        if isinstance(node, ast.Call):
+            name = astutils.unparse(node.func)
+            if call_cost(name) is None and name not in KNOWN_FUNCTIONS:
+                return True
+    return False
+
+
+def iterations_are_cheap(loop: LoopRegion) -> bool:
+    """Whether an iteration that :func:`shared_work` counts is a few statements in every worksharing map of ``loop``. A
+    library node, a loop, a map in a nested SDFG or a call of unknown cost may hold any work: few iterations then do
+    not mean little work."""
+    for state in (block for block in loop.all_control_flow_blocks() if isinstance(block, SDFGState)):
+        for entry in top_level_nodes(state):
+            if not isinstance(entry, nodes.MapEntry) or entry.map.schedule != WORKSHARED:
+                continue
+            for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes():
+                nest = node.sdfg if isinstance(node, nodes.NestedSDFG) else None
+                if nest is not None and any(isinstance(r, LoopRegion) for r in nest.all_control_flow_regions(True)):
+                    return False
+                body = [node] if nest is None else [inner for inner, _ in nest.all_nodes_recursive()]
+                for inner in body:
+                    if (
+                        isinstance(inner, nodes.LibraryNode)
+                        or (nest is not None and isinstance(inner, nodes.EntryNode))
+                        or (isinstance(inner, nodes.Tasklet) and calls_unknown_function(inner))
+                    ):
+                        return False
+    return True
+
+
 def shared_work(loop: LoopRegion) -> symbolic.SymbolicType | None:
-    """The most iterations a worksharing map at the top level of ``loop``'s states shares out in one execution, in
-    symbols defined ahead of ``loop``. ``None`` if an extent reads a loop variable or a symbol the nest assigns (a
-    wavefront's rows are longest in the middle of its range, so neither end bounds them), or a name that is not a
+    """An upper bound of the iterations a worksharing map at the top level of ``loop``'s states shares out in one
+    execution, in symbols defined ahead of ``loop``. ``None`` if :func:`scope_iterations` knows no bound, if an extent
+    reads a loop variable or a symbol the nest assigns (a wavefront's rows are longest in the middle of its range, so neither end bounds them), or a name that is not a
     symbol of ``loop``'s SDFG, or if a nested SDFG in a map's body does work the count does not see (vexx_k's band
     loop: 33 iterations, each with FFTs over the whole grid), or if no map in ``loop`` shares anything out."""
     work = sympy.Integer(0)
@@ -1078,11 +1128,13 @@ def shared_work(loop: LoopRegion) -> symbolic.SymbolicType | None:
             children = block.scope_children()
             for node in top_level_nodes(block):
                 if isinstance(node, nodes.MapEntry) and node.map.schedule == WORKSHARED:
-                    if nested_library_call(block, node) or nested_loop_work(
-                        block, node, resolver.facts_at(block, node)
-                    ):
+                    facts = resolver.facts_at(block, node)
+                    if nested_library_call(block, node) or nested_loop_work(block, node, facts):
                         return None
-                    work = sympy.Max(work, scope_iterations(node, block, children, OrderedSet()))
+                    iterations = scope_iterations(node, block, children, [], facts)
+                    if iterations is None:
+                        return None
+                    work = sympy.Max(work, iterations)
     if work == 0:
         return None  # strip-mined: the tile loop to come around ``loop`` shares the work out
     inside = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
@@ -1104,7 +1156,7 @@ def outline(loop: LoopRegion, sdfg: SDFG, keep_outside: set[str]) -> None:
     :param sdfg: the SDFG owning ``loop``.
     :param keep_outside: transients that stay in ``sdfg``, allocated before the region opens.
     """
-    work = shared_work(loop)
+    work, cheap = shared_work(loop), iterations_are_cheap(loop)
     # ``loop`` may not be a node of ``sdfg`` when nested -- use ``loop.parent_graph`` instead.
     state = xfh.nest_sdfg_subgraph(sdfg, SubgraphView(loop.parent_graph, [loop]), start=loop, keep_outside=keep_outside)
     nsdfg = next(n for n in state.nodes() if isinstance(n, nodes.NestedSDFG))
@@ -1139,7 +1191,8 @@ def outline(loop: LoopRegion, sdfg: SDFG, keep_outside: set[str]) -> None:
                 lift_team_shared(node, block, nsdfg, state)
     team, _ = wrap_code_node_in_unit_map(state, nsdfg, dtypes.ScheduleType.CPU_Persistent, "_team")
     if work is not None and reopened_among_others(state, nsdfg):
-        give_team(team.map, work, PARALLEL_MIN_WORK_PER_THREAD + 1, SymbolResolver().facts_at(state))
+        if cheap:
+            give_team(team.map, work, PARALLEL_MIN_WORK_PER_THREAD + 1, SymbolResolver().facts_at(state))
     elif work is not None:
         team.map.omp_team_work = work / sympy.Integer(PARALLEL_MIN_WORK_PER_THREAD)
 
@@ -1151,6 +1204,8 @@ def run_without_team(loop: LoopRegion) -> bool:
     work = shared_work(loop)
     facts = SymbolResolver().facts_at(loop)
     if work is None or not symbolic.provably_le(work, PARALLEL_MIN_WORK_PER_THREAD, facts):
+        return False
+    if not iterations_are_cheap(loop):
         return False
     states = [block for block in loop.all_control_flow_blocks() if isinstance(block, SDFGState)]
     # A team that would join this one has maps ``shared_work`` does not count
