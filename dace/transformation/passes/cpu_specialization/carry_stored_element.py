@@ -165,7 +165,7 @@ class CarryStoredElement(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
-    def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: the number of elements now carried in a scalar, or ``None`` if there are none."""
         carried = 0
         for nested in list(sdfg.all_sdfgs_recursive()):
