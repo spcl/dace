@@ -18,8 +18,8 @@ the same statements to the same cells: moved into whole lanes it only grows each
 The CPU gate: the lane axis is not small, and the loop variable strides no wider than the lane parameter, so the
 innermost axis of every map stays innermost. Runs while schedules are still ``Default``, so inference makes the lane
 map the parallel one and every map inside it sequential. The whole body is tried first, as on the GPU, when another
-axis of its maps is at least as contiguous as the lanes: CLOUDSC over blocks becomes one parallel region, each thread
-running a block through every statement and level.
+axis of its maps is at least as contiguous as the lanes and no map has a second large axis besides them: CLOUDSC over
+blocks becomes one parallel region, each thread running a block through every statement and level.
 
 The GPU gate (``target='gpu'``, before the offload): the lanes are every axis the maps share, so each thread owns a
 column and runs the whole loop over it, one launch instead of one per map and trip. The lanes must not all be small
@@ -124,6 +124,20 @@ def lanes_coalesce(itervar: str | None, facts: mlim.LaneFacts, sdfg: SDFG) -> bo
     costs, lanes, inner = stride_costs(itervar, facts, sdfg)
     rest = [costs[p] for p in ([itervar] if itervar else []) + inner]
     return not rest or min(costs[p] for p in lanes) <= min(rest)
+
+
+def lanes_keep_parallel_axes(lanes: mlim.LaneFacts, facts: symbolic.Facts) -> bool:
+    """Whether every lane map holds at most one large axis beside the lanes, its SIMD axis: any further one would run in
+    order on each lane, and the lanes alone would be shared out."""
+    return all(
+        sum(
+            not symbolic.is_small_extent(end - begin + 1, facts)
+            for dim, (begin, end, _) in enumerate(entry.map.range)
+            if dim not in lanes.dims[entry]
+        )
+        <= 1
+        for _, entry in lanes.lanes
+    )
 
 
 def move_blocks(source: ControlFlowRegion, target: ControlFlowRegion, start: ControlFlowBlock) -> None:
@@ -253,7 +267,7 @@ class InterchangeLoopsIntoLaneMaps(ppl.Pass):
         if self.target == "gpu":
             return lanes_coalesce(itervar, lanes, sdfg)
         if itervar is None:
-            return lanes_stay_outer(lanes, sdfg)
+            return lanes_stay_outer(lanes, sdfg) and lanes_keep_parallel_axes(lanes, facts)
         return loop_strides_no_wider(itervar, lanes, sdfg)
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
