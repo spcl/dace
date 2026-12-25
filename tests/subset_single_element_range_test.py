@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from dace import subsets, symbolic
 from dace.properties import SubsetProperty
 
@@ -34,8 +35,16 @@ def test_a_single_index_with_any_step_is_one_element():
     assert subset.num_elements() == 1
 
 
+def test_a_single_element_with_a_step_reads_back_as_one_element():
+    """Reproducer (12-25): ``0:1:2`` printed as ``0:2``, two elements."""
+    subset = subsets.Range([(0, 0, 2), (3, 3, -1), (0, 8, 2), (4, 4, 1)])
+    assert str(subset) == "0:1:2, 3:2:-1, 0:9:2, 4"
+    assert subsets.Range.from_string(str(subset)) == subset
+
+
 if __name__ == "__main__":
     test_an_index_string_parses_to_a_single_element_range()
     test_from_indices_builds_a_single_element_range_per_dimension()
     test_the_deprecated_indices_subset_type_is_gone()
     test_a_single_index_with_any_step_is_one_element()
+    test_a_single_element_with_a_step_reads_back_as_one_element()
