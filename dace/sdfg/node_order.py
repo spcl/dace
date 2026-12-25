@@ -83,9 +83,23 @@ def accesses(state: SDFGState, node: nodes.Node, roots: dict[str, str | None]) -
             e.src.data for e in carrying if e.dst is node and e is not binding and isinstance(e.src, nodes.AccessNode)
         ]
         written = [node.data] if any(e.dst is node and e is not binding for e in carrying) else []
-        # A copy out of the node into a scope exit runs there too: it writes the container its path ends in
-        # (azimint_hist's ``_wcr_priv -(+)-> MapExit -> e`` adds to the ``e[i]`` a plain store of the body wrote)
-        leaving = [e for e in carrying if e.src is node and isinstance(e.dst, nodes.ExitNode)]
+        # A copy out of the node may run as soon as the node is there: it writes the container its path ends in, behind a
+        # scope exit too (azimint_hist's ``_wcr_priv -(+)-> MapExit -> e`` adds to the ``e[i]`` a plain store of the
+        # body wrote). Counted at its destination alone, it would pass for ordered by any path to that node, though
+        # another writer led there (gmres' rotation: ``_Add_ -> R <- t``)
+        leaving = [
+            e
+            for e in carrying
+            if e.src is node
+            and e is not binding
+            and (
+                isinstance(e.dst, nodes.ExitNode)
+                or (
+                    isinstance(e.dst, nodes.AccessNode)
+                    and not (e.dst.data in roots and sdutil.get_view_edge(state, e.dst) is e)
+                )
+            )
+        ]
         stored = [name for e in leaving for name in stored_beyond(state, e)]
         if None in stored:
             return None

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :mod:`dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination`."""
 
 import numpy as np
@@ -380,6 +381,34 @@ def test_an_ordering_edge_before_an_access_node_that_accumulates_out_of_the_map_
     sdfg.validate()
     drop_unguarding_edges(state)
     assert nx.has_path(state.nx, store, priv), "the accumulation is no longer ordered after the store"
+
+
+# Reproducer: the Givens rotation of gmres, bdf_newton_krylov and jfnk_bratu on the GPU. ``R`` is written by ``add`` and by
+# the copy out of ``t``. The read reached ``R`` through ``add``, so its order before ``t`` was dropped as redundant
+def test_a_read_stays_before_a_copy_into_a_node_that_another_writer_shares():
+    """``old = R[0]; R[1] = -old; R[0] = t``, both stores into one access node of ``R``."""
+    sdfg = dace.SDFG("shared_write_node")
+    sdfg.add_array("R", [2], dace.float64)
+    sdfg.add_array("s", [1], dace.float64)
+    for name in ("old", "t"):
+        sdfg.add_transient(name, [1], dace.float64)
+    state = sdfg.add_state("main", is_start_block=True)
+    old, t, written = state.add_access("old"), state.add_access("t"), state.add_access("R")
+    add = state.add_tasklet("add", {"inp"}, {"out"}, "out = -inp")
+    double = state.add_tasklet("double", {"inp"}, {"out"}, "out = 2.0 * inp")
+    state.add_edge(state.add_access("R"), None, old, None, dace.Memlet("R[0]"))
+    state.add_edge(old, None, add, "inp", dace.Memlet("old[0]"))
+    state.add_edge(add, "out", written, None, dace.Memlet("R[1]"))
+    state.add_edge(state.add_access("s"), None, double, "inp", dace.Memlet("s[0]"))
+    state.add_edge(double, "out", t, None, dace.Memlet("t[0]"))
+    state.add_edge(t, None, written, None, dace.Memlet("t[0] -> R[0]"))
+    state.add_edge(old, None, t, None, dace.Memlet())
+    sdfg.validate()
+
+    drop_unguarding_edges(state)
+
+    assert nx.has_path(state.nx, old, t), "the copy into R[0] is no longer ordered after the read of R[0]"
+    sdfg.validate()
 
 
 if __name__ == "__main__":
