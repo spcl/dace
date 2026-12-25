@@ -23,7 +23,7 @@ from dace.transformation import pass_pipeline as ppl
 
 LifetimeName = Literal["scope", "program", "persistent"]
 LIFETIMES: dict[str, dtypes.AllocationLifetime] = {
-    "scope": dtypes.AllocationLifetime.Scope,
+    "scope": dtypes.AllocationLifetime.Automatic,
     "program": dtypes.AllocationLifetime.SDFG,
     "persistent": dtypes.AllocationLifetime.Persistent,
 }
@@ -86,7 +86,7 @@ def set_lifetime(sdfg: SDFG, lifetime: LifetimeName, arrays: Sequence[str] | Non
         if missing:
             raise ValueError(f"set_lifetime: no array named {list(missing)} in program {sdfg.label!r}")
     # "scope" allocates inside the program, any shape is fine
-    reasons = shape_symbol_reasons(sdfg) if target != dtypes.AllocationLifetime.Scope else None
+    reasons = shape_symbol_reasons(sdfg) if not target.is_automatic else None
 
     report = LifetimeReport()
     for nested, name, desc in candidates:

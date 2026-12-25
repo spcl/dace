@@ -3,7 +3,7 @@
 from collections import defaultdict
 from typing import Any
 
-from dace import SDFG, InterstateEdge, data, dtypes, subsets, symbolic
+from dace import SDFG, InterstateEdge, data, subsets, symbolic
 from dace import graphlib as nx
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import (
@@ -1182,7 +1182,7 @@ class ArrayFission(ScalarFission):
             # A state that only leaves the array undefined holds no value a version could keep
             states = [s for s in index.states(name) if not all(ap.left_undefined(s, n) for n in index.nodes(s, name))]
             writers = [s for s in states if any(s.in_degree(n) > 0 for n in index.nodes(s, name))]
-            if desc.lifetime != dtypes.AllocationLifetime.Scope or len(writers) < 2:
+            if not desc.lifetime.is_automatic or len(writers) < 2:
                 continue
             if named is None:
                 named = set(control_reads(sdfg))

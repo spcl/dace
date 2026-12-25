@@ -538,7 +538,7 @@ def test_a_persistent_device_buffer_is_one_static_allocation(language: str, pool
     assert "__cpf_persistent_tmp" not in (rendering.device_code or "")
 
 
-@pytest.mark.parametrize("lifetime", ["Scope", "SDFG"])
+@pytest.mark.parametrize("lifetime", ["Automatic", "SDFG"])
 def test_a_device_buffer_the_gpu_pipeline_makes_persistent_is_one_static_allocation(lifetime: str):
     # The GPU pipeline runs MakeTransientsPersistent while generating code (after MoveArrayOutOfKernel), after CPF
     # demoted the lifetimes and named the buffers it holds: the buffer reaches allocation Persistent all the same.
@@ -555,7 +555,7 @@ def test_a_device_buffer_sized_by_an_assigned_symbol_stays_one_allocation_per_ca
     # M is assigned inside the program, so no single size holds across calls: the buffer keeps its per-call pair.
     name = "cpf_device_assigned_extent"
     rendering = render(
-        persistent_device_sdfg(name, dace.dtypes.AllocationLifetime.Scope, assigned_extent=True),
+        persistent_device_sdfg(name, dace.dtypes.AllocationLifetime.Automatic, assigned_extent=True),
         language="cuda",
         check_compiles=False,
     )

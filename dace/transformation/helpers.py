@@ -1468,7 +1468,7 @@ def replicate_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> S
     memo = {}
     # Rename only scope/state-lifetime transients local to and written in the scope; longer lifetimes keep names.
     scope_nodes = OrderedSet(scope.nodes())
-    local_lifetimes = (dtypes.AllocationLifetime.Scope, dtypes.AllocationLifetime.State)
+    local_lifetimes = (dtypes.AllocationLifetime.Automatic, dtypes.AllocationLifetime.State)
     scope_local: OrderedSet[str] = OrderedSet(
         n.data
         for n in scope_nodes

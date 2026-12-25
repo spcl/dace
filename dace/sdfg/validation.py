@@ -427,17 +427,14 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] | None = None, **
             if name is not None and not dtypes.validate_name(name):
                 raise InvalidSDFGError(f"Invalid array name {name}", sdfg, None)
             # Allocation lifetime checks
-            if isinstance(desc, (dt.View, dt.Reference)) and desc.lifetime != dtypes.AllocationLifetime.Scope:  # type: ignore[union-attr]  # lifetime is a Data property
+            if isinstance(desc, (dt.View, dt.Reference)) and not desc.lifetime.is_automatic:  # type: ignore[union-attr]  # lifetime is a Data property
                 raise InvalidSDFGError(
                     f'View or reference "{name}" has {desc.lifetime} allocation lifetime; views and references '  # type: ignore[union-attr]  # see above
-                    "only support Scope lifetime",
+                    "only support Automatic lifetime",
                     sdfg,
                     None,
                 )
-            if (
-                desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External)
-                and desc.storage == dtypes.StorageType.Register
-            ):
+            if desc.lifetime.outlives_call and desc.storage == dtypes.StorageType.Register:
                 raise InvalidSDFGError(
                     f"Array {name} cannot be both persistent/external and use Register as "
                     "storage type. Please use a different storage location.",

@@ -448,7 +448,7 @@ def privatize_scratch(entry: nodes.MapEntry, state: SDFGState) -> None:
     }
     for sdfg, name in private_scratch(entry, state, map_body(entry, state)) or []:
         if sdfg is state.sdfg:
-            sdfg.arrays[name].lifetime = dtypes.AllocationLifetime.Scope
+            sdfg.arrays[name].lifetime = dtypes.AllocationLifetime.Automatic
             continue
         while id(sdfg) not in bodies and lifts(sdfg, name):
             sdfg, name = lift_scratch(sdfg, name)

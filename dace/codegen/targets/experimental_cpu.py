@@ -1446,7 +1446,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             return None
         if not desc.transient or node.data in sdfg.constants_prop:
             return None
-        if desc.lifetime != dtypes.AllocationLifetime.Scope:
+        if not desc.lifetime.is_automatic:
             return None
         if desc.storage not in VALUE_SCALAR_STORAGES:
             return None
@@ -2005,7 +2005,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             raw = None
             if variable_length_array and self.calling_codegen is self and not cpf_lowering.standalone():
                 raw = cpu.sized_stack_array(nodedesc.dtype, name, bound)
-            elif top_lifetime in cpu.BLOCK_LIFETIMES and not cpf_lowering.standalone_c():
+            elif not top_lifetime.outlives_sdfg and not cpf_lowering.standalone_c():
                 raw = cpu.uninitialized_stack_array(
                     nodedesc.dtype, name, bound, f"alignof({nodedesc.dtype.ctype})" if variable_length_array else "64"
                 )

@@ -42,7 +42,7 @@ def is_straight_line_map(state: SDFGState, entry: nodes.MapEntry) -> bool:
         if not isinstance(dst, nodes.AccessNode):
             return False
         desc = state.sdfg.arrays[dst.data]
-        if not desc.transient or desc.lifetime != dtypes.AllocationLifetime.Scope:
+        if not desc.transient or not desc.lifetime.is_automatic:
             return False
         # At the top level of a state the transient must live inside an enclosing map, not beside it
         if state.entry_node(dst) is None and state.sdfg.parent_nsdfg_node is None:

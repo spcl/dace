@@ -1362,7 +1362,7 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
                 dcopy_gpu = dc(dcopy)
                 dcopy_gpu.transient = True
                 dcopy_gpu.storage = dace.StorageType.GPU_Global
-                dcopy_gpu.lifetime = dtypes.AllocationLifetime.Scope
+                dcopy_gpu.lifetime = dtypes.AllocationLifetime.Automatic
                 nsdfg.add_datadesc(name + "_gpu", dcopy_gpu)
         nstate = nsdfg.add_state()
 

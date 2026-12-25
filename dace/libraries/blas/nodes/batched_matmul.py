@@ -1127,7 +1127,7 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
             for name, desc in [("_a", adesc), ("_b", bdesc), ("_c", cdesc)]:
                 dcopy = dc(desc)
                 dcopy.transient = False
-                dcopy.lifetime = dtypes.AllocationLifetime.Scope
+                dcopy.lifetime = dtypes.AllocationLifetime.Automatic
                 dcopy_gpu = dc(dcopy)
                 nsdfg.add_datadesc(name, dcopy)
                 if needs_copy:

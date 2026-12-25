@@ -20,7 +20,7 @@ def build() -> dace.SDFG:
     sdfg.add_array("y", [M], dace.float64)
     sdfg.add_array("b", [M], dace.float64)
     sdfg.add_transient("a", [M], dace.float64)
-    sdfg.add_transient("buf", ["M - j"], dace.float64, lifetime=dace.AllocationLifetime.Scope)
+    sdfg.add_transient("buf", ["M - j"], dace.float64, lifetime=dace.AllocationLifetime.Automatic)
     state = sdfg.add_state()
     a = state.add_access("a")
     state.add_mapped_tasklet(

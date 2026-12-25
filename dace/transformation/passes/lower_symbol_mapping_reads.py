@@ -127,7 +127,7 @@ class LowerSymbolMappingReads(ppl.Pass):
         else:
             described = desc.as_array() if isinstance(desc, data.View) else copy.deepcopy(desc)
             described.transient = False
-            described.lifetime = dtypes.AllocationLifetime.Scope
+            described.lifetime = dtypes.AllocationLifetime.Automatic
             renamed = {
                 str(sym): str(self.symbol_inside(state, node, sym)) for sym in sorted(desc.free_symbols, key=str)
             }

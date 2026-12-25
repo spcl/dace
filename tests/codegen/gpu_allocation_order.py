@@ -38,7 +38,7 @@ def test_allocation_requiring_map_variables():
         ("i+128",),
         dace.uint32,
         storage=dace.dtypes.StorageType.Register,
-        lifetime=dace.dtypes.AllocationLifetime.Scope,
+        lifetime=dace.dtypes.AllocationLifetime.Automatic,
     )
     gpu_a_helper_acc = state.add_access("gpu_A_helper")
 

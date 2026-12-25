@@ -26,7 +26,7 @@ from dace.transformation.transformation import explicit_cf_compatible
 
 #: Lifetimes a buffer may have to take part; Global and External ones belong to the program or the caller.
 REUSABLE_LIFETIMES = (
-    dtypes.AllocationLifetime.Scope,
+    dtypes.AllocationLifetime.Automatic,
     dtypes.AllocationLifetime.State,
     dtypes.AllocationLifetime.SDFG,
     dtypes.AllocationLifetime.Persistent,

@@ -17,10 +17,11 @@ from dace.transformation import transformation
 PERSISTENT_STORAGES = (dtypes.StorageType.CPU_Heap, dtypes.StorageType.GPU_Global, dtypes.StorageType.Default)
 
 #: Lifetimes a promotion would DEMOTE: Global belongs to the program, External to the caller.
-STRONGER_THAN_PERSISTENT = (
-    dtypes.AllocationLifetime.Persistent,
-    dtypes.AllocationLifetime.Global,
-    dtypes.AllocationLifetime.External,
+#: Lifetimes this pass may replace. Any other ``Scope`` or ``Region`` level is the caller's explicit request.
+WIDENABLE_LIFETIMES = (
+    dtypes.AllocationLifetime.Automatic,
+    dtypes.AllocationLifetime.State,
+    dtypes.AllocationLifetime.SDFG,
 )
 
 
@@ -203,7 +204,7 @@ class MakeTransientsPersistent(ppl.Pass):
                     or not desc.transient
                     or type(desc) is not dt.Array
                     or desc.storage not in PERSISTENT_STORAGES
-                    or desc.lifetime in STRONGER_THAN_PERSISTENT
+                    or desc.lifetime not in WIDENABLE_LIFETIMES
                     or (
                         all(is_unit(extent, unit_extents) for extent in desc.shape)
                         and (desc.storage != dtypes.StorageType.GPU_Global or dnode.setzero)
@@ -219,7 +220,7 @@ class MakeTransientsPersistent(ppl.Pass):
                     # maps alone one buffer serves every iteration in turn, whatever its lifetime.
                     if desc.storage == dtypes.StorageType.Default or not (
                         only_sequential_maps_around(state, dnode)
-                        or not (self.toplevel_only or desc.lifetime == dtypes.AllocationLifetime.Scope)
+                        or not (self.toplevel_only or desc.lifetime.is_automatic)
                     ):
                         if desc.storage != dtypes.StorageType.GPU_Global:
                             refused.add(dnode.data)

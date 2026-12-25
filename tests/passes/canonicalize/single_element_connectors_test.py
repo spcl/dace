@@ -50,7 +50,7 @@ def written_by_a_helper_sdfg() -> dace.SDFG:
     sdfg = dace.SDFG("single_element_written_by_a_helper")
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("b", [N], dace.float64)
-    sdfg.add_transient("t", [1, 1], dace.float64, lifetime=dace.dtypes.AllocationLifetime.Scope)
+    sdfg.add_transient("t", [1, 1], dace.float64, lifetime=dace.dtypes.AllocationLifetime.Automatic)
     state = sdfg.add_state("main")
     entry, exit_ = state.add_map("m", {"i": "0:N"})
     sdfg.add_scalar("ai", dace.float64, transient=True)

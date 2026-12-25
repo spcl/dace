@@ -122,7 +122,7 @@ from dace.transformation.passes.scalar_fission import (
 
 #: Array lifetimes we are allowed to attach a privatized scalar to (the scalar follows
 #: the same scoping rules; persistent / global lifetimes are out of scope for v1).
-_PRIVATIZABLE_LIFETIMES = (dtypes.AllocationLifetime.Scope, dtypes.AllocationLifetime.SDFG)
+_PRIVATIZABLE_LIFETIMES = (dtypes.AllocationLifetime.Automatic, dtypes.AllocationLifetime.SDFG)
 
 
 class _Reach:
@@ -927,7 +927,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
         c_str = re.sub(r"\W+", "_", c_str).strip("_")
         base = f"{arr_name}_at_{c_str}_promoted"
         scalar_name, _ = sdfg.add_scalar(
-            base, desc.dtype, transient=True, lifetime=dtypes.AllocationLifetime.Scope, find_new_name=True
+            base, desc.dtype, transient=True, lifetime=dtypes.AllocationLifetime.Automatic, find_new_name=True
         )
 
         # Prologue: insert a state at the head of the loop body that copies arr[c] -> t.
@@ -1013,7 +1013,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
             f"{promoted.data}_picked",
             sdfg.arrays[promoted.data].dtype,
             transient=True,
-            lifetime=dtypes.AllocationLifetime.Scope,
+            lifetime=dtypes.AllocationLifetime.Automatic,
             find_new_name=True,
         )[0]
         select = state.add_tasklet(

@@ -201,7 +201,7 @@ class SplitLocalTransients(ppl.Pass):
             and not isinstance(desc, data.View)
             and desc.transient
             and bool(desc.free_symbols)
-            and desc.lifetime == dtypes.AllocationLifetime.Scope
+            and desc.lifetime.is_automatic
         )
 
     @staticmethod

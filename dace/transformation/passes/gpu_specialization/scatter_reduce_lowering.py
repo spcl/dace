@@ -209,7 +209,7 @@ def add_copy(sdfg: SDFG, name: str, slices: int | None, per_warp: bool = False) 
             total_size=slices * elements,
             storage=dtypes.StorageType.GPU_Shared,
             transient=True,
-            lifetime=dtypes.AllocationLifetime.Scope,
+            lifetime=dtypes.AllocationLifetime.Automatic,
             find_new_name=True,
         )[0]
     if slices is None:
@@ -221,7 +221,7 @@ def add_copy(sdfg: SDFG, name: str, slices: int | None, per_warp: bool = False) 
             total_size=elements,
             storage=dtypes.StorageType.GPU_Shared,
             transient=True,
-            lifetime=dtypes.AllocationLifetime.Scope,
+            lifetime=dtypes.AllocationLifetime.Automatic,
             find_new_name=True,
         )[0]
     return sdfg.add_array(

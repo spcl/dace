@@ -323,7 +323,7 @@ def test_a_row_scratch_read_after_the_map_keeps_every_row():
         and len(desc.shape) == 2
         and str(desc.shape[0]) == "1"
         and str(desc.shape[1]) != "1"
-        and desc.lifetime != dace.AllocationLifetime.Scope
+        and not desc.lifetime.is_automatic
     ]
     assert not shared_rows, shared_rows
     A, B, C = np.random.default_rng(10).random((7, 5)), np.zeros((7, 5)), np.zeros((7, 5))

@@ -96,7 +96,7 @@ def stage_on_device(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG, taskl
             cin_on_gpu = cin_desc.storage == dtypes.StorageType.GPU_Global
             staged = dc(c_desc)
             staged.transient = True
-            staged.lifetime = dtypes.AllocationLifetime.Scope
+            staged.lifetime = dtypes.AllocationLifetime.Automatic
             staged.storage = dtypes.StorageType.GPU_Global if cin_on_gpu else dtypes.StorageType.Default
             nsdfg.add_datadesc("_cin_staged", staged)
             start_state = nsdfg.add_state(f"{node.label}_stage_cin", is_start_block=True)
@@ -114,7 +114,7 @@ def stage_on_device(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG, taskl
     device = {}
     for conn in CONNECTORS:
         desc = dc(nsdfg.arrays[conn])
-        desc.lifetime = dtypes.AllocationLifetime.Scope
+        desc.lifetime = dtypes.AllocationLifetime.Automatic
         desc.transient = True
         desc.storage = dace.StorageType.GPU_Global
         nsdfg.add_datadesc(f"{conn}_gpu", desc)

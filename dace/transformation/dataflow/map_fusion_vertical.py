@@ -13,7 +13,7 @@ from typing import (
 from ordered_set import OrderedSet
 
 import dace
-from dace import data, dtypes, properties, subsets, symbolic, transformation
+from dace import data, properties, subsets, symbolic, transformation
 from dace import graphlib as nx
 from dace.sdfg import SDFG, SDFGState, dealias, graph, nodes, propagation
 from dace.sdfg.analysis import cfg as cfg_analysis
@@ -1996,7 +1996,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             # If this Map is the only writer and nothing else keeps the element alive, reading a skipped one is undefined
             if any(p.data.dynamic for p in producers) and (
                 self.is_shared_data(edge.dst, state, sdfg)
-                or edge.dst.desc(sdfg).lifetime != dtypes.AllocationLifetime.Scope
+                or not edge.dst.desc(sdfg).lifetime.is_automatic
                 or self._in_a_cycle(state)
             ):
                 in_place.add(edge.dst.data)

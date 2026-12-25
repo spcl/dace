@@ -11,6 +11,7 @@ from enum import Enum, auto
 
 from dace import serialize
 from dace.attr_enum import ExtensibleAttributeEnum
+from dace.dtypes import AllocationLifetime
 
 
 @dataclass(frozen=True)
@@ -199,6 +200,28 @@ def test_serialization_nestedclass():
     assert plane_restored == plane
 
 
+def test_alias():
+    """An alias is another name of the same object, and not a member of its own."""
+
+    class Fruit(ExtensibleAttributeEnum):
+        APPLE = auto()
+
+        @dataclass(frozen=True)
+        class BERRY:
+            color: str
+
+        BLUEBERRY = BERRY(color="blue")
+        PEAR = auto()
+
+    assert Fruit.BLUEBERRY is Fruit["BLUEBERRY"] is Fruit.BERRY(color="blue")
+    assert Fruit.BLUEBERRY.name == "BERRY"
+    assert Fruit.BLUEBERRY == Fruit.BERRY
+    assert Fruit.BLUEBERRY.color == "blue"
+    assert [member.name for member in Fruit] == ["APPLE", "PEAR", "BERRY"]
+    assert Fruit.APPLE.value != Fruit.PEAR.value
+    assert pickle.loads(pickle.dumps(AllocationLifetime.State)) is AllocationLifetime.Scope(levels_up=-1)
+
+
 def test_pickling():
     """Templates, their instances and plain members pickle back to the same object; a nested dataclass alone does
     not, since the enum member took its name."""
@@ -231,5 +254,6 @@ if __name__ == "__main__":
     test_attrenum_add_member()
     test_serialization()
     test_serialization_nestedclass()
+    test_alias()
     test_pickling()
     test_dace_imports_without_the_enum_class_warning()

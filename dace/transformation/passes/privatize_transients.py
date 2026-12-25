@@ -293,7 +293,7 @@ def privatize_connector(
     restate()
     desc = nest.sdfg.arrays[connector]
     desc.transient = True
-    desc.lifetime = dtypes.AllocationLifetime.Scope
+    desc.lifetime = dtypes.AllocationLifetime.Automatic
     # Also removes the connectors and the orphaned outer access nodes
     for edge in bound:
         state.remove_memlet_path(edge)
@@ -325,7 +325,7 @@ def apply_privatization(sdfg: SDFG, plan: Privatization) -> None:
         total_size=math.prod(shape),
         offset=[0] * len(shape),
     )
-    private.lifetime = dtypes.AllocationLifetime.Scope
+    private.lifetime = dtypes.AllocationLifetime.Automatic
     offset = subsets.Range.from_indices(
         [plan.slab.ndrange()[d][0] if d in plan.map_dims else 0 for d in range(len(inner_desc.shape))]
     )

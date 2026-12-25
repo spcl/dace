@@ -1449,7 +1449,7 @@ def test_invariant_sized_temporary_is_privatized_per_iteration():
     assert dace.symbolic.equal(maps[0].map.range.num_elements(), dace.symbol("N"))
     holders = [sd for sd in sdfg.all_sdfgs_recursive() if "tmp" in sd.arrays and sd.arrays["tmp"].transient]
     assert len(holders) == 1 and "tmp" not in sdfg.arrays
-    assert holders[0].arrays["tmp"].lifetime == dace.dtypes.AllocationLifetime.Scope
+    assert holders[0].arrays["tmp"].lifetime.is_automatic
     sdfg.validate()
     assert sdfg.apply_transformations([LoopToMap]) == 0
 

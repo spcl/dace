@@ -34,7 +34,7 @@ def sdfg_with_transient(storage: dtypes.StorageType, lifetime: dtypes.Allocation
     ],
 )
 def test_a_top_level_transient_is_persistent_only_on_heap_or_global_storage(storage, persistent):
-    sdfg = sdfg_with_transient(storage, dtypes.AllocationLifetime.Scope, in_map=False)
+    sdfg = sdfg_with_transient(storage, dtypes.AllocationLifetime.Automatic, in_map=False)
 
     make_transients_persistent(sdfg, dace.DeviceType.CPU)
 

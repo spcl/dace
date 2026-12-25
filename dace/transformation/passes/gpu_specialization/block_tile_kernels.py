@@ -299,11 +299,7 @@ LanePrivate = OrderedSet[tuple[SDFG, str]]
 def per_thread_allocation(sdfg: SDFG, name: str) -> bool:
     """A kernel holding every access to such a transient gives each thread a copy, ``GPU_Global`` included."""
     desc = sdfg.arrays[name]
-    return (
-        desc.transient
-        and desc.lifetime == dtypes.AllocationLifetime.Scope
-        and desc.storage != dtypes.StorageType.GPU_Shared
-    )
+    return desc.transient and desc.lifetime.is_automatic and desc.storage != dtypes.StorageType.GPU_Shared
 
 
 def lane_private_containers(state: SDFGState, kernel: nodes.MapEntry) -> LanePrivate:

@@ -21,7 +21,9 @@ def _build_split_scope_transient_sdfg():
     sdfg.add_array("C", (L,), dace.float64, storage=GPU)
     sdfg.add_array("out", (L,), dace.float64, storage=GPU)
     # Shape on the LoopRegion-assigned (non-free) symbol -> split-alloc path.
-    sdfg.add_transient("tmp", (length_sym,), dace.float64, storage=GPU, lifetime=dace.dtypes.AllocationLifetime.Scope)
+    sdfg.add_transient(
+        "tmp", (length_sym,), dace.float64, storage=GPU, lifetime=dace.dtypes.AllocationLifetime.Automatic
+    )
 
     init = sdfg.add_state("init", is_start_block=True)
     loop = LoopRegion(

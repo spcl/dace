@@ -24,7 +24,7 @@ import copy
 from typing import Any
 
 import dace
-from dace import dtypes, properties, transformation
+from dace import properties, transformation
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation.dataflow import map_fusion_helper as mfhelper
@@ -56,7 +56,7 @@ class DistributeTaskletIntoMap(transformation.SingleStateTransformation):
             return False
 
         desc = access.desc(sdfg)
-        if not desc.transient or desc.lifetime != dtypes.AllocationLifetime.Scope:
+        if not desc.transient or not desc.lifetime.is_automatic:
             return False
         # A larger buffer would make the per-iteration private copy expensive.
         if desc.total_size != 1:

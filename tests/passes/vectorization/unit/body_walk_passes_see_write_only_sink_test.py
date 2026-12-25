@@ -47,7 +47,7 @@ def attach_scratch_sink(sdfg: dace.SDFG, state: SDFGState, map_entry: nodes.MapE
         dace.float64,
         storage=dace.dtypes.StorageType.Register,
         transient=True,
-        lifetime=dace.dtypes.AllocationLifetime.Scope,
+        lifetime=dace.dtypes.AllocationLifetime.Automatic,
     )
     stage = state.add_tasklet("stage", {}, {"o"}, "o = 0.0")
     state.add_nedge(map_entry, stage, dace.Memlet())

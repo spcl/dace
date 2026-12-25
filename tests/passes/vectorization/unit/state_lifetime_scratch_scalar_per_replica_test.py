@@ -49,7 +49,7 @@ def replica_scratch_names(lifetime: dace.AllocationLifetime) -> set:
 @pytest.mark.parametrize(
     "lifetime, renamed",
     [
-        (dace.AllocationLifetime.Scope, True),
+        (dace.AllocationLifetime.Automatic, True),
         (dace.AllocationLifetime.State, True),
         (dace.AllocationLifetime.Persistent, False),
     ],

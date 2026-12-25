@@ -139,7 +139,12 @@ class CarveTransientsFromWorkspace(ppl.Pass):
                 or not placeable_type(desc)
                 or desc.storage not in held
                 or desc.lifetime in (dtypes.AllocationLifetime.Global, dtypes.AllocationLifetime.External)
-                or (desc.lifetime is dtypes.AllocationLifetime.Scope and name in in_maps)
+                or (desc.lifetime.is_automatic and name in in_maps)
+                # Any other level is the caller's explicit request
+                or (
+                    (desc.lifetime.is_scope or desc.lifetime.is_region)
+                    and desc.lifetime not in (dtypes.AllocationLifetime.State, dtypes.AllocationLifetime.SDFG)
+                )
                 or (desc.lifetime is not dtypes.AllocationLifetime.SDFG and name in zeroed)
                 or not {str(s) for s in symbolic.symlist(desc.total_size)} <= arguments
             ):

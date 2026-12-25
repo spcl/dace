@@ -109,22 +109,15 @@ class AllocationScopes(ppl.Pass):
 
     def apply_pass(self, top_sdfg: SDFG, pipeline_res: dict) -> dict[str, dict]:
         """
-        :return: ``data_states``, ``root_data_states`` and ``meta_symbols`` keyed by CFG id.
+        :return: ``root_data_states`` and ``meta_symbols`` keyed by CFG id.
         """
-        data_states: dict[int, dict[str, list[SDFGState]]] = {}
         root_data_states: dict[int, dict[str, set[SDFGState]]] = {}
         meta_symbols: dict[int, set[str]] = {}
 
         for sdfg in top_sdfg.all_sdfgs_recursive():
-            by_data: dict[str, list[SDFGState]] = collections.defaultdict(list)
             by_root: dict[str, set[SDFGState]] = collections.defaultdict(set)
-            # ``sdfg.states()`` order (not topological); the consumer relies on it to place allocations.
             for state in sdfg.states():
-                seen: set[str] = set()
                 for node in state.data_nodes():
-                    if node.data not in seen:
-                        seen.add(node.data)
-                        by_data[node.data].append(state)
                     by_root[node.root_data].add(state)
 
             meta: set[str] = set()
@@ -133,12 +126,10 @@ class AllocationScopes(ppl.Pass):
             for cfg in sdfg.all_control_flow_regions():
                 meta |= cfg.used_symbols(all_symbols=True, with_contents=False)
 
-            data_states[sdfg.cfg_id] = by_data
             root_data_states[sdfg.cfg_id] = by_root
             meta_symbols[sdfg.cfg_id] = meta
 
         return {
-            "data_states": data_states,
             "root_data_states": root_data_states,
             "meta_symbols": meta_symbols,
         }

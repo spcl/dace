@@ -99,7 +99,7 @@ def is_candidate(desc: dt.Data) -> bool:
     return (
         type(desc) in (dt.Scalar, dt.Array)
         and desc.transient
-        and desc.lifetime == dtypes.AllocationLifetime.Scope
+        and desc.lifetime.is_automatic
         and dtypes.can_access(dtypes.ScheduleType.CPU_Multicore, desc.storage)
         and all(to_int(d) is not None for d in desc.shape)
         # thrust::complex (dace::complex* under CUDA/HIP) has no constexpr constructor

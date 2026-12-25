@@ -175,7 +175,7 @@ def test_a_write_through_a_view_counts(matched_through_view: bool):
 @pytest.mark.parametrize(
     "lifetime, plain",
     [
-        (dace.AllocationLifetime.Scope, True),
+        (dace.AllocationLifetime.Automatic, True),
         (dace.AllocationLifetime.State, True),
         (dace.AllocationLifetime.SDFG, True),
         (dace.AllocationLifetime.Global, False),

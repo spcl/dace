@@ -134,7 +134,7 @@ def call_scratch_lifetime(
         root = root.parent_sdfg
     resolved = size_symbols_at_root(parent_sdfg, names)
     if resolved is None or not resolved <= persistent_size_symbols(root):
-        return dtypes.AllocationLifetime.Scope
+        return dtypes.AllocationLifetime.Automatic
     return dtypes.AllocationLifetime.Persistent
 
 
