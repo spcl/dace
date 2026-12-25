@@ -93,6 +93,15 @@ def old_value(state: SDFGState, write: MultiConnectorEdge) -> MultiConnectorEdge
     earlier = [node for node in written if node in before]
     if any(node not in before and not nx.has_path(state.nx, write.dst, node) for node in written):
         return None  # A write without an order to this one
+    leaving = state.in_edges(state.exit_node(entry)) if entry is not None else []
+    if any(
+        not isinstance(edge.src, nd.AccessNode)
+        and not edge.data.is_empty()
+        and edge.data.data == write.dst.data
+        and not nx.has_path(state.nx, write.dst, edge.src)
+        for edge in leaving
+    ):
+        return None  # A write straight to the exit has no access node: no edge carries its value
     if earlier:
         last = [node for node in earlier if not any(nx.has_path(state.nx, node, o) for o in earlier if o is not node)]
         stores = [edge for edge in state.in_edges(last[0]) if not edge.data.is_empty()]
