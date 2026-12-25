@@ -439,90 +439,113 @@ class BackwardPassGenerator:
     def _fill_interstate_edge_conditions_in_scope(self, graph: SDFG | LoopRegion) -> None:
         """
         Get all the nodes within this graph in topological order,
-        Connect the states and call the function recursively on the nested scopes.
+        fill the backward interstate edge conditions, and recurse on nested loop regions.
         """
-        # A dictionary that keeps track of the conditions necessary to reach a state in the forward passs
-        conditions_map: dict[SDFGState, str] = {}
+        # Collect only the forward nodes belonging to this scope (when separate_sdfgs=False,
+        # reversed nodes also live in self.sdfg and are skipped here).
+        fwd_nodes = {n for n in graph.nodes() if n in self.reversed_states_map or n in self.reversed_loops_map}
+        if not fwd_nodes:
+            return
+
+        # Compute immediate dominators and post-dominators on the forward subgraph so that
+        # merge points post-dominating their immediate dominator collapse back to its path
+        # condition (e.g., an if/else merge collapses "(c) or (not c)" back to "1").
+        fwd_nx = graph.nx.subgraph(fwd_nodes)
+        start_node = graph.start_block
+        idom = dace_utils.immediate_dominators(fwd_nx, start_node) if start_node in fwd_nodes else {}
+        sinks = [n for n in fwd_nodes if fwd_nx.out_degree(n) == 0]
+        postdoms: dict[dstate.ControlFlowBlock, set[dstate.ControlFlowBlock]] = {}
+        if sinks:
+            rev_nx = fwd_nx.reverse(copy=True)
+            virtual_sink = object()
+            for sink in sinks:
+                rev_nx.add_edge(virtual_sink, sink)
+            ipdom = dace_utils.immediate_dominators(rev_nx, virtual_sink)
+            for n in fwd_nodes:
+                if n in ipdom:
+                    ancestors = set()
+                    cur = n
+                    while cur != virtual_sink:
+                        ancestors.add(cur)
+                        nxt = ipdom.get(cur)
+                        if nxt is None or nxt == cur:
+                            break
+                        cur = nxt
+                    postdoms[n] = ancestors
+
+        # A dictionary that keeps track of the conditions necessary to reach a node in the forward pass
+        conditions_map: dict[dstate.ControlFlowBlock, str] = {}
 
         # Iterate through all the nodes in topological order
-        nodes = dace_utils.dfs_topological_sort(graph, graph.source_nodes())
-        for node in nodes:
-            # A list of the conditions on all the in edges for this state
-            in_edges_conditions: list[str] = []
-            if isinstance(node, SDFG) or isinstance(node, LoopRegion):
-                # if this is not a reversed loop region
-                if not node in self.reversed_loops_map:
-                    continue
+        sorted_nodes = dace_utils.dfs_topological_sort(graph, graph.source_nodes())
+        for node in sorted_nodes:
+            if node not in fwd_nodes:
+                continue
+
+            if isinstance(node, LoopRegion):
                 self._fill_interstate_edge_conditions_in_scope(node)
-            else:
-                if not isinstance(node, SDFGState):
-                    raise AutoDiffException(f"Expected SDFGState, got {type(node)}")
-                forward_state = node
-                parent_graph = forward_state.parent_graph
+            elif not isinstance(node, SDFGState):
+                raise AutoDiffException(f"Expected SDFGState or LoopRegion, got {type(node)}")
 
-                # if this is not a reversed state
-                if node not in self.reversed_states_map:
-                    continue
+            parent_graph = node.parent_graph
+            edges_list = parent_graph.in_edges(node)
 
-                # We will iterate through all the incoming edges to the forward state
-                edges_list = parent_graph.in_edges(forward_state)
+            # A list of the conditions on all the in edges for this node
+            in_edges_conditions: list[str] = []
+            has_unconditional = False
 
-                # If there are none, this is a start state
-                # If there is only one incoming edge, no condition necessary
-                if len(edges_list) < 2:
-                    conditions_map[forward_state] = "1"
+            for edge in edges_list:
+                # Get the src node
+                src_node = edge.src
 
-                for edge in edges_list:
-                    # Get the src state
-                    src_state = edge.src
+                # Get the condition to get to the source node in the forward pass
+                src_condition = conditions_map[src_node]
 
-                    # Get the condition to get to the source state in the forward pass
-                    src_state_condition = conditions_map[src_state]
+                # Add the condition in the current edge
+                current_edge_condition = edge.data.condition.as_string
 
-                    # Add the condition in the current edge
-                    current_edge_condition = edge.data.condition.as_string
+                # New backward edge condition
+                # Handle "1" (unconditional) to avoid creating expressions like "1 and condition"
+                if src_condition == "1" and current_edge_condition == "1":
+                    new_bwd_edge_condition = "1"
+                elif src_condition == "1":
+                    new_bwd_edge_condition = current_edge_condition
+                elif current_edge_condition == "1":
+                    new_bwd_edge_condition = src_condition
+                else:
+                    new_bwd_edge_condition = f"({src_condition}) and ({current_edge_condition})"
 
-                    # New backward edge condition
-                    # Handle "1" (unconditional) to avoid creating expressions like "1 and condition"
-                    if src_state_condition == "1" and current_edge_condition == "1":
-                        new_bwd_edge_condition = "1"
-                    elif src_state_condition == "1":
-                        new_bwd_edge_condition = current_edge_condition
-                    elif current_edge_condition == "1":
-                        new_bwd_edge_condition = src_state_condition
-                    else:
-                        new_bwd_edge_condition = f"({src_state_condition}) and ({current_edge_condition})"
-
+                # Only set conditions on backward edges at backward branch points (multiple
+                # incoming edges in the forward pass). A single incoming edge corresponds to
+                # a single unconditional outgoing edge in the backward pass.
+                if len(edges_list) > 1:
                     bwd_edge = self._get_backward_state_edge(edge)
-
-                    # Add the condition to the edge
                     bwd_edge.data.condition = CodeBlock(new_bwd_edge_condition)
 
                     # If there is a special case for the first iteration of the backward state
-                    if forward_state in self.loop_states_view_map:
-                        # Get the corresponding edge between the loop states
+                    if node in self.loop_states_view_map:
                         bwd_loop_edge = self._get_backward_loop_state_edge(edge)
-
-                        # Add the same condition to the edge
                         bwd_loop_edge.data.condition = CodeBlock(new_bwd_edge_condition)
 
-                    # Add the forward condition to the list to update the conditions_map dict
-                    if new_bwd_edge_condition != "1":
-                        # Only add the condition if it exists
-                        in_edges_conditions.append(new_bwd_edge_condition)
+                if new_bwd_edge_condition == "1":
+                    has_unconditional = True
+                else:
+                    in_edges_conditions.append(new_bwd_edge_condition)
 
-            # Update the conditions mapping
-            # This will be the logical or of all the saved conditions
-            # because we can reach this state by taking any of the incoming edges
-            if len(in_edges_conditions) == 0:
-                condition_for_state = "1"
+            # Determine the path condition to reach `node` in the forward pass.
+            # If `node` post-dominates its immediate dominator `dom`, it is reached iff `dom` is reached.
+            dom = idom.get(node)
+            if dom is not None and dom != node and node in postdoms.get(dom, ()):
+                condition_for_node = conditions_map[dom]
+            elif len(edges_list) == 0 or has_unconditional or len(in_edges_conditions) == 0:
+                condition_for_node = "1"
+            elif len(in_edges_conditions) == 1:
+                condition_for_node = in_edges_conditions[0]
             else:
-                condition_for_state = in_edges_conditions[0]
-                for i in range(1, len(in_edges_conditions)):
-                    condition_for_state += f" or {in_edges_conditions[i]}"
+                condition_for_node = " or ".join(f"({c})" for c in in_edges_conditions)
 
             # Since we are doing topological sort before iterating
-            conditions_map[node] = condition_for_state
+            conditions_map[node] = condition_for_node
 
     def _fill_interstate_edge_conditions(self) -> None:
         """
@@ -1205,7 +1228,7 @@ class BackwardPassGenerator:
         # Get the equivalent states in the backward pass
         if forward_state_src not in self.reversed_states_map and forward_state_src not in self.reversed_loops_map:
             raise AutoDiffException(f"Forward state source {forward_state_src} not found in reversed maps")
-        if forward_state_dst not in self.reversed_states_map and forward_state_src not in self.reversed_loops_map:
+        if forward_state_dst not in self.reversed_states_map and forward_state_dst not in self.reversed_loops_map:
             raise AutoDiffException(f"Forward state destination {forward_state_dst} not found in reversed maps")
 
         # Note that the src will become the destination
