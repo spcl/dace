@@ -420,3 +420,14 @@ def test_a_truncated_store_has_no_affine_range_and_does_not_crash():
     )
     assert element_range(sdfg, "cells") is None
     assert str(dace.symbolic.pystr_to_symbolic("trunc(v + 0.5)")) == "trunc(v + 0.5)"
+
+
+def test_a_stored_truth_value_has_no_affine_range_and_does_not_crash():
+    """Reproducer (blasst): a map that stores a comparison, ``o = i < 3``, raised ``'StrictLessThan' object has no
+    attribute 'is_polynomial'`` out of the offload."""
+    sdfg = dace.SDFG("stored_flags")
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_transient("flags", ["n"], dace.bool_)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    fill.add_mapped_tasklet("flag", {"i": "0:n"}, {}, "o = i < 3", {"o": dace.Memlet("flags[i]")}, external_edges=True)
+    assert element_range(sdfg, "flags") is None

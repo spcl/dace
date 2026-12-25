@@ -1217,6 +1217,7 @@ class MapFission(transformation.SingleStateTransformation):
 
                 to_correct = [(e, e.src) for e in external_edges_entry] + [(e, e.dst) for e in external_edges_exit]
                 corrected_nodes = set()
+                corrected_edges: set[tuple[int, bool]] = set()
                 for edge, node in to_correct:
                     if isinstance(node, nodes.AccessNode):
                         if node in corrected_nodes:
@@ -1253,6 +1254,10 @@ class MapFission(transformation.SingleStateTransformation):
                                     continue  # ordering edge: no subset
                                 # A copy memlet naming the other container holds this node's side in ``other_subset``
                                 on_other_subset = e.data.data != node.data and e.data.other_subset is not None
+                                key = (id(e), on_other_subset)
+                                if key in corrected_edges:
+                                    continue
+                                corrected_edges.add(key)
                                 if not already_integrated:
                                     if on_other_subset:
                                         side = mm.Memlet(data=node.data, subset=dcpy(e.data.other_subset))
@@ -1293,11 +1298,14 @@ class MapFission(transformation.SingleStateTransformation):
             # A copy between two access nodes of the body is no component: it leaves the new maps like the
             # border edges do, so it spans all iterations instead of naming the removed map's parameters
             lifted_nodes = set(top_access)
+            widened_edges: set[tuple[int, bool]] = set()
             for node in subgraph.nodes():
                 if isinstance(node, nodes.AccessNode) and node.data in arrays:
                     is_scalar_like = node.data in scalar_like_arrays
                     for edge in state.all_edges(node):
                         for e in state.memlet_tree(edge):
+                            if e.data.is_empty():
+                                continue
                             # Prepend map dimensions to memlet
                             # NOTE: Do this only for the subset corresponding to `node.data`. If the edge is copying
                             # to/from another AccessNode, the other data may not need extra dimensions. For example, see
@@ -1331,12 +1339,14 @@ class MapFission(transformation.SingleStateTransformation):
                             else:
                                 map_ranges = [(idx, idx, 1) for idx in squeezed_idx]
                             if e.data.data == node.data:
-                                if e.data.subset:
+                                if e.data.subset and (id(e), False) not in widened_edges:
+                                    widened_edges.add((id(e), False))
                                     if is_scalar_like:
                                         e.data.subset = subsets.Range(map_ranges)
                                     else:
                                         e.data.subset = subsets.Range(map_ranges + e.data.subset.ranges)
-                            elif e.data.other_subset:
+                            elif e.data.other_subset and (id(e), True) not in widened_edges:
+                                widened_edges.add((id(e), True))
                                 if is_scalar_like:
                                     e.data.other_subset = subsets.Range(map_ranges)
                                 else:

@@ -5439,6 +5439,9 @@ def tile_extent(max_elem: Any, min_elem: Any) -> Any:
 def affine_coefficients(expr: Any, sym: Any) -> tuple[Any, Any] | None:
     """``(a, b)`` with ``expr == a*sym + b`` and neither depending on `sym` (matched by name), else ``None``."""
     expr = pystr_to_symbolic(expr)
+    # A comparison or a boolean operation is no number
+    if not isinstance(expr, sympy.Expr):
+        return None
     var = free_symbol_like(expr, pystr_to_symbolic(sym))
     if var is None:
         return sympy.Integer(0), expr

@@ -196,10 +196,18 @@ def flatten_collapsed_map(state: SDFGState, entry: nodes.MapEntry) -> nodes.MapE
         points.append((point, point, 1))
     total = " * ".join(f"({n})" for n in sizes)
     flat_entry, flat_exit = state.add_map(f"{entry.map.label}_flat", {flat: f"0:{total}"})
-    for edge in state.in_edges(entry):
-        xfh.reconnect_edge_through_map(state, edge, flat_entry, True)
-    for edge in state.out_edges(state.exit_node(entry)):
-        xfh.reconnect_edge_through_map(state, edge, flat_exit, False)
+    in_edges = list(state.in_edges(entry))
+    if in_edges:
+        for edge in in_edges:
+            xfh.reconnect_edge_through_map(state, edge, flat_entry, True)
+    else:
+        state.add_nedge(flat_entry, entry, Memlet())
+    out_edges = list(state.out_edges(state.exit_node(entry)))
+    if out_edges:
+        for edge in out_edges:
+            xfh.reconnect_edge_through_map(state, edge, flat_exit, False)
+    else:
+        state.add_nedge(state.exit_node(entry), flat_exit, Memlet())
     flat_entry.specialization_hint, entry.specialization_hint = entry.specialization_hint, None
     entry.map.range = subsets.Range(points)
     entry.map.schedule = dtypes.ScheduleType.Sequential

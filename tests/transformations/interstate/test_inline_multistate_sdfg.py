@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for :class:`InlineMultistateSDFG`.
 
 Covers shapes that ``MapToForLoop`` and the
@@ -522,6 +523,45 @@ def test_a_mapped_symbol_a_parent_scope_binds_is_renamed():
 
     w = np.zeros(1)
     sdfg(y=np.zeros(8), w=w, M=3)
+    assert w[0] == 4.0
+
+
+def test_a_renamed_mapped_symbol_avoids_other_parent_scope_bound_names():
+    """Reproducer (swin_transformer_v2): when colliding inner ``k`` is renamed, it must also skip ``k_0`` if another
+    parent map/loop scope binds ``k_0``."""
+    sdfg = dace.SDFG("scope_named_like_renamed_mapped_symbol")
+    sdfg.add_array("y", [4, 2], dace.float64)
+    sdfg.add_array("w", [1], dace.float64)
+    sdfg.add_symbol("M", dace.int64)
+    first = sdfg.add_state("first", is_start_block=True)
+    first.add_mapped_tasklet(
+        "m",
+        {"k": "0:4", "k_0": "0:2"},
+        {},
+        "o = k + k_0",
+        {"o": dace.Memlet("y[k, k_0]")},
+        external_edges=True,
+    )
+    second = sdfg.add_state_after(first, "second")
+    inner = dace.SDFG("scope_named_like_renamed_mapped_symbol_inner")
+    inner.add_array("z", [1], dace.float64)
+    inner.add_symbol("k", dace.int64)
+    store = inner.add_state("store", is_start_block=True)
+    tasklet = store.add_tasklet("store", {}, {"o": None}, "o = k")
+    store.add_edge(tasklet, "o", store.add_write("z"), None, dace.Memlet("z[0]"))
+    bump = inner.add_state_after(store, "bump")
+    tasklet = bump.add_tasklet("bump", {"q": None}, {"o": None}, "o = q + 1")
+    bump.add_edge(bump.add_read("z"), None, tasklet, "q", dace.Memlet("z[0]"))
+    bump.add_edge(tasklet, "o", bump.add_write("z"), None, dace.Memlet("z[0]"))
+    nest = second.add_nested_sdfg(inner, {}, {"z": None}, symbol_mapping={"k": "M"})
+    second.add_edge(nest, "z", second.add_write("w"), None, dace.Memlet("w[0]"))
+
+    InlineMultistateSDFG.apply_to(sdfg, nested_sdfg=nest)
+    sdfg.validate()
+    assert "k_0" not in sdfg.symbols
+
+    w = np.zeros(1)
+    sdfg(y=np.zeros((4, 2)), w=w, M=3)
     assert w[0] == 4.0
 
 

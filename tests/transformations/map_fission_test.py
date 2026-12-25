@@ -1865,6 +1865,38 @@ def test_fission_declines_a_buffer_sized_by_the_map_parameter(size, nested):
     assert sdfg.apply_transformations(MapFission) == (0 if size == "i + 1" else 1)
 
 
+def test_fission_widens_border_transient_once_when_two_access_nodes_share_memlet_tree():
+    """Reproducer (conv3d_min_softmax): two AccessNodes of the same border transient sharing a memlet tree must not
+    prepend the fissioned map's dimensions twice."""
+    sdfg = dace.SDFG("border_shared_tree")
+    sdfg.add_array("a", [3, 2], dace.float64)
+    sdfg.add_array("out", [3], dace.float64)
+    sdfg.add_transient("buf", [2], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+
+    ome, omx = state.add_map("outer", {"i": "0:3"})
+    ime, imx = state.add_map("inner", {"j": "0:2"})
+    t1 = state.add_tasklet("scale", {"x"}, {"y"}, "y = x * 2.0")
+    buf_mid = state.add_access("buf")
+    buf_copy = state.add_access("buf")
+    t2 = state.add_tasklet("sum2", {"v"}, {"z"}, "z = v[0] + v[1]")
+
+    state.add_memlet_path(state.add_read("a"), ome, ime, t1, dst_conn="x", memlet=dace.Memlet("a[i, j]"))
+    state.add_memlet_path(t1, imx, buf_mid, src_conn="y", memlet=dace.Memlet("buf[j]"))
+    state.add_edge(buf_mid, None, buf_copy, None, dace.Memlet("buf[0:2]"))
+    state.add_edge(buf_copy, None, t2, "v", dace.Memlet("buf[0:2]"))
+    state.add_memlet_path(t2, omx, state.add_write("out"), src_conn="z", memlet=dace.Memlet("out[i]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(MapFission) == 1
+    sdfg.validate()
+
+    a = np.arange(6, dtype=np.float64).reshape(3, 2)
+    out = np.zeros(3, dtype=np.float64)
+    sdfg(a=a, out=out)
+    assert np.allclose(out, (a * 2.0).sum(axis=1))
+
+
 if __name__ == "__main__":
     test_subgraph()
     test_nested_sdfg()
