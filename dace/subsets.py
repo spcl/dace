@@ -4,6 +4,7 @@ import itertools
 import warnings
 from collections.abc import Sequence
 from functools import reduce
+from typing import TYPE_CHECKING
 
 import sympy as sp
 
@@ -33,6 +34,10 @@ def bounding_box_covers(subset_a: "Subset", subset_b: "Subset", facts: symbolic.
 
 class Subset:
     """Defines a subset of a data descriptor."""
+
+    if TYPE_CHECKING:
+        # Every concrete subset implements it.
+        def num_elements(self) -> symbolic.SymbolicType: ...
 
     def ndrange(self) -> list[tuple[symbolic.SymbolicType, symbolic.SymbolicType, symbolic.SymbolicType]]:
         """

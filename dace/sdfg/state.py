@@ -12,12 +12,13 @@ import itertools
 import re
 import sys
 import warnings
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from typing import (
     TYPE_CHECKING,
     Any,
     AnyStr,
+    Literal,
     Optional,
     Union,
     overload,
@@ -101,6 +102,15 @@ def last_condition_negates_the_others(conditions: tuple[str, ...]) -> bool:
         return parsed[-1] == sympy.Not(sympy.Or(*parsed[:-1]))
     except (TypeError, ValueError, SyntaxError):
         return False
+
+
+#: One map dimension: a range string, a subset, or a ``(begin, end, step)`` triple of bounds.
+MapBound = sympy.Basic | symbolic.SymExpr | int
+MapDimension = str | sbs.Subset | tuple[MapBound, MapBound, MapBound]
+#: The dimensions of a map by parameter name, as a mapping or as a list of pairs.
+MapRanges = Mapping[str, MapDimension] | list[tuple[str, MapDimension]]
+#: Connector names, or their types by name (None to infer one). The node's property takes a ``dict``, no other mapping.
+Connectors = AbstractSet[str] | dict[str, dtypes.typeclass] | dict[str, None] | dict[str, dtypes.typeclass | None]
 
 
 def _make_iterators(ndrange):
@@ -662,9 +672,15 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
         self._scope_leaves_cached = [scope for scope in st.values() if len(scope.children) == 0]
         return copy.copy(self._scope_leaves_cached)
 
+    @overload
     def scope_dict(
-        self, return_ids: bool = False, validate: bool = True
-    ) -> dict[nd.Node, Union["SDFGState", nd.Node, None]]:
+        self, return_ids: Literal[False] = False, validate: bool = True
+    ) -> dict[nd.Node, nd.EntryNode | None]: ...
+
+    @overload
+    def scope_dict(self, return_ids: Literal[True], validate: bool = True) -> dict[int, int | None]: ...
+
+    def scope_dict(self, return_ids: bool = False, validate: bool = True):
         """
         Return the scope dict, i.e. map every node inside the state to its enclosing scope or `None` if at global scope.
 
@@ -2332,8 +2348,8 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
     def add_tasklet(
         self,
         name: str,
-        inputs: set[str] | dict[str, dtypes.typeclass],
-        outputs: set[str] | dict[str, dtypes.typeclass],
+        inputs: Connectors,
+        outputs: Connectors,
         code: str,
         language: dtypes.Language = dtypes.Language.Python,
         state_fields: list[str] | None = None,
@@ -2521,7 +2537,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
     def add_map(
         self,
         name,
-        ndrange: dict[str, str | sbs.Subset] | list[tuple[str, str | sbs.Subset]],
+        ndrange: MapRanges,
         schedule=dtypes.ScheduleType.Default,
         unroll=False,
         debuginfo: dtypes.DebugInfo | None = None,
@@ -2586,7 +2602,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
     def add_mapped_tasklet(
         self,
         name: str,
-        map_ranges: dict[str, str | sbs.Subset] | list[tuple[str, str | sbs.Subset]],
+        map_ranges: MapRanges,
         inputs: dict[str, mm.Memlet],
         code: str,
         outputs: dict[str, mm.Memlet],
@@ -4260,7 +4276,7 @@ class AbstractControlFlowRegion(
 
     def add_state_before(
         self,
-        state: SDFGState,
+        state: ControlFlowBlock,
         label=None,
         is_start_block=False,
         condition: CodeBlock | None = None,
@@ -4297,7 +4313,7 @@ class AbstractControlFlowRegion(
 
     def add_state_after(
         self,
-        state: SDFGState,
+        state: ControlFlowBlock,
         label=None,
         is_start_block=False,
         condition: CodeBlock | None = None,

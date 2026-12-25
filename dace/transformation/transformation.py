@@ -379,7 +379,7 @@ class PatternTransformation(TransformationBase):
         annotate: bool = True,
         permissive: bool = False,
         save: bool = True,
-        **where: nd.Node | SDFGState,
+        **where: nd.Node | ControlFlowBlock,
     ):
         """
         Applies `can_be_applied()` and/or `apply()` to a given subgraph, defined by
@@ -471,7 +471,7 @@ class PatternTransformation(TransformationBase):
         annotate: bool = True,
         permissive: bool = False,
         save: bool = True,
-        **where: nd.Node | SDFGState,
+        **where: nd.Node | ControlFlowBlock,
     ):
         """
         Applies this transformation to a given subgraph, defined by a set of
@@ -517,7 +517,7 @@ class PatternTransformation(TransformationBase):
         options: dict[str, Any] | None = None,
         expr_index: int = 0,
         permissive: bool = False,
-        **where: nd.Node | SDFGState,
+        **where: nd.Node | ControlFlowBlock,
     ) -> bool:
         """
         Checks if the given transformation can be applied to a subgraph, defined by
