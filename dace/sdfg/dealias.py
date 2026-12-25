@@ -1331,7 +1331,7 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     # Process each data container that needs to be integrated. The names already spoken for in the
     # subtree are collected once and extended as names are minted, rather than re-walking the tree
     # for every container.
-    taken_names = names_in_subtree(sdfg)
+    taken_names = names_in_subtree(sdfg) if to_add_and_view else set()
     visited: set[str] = set()
     for inner_name, (parent_name, parent_desc, parent_memlet) in to_add_and_view.items():
         if inner_name in visited:
@@ -1392,8 +1392,8 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
         # Replace the original descriptor with the view
         sdfg.arrays[inner_name] = view_desc
 
-    # For each state, add access nodes and connections
-    for state in sdfg.states():
+    # Only scan states when we have views to connect.
+    for state in sdfg.states() if to_add_and_view else ():
         # Find relevant access nodes
         for view_node in state.data_nodes():
             if view_node.data not in to_add_and_view:
