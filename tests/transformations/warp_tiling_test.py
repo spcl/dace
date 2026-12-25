@@ -231,6 +231,70 @@ def test_warp_reduction_leaving_the_kernel_counts_the_global_once():
     np.testing.assert_allclose(y.get(), initial + A @ x, rtol=1e-12)
 
 
+def warp_matvec_nested_body() -> tuple[dace.SDFG, dace.nodes.MapEntry]:
+    """``warp_matvec_leaves`` with the product in a nested SDFG, whose connector is the whole of ``y``."""
+    sdfg = dace.SDFG("warp_matvec_nested_body")
+    body = dace.SDFG("body")
+    for name, shape in (("A", ["M", "N"]), ("x", ["N"]), ("y", ["M"])):
+        sdfg.add_array(name, shape, dace.float64, storage=dace.StorageType.GPU_Global)
+        body.add_array(name, shape, dace.float64, storage=dace.StorageType.GPU_Global)
+    inner = body.add_state()
+    mult = inner.add_tasklet("mult", {"a", "v"}, {"out"}, "out = a * v")
+    inner.add_edge(inner.add_read("A"), None, mult, "a", dace.Memlet("A[i, j]"))
+    inner.add_edge(inner.add_read("x"), None, mult, "v", dace.Memlet("x[j]"))
+    inner.add_edge(mult, "out", inner.add_write("y"), None, dace.Memlet("y[i]", wcr="lambda a, b: a + b"))
+    state = sdfg.add_state()
+    rows, rows_exit = state.add_map("rows", dict(i="0:M"), schedule=dace.ScheduleType.GPU_Device)
+    cols, cols_exit = state.add_map("cols", dict(j="0:N"))
+    nest = state.add_nested_sdfg(body, {"A", "x"}, {"y"}, {s: s for s in ("M", "N", "i", "j")})
+    for name in ("A", "x"):
+        state.add_memlet_path(
+            state.add_read(name),
+            rows,
+            cols,
+            nest,
+            dst_conn=name,
+            memlet=dace.Memlet.from_array(name, sdfg.arrays[name]),
+        )
+    into_y = dace.Memlet("y[i]", wcr="lambda a, b: a + b")
+    state.add_memlet_path(nest, cols_exit, rows_exit, state.add_write("y"), src_conn="y", memlet=into_y)
+    sdfg.validate()
+    return sdfg, rows
+
+
+def test_warp_reduction_restates_the_nested_connector_as_the_partial():
+    """The lanes' partial replaces the accumulator on the whole memlet tree, the nested SDFG's connector included."""
+    # Reproducer: qe_regterg, "Connector describes Array (nvec, nkb), not the container" in BlockTileKernels
+    sdfg, rows = warp_matvec_nested_body()
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+    sdfg.validate()
+    dace.sdfg.propagation.propagate_memlets_sdfg(sdfg)
+    ((nest, state),) = (
+        (node, parent)
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.NestedSDFG) and node.label == "body"
+    )
+    (out,) = state.out_edges(nest)
+    partial = state.sdfg.arrays[out.data.data]
+    assert isinstance(partial, dace.data.Scalar)
+    assert isinstance(nest.sdfg.arrays["y"], dace.data.Scalar)
+
+
+@pytest.mark.gpu
+def test_warp_reduction_from_a_nested_body_adds_every_product_once():
+    """The nested body folds into the lane partial, which is then added to ``y[i]``."""
+    import cupy as cp
+
+    sdfg, rows = warp_matvec_nested_body()
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+    m, n = 37, 300
+    rng = np.random.default_rng(0)
+    A, x, b = rng.random((m, n)), rng.random(n), rng.random(m)
+    y = cp.asarray(b)
+    sdfg(A=cp.asarray(A), x=cp.asarray(x), y=y, M=m, N=n)
+    np.testing.assert_allclose(y.get(), b + A @ x, rtol=1e-12)
+
+
 def warp_two_sums_through_one_connector() -> tuple[dace.SDFG, dace.nodes.MapEntry]:
     """``y[i] += A[i, :] @ x + B[i, :] @ x`` with both tasklets folding through one exit connector of the inner map."""
     sdfg = dace.SDFG("warp_two_sums_through_one_connector")

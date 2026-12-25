@@ -8,6 +8,7 @@ from dace import SDFG, Memlet, SDFGState, dtypes, nodes, properties, subsets, sy
 from dace import graphlib as nx
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.block_reduce import block_allreduce_code, block_redop
+from dace.sdfg import dealias
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.transformation import helpers as xfh
@@ -234,7 +235,8 @@ class WarpTiling(xf.SingleStateTransformation):
                             out_edge.src, out_edge.src_conn, newnode, None, copy.deepcopy(out_edge.data)
                         )
                         # The whole tree: several tasklets may fold into this element through one exit connector
-                        for e in nstate.memlet_tree(edge):
+                        tree = list(nstate.memlet_tree(edge))
+                        for e in tree:
                             e.data.data = name
                             e.data.subset = subsets.Range([(0, 0, 1)])
 
@@ -263,6 +265,11 @@ class WarpTiling(xf.SingleStateTransformation):
                         for outer in path[1:]:
                             outer.data.wcr = None
                         nstate.add_edge(wrt, "__out", out_edge.dst, out_edge.dst_conn, out_edge.data)
+                        # A nested SDFG feeding the tree still describes the accumulator's container, now the
+                        # partial. Restated once the scopes are whole again: the restatement resolves them
+                        for e in tree:
+                            if isinstance(e.src, nodes.NestedSDFG):
+                                dealias.reduce_connector(e.src.sdfg, e.src_conn, nsdfg.arrays[name])
                         # The value the kernel's earlier code (a zero fill) left, else the one from before the kernel
                         held = None if leaves else accumulator_source(nstate, nmap, out_edge.data.data)
                         if held is None and nstate is graph:
