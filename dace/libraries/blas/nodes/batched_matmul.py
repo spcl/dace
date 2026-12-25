@@ -502,6 +502,14 @@ def vendor_unsupported(node, state, sdfg, library: str, supported_types: tuple) 
     return unwalkable_batch(node, state, sdfg)
 
 
+def call_tasklet(node: dace.nodes.LibraryNode, dtype: dtypes.typeclass, code: str) -> dace.nodes.Tasklet:
+    """The tasklet of a vendor call. The matrices are pointers even for one element, whose memlet would bind a value."""
+    matrices = {connector: dtypes.pointer(dtype) for connector in ("_a", "_b", "_c")}
+    inputs = {connector: matrices.get(connector, ctype) for connector, ctype in node.in_connectors.items()}
+    outputs = {connector: matrices.get(connector, ctype) for connector, ctype in node.out_connectors.items()}
+    return dace.sdfg.nodes.Tasklet(node.name, inputs, outputs, code, language=dtypes.Language.CPP)
+
+
 @dace.library.expansion
 class ExpandBatchedMatMulMKL(ExpandTransformation):
     environments = [environments.intel_mkl.IntelMKL]
@@ -611,9 +619,7 @@ class ExpandBatchedMatMulMKL(ExpandTransformation):
         """.format_map(opt)
         )
 
-        tasklet = dace.sdfg.nodes.Tasklet(
-            node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
-        )
+        tasklet = call_tasklet(node, dtype, code)
         return tasklet
 
 
@@ -731,9 +737,7 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
             }}
         }}""".format_map(opt)
 
-        tasklet = dace.sdfg.nodes.Tasklet(
-            node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
-        )
+        tasklet = call_tasklet(node, dtype, code)
         return tasklet
 
 
@@ -790,9 +794,7 @@ class ExpandBatchedMatMulLIBXSMM(ExpandTransformation):
                    (({dtype}*)_c) + __ib*{stride_c});
         }}""".format_map(opt)
             )
-        return dace.sdfg.nodes.Tasklet(
-            node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
-        )
+        return call_tasklet(node, dtype, code)
 
 
 def cuda_ctype(dtype: dtypes.typeclass) -> str:
@@ -1080,9 +1082,7 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
             """
 
         code = call_prefix + call + call_suffix
-        tasklet = dace.sdfg.nodes.Tasklet(
-            node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
-        )
+        tasklet = call_tasklet(node, dtype, code)
 
         # If buffers are not on the GPU, copy them
         if wrapped:

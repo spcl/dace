@@ -57,6 +57,11 @@ def pure_dot_sdfg(node, parent_state, parent_sdfg, n=None):
     return sdfg, n, mul_program, dtype_result, (x, y, out)
 
 
+def pointer_operands(dtype: dtypes.typeclass) -> dict[str, dtypes.typeclass]:
+    """The operands of a vendor call: pointers even for one element, whose memlet would bind a value."""
+    return {connector: dtypes.pointer(dtype) for connector in ("_x", "_y")}
+
+
 @dace.library.expansion
 class ExpandDotPure(ExpandTransformation):
     """
@@ -231,7 +236,7 @@ class ExpandDotOpenBLAS(ExpandTransformation):
         code = f"_result = cblas_{func}({n}, _x, {stride_x}, _y, {stride_y});"
         # The return type is scalar in cblas_?dot signature
         tasklet = dace.sdfg.nodes.Tasklet(
-            node.name, node.in_connectors, {"_result": dtype}, code, language=dace.dtypes.Language.CPP
+            node.name, pointer_operands(dtype), {"_result": dtype}, code, language=dace.dtypes.Language.CPP
         )
         return tasklet
 
@@ -293,7 +298,11 @@ class ExpandDotCuBLAS(ExpandTransformation):
             """
 
         tasklet = dace.sdfg.nodes.Tasklet(
-            node.name, node.in_connectors, {"_result": dtypes.pointer(dtype)}, code, language=dace.dtypes.Language.CPP
+            node.name,
+            pointer_operands(dtype),
+            {"_result": dtypes.pointer(dtype)},
+            code,
+            language=dace.dtypes.Language.CPP,
         )
 
         return tasklet
@@ -383,9 +392,9 @@ class Dot(dace.sdfg.nodes.LibraryNode):
         if out_memlet.subset.num_elements() != 1:
             raise ValueError("Output of dot product must be a single element")
 
-        # We are guaranteed that there is only one non-squeezed dimension
-        stride_x = blas_helpers.stepped_strides(desc_x, in_memlets[0].subset)[sqdims1[0]]
-        stride_y = blas_helpers.stepped_strides(desc_y, in_memlets[1].subset)[sqdims2[0]]
+        # One dimension is left, or none of a single element, whose stride is free
+        stride_x = blas_helpers.stepped_strides(desc_x, in_memlets[0].subset)[sqdims1[0]] if sqdims1 else 1
+        stride_y = blas_helpers.stepped_strides(desc_y, in_memlets[1].subset)[sqdims2[0]] if sqdims2 else 1
         n = squeezed1.num_elements()
         if squeezed1.num_elements() != squeezed2.num_elements():
             raise ValueError("Size mismatch in inputs")
