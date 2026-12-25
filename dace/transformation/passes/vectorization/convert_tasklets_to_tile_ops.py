@@ -968,6 +968,21 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             or self._detect_assign(node) is not None
         )
 
+    def feeds_only_lane_invariant_scalars(self, inner_state: SDFGState, node: AccessNode) -> bool:
+        # Whether every reader of ``node`` is a tasklet that computes a one-element transient from it. Widening
+        # left those outputs scalar, so they hold one value for all lanes and ``node`` must not become a tile.
+        arrays = inner_state.sdfg.arrays
+        consumers = [e.dst for e in data_out_edges(inner_state, node)]
+        for consumer in consumers:
+            if not isinstance(consumer, Tasklet):
+                return False
+            read = {e.data.data for e in data_in_edges(inner_state, consumer).values()}
+            for edge in data_out_edges(inner_state, consumer):
+                desc = arrays[edge.data.data]
+                if not desc.transient or desc.total_size != 1 or edge.data.data in read:
+                    return False
+        return bool(consumers)
+
     def _convert_const_assign(
         self, inner_state: SDFGState, tasklet: Tasklet, detected: tuple[str, str], iter_vars: tuple[str, ...]
     ) -> bool:
@@ -1008,6 +1023,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
                 and all(self._reads_scalar_operand_inline(c) for c in consumers)
             ):
                 return False  # same-domain constant -> stays a scalar broadcast operand
+        if isinstance(const_dst, AccessNode) and self.feeds_only_lane_invariant_scalars(inner_state, const_dst):
+            return False  # one value for all lanes, computed once
         # Widen the output transient to tile shape when widenable; a genuinely
         # scalar (non-widenable) output stays the python scalar assign.
         self._ensure_output_widened(inner_state, out_edge)
@@ -1156,10 +1173,29 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         a_n, b_n = _elems(in_edges[a]), _elems(in_edges[b])
         # Exactly one input is the tile addend (>1 lanes); the other is the scalar accumulator read-back.
         if a_n is not None and a_n > 1 and b_n == 1:
-            return b, a, matched_op
-        if b_n is not None and b_n > 1 and a_n == 1:
-            return a, b, matched_op
-        return None
+            acc, val = b, a
+        elif b_n is not None and b_n > 1 and a_n == 1:
+            acc, val = a, b
+        else:
+            return None
+        # A scalar that is not read back from the output is a second operand: ``y = s * tile`` folds nothing
+        if self.accumulator_read(inner_state, in_edges[acc], out_edges[0]).data != out_edges[0].data.data:
+            return None
+        return acc, val, matched_op
+
+    def accumulator_read(
+        self, inner_state: SDFGState, acc_edge: MultiConnectorEdge[Memlet], out_edge: MultiConnectorEdge[Memlet]
+    ) -> Memlet:
+        # The memlet the accumulator operand is read with. A loop-invariant read-back is staged once
+        # (``y[i] -> y_const -> fold``), so it is traced back to the output container.
+        staged = acc_edge.src
+        if isinstance(staged, AccessNode) and inner_state.in_degree(staged) == 1:
+            copy_edge = inner_state.in_edges(staged)[0]
+            if isinstance(copy_edge.src, AccessNode) and copy_edge.src.data == out_edge.data.data:
+                return dace.Memlet(
+                    data=copy_edge.src.data, subset=copy_edge.data.get_src_subset(copy_edge, inner_state)
+                )
+        return acc_edge.data
 
     def _detect_ite(self, tasklet: Tasklet) -> IteMatch | None:
         # If ``tasklet`` is a ternary if-then-else, return ``(out_conn, cond, t, e, has_t_sym, has_e_sym,
@@ -1516,15 +1552,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         )
         dst_memlet = dace.Memlet.from_memlet(out_edge.data)
         # The dropped read-back accumulated across tiles; a No-View body writes the whole-container element in place.
-        read = acc_in_edge.data
-        staged = acc_in_edge.src
-        if isinstance(staged, AccessNode) and inner_state.in_degree(staged) == 1:
-            # A loop-invariant read-back is staged once (``y[i] -> y_const -> fold``).
-            copy_edge = inner_state.in_edges(staged)[0]
-            if isinstance(copy_edge.src, AccessNode) and copy_edge.src.data == out_edge.data.data:
-                read = dace.Memlet(
-                    data=copy_edge.src.data, subset=copy_edge.data.get_src_subset(copy_edge, inner_state)
-                )
+        read = self.accumulator_read(inner_state, acc_in_edge, out_edge)
         reads_back = read.data == out_edge.data.data and read.subset == out_edge.data.subset
         # A single-element accumulator leaves the body by value, and the boundary WCR accumulates it there.
         in_place = dace.symbolic.equal(inner_state.sdfg.arrays[out_edge.data.data].total_size, 1) is not True
