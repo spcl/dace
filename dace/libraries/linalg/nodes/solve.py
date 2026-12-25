@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import numpy as np
@@ -110,6 +111,15 @@ GPU_SOLVERS = tuple(hip_dialect.GPU_SOLVER_BLAS)
 SOLVER_BLAS = hip_dialect.GPU_SOLVER_BLAS
 
 
+def portable_where_refused(state: SDFGState, sdfg: SDFG) -> None:
+    """A vendor transpose reads and writes contiguous rows only; one with a stepped operand takes the element-wise
+    map."""
+    for node in state.nodes():
+        if isinstance(node, Transpose):
+            if Transpose.implementations[node.implementation].unsupported(node, state, sdfg) is not None:
+                node.implementation = "pure"
+
+
 def _make_sdfg_getrs(node: "Solve", parent_state, parent_sdfg, implementation):
 
     arr_desc = node.validate(parent_sdfg, parent_state)
@@ -216,6 +226,7 @@ def _make_sdfg_getrs(node: "Solve", parent_state, parent_sdfg, implementation):
     state.add_memlet_path(ipiv, getrs_node, dst_conn="_ipiv", memlet=Memlet.from_array(*ipiv_arr))
     state.add_memlet_path(getrs_node, info2, src_conn="_res", memlet=Memlet.from_array(*info_arr))
     state.add_memlet_path(getrs_node, binout2, src_conn="_rhs_out", memlet=Memlet.from_array(*binout_arr))
+    portable_where_refused(state, sdfg)
 
     return sdfg
 

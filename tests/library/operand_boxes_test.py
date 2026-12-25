@@ -11,6 +11,8 @@ import dace
 from dace.libraries.blas import Axpy
 from dace.libraries.blas.nodes.einsum import Einsum
 from dace.libraries.linalg.nodes.cholesky import Cholesky
+from dace.libraries.linalg.nodes.lu import LU, LUSolve
+from dace.libraries.linalg.nodes.solve import Solve
 from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.standard.nodes.reduce import Reduce
@@ -110,6 +112,7 @@ def check(name: str, implementation: str, moved: list[tuple[str, str]], storage=
         ("einsum_matrix", "specialize"),
         ("einsum_permuted", "specialize"),
         ("scan", "Auto"),
+        ("scan", "CPU"),
         ("scan", "pure"),
         ("cholesky", "pure"),
         ("triangular_solve", "pure"),
@@ -129,8 +132,6 @@ def test_reduce(implementation: str):
 @pytest.mark.parametrize(
     "name, implementation, read_place, write_place",
     [
-        ("scan", "CPU", "stepped", "whole"),
-        ("scan", "CPU", "whole", "stepped"),
         ("scan", "CUDA", "stepped", "whole"),
         ("scan", "CUDA", "whole", "before_index"),
         ("cholesky", "OpenBLAS", "whole", "stepped"),
@@ -183,6 +184,64 @@ def test_a_copy_between_storage_orders_moves_every_element(a_strides, b_strides)
 )
 def test_every_placement_on_the_gpu(name: str, implementation: str):
     check(name, implementation, MOVED, dace.StorageType.GPU_Global)
+
+
+def solve_places(route: str) -> dict[str, str]:
+    """Where each operand lies. ``Solve`` refuses a stepped column of ``A``, so its ``A`` is a box."""
+    return {**dict.fromkeys("ABXFP", "stepped"), **({"A": "box"} if route == "solve" else {})}
+
+
+def stepped_solve(route: str) -> dace.SDFG:
+    """``A x = b`` on the device over operands every second element of their arrays: ``Solve``, or ``LU`` then
+    ``LUSolve``."""
+    places = solve_places(route)
+    sdfg = dace.SDFG(f"boxes_stepped_{route}")
+    for name, shape, dtype in (("A", (N, N), dace.float64), ("B", (N, M), dace.float64), ("X", (N, M), dace.float64),
+                               ("F", (N, N), dace.float64), ("P", (N,), dace.int32)):  # fmt: skip
+        sdfg.add_array(name, PLACES[places[name]](shape)[0], dtype, storage=dace.StorageType.GPU_Global)
+
+    def part(name, shape):
+        return dace.Memlet(f"{name}[{subset_of(PLACES[places[name]](shape)[1])}]")
+
+    state = sdfg.add_state()
+    if route == "solve":
+        node = Solve("solve")
+        node.implementation = "cuSolverDn"
+        state.add_edge(state.add_read("A"), None, node, "_ain", part("A", (N, N)))
+        state.add_edge(state.add_read("B"), None, node, "_bin", part("B", (N, M)))
+        state.add_edge(node, "_bout", state.add_write("X"), None, part("X", (N, M)))
+        return sdfg
+    factor, solve = LU("lu"), LUSolve("lu_solve")
+    factor.implementation = solve.implementation = "cuSolverDn"
+    factored, pivots = state.add_access("F"), state.add_access("P")
+    state.add_edge(state.add_read("A"), None, factor, "_a", part("A", (N, N)))
+    state.add_edge(factor, "_lu", factored, None, part("F", (N, N)))
+    state.add_edge(factor, "_piv", pivots, None, part("P", (N,)))
+    state.add_edge(factored, None, solve, "_lu", part("F", (N, N)))
+    state.add_edge(pivots, None, solve, "_piv", part("P", (N,)))
+    state.add_edge(state.add_read("B"), None, solve, "_b", part("B", (N, M)))
+    state.add_edge(solve, "_x", state.add_write("X"), None, part("X", (N, M)))
+    return sdfg
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("route", ["solve", "lu"])
+def test_stepped_operands_of_a_solve_on_the_gpu(route: str):
+    import cupy
+
+    a, b = POSITIVE, RNG.random((N, M))
+    arrays = {}
+    for name, value in (("A", a), ("B", b), ("X", np.zeros((N, M))), ("F", np.zeros((N, N))), ("P", np.zeros(N, int))):
+        shape, index = PLACES[solve_places(route)[name]](value.shape)
+        array = np.full(shape, UNTOUCHED).astype(np.int32 if name == "P" else np.float64)
+        array[index] = value
+        arrays[name] = cupy.asarray(array)
+    sdfg = stepped_solve(route)
+    sdfg(**{name: array for name, array in arrays.items() if name in sdfg.arrays and not sdfg.arrays[name].transient})
+
+    wanted = np.full(PLACES["stepped"]((N, M))[0], UNTOUCHED)
+    wanted[PLACES["stepped"]((N, M))[1]] = np.linalg.solve(a, b)
+    np.testing.assert_allclose(arrays["X"].get(), wanted)
 
 
 if __name__ == "__main__":

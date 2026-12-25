@@ -45,6 +45,7 @@ partial reductions does not change the result.
 """
 
 import enum
+import re
 
 import numpy
 import sympy
@@ -65,7 +66,7 @@ from dace.libraries.standard.pure_components import chain as chain_blocks
 from dace.libraries.standard.pure_components import counted_loop, element, operand_array, tasklet_state
 from dace.memlet import Memlet
 from dace.optionals import required
-from dace.properties import EnumProperty, Property, SymbolicProperty
+from dace.properties import CodeBlock, EnumProperty, Property, SymbolicProperty
 from dace.sdfg.state import LoopRegion
 from dace.sdfg.tasklet_utils import add_abort_guard
 from dace.transformation.transformation import ExpandTransformation
@@ -1398,6 +1399,35 @@ def scattered_operand(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> s
     return None
 
 
+def operand_step(edge, sdfg: dace.SDFG):
+    """Elements of memory between consecutive elements of the operand on ``edge``: 1 for a contiguous one, ``None``
+    where no single step walks it."""
+    subset, desc = required(edge.data.subset), sdfg.arrays[required(edge.data.data)]
+    if subset.is_contiguous_subset(desc):
+        return 1
+    axes = [axis for axis, length in enumerate(subset.size()) if not symbolic.equal_valued(1, length)]
+    if len(axes) != 1:
+        return None
+    return subset.ranges[axes[0]][2] * desc.strides[axes[0]]
+
+
+def walk_stepped_operands(tasklet: nodes.Tasklet, node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> None:
+    """Point a C++ ``tasklet`` at an iterator that advances by its step, for each stepped operand."""
+    # A Python tasklet is the one-element scan, which reads first elements only
+    if tasklet.language != dace.Language.CPP:
+        return
+    views, code = [], tasklet.code.as_string
+    for edge in [*state.in_edges(node), *state.out_edges(node)]:
+        if edge.data.is_empty() or symbolic.equal_valued(1, operand_step(edge, sdfg)):
+            continue
+        conn = edge.dst_conn if edge.dst is node else edge.src_conn
+        step = sym2cpp(operand_step(edge, sdfg))
+        views.append(f"auto __step{conn} = ::dace::scan::detail::strided({conn}, 0L, static_cast<long>({step}));")
+        code = re.sub(rf"\b{conn}\b", f"__step{conn}", code)
+    if views:
+        tasklet.code = CodeBlock("\n".join([*views, code]), dace.Language.CPP)
+
+
 @library.expansion
 class ExpandCPU(ExpandTransformation):
     """PARALLEL-schedule scan: the blocked ``dace::scan`` runtime header.
@@ -1424,22 +1454,37 @@ class ExpandCPU(ExpandTransformation):
 
     @classmethod
     def unsupported(cls, node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> str | None:
-        return scattered_operand(node, state, sdfg)
+        for edge in [*state.in_edges(node), *state.out_edges(node)]:
+            if not edge.data.is_empty() and operand_step(edge, sdfg) is None:
+                return f"operand {edge.data} has no single step from element to element"
+        return None
 
     @staticmethod
-    def expansion(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
+    def expansion(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG):
         ExpandCPU.require_supported(node, state, sdfg)
         refuse_segments(node, "CPU")
         refuse_unsupported_affine_flags(node)
-        in_desc, out_desc, _in_edge, _out_edge = _validate_inputs_and_outputs(node, state, sdfg)
         # SCOPE decides the shape, not ``node.schedule``: that is storage-derived, so a Scan
         # nested in a parallel map (directly, or one level down through a NestedSDFG) arrives
         # carrying ``CPU_Multicore``. A re-entered node opens no region of its own.
         from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_is_sequential
 
+        stepped = scattered_operand(node, state, sdfg) is not None
         if libnode_is_sequential(node, state, sdfg):
-            # Already inside an OpenMP region or a loop: take the sequential naked-loop shape.
-            return ExpandSequential.delegate(node, state, sdfg)
+            # Already inside an OpenMP region or a loop: one thread's loop. The naked-loop shape walks contiguous
+            # operands only
+            return (ExpandPure if stepped else ExpandSequential).delegate(node, state, sdfg)
+        # A standalone unit has no iterator to walk a stepped operand with
+        if stepped and cpf_lowering.standalone():
+            return ExpandPure.delegate(node, state, sdfg)
+        tasklet = ExpandCPU.parallel_tasklet(node, state, sdfg)
+        walk_stepped_operands(tasklet, node, state, sdfg)
+        return tasklet
+
+    @staticmethod
+    def parallel_tasklet(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
+        """The call into the blocked runtime, as if every operand were contiguous."""
+        in_desc, out_desc, _in_edge, _out_edge = _validate_inputs_and_outputs(node, state, sdfg)
         if node.op is ScanOp.LINEAR2:
             refuse_widening(node, in_desc, out_desc, "op=LINEAR2")
             return linear2_tasklet(node, state, sdfg, out_desc, parallel=True)

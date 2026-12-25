@@ -28,7 +28,7 @@ from dace.libraries.blas import blas_helpers
 from dace.libraries.lapack import Getrf, Getrs
 from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
-from dace.libraries.linalg.nodes.solve import GPU_SOLVERS, SOLVER_BLAS, restride
+from dace.libraries.linalg.nodes.solve import GPU_SOLVERS, SOLVER_BLAS, portable_where_refused, restride
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.standard.helper import (
     GPU_RESIDENT_STORAGES,
@@ -146,6 +146,7 @@ def lu_sdfg(node: "LU", state: SDFGState, sdfg: SDFG, implementation: str) -> SD
     ipiv = body.add_access("_pivots")
     body.add_edge(getrf, "_ipiv", ipiv, None, Memlet.from_array(*ipiv_arr))
     body.add_edge(getrf, "_res", body.add_write("_info"), None, Memlet.from_array(*info_arr))
+    portable_where_refused(body, nsdfg)
     shift = nsdfg.add_state_after(body, f"{node.label}_pivots")
     shift_pivots(shift, "_pivots", "_piv", count, -1, storage)
     return nsdfg
@@ -300,6 +301,7 @@ def lu_solve_sdfg(node: "LUSolve", state: SDFGState, sdfg: SDFG, implementation:
     body.add_edge(body.add_read("_pivots"), None, getrs, "_ipiv", Memlet.from_array(*ipiv_arr))
     body.add_edge(getrs, "_rhs_out", rhs_out, None, Memlet.from_array(*rhs_arr))
     body.add_edge(getrs, "_res", body.add_write("_info"), None, Memlet.from_array(*info_arr))
+    portable_where_refused(body, nsdfg)
     return nsdfg
 
 
