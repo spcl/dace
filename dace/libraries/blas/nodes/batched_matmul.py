@@ -1186,6 +1186,7 @@ class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
     operand_subsets = "exact"
 
     # Global properties
+    expansions_overwrite_outputs = True
     implementations = {
         "pure": ExpandBatchedMatMulPure,
         "rowwise": ExpandBatchedMatMulPureRowWise,

@@ -128,6 +128,7 @@ def _batched_specialization(
 @library.node
 class Einsum(nodes.LibraryNode):
     # Set the default expansion of the node to 'specialize' (registered below)
+    expansions_overwrite_outputs = True
     implementations = {}
     default_implementation = "specialize"
     coefficient_properties = {"_alpha": "alpha", "_beta": "beta"}

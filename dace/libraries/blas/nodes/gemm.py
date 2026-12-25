@@ -1510,6 +1510,7 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
     matrix_connectors = ("_a", "_b", "_c")
 
     # Global properties
+    expansions_overwrite_outputs = True
     implementations = {
         "pure": ExpandGemmPure,
         "rowwise": ExpandGemmPureRowWise,

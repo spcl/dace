@@ -505,6 +505,7 @@ class Gemv(dace.sdfg.nodes.LibraryNode):
     #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
     operand_subsets = "squeeze"
 
+    expansions_overwrite_outputs = True
     implementations = {
         "pure": ExpandGemvPure,
         "OpenBLAS": ExpandGemvOpenBLAS,

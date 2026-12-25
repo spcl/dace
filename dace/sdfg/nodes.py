@@ -1914,6 +1914,11 @@ class LibraryNode(CodeNode):
     #: keeps the core unaware of the libraries that set it.
     auto_select_implementation: bool = True
 
+    #: Whether the expansions store their result without combining it with what the output holds, so that a
+    #: write-conflict resolution on an output edge would be lost. ``ExpandTransformation.apply`` then lets the node
+    #: write a scratch container and folds that into the output.
+    expansions_overwrite_outputs: bool = False
+
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         cls.host_or_device_connectors = cls.host_or_device_connectors | frozenset(cls.coefficient_properties)
