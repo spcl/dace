@@ -19,11 +19,14 @@ from dace import dtypes, nodes, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
 from dace.optionals import required
+from dace.sdfg import dealias
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import is_read, is_written
 from dace.sdfg.tasklet_utils import single_assignment
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.warp_tiling import lane_identity_literal, seed_lane_partial
 from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.vectorization import reduce_expansion  # noqa: F401
@@ -641,6 +644,10 @@ class LiftMapReductionToReduce(ppl.Pass):
         for me, state in targets:
             if me not in state.nodes():
                 continue  # removed by an earlier lift in this sweep
+            # A persistent team shares a map out among its threads and runs what is outside a map on every one of
+            # them: a lifted buffer would be private and partly filled, and every thread would add its fold
+            if is_in_scope(state.sdfg, state, me, [dtypes.ScheduleType.CPU_Persistent]):
+                continue
             # ``nested_only``: skip a top-level reduction (kept as a map-exit WCR); only a
             # reduction trapped inside a body NSDFG or a map body needs materialising to a buffer + Reduce.
             # Explicit ``lift_batched`` opt-in still lifts top-level batched per-slot folds
@@ -710,11 +717,31 @@ class LiftMapReductionToReduce(ppl.Pass):
         # The accumulator slot actually written (``acc[i]`` / ``acc[0]``), preserved so the
         # fold writes the same element -- captured before the buffer redirect below.
         acc_subset = copy.deepcopy(mx_out_edge.data.subset)
+        producer = write_edge.src
+        nested = isinstance(producer, nodes.NestedSDFG)
+        # A connector that also reads, or feeds a second edge, cannot be restated as one iteration's partial
+        if nested and (
+            write_edge.src_conn in producer.in_connectors
+            or len(list(state.out_edges_by_connector(producer, write_edge.src_conn))) != 1
+        ):
+            return False
 
         # all preconditions hold; mutate from here on
         buf, _ = sdfg.add_transient(f"_red_buf_{acc}", (trip,), dtype, find_new_name=True)
         # Per-iteration result -> product buffer (drop the WCR carry).
-        write_edge.data = dace.Memlet(f"{buf}[{param} - ({lb})]")
+        slot = dace.Memlet(f"{buf}[{param} - ({lb})]")
+        if not nested:
+            write_edge.data = slot
+        else:
+            # The nested SDFG's connector describes the accumulator's container and its body may fold into it:
+            # it takes a per-iteration partial, seeded with the identity, that is then stored in the buffer
+            part, _ = sdfg.add_scalar(f"_red_part_{acc}", dtype, transient=True, find_new_name=True)
+            dealias.reduce_connector(producer.sdfg, write_edge.src_conn, sdfg.arrays[part])
+            part_node = state.add_access(part)
+            state.add_edge(producer, write_edge.src_conn, part_node, None, dace.Memlet(f"{part}[0]"))
+            state.add_edge(part_node, None, mx, write_edge.dst_conn, dace.Memlet(data=buf, subset=slot.subset))
+            state.remove_edge(write_edge)
+            seed_lane_partial(state, producer, part, lane_identity_literal(dtype, identity_val))
         buf_node = state.add_access(buf)
         state.remove_edge(mx_out_edge)
         state.add_edge(mx, write_out_conn, buf_node, None, dace.Memlet(f"{buf}[0:{trip}]"))
