@@ -233,6 +233,38 @@ def test_the_whole_body_becomes_one_block_map():
     assert np.allclose(q, ref_q) and np.allclose(s, 3.0 * ref_s)
 
 
+# Reproducer: max_pooling_3d ran its whole body on the batch axis alone, its channel and volume axes in order
+def test_the_body_stays_parallel_over_axes_the_lanes_would_serialize():
+    sdfg = dace.SDFG("volume_sweep")
+    sdfg.add_array("a", [NB, NK, NL], dace.float64)
+    sdfg.add_array("out", [NB, NK, NL], dace.float64)
+    sdfg.add_transient("t", [NB, NK, NL], dace.float64)
+    region = ControlFlowRegion("body")
+    sdfg.add_node(region, is_start_block=True)
+    whole = {"b": "0:NB", "k": "0:NK", "l": "0:NL"}
+    first = region.add_state("scale", is_start_block=True)
+    first.add_mapped_tasklet(
+        "scale",
+        whole,
+        {"x": dace.Memlet("a[b, k, l]")},
+        "y = 2 * x",
+        {"y": dace.Memlet("t[b, k, l]")},
+        external_edges=True,
+    )
+    second = region.add_state_after(first, "shift")
+    second.add_mapped_tasklet(
+        "shift",
+        whole,
+        {"x": dace.Memlet("t[b, k, l]")},
+        "y = x + 1",
+        {"y": dace.Memlet("out[b, k, l]")},
+        external_edges=True,
+    )
+    assert InterchangeLoopsIntoLaneMaps().apply_pass(sdfg, {}) is None
+    tops = [n for state in sdfg.states() for n in state.nodes() if isinstance(n, nodes.MapEntry)]
+    assert [len(entry.map.params) for entry in tops] == [3, 3]
+
+
 def test_a_thread_team_is_no_small_map_to_unfold():
     """qe_cegterg: one small map of the loop is unfolded, the team of a scatter beside it keeps its threads."""
     sdfg = dace.SDFG("team_beside_a_small_map")
