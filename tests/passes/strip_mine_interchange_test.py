@@ -721,6 +721,36 @@ def test_a_short_axis_under_the_columns_leaves_them_the_vector():
     np.testing.assert_allclose(a, expected)
 
 
+def edges_and_cells(coupled: bool) -> dace.SDFG:
+    """``for k: { map (e, p): x[e, k, p] = x[e, k - 1, p] + 1; map (c, p): y[c, k, p] = y[c, k - 1, p] + 1 }``, one state
+    each. ``coupled``: the cells read ``x[0, k, p]`` too."""
+    sdfg = dace.SDFG(f"smi_edges_and_cells_{coupled}")
+    sdfg.add_array("x", ["E", N, "P"], dace.float64)
+    sdfg.add_array("y", ["C", N, "P"], dace.float64)
+    loop = LoopRegion("levels", "k < N", "k", "k = 1", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    previous = None
+    for name, block, extent in (("x", "e", "E"), ("y", "c", "C")):
+        state = loop.add_state(f"level_{name}", is_start_block=previous is None)
+        if previous is not None:
+            loop.add_edge(previous, state, dace.InterstateEdge())
+        previous = state
+        entry, exit_ = state.add_map(
+            f"blocks_{name}", {block: f"0:{extent}", "p": "0:P"}, schedule=dace.ScheduleType.CPU_Multicore
+        )
+        both = coupled and name == "y"
+        step = state.add_tasklet("step", {"a", "b"} if both else {"a"}, {"o"}, "o = a + b" if both else "o = a + 1")
+        above = dace.Memlet(f"{name}[{block}, k - 1, p]")
+        state.add_memlet_path(state.add_read(name), entry, step, dst_conn="a", memlet=above)
+        if both:
+            state.add_memlet_path(state.add_read("x"), entry, step, dst_conn="b", memlet=dace.Memlet("x[0, k, p]"))
+        here = dace.Memlet(f"{name}[{block}, k, p]")
+        state.add_memlet_path(step, exit_, state.add_write(name), src_conn="o", memlet=here)
+    propagate_memlets_sdfg(sdfg)
+    sdfg.validate()
+    return sdfg
+
+
 # Reproducer: viterbi's column argmax, inside a time loop with other parallel maps, got ``parallel for if(false)``
 def test_a_tile_loop_between_other_parallel_maps_runs_in_parallel() -> None:
     """The team's guard counts the iterations its maps share out, and strip-mined there are none left inside."""
@@ -743,6 +773,25 @@ def test_a_tile_loop_between_other_parallel_maps_runs_in_parallel() -> None:
     assert smi.StripMineInterchange().apply_pass(sdfg, {}) == 1
     code = emitted(sdfg)
     assert re.search(r"#pragma omp parallel for\s*\n\s*for \(\w+ __dace_tile", code), code
+
+
+# Reproducer: ICON's velocity tendencies shared out the 64 columns of a block instead of its 1788 blocks, one column of
+# every block per thread, since the level loop computes over edges and over cells
+@pytest.mark.parametrize("coupled, teams", [(False, ["C", "E"]), (True, ["P"])])
+def test_independent_statements_without_a_common_block_axis_are_tiled_apart(coupled: bool, teams: list[str]) -> None:
+    sdfg = edges_and_cells(coupled)
+    smi.StripMineInterchange().apply_pass(sdfg, {})
+    shared = [n.map for n, state in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    shared = [m.range.size()[0] for m in shared if m.schedule == dace.ScheduleType.CPU_Multicore]
+    assert sorted({str(s) for size in shared for s in size.free_symbols} - {"__dace_num_threads"}) == teams
+    rng = np.random.default_rng(0)
+    x, y = rng.random((5, 9, 33)), rng.random((3, 9, 33))
+    want_x, want_y = x.copy(), y.copy()
+    for k in range(1, 9):
+        want_x[:, k] = want_x[:, k - 1] + 1
+        want_y[:, k] = want_y[:, k - 1] + (want_x[0, k] if coupled else 1)
+    sdfg(x=x, y=y, E=5, C=3, P=33, N=9)
+    assert np.array_equal(x, want_x) and np.array_equal(y, want_y)
 
 
 if __name__ == "__main__":
