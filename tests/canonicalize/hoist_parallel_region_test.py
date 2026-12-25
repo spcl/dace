@@ -278,6 +278,39 @@ def test_the_team_is_sized_to_the_work_one_trip_shares_out():
     assert "#pragma omp parallel num_threads(((Max(0, N) / 1024)) < 1 ? 1 : (" in code, code
 
 
+# Reproducer: bdf_newton_krylov opens a region of N * N / 1024 threads between regions of all threads, in its innermost
+# solver loop. libgomp ended and started the threads in between on every trip, and the kernel did not end in 20 minutes
+@pytest.mark.parametrize("other_map", [False, True])
+def test_a_team_reopened_between_other_parallel_maps_takes_all_threads_or_one(other_map):
+    """``for step in 0:N while a[0] < 3 { for it in 0:N { map over a }; map over b }``: the loop over ``step`` cannot
+    join the team, as its condition reads what the team writes, and opens it on every trip. Without the map over ``b``
+    all its teams have one size, and the one sized to the work stays."""
+    sdfg = dace.SDFG("reopened_team")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("a", [N], dace.float64)
+    sdfg.add_array("b", [N], dace.float64)
+    steps = loop_region(sdfg, "steps", "N", var="step")
+    steps.loop_condition = CodeBlock("step < N and a[0] < 3.0")
+    inner = loop_region(steps, "inner", "N")
+    mapped_state(inner, "body", "a", "1.0", ["0:N"])
+    if other_map:
+        steps.add_edge(inner, mapped_state(steps, "after", "b", "2.0", ["0:N"]), dace.InterstateEdge())
+    sdfg.validate()
+    assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
+    team = team_of(sdfg)
+    (line,) = [
+        line
+        for line in sdfg.generate_code()[0].clean_code.splitlines()
+        if re.search(r"#pragma omp parallel(?! for)", line)
+    ]
+    if other_map:
+        assert team.map.omp_team_work == 0
+        assert "if(" in line and "> 1024" in line and "num_threads" not in line, line
+    else:
+        assert team.map.omp_team_work == sympy.Max(0, N) / 1024
+        assert "num_threads" in line, line
+
+
 # Reproducer: QE addusxx_g without array facts shares out its few atoms with a whole G-vector loop inside each, and
 # the team took one thread per 1024 ATOMS -- one thread at every real atom count
 def test_the_team_counts_the_iterations_of_a_sequential_map_inside_the_shared_one():
