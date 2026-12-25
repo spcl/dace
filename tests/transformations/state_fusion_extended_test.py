@@ -2811,3 +2811,42 @@ if __name__ == "__main__":
     test_a_read_inside_a_scope_is_ordered_after_the_first_state_write_or_not_fused()
     test_a_read_held_by_an_ordering_edge_in_its_own_state_reads_the_last_instance()
     test_a_copy_that_may_overwrite_the_first_state_runs_after_it()
+
+
+def test_an_ordered_write_blocks_only_the_writer_it_may_meet():
+    """Both Maps of the second state read ``X``, and one of them rewrites ``B``. Only that one waits for the first write
+    of ``B``: ordering the shared source would keep the other from fusing with the first state's Map."""
+    sdfg = dace.SDFG("order_the_conflicting_writer")
+    for name in ("X", "B", "C"):
+        sdfg.add_array(name, (8,), dace.float64)
+    first = sdfg.add_state("first", is_start_block=True)
+    first.add_mapped_tasklet(
+        "double", {"i": "0:8"}, {"a": Memlet("X[i]")}, "b = a * 2.0", {"b": Memlet("B[i]")}, external_edges=True
+    )
+    second = sdfg.add_state_after(first, "second")
+    source = second.add_read("X")
+    for target, code in (("B", "o = a + 1.0"), ("C", "o = a * 3.0")):
+        second.add_mapped_tasklet(
+            f"write_{target}",
+            {"j": "0:8"},
+            {"a": Memlet("X[j]")},
+            code,
+            {"o": Memlet(f"{target}[j]")},
+            input_nodes={"X": source},
+            external_edges=True,
+        )
+    sdfg.validate()
+
+    assert sdfg.apply_transformations_repeated(StateFusionExtended) == 1
+
+    state = sdfg.start_block
+    first_write = next(n for n in state.data_nodes() if n.data == "B" and state.out_degree(n) > 0)
+    entries = {n.map.label: n for n in state.nodes() if isinstance(n, dnodes.MapEntry)}
+    assert nx.has_path(state.nx, first_write, entries["write_B_map"])
+    assert not nx.has_path(state.nx, first_write, entries["write_C_map"])
+
+    x = np.arange(8.0)
+    b, c = np.zeros(8), np.zeros(8)
+    sdfg(X=x, B=b, C=c)
+    np.testing.assert_array_equal(b, x + 1.0)
+    np.testing.assert_array_equal(c, x * 3.0)
