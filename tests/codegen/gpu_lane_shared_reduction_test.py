@@ -117,6 +117,8 @@ def lane_write(index: str, cols: str = "t:64:32", lanes: str = "0:32", nested: b
         # Strided lanes: a stride separates them only if it passes the whole range of the lanes
         ("j", "t:64:64", "0:64:16", False),
         ("j", "t:64:4", "0:64:16", True),
+        # A map walking down from its lane reaches into the lanes below
+        ("j", "t:t - 7:-1", "8:40:4", True),
     ],
 )
 def test_lanes_share_an_element_only_where_their_writes_can_meet(index, cols, lanes, shared):

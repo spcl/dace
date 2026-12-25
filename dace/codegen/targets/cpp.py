@@ -944,7 +944,7 @@ def lane_owned(written, lanes, inner: list[tuple]) -> bool:
     """Whether each lane of the map ``lanes`` writes elements of its own of ``written``.
 
     A parameter of an ``inner`` map counts for a parameter of the lanes where its values are the lane's own: they start
-    at the lane (plus what no lane changes) and either end before the next lane starts, as in a tiled map, or step by a
+    at the lane (plus what no lane changes) and either count up and end before the next lane starts, as in a tiled map, or step by a
     multiple of the range the lanes span. A dimension that names any other inner parameter separates no lanes.
     """
     from dace.transformation.passes.analysis.owner_axes import owned_by_iteration  # imports this module
@@ -972,7 +972,7 @@ def lane_owned(written, lanes, inner: list[tuple]) -> bool:
             continue
         ends = end.args if isinstance(end, sp.Min) else (end,)
         widths = [width for width in (symbolic.simplify(bound - begin) for bound in ends) if width.is_Integer]
-        if widths and (below + min(widths) < lane_steps[lane]) == True:
+        if widths and (step > 0) == True and (below + min(widths) < lane_steps[lane]) == True:
             homes[param] = (first, below + min(widths), lane)
         elif (
             name in lane_steps
