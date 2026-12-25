@@ -21,6 +21,7 @@ from dace.codegen.tools import gpu_runtime
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG
 from dace.sdfg.sdfg import root_sdfg
+from dace.sdfg.type_inference import condition_types, has_division, true_integer_divisions
 
 
 def find_incoming_edges(node, dfg):
@@ -169,6 +170,17 @@ def unparse_interstate_edge(code_ast: ast.AST | str, sdfg: SDFG, symbols=None, c
     strio = StringIO()
     InterstateEdgeUnparser(sdfg, code_ast, strio, symbols, codegen)
     return strio.getvalue().strip()
+
+
+def unparse_condition(code_ast: ast.AST | str, sdfg: SDFG, symbols=None, codegen=None) -> str:
+    """The C++ text of the condition of a branch, a loop, or an interstate edge. ``/`` on two integers is a true
+    division there, as the passes read it. An assignment divides as C does."""
+    if isinstance(code_ast, str):
+        code_ast = ast.parse(code_ast).body
+    [code_ast] = code_ast if isinstance(code_ast, list) else [code_ast]
+    if has_division(code_ast):
+        code_ast = true_integer_divisions(code_ast, condition_types(sdfg, symbols))
+    return unparse_interstate_edge(code_ast, sdfg, symbols, codegen)
 
 
 def gpu_stream_expr(stream: int | str) -> str:

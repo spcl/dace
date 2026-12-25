@@ -9,6 +9,7 @@ This module is inspired by astunparse: https://github.com/simonpercivall/astunpa
 """
 
 import ast
+import copy
 import sys
 from collections.abc import Callable
 
@@ -161,6 +162,94 @@ def infer_expr_type(code, symbols=None):
         return _dispatch(parsed_ast.body[0], symbols, inferred_symbols)
     else:
         raise TypeError(f"Expected expression, got: {type(code)}")
+
+
+def is_integer_expression(node: ast.expr, types: dict[str, dtypes.typeclass]) -> bool:
+    """Whether C computes ``node`` in an integer type, with the names in ``types`` of these types."""
+    dtype = infer_expr_type(dace.frontend.python.astutils.unparse(node), types)
+    return isinstance(dtype, dtypes.typeclass) and np.issubdtype(dtype.type, np.integer)
+
+
+class TrueIntegerDivision(ast.NodeTransformer):
+    """Spells a condition's ``a / b`` on two integers as Python's true division, where C truncates.
+
+    The passes read a condition as a symbolic expression, in which ``/`` is exact. An integer that is compared with a
+    quotient is compared with its floor or ceiling, so that the bound of a loop stays an integer (``i < n / 2`` is
+    ``i < int_ceil(n, 2)``). Any other quotient is computed in double precision. The index of an array element divides
+    as C does.
+    """
+
+    #: For ``x <op> quotient`` with an integer ``x``: whether the quotient rounds up.
+    ROUNDS_UP = {ast.Lt: True, ast.GtE: True, ast.LtE: False, ast.Gt: False}
+    MIRRORED = {ast.Lt: ast.Gt, ast.Gt: ast.Lt, ast.LtE: ast.GtE, ast.GtE: ast.LtE}
+
+    def __init__(self, types: dict[str, dtypes.typeclass]) -> None:
+        self.types = types
+
+    def divides_integers(self, node: ast.AST) -> bool:
+        """Whether ``node`` is ``a / b`` on two integers. A quotient inside ``a`` or ``b`` makes it a float."""
+        return (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Div)
+            and all(not has_division(n) and is_integer_expression(n, self.types) for n in (node.left, node.right))
+        )
+
+    def rounded(self, node: ast.expr, up: bool) -> ast.expr:
+        """The ceiling (``up``) or floor of ``node``, as an integer."""
+        if self.divides_integers(node):
+            if up:
+                return call_expression("int_ceil", node.left, node.right)
+            return ast.BinOp(left=node.left, op=ast.FloorDiv(), right=node.right)
+        return call_expression("int64", call_expression("ceil" if up else "floor", self.visit(node)))
+
+    def visit_Compare(self, node: ast.Compare) -> ast.expr:
+        if len(node.ops) == 1 and type(node.ops[0]) in self.ROUNDS_UP:
+            left, op, right = node.left, type(node.ops[0]), node.comparators[0]
+            left_is_integer, right_is_integer = (
+                not has_division(side) and is_integer_expression(side, self.types) for side in (left, right)
+            )
+            if left_is_integer and any(map(self.divides_integers, ast.walk(right))):
+                node.comparators[0] = self.rounded(right, self.ROUNDS_UP[op])
+                return node
+            if right_is_integer and any(map(self.divides_integers, ast.walk(left))):
+                node.left = self.rounded(left, self.ROUNDS_UP[self.MIRRORED[op]])
+                return node
+        return self.generic_visit(node)
+
+    def visit_Subscript(self, node: ast.Subscript) -> ast.expr:
+        return node
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.expr:
+        if self.divides_integers(node):
+            node.left = call_expression("float64", node.left)
+            return node
+        return self.generic_visit(node)
+
+
+def has_division(node: ast.AST) -> bool:
+    """Whether ``node`` contains a ``/``."""
+    return any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div) for n in ast.walk(node))
+
+
+def call_expression(function: str, *arguments: ast.expr) -> ast.Call:
+    return ast.Call(func=ast.Name(id=function, ctx=ast.Load()), args=list(arguments), keywords=[])
+
+
+def condition_types(sdfg, symbols: dict[str, dtypes.typeclass] | None = None) -> dict[str, dtypes.typeclass]:
+    """The types of the names a condition in ``sdfg`` can read: its symbols, loop variables and data, and ``symbols``."""
+    # A code generator's table can hold C type names, which the loops' own types below replace
+    known = {name: dtype for name, dtype in (symbols or {}).items() if isinstance(dtype, dtypes.typeclass)}
+    types = {**known, **sdfg.symbols, **{name: desc.dtype for name, desc in sdfg.arrays.items()}}
+    for region in sdfg.all_control_flow_regions():
+        types.update({name: dtype for name, dtype in region.new_symbols(types).items() if name not in types})
+    return types
+
+
+def true_integer_divisions(condition: ast.AST, types: dict[str, dtypes.typeclass]) -> ast.AST:
+    """``condition`` with every ``/`` between two integers spelled as a true division (a copy if anything changes)."""
+    if not has_division(condition):
+        return condition
+    return ast.fix_missing_locations(TrueIntegerDivision(types).visit(copy.deepcopy(condition)))
 
 
 def _range_bound_type(bound, symbols) -> dtypes.typeclass:
