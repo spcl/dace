@@ -17,6 +17,8 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
+
 import dace
 from dace.codegen import codegen
 
@@ -151,6 +153,49 @@ INLINED_ASSIGNMENTS = textwrap.dedent("""
 def test_inlined_assignments_keep_their_order_under_every_hash_seed() -> None:
     first, second = (_generate_in_subprocess(seed, INLINED_ASSIGNMENTS) for seed in ("0", "1"))
     assert first.count("= index[") == 12, "both nested SDFGs are inlined"
+    assert first == second
+
+
+#: A state that assigns six symbols on the edge to a state that adds them up.
+ASSIGNMENTS = """
+import sys
+import dace
+
+names = ['a_block', 'b_block', 'c_block', 'd_block', 'e_block', 'f_block']
+sdfg = dace.SDFG('assignments')
+sdfg.add_array('index', [len(names)], dace.int64)
+sdfg.add_array('out', [1], dace.int64)
+for name in names:
+    sdfg.add_symbol(name, dace.int64)
+first, second = sdfg.add_state('first', is_start_block=True), sdfg.add_state('second')
+values = {name: f'index[{number}]' for number, name in enumerate(names)}
+sdfg.add_edge(first, second, dace.InterstateEdge(assignments=values))
+tasklet = second.add_tasklet('total', {}, {'o'}, 'o = ' + ' + '.join(names))
+second.add_edge(tasklet, 'o', second.add_write('out'), None, dace.Memlet('out[0]'))
+"""
+
+RENAMED_ALIASES = f"""{ASSIGNMENTS}
+from dace.sdfg.dealias import remove_symbol_aliases
+
+sys.stdout.write(str(remove_symbol_aliases(sdfg, {{'N': ' + '.join(names)}})))
+sys.stdout.write(sdfg.generate_code()[0].clean_code)
+"""
+
+NESTED_SUBGRAPH = f"""{ASSIGNMENTS}
+from dace.sdfg.graph import SubgraphView
+from dace.transformation.helpers import nest_sdfg_subgraph
+
+state = nest_sdfg_subgraph(sdfg, SubgraphView(sdfg, [first, second]), start=first)
+(nested,) = [node.sdfg for node in state.nodes() if isinstance(node, dace.nodes.NestedSDFG)]
+sys.stdout.write(str(list(nested.symbols)))
+sys.stdout.write(sdfg.generate_code()[0].clean_code)
+"""
+
+
+@pytest.mark.parametrize("script", [RENAMED_ALIASES, NESTED_SUBGRAPH], ids=["renamed_aliases", "nested_subgraph"])
+def test_symbols_keep_their_order_under_every_hash_seed(script: str) -> None:
+    first, second = (_generate_in_subprocess(seed, script) for seed in ("0", "1"))
+    assert "f_block" in first
     assert first == second
 
 
