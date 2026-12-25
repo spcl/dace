@@ -328,6 +328,9 @@ def own_local_transients(block: ControlFlowBlock, copies: list[ControlFlowBlock]
                    pre-pass): each writes what it reads, so no value passes between them.
     """
     sdfg = block.sdfg
+    # A copy not placed yet has no SDFG, where the accesses of a state look their descriptors up
+    for copied in [b for root in copies for b in blocks_of(root) if b.sdfg is None]:
+        copied.sdfg = sdfg
     held = names_of(blocks_of(block))
     inside = [b for root in (block, *copies) for b in blocks_of(root)]
     inside_ids = {id(b) for b in inside}

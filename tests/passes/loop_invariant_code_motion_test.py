@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for LoopInvariantCodeMotion.
 
 Every test builds an SDFG, applies LICM, compiles and runs the transformed
@@ -12,6 +13,7 @@ import math
 import numpy as np
 
 import dace
+from dace import graphlib as nx
 from dace import memlet as mm
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
@@ -1786,6 +1788,44 @@ def test_a_tasklet_reading_a_value_the_enclosing_map_writes_keeps_its_producer()
                    outp=np.zeros((n, k)), N=n, K=k)  # fmt: skip
 
 
+def test_a_hoisted_read_stays_after_the_write_of_its_data():
+    """Reproducer (bdf_newton_krylov): ``c[i] = a[i] + 1``, then ``b[i] = a[i] / c[0]`` in one state. The hoisted read
+    of ``c[0]`` got an access node of its own, with no order after the write of ``c``."""
+    sdfg = dace.SDFG("hoisted_read_after_write")
+    for name in "abc":
+        sdfg.add_array(name, [8], dace.float64)
+    sdfg.add_scalar("first", dace.float64, transient=True)
+    state = sdfg.add_state()
+    written = state.add_access("c")
+    state.add_mapped_tasklet(
+        "write",
+        {"i": "0:8"},
+        {"x": dace.Memlet("a[i]")},
+        "y = x + 1.0",
+        {"y": dace.Memlet("c[i]")},
+        external_edges=True,
+        output_nodes={"c": written},
+    )
+    entry, exit_ = state.add_map("divide", {"i": "0:8"})
+    read = state.add_tasklet("read", {"x"}, {"y"}, "y = x")
+    divide = state.add_tasklet("divide", {"x", "z"}, {"y"}, "y = x / z")
+    first = state.add_access("first")
+    state.add_memlet_path(written, entry, read, dst_conn="x", memlet=dace.Memlet("c[0]"))
+    state.add_edge(read, "y", first, None, dace.Memlet("first[0]"))
+    state.add_edge(first, None, divide, "z", dace.Memlet("first[0]"))
+    state.add_memlet_path(state.add_read("a"), entry, divide, dst_conn="x", memlet=dace.Memlet("a[i]"))
+    state.add_memlet_path(divide, exit_, state.add_write("b"), src_conn="y", memlet=dace.Memlet("b[i]"))
+    sdfg.validate()
+
+    assert hoist_map_scope(state, entry, entry) == 1
+    sdfg.validate()
+    hoisted = next(n for n in state.nodes() if isinstance(n, nodes.Tasklet) and n.label == "read_licm")
+    assert nx.has_path(state.nx, written, hoisted)
+    a, b, c = np.arange(1.0, 9.0), np.zeros(8), np.full(8, 100.0)
+    sdfg(a=a, b=b, c=c)
+    np.testing.assert_array_equal(b, a / 2.0)
+
+
 if __name__ == "__main__":
     test_the_loop_query_answers_as_the_hoist_does_and_changes_nothing()
     test_the_map_query_answers_as_the_hoist_does_and_changes_nothing()
@@ -1833,3 +1873,4 @@ if __name__ == "__main__":
     test_an_ordering_tasklet_writing_a_token_stays_in_the_loop()
     test_a_constant_inside_a_map_in_a_loop_leaves_through_the_map()
     test_a_tasklet_reading_a_value_the_enclosing_map_writes_keeps_its_producer()
+    test_a_hoisted_read_stays_after_the_write_of_its_data()

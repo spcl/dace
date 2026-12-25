@@ -28,6 +28,7 @@ from typing import Any
 from dace import SDFG, Memlet, SDFGState, data, dtypes, properties, symbolic
 from dace.optionals import required
 from dace.sdfg import InterstateEdge, nodes
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     ConditionalBlock,
@@ -988,25 +989,15 @@ def _hoist_tasklet_out_of_map(
     # Build the hoisted subgraph in the enclosing state (same state, outside
     # the map scope).
 
-    # Create new outer read nodes for each distinct upstream data container.
-    # An input from outside the map nest gets a fresh read; one through an enclosing map keeps that map's connector,
-    # which places the hoisted tasklet in the enclosing scope.
-    outer_reads: dict[str, nodes.AccessNode] = {}
+    # The tasklet reads the node the map read, which follows the writes of the data: a fresh node would follow nothing.
+    # An input through an enclosing map keeps that map's connector, which places the tasklet in the enclosing scope.
+    outer_sources: list[MultiConnectorEdge[Memlet]] = []
     for ie in in_edges:
         outer_conn = _matching_outer_conn(ie.src_conn)
-        if outer_conn is None:
+        outer_edge = next(iter(state.in_edges_by_connector(me, outer_conn)), None) if outer_conn is not None else None
+        if outer_edge is None or not isinstance(outer_edge.src, (nodes.AccessNode, nodes.MapEntry)):
             return False
-        outer_edges = list(state.in_edges_by_connector(me, outer_conn))
-        if not outer_edges:
-            return False
-        src_access = outer_edges[0].src
-        if isinstance(src_access, nodes.AccessNode) and src_access.data not in outer_reads:
-            # A source inside an enclosing scope holds that iteration's value and must stay its producer: a fresh
-            # read would sit outside the scope, read before the write, and pull ``me`` out of the enclosing map
-            scoped = state.entry_node(src_access) is not None
-            outer_reads[src_access.data] = src_access if scoped else state.add_access(src_access.data)
-        elif not isinstance(src_access, (nodes.AccessNode, nodes.MapEntry)):
-            return False
+        outer_sources.append(outer_edge)
 
     # Clone the tasklet outside the scope.
     new_tasklet = state.add_tasklet(
@@ -1021,10 +1012,7 @@ def _hoist_tasklet_out_of_map(
     for c, t in tasklet.out_connectors.items():
         new_tasklet.out_connectors[c] = t
 
-    for ie in in_edges:
-        outer_conn = _matching_outer_conn(ie.src_conn)
-        outer_edge = list(state.in_edges_by_connector(me, outer_conn))[0]
-        src_access = outer_edge.src
+    for ie, outer_edge in zip(in_edges, outer_sources):
         # Use the inner edge's memlet -- the exact element the tasklet reads
         # (e.g. ``c[j]``). It is the right subset because the tasklet is
         # map-invariant: the subset carries no map parameter, so reading that
@@ -1033,16 +1021,8 @@ def _hoist_tasklet_out_of_map(
         # movement into the whole map (e.g. ``c[0:LEN_1D]``); feeding that
         # whole-array subset to the scalar-copy tasklet produced a malformed
         # pointer-to-scalar assignment (``_out = _in`` with ``_in`` a pointer).
-        if isinstance(src_access, nodes.MapEntry):
-            state.add_edge(src_access, outer_edge.src_conn, new_tasklet, ie.dst_conn, copy.deepcopy(ie.data))
-            continue
-        state.add_edge(
-            outer_reads[src_access.data],
-            None,
-            new_tasklet,
-            ie.dst_conn,
-            copy.deepcopy(ie.data),
-        )
+        source_conn = outer_edge.src_conn if isinstance(outer_edge.src, nodes.MapEntry) else None
+        state.add_edge(outer_edge.src, source_conn, new_tasklet, ie.dst_conn, copy.deepcopy(ie.data))
 
     # Output: write to an outer AccessNode of the same transient, then feed
     # it back into the map scope through a new connector pair.
