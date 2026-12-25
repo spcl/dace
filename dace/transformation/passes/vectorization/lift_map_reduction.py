@@ -20,6 +20,7 @@ from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import is_read, is_written
 from dace.sdfg.tasklet_utils import single_assignment
 from dace.sdfg.utils import data_in_edges
@@ -641,6 +642,10 @@ class LiftMapReductionToReduce(ppl.Pass):
         for me, state in targets:
             if me not in state.nodes():
                 continue  # removed by an earlier lift in this sweep
+            # A persistent team shares a map out among its threads and runs what is outside a map on every one of
+            # them: a lifted buffer would be private and partly filled, and every thread would add its fold
+            if is_in_scope(state.sdfg, state, me, [dtypes.ScheduleType.CPU_Persistent]):
+                continue
             # ``nested_only``: skip a top-level reduction (kept as a map-exit WCR); only a
             # reduction trapped inside a body NSDFG or a map body needs materialising to a buffer + Reduce.
             # Explicit ``lift_batched`` opt-in still lifts top-level batched per-slot folds
