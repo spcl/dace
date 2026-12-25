@@ -491,7 +491,7 @@ jobs:
     - name: Install DaCe and dace-fortran 2.x (1.x pulls plain dace over dace-extended)
       run: |
         uv sync --group testing
-        uv pip install --no-deps "dace-fortran @ git+https://github.com/spcl/dace-fortran.git@bd032d4c32286bdc429c2182f4e1db313dc5d104"
+        uv pip install --no-deps "dace-fortran @ git+https://github.com/spcl/dace-fortran.git@6c7fc0c8c20a82ad046c2371ebcdf1d90bdadfac"
         uv pip install --no-deps -e .
         echo "DACE_FORTRAN_BUILD_DIR=$RUNNER_TEMP/bridge" >> "$GITHUB_ENV"
     - name: Build HLFIR bridge and run Fortran smoke test
