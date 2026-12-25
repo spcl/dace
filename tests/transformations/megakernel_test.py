@@ -626,6 +626,27 @@ def test_a_copy_back_beside_a_kernel_gives_both_values():
     assert total[0] == 3.0
 
 
+def test_a_copy_back_ahead_of_the_kernel_that_rewrites_its_source_stays_there():
+    """``total = device_total`` and behind it, by an empty edge, a kernel that adds to ``device_total``: the copy went into
+    the state after the kernel, and the host got the later value."""
+    sdfg = kernel_beside_a_copy_back()
+    (state,) = sdfg.states()
+    (entry,) = (n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry))
+    (halve,) = (n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet))
+    (source,) = (n for n in state.data_nodes() if n.data == "device_total")
+    halve.add_out_connector("c")
+    halve.code = CodeBlock("b = a * 0.5; c = a")
+    added = dace.Memlet("device_total[0]", wcr="lambda x, y: x + y")
+    state.add_memlet_path(halve, state.exit_node(entry), state.add_write("device_total"), src_conn="c", memlet=added)
+    state.add_nedge(source, entry, dace.Memlet())
+    sdfg.validate()
+
+    GatherKernelStates().apply_pass(sdfg, {})
+    sdfg.validate()
+    (copy_back,) = (s for s in sdfg.states() if any(n.data == "total" for n in s.data_nodes()))
+    assert entry in copy_back.nodes(), "the copy back is behind the kernel that writes its source"
+
+
 def kernels_split_by_a_reassigned_bound() -> dace.SDFG:
     """Two kernel states that the edge between them splits: it reassigns their lower bound from a host array, and the
     second state computes on the host the scalar its kernel takes by value."""

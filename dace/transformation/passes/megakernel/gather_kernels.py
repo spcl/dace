@@ -250,9 +250,24 @@ def move_prologue_before(state: SDFGState) -> None:
         xfh.state_fission(SubgraphView(state, moved), label=f"{state.label}_prologue")
 
 
+def reads_what_is_rewritten(state: SDFGState, tail: list[nodes.Node]) -> bool:
+    """Whether ``tail``, the end of ``state``, takes a value out of a container that something else in ``state`` writes
+    again behind that read. It cannot move behind ``state`` then."""
+    sources = {e.src for n in tail for e in state.in_edges(n) if not e.data.is_empty()}.difference(tail)
+    return any(
+        isinstance(later, nodes.AccessNode)
+        and later.data == source.data
+        and later not in tail
+        and any(not e.data.is_empty() for e in state.in_edges(later))
+        for source in sources
+        if isinstance(source, nodes.AccessNode)
+        for later in sdutil.find_downstream_nodes(source, state) - {source}
+    )
+
+
 def move_epilogue_after(state: SDFGState, target: Target) -> None:
     """Moves the host containers that ``state``'s kernels feed (copies back to the host), and what reads them, into a
-    state after ``state``."""
+    state after ``state``. A copy back that comes before a kernel writes its source again stays."""
     sdfg = state.sdfg
     host_writes = [
         n
@@ -261,7 +276,8 @@ def move_epilogue_after(state: SDFGState, target: Target) -> None:
         and state.in_degree(n) > 0
         and sdfg.arrays[n.data].storage not in target.top_level_storage
     ]
-    epilogue = {n for written in host_writes for n in state.bfs_nodes(written)}
+    tails = [list(state.bfs_nodes(written)) for written in host_writes]
+    epilogue = {n for tail in tails if not reads_what_is_rewritten(state, tail) for n in tail}
     if epilogue:
         kernels = [n for n in state.nodes() if n not in epilogue]
         # A device container that only the copy back reads belongs to the epilogue alone
