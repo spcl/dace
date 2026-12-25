@@ -112,7 +112,10 @@ def test_global_memory_outside_of_kernel(lifetime):
     """All iterations use the same element, so an allocation outside of the kernel needs memory for every iteration."""
     host, device, messages = _generate(_kernel("flat", StorageType.GPU_Global, LIFETIMES[lifetime], "global_memory"))
     is_outside = lifetime in ("state", "region", "sdfg")
-    assert bool(re.search(r"cudaMalloc\(\(void\*\*\)&tmp, 64 \* sizeof\(double\)\)", host + device)) == is_outside
+    assert (
+        bool(re.search(r"cudaMalloc\(\(void\*\*\)&(__state->__\d+_)?tmp, 64 \* sizeof\(double\)\)", host + device))
+        == is_outside
+    )
     assert bool(re.search(ARRAY_DECLARATION, device)) != is_outside
     assert not messages
 
@@ -130,7 +133,7 @@ def test_device_function(kind, lifetime, storage):
     ]
     assert function >= 0
     assert "tmp = nullptr" not in device
-    in_loop = "for (t = 0" in device[function:declaration]
+    in_loop = bool(re.search(r"for \((int )?t = 0", device[function:declaration]))
     assert in_loop == (kind == "loop" and lifetime in ("scope", "state", "region"))
     if kind == "two states":
         assert any("tmp" in message for message in messages) == (lifetime in ("scope", "state", "region"))
