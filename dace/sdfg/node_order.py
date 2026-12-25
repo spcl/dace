@@ -10,6 +10,14 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
 
+#: Stands in an access set for every container that may alias another; no container can have this name
+ALIASED = "may alias"
+
+
+def may_alias(desc: data.Data) -> bool:
+    """Whether another container's name may reach the elements of ``desc``."""
+    return desc.may_alias or isinstance(desc, data.Reference)
+
 
 class StateFacts:
     """What the decisions in one state read and no drop, reroute or split changes: the data each view aliases and each node's accesses."""
@@ -69,7 +77,7 @@ def stored_beyond(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> list[st
 
 
 def accesses(state: SDFGState, node: nodes.Node, roots: dict[str, str | None]) -> tuple[set[str], set[str]] | None:
-    """``(touched, written)`` data of ``node``, views resolved to what they alias; ``None`` where a view does not resolve or the node has an ordered side effect, which no data shows."""
+    """``(touched, written)`` data of ``node``, views resolved to what they alias and :data:`ALIASED` added for a container that may alias another; ``None`` where a view does not resolve, the node accesses a ``Reference``, which may point to any container, or has an ordered side effect, which no data shows."""
     if isinstance(node, nodes.CodeNode) and node.has_side_effects(state.sdfg):
         return None
     if isinstance(node, nodes.AccessNode):
@@ -112,7 +120,14 @@ def accesses(state: SDFGState, node: nodes.Node, roots: dict[str, str | None]) -
     resolved = {name: roots.get(name, name) for name in names}
     if None in resolved.values():
         return None
-    return set(resolved.values()), {resolved[name] for name in written}
+    touched, stored = set(resolved.values()), {resolved[name] for name in written}
+    for found in (touched, stored):
+        descs = [state.sdfg.arrays.get(name) for name in found]
+        if any(isinstance(desc, data.Reference) for desc in descs):
+            return None
+        if any(desc is not None and may_alias(desc) for desc in descs):
+            found.add(ALIASED)
+    return touched, stored
 
 
 def conflict(left: tuple[set[str], set[str]] | None, right: tuple[set[str], set[str]] | None) -> bool:
@@ -211,8 +226,8 @@ def orders_a_removal_loses(
         if found is None:
             return None
         # A removal in progress may have dropped the descriptor already
-        descs = [state.sdfg.arrays.get(name) for name in found[0]]
-        return None if any(desc is None or desc.may_alias for desc in descs) else found
+        descs = [state.sdfg.arrays.get(name) for name in found[0] - {ALIASED}]
+        return None if any(desc is None or may_alias(desc) for desc in descs) else found
 
     order = successors_first(state)
     bit = {node: 1 << i for i, node in enumerate(order)}
