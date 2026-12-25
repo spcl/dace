@@ -111,13 +111,11 @@ GPU_SOLVERS = tuple(hip_dialect.GPU_SOLVER_BLAS)
 SOLVER_BLAS = hip_dialect.GPU_SOLVER_BLAS
 
 
-def portable_where_refused(state: SDFGState, sdfg: SDFG) -> None:
-    """A vendor transpose reads and writes contiguous rows only; one with a stepped operand takes the element-wise
-    map."""
-    for node in state.nodes():
-        if isinstance(node, Transpose):
-            if Transpose.implementations[node.implementation].unsupported(node, state, sdfg) is not None:
-                node.implementation = "pure"
+def transpose_implementation(solver: str, src_strides, dst_strides) -> str:
+    """Vendor BLAS transpose when both matrices have unit row stride, else ``pure`` (elementwise GPU/CPU map)."""
+    if symbolic.equal(src_strides[1], 1) is True and symbolic.equal(dst_strides[1], 1) is True:
+        return SOLVER_BLAS[solver]
+    return "pure"
 
 
 def _make_sdfg_getrs(node: "Solve", parent_state, parent_sdfg, implementation):
@@ -145,7 +143,7 @@ def _make_sdfg_getrs(node: "Solve", parent_state, parent_sdfg, implementation):
 
     sdfg = dace.SDFG(f"{node.label}_sdfg")
 
-    ain_arr = sdfg.add_array("_ain", ain_shape, dtype=ain_dtype, strides=ain_strides)
+    ain_arr = sdfg.add_array("_ain", ain_shape, dtype=ain_dtype, strides=ain_strides, storage=storage)
     lifetime = call_scratch_lifetime(node, parent_state, parent_sdfg, n, rhs)
     ainout_arr = sdfg.add_array(
         "_ainout",
@@ -155,7 +153,7 @@ def _make_sdfg_getrs(node: "Solve", parent_state, parent_sdfg, implementation):
         storage=scratch_storage(storage, lifetime),
         lifetime=lifetime,
     )
-    bin_arr = sdfg.add_array("_bin", bin_shape, dtype=bin_dtype, strides=bin_strides)
+    bin_arr = sdfg.add_array("_bin", bin_shape, dtype=bin_dtype, strides=bin_strides, storage=storage)
     if single_rhs:
         binout_shape = [n]
     elif implementation in GPU_SOLVERS:
@@ -170,7 +168,7 @@ def _make_sdfg_getrs(node: "Solve", parent_state, parent_sdfg, implementation):
         storage=scratch_storage(storage, lifetime),
         lifetime=lifetime,
     )
-    bout_arr = sdfg.add_array("_bout", out_shape, dtype=out_dtype, strides=out_strides)
+    bout_arr = sdfg.add_array("_bout", out_shape, dtype=out_dtype, strides=out_strides, storage=storage)
     ipiv_arr = sdfg.add_array(
         "_pivots", [n], dtype=dace.int32, transient=True, storage=scratch_storage(storage, lifetime), lifetime=lifetime
     )
@@ -194,7 +192,7 @@ def _make_sdfg_getrs(node: "Solve", parent_state, parent_sdfg, implementation):
     bout = state.add_access("_bout")
     if implementation in GPU_SOLVERS:
         transpose_ain = Transpose("AT", dtype=ain_dtype)
-        transpose_ain.implementation = SOLVER_BLAS[implementation]
+        transpose_ain.implementation = transpose_implementation(implementation, ain_strides, ainout_arr[1].strides)
         state.add_edge(ain, None, transpose_ain, "_inp", Memlet.from_array(*ain_arr))
         state.add_edge(transpose_ain, "_out", ainout1, None, Memlet.from_array(*ainout_arr))
     else:
@@ -202,11 +200,11 @@ def _make_sdfg_getrs(node: "Solve", parent_state, parent_sdfg, implementation):
 
     if implementation in GPU_SOLVERS and not single_rhs:
         transpose_bin = Transpose("bT", dtype=bin_dtype)
-        transpose_bin.implementation = SOLVER_BLAS[implementation]
+        transpose_bin.implementation = transpose_implementation(implementation, bin_strides, binout_arr[1].strides)
         state.add_edge(bin, None, transpose_bin, "_inp", Memlet.from_array(*bin_arr))
         state.add_edge(transpose_bin, "_out", binout1, None, Memlet.from_array(*binout_arr))
         transpose_out = Transpose("XT", dtype=bin_dtype)
-        transpose_out.implementation = SOLVER_BLAS[implementation]
+        transpose_out.implementation = transpose_implementation(implementation, binout_arr[1].strides, out_strides)
         state.add_edge(binout2, None, transpose_out, "_inp", Memlet.from_array(*binout_arr))
         state.add_edge(transpose_out, "_out", bout, None, Memlet.from_array(*bout_arr))
     else:
@@ -226,7 +224,6 @@ def _make_sdfg_getrs(node: "Solve", parent_state, parent_sdfg, implementation):
     state.add_memlet_path(ipiv, getrs_node, dst_conn="_ipiv", memlet=Memlet.from_array(*ipiv_arr))
     state.add_memlet_path(getrs_node, info2, src_conn="_res", memlet=Memlet.from_array(*info_arr))
     state.add_memlet_path(getrs_node, binout2, src_conn="_rhs_out", memlet=Memlet.from_array(*binout_arr))
-    portable_where_refused(state, sdfg)
 
     return sdfg
 
@@ -445,8 +442,6 @@ class Solve(dace.sdfg.nodes.LibraryNode):
         strides_ain = [stepped_strides(desc_ain, ain_memlet.subset)[d] for d in dims_ain]
         strides_bin = [stepped_strides(desc_bin, bin_memlet.subset)[d] for d in dims_bin]
         strides_out = [stepped_strides(desc_out, out_memlet.subset)[d] for d in dims_out]
-        if strides_ain[-1] != 1:
-            raise ValueError("Matrices with column strides greater than 1 are unsupported")
 
         if desc_bin is desc_out:
             raise ValueError("Overwriting input B is not supported")

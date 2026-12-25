@@ -23,12 +23,12 @@ import dace
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
-from dace import SDFG, Memlet, SDFGState, dtypes
+from dace import SDFG, Memlet, SDFGState, dtypes, symbolic
 from dace.libraries.blas import blas_helpers
 from dace.libraries.lapack import Getrf, Getrs
 from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
-from dace.libraries.linalg.nodes.solve import GPU_SOLVERS, SOLVER_BLAS, portable_where_refused, restride
+from dace.libraries.linalg.nodes.solve import GPU_SOLVERS, restride, transpose_implementation
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.standard.helper import (
     GPU_RESIDENT_STORAGES,
@@ -129,24 +129,31 @@ def lu_sdfg(node: "LU", state: SDFGState, sdfg: SDFG, implementation: str) -> SD
         )
         work_in, work_out = body.add_access("_work"), body.add_access("_work")
         into = Transpose("AT", dtype=dtype)
-        into.implementation = SOLVER_BLAS[implementation]
+        into.implementation = transpose_implementation(implementation, a.strides, work_arr[1].strides)
         body.add_edge(body.add_read("_a"), None, into, "_inp", Memlet.from_array(*a_arr))
         body.add_edge(into, "_out", work_in, None, Memlet.from_array(*work_arr))
         back = Transpose("LUT", dtype=dtype)
-        back.implementation = SOLVER_BLAS[implementation]
+        back.implementation = transpose_implementation(implementation, work_arr[1].strides, lu.strides)
         body.add_edge(work_out, None, back, "_inp", Memlet.from_array(*work_arr))
         body.add_edge(back, "_out", body.add_write("_lu"), None, Memlet.from_array(*lu_arr))
         factored = work_arr
-    else:
+    elif blas_helpers.matrix_layout(lu) is not None:
         work_in, work_out = body.add_access("_lu"), body.add_write("_lu")
         body.add_nedge(body.add_read("_a"), work_in, Memlet.from_array(*a_arr))
         factored = lu_arr
+    else:
+        work_arr = nsdfg.add_array(
+            "_work", [m, n], dtype, transient=True, storage=scratch_storage(storage, lifetime), lifetime=lifetime
+        )
+        work_in, work_out = body.add_access("_work"), body.add_access("_work")
+        body.add_nedge(body.add_read("_a"), work_in, Memlet.from_array(*a_arr))
+        body.add_nedge(work_out, body.add_write("_lu"), Memlet.from_array(*work_arr))
+        factored = work_arr
     body.add_edge(work_in, None, getrf, "_xin", Memlet.from_array(*factored))
     body.add_edge(getrf, "_xout", work_out, None, Memlet.from_array(*factored))
     ipiv = body.add_access("_pivots")
     body.add_edge(getrf, "_ipiv", ipiv, None, Memlet.from_array(*ipiv_arr))
     body.add_edge(getrf, "_res", body.add_write("_info"), None, Memlet.from_array(*info_arr))
-    portable_where_refused(body, nsdfg)
     shift = nsdfg.add_state_after(body, f"{node.label}_pivots")
     shift_pivots(shift, "_pivots", "_piv", count, -1, storage)
     return nsdfg
@@ -275,33 +282,43 @@ def lu_solve_sdfg(node: "LUSolve", state: SDFGState, sdfg: SDFG, implementation:
     if gpu:
         factors_arr = nsdfg.add_array("_factors", [n, n], dtype, transient=True, storage=scratch, lifetime=lifetime)
         into = Transpose("LUT", dtype=dtype)
-        into.implementation = SOLVER_BLAS[implementation]
+        into.implementation = transpose_implementation(implementation, lu.strides, factors_arr[1].strides)
         factors = body.add_access("_factors")
         body.add_edge(body.add_read("_lu"), None, into, "_inp", Memlet.from_array(*lu_arr))
         body.add_edge(into, "_out", factors, None, Memlet.from_array(*factors_arr))
-    else:
+    elif symbolic.equal(lu.strides[1], 1) is True:
         factors_arr, factors = lu_arr, body.add_read("_lu")
+    else:
+        factors_arr = nsdfg.add_array("_factors", [n, n], dtype, transient=True, storage=scratch, lifetime=lifetime)
+        factors = body.add_access("_factors")
+        body.add_nedge(body.add_read("_lu"), factors, Memlet.from_array(*lu_arr))
     if gpu and not vector:
         rhs_arr = nsdfg.add_array("_rhs", x.shape[::-1], dtype, transient=True, storage=scratch, lifetime=lifetime)
         rhs_in, rhs_out = body.add_access("_rhs"), body.add_access("_rhs")
         into_b = Transpose("BT", dtype=dtype)
-        into_b.implementation = SOLVER_BLAS[implementation]
+        into_b.implementation = transpose_implementation(implementation, b.strides, rhs_arr[1].strides)
         body.add_edge(body.add_read("_b"), None, into_b, "_inp", Memlet.from_array(*b_arr))
         body.add_edge(into_b, "_out", rhs_in, None, Memlet.from_array(*rhs_arr))
         back = Transpose("XT", dtype=dtype)
-        back.implementation = SOLVER_BLAS[implementation]
+        back.implementation = transpose_implementation(implementation, rhs_arr[1].strides, x.strides)
         body.add_edge(rhs_out, None, back, "_inp", Memlet.from_array(*rhs_arr))
         body.add_edge(back, "_out", body.add_write("_x"), None, Memlet.from_array(*x_arr))
-    else:
+    elif (vector and symbolic.equal(x.strides[0], 1) is True) or (
+        not vector and symbolic.equal(x.strides[1], 1) is True
+    ):
         rhs_arr = x_arr
         rhs_in, rhs_out = body.add_access("_x"), body.add_write("_x")
         body.add_nedge(body.add_read("_b"), rhs_in, Memlet.from_array(*b_arr))
+    else:
+        rhs_arr = nsdfg.add_array("_rhs", x.shape, dtype, transient=True, storage=scratch, lifetime=lifetime)
+        rhs_in, rhs_out = body.add_access("_rhs"), body.add_access("_rhs")
+        body.add_nedge(body.add_read("_b"), rhs_in, Memlet.from_array(*b_arr))
+        body.add_nedge(rhs_out, body.add_write("_x"), Memlet.from_array(*rhs_arr))
     body.add_edge(factors, None, getrs, "_a", Memlet.from_array(*factors_arr))
     body.add_edge(rhs_in, None, getrs, "_rhs_in", Memlet.from_array(*rhs_arr))
     body.add_edge(body.add_read("_pivots"), None, getrs, "_ipiv", Memlet.from_array(*ipiv_arr))
     body.add_edge(getrs, "_rhs_out", rhs_out, None, Memlet.from_array(*rhs_arr))
     body.add_edge(getrs, "_res", body.add_write("_info"), None, Memlet.from_array(*info_arr))
-    portable_where_refused(body, nsdfg)
     return nsdfg
 
 

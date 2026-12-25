@@ -642,11 +642,36 @@ def connector_sdfg(node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace
     return nsdfg
 
 
+def resolved_memory(state: "dace.SDFGState", edge, is_input: bool) -> tuple[str | None, Any]:
+    """The backing ``(data, subset)`` of ``edge``, stepping past whole-view ``View`` access nodes."""
+    sdfg = state.sdfg
+    cur_edge = edge
+    seen: set[nodes.AccessNode] = set()
+    while True:
+        mem = cur_edge.data
+        if mem.data is None or mem.data not in sdfg.arrays:
+            return mem.data, mem.subset
+        desc = sdfg.arrays[mem.data]
+        if not isinstance(desc, data.View):
+            return mem.data, mem.subset
+        if mem.subset != subsets.Range.from_array(desc):
+            return mem.data, mem.subset
+        path = state.memlet_path(cur_edge)
+        access = path[0].src if is_input else path[-1].dst
+        if not isinstance(access, nodes.AccessNode) or access.data != mem.data or access in seen:
+            return mem.data, mem.subset
+        seen.add(access)
+        view_edge = sdutil.get_view_edge(state, access)
+        if view_edge is None or view_edge.data.data == mem.data:
+            return mem.data, mem.subset
+        cur_edge = view_edge
+
+
 def same_memory(node: nodes.LibraryNode, state: "dace.SDFGState", source: str, target: str) -> bool:
     """Whether connectors ``source`` and ``target`` of ``node`` carry the same data and subset."""
-    read = sdutil.in_edge_with_name(node, state, source).data
-    write = sdutil.out_edge_with_name(node, state, target).data
-    return read.data == write.data and read.subset == write.subset
+    read_edge = sdutil.in_edge_with_name(node, state, source)
+    write_edge = sdutil.out_edge_with_name(node, state, target)
+    return resolved_memory(state, read_edge, True) == resolved_memory(state, write_edge, False)
 
 
 def in_place_call(

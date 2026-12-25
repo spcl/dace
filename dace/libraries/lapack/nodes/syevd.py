@@ -14,7 +14,6 @@ exceptions), so no caller can read eigenvectors that were never computed. On the
 costs one stream synchronization.
 """
 
-import copy
 from typing import Any
 
 from ordered_set import OrderedSet
@@ -29,12 +28,31 @@ from dace.libraries.blas import environments as blas_environments
 from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack import environments
 from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
-from dace.optionals import required
-from dace.subsets import as_range
 from dace.transformation.transformation import ExpandTransformation
 
 #: The eigenvalue type of each vendor matrix type: the real type underneath a complex one.
 REAL_CTYPE = {"cuComplex": "float", "cuDoubleComplex": "double"}
+
+#: The eigenvalue DaCe type of each complex matrix type.
+REAL_DTYPE = {dtypes.complex64: dtypes.float32, dtypes.complex128: dtypes.float64}
+
+
+def check_vendor_syevd_operands(node: "Syevd", parent_state: SDFGState, parent_sdfg: SDFG) -> blas_helpers.MatrixLayout:
+    """Verify in-place ``_xin``/``_xout`` aliasing, contiguous ``_evals``, and matrix layout for vendor ``?syevd``."""
+    if not blas_helpers.same_memory(node, parent_state, "_xin", "_xout"):
+        raise ValueError(f"Syevd {node.label}: _xin and _xout must refer to the same array slice (in-place)")
+    evals_op = blas_helpers.operand(node, parent_state, parent_sdfg, "_evals")
+    if len(evals_op.shape) != 1 or symbolic.equal(evals_op.strides[0], 1) is not True:
+        raise NotImplementedError(
+            f"Syevd {node.label}: _evals has strides {evals_op.strides}, and the LAPACK call needs contiguous "
+            "eigenvalues. Copy it into an array of its own first."
+        )
+    layout = blas_helpers.matrix_layout(blas_helpers.operand(node, parent_state, parent_sdfg, "_xin"))
+    if layout is None:
+        raise NotImplementedError(
+            f"Syevd {node.label}: _xin must be contiguous along rows or columns for the LAPACK call."
+        )
+    return layout
 
 
 def lapack_driver(dtype: dtypes.typeclass) -> str:
@@ -59,13 +77,13 @@ class ExpandSyevdOpenBLAS(ExpandTransformation):
     @staticmethod
     def expansion(node: "Syevd", parent_state: SDFGState, parent_sdfg: SDFG, **kwargs: Any) -> dace.sdfg.nodes.Tasklet:
         dtype, n, lda = node.validate(parent_sdfg, parent_state)
+        layout = check_vendor_syevd_operands(node, parent_state, parent_sdfg)
         lapack_dtype = blas_helpers.to_blastype(dtype.type).lower()
         cast = {"c": "(lapack_complex_float*)", "z": "(lapack_complex_double*)"}.get(lapack_dtype, "")
         func = f"LAPACKE_{lapack_dtype}{lapack_driver(dtype)}"
+        order = "LAPACK_ROW_MAJOR" if layout.row_major else "LAPACK_COL_MAJOR"
         uplo = "'L'" if node.lower else "'U'"
-        code = f"_res = {func}(LAPACK_ROW_MAJOR, 'V', {uplo}, {n}, {cast}_xin, {lda}, _evals);\n" + info_error(
-            func, "_res"
-        )
+        code = f"_res = {func}({order}, 'V', {uplo}, {n}, {cast}_xin, {lda}, _evals);\n" + info_error(func, "_res")
         return dace.sdfg.nodes.Tasklet(
             node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
         )
@@ -96,6 +114,7 @@ class ExpandSyevdGPUSolver(ExpandTransformation):
         cls, node: "Syevd", parent_state: SDFGState, parent_sdfg: SDFG, **kwargs: Any
     ) -> dace.sdfg.nodes.Tasklet:
         dtype, n, lda = node.validate(parent_sdfg, parent_state)
+        check_vendor_syevd_operands(node, parent_state, parent_sdfg)
         letter, ctype, _ = blas_helpers.cublas_type_metadata(dtype)
         func = letter + lapack_driver(dtype)
         matrix = f"{cls.fill_enum(node.lower)}, {n}, ({cls.cast_ctype(ctype)}*)_xin, {lda}"
@@ -183,6 +202,7 @@ class Syevd(dace.sdfg.nodes.LibraryNode):
 
     #: Its expansions read the operands from the memlet subsets
     operand_subsets = "squeeze"
+    matrix_connectors = ("_xin", "_xout")
     implementations = {
         "OpenBLAS": ExpandSyevdOpenBLAS,
         "MKL": ExpandSyevdMKL,
@@ -203,17 +223,35 @@ class Syevd(dace.sdfg.nodes.LibraryNode):
         edges = [e for e in state.in_edges(self) if e.dst_conn == "_xin"]
         if len(edges) != 1:
             raise ValueError("syevd expects exactly one _xin input")
-        subset = copy.deepcopy(edges[0].data.subset)
-        dims = as_range(subset).squeeze()
-        desc = sdfg.arrays[required(edges[0].data.data)]
-        if len(as_range(subset).size()) != 2:
+        op_xin = blas_helpers.operand(self, state, sdfg, "_xin")
+        desc = op_xin.desc
+        if len(op_xin.shape) != 2:
             raise ValueError("syevd only supports 2-dimensional matrices")
-        n, cols = as_range(subset).size()
+        n, cols = op_xin.shape
         if symbolic.equal(n, cols) is False:
             raise ValueError("syevd needs a square matrix")
         if desc.dtype.veclen > 1:
             raise NotImplementedError("syevd does not support vector types")
-        strides = [blas_helpers.stepped_strides(desc, as_range(edges[0].data.subset))[d] for d in dims]
-        if symbolic.equal(strides[1], 1) is not True:
-            raise NotImplementedError("syevd needs a unit stride along the matrix rows")
-        return desc.dtype.base_type, n, strides[0]
+        base_type = desc.dtype.base_type
+        out_conns = {e.src_conn for e in state.out_edges(self)}
+        if "_xout" in out_conns:
+            op_xout = blas_helpers.operand(self, state, sdfg, "_xout")
+            if op_xout.desc.dtype.base_type != base_type:
+                raise ValueError("syevd _xout must have the same base type as _xin")
+            if (
+                len(op_xout.shape) != 2
+                or symbolic.equal(op_xout.shape[0], n) is False
+                or symbolic.equal(op_xout.shape[1], n) is False
+            ):
+                raise ValueError("syevd _xout must have the same shape as _xin")
+        if "_evals" in out_conns:
+            op_evals = blas_helpers.operand(self, state, sdfg, "_evals")
+            expected_eval_type = REAL_DTYPE.get(base_type, base_type)
+            if op_evals.desc.dtype.base_type != expected_eval_type:
+                raise ValueError(f"syevd _evals must be {expected_eval_type}, not {op_evals.desc.dtype.base_type}")
+            if len(op_evals.shape) != 1 or symbolic.equal(op_evals.shape[0], n) is False:
+                raise ValueError("syevd _evals must be a 1-dimensional vector of length n")
+        layout = blas_helpers.matrix_layout(op_xin)
+        if layout is None:
+            raise NotImplementedError("syevd needs a matrix contiguous along rows or columns")
+        return base_type, n, layout.leading[0]

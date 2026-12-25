@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``numpy.linalg.eigh``: eigenvalues and eigenvectors of a symmetric or Hermitian matrix.
 
 ``_a`` (n x n) in, ``_w`` (n, ascending, real) and ``_v`` (n x n, eigenvectors as columns) out. Only
@@ -22,8 +23,8 @@ from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack import environments
 from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
 from dace.libraries.lapack.nodes.syevd import Syevd
-from dace.libraries.linalg.nodes.cholesky import GPU_SOLVERS, SOLVER_BLAS, device_solver_implementation
-from dace.libraries.linalg.nodes.solve import restride
+from dace.libraries.linalg.nodes.cholesky import GPU_SOLVERS, device_solver_implementation
+from dace.libraries.linalg.nodes.solve import restride, transpose_implementation
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.standard.helper import (
     add_info_status,
@@ -74,7 +75,7 @@ def add_transpose(
     """``dst = src^T`` between two access nodes, on the vendor BLAS of the GPU solver ``implementation``."""
     src_desc, dst_desc = src.desc(state.sdfg), dst.desc(state.sdfg)
     transpose = Transpose(name, dtype=src_desc.dtype)
-    transpose.implementation = SOLVER_BLAS[implementation]
+    transpose.implementation = transpose_implementation(implementation, src_desc.strides, dst_desc.strides)
     state.add_edge(src, None, transpose, "_inp", Memlet.from_array(src.data, src_desc))
     state.add_edge(transpose, "_out", dst, None, Memlet.from_array(dst.data, dst_desc))
 
@@ -109,13 +110,33 @@ def make_vendor_sdfg(node: "Eigh", parent_state: SDFGState, parent_sdfg: SDFG, i
         work_in, work_out = state.add_access("_vt"), state.add_access("_vt")
         add_transpose(state, "AT", a, work_in, implementation)
         add_transpose(state, "VT", work_out, v, implementation)
-    else:
+    elif symbolic.equal(v_op.strides[1], 1) is True or symbolic.equal(v_op.strides[0], 1) is True:
         work_arr = v_arr
         work_in, work_out = state.add_access("_v"), v
         state.add_nedge(a, work_in, Memlet.from_array(*a_arr))
+    else:
+        work_arr = sdfg.add_array(
+            "_v_work", a_op.shape, dtype, transient=True, storage=scratch_storage(storage, lifetime), lifetime=lifetime
+        )
+        work_in, work_out = state.add_access("_v_work"), state.add_access("_v_work")
+        state.add_nedge(a, work_in, Memlet.from_array(*a_arr))
+        state.add_nedge(work_out, v, Memlet.from_array(*work_arr))
+    if symbolic.equal(w_op.strides[0], 1) is True:
+        evals_arr, evals_out = w_arr, state.add_write("_w")
+    else:
+        evals_arr = sdfg.add_array(
+            "_w_work",
+            w_op.shape,
+            w_op.dtype,
+            transient=True,
+            storage=scratch_storage(w_op.storage, lifetime),
+            lifetime=lifetime,
+        )
+        evals_out = state.add_access("_w_work")
+        state.add_nedge(evals_out, state.add_write("_w"), Memlet.from_array(*evals_arr))
     state.add_edge(work_in, None, syevd, "_xin", Memlet.from_array(*work_arr))
     state.add_edge(syevd, "_xout", work_out, None, Memlet.from_array(*work_arr))
-    state.add_edge(syevd, "_evals", state.add_write("_w"), None, Memlet.from_array(*w_arr))
+    state.add_edge(syevd, "_evals", evals_out, None, Memlet.from_array(*evals_arr))
     state.add_edge(syevd, "_res", state.add_write("_info"), None, Memlet.from_array(*info_arr))
     return sdfg
 
@@ -200,7 +221,7 @@ def jacobi_program(dtype: dtypes.typeclass, wtype: dtypes.typeclass, n: symbolic
         for i in range(n):
             for j in range(n):
                 scale = scale + np.real(work[i, j] * np.conj(work[i, j]))
-        for _ in range(MAX_JACOBI_SWEEPS):
+        for sweep in range(MAX_JACOBI_SWEEPS):
             off = 0.0
             for p in range(n):
                 for q in range(p + 1, n):
@@ -210,9 +231,12 @@ def jacobi_program(dtype: dtypes.typeclass, wtype: dtypes.typeclass, n: symbolic
             for p in range(n):
                 for q in range(p + 1, n):
                     rotate(work, vectors, p, q)
+        evals = dace.define_local([n], wtype)
         for i in range(n):
-            _w[i] = np.real(work[i, i])
-        sort_ascending(_w, vectors)
+            evals[i] = np.real(work[i, i])
+        sort_ascending(evals, vectors)
+        for i in dace.map[0:n]:
+            _w[i] = evals[i]
         for i, j in dace.map[0:n, 0:n]:
             _v[i, j] = vectors[i, j]
 
@@ -351,6 +375,10 @@ class Eigh(dace.sdfg.nodes.LibraryNode):
         v_op = operands.get("_v", Operand(a_op.dtype, a_op.storage, [n, n], [n, 1]))
         if len(w_op.shape) != 1 or len(v_op.shape) != 2:
             raise ValueError("eigh writes a vector of eigenvalues and a matrix of eigenvectors")
+        if symbolic.equal(w_op.shape[0], n) is False:
+            raise ValueError("eigh eigenvalues length must match matrix order")
+        if symbolic.equal(v_op.shape[0], n) is False or symbolic.equal(v_op.shape[1], n) is False:
+            raise ValueError("eigh eigenvectors shape must match matrix shape")
         if v_op.dtype != a_op.dtype:
             raise ValueError("eigh eigenvectors must have the type of the matrix")
         if w_op.dtype != real:
