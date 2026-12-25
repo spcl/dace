@@ -74,6 +74,29 @@ def test_a_kernel_without_an_independent_data_dependent_row_keeps_the_default(pr
     assert kernel.gpu_min_warps_per_eu == 0
 
 
+@dace.program
+def convolution(y: dace.float64[N], b: dace.float64[2 * N], c: dace.float64[N]):
+    for k in range(N):
+        for i in range(N):
+            y[i] = y[i] + b[i + N - 1 - k] * c[k]
+
+
+def test_a_block_that_folds_one_long_sum_asks_for_one_block() -> None:
+    """tsvc_2_s176: 23.5 ms against 15.9 ms of 1.1.10 on an RTX 3090, with 10 instead of 32 loads under way. The version
+    with a thread per sum keeps the default."""
+    sdfg = convolution.to_sdfg(simplify=True)
+    canonicalize(sdfg)
+    offload_to_gpu(sdfg)
+
+    code = "".join(unit.clean_code for unit in sdfg.generate_code() if unit.language == "cu")
+    kernels = [part for part in code.split("__global__ void ")[1:] if part.startswith("__launch_bounds__")]
+
+    assert sorted((part.startswith("__launch_bounds__(256,1)"), "_partials" in part) for part in kernels) == [
+        (False, False),
+        (True, True),
+    ]
+
+
 def point_kernel(reads: int, dtype=dace.float64, block=(16, 16, 1), split: bool = False, in_place: bool = False):
     """A kernel that sums ``reads`` numbers per point ``i``; with ``split`` half of them in the states of a nested SDFG
     each, with ``in_place`` numbers of an array it also writes."""
@@ -161,3 +184,4 @@ def test_a_value_the_user_set_is_kept(name: str, value: str | int) -> None:
 
 if __name__ == "__main__":
     test_a_csr_row_kernel_asks_for_one_block()
+    test_a_block_that_folds_one_long_sum_asks_for_one_block()

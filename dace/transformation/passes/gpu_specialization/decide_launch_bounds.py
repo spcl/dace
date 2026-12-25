@@ -14,6 +14,11 @@ grid point). If the values it can load together need more registers than a threa
 processor, the compiler issues the loads in small groups, each waiting for memory. Such a kernel gets one block, too: on
 an RTX 3090 the solver then has the schedule that took 13.4 instead of 19.1 ms.
 
+The lanes of a block that fold one long sum together wait as well: each takes every 256th term, so no two of its loads
+share a cache line, and the terms are independent. With one block per processor the compiler issues 32
+loads before the first product instead of 10: on an RTX 3090 ``tsvc_2_s176`` then has the schedule that took 17.7 instead
+of 23.5 ms.
+
 For HIP the second number is the least warps per execution unit, whose default is one: nothing changes.
 """
 
@@ -89,6 +94,24 @@ def fills_registers_with_loads(state: SDFGState, kernel: nodes.MapEntry) -> bool
     return registers_loaded_together(state, kernel) > REGISTERS_PER_PROCESSOR // (2 * threads)
 
 
+def folds_across_lanes(state: SDFGState, kernel: nodes.MapEntry) -> bool:
+    """Whether the lanes of one block of ``kernel`` share a loop (:func:`stride_over_lanes`): a map below a thread-block
+    map that starts at the lane's index and advances by the number of lanes."""
+    scope = state.scope_subgraph(kernel, include_entry=False, include_exit=False)
+    for node in scope.nodes():
+        lanes = state.entry_node(node) if isinstance(node, nodes.MapEntry) else None
+        if lanes is None or lanes.map.schedule != dtypes.ScheduleType.GPU_ThreadBlock:
+            continue
+        lane, width = lanes.map.params[0], lanes.map.range.num_elements()
+        if any(
+            lane in {str(symbol) for symbol in symbolic.free_symbols_and_functions(begin)}
+            and symbolic.equal(step, width) is True
+            for begin, _, step in node.map.range.ranges
+        ):
+            return True
+    return False
+
+
 class DecideLaunchBounds(ppl.Pass):
     """Ask for a minimum of one block per processor for the kernels that wait for many independent loads (module
     docstring)."""
@@ -115,7 +138,11 @@ class DecideLaunchBounds(ppl.Pass):
             owner = state.sdfg
             if id(owner) not in names:
                 names[id(owner)] = data_bound_names(owner)
-            if reduces_data_dependent_rows(state, node, names[id(owner)]) or fills_registers_with_loads(state, node):
+            if (
+                reduces_data_dependent_rows(state, node, names[id(owner)])
+                or folds_across_lanes(state, node)
+                or fills_registers_with_loads(state, node)
+            ):
                 node.map.gpu_min_warps_per_eu = 1
                 decided += 1
         return decided or None
