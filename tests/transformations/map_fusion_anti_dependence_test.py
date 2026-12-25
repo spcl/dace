@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """MapFusionVertical keeps a read of the first Map before a write of the same container by the second Map: apart, the
 Map boundary orders them; fused, the body needs a path (spcl/NestForge#50)."""
 
@@ -67,6 +68,41 @@ def test_the_fused_program_reads_the_old_x():
     assert np.array_equal(x, np.full(8, 6.0))
 
 
+def read_then_store_twice() -> dace.SDFG:
+    """As :func:`read_then_overwrite`, but the second Map stores ``x = f`` into an access node in its body
+    (``write_x``), reads it back and stores ``x = 10 * x`` (``scale_x``)."""
+    sdfg = read_then_overwrite()
+    state = sdfg.start_state
+    writer = next(n for n in state.nodes() if isinstance(n, nodes.Tasklet) and n.label == "write_x")
+    (leaving,) = state.out_edges(writer)
+    inner = state.add_access("x")
+    scale = state.add_tasklet("scale_x", {"a"}, {"o"}, "o = 10.0 * a")
+    state.remove_edge(leaving)
+    state.add_edge(writer, "o", inner, None, dace.Memlet("x[j]"))
+    state.add_edge(inner, None, scale, "a", dace.Memlet("x[j]"))
+    state.add_edge(scale, "o", leaving.dst, leaving.dst_conn, dace.Memlet("x[j]"))
+    return sdfg
+
+
+# Reproducer: warpx_boris_push. ``ux`` was stored in the body and updated again on its way out. Only the last store was
+# ordered behind the reads of the old ``ux``
+def test_the_fused_body_reads_x_before_the_first_of_two_stores():
+    sdfg = read_then_store_twice()
+    sdfg.validate()
+    assert sdfg.apply_transformations_repeated(MapFusionVertical) == 1
+    sdfg.validate()
+    state = sdfg.start_state
+    reader = next(n for n in state.nodes() if isinstance(n, nodes.Tasklet) and n.label == "first")
+    writer = next(n for n in state.nodes() if isinstance(n, nodes.Tasklet) and n.label == "write_x")
+    assert reader in dace.sdfg.utils.find_upstream_nodes(writer, state)
+
+    x, y, out = np.arange(8.0), np.full(8, 3.0), np.zeros(8)
+    sdfg(x=x, y=y, out=out, N=8)
+    assert np.array_equal(out, np.arange(8.0) + 1.0)
+    assert np.array_equal(x, np.full(8, 60.0))
+
+
 if __name__ == "__main__":
     test_the_fused_body_reads_x_before_it_writes_x()
     test_the_fused_program_reads_the_old_x()
+    test_the_fused_body_reads_x_before_the_first_of_two_stores()
