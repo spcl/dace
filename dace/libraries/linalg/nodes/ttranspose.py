@@ -471,14 +471,14 @@ class ExpandGPUTensor(ExpandTransformation):
 
     {alpha_type} alpha = {alpha_val};
 
-    // tensor descriptors (v2: alignment hint in bytes, 256 is safe)
+    // tensor descriptors (v2: the alignment each operand pointer has, in bytes)
     {cls.vendor_lower}TensorDescriptor_t descA, descC;
     {cls.check}({cls.vendor_lower}CreateTensorDescriptor(
         {cls.handle}, &descA, kNdim,
-        extentA, stridesA, {tensor_dtype}, 256));
+        extentA, stridesA, {tensor_dtype}, dace::linalg::OperandAlignment(_inp_tensor)));
     {cls.check}({cls.vendor_lower}CreateTensorDescriptor(
         {cls.handle}, &descC, kNdim,
-        extentC, stridesC, {tensor_dtype}, 256));
+        extentC, stridesC, {tensor_dtype}, dace::linalg::OperandAlignment(_out_tensor)));
 
     // operation descriptor (permutation)
     {cls.vendor_lower}OperationDescriptor_t opDesc;
