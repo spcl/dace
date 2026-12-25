@@ -49,6 +49,7 @@ from dace.libraries.standard.block_reduce import (
 )
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import free_parameters
+from dace.sdfg import utils as sdutil
 from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.symbolic import equal, equal_valued, pystr_to_symbolic, symstr
 from dace.transformation.transformation import ExpandTransformation
@@ -1667,7 +1668,9 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
         impl = state_or_impl if isinstance(state_or_impl, str) else kwargs.get("implementation", self.implementation)
         if (impl or dace.Config.get("library", "blas", "default_implementation")) not in LOOP_IMPLEMENTATIONS:
             out_edge = next(e for e in state.out_edges(self) if e.src_conn == "_c")
+            before, after = list(state.predecessors(self)), list(state.successors(self))
             blas_helpers.promote_operands(self, state, ("_a", "_b"), state.sdfg.arrays[out_edge.data.data].dtype)
+            sdutil.order_inserted_nodes(state, self, before, after)
         return super().expand(state_or_sdfg, state_or_impl, **kwargs)
 
     def matrix_size(self, sdfg, connector: str, memlet) -> list:

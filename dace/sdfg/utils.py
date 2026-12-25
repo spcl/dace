@@ -3390,6 +3390,44 @@ def in_edge_with_name(node: nd.Node, state: SDFGState, name: str) -> MultiConnec
     return cands[0]
 
 
+def order_inserted_nodes(state: SDFGState, node: nd.Node, before: Sequence[nd.Node], after: Sequence[nd.Node]) -> None:
+    """Gives what was put between ``node`` and its former neighbors the order ``node`` has: a copy ahead of ``node`` waits
+    for all of ``before``, and all of ``after`` waits for one behind it.
+
+    :param node: The node, or the one that replaced it.
+    :param before: The predecessors ``node`` had before the insertion.
+    :param after: Its successors at that time.
+    """
+    for neighbors, ahead in ((before, True), (after, False)):
+        step = state.predecessors if ahead else state.successors
+        inserted: OrderedSet[nd.Node] = OrderedSet()
+        seen, pending = {*before, *after, node}, list(step(node))
+        while pending:
+            found = pending.pop()
+            # A scope is one step: its entry waits, and what follows waits for its exit
+            if ahead and isinstance(found, nd.ExitNode) and found not in seen:
+                found = state.entry_node(found)
+            elif not ahead and isinstance(found, nd.EntryNode) and found not in seen:
+                found = state.exit_node(found)
+            if found in seen:
+                continue
+            seen.add(found)
+            pending += step(found)
+            if not isinstance(found, nd.AccessNode):
+                inserted.add(found)
+        for neighbor in OrderedSet(neighbors) if inserted else ():
+            # The scope around the node bounds the copies as well, and a node may have gone with its edge
+            if neighbor not in state.nodes() or isinstance(neighbor, nd.EntryNode if ahead else nd.ExitNode):
+                continue
+            # Nothing happens at an access node that only stands at the end of the graph
+            if isinstance(neighbor, nd.AccessNode) and not step(neighbor):
+                continue
+            for copied in inserted:
+                first, then = (neighbor, copied) if ahead else (copied, neighbor)
+                if not state.edges_between(first, then):
+                    state.add_order(first, then)
+
+
 def out_edge_with_name(node: nd.Node, state: SDFGState, name: str) -> MultiConnectorEdge:
     """
     Find the edge that connects to output connector `name` on `node`.
