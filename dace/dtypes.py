@@ -194,6 +194,7 @@ class AllocationLifetime(ExtensibleAttributeEnum):
     #: Other data is allocated as rarely as possible, such that loops can carry its contents.
     Automatic = auto()
 
+    @nonmember  # the metaclass makes it a member
     @dataclass(frozen=True)
     class Scope:
         """
@@ -204,6 +205,7 @@ class AllocationLifetime(ExtensibleAttributeEnum):
 
         levels_up: int  #: The dataflow scope, from the innermost scope (0) to the state (-1)
 
+    @nonmember  # the metaclass makes it a member
     @dataclass(frozen=True)
     class Region:
         """
