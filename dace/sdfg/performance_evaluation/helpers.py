@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Helper functions shared by the SDFG performance analyses: element UUIDs, fixed-point symbol
 substitution, and static-symbol detection."""
 
@@ -63,7 +64,8 @@ def subs_till_fixed_point(expr: sp.Expr, symbol_map: dict[sp.Expr, sp.Expr]) -> 
     """
     Apply a symbol mapping to a symbolic expression repeatedly until a fixed point is reached.
 
-    Requires that the symbol mapping has no cyclic dependencies, otherwise it would not converge.
+    Requires that the symbol mapping has no cyclic dependencies (see :func:`self_dependent`), otherwise it would not
+    converge.
 
     :param expr: The expression to substitute into (non-symbolic values are returned unchanged).
     :param symbol_map: Mapping from symbols to their replacement expressions.
@@ -79,13 +81,31 @@ def subs_till_fixed_point(expr: sp.Expr, symbol_map: dict[sp.Expr, sp.Expr]) -> 
     return curr
 
 
+def self_dependent(symbol_map: dict[sp.Symbol, sp.Expr]) -> set[sp.Symbol]:
+    """The symbols whose definition reaches the symbol itself (``steps = steps + 1``, or ``a = b`` and ``b = a + 1``).
+    A symbol defined as itself, ``n = n``, does not count: substituting it changes nothing."""
+    reads = {name: expr.free_symbols for name, expr in symbol_map.items() if expr != name}
+    cyclic = set()
+    for name in reads:
+        reached: set[sp.Basic] = set()
+        stack = list(reads[name])
+        while stack:
+            read = stack.pop()
+            if read in reads and read not in reached:
+                reached.add(read)
+                stack.extend(reads[read])
+        if name in reached:
+            cyclic.add(name)
+    return cyclic
+
+
 def get_static_symbols(sdfg: SDFG) -> dict[str, sp.Expr]:
     """
     Find the symbols that are assigned at exactly one point in the SDFG (i.e., statically known).
 
     A symbol is static if it is written by a single length-1 access (from a tasklet performing one
     assignment, or by a single copy from another access node). Symbols written in more than one
-    place are excluded.
+    place are excluded, and so are symbols whose value depends on their own previous value.
 
     :param sdfg: The SDFG for which to find static symbols and their assignments.
     :return: Mapping from each static symbol name to its defining expression (resolved to a fixed
@@ -156,4 +176,6 @@ def get_static_symbols(sdfg: SDFG) -> dict[str, sp.Expr]:
                 non_static_symbols.add(data_sym)
 
     static_symbol_mapping = {k: v for (k, v) in static_symbol_mapping.items() if k not in non_static_symbols}
+    changing = self_dependent(static_symbol_mapping)
+    static_symbol_mapping = {k: v for (k, v) in static_symbol_mapping.items() if k not in changing}
     return {str(k): subs_till_fixed_point(v, static_symbol_mapping) for k, v in static_symbol_mapping.items()}
