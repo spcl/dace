@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Move a loop that is a map's whole body outside the map: the inverse of ``MoveLoopIntoMap``."""
 
 from dace import sdfg as sd
@@ -8,11 +9,7 @@ from dace.sdfg import state as cf
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
 from dace.transformation import helpers, transformation
-from dace.transformation.passes.analysis.loop_analysis import upward_exposed_reads
-
-
-def free_names(expression: str) -> set[str]:
-    return {str(s) for s in symbolic.pystr_to_symbolic(expression).free_symbols}
+from dace.transformation.passes.analysis.loop_analysis import carried_symbol, upward_exposed_reads
 
 
 def carried_across_iterations(loop: cf.LoopRegion, body: sd.SDFG) -> str | None:
@@ -20,11 +17,8 @@ def carried_across_iterations(loop: cf.LoopRegion, body: sd.SDFG) -> str | None:
 
     Once the loop is outside the map, every iteration calls ``body`` afresh, so its transients and symbols start over.
     """
-    assigned = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
-    for edge in loop.all_interstate_edges():
-        for name, rhs in edge.data.assignments.items():
-            if free_names(rhs) & assigned:
-                return f"symbol {name} is carried across iterations"
+    if (symbol := carried_symbol(loop)) is not None:
+        return f"symbol {symbol} is carried across iterations"
     for name, desc in body.arrays.items():
         states = [s for s in loop.states() if any(n.data == name for n in s.data_nodes())]
         if desc.transient and states and (len(states) > 1 or name in upward_exposed_reads(states[0])):

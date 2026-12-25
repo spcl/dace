@@ -69,7 +69,7 @@ from dace.transformation.interstate.move_if_into_map import (
 from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp, decide_known_guards
 from dace.transformation.interstate.state_fusion import keep_start_block
 from dace.transformation.passes.analysis.analysis import names_read_by_text
-from dace.transformation.passes.canonicalize.guard_values import SAFE_LOAD_NODES, scalar_loads
+from dace.transformation.passes.canonicalize.guard_values import SAFE_LOAD_NODES, edge_value, scalar_loads
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import move_blocks
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
@@ -993,36 +993,36 @@ def merge_consecutive(first: ConditionalBlock, second: ConditionalBlock, verdict
     return True
 
 
-def hoist_loads(outer: ConditionalBlock, inner: ConditionalBlock) -> bool:
-    """Move the loads between outer and inner tests above the outer guard: symbol loads on interstate edges and
-    states that only load transient scalars."""
-    branch = inner.parent_graph
-    order = linear_blocks(branch, allow_assignments=True)
-    if order is None or order[-1] is not inner:
-        return False
-    sdfg = outer.sdfg
+def loads_of(
+    outer: ConditionalBlock, order: list[ControlFlowBlock], flag: str | None = None
+) -> list[InterstateEdge] | None:
+    """The interstate edges between the blocks ``order`` of a branch of ``outer``, when all but the last block only load
+    transient scalars, the edges only assign symbols, and all of it may run ahead of ``outer`` whether or not its guard
+    holds; else None. ``flag`` is a symbol the last edge assigns that is read outside."""
+    branch, sdfg = order[-1].parent_graph, outer.sdfg
     loads = [branch.edges_between(a, b)[0].data for a, b in zip(order, order[1:])]
     names = {lhs for load in loads for lhs in load.assignments}
     reads = [(m.data, m.subset) for load in loads for m in load.get_read_memlets(sdfg.arrays)]
     for block in order[:-1]:
         if not isinstance(block, SDFGState):
-            return False
+            return None
         loaded = scalar_loads(block, sdfg)
         if loaded is None:
-            return False
+            return None
         names |= set(loaded[0])
         reads += loaded[1]
     if names & {str(s) for s in single_guard(outer)[0].get_free_symbols()}:
-        return False
+        return None
     if any(
         not isinstance(n, SAFE_LOAD_NODES)
         for load in loads
         for rhs in load.assignments.values()
         for n in ast.walk(ast.parse(rhs, mode="eval"))
     ):
-        return False
+        return None
     if {name for name, _ in reads} & changed_by(outer):
-        return False
+        return None
+    names.discard(flag)
     inside = set(outer.all_control_flow_blocks(recursive=True))
     if any(
         edge.src not in inside and names & (edge.data.assignments.keys() | edge.data.free_symbols)
@@ -1032,11 +1032,16 @@ def hoist_loads(outer: ConditionalBlock, inner: ConditionalBlock) -> bool:
         for state in sdfg.states()
         if state not in inside
     ):
-        return False
+        return None
     facts = SymbolResolver().facts_at(outer.parent_graph)
     if not all(subset is not None and subset_in_bounds(subset, sdfg.arrays[name], facts) for name, subset in reads):
-        return False
-    region = outer.parent_graph
+        return None
+    return loads
+
+
+def move_ahead(outer: ConditionalBlock, order: list[ControlFlowBlock], loads: list[InterstateEdge]) -> None:
+    """Move the states of ``order`` but the last, each with the edge of ``loads`` behind it, ahead of ``outer``."""
+    region, branch = outer.parent_graph, order[-1].parent_graph
     for block, load in zip(order, loads):
         hoisted = region.add_state_before(
             outer, f"{outer.label}_load", is_start_block=region.start_block is outer, assignments=load.assignments
@@ -1047,6 +1052,64 @@ def hoist_loads(outer: ConditionalBlock, inner: ConditionalBlock) -> bool:
             hoisted.add_edge(edge.src, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
     for block in order[:-1]:
         branch.remove_node(block)
+
+
+def hoist_loads(outer: ConditionalBlock, inner: ConditionalBlock) -> bool:
+    """Move the loads between outer and inner tests above the outer guard: symbol loads on interstate edges and
+    states that only load transient scalars."""
+    order = linear_blocks(inner.parent_graph, allow_assignments=True)
+    if order is None or order[-1] is not inner:
+        return False
+    loads = loads_of(outer, order)
+    if loads is None:
+        return False
+    move_ahead(outer, order, loads)
+    return True
+
+
+def join_short_circuit(block: ConditionalBlock) -> bool:
+    """Turn ``t = a; if a: {loads; t = b}`` ahead of a guard on ``t`` into ``loads; t = a and b``.
+
+    The frontend spells ``if a and b`` so where ``b`` reads data that may lie out of bounds. Where the facts here prove
+    every read in bounds, nothing needs the guard, and a recognizer sees one condition."""
+    region = block.parent_graph
+    guard = single_guard(block)
+    entering, leaving = region.in_edges(block), region.out_edges(block)
+    if guard is None or len(entering) != 1 or len(leaving) != 1:
+        return False
+    follower = leaving[0].dst
+    if not isinstance(follower, ConditionalBlock) or region.in_degree(follower) != 1:
+        return False
+    if not leaving[0].data.is_unconditional() or leaving[0].data.assignments:
+        return False
+    condition, body = guard
+    order = linear_blocks(body, allow_assignments=True)
+    if order is None or len(order) < 2 or not isinstance(order[-1], SDFGState) or not order[-1].is_empty():
+        return False
+    assigned = [body.edges_between(a, b)[0].data.assignments for a, b in zip(order, order[1:])]
+    flags = [name for name in assigned[-1] if name in entering[0].data.assignments]
+    tested = first_condition(follower)
+    if len(flags) != 1 or tested is None or tested.as_string.strip("() ") != flags[0]:
+        return False
+    (flag,) = flags
+    before = CodeBlock(entering[0].data.assignments[flag])
+    if ast.dump(before.code[0].value) != ast.dump(condition.code[0].value):
+        return False
+    if any(flag in names for names in assigned[:-1]) or any(flag in e.data.free_symbols for e in body.edges()):
+        return False
+    loads = loads_of(block, order, flag)
+    if loads is None:
+        return False
+    first = condition.as_string
+    # A flag of its own for ``a``, such as that of a NaN test, would hide the condition: its value stands there instead
+    if first.strip("() ").isidentifier() and isinstance(region, LoopRegion):
+        first = edge_value(region, first.strip("() "), block) or first
+    move_ahead(block, order, loads)
+    (joined,) = region.in_edges(block)
+    joined.data.assignments[flag] = f"({first}) and ({joined.data.assignments[flag]})"
+    del entering[0].data.assignments[flag]
+    region.add_edge(joined.src, follower, joined.data)
+    region.remove_node(block)
     return True
 
 
@@ -1119,6 +1182,8 @@ def merge_region(region: ControlFlowRegion, pending: deque[ControlFlowRegion], v
                 and merge_consecutive(block, successors[0], verdicts)
             ):
                 pending.extend(branch for _, branch in block.branches)
+                progress = True
+            elif join_short_circuit(block):
                 progress = True
             elif flatten_nested(block) or flatten_else(block):
                 pending.append(outer.parent_graph)

@@ -760,6 +760,42 @@ def assigned_symbols(region: AbstractControlFlowRegion) -> OrderedSet[str]:
     return names
 
 
+def carried_symbol(loop: LoopRegion) -> str | None:
+    """A symbol ``loop`` assigns that an iteration may read before it assigned it, so its value comes from the iteration
+    before; ``None`` if there is none. A chain ``t = x > c; flag = t or n`` in one iteration carries nothing. Of a
+    symbol assigned only inside a block of the body, any use by another assignment in there counts."""
+
+    def names_of(rhs: str) -> set[str]:
+        return {str(symbol) for symbol in symbolic.pystr_to_symbolic(rhs).free_symbols}
+
+    own_edges = loop.edges()
+    setters = {name: [e for e in own_edges if name in e.data.assignments] for name in interstate_assigned(loop)}
+    reads: list[tuple[ControlFlowBlock, str]] = []
+    for block in loop.nodes():
+        used = {str(s) for s in block.free_symbols} if isinstance(block, SDFGState) else set(control_reads(block))
+        reads += [(block, name) for name in sorted(used & setters.keys()) if setters[name]]
+        if not isinstance(block, SDFGState):
+            for edge in block.all_interstate_edges():
+                for rhs in edge.data.assignments.values():
+                    reads += [(block, name) for name in sorted(names_of(rhs) & setters.keys())]
+    for edge in own_edges:
+        used = set().union(*map(names_of, edge.data.assignments.values()), edge.data.condition.get_free_symbols())
+        reads += [(edge.src, name) for name in sorted(used & setters.keys())]
+    for block, name in reads:
+
+        def without_setting(start: ControlFlowBlock, name: str = name) -> list[ControlFlowBlock]:
+            return [edge.dst for edge in loop.out_edges(start) if edge not in setters[name]]
+
+        if block in reachable(loop.start_block, without_setting):
+            return name
+    return None
+
+
+def interstate_assigned(region: AbstractControlFlowRegion) -> set[str]:
+    """The symbols the interstate edges in ``region`` assign."""
+    return {name for edge in region.all_interstate_edges() for name in edge.data.assignments}
+
+
 def sized_by(desc: data.Data, names: Iterable[str]) -> bool:
     """Whether the size, strides or offset of ``desc`` name one of ``names``, which have a value only inside a loop or a
     map. Such an array stays inside: ahead of the loop or map it has no size, and each iteration would index it with
