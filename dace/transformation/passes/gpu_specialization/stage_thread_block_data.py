@@ -249,7 +249,7 @@ class StageThreadBlockData(ppl.Pass):
         """Make the transient ``name`` (of a compile-time constant shape) a static shared buffer."""
         desc = sdfg.arrays[name]
         desc.storage = dtypes.StorageType.GPU_Shared
-        desc.lifetime = dtypes.AllocationLifetime.Scope
+        desc.lifetime = dtypes.AllocationLifetime.Automatic
 
     def stage_reads(
         self,

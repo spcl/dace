@@ -88,14 +88,16 @@ def test_view_in_gpu_kernel():
 
 
 def test_view_lifetime_is_scope():
-    """Views and references of a container of any lifetime have Scope lifetime."""
+    """Views and references of a container of any lifetime have Automatic lifetime."""
     for lifetime in dace.AllocationLifetime:
+        if lifetime.is_template:
+            lifetime = lifetime(levels_up=-1)
         viewed = dace.data.Array(dace.float64, [20], lifetime=lifetime)
         view = dace.data.View.view(viewed)
-        assert view.lifetime == dace.AllocationLifetime.Scope
+        assert view.lifetime == dace.AllocationLifetime.Automatic
         view.validate()
         reference = dace.data.Reference.view(viewed)
-        assert reference.lifetime == dace.AllocationLifetime.Scope
+        assert reference.lifetime == dace.AllocationLifetime.Automatic
         reference.validate()
 
 

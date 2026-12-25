@@ -852,7 +852,6 @@ class InlineSDFG(transformation.SingleStateTransformation):
         # Each run of a nested SDFG inside a scope has its own state- and SDFG-lifetime transients. In the parent those
         # lifetimes lie outside the scope, where all its iterations share one buffer.
         in_scope = state.entry_node(nsdfg_node) is not None
-        per_run = (dtypes.AllocationLifetime.State, dtypes.AllocationLifetime.SDFG)
         # One connector walk for every name minted below: until the nested nodes move out, this adds
         # descriptors and constants only, which the view reads live.
         used_names = sdutil.UsedNamesAndConnectors(sdfg)
@@ -867,8 +866,10 @@ class InlineSDFG(transformation.SingleStateTransformation):
                     # Connector-aware: a nested name like a copy expansion's `_cpy_in` lifted into a
                     # graph that still holds unexpanded library nodes must dodge their connectors.
                     new_name = find_new_name(new_name.replace(".", "_"), used_names)
-                    if in_scope and datadesc.lifetime in per_run:
-                        datadesc.lifetime = dtypes.AllocationLifetime.Scope
+                    if in_scope and (
+                        datadesc.lifetime.is_region or datadesc.lifetime == dtypes.AllocationLifetime.State
+                    ):
+                        datadesc.lifetime = dtypes.AllocationLifetime.Automatic
                     name = sdfg.add_datadesc(new_name, datadesc)
                     transients[node.data] = name
 
@@ -1523,12 +1524,8 @@ class InlineTransients(transformation.SingleStateTransformation):
             # Needs to be transient
             if not desc.transient:
                 continue
-            # Needs to be allocated in "Scope" or "Persistent" lifetime
-            if desc.lifetime not in (
-                dtypes.AllocationLifetime.Scope,
-                dtypes.AllocationLifetime.Persistent,
-                dtypes.AllocationLifetime.External,
-            ):
+            # Needs to be allocated in "Automatic" or "Persistent" lifetime
+            if not (desc.lifetime.is_automatic or desc.lifetime.outlives_call):
                 continue
             # If same transient is connected with multiple connectors, bail
             # for now

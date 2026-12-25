@@ -566,7 +566,7 @@ def test_a_sequential_map_staging_through_a_persistent_scratch_gets_a_copy_per_t
     lifetimes = {
         sd.arrays[name].lifetime for sd in sdfg.all_sdfgs_recursive() for name in sd.arrays if "scratch" in name
     }
-    assert lifetimes == {dtypes.AllocationLifetime.Scope}, lifetimes
+    assert lifetimes == {dtypes.AllocationLifetime.Automatic}, lifetimes
     (seq,) = [n for n, owner in sdfg.all_nodes_recursive() if isinstance(n, nd.MapEntry) and n.map.params == ["j"]]
     assert seq.map.schedule == WORKSHARED
     n = 4096
@@ -1161,7 +1161,7 @@ def test_loop_local_transient_crossing_two_map_scopes_stays_outside_the_nest():
     producer = mapped_state(outer, "produce", "t", "1.0", ["0:N"])
     consumer = mapped_state(outer, "consume", "a", "in_t + 1.0", ["0:N"], inputs=["t"])
     outer.add_edge(producer, consumer, dace.InterstateEdge())
-    sdfg.arrays["t"].lifetime = dtypes.AllocationLifetime.Scope
+    sdfg.arrays["t"].lifetime = dtypes.AllocationLifetime.Automatic
     sdfg.validate()
     assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
     assert "t" in sdfg.arrays, "the hand-off transient must stay in the enclosing SDFG"
@@ -1347,7 +1347,7 @@ def scratch_in_the_body_sdfg(name):
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     for scratch in ("t", "s"):
-        sdfg.add_transient(scratch, [N], dace.float64, lifetime=dtypes.AllocationLifetime.Scope)
+        sdfg.add_transient(scratch, [N], dace.float64, lifetime=dtypes.AllocationLifetime.Automatic)
     outer = loop_region(sdfg, "outer", "N - 1")
     state = outer.add_state("sweep", is_start_block=True)
     entry, exit_ = state.add_map("sweep", {"i": "0:N"}, schedule=dtypes.ScheduleType.CPU_Multicore)
@@ -1403,7 +1403,7 @@ def nested_scratch_sdfg(name):
     sdfg = dace.SDFG(name)
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
-    sdfg.add_transient("t", [N], dace.float64, lifetime=dtypes.AllocationLifetime.Scope)
+    sdfg.add_transient("t", [N], dace.float64, lifetime=dtypes.AllocationLifetime.Automatic)
     outer = loop_region(sdfg, "outer", "N - 1")
     state = outer.add_state("sweep", is_start_block=True)
     entry, exit_ = state.add_map("sweep", {"i": "0:N"}, schedule=dtypes.ScheduleType.CPU_Multicore)

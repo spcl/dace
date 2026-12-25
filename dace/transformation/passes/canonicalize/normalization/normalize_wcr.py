@@ -125,7 +125,7 @@ class NormalizeWCR(ppl.Pass):
         new = copy.deepcopy(oc_desc)
         new.transient = True
         new.storage = dtypes.StorageType.Default
-        new.lifetime = dtypes.AllocationLifetime.Scope
+        new.lifetime = dtypes.AllocationLifetime.Automatic
         return new
 
     def _full_subset(self, desc: data.Data) -> str:
@@ -495,12 +495,12 @@ class NormalizeWCR(ppl.Pass):
                 inner.dtype,
                 transient=True,
                 storage=dtypes.StorageType.Default,
-                lifetime=dtypes.AllocationLifetime.Scope,
+                lifetime=dtypes.AllocationLifetime.Automatic,
             )
         new = copy.deepcopy(inner)
         new.transient = True
         new.storage = dtypes.StorageType.Default
-        new.lifetime = dtypes.AllocationLifetime.Scope
+        new.lifetime = dtypes.AllocationLifetime.Automatic
         return new
 
     @staticmethod

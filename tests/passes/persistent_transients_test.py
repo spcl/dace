@@ -11,7 +11,7 @@ from dace.transformation.passes.persistent_transients import MakeTransientsPersi
 N = dace.symbol("N")
 
 
-def loop_with_transient(name: str, shape, symbols=(), lifetime=dace.AllocationLifetime.Scope) -> dace.SDFG:
+def loop_with_transient(name: str, shape, symbols=(), lifetime=dace.AllocationLifetime.Automatic) -> dace.SDFG:
     """``for i in 0:N: buf[0:4] = a[i]; out[i] = buf[0]`` with ``buf`` shaped by ``shape``.
 
     The buffer is written and read inside the loop body, so a Scope allocation is a malloc and a
@@ -101,7 +101,7 @@ def test_reassigned_size_symbol_is_not_promoted():
     loop.add_edge(loop.nodes()[0], loop.add_state("bump"), dace.InterstateEdge(assignments={"M": "M + 1"}))
 
     assert MakeTransientsPersistent().apply_pass(sdfg, {}) is None
-    assert sdfg.arrays["buf"].lifetime == dace.AllocationLifetime.Scope
+    assert sdfg.arrays["buf"].lifetime.is_automatic
     assert not allocates_in_init(sdfg, "buf")
 
 
@@ -132,7 +132,7 @@ def test_loop_variable_sized_nested_transient_is_not_promoted():
     sdfg.validate()
 
     assert MakeTransientsPersistent().apply_pass(sdfg, {}) is None
-    assert nest.arrays["buf"].lifetime == dace.AllocationLifetime.Scope
+    assert nest.arrays["buf"].lifetime.is_automatic
 
 
 def test_stronger_lifetimes_are_not_demoted():
@@ -201,7 +201,7 @@ def test_a_single_host_or_zeroed_device_element_is_not_promoted():
     ):
         sdfg = unit_buffer(name, storage, setzero)
         assert MakeTransientsPersistent().apply_pass(sdfg, {}) is None
-        assert sdfg.arrays["buf"].lifetime == dace.AllocationLifetime.Scope
+        assert sdfg.arrays["buf"].lifetime.is_automatic
 
 
 def kernel_reading_device_buffer(name: str, host_access: bool) -> dace.SDFG:

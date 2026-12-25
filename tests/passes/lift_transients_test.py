@@ -680,7 +680,7 @@ def test_post_conditions_raise_on_wrong_lifetime():
 
     convert_legacy_nested_sdfgs(top)
     lift_transients(top)
-    top.arrays["t"].lifetime = dtypes.AllocationLifetime.Scope
+    top.arrays["t"].lifetime = dtypes.AllocationLifetime.Automatic
 
     with pytest.raises(ValueError, match="lifetime"):
         verify_postconditions(top)

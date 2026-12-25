@@ -648,6 +648,6 @@ class ShrinkMapLocalTransients(ppl.Pass):
             return False
         if name in sdfg.constants_prop:
             return False
-        if desc.lifetime != dtypes.AllocationLifetime.Scope:
+        if not desc.lifetime.is_automatic:
             return False
         return desc.storage in RESIZABLE_STORAGE or desc.storage == dtypes.StorageType.GPU_Global

@@ -244,7 +244,7 @@ def per_thread(owner: SDFG, name: str, region: Region) -> bool:
             dtypes.StorageType.Register,
             dtypes.StorageType.Default,
         )
-        and desc.lifetime == dtypes.AllocationLifetime.Scope
+        and desc.lifetime.is_automatic
     )
 
 

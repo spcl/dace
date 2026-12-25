@@ -956,4 +956,4 @@ class LiftMapReductionToReduce(ppl.Pass):
 
         # The buffer's symbolic shape is only valid inside the wrap scope where
         # the symbols are defined; allocate it there.
-        sdfg.arrays[buf_node.data].lifetime = dace.dtypes.AllocationLifetime.Scope
+        sdfg.arrays[buf_node.data].lifetime = dace.dtypes.AllocationLifetime.Automatic

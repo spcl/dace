@@ -597,7 +597,7 @@ def force_map_scoped_registers(sdfg: SDFG, in_map: bool = False) -> int:
             # A Scalar too: storage inference puts a scope-lifetime one in a loop on the heap.
             type(desc) in (dt.Array, dt.Scalar)
             and desc.transient
-            and desc.lifetime == dtypes.AllocationLifetime.Scope
+            and desc.lifetime.is_automatic
             and (
                 desc.storage in (dtypes.StorageType.Default, dtypes.StorageType.CPU_Heap)
                 or (desc.storage == dtypes.StorageType.Register and not desc.storage.force)
@@ -645,7 +645,7 @@ def force_loop_scoped_registers(sdfg: SDFG, sdfgs: list[SDFG] | None = None) -> 
             if not (
                 type(desc) in (dt.Array, dt.Scalar)
                 and desc.transient
-                and desc.lifetime == dtypes.AllocationLifetime.Scope
+                and desc.lifetime.is_automatic
                 and (
                     desc.storage in (dtypes.StorageType.Default, dtypes.StorageType.CPU_Heap)
                     or (desc.storage == dtypes.StorageType.Register and not desc.storage.force)

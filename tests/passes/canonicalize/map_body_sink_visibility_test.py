@@ -43,7 +43,7 @@ def plant_write_only_scratch(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapE
         dace.float64,
         transient=True,
         storage=dtypes.StorageType.Register,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
     )
     writer = state.add_tasklet(f"write_{name}", {}, {f"{name}_out"}, f"{name}_out = 0.0")
     state.add_edge(map_entry, None, writer, None, Memlet())

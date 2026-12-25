@@ -6,7 +6,7 @@ from typing import Any
 
 
 class _ExtensibleAttributeEnumMeta(EnumMeta):
-    """Metaclass that converts nested dataclasses into enum members."""
+    """Metaclass that converts nested dataclasses into enum members, and their instances into aliases."""
 
     def __new__(mcs, name, bases, namespace, **kwargs):
         # Find and remove dataclasses from namespace before enum creation
@@ -17,8 +17,14 @@ class _ExtensibleAttributeEnumMeta(EnumMeta):
                 if isinstance(value, type) and is_dataclass(value):
                     dataclass_members[key] = value
 
-        # Remove dataclasses from namespace so EnumMeta doesn't see them
-        for key in dataclass_members:
+        # Instances of the dataclasses are not new members, but other names of the instances of the template members
+        templates = {dc: member_name for member_name, dc in dataclass_members.items()}
+        aliases = {
+            key: value for key, value in namespace.items() if not key.startswith("_") and type(value) in templates
+        }
+
+        # Remove dataclasses and aliases from namespace so EnumMeta doesn't see them
+        for key in (*dataclass_members, *aliases):
             del namespace[key]
             # Also remove from EnumDict's member tracking if present
             if hasattr(namespace, "_member_names") and key in namespace._member_names:
@@ -41,6 +47,11 @@ class _ExtensibleAttributeEnumMeta(EnumMeta):
             cls._member_names_.append(member_name)
             cls._value2member_map_[dc] = obj
             type.__setattr__(cls, member_name, obj)
+
+        for alias, data in aliases.items():
+            obj = cls._member_map_[templates[type(data)]]._instantiate(data)
+            cls._member_map_[alias] = obj
+            type.__setattr__(cls, alias, obj)
 
         return cls
 
@@ -101,6 +112,20 @@ class ExtensibleAttributeEnum(Enum, metaclass=_ExtensibleAttributeEnumMeta):
         >>> car1 = Vehicle.CAR(vin="123", make="ABC")
         >>> car2 = Vehicle.CAR(vin="123", make="ABC")
         >>> car1 is car2
+        True
+
+    Aliases
+    -------
+    Assigning an instance of a template in the class gives it an additional name. As with the aliases of other
+    enumerations, both names refer to the same object, and iteration does not include the alias:
+
+        >>> class Vehicle(ExtensibleAttributeEnum):
+        ...     @dataclass(frozen=True)
+        ...     class BUS:
+        ...         levels: int
+        ...
+        ...     DOUBLE_DECKER = BUS(levels=2)
+        >>> Vehicle.DOUBLE_DECKER is Vehicle.BUS(levels=2)
         True
 
     Equality Behavior
@@ -178,9 +203,11 @@ class ExtensibleAttributeEnum(Enum, metaclass=_ExtensibleAttributeEnumMeta):
         if not self._is_template:
             raise TypeError(f"{self._name_} is not a template and cannot be called")
 
-        cls = self.__class__
-        data = self._dataclass_type(**kwargs)
+        return self._instantiate(self._dataclass_type(**kwargs))
 
+    def _instantiate(self, data: Any) -> "ExtensibleAttributeEnum":
+        """Returns the instance of this template with the given dataclass object, which is created if necessary."""
+        cls = self.__class__
         if data in cls._value2member_map_:
             return cls._value2member_map_[data]
 

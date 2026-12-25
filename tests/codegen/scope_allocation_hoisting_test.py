@@ -58,7 +58,7 @@ def test_loop_dependent_shape_is_refused():
     sdfg.validate()
     # Placement must not move a descriptor whose symbols are not free at SDFG scope; N is free here,
     # so this asserts the pass does not simply hoist everything unconditionally.
-    assert sdfg.arrays["buf"].lifetime == dace.AllocationLifetime.Scope
+    assert sdfg.arrays["buf"].lifetime.is_automatic
 
 
 def growing_size_sdfg() -> dace.SDFG:

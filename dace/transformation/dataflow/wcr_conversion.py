@@ -131,7 +131,7 @@ def outermost_map(sdfg: SDFG, state: SDFGState, node: nodes.Node) -> tuple[SDFGS
 def private_to_a_run(desc: data.Data) -> bool:
     """Whether every run of its nested SDFG allocates a ``desc`` of its own: ``SDFG`` lifetime means the innermost
     SDFG, only ``Global``, ``Persistent`` and ``External`` outlive the run."""
-    lifetimes = (dtypes.AllocationLifetime.Scope, dtypes.AllocationLifetime.State, dtypes.AllocationLifetime.SDFG)
+    lifetimes = (dtypes.AllocationLifetime.Automatic, dtypes.AllocationLifetime.State, dtypes.AllocationLifetime.SDFG)
     return desc.transient and desc.lifetime in lifetimes
 
 

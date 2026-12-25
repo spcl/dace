@@ -55,7 +55,7 @@ def test_set_lifetime_refuses_shape_on_reassigned_symbol():
     assert report.changed == []
     assert "'N'" in report.refused[(sut.label, "t")]
     assert "interstate edge" in report.refused[(sut.label, "t")]
-    assert sut.arrays["t"].lifetime == dtypes.AllocationLifetime.Scope
+    assert sut.arrays["t"].lifetime.is_automatic
 
 
 def test_set_lifetime_refuses_shape_on_iterator_symbol():
@@ -67,7 +67,7 @@ def test_set_lifetime_refuses_shape_on_iterator_symbol():
     assert report.changed == [(sut.label, "t")]
     assert "'i'" in report.refused[(sut.label, "per_i")]
     assert "map iterator" in report.refused[(sut.label, "per_i")]
-    assert sut.arrays["per_i"].lifetime == dtypes.AllocationLifetime.Scope
+    assert sut.arrays["per_i"].lifetime.is_automatic
 
 
 def test_set_lifetime_scope_is_always_allowed():
@@ -77,7 +77,7 @@ def test_set_lifetime_scope_is_always_allowed():
     report = set_lifetime(sut, "scope", ["t"])
 
     assert report.changed == [(sut.label, "t")]
-    assert sut.arrays["t"].lifetime == dtypes.AllocationLifetime.Scope
+    assert sut.arrays["t"].lifetime.is_automatic
 
 
 def test_set_lifetime_refuses_unchanged_lifetime():
@@ -95,7 +95,7 @@ def test_set_lifetime_refuses_argument_array():
     report = set_lifetime(sut, "program", ["A"])
 
     assert "not transient" in report.refused[(sut.label, "A")]
-    assert sut.arrays["A"].lifetime == dtypes.AllocationLifetime.Scope
+    assert sut.arrays["A"].lifetime.is_automatic
 
 
 def test_set_lifetime_raises_on_unknown_array():

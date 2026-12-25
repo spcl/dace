@@ -101,7 +101,7 @@ def map_with_scratch_sink(body: BodyBuilder) -> tuple[dace.SDFG, SDFGState, dace
         dace.float64,
         storage=dace.dtypes.StorageType.Register,
         transient=True,
-        lifetime=dace.dtypes.AllocationLifetime.Scope,
+        lifetime=dace.dtypes.AllocationLifetime.Automatic,
     )
     state = sdfg.add_state("main", is_start_block=True)
     me, mx = state.add_map("row", dict(i=f"0:{N}"))
@@ -126,7 +126,7 @@ def test_scratch_scalar_fixture_has_the_write_only_shape_the_gates_tripped_on() 
     assert tuple(str(s) for s in desc.shape) == ("1",)
     assert desc.transient is True
     assert desc.storage is dace.dtypes.StorageType.Register
-    assert desc.lifetime is dace.dtypes.AllocationLifetime.Scope
+    assert desc.lifetime.is_automatic
     assert sink in map_body_nodes(state, map_entry)
 
 

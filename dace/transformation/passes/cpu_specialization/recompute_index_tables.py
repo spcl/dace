@@ -152,7 +152,7 @@ def recompute_at(table: Table, path: list[Any]) -> None:
         table.node.data + "_at",
         sdfg.arrays[table.node.data].dtype,
         transient=True,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
         find_new_name=True,
     )[0]
     value_node = state.add_access(name)

@@ -22,7 +22,7 @@ def table_gather_sdfg(name: str, base_written_after: bool, base_is_symbol: bool 
     sdfg.add_array("base", [1], dace.int64)
     sdfg.add_array("out", [T], dace.float64)
     sdfg.add_array("X", [T], dace.int64, transient=True)
-    sdfg.add_scalar("s", dace.int64, transient=True, lifetime=dtypes.AllocationLifetime.Scope)
+    sdfg.add_scalar("s", dace.int64, transient=True, lifetime=dtypes.AllocationLifetime.Automatic)
     state = sdfg.add_state()
     base, table = state.add_read("base"), state.add_access("X")
     entry, exit_ = state.add_map("table", {"i": "0:T"})

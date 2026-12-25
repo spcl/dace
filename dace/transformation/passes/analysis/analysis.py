@@ -1736,7 +1736,7 @@ def fully_overwritten_arrays(sdfg: SDFG) -> set[str]:
         if desc.total_size == 1:
             continue
         # A persistent/external transient may legitimately carry its value across invocations.
-        if desc.lifetime != dtypes.AllocationLifetime.Scope:
+        if not desc.lifetime.is_automatic:
             continue
         # ``may_alias`` means writes through another name can reach this one, so the writes visible
         # on this array's access nodes are not all of its writes.

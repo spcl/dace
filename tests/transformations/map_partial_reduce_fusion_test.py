@@ -58,7 +58,7 @@ def distances(name: str, block: bool, consumer: bool = True, upstream: bool = Fa
         path(s, *([outer[1]] if block else []), r, memlet=dace.Memlet(f"r[{off.replace('i', '')}0:{rows}, 0:M]"))
     if block:
         for name in ("sq", "s", "d") if upstream else ("sq", "s"):
-            sdfg.arrays[name].lifetime = dace.AllocationLifetime.Scope
+            sdfg.arrays[name].lifetime = dace.AllocationLifetime.Automatic
     sdfg.validate()
     return sdfg
 

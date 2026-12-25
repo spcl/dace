@@ -37,6 +37,7 @@ from dace.sdfg import dealias, is_devicelevel_gpu, nodes, propagation
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.replace import replace_properties_dict
+from dace.sdfg.scope import allocating_scope_level, common_parent_scope
 from dace.sdfg.state import LoopRegion
 from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
@@ -88,7 +89,7 @@ def tile_extent(max_elem: symbolic.SymbolicType, min_elem: symbolic.SymbolicType
 
 def fits_registers(desc: dt.Data, register_limit: int) -> bool:
     """A constant size of at most ``register_limit`` elements; persistent and external arrays outlive a thread."""
-    if desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
+    if desc.lifetime.outlives_call:
         return False
     total = desc.total_size
     return isinstance(total, numbers.Integral) and total <= register_limit
@@ -1080,6 +1081,22 @@ def collect_users(
                     found.append(kernel)
 
 
+def allocated_outside(name: str, owner: SDFG, kernels: list[Scope]) -> bool:
+    """Whether the allocation lifetime of an array requests an allocation outside of the kernels that use it."""
+    for kernel, state in kernels:
+        if state.sdfg is not owner:
+            return False  # Allocated in a nested SDFG in the kernel
+        parents = state.scope_dict()
+        scopes = [parents[node] for node in state.data_nodes() if node.root_data == name]
+        innermost = scopes[0]
+        for scope in scopes[1:]:
+            innermost = common_parent_scope(parents, innermost, scope)
+        entries = enclosing_entries(parents, innermost, None)
+        if allocating_scope_level(entries, owner.arrays[name]) <= entries.index(kernel):
+            return False
+    return True
+
+
 def move_candidates(sdfg: SDFG, register_limit: int) -> list[tuple[str, dt.Array, SDFG, list[Scope]]]:
     """Transients that :func:`is_move_candidate`, accessed only inside GPU kernels, with those kernels."""
     users: dict[tuple[SDFG, str], list[Scope | None]] = {}
@@ -1213,7 +1230,7 @@ class MoveArrayOutOfKernel(ppl.Pass):
             registers = fits_registers(desc, array_limit(owner, self.register_limit))
             if registers and python_backend and indexed_at_run_time(owner, name):
                 registers = False
-            if name not in accumulated and registers:
+            if name not in accumulated and registers and not allocated_outside(name, owner, kernels):
                 desc.storage = dtypes.StorageType.Register
                 handled += 1
                 continue
@@ -1231,6 +1248,12 @@ class MoveArrayOutOfKernel(ppl.Pass):
                 )
             if plan is None:
                 continue
+            is_requested_inside = desc.lifetime.is_scope or desc.lifetime.is_region
+            if is_requested_inside and not allocated_outside(name, owner, kernels):
+                warnings.warn(
+                    f'Array "{name}" is allocated outside of a GPU kernel instead of the scope or region that its '
+                    "lifetime chooses, as the kernel cannot allocate it."
+                )
             desc.storage = dtypes.StorageType.GPU_Global
             move_array(plan)
             moved.add(plan.kernel[1].sdfg)

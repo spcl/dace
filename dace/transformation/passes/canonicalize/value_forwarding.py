@@ -1243,7 +1243,7 @@ def reaching_writes(
                 if len(writers) != 1 or len(by_state[writers[0][0]]) != 1:
                     continue
                 state, node = writers[0]
-                if owner.arrays[name].lifetime != dtypes.AllocationLifetime.Scope:
+                if not owner.arrays[name].lifetime.is_automatic:
                     continue
                 cmap = copy_map(owner, state, node)
                 if cmap is None or index_rebound(owner, cmap):

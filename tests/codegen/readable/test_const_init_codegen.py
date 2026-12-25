@@ -192,7 +192,7 @@ def const_chain_sdfg(name, n=4, m=3):
             dace.float64,
             transient=True,
             storage=dace.StorageType.Register,
-            lifetime=dace.AllocationLifetime.Scope,
+            lifetime=dace.AllocationLifetime.Automatic,
         )
     st = sdfg.add_state("main")
     me, mx = st.add_map("outer", dict(j="0:%d" % m))

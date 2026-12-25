@@ -54,7 +54,7 @@ _F_ORDER = "F"
 
 #: Array lifetimes we may re-shape (allocated per scope / per SDFG call, so a private
 #: copy per iteration is sound). Persistent/Global arrays outlive the call and are left alone.
-_REINDEXABLE_LIFETIMES = (dtypes.AllocationLifetime.Scope, dtypes.AllocationLifetime.SDFG)
+_REINDEXABLE_LIFETIMES = (dtypes.AllocationLifetime.Automatic, dtypes.AllocationLifetime.SDFG)
 
 
 def _prod(values) -> Any:

@@ -106,7 +106,7 @@ class CastNestedSDFGArguments(ppl.Pass):
         if conn not in transients:
             desc = retyped(outer, inner.dtype)
             desc.transient = True
-            desc.lifetime = dtypes.AllocationLifetime.Scope
+            desc.lifetime = dtypes.AllocationLifetime.Automatic
             # Inside a scope the call is per iteration (per GPU thread), so is its argument
             if state.entry_node(nsdfg) is not None:
                 desc.storage = dtypes.StorageType.Register

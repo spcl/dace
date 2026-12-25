@@ -717,7 +717,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
 
             # If access node is persistent, mark as dead only if self.remove_persistent_memory is set
             if not self.remove_persistent_memory:
-                if desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
+                if desc.lifetime.outlives_call:
                     return False
 
             # If data will be used later, cannot remove

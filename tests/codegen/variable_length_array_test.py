@@ -29,7 +29,7 @@ HEAP_ALLOC = re.compile(r"tmp = (?:new\b|dace::aligned_new_array<)")
 
 
 def register_scratch_sdfg(
-    name: str, size, placement: StorageType, lifetime: AllocationLifetime = AllocationLifetime.Scope
+    name: str, size, placement: StorageType, lifetime: AllocationLifetime = AllocationLifetime.Automatic
 ) -> dace.SDFG:
     """``b = a + 1`` through a register transient ``tmp`` that two states share."""
     sdfg = dace.SDFG(name)
