@@ -1098,10 +1098,16 @@ def allocated_outside(name: str, owner: SDFG, kernels: list[Scope]) -> bool:
 
 
 def move_candidates(sdfg: SDFG, register_limit: int) -> list[tuple[str, dt.Array, SDFG, list[Scope]]]:
-    """Transients that :func:`is_move_candidate`, accessed only inside GPU kernels, with those kernels."""
+    """Transients that :func:`is_move_candidate`, accessed only inside GPU kernels, with those kernels.
+
+    A constant is a transient too, but the device code holds its values: an array outside would have none."""
     users: dict[tuple[SDFG, str], list[Scope | None]] = {}
     collect_users(sdfg, None, register_limit, users)
-    return [(name, owner.arrays[name], owner, found) for (owner, name), found in users.items() if None not in found]
+    return [
+        (name, owner.arrays[name], owner, found)
+        for (owner, name), found in users.items()
+        if None not in found and name not in owner.constants
+    ]
 
 
 def copies_global_transient_in_kernel(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge) -> bool:
