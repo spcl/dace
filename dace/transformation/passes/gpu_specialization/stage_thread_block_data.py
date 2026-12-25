@@ -35,7 +35,9 @@ the DRAM bytes unchanged and made the kernel 1.6-1.9x slower, the barrier its to
 """
 
 import copy
+import functools
 import numbers
+import operator
 from collections.abc import Collection
 from typing import Any
 
@@ -402,8 +404,9 @@ LARGE = 2**20
 
 def has_reuse(memlet: Memlet) -> bool:
     """Whether the scope reads some element of ``memlet``'s region more than once: its access count (``volume``)
-    exceeds the region's size, for large symbol values."""
-    extra = sympy.sympify(memlet.volume - memlet.subset.num_elements())
+    exceeds the region's size, for large symbol values. Both count full tiles, as ``volume`` does."""
+    extents = [symbolic.overapproximate(extent) for extent in memlet.subset.size()]
+    extra = sympy.sympify(memlet.volume - functools.reduce(operator.mul, extents, 1))
     extra = extra.subs(dict.fromkeys(extra.free_symbols, LARGE))
     return bool(extra.is_number and extra > 0)
 
