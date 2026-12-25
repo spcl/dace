@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.libraries.blas.nodes.gemm import Gemm
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
@@ -853,3 +854,50 @@ def test_work_between_the_kernels_of_a_host_map_computes_the_same_on_the_device(
     OffloadToAccelerator().apply_pass(sdfg, {})
     sdfg(A=values, B=got, NPROMA=1000)
     np.testing.assert_allclose(got, values - (values**2).mean(axis=1, keepdims=True), rtol=1e-12)
+
+
+def test_a_map_around_a_library_call_in_the_fallback_arm_is_host_code():
+    """Reproducer (12-25): the call made the pinned map a launcher too, which put the arm's arrays on the device while
+    its other maps read them on the host (qe_vexx_k's FFT per band)."""
+    sdfg = dace.SDFG("fallback_arm_around_a_call")
+    sdfg.add_symbol("N", dace.int64)
+    for name, shape in (("A", ["N", "N"]), ("C", ["N", "N", "N"]), ("D", ["N", "N"])):
+        sdfg.add_array(name, shape, dace.float64)
+    sdfg.add_transient("copied", ["N", "N"], dace.float64)
+    guard = ConditionalBlock("guard")
+    sdfg.add_node(guard, is_start_block=True)
+    arm = ControlFlowRegion("seq_arm", sdfg=sdfg)
+    guard.add_branch(CodeBlock("N > 1"), arm)
+    pinned_loop = LoopRegion("carried", "i < N", "i", "i = 0", "i = i + 1")
+    pinned_loop.pinned_by = SPECIALIZATION_FALLBACK_PIN
+    arm.add_node(pinned_loop, is_start_block=True)
+    body = pinned_loop.add_state("body", is_start_block=True)
+    values = body.add_read("A")
+    products, products_exit = body.add_map("products", {"k": "0:N"})
+    product = Gemm("product")
+    body.add_node(product)
+    # Copied in: no code in the map says where ``A`` lives, and a launcher takes such data for the device's
+    copied = body.add_access("copied")
+    body.add_memlet_path(values, products, copied, memlet=dace.Memlet("A[0:N, 0:N]"))
+    for connector in ("_a", "_b"):
+        body.add_edge(copied, None, product, connector, dace.Memlet("copied[0:N, 0:N]"))
+    body.add_memlet_path(
+        product, products_exit, body.add_write("C"), src_conn="_c", memlet=dace.Memlet("C[k, 0:N, 0:N]")
+    )
+    body.add_mapped_tasklet(
+        "shift",
+        {"j": "0:N", "l": "0:N"},
+        {"a": dace.Memlet("A[j, l]")},
+        "d = a + i",
+        {"d": dace.Memlet("D[j, l]")},
+        input_nodes={"A": values},
+        external_edges=True,
+    )
+    sdfg.validate()
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    assert not any(schedule in dace.dtypes.GPU_SCHEDULES for schedule in map_schedules(sdfg).values())
+    read = {edge.data.data for edge in body.in_edges(products)}
+    assert all(sdfg.arrays[name].storage != dace.StorageType.GPU_Global for name in read)

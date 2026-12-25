@@ -103,6 +103,19 @@ def holds_fallback_loop(region: ControlFlowRegion) -> bool:
     return any(isinstance(block, LoopRegion) and is_fallback_loop(block) for block in region.nodes())
 
 
+def maps_within(sdfg: SDFG, outer: AbstractSet[nodes.MapEntry]) -> OrderedSet[nodes.MapEntry]:
+    """The maps ``outer`` and every map in their scopes, nested SDFGs included."""
+    found: OrderedSet[nodes.MapEntry] = OrderedSet()
+    for state in (state for nested in sdfg.all_sdfgs_recursive() for state in nested.states()):
+        for entry in [node for node in state.nodes() if node in outer]:
+            for node in state.scope_subgraph(entry, include_exit=False).nodes():
+                if isinstance(node, nodes.MapEntry):
+                    found.add(node)
+                elif isinstance(node, nodes.NestedSDFG):
+                    found |= OrderedSet(n for n, _ in node.sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+    return found
+
+
 def in_sequential_specialization_arm(block) -> bool:
     """Whether ``block`` is inside the sequential arm of a guarded specialization.
 
@@ -1214,6 +1227,11 @@ class OffloadToAccelerator(ppl.Pass):
                     for edge in state.scope_subgraph(entry).edges()
                 )
             )
+        # What runs in a pinned map is host code, a library call too: nothing in it launches kernels (qe_vexx_k's band
+        # loop around an FFT, in the in-order arm of its run-time version)
+        inside = maps_within(sdfg, self._host_pinned)
+        self._taskloops -= inside
+        self._host_map_entries -= inside
 
     def is_kernel(self, node: nodes.MapEntry, host_level: bool) -> bool:
         """Whether the map ``node``, at a host level or not, is a kernel: see :meth:`assign_schedules`."""
