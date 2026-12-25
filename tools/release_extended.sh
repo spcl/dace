@@ -10,7 +10,8 @@
 # Versions are dace-extended's own line: each release bumps the patch (1.0.0, 1.0.1, ...); --minor bumps the minor
 # and resets the patch (1.1.0), as all our packages do for a feature release or a new spcl/dace release. Each release's notes name the
 # upstream DaCe version (dace/version.py at the released commit) it builds on.
-#   tools/release_extended.sh [--minor] [--allow-running] [--skip-ci] [--outdir DIR] [--dry-run]
+#   tools/release_extended.sh [--minor] [--allow-running] [--skip-ci] [--notes FILE] [--outdir DIR] [--dry-run]
+#     --notes FILE     written release notes in place of the commit list (GitHub lists at most 250 commits of a range)
 #     --minor          bump the minor, not the patch
 #     --allow-running  also take spcl/dace workflows still running on the head (never a failed one)
 #     --outdir DIR     keep the wheel and sdist in DIR (default: a temporary folder)
@@ -38,6 +39,7 @@ running=0
 skipci=0
 bump_minor=0
 outdir=""
+changes=""
 while (($#)); do
     case "$1" in
         --dry-run) dry=1 ;;
@@ -45,7 +47,8 @@ while (($#)); do
         --skip-ci) skipci=1 ;;
         --minor) bump_minor=1 ;;
         --outdir) outdir="$2"; shift ;;
-        *) echo "usage: $0 [--minor] [--allow-running] [--skip-ci] [--outdir DIR] [--dry-run]" >&2; exit 2 ;;
+        --notes) changes="$(realpath -e "$2")"; shift ;;
+        *) echo "usage: $0 [--minor] [--allow-running] [--skip-ci] [--notes FILE] [--outdir DIR] [--dry-run]" >&2; exit 2 ;;
     esac
     shift
 done
@@ -252,7 +255,10 @@ notes="${work}/notes.md"
     else
         echo "No ${UPSTREAM} CI workflow failed on \`${sha:0:9}\`; workflows still running at release time: ${unfinished}."
     fi
-    if [[ -n "${since}" ]]; then
+    if [[ -n "${changes}" ]]; then
+        echo
+        cat "${changes}"
+    elif [[ -n "${since}" ]]; then
         echo
         echo "## Changes since ${last}"
         echo
