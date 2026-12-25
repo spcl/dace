@@ -21,7 +21,13 @@ from dace.codegen.tools import gpu_runtime
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG
 from dace.sdfg.sdfg import root_sdfg
-from dace.sdfg.type_inference import condition_types, has_division, true_integer_divisions
+from dace.sdfg.type_inference import (
+    common_minmax_types,
+    condition_types,
+    has_division,
+    is_minmax,
+    true_integer_divisions,
+)
 
 
 def find_incoming_edges(node, dfg):
@@ -166,6 +172,8 @@ def unparse_interstate_edge(code_ast: ast.AST | str, sdfg: SDFG, symbols=None, c
     # Convert from code to AST as necessary
     if isinstance(code_ast, str):
         code_ast = ast.parse(code_ast).body[0]
+    if any(is_minmax(node) for node in ast.walk(code_ast)):
+        code_ast = common_minmax_types(code_ast, condition_types(sdfg, symbols))
 
     strio = StringIO()
     InterstateEdgeUnparser(sdfg, code_ast, strio, symbols, codegen)

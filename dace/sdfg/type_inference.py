@@ -245,6 +245,44 @@ def condition_types(sdfg, symbols: dict[str, dtypes.typeclass] | None = None) ->
     return types
 
 
+class CommonMinMaxType(ast.NodeTransformer):
+    """Gives the arguments of a ``min`` or ``max`` that mixes floating-point and integer, or signed and unsigned, values
+    their common type, which the C++ runtime asks for."""
+
+    FUNCTIONS = ("min", "max", "Min", "Max")
+
+    def __init__(self, types: dict[str, dtypes.typeclass]) -> None:
+        self.types = types
+
+    def visit_Call(self, node: ast.Call) -> ast.expr:
+        self.generic_visit(node)
+        if not (is_minmax(node) and len(node.args) > 1 and not node.keywords):
+            return node
+        dtypes_of = [infer_expr_type(dace.frontend.python.astutils.unparse(arg), self.types) for arg in node.args]
+        if not all(type(dtype) is dtypes.typeclass and np.dtype(dtype.type).kind in "fiu" for dtype in dtypes_of):
+            return node
+        # An integer literal has every type: it is not to widen ``min(x, 1)`` on a 32-bit ``x``
+        literal = [isinstance(arg, ast.Constant) and isinstance(arg.value, int) for arg in node.args]
+        typed = [dtype for dtype, plain in zip(dtypes_of, literal, strict=True) if not plain] or dtypes_of
+        if len({np.dtype(dtype.type).kind for dtype in dtypes_of}) == 1:
+            return node
+        common = dtypes.result_type_of(typed[0], *typed[1:])
+        node.args = [
+            arg if dtype == common else call_expression(common.to_string(), arg)
+            for arg, dtype in zip(node.args, dtypes_of, strict=True)
+        ]
+        return node
+
+
+def is_minmax(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in CommonMinMaxType.FUNCTIONS
+
+
+def common_minmax_types(expression: ast.AST, types: dict[str, dtypes.typeclass]) -> ast.AST:
+    """A copy of ``expression`` in which the arguments of every ``min`` and ``max`` have a common type."""
+    return ast.fix_missing_locations(CommonMinMaxType(types).visit(copy.deepcopy(expression)))
+
+
 def true_integer_divisions(condition: ast.AST, types: dict[str, dtypes.typeclass]) -> ast.AST:
     """``condition`` with every ``/`` between two integers spelled as a true division (a copy if anything changes)."""
     if not has_division(condition):

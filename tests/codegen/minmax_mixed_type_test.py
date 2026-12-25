@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests that C++ ``Min``/``Max`` promote arguments to their wider common type.
 
 Previously ``Min(1, x)`` (int + double) and ``Max(1, N)`` (int32 + int64) cast the result to the
@@ -6,6 +7,7 @@ first argument's type, silently truncating doubles to integers and wrapping 64-b
 """
 
 import numpy as np
+import pytest
 
 import dace
 from dace.sdfg import SDFG, InterstateEdge
@@ -56,6 +58,46 @@ def test_max_keeps_the_wider_integer():
     sdfg(result=result, N=3000000000)
 
     assert result[0] == 3000000000
+
+
+def branch_on(condition: str, dtype: dace.typeclass) -> SDFG:
+    """``out[0] = 1 if condition else 2`` over ``x`` of type ``dtype``, a signed ``n``, and an unsigned ``u``."""
+    sdfg = SDFG(f"minmax_condition_{dtype.to_string()}")
+    for name, kind in (("x", dtype), ("n", dace.int64), ("u", dace.uint32)):
+        sdfg.add_symbol(name, kind)
+    sdfg.add_array("a", [2], dtype)
+    sdfg.add_array("out", [1], dace.float64)
+    start = sdfg.add_state("start", is_start_block=True)
+    for value, taken in ((1, condition), (2, f"not ({condition})")):
+        state = sdfg.add_state(f"branch_{value}")
+        sdfg.add_edge(start, state, InterstateEdge(taken))
+        tasklet = state.add_tasklet("store", {}, {"o"}, f"o = {value}")
+        state.add_edge(tasklet, "o", state.add_write("out"), None, dace.Memlet("out[0]"))
+    return sdfg
+
+
+# Reproducer: a condition with the ``min`` or ``max`` of a floating-point and an integer value did not compile, as the
+# runtime functions refuse to mix them.
+@pytest.mark.parametrize("dtype", [dace.float32, dace.float64])
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "min(x, n) > 2",
+        "max(x, 3) == x",
+        "max(n, 1, x) == 2.5",
+        "min(a[1], n) < 0",
+        "max(min(x, n), u) > 2.25",
+        "min(n / 2, 1) == 1",
+        "max(n, u) == 2",
+    ],
+)
+def test_a_condition_mixes_types_in_min_and_max(condition: str, dtype: dace.typeclass):
+    values = {"x": 2.5, "n": 2, "u": 1}
+    a, out = np.array([1.5, -0.5], dtype=dtype.type), np.zeros(1)
+
+    branch_on(condition, dtype)(a=a, out=out, **values)
+
+    assert out[0] == (1 if eval(condition, {}, {**values, "a": a}) else 2)
 
 
 if __name__ == "__main__":
