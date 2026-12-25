@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end + structural tests for :class:`DistributeLoops` on a guarded map
 body using a Python-frontend kernel with ICON/cloudsc-style neighbour-gather
 indirection in a subset of dimensions.

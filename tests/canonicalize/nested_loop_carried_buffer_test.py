@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """# Reproducer: a buffer a nested loop carries is not an iteration-private expansion candidate.
 
 The block loop of ICON's velocity tendencies shares ``maxvcfl`` with the level loop nested inside it. Expanding that

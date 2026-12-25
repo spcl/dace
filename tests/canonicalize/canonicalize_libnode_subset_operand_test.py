@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The canonical form of a product of slices has no View: the GEMM reads and writes the slices' subsets."""
 
 import numpy as np

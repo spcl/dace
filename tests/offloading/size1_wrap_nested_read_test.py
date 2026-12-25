@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A size-1 kernel never wraps an access node a nested SDFG outside it reads.
 
 The exit of the wrapping map would end the nested SDFG's input path at the map exit, which validation rejects (and

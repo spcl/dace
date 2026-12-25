@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Tiled transpose and in-place symmetrize: a square tile staged through shared memory makes both accesses
 // run along rows. The tile is ``[TILE][TILE + 1]``; the padding column avoids a shared-memory bank conflict.

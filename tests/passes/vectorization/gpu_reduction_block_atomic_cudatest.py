@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """GPU thread-block reduction for the tile-op vectorizer's map-exit WCR.
 
 Scalar reduction (``acc += A[i]``, ``max``, ``min``) on CUDA: fold half2 partials

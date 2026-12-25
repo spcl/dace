@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the readable generator's fused scalar declaration.
 
 The readable generator emits ``T x = expr;``: the declaration IS the first write, and ``const T x = expr;``

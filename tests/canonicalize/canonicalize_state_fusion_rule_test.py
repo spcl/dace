@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalization fuses a demoted accumulator's load state with ``StateFusionExtended``, the rule ``FuseStates``
 drives everywhere else in it, not with plain ``StateFusion``.
 

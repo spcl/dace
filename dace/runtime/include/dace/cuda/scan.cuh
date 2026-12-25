@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // CUDA batches of independent inclusive scans over one buffer: the residue classes mod ``s`` of a strided
 // scan (``strided_inclusive_<op>``, the device side of ``dace::scan::strided_inclusive_<op>``) and the

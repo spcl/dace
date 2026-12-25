@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """After finalize, a matrix transpose whose only reader is a BLAS operand is that operand's transpose flag."""
 
 import numpy as np

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A scale that is no real literal is data: it reaches a BLAS node through ``_alpha`` or ``_beta``."""
 
 import numpy as np

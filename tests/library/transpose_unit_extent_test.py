@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``Transpose`` over a degenerate or strided operand, on every expansion that can run here.
 
 A ``(1, 1)`` transpose is a one-element copy, and the BLAS expansions take ``_inp`` / ``_out`` as

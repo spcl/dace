@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF renders the no-pivot LU parallel on every target: C carries the elimination the CPU pipeline mapped (the
 lifted node is expanded in the pipeline, so no node and no serial nest reach the renderer), HIP the hipSOLVER
 call the GPU pipeline selected for the node it kept."""

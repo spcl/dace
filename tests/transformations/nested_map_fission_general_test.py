@@ -1,4 +1,5 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the generalized ``NestedMapFission`` transformation.
 
 ``NestedMapFission`` duplicates a parent map once per independent inner map.

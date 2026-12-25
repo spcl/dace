@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Map fusion across indirect (gather/scatter) accesses.
 
 The canonicalization pipeline fissions an indirect map into independent

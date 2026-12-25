@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF's CUDA dialect: the host and device units of the ``hip`` language, spelled for nvcc.
 
 Both device languages share one rendering path and differ only in spelling tables and toolkit

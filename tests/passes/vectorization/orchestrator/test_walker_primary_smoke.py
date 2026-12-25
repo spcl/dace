@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The walker-primary ``VectorizeCPUMultiDim`` pipeline on minimal kernels: it leaves an empty SDFG
 alone and refuses tile ranks it does not support. (Vectorized-copy numerics are covered, with
 ``assert_tiled``, by the walker-primary e2e numeric suites.)"""

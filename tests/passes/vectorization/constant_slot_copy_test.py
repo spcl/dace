@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A lane-invariant ``v[c] = s`` in a vectorized map still writes element ``c``.
 
 ``ConvertTaskletsToTileOps`` folds the trivial assign tasklet into a direct AN -> AN copy and built

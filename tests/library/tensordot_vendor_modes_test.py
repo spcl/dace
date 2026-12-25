@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Every mode of a vendor (hipTensor / cuTENSOR) TensorDot descriptor gets its extent.
 
 The expansion skipped a right operand's extent when its MODE id was listed in ``right_axes``,

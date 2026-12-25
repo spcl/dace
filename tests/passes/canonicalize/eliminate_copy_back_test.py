@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A slice update spelled as an assignment, ``A[S] = A[S] + e``, reaches the SDFG as ``A[S] -> map -> t -> A[S]``;
 ``ForwardValues`` (CopyBack case) has the map write ``A[S]`` in place when each iteration reads only the element it writes."""
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end correctness for the ``pure`` expansion of :class:`TileMaskGen`.
 
 The lib node materializes ``bool[widths]`` via the K-fold conjunction

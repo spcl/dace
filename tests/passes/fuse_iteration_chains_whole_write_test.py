@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A chain whose map writes a transient whole, not at its own iteration's element, is not fused."""
 
 from ordered_set import OrderedSet

@@ -1,4 +1,5 @@
 # Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """GPU reductions fold a user's initial value into each output exactly once."""
 
 import numpy as np

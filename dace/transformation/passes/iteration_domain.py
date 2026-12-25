@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Iteration-domain helpers shared by the fusion passes: exact trip counts and unit-step alignment."""
 
 import copy

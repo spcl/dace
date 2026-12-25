@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``offload_to_gpu(tile_programs=True)`` leaves the CUDA thread specialization out of a kernel a tile DSL writes.
 
 A GPU wavefront tile skews its interior into a parallel map nested in the kernel; the default offload makes it the

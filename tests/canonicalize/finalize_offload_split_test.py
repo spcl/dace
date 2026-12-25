@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """GPU offload is a step of its own, not part of ``finalize_for_target``.
 
 The device move used to be bundled into the canonicalize-GPU tail, which left no place to run a pass

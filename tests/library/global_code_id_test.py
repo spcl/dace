@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Names of the free functions library-node expansions append to the global code.
 
 Every wrapper of one program lands in the same translation unit, so two expansions that pick the

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The HIP expansions are the CUDA ones renamed: every library call, enum and type takes its HIP name, and no CUDA
 library name is left. Expanding needs neither ROCm nor a device."""
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Readable-codegen state-scope brace elision (DaCeCodeGenerator.state_needs_brace).
 
 The state machine is lowered to labels + ``goto``. A per-state ``{ }`` C scope confines each state's

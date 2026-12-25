@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Global memlet-path utilities shared by the memlet access policy passes: finding leaf memlets, following a leaf
 memlet's path through nested SDFGs (:class:`GlobalPath`), and the loop / lane symbols that enclose it."""
 

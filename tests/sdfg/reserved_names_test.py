@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The GPU stream pipeline refuses to reuse a user array that squats on its reserved name."""
 
 import pytest

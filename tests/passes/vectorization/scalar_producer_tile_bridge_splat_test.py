@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A loop-invariant Scalar producer feeding a tile bridge is broadcast, never copied.
 
 ``WidenAccesses`` deliberately keeps a loop-invariant read from a lane-dependent source a

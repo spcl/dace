@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """New-path (``VectorizeCPUMultiDim``) SpMV: gather + partial reduction.
 
 SpMV ``y[i] = sum_k A[i, k] * x[col[k]]`` combines two features the K-dim

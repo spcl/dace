@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A scratch array sized ``Max(0, n)`` that each iteration fills over ``0:n`` before reading it is private to the
 iteration: the two extents differ only when the array is empty (ICON velocity_tendencies: the clip-count mask of the
 CFL clipping, sized by the column window, kept the level loop sequential)."""

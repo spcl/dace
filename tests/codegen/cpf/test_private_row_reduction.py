@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A per-row reduction into a scalar stays the row's own value: CSR ``r = A @ x`` with ``b @ r`` keeps one parallel loop.
 
 Exposing a privatized accumulator as a nested SDFG input (a96ca3546d) also exposed a per-iteration transient scalar,

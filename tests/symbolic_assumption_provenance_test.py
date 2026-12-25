@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Guards for the comparison hazard where one operand carries a symbol's DECLARED assumptions and
 the other holds a bare instance reparsed from a string.
 

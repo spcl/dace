@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A persistent buffer of a nested SDFG every thread of a team calls is ONE buffer, allocated before the team.
 
 ``HoistParallelRegion`` outlines a sequential loop over parallel maps into a nested SDFG called by every thread of

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lowering of :class:`~dace.sdfg.memlet_access_policies.loop_cursor.LoopCursor` policies to ordinary SDFG constructs
 (called by :class:`~dace.transformation.passes.memlet_access_policy_lowering.LowerMemletAccessPolicies` through
 :meth:`LoopCursor.lower <dace.sdfg.memlet_access_policies.loop_cursor.LoopCursor.lower>`).

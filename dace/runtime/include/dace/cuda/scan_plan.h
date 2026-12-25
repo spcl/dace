@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The device strided scan's plan: which of ``dace/cuda/scan.cuh``'s paths runs a strided scan of stride ``s``.
 // Host-only, so the rule compiles and is testable without a device toolchain.

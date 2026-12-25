@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Move an input-free Tasklet that blocks Map fusion into the Map it feeds.
 
 ``StateFusionExtended`` sequences a standalone Tasklet against a preceding Map with an ordering

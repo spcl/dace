@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Inline promoted index symbols back into memlet subsets.
 
 The frontend promotes ``i + offset`` through a scalar and symbol, hiding the

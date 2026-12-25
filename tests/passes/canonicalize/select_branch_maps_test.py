@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Row 5 map if-conversion: an ``if/else`` on a symbol whose branches each map the same range into the same array
 becomes one map selecting per element, which then fuses with its producer."""
 

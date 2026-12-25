@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """An ITE whose CONDITION is a symbol is a uniform select, and ``TileITE`` already renders one.
 
 ``TileITE`` has carried ``kind_mask='Symbol'`` -- predicate embedded inline, no ``_mask``

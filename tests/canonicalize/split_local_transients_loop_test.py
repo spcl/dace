@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A scratch array two level loops overwrite at each iteration's start is each loop's own: both lift to maps (ICON
 velocity tendencies' ``acc_dwa``), and a level map CPU specialization runs in order keeps its proof in the comment."""
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Register the reserved thread-count symbol so a later pass can size a buffer per thread."""
 
 from typing import Any

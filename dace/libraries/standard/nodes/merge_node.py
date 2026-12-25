@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``MergeLibraryNode``: the per-element select, Fortran ``MERGE(tsource, fsource, mask)`` and NumPy
 ``where(mask, t, f)``. Every operand broadcasts against the result by the NumPy rule, with its shape
 taken from its own memlet, which covers Fortran's scalar ``MERGE`` variants too."""

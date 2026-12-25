@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ScatterReduce``: a GPU kernel scattering with a WCR becomes a library node, a pass picks its implementation by the
 size of the target, and the expansion is plain SDFG nodes. Everything here is structural: it builds and inspects the
 SDFGs, the numeric checks are in ``tests/gpu_specialization/block_private_scatter_test.py``."""

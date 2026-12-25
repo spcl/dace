@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for LoopInvariantCodeMotion.
 
 Every test builds an SDFG, applies LICM, compiles and runs the transformed

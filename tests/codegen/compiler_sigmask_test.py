@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests the SIGCHLD unblocking that keeps CMake from hanging under MPI/Slurm launchers.
 
 MPI/Slurm launchers (``srun``, ``mpirun``) start their tasks with SIGCHLD *blocked* in the

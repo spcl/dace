@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Split-DECLARE/ALLOCATE path: a Scope-lifetime GPU transient with a
 non-free-symbol shape used across two states must stay visible to the
 consuming state's kernel codegen.

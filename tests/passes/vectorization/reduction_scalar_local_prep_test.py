@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`PrepareReductionForWidening`.
 
 The pass scalar-localizes an ARRAY-SLOT WCR reduction (``s[3] += a[i] * b[i]`` -- a map-exit WCR

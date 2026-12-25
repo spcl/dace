@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lane-private carried registers: one independent inner-loop-carried register per i-tile lane.
 
 Tiling an outer parallel map whose body holds a sequential recurrence widens the

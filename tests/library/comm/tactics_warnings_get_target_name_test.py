@@ -1,3 +1,5 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression test: ``get_target_name()`` must not warn in the MPI ``_isend`` path."""
 
 import numpy as np

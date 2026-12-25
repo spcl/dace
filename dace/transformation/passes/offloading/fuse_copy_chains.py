@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A chain of copies within one array, none writing what another reads or writes, becomes one map.
 
 fv3's corner fill copies the columns of a halo one statement at a time (``q[0, 0, :] = q[0, 5, :]``, 36 of them per

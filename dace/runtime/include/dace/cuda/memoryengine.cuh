@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Memory engine (TMA) helpers for the ``MemoryEngineBulk`` expansion of
 // ``CopyLibraryNode``. Included through the ``MemoryEngine`` environment, by
 // both the host (frame) and the device code.

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fold a clamp of an interstate symbol into the assignment it clamps.
 
 ``x = e`` on the edge into ``if e > c: x = c`` (no else, no dataflow in the branch) is ``x = min(e, c)``; ``e < c`` is

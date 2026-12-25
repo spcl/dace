@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A GPU_Device map whose range bounds arrive through dynamic-range connectors (the CloudSC shape:
 ``for jl in range(kidia, kfdia + 1)`` over two scalar program arguments, turned into a map).
 

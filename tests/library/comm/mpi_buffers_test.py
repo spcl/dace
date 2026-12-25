@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Buffers of communication nodes: element order from the layout of the array, scalars, outputs written on the root
 only, derived datatypes and request statuses.

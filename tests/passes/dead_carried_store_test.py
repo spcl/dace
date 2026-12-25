@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A store a later iteration overwrites unread is dead -- and everything else must be left alone.
 
 The rewrite drops a store, so a false positive is a silent miscompile rather than a slow program.

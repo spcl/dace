@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``int_floor`` / ``int_ceil`` rewrite rules.
 
 ``int_ceil`` used to fold only when BOTH operands were numbers, unlike ``int_floor`` which already

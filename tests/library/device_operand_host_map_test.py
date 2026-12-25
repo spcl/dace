@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """An expansion over device-resident operands schedules its own maps as GPU_Device.
 
 Each of these expansions builds a map of its own beside the vendor call it wraps. That map took

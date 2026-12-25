@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """FuseLoops unit tests written as numpy-style ``@dace.program`` kernels with
 explicit ``for`` loops (and a few ``dace.map`` bodies).
 

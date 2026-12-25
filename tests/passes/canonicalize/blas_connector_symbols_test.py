@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """BLAS connector-SDFG symbols: nested wrapper descriptors declare parent symbols."""
 
 import warnings

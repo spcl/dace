@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Applies the canonicalization stages to a real CloudSC SDFG.
 
 Uses the Python-frontend-derived, simplified CloudSC SDFG as a realistic structural

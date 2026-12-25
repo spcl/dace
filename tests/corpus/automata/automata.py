@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Finite-state and GF(2)-affine kernels: loops whose only carried dependence runs through one value.
 
 The kernels mirror HPCAgent-Bench's ``finite_state_machine`` and ``combinational_logic`` kernels at a CI shape. The

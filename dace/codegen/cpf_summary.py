@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The header that sums up a rendered unit's loop comments, read back from the comments themselves.
 
 The loop comments are the audited facts; the header restates them per loop and adds no analysis of its own, so the

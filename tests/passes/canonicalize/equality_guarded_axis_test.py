@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A map axis whose body only runs where the axis equals a loaded value is that value (QE ``ityp[na] == nt``).
 
 Each species ``nt`` updates the atoms ``na`` of that species; at most one ``nt`` iteration does any work, so the

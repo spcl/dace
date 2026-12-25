@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Skew a sequential loop over a one-parameter map onto diagonals when all dependences share one slope."""
 
 from typing import Any

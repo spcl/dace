@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF units lower ``range_private`` ScatterReduce scatters to per-thread copies of the rows each thread writes
 instead of a whole-array ``reduction(+:f[0:M])`` clause, in plain C that is also C++ (no DaCe runtime header)."""
 

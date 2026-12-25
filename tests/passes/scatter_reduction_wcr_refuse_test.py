@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fail-safe refuse-guards for the data-dependent scatter reduction / WCR-normalization path.
 
 A data-dependent scatter accumulate ``hist[bin[i]] (op)= w[i]`` under a parallel map is

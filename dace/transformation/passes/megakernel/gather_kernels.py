@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Megakernel preparation: turns host loops over kernels into control flow, moves the host code the kernels only take
 values from ahead of them, and gathers the kernels of consecutive states into one state.
 

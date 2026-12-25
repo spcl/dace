@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF renders no IMPLICIT conversion: the allocation size and a nested body's symbol parameters.
 
 Two narrowings, both invisible until a strict build:

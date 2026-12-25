@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Acceptance harness for CPF (canonical parallel form) output.
 
 CPF's contract is one sentence: the emitted C++ builds with a bare host compiler -- no DaCe

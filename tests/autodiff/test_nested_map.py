@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests automatic differentiation when a nested SDFG inside a map needs an output for its backward pass."""
 
 import numpy as np

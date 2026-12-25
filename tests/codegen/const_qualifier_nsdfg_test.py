@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A nested SDFG in a ``GPU_Device`` map becomes a ``DACE_DFI`` device function whose scalar and array parameters
 are ``const`` exactly when the connector is read-only (:func:`dace.codegen.targets.cpp.emit_memlet_reference`).
 Codegen only."""

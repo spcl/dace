@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """FuseLoops: fusing consecutive same-range sequential sibling loops (the
 LoopRegion analogue of MapFusion, for the residual loops LoopToMap refused).
 

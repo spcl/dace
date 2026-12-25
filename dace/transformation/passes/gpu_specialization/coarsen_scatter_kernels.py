@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Coarsen a kernel whose WCR scatters into a small array, so the block-private copy of that array pays.
 
 A kernel scattering into a small target (``h[idx[i]] += w[i]``, ``s[j] += a[i, j]``) folds per block into a

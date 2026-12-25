@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``Broadcast`` library node: Fortran ``SPREAD`` and NumPy ``broadcast_to``."""
 
 from dace import SDFG, SDFGState, library, nodes, properties

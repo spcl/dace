@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A lifted scan reads its input in place when it is a plain read of an array the loop does not write, and
 reads a ``_scan_in_`` copy when the loop computes it."""
 

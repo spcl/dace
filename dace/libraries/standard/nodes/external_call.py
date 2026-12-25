@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ExternalCall``: a nest that is either expanded from its own SDFG or called in a separately compiled library.
 
 Expansions:

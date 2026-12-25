@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the last-only scan case of :class:`EliminateDeadStores`: a scan read only at its last element
 loses its dead stores and keeps its summation order."""
 

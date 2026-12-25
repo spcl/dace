@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A reduction into ``y[i]`` over ``(i, k)`` has one accumulator per row: only ``k`` is tiled, and its
 lanes fold into ``y[i]``."""
 

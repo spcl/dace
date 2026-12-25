@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // A batch of 1-D DFTs by ONE thread block, for an FFT library node inside a GPU kernel. A power-of-two length runs
 // an iterative radix-2 Cooley-Tukey transform in the output (copy, bit-reversal by swaps, then log2(n) butterfly

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Device lowerings of the detection primitives: ``FindFirst`` and ``ScatterConflictCheck``.
 
 Both run the search on the GPU (``dace/runtime/include/dace/cuda/detect.cuh``) and are checked

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A staged guard blocks the equal-guard unswitch only when its staged test depends on the map parameter."""
 
 import dace

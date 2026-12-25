@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The ``OpenMP`` implementation of the ``Sync`` library node: ``#pragma omp barrier`` for the team of a
 ``CPU_Persistent`` region, nothing where one thread runs, and an error inside a worksharing map."""
 

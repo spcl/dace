@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The canonicalize recipe with its fixpoints opened: a test that stops after one pass reads its output there."""
 
 from dace.transformation.passes.canonicalize.pipeline import PhaseFixpoint, Stages, prepared

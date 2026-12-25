@@ -1,4 +1,5 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``NormalizeLoopsAndMaps``: every map range becomes ``0:trip:1``
 while the result stays identical. Covers offset, non-unit, negative and
 symbolic steps, and a mixed multi-dimensional map. Each test compares the

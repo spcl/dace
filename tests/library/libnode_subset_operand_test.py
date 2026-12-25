@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Library nodes read a slice of an array through the slice's memlet, not through a View of it.
 
 A View in front of a library node blocks fusion and widens the memlets around it to the whole array. The nodes find

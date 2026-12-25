@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The ``pure`` reduce expansion over device operands must still be device code.
 
 ``ExpandReduceGPUAuto`` refuses a node carrying no identity, and the owner picks ``ExpandReducePure``, whose

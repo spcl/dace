@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Revert conflict-free WCR back to explicit augmented assignment."""
 
 from collections.abc import Callable, Iterator

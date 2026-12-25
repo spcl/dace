@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A CPF unit says each thing once: what a loop class means sits in the header, a loop carries only its own
 class and reason, and no line restates a DaCe-internal name. Each kernel is also built and run, so a shorter
 text is never bought with a different result."""

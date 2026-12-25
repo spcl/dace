@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A map whose body keeps a nested SDFG fed a body value or indexing by the lane stays scalar.
 
 The walker never descends into a nested SDFG inside a tile body. When body flattening cannot inline one (CloudSC's

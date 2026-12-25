@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``DistributeLoops`` distributing a STRAIGHT-LINE loop, one loop per output.
 
 ``canonicalize_straight_line_split_test.py`` pins the route through a ``NestedSDFG`` body. This

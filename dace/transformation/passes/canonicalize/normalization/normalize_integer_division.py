@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """One integer-division spelling: ``py_floor`` in symbolic code, truncation on interstate edges."""
 
 import ast

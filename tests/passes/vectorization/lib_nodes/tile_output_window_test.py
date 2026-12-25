@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A tile op may write a WINDOW of a larger array, so the output-kind rule reads the memlet.
 
 Design 6.2 says any Tile input means a tile-shaped output, and every tile node checked that against

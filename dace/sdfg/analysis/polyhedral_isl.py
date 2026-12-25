@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A reusable exact-integer ISL polyhedral layer.
 
 Provides quasi-affine expression <-> ISL rendering (affine plus integer

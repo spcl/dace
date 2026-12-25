@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A loop whose condition is not ``i <op> X`` still has to type its own iterator.
 
 ``loop_analysis.get_loop_end`` reads an end bound out of the condition and returns ``None`` when the

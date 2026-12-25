@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Reproducers for loop comments a corpus audit (``loop_comment_check``) found claiming what the code does not do,
 and the audit run on representative renderings."""
 

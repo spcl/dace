@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``Min`` / ``Max`` reach the converter capitalized, and the matchers have to know it.
 
 sympy derives ``Min`` / ``Max`` from ``Application`` rather than ``Function``, so DaCe's symbolic

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A map of row scans becomes ONE segmented scan before the device offload.
 
 ``for i: for j in 1..N: b[i, j] = b[i, j-1] + a[i, j]`` canonicalizes to a map over the rows whose body

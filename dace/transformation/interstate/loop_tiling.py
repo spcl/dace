@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loop tiling: strip-mine a sequential loop into a loop over tiles holding a loop over one tile's points."""
 
 from dace import symbolic

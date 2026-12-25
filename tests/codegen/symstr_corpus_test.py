@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Replay the recorded ``symstr`` corpus: every stored output must be byte-identical.
 
 The corpus at ``data/symstr_corpus.jsonl`` pins the spellings of the shared SymPy printer

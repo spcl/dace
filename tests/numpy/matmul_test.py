@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the ``numpy.matmul`` function spelling, which delegates to the ``@`` operator."""
 
 import numpy as np

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """T3: ICON velocity-tendency loopnest shapes ported from dace-fortran.
 
 Faithful Python ``@dace.program`` ports of the two computational

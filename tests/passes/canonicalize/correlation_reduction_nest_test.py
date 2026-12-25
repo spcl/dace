@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Correlation keeps a per-(i, j)-slot k reduction with a sourced WCR drain.
 
 Canonicalize permutes the fresh row > col > kmap nest into a top-level

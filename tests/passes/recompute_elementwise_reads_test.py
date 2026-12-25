@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """An elementwise intermediate that nested SDFGs read one element at a time is recomputed at each read."""
 
 import numpy as np

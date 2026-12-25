@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``guard_crossing`` turns an increasing guard ``g(i) < k`` into the bare ``i < x``; ``int_sqrt`` keeps ``x`` exact."""
 
 import math

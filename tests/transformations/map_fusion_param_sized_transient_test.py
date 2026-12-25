@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fusing two maps renames the second map's parameter in the descriptor of a buffer that parameter sizes.
 
 The second map of ``a[i] = x[i] * 2; for j: buf[0:M - j] = a[j] + y[j:M]; b[j] = sum(buf)`` holds a per-iteration

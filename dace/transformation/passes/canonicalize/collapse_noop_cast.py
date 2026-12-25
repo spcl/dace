@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Collapse a no-op cast tasklet ``x = cast(y)`` into a plain assignment ``x = y`` (run by ``EliminateTrivialTasklets``)."""
 
 import ast

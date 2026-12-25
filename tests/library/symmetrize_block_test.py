@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``Symmetrize`` inside a GPU kernel mirrors one triangle with the threads of a block.
 
 A ``GPU_Device`` map holds the node, which works on one 2-D matrix (every block mirrors the same one, writing the

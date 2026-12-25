@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A guard over widened data must not decide an interstate symbol assignment.
 
 ``npbench``'s ``azimint_naive`` counts the points falling in each radial bin::

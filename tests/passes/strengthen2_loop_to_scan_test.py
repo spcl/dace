@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Strengthening probe for LoopToScan: reverse-iteration residue-class (stride>1) scan.
 
 A backward loop whose carry links elements TWO apart:

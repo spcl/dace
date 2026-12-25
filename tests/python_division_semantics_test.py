@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``%`` and ``//`` in the Python frontend, tasklets, inter-state edges, memlets and map ranges, against NumPy."""
 
 import itertools

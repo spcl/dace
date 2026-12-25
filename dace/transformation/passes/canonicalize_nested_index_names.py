@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Gives every array name one ``(ndim, strides, offset)`` signature, so each ``<name>_idx`` helper of the readable
 CPU generator has one body. A nested array that clashes with an outer one of another layout is renamed."""
 

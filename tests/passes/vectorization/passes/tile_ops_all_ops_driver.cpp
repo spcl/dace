@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Syntax-only driver for the per-ISA K=1 tile-op backend headers
 // (``dace/tile_ops/<isa>.h``). ONE ``#include TILE_OPS_BACKEND_HEADER`` is

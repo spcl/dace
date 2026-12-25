@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Producer and consumer maps under one invariant guard fuse into one map with one guarded body.
 
 Canonicalization pushes ``if K > 0`` into every statement loop, so a producer ``t[i] = ...`` and its consumer

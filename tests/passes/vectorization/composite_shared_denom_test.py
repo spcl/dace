@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared-denominator composite lowering in tiled bodies.
 
 A tile body holding two single-output composite tasklets over one shared

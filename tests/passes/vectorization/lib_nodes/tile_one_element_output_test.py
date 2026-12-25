@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A lane-invariant tile op may write ONE element of a larger array, so its output kind reads the memlet.
 
 CloudSC's ``imelt[4] = -99`` lowers to a Symbol-operand ``TileUnop`` writing ``imelt[4]`` of an

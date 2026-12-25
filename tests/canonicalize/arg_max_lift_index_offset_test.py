@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LiftReductions lifts an index carrier ``idx := i + c`` as it lifts ``idx := i``: NormalizeLoopAndMapOrigin rebases
 ``range(1, n)`` to ``range(0, n - 1)``, so the position the body records becomes ``i + 1`` and the gather ``a[i + 1]``."""
 
