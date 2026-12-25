@@ -203,12 +203,10 @@ class WarpTiling(xf.SingleStateTransformation):
                 if not isinstance(dst, nodes.AccessNode):
                     continue
                 leaves = not xfh.contained_in(nstate, dst, new_me)
-                if not leaves and dst.desc(nsdfg).storage == dtypes.StorageType.GPU_Global:
-                    # Skip shared memory
-                    continue
-                # An element only this kernel iteration writes may leave the kernel: the block folds it, and the
-                # plain write below races with no other block
-                if leaves and (nstate is not graph or not owns_element(me, out_edge.data)):
+                # The lanes share the accumulator when it leaves the kernel or lives in global memory. The block folds
+                # it where only this kernel iteration writes the element: the plain write below races with no block
+                shared = leaves or dst.desc(nsdfg).storage == dtypes.StorageType.GPU_Global
+                if shared and (nstate is not graph or not owns_element(me, out_edge.data)):
                     continue
                 if out_edge.data.wcr is not None:
                     ctype = nsdfg.arrays[out_edge.data.data].dtype.ctype

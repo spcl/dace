@@ -77,13 +77,16 @@ def test_warp_softmax(vector_length=1):
     assert np.allclose(out, reg_out, rtol=1e-4, atol=1e-6)
 
 
-def warp_matvec_plus(length_one: bool = False) -> dace.SDFG:
-    """``y[i] = b[i] + A[i, :] @ x`` with a register accumulator in the kernel body itself (not nested), a length-1
-    array with ``length_one``."""
+def warp_matvec_plus(accumulator: str = "scalar") -> tuple[dace.SDFG, dace.nodes.MapEntry]:
+    """``y[i] = b[i] + A[i, :] @ x`` with the accumulator in the kernel body itself (not nested): a register scalar, a
+    register array of length one, or the element ``acc[i]`` of a device array, one per kernel iteration."""
     sdfg = dace.SDFG("warp_matvec_plus")
     for name, shape in (("A", ["M", "N"]), ("x", ["N"]), ("b", ["M"]), ("y", ["M"])):
         sdfg.add_array(name, shape, dace.float64, storage=dace.StorageType.GPU_Global)
-    if length_one:
+    element = "acc[i]" if accumulator == "element" else "acc[0]"
+    if accumulator == "element":
+        sdfg.add_array("acc", ["M"], dace.float64, transient=True, storage=dace.StorageType.GPU_Global)
+    elif accumulator == "length_one":
         sdfg.add_array("acc", [1], dace.float64, transient=True, storage=dace.StorageType.Register)
     else:
         sdfg.add_scalar("acc", dace.float64, transient=True, storage=dace.StorageType.Register)
@@ -96,13 +99,13 @@ def warp_matvec_plus(length_one: bool = False) -> dace.SDFG:
     mult = state.add_tasklet("mult", {"a", "v"}, {"out"}, "out = a * v")
     store = state.add_tasklet("store", {"inp"}, {"out"}, "out = inp")
     state.add_memlet_path(b, rows, init, dst_conn="inp", memlet=dace.Memlet("b[i]"))
-    state.add_edge(init, "out", acc_init, None, dace.Memlet("acc[0]"))
+    state.add_edge(init, "out", acc_init, None, dace.Memlet(element))
     state.add_memlet_path(A, rows, cols, mult, dst_conn="a", memlet=dace.Memlet("A[i, j]"))
     state.add_memlet_path(x, rows, cols, mult, dst_conn="v", memlet=dace.Memlet("x[j]"))
     state.add_nedge(acc_init, cols, dace.Memlet())
-    sum_into = dace.Memlet("acc[0]", wcr="lambda a, b: a + b", dynamic=length_one)
+    sum_into = dace.Memlet(element, wcr="lambda a, b: a + b", dynamic=accumulator == "length_one")
     state.add_memlet_path(mult, cols_exit, acc, src_conn="out", memlet=sum_into)
-    state.add_edge(acc, None, store, "inp", dace.Memlet("acc[0]"))
+    state.add_edge(acc, None, store, "inp", dace.Memlet(element))
     state.add_memlet_path(store, rows_exit, y, src_conn="out", memlet=dace.Memlet("y[i]"))
     sdfg.validate()
     return sdfg, rows
@@ -137,7 +140,7 @@ def test_warp_reduction_into_a_length_one_array_writes_a_value():
     """The lane fold into a length-1 accumulator array is a plain element write: a dynamic one inferred a pointer
     connector, emitted ``acc = ...`` and did not compile (sptrsv_level's row sum after scalar promotion)."""
     # Reproducer: lanereduce kept the dynamic flag of the WCR memlet it replaces (scifix-levels 12-07)
-    sdfg, rows = warp_matvec_plus(length_one=True)
+    sdfg, rows = warp_matvec_plus("length_one")
     WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
     sdfg.validate()
     dace.sdfg.infer_types.infer_connector_types(sdfg)
@@ -149,6 +152,24 @@ def test_warp_reduction_into_a_length_one_array_writes_a_value():
     (out,) = state.out_edges(fold)
     assert not out.data.dynamic and out.data.wcr is None
     assert fold.out_connectors["__out"] == dace.float64
+
+
+@pytest.mark.gpu
+def test_warp_reduction_into_a_device_element_of_the_kernel_is_folded_by_the_lanes():
+    """The lanes stride the reduction into ``acc[i]`` of a device array: each needs a partial, or every lane stores its
+    own share over the others' (the running sum of a pooled mean in a kernel of its own)."""
+    # Reproducer: convt2d_maxpool_htanh_mean_tanh, wrong and different between runs at size M
+    import cupy as cp
+
+    sdfg, rows = warp_matvec_plus("element")
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+    sdfg.validate()
+    m, n = 37, 300
+    rng = np.random.default_rng(0)
+    A, x, b = rng.random((m, n)), rng.random(n), rng.random(m)
+    y = cp.zeros(m)
+    sdfg(A=cp.asarray(A), x=cp.asarray(x), b=cp.asarray(b), y=y, M=m, N=n)
+    np.testing.assert_allclose(y.get(), b + A @ x, rtol=1e-12)
 
 
 def warp_matvec_leaves() -> dace.SDFG:
