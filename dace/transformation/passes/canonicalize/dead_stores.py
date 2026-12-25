@@ -23,6 +23,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.node_order import orders_a_removal_loses
 from dace.sdfg.propagation import propagate_memlets_nested_sdfg, propagate_memlets_scope
 from dace.sdfg.sdfg import InterstateEdge, interstate_bound_names, memoize_facts
 from dace.sdfg.state import (
@@ -2060,7 +2061,14 @@ def remove_write(state: SDFGState, edge: Any) -> None:
     state.keep_order_through([last] if unordered else gone)
     state.remove_memlet_path(edge, remove_orphans=True)
     if not gone and not unordered and last in state.nodes() and written in state.nodes():
-        state.add_order_if_needed(last, written)
+        # The writer stays for its other outputs: an edge only where a conflict lost its order with the write
+        between = state.add_tasklet("removed_write", {}, {}, "")
+        state.add_order(last, between)
+        state.add_order(between, written)
+        lost = orders_a_removal_loses(state, {between}, [(last, written)])
+        state.detach_node(between)
+        for src, dst in lost:
+            state.add_order(src, dst)
     if not dead:
         return
     for incoming in state.in_edges(source):
