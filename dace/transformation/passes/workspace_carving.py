@@ -145,7 +145,7 @@ class CarveTransientsFromWorkspace(ppl.Pass):
                     (desc.lifetime.is_scope or desc.lifetime.is_region)
                     and desc.lifetime not in (dtypes.AllocationLifetime.State, dtypes.AllocationLifetime.SDFG)
                 )
-                or (desc.lifetime is not dtypes.AllocationLifetime.SDFG and name in zeroed)
+                or (desc.lifetime != dtypes.AllocationLifetime.SDFG and name in zeroed)
                 or not {str(s) for s in symbolic.symlist(desc.total_size)} <= arguments
             ):
                 continue
