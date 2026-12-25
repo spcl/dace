@@ -6,6 +6,8 @@ import copy
 from collections.abc import Callable
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import data, dtypes, nodes, properties, subsets, symbolic
 from dace.libraries.standard.helper import CPU_RESIDENT_STORAGES, GPU_RESIDENT_STORAGES
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
@@ -52,6 +54,60 @@ def competing_writes(state: SDFGState, target: nodes.Node, edge, name: str, subs
         if subsets.intersects(other.data.get_dst_subset(other, state) or other.data.subset, subset, facts)
         is not symbolic.Truth.FALSE
     ]
+
+
+def runner_of(state: SDFGState, edge, reads: bool) -> nodes.Node:
+    """The node whose turn makes the access on ``edge``, a read off its source or a write into its destination: the code
+    node there, the entry of a scope as a whole, and for a copy that is still an edge its source."""
+    end = edge.dst if reads else edge.src
+    if isinstance(end, nodes.ExitNode):
+        return edge.src if reads else state.entry_node(end)
+    return edge.src if isinstance(end, nodes.AccessNode) else end
+
+
+def nodes_by_container(state: SDFGState) -> dict[str, list[nodes.AccessNode]]:
+    """The access nodes of ``state`` by the container behind them, past every view."""
+    found: dict[str, list[nodes.AccessNode]] = {}
+    for node in state.data_nodes():
+        found.setdefault(container_behind(state, node), []).append(node)
+    return found
+
+
+def container_behind(state: SDFGState, node: nodes.AccessNode) -> str:
+    viewed = sdutils.get_last_view_node(state, node) if isinstance(node.desc(state.sdfg), data.View) else None
+    return node.data if viewed is None else viewed.data
+
+
+def competing_accesses(
+    state: SDFGState, end: nodes.AccessNode, others: list[nodes.AccessNode], subset: subsets.Subset, reads: bool
+) -> list[nodes.Node]:
+    """The nodes that write elements which may be in ``subset`` of ``end``, through one of ``others`` in its scope; with
+    ``reads`` also those that read them.
+
+    An overlap ``subsets.intersects`` cannot decide counts as one, and so does any access through a view."""
+    others = [n for n in others if state.entry_node(n) is state.entry_node(end)]
+    if not others:
+        return []
+    facts = SymbolResolver().facts_at(state, end)
+    found: list[nodes.Node] = []
+    for node in others:
+        binding = sdutils.get_view_edge(state, node) if isinstance(node.desc(state.sdfg), data.View) else None
+        for edge, is_read in [(e, False) for e in state.in_edges(node)] + [(e, True) for e in state.out_edges(node)]:
+            if edge.data.is_empty() or edge is binding or (is_read and not reads):
+                continue
+            far = edge.dst if is_read else edge.src
+            if isinstance(far, nodes.AccessNode) and isinstance(far.desc(state.sdfg), data.View):
+                if sdutils.get_view_edge(state, far) is edge:
+                    continue  # it binds the view, whose own accesses count
+            touched = edge.data.get_src_subset(edge, state) if is_read else edge.data.get_dst_subset(edge, state)
+            if (
+                node.data == end.data
+                and touched is not None
+                and subsets.intersects(touched, subset, facts) is symbolic.Truth.FALSE
+            ):
+                continue
+            found.append(runner_of(state, edge, is_read))
+    return found
 
 
 def _carry_write_ordering(state: SDFGState, written: nodes.AccessNode, libnode: nodes.Node) -> None:
@@ -109,52 +165,42 @@ def drop_scope_exit_alias(state: SDFGState, edge, inner: nodes.AccessNode) -> bo
     return True
 
 
-def order_against_competing_writes(
-    state: SDFGState,
-    libnode: CopyLibraryNode,
-    source: nodes.Node,
-    written: nodes.Node,
-    name: str,
-    subset: subsets.Subset,
+def order_against_competing_accesses(
+    state: SDFGState, libnode: CopyLibraryNode, source: nodes.Node, writers: list[nodes.Node], later: list[nodes.Node]
 ) -> None:
-    """Order a lifted copy against the competing writes its implicit form was ordered with.
+    """Order a lifted copy against the competing accesses its implicit form was ordered with.
 
-    Copy-edge codegen emits a copy when its SOURCE node is visited, so the implicit copy landed before every
-    competing write downstream of the source, and after any other copy out of the same source emitted ahead of
-    it. Both orders are kept with empty-memlet edges: nothing else in the graph orders two writes to one region
-    that reach a node on separate edges, and a lifted copy would be re-sorted against them, silently flipping
-    which value survives. A competing write not downstream of the source was never ordered with the copy and
-    stays unordered. An edge is only added where the pair is not already ordered, so no cycle appears.
+    A copy edge is a copy made when its SOURCE node is visited, and passes order accesses by that rule. So the
+    implicit copy landed before every competing access downstream of the source, and after any other copy out of the
+    same source emitted ahead of it. Both orders are kept with empty-memlet edges: nothing else in the graph orders
+    accesses that reach the container on separate edges or nodes, and a lifted copy would be re-sorted against them,
+    silently flipping which value survives or is read. A competing access not downstream of the source was never
+    ordered with the copy and stays unordered. An edge is only added where the pair is not already ordered, so no
+    cycle appears.
 
-    ``source`` is the node the copy reads (the map entry when staging in), ``written`` the node it writes through
-    (the map exit when staging out); the libnode is already wired between them.
+    :param libnode: The lifted copy, already wired between its two ends.
+    :param source: The node the copy reads (the map entry when staging in).
+    :param writers: The nodes that write what the copy writes.
+    :param later: The nodes that read what the copy writes, or write what it reads.
     """
-    out_edge = next(state.out_edges_by_connector(libnode, CopyLibraryNode.OUTPUT_CONNECTOR_NAME))
-    competing = competing_writes(state, written, out_edge, name, subset)
-    if not competing:
+    if not writers and not later:
         return
     after_libnode = sdutils.find_downstream_nodes(libnode, state)
-    for other in competing:
+    for writer in writers:
         # Another copy out of the same source, emitted ahead of this one, keeps landing first.
         if (
-            isinstance(other.src, CopyLibraryNode)
-            and other.src not in after_libnode
-            and any(e.src is source for e in state.in_edges(other.src))
+            isinstance(writer, CopyLibraryNode)
+            and writer not in after_libnode
+            and any(e.src is source for e in state.in_edges(writer))
         ):
-            if isinstance(other.src, nodes.CodeNode):
-                state.add_order(other.src, libnode)
-            else:
-                state.add_edge(other.src, None, libnode, None, Memlet())
+            state.add_order(writer, libnode)
     after_source = sdutils.find_downstream_nodes(source, state)
     before_libnode = sdutils.find_upstream_nodes(libnode, state)
-    for other in competing:
-        # A write out of a scope happens inside it, so the scope as a whole has to follow the copy.
-        writer = state.entry_node(other.src) if isinstance(other.src, nodes.ExitNode) else other.src
-        if writer in after_source and writer not in before_libnode and writer not in after_libnode:
-            if isinstance(writer, nodes.CodeNode):
-                state.add_order(libnode, writer)
-            else:
-                state.add_edge(libnode, None, writer, None, Memlet())
+    for other in OrderedSet([*writers, *later]):
+        if other is libnode or other is source:
+            continue
+        if other in after_source and other not in before_libnode and other not in after_libnode:
+            state.add_order(libnode, other)
 
 
 @properties.make_properties
@@ -164,8 +210,9 @@ class InsertExplicitCopies(ppl.Pass):
     ``AccessNode -> AccessNode`` edges (View endpoints included), and stage-in/stage-out through
     chained ``MapEntry``/``MapExit`` (libnode placed inside the map scope).
 
-    No copy is left implicit because another write competes for its region: the lifted copy is ordered against
-    that write by an empty memlet, as copy-edge codegen ordered the implicit one."""
+    A copy edge is a copy made at its source, and passes order accesses by that rule. The lifted copy keeps it by
+    empty memlets: it comes before every read and write behind its source that may touch what it writes, and before
+    every write there that may touch what it reads. No copy is left implicit because another write competes with it."""
 
     # Other storages (TensorCore_*, FPGA_*, Snitch_*) use their own codegen ``copy_memory`` hook.
     _STANDARD_STORAGES = (
@@ -254,6 +301,8 @@ class InsertExplicitCopies(ppl.Pass):
         sdfg = state.sdfg
         edges = list(state.edges())
         count = 0
+        # The pass adds no access node, so the containers stay where they are
+        by_container: dict[str, list[nodes.AccessNode]] | None = None
         for edge in edges:
             if not (isinstance(edge.src, nodes.AccessNode) and isinstance(edge.dst, nodes.AccessNode)):
                 continue
@@ -349,7 +398,23 @@ class InsertExplicitCopies(ppl.Pass):
             state.add_edge(src_node, None, libnode, CopyLibraryNode.INPUT_CONNECTOR_NAME, in_memlet)
             state.add_edge(libnode, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, dst_node, None, out_memlet)
             _carry_write_ordering(state, dst_node, libnode)
-            order_against_competing_writes(state, libnode, src_node, dst_node, dst_name, dst_subset)
+            if by_container is None:
+                by_container = nodes_by_container(state)
+            read, written = (
+                [n for n in by_container[container_behind(state, end)] if n is not src_node and n is not dst_node]
+                for end in (src_node, dst_node)
+            )
+            out_edge = next(state.out_edges_by_connector(libnode, CopyLibraryNode.OUTPUT_CONNECTOR_NAME))
+            beside = competing_writes(state, dst_node, out_edge, dst_name, dst_subset)
+            order_against_competing_accesses(
+                state,
+                libnode,
+                src_node,
+                [runner_of(state, e, reads=False) for e in beside]
+                + competing_accesses(state, dst_node, written, dst_subset, reads=False),
+                competing_accesses(state, dst_node, written, dst_subset, reads=True)
+                + competing_accesses(state, src_node, read, src_subset, reads=False),
+            )
             count += 1
 
         return count
@@ -493,7 +558,10 @@ class InsertExplicitCopies(ppl.Pass):
             boundary_conn = "OUT_" + edge.dst_conn[len("IN_") :]
             boundary_edges = list(state.out_edges_by_connector(map_node, boundary_conn))
         state.remove_edge(edge)
-        order_against_competing_writes(state, libnode, source, written, written_name, written_subset)
+        out_edge = next(state.out_edges_by_connector(libnode, CopyLibraryNode.OUTPUT_CONNECTOR_NAME))
+        beside = competing_writes(state, written, out_edge, written_name, written_subset)
+        writers = [runner_of(state, e, reads=False) for e in beside]
+        order_against_competing_accesses(state, libnode, source, writers, [])
 
         # The scope-boundary edge on this connector may still carry a memlet whose ``.data``
         # names the inner array, relying on memlet_path continuing through the scope entry/exit
