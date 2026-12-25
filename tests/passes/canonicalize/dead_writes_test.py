@@ -3,8 +3,10 @@
 """A write that later writes of its state overwrite whole, unread, goes; any other write stays."""
 
 import numpy as np
+import pytest
 
 import dace
+from dace import graphlib as nx
 from dace.memlet import Memlet
 from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -151,9 +153,61 @@ def test_a_nested_sdfg_write_stays_though_covered():
     assert x[0] == 5.0 and y[0] == 1.0
 
 
+@pytest.mark.parametrize("writes_more", [False, True])
+def test_the_order_through_a_dead_write_stays(writes_more: bool):
+    """Reproducer (cloudsc, ``ztp1`` restored from ``ztold``): ``y = 2 x``, then the dead ``x = x + 7``, then
+    ``x = old``. The removed write alone ordered the copy after the reads of ``x``. With ``writes_more`` the map of the
+    dead write also stores ``z = x + 7`` and stays."""
+    sdfg = dace.SDFG(f"order_through_a_dead_write_{writes_more}")
+    for name in ("x", "y", "z", "old"):
+        sdfg.add_array(name, [8], dace.float64)
+    state = sdfg.add_state()
+    old, restored = state.add_read("old"), state.add_write("x")
+    copied = state.add_edge(old, None, restored, None, Memlet(data="old", subset="0:8", other_subset="0:8"))
+    first, again, dead = state.add_read("x"), state.add_read("x"), state.add_access("x")
+    state.add_mapped_tasklet(
+        "use",
+        {"i": "0:8"},
+        {"v": Memlet("x[i]")},
+        "w = 2.0 * v",
+        {"w": Memlet("y[i]")},
+        external_edges=True,
+        input_nodes={"x": first},
+    )
+    outputs = {"w": Memlet("x[i]")} | ({"u": Memlet("z[i]")} if writes_more else {})
+    state.add_mapped_tasklet(
+        "update",
+        {"i": "0:8"},
+        {"v": Memlet("x[i]")},
+        "w = v + 7.0" + ("\nu = v + 7.0" if writes_more else ""),
+        outputs,
+        external_edges=True,
+        input_nodes={"x": again},
+        output_nodes={"x": dead},
+    )
+    exits = {n.map.label: n for n in state.nodes() if isinstance(n, dace.nodes.MapExit)}
+    state.add_nedge(exits["use_map"], again, Memlet())
+    state.add_nedge(dead, old, Memlet())
+    sdfg.validate()
+
+    assert EliminateDeadStores().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert map_count(sdfg) == 1 + writes_more
+    assert dead not in state.nodes() or not any(e.data.data for e in state.in_edges(dead))
+    assert all(nx.has_path(state.nx, end, copied.src) for end in exits.values() if end in state.nodes())
+    x, y, z, old_values = np.arange(8.0), np.zeros(8), np.zeros(8), np.full(8, 5.0)
+    expected = 2.0 * x, x + 7.0 if writes_more else z.copy()
+    sdfg(x=x, y=y, z=z, old=old_values)
+    np.testing.assert_array_equal(y, expected[0])
+    np.testing.assert_array_equal(z, expected[1])
+    np.testing.assert_array_equal(x, old_values)
+
+
 if __name__ == "__main__":
     test_an_argument_write_later_writes_cover_goes()
     test_an_argument_read_between_its_writes_keeps_both()
     test_a_zeroing_a_diagonal_write_only_bounds_stays()
     test_a_scatter_a_later_scatter_only_bounds_stays()
     test_a_nested_sdfg_write_stays_though_covered()
+    test_the_order_through_a_dead_write_stays(False)
+    test_the_order_through_a_dead_write_stays(True)

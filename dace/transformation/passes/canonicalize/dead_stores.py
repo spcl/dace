@@ -23,6 +23,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.node_order import orders_a_removal_loses
 from dace.sdfg.propagation import propagate_memlets_nested_sdfg, propagate_memlets_scope
 from dace.sdfg.sdfg import InterstateEdge, interstate_bound_names, memoize_facts
 from dace.sdfg.state import (
@@ -2044,23 +2045,38 @@ def guarded(state: SDFGState, condition: str) -> bool:
 
 
 def remove_write(state: SDFGState, edge: Any) -> None:
-    """Remove the write ``edge`` ends, and the tasklet and map that only produced it."""
-    source = state.memlet_path(edge)[0].src
-    state.remove_memlet_path(edge, remove_orphans=True)
-    if not isinstance(source, nodes.Tasklet) or any(not e.data.is_empty() for e in state.out_edges(source)):
-        return
-    scope = state.entry_node(source)
+    """Remove the write ``edge`` ends, and the tasklet and map that only produced it, keeping the order they gave."""
+    source, last, written = state.memlet_path(edge)[0].src, edge.src, edge.dst
+    dead = isinstance(source, nodes.Tasklet) and len([e for e in state.out_edges(source) if not e.data.is_empty()]) == 1
+    scope = state.entry_node(source) if dead else None
     scope_exit = state.exit_node(scope) if scope is not None else None
+    # A map with nothing else in it goes too
+    whole = scope is None or (
+        all(e.dst in (source, scope_exit) for e in state.out_edges(scope))
+        and all(e.src in (source, scope) for e in state.in_edges(scope_exit))
+    )
+    gone = [node for node in (scope, source, scope_exit) if node is not None] if dead and whole else []
+    # A library node counts its edges and takes no ordering edge: what comes before it is ordered instead
+    unordered = isinstance(last, nodes.LibraryNode)
+    state.keep_order_through([last] if unordered else gone)
+    state.remove_memlet_path(edge, remove_orphans=True)
+    if not gone and not unordered and last in state.nodes() and written in state.nodes():
+        # The writer stays for its other outputs: an edge only where a conflict lost its order with the write
+        between = state.add_tasklet("removed_write", {}, {}, "")
+        state.add_order(last, between)
+        state.add_order(between, written)
+        lost = orders_a_removal_loses(state, {between}, [(last, written)])
+        state.detach_node(between)
+        for src, dst in lost:
+            state.add_order(src, dst)
+    if not dead:
+        return
     for incoming in state.in_edges(source):
         if incoming.data.is_empty():
             state.remove_edge(incoming)
         else:
             state.remove_memlet_path(incoming, remove_orphans=True)
-    state.remove_node(source)  # with the empty edge that kept the scope connected
-    # A map left with nothing in it goes too
-    if scope is not None and all(e.dst is scope_exit for e in state.out_edges(scope)):
-        if all(e.src is scope for e in state.in_edges(scope_exit)):
-            state.remove_nodes_from([scope, scope_exit])
+    state.remove_nodes_from(gone or [source])  # a tasklet with the empty edge that kept the scope connected
     state.remove_nodes_from([n for n in state.data_nodes() if state.degree(n) == 0])
 
 
