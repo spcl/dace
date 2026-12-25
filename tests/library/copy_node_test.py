@@ -716,6 +716,58 @@ def test_interior_copy_across_the_boundary_gpu(host_to_device):
         np.testing.assert_array_equal(H, expected)
 
 
+STEPPED = {
+    "columns": ((4, 9), "0:4, 0:8:2", (4, 4)),
+    "two_axes": ((6, 4, 8), "0:6:2, 0:4, 1:8:2", (3, 4, 4)),
+}
+
+
+def _stepped_copy_sdfg(case: str, host_to_device: bool) -> tuple[dace.SDFG, CopyLibraryNode]:
+    """Copy a stepped slice of a host array to, or from, a contiguous device array."""
+    shape, subset, packed = STEPPED[case]
+    host = _ArraySpec(shape=shape, storage=dace.dtypes.StorageType.CPU_Heap, subset=subset, name="H")
+    device = _ArraySpec(shape=packed, storage=dace.dtypes.StorageType.GPU_Global, name="D")
+    src, dst = (host, device) if host_to_device else (device, host)
+    return _make_copy_sdfg(src, dst, name=f"copy_stepped_{case}_{int(host_to_device)}", libnode_name="cp_stepped")
+
+
+@pytest.mark.parametrize("case", STEPPED)
+@pytest.mark.parametrize("host_to_device", [True, False])
+def test_a_stepped_copy_across_the_boundary_is_pitched_copies_of_one_element_rows(case, host_to_device):
+    """No axis is contiguous on the stepped side, so the innermost one goes with the step as its pitch."""
+    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+        sdfg, node = _stepped_copy_sdfg(case, host_to_device)
+        assert select_copy_implementation(node, sdfg.start_state) == "MemcpyCUDANDStrided"
+        sdfg.expand_library_nodes()
+        codes = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
+        assert len(codes) == 1 and "cudaMemcpy2DAsync(" in codes[0] and "1 * sizeof" in codes[0], codes
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("case", STEPPED)
+@pytest.mark.parametrize("host_to_device", [True, False])
+def test_a_stepped_copy_across_the_boundary_gpu(case, host_to_device):
+    """The stepped elements move, and on the way back the elements between them keep their values."""
+    import cupy as cp
+
+    shape, subset, packed = STEPPED[case]
+    window = tuple(slice(*map(int, part.split(":"))) for part in subset.split(","))
+    sdfg, _ = _stepped_copy_sdfg(case, host_to_device)
+    sdfg.expand_library_nodes()
+    exe = _compile_no_copynd(sdfg)
+    full = np.arange(math.prod(shape), dtype=np.float64).reshape(shape)
+    if host_to_device:
+        D = cp.zeros(packed, dtype=cp.float64)
+        exe(H=full, D=D)
+        cp.testing.assert_array_equal(D, cp.asarray(full[window]))
+    else:
+        H = np.full(shape, -1.0)
+        exe(H=H, D=cp.asarray(np.ascontiguousarray(full[window])))
+        expected = np.full(shape, -1.0)
+        expected[window] = full[window]
+        np.testing.assert_array_equal(H, expected)
+
+
 def _mirror_interior_sdfg(read_halo: bool) -> tuple[dace.SDFG, CopyLibraryNode]:
     """Copy the interior of a host ``(N, N, N)`` array into the interior of a device transient of the same shape, then
     back out to a host ``(N-2, N-2, N-2)`` array -- or, with ``read_halo``, the whole transient to a host ``(N, N, N)``."""

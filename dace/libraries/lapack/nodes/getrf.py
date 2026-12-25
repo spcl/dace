@@ -1,13 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-import copy
-
 from ordered_set import OrderedSet
 
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
-from dace import dtypes
+from dace import dtypes, symbolic
 from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers
 from dace.libraries.blas import environments as blas_environments
@@ -30,6 +28,22 @@ class ExpandGetrfPure(ExpandTransformation):
         raise (NotImplementedError)
 
 
+def check_vendor_getrf_operands(node: "Getrf", parent_state, parent_sdfg) -> blas_helpers.MatrixLayout:
+    """Verify in-place ``_xin``/``_xout`` aliasing, contiguous ``_ipiv``, and matrix layout for vendor ``?getrf``."""
+    if not blas_helpers.same_memory(node, parent_state, "_xin", "_xout"):
+        raise ValueError(f"Getrf {node.label}: _xin and _xout must refer to the same array slice (in-place)")
+    ipiv_op = blas_helpers.operand(node, parent_state, parent_sdfg, "_ipiv")
+    if len(ipiv_op.shape) != 1 or symbolic.equal(ipiv_op.strides[0], 1) is not True:
+        raise NotImplementedError(
+            f"Getrf {node.label}: _ipiv has strides {ipiv_op.strides}, and the LAPACK call needs contiguous pivots. "
+            "Copy it into an array of its own first."
+        )
+    layout = blas_helpers.matrix_layout(blas_helpers.operand(node, parent_state, parent_sdfg, "_xin"))
+    if layout is None:
+        raise ValueError(f"Getrf {node.label}: matrix must be contiguous along one dimension")
+    return layout
+
+
 @dace.library.expansion
 class ExpandGetrfOpenBLAS(ExpandTransformation):
     environments = [blas_environments.openblas.OpenBLAS, blas_environments.openblas.OpenBLASLapack]
@@ -37,7 +51,7 @@ class ExpandGetrfOpenBLAS(ExpandTransformation):
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
         (desc_x, stride_x, rows_x, cols_x), desc_ipiv, desc_result = node.validate(parent_sdfg, parent_state)
-        blas_helpers.require_rows(node, parent_state, parent_sdfg, "_xin", "_ipiv")
+        layout = check_vendor_getrf_operands(node, parent_state, parent_sdfg)
         dtype = desc_x.dtype.base_type
         lapack_dtype = blas_helpers.to_blastype(dtype.type).lower()
         cast = ""
@@ -49,10 +63,8 @@ class ExpandGetrfOpenBLAS(ExpandTransformation):
             raise (NotImplementedError)
 
         n = n or node.n
-        code = (
-            f"_res = LAPACKE_{lapack_dtype}getrf({blas_helpers.lapack_order(desc_x)}, {rows_x}, {cols_x}, {cast}_xin, "
-            f"{stride_x}, _ipiv);"
-        )
+        order = "LAPACK_ROW_MAJOR" if layout.row_major else "LAPACK_COL_MAJOR"
+        code = f"_res = LAPACKE_{lapack_dtype}getrf({order}, {rows_x}, {cols_x}, {cast}_xin, {stride_x}, _ipiv);"
         tasklet = dace.sdfg.nodes.Tasklet(
             node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
         )
@@ -66,7 +78,7 @@ class ExpandGetrfMKL(ExpandTransformation):
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
         (desc_x, stride_x, rows_x, cols_x), desc_ipiv, desc_result = node.validate(parent_sdfg, parent_state)
-        blas_helpers.require_rows(node, parent_state, parent_sdfg, "_xin", "_ipiv")
+        layout = check_vendor_getrf_operands(node, parent_state, parent_sdfg)
         dtype = desc_x.dtype.base_type
         lapack_dtype = blas_helpers.to_blastype(dtype.type).lower()
         cast = ""
@@ -78,10 +90,8 @@ class ExpandGetrfMKL(ExpandTransformation):
             raise (NotImplementedError)
 
         n = n or node.n
-        code = (
-            f"_res = LAPACKE_{lapack_dtype}getrf({blas_helpers.lapack_order(desc_x)}, {rows_x}, {cols_x}, {cast}_xin, "
-            f"{stride_x}, _ipiv);"
-        )
+        order = "LAPACK_ROW_MAJOR" if layout.row_major else "LAPACK_COL_MAJOR"
+        code = f"_res = LAPACKE_{lapack_dtype}getrf({order}, {rows_x}, {cols_x}, {cast}_xin, {stride_x}, _ipiv);"
         tasklet = dace.sdfg.nodes.Tasklet(
             node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
         )
@@ -100,6 +110,7 @@ class ExpandGetrfGPUSolver(ExpandTransformation):
     @classmethod
     def expansion(cls, node, parent_state, parent_sdfg, n=None, **kwargs):
         (desc_x, stride_x, rows_x, cols_x), desc_ipiv, desc_result = node.validate(parent_sdfg, parent_state)
+        layout = check_vendor_getrf_operands(node, parent_state, parent_sdfg)
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
 
@@ -112,7 +123,7 @@ class ExpandGetrfGPUSolver(ExpandTransformation):
 
         # The solver reads column-major: a row-major buffer holds the transpose of the matrix it factors, so the
         # matrix's rows are the buffer's columns (``LU`` stages a non-square A that way)
-        if blas_helpers.matrix_layout(blas_helpers.operand(node, parent_state, parent_sdfg, "_xin")).row_major:
+        if layout.row_major:
             rows_x, cols_x = cols_x, rows_x
         code = cls.environments[0].handle_setup_code(node) + cls.call(func, cuda_type, rows_x, cols_x, stride_x)
 
@@ -194,15 +205,9 @@ class Getrf(dace.sdfg.nodes.LibraryNode):
         in_edges = blas_helpers.data_in_edges(self, state)
         if len(in_edges) != 1:
             raise ValueError("Expected exactly one input to getrf")
-        in_memlets = [in_edges[0].data]
         out_edges = blas_helpers.data_out_edges(self, state)
         if len(out_edges) != 3:
             raise ValueError("Expected exactly three outputs from getrf product")
-        out_memlet = out_edges[0].data
-
-        # Squeeze input memlets
-        squeezed1 = copy.deepcopy(in_memlets[0].subset)
-        sqdims1 = squeezed1.squeeze()
 
         desc_xin, desc_xout, desc_ipiv, desc_res = None, None, None, None
         for e in state.in_edges(self):
@@ -213,7 +218,7 @@ class Getrf(dace.sdfg.nodes.LibraryNode):
                 desc_xout = sdfg.arrays[e.data.data]
             if e.src_conn == "_ipiv":
                 desc_ipiv = sdfg.arrays[e.data.data]
-            if e.src_conn == "_result":
+            if e.src_conn == "_res":
                 desc_res = sdfg.arrays[e.data.data]
 
         if desc_xin.dtype.base_type != desc_xout.dtype.base_type:
@@ -221,16 +226,13 @@ class Getrf(dace.sdfg.nodes.LibraryNode):
         if desc_ipiv.dtype.base_type != dace.dtypes.int32:
             raise ValueError("Pivot output must be an integer array!")
 
-        layout = blas_helpers.matrix_layout(blas_helpers.operand(self, state, sdfg, "_xin"))
+        op_xin = blas_helpers.operand(self, state, sdfg, "_xin")
+        if len(op_xin.shape) != 2:
+            raise ValueError("getrf only supported on 2-dimensional arrays")
+        layout = blas_helpers.matrix_layout(op_xin)
         if layout is None:
             raise ValueError("Matrix must be contiguous along one dimension")
         stride_x = layout.leading[0]
-        shape_x = squeezed1.size()
-        rows_x = shape_x[0]
-        cols_x = shape_x[1]
-
-        if len(squeezed1.size()) != 2:
-            print(str(squeezed1))
-            raise ValueError("getrf only supported on 2-dimensional arrays")
+        rows_x, cols_x = op_xin.shape
 
         return (desc_xin, stride_x, rows_x, cols_x), desc_ipiv, desc_res

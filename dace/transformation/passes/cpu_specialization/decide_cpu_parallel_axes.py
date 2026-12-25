@@ -80,6 +80,7 @@ from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.analysis.owner_axes import (
     injective_scatter_params,
     injective_scatters,
+    one_position,
     owned_by_iteration,
     reduction_output_params,
     rows_owned,
@@ -493,9 +494,23 @@ def owning_body_maps(
             return []
         if not folds_in_owning_maps(state, edge, entries):
             return []
-    if any(small_count(entry.map.range.num_elements(), resolver.facts_at(inner)) for inner, entry in maps):
+    if any(too_short_for_a_team(inner, entry, resolver.facts_at(inner)) for inner, entry in maps):
         return []
     return maps
+
+
+def too_short_for_a_team(state: SDFGState, entry: nodes.MapEntry, facts: symbolic.Facts) -> bool:
+    """Whether the map of ``entry`` has a small count (:func:`small_count`), or a literal one below the work that pays
+    for a region: a symbolic count gets that test at run time (:func:`set_parallel_work_guard`)."""
+    count = entry.map.range.num_elements()
+    if small_count(count, facts):
+        return True
+    work = count * pinned_inner_trips(entry, state.scope_children())
+    return (
+        not symbolic.issymbolic(work)
+        and work < libnode_parallelism.PARALLEL_MIN_WORK_PER_REGION
+        and not nested_loop_work(state, entry, facts)
+    )
 
 
 def filled_bytes(state: SDFGState, entry: nodes.MapEntry, children: dict[Any, list[nodes.Node]]) -> Any:
@@ -667,13 +682,15 @@ def mark_segment_folds_nonatomic(state: SDFGState, entry: nodes.MapEntry) -> Non
     every iteration of ``entry`` owns its part of (:func:`~dace.transformation.dataflow.wcr_conversion.
     outer_maps_vary_index`: HSTU attention's ``out[offsets[b] + i, h, :] +=`` inside a map over ``b``, ``offsets``
     nondecreasing). Every fold of the container must be proven, through maps that each fold alone walks in order
-    (``Sequential``) or that own their elements too; a body may still update it in many places."""
+    (``Sequential``) or that own their elements too; a body may still update it in many places, at one position along
+    ``entry``'s parameters (:func:`one_position`): ``a[j]`` beside ``a[j + 1]`` meet across iterations."""
     params = set(entry.map.params)
     for body in state.scope_children()[entry]:
         if not isinstance(body, nodes.NestedSDFG):
             continue
         folds: dict[str, list] = {}
         proven: dict[str, bool] = {}
+        written: dict[str, list[subsets.Subset]] = {}
         for inner in body.sdfg.all_sdfgs_recursive():
             for inner_state in inner.states():
                 for edge in inner_state.edges():
@@ -684,8 +701,11 @@ def mark_segment_folds_nonatomic(state: SDFGState, entry: nodes.MapEntry) -> Non
                     if isinstance(edge.src, (nodes.MapExit, nodes.NestedSDFG)):
                         continue
                     proven[name] = proven.get(name, True) and fold_owned(inner, inner_state, edge, params)
+                    written.setdefault(name, []).append(edge.data.subset)
         for name, edges in folds.items():
-            if proven.get(name, False):
+            if proven.get(name, False) and (
+                len({str(subset) for subset in written[name]}) == 1 or one_position(written[name], params)
+            ):
                 for edge in edges:
                     edge.data.wcr_nonatomic = True
 

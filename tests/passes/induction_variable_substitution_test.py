@@ -560,12 +560,13 @@ def test_derived_symbol_rewritten_in_nested_loop_not_inlined():
     TSVC s141, where inlining the outer init corrupted the inner-loop counter.
 
     The inner counter itself IS closed: it is stepped only by the loop that owns it, so the body
-    reads ``k + jj`` and the loop materialises ``k + N`` on the way out. That leaves the outer init
-    exactly as it was, which is the property this pins."""
+    reads ``k + jj`` and the loop materialises ``k + N`` on the way out, where ``h`` reads it. That leaves
+    the outer init exactly as it was, which is the property this pins."""
     sdfg = dace.SDFG("nested_rewrite")
     sdfg.add_array("a", [8 * N], dace.float64)
     sdfg.add_symbol("k", dace.int64)
     sdfg.add_symbol("g", dace.float64)
+    sdfg.add_symbol("h", dace.float64)
     init = sdfg.add_state("init", is_start_block=True)
     outer = LoopRegion("outer", initialize_expr="i = 0", condition_expr="i < N", update_expr="i = i + 1", loop_var="i")
     sdfg.add_node(outer)
@@ -576,6 +577,7 @@ def test_derived_symbol_rewritten_in_nested_loop_not_inlined():
     )
     outer.add_node(inner)
     outer.add_edge(o0, inner, dace.InterstateEdge(assignments={"k": "2*i"}))  # looks derived at the outer level
+    outer.add_edge(inner, outer.add_state("o1"), dace.InterstateEdge(assignments={"h": "a[k]"}))
     i0 = inner.add_state("i0", is_start_block=True)
     i1 = inner.add_state("i1")
     i2 = inner.add_state("i2")

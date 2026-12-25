@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """K-dim tile access classifier for the vectorization tile pipeline."""
 
 import ast
@@ -16,7 +17,7 @@ from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import AbstractControlFlowRegion
 from dace.subsets import Range, Subset, as_range
-from dace.symbolic import as_expr, free_symbol_names
+from dace.symbolic import as_basic, as_expr, free_symbol_names
 from dace.transformation.passes.vectorization.utils.subsets import an_side_subset
 
 
@@ -120,7 +121,7 @@ def _memo_sympify(text: str, memo: dict[str, sympy.Expr | None]) -> sympy.Expr |
     return expr
 
 
-def _direct_symbols(expr: sympy.Expr) -> set[str]:
+def _direct_symbols(expr: sympy.Basic | None) -> set[str]:
     """Symbol names appearing outside any gather Subscript in ``expr``."""
     if expr is None:
         return set()
@@ -134,7 +135,8 @@ def _direct_symbols(expr: sympy.Expr) -> set[str]:
         return set()
     result: set[str] = set()
     for arg in args:
-        result |= _direct_symbols(as_expr(arg))
+        # Not every argument is arithmetic: ``x if (n > 1) else 0`` holds a comparison
+        result |= _direct_symbols(as_basic(arg))
     return result
 
 
@@ -496,7 +498,7 @@ def _gather_subscripts(expr: sympy.Expr) -> list[symbolic.Subscript]:
     args = expr.args if isinstance(expr, sympy.Basic) else ()
     if args:
         for arg in args:
-            result.extend(_gather_subscripts(as_expr(arg)))
+            result.extend(_gather_subscripts(as_basic(arg)))
     return result
 
 

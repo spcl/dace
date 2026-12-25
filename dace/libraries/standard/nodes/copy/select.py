@@ -156,14 +156,15 @@ def _refine_cuda_impl_for_subsets(node: "CopyLibraryNode", parent_state: dace.SD
       same-side (no CPU/GPU boundary)                -> ``MappedTasklet`` (per-element loop nest)
       cross CPU/GPU, pooled HIP, common stride-1 axis -> ``MemcpyCUDANDStrided`` (one call per row)
       cross CPU/GPU, same rank, common stride-1 axis -> ``MemcpyCUDANDStrided`` (a loop of pitched 2D/3D calls)
-      cross CPU/GPU, no common stride-1 axis, or
-        rank mismatch                                -> raise
+      cross CPU/GPU, stepped slice of equal shape    -> ``MemcpyCUDANDStrided`` (pitched copies of one element rows)
+      cross CPU/GPU, otherwise                       -> raise
 
     :param node: the :class:`CopyLibraryNode` being expanded.
     :param parent_state: state containing ``node``.
     :returns: the refined impl name, or ``None`` when both subsets are contiguous (keeps
         ``MemcpyCUDA1D``).
-    :raises ValueError: cross-CPU/GPU strided pattern without a common stride-1 axis, or whose sides differ in rank.
+    :raises ValueError: cross-CPU/GPU strided pattern without a common stride-1 axis that is no stepped slice
+        of equal shape.
     """
     _, inp, in_subset, _, out, out_subset = node.validate(parent_state.sdfg, parent_state, allow_cross_storage=True)
 
@@ -207,7 +208,14 @@ def _refine_cuda_impl_for_subsets(node: "CopyLibraryNode", parent_state: dace.SD
     if not crosses_boundary:
         return "MappedTasklet"
 
-    if common_row:
+    # A stepped slice has no contiguous axis on its side: with equal shapes, its elements go as pitched copies.
+    # Two contiguous layouts that order their axes differently stay refused.
+    stepped = (
+        src_rank == dst_rank
+        and not any(symbolic.inequal_symbols(a, b) for a, b in zip(in_shape_collapsed, out_shape_collapsed))
+        and (1 not in in_strides_collapsed or 1 not in out_strides_collapsed)
+    )
+    if common_row or stepped:
         return "MemcpyCUDANDStrided"
 
     raise ValueError(

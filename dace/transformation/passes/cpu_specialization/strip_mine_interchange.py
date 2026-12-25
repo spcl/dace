@@ -98,6 +98,7 @@ not apply: a tile runs its whole carry on one thread. A loop this pass refuses i
 ``HoistParallelRegion``, which keeps the barrier per trip.
 """
 
+import copy
 from collections.abc import Container, Iterable, Iterator
 from functools import lru_cache
 from typing import Any, NamedTuple
@@ -105,18 +106,24 @@ from typing import Any, NamedTuple
 import sympy
 from ordered_set import OrderedSet
 
-from dace import SDFG, data, dtypes, properties, subsets, symbolic
+from dace import SDFG, Memlet, data, dtypes, properties, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.sdfg import memlets_in_ast
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic import as_basic
 from dace.symbolic_facts import is_small_extent
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.analysis.owner_axes import injective_scatter_params, owned_by_iteration
+from dace.transformation.passes.analysis.owner_axes import (
+    injective_scatter_params,
+    one_position,
+    owned_by_iteration,
+    windows_meet,
+)
 from dace.transformation.passes.analysis.scatter_reductions import PRIVATIZABLE_OPS
 from dace.transformation.passes.cpu_specialization.hoist_parallel_region import (
     WORKSHARED,
@@ -1458,7 +1465,7 @@ class StripMineInterchange(HoistParallelRegion):
             # moves these states into a nested SDFG and the node handles would go stale.
             cut_into_tiles(statement, TILE_SYMBOL, size)
             for target in statement.targets:
-                mark_tile_owned_folds(statement, target)
+                mark_tile_owned_folds(statement, target, tile_owned)
             if owned:
                 mark_stores_nonatomic(statement.state.sdfg, owned, [statement.state])
             # The tile loop is the worksharing construct now; everything under it is one thread's.
@@ -1574,24 +1581,58 @@ def injectively_owned_folds(cut: Cut) -> set[str]:
 
 
 def column_owned_folds(cut: Cut) -> set[str]:
-    """The containers of ``cut`` every fold of which names its target's cut parameter: :func:`tile_local` holds all
-    accesses of such a fold to one position of that axis, so each element is one tile's."""
+    """The containers of ``cut`` every fold of which names its target's cut parameter, and no two folds of which, over
+    all the targets, meet across positions of that parameter (:func:`~dace.transformation.passes.analysis.owner_axes.
+    writes_meet`, ``a[j]`` beside ``a[j + 1]``): :func:`tile_local` holds all accesses of such a fold to one position
+    of that axis, so each element is one tile's."""
     owned: set[str] = set()
     shared: set[str] = set()
+    # One name for the cut parameters of all the targets, to compare their writes
+    position = symbolic.symbol("__tile_position")
+    written: dict[str, list[tuple[subsets.Subset, subsets.Subset]]] = {}  # (of one iteration, of the whole map)
     for statement in cut.statements:
         for target in statement.targets:
             state = target_state(statement, target)
+            outer = {}
+            if target.nested is not None:
+                outer = {e.src_conn: e.data for e in statement.state.out_edges(target.nested)}
             for edge in state.scope_subgraph(target.owner).edges():
                 if edge.data.wcr is None or isinstance(edge.src, (nodes.MapEntry, nodes.MapExit)):
                     continue
                 name = state.memlet_path(edge)[-1].dst.data
                 if target.nested is not None:
-                    outer = [e.data.data for e in statement.state.out_edges(target.nested) if e.src_conn == name]
-                    if not outer:
+                    if name not in outer:
                         continue
-                    name = outer[0]
+                    name = outer[name].data
                 subset = edge.data.get_dst_subset(edge, state)
                 (owned if owned_by_iteration(subset, [target.param]) else shared).add(name)
+            # The edges into the map's exit carry what the maps inside it sweep
+            for edge in state.in_edges(state.exit_node(target.owner)):
+                if edge.data.wcr is None:
+                    continue
+                name = state.memlet_path(edge)[-1].dst.data
+                if target.nested is not None and name not in outer:
+                    continue
+                subset = copy.deepcopy(edge.data.get_dst_subset(edge, state))
+                if subset is None:
+                    shared.add(outer[name].data if target.nested is not None else name)
+                    continue
+                window = propagate_memlet(state, Memlet(data=name, subset=subset), target.owner, False).subset
+                subset.replace({symbolic.symbol(target.param): position})
+                if target.nested is not None:
+                    # Inner indices count from the start of the memlet around the nested SDFG
+                    around = outer[name]
+                    name = around.data
+                    if len(subset) != len(around.subset):
+                        shared.add(name)
+                        continue
+                    subset.offset(around.subset, negative=False)
+                    window.offset(around.subset, negative=False)
+                written.setdefault(name, []).append((subset, window))
+    facts = SymbolResolver().facts_at(cut.statements[0].state, cut.statements[0].entry)
+    for name, writes in written.items():
+        if not one_position([w for w, _ in writes], {str(position)}) and windows_meet([w for _, w in writes], facts):
+            shared.add(name)
     return owned - shared
 
 
@@ -1611,16 +1652,22 @@ def mark_stores_nonatomic(sdfg: SDFG, names: set[str], states: list[SDFGState]) 
                     mark_stores_nonatomic(node.sdfg, inner, list(node.sdfg.states()))
 
 
-def mark_tile_owned_folds(statement: Statement, target: Target) -> None:
-    """Mark non-atomic each fold in ``target``'s map into an element its cut parameter names: :func:`tile_local`
-    proved every such element is one tile's (a fold is read and written at one index), and one thread runs the tile
+def mark_tile_owned_folds(statement: Statement, target: Target, owned: set[str]) -> None:
+    """Mark non-atomic each fold in ``target``'s map into one of ``owned`` through an element its cut parameter names:
+    every such element is one tile's (:func:`column_owned_folds`), and one thread runs the tile
     (ICON graupel's species sum ``rescaled[j] += ...`` inside the species loop, one stripe of ``j`` per tile)."""
     states = [statement.state] if target.nested is None else list(target.nested.sdfg.states())
+    if target.nested is not None:
+        owned = {e.src_conn for e in statement.state.out_edges(target.nested) if e.data.data in owned}
     for state in states:
         if target.owner not in state.nodes():
             continue
         for edge in state.scope_subgraph(target.owner).edges():
-            if edge.data.wcr is not None and owned_by_iteration(edge.data.get_dst_subset(edge, state), [target.param]):
+            if (
+                edge.data.wcr is not None
+                and state.memlet_path(edge)[-1].dst.data in owned
+                and owned_by_iteration(edge.data.get_dst_subset(edge, state), [target.param])
+            ):
                 edge.data.wcr_nonatomic = True
                 # A fold written from a nested SDFG inside the map is the same element: its inner stores too
                 if isinstance(edge.src, nodes.NestedSDFG) and edge.src_conn is not None:

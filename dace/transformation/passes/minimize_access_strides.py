@@ -161,12 +161,26 @@ def score_indexed_strides(edges, sdfg, var_names) -> dict[str, tuple[object, obj
     return score_accesses(access_begins(edges, sdfg), var_names)
 
 
+def smallest_stride(strides: list[sympy.Expr]) -> object:
+    """The ``Min`` of ``strides``, or ``NO_HOME_SCORE`` without any. Only the numbers are compared: SymPy compares every
+    pair of arguments to evaluate a symbolic ``Min``, and :func:`score_to_float` takes a score that depends on a symbol
+    for unknown."""
+    numbers = [stride for stride in strides if stride.is_number]
+    others = [stride for stride in strides if not stride.is_number]
+    if numbers:
+        others.append(min(numbers))
+    if not others:
+        return NO_HOME_SCORE
+    return others[0] if len(others) == 1 else sympy.Min(*others, evaluate=False)
+
+
 def score_accesses(accesses, var_names) -> dict[str, tuple[object, object, object]]:
     """:func:`score_indexed_strides` over ``(descriptor, memlet, begins)`` accesses (:func:`access_begins`). A test that
     compares two variables on ONE access scores the accesses one at a time: an edge into a nested SDFG stands for every
     access of its body."""
     var_set = set(var_names)
-    min_stride: dict[str, object] = dict.fromkeys(var_set, NO_HOME_SCORE)
+    min_candidates: dict[str, list[object]] = {v: [] for v in var_set}
+    min_seen: dict[str, set[object]] = {v: set() for v in var_set}
     total_stride: dict[str, object] = dict.fromkeys(var_set, sympy.S.Zero)
     offset_sum: dict[str, object] = dict.fromkeys(var_set, sympy.S.Zero)
     for desc, memlet, begins in accesses:
@@ -178,7 +192,8 @@ def score_accesses(accesses, var_names) -> dict[str, tuple[object, object, objec
             symbols_by_name = {str(s): s for s in index_expr.free_symbols if str(s) in var_set}
             if not symbols_by_name:
                 continue
-            stride_val = sympy.Abs(pystr_to_symbolic(str(stride)))
+            stride_expr = as_expr(pystr_to_symbolic(stride) if isinstance(stride, str) else stride)
+            stride_val = stride_expr if symbolic.fast_nonnegative(stride_expr) else sympy.Abs(stride_expr)
             for vname, vsym in symbols_by_name.items():
                 coeff = as_expr(index_expr).coeff(as_expr(vsym), 1)
                 if coeff == 0:
@@ -188,13 +203,10 @@ def score_accesses(accesses, var_names) -> dict[str, tuple[object, object, objec
                 offset_sum[vname] = offset_sum[vname] + sympy.Abs(constant)
                 if sympy.Abs(coeff) == 1:
                     total_stride[vname] = total_stride[vname] + stride_val
-                    prev = min_stride[vname]
-                    if prev is NO_HOME_SCORE:
-                        min_stride[vname] = stride_val
-                    # A stride the minimum already holds leaves it as it is; rebuilding the ``Min`` re-compares
-                    # every argument, and a nest's accesses repeat the same few strides.
-                    elif stride_val != prev and not (isinstance(prev, sympy.Min) and stride_val in prev.args):
-                        min_stride[vname] = sympy.Min(prev, stride_val)
+                    if stride_val not in min_seen[vname]:
+                        min_seen[vname].add(stride_val)
+                        min_candidates[vname].append(stride_val)
+    min_stride = {name: smallest_stride(strides) for name, strides in min_candidates.items()}
     return {v: (min_stride[v], total_stride[v], offset_sum[v]) for v in var_set}
 
 
@@ -240,6 +252,42 @@ class UndecidableStride(Exception):
     """Two stride scores whose relative magnitude does not follow from the shape contract."""
 
 
+def cancel_common_positive_factors(left: sympy.Expr, right: sympy.Expr) -> tuple[sympy.Expr, sympy.Expr]:
+    """Cancel multiplicative factors shared by ``left`` and ``right`` when every cancelled factor is provably positive
+    under positive array extents (e.g. ``C * D * H * W`` vs ``D * H * W`` -> ``C`` vs ``1``)."""
+    if not (isinstance(left, sympy.Mul) or isinstance(right, sympy.Mul)):
+        return left, right
+    l_factors = list(sympy.Mul.make_args(left))
+    r_factors = list(sympy.Mul.make_args(right))
+    if len(l_factors) <= 1 and len(r_factors) <= 1:
+        return left, right
+    r_remaining = list(r_factors)
+    l_kept: list[sympy.Expr] = []
+    cancelled = False
+    for factor in l_factors:
+        if factor in r_remaining and (
+            isinstance(factor, sympy.Symbol)
+            or (factor.is_Number and factor.is_positive)
+            or isinstance(factor, sympy.Abs)
+            or symbolic.fast_positive(factor)
+        ):
+            r_remaining.remove(factor)
+            cancelled = True
+        else:
+            l_kept.append(factor)
+    if not cancelled:
+        return left, right
+    return sympy.Mul(*l_kept) if l_kept else sympy.S.One, sympy.Mul(*r_remaining) if r_remaining else sympy.S.One
+
+
+def product_at_least_one(expr: sympy.Expr, extents) -> bool:
+    """Whether a product ``expr`` is provably >= 1 under ``extents`` because each factor is provably >= 1."""
+    factors = sympy.Mul.make_args(expr)
+    if len(factors) < 2:
+        return False
+    return all(symbolic.provably_le(sympy.S.One, factor, extents) for factor in factors)
+
+
 def stride_difference_sign(a, b) -> int:
     """``-1``/``0``/``1`` as ``a`` is less than / equal to / greater than ``b``.
 
@@ -253,15 +301,31 @@ def stride_difference_sign(a, b) -> int:
     :class:`UndecidableStride`, which leaves the nest untouched -- the behaviour this pass had for
     every symbolic shape before.
     """
-    left, right = as_expr(pystr_to_symbolic(str(a))), as_expr(pystr_to_symbolic(str(b)))
-    diff = symbolic.simplify(left - right)
-    if diff == 0:
+    left = as_expr(pystr_to_symbolic(a) if isinstance(a, str) else a)
+    right = as_expr(pystr_to_symbolic(b) if isinstance(b, str) else b)
+    if left == right:
         return 0
-    if as_basic(diff).is_number:
-        return -1 if diff < 0 else 1
-    extents = contract_facts.contract_facts(
-        as_basic(diff), positive=frozenset(sym.name for sym in as_basic(diff).free_symbols)
-    )
+    if left.is_number and right.is_number:
+        return -1 if left < right else 1
+    left, right = cancel_common_positive_factors(left, right)
+    if left == right:
+        return 0
+    if left.is_number and right.is_number:
+        return -1 if left < right else 1
+    if not (left.atoms(sympy.Function) or right.atoms(sympy.Function)):
+        diff = symbolic.simplify(left - right)
+        if diff == 0:
+            return 0
+        if as_basic(diff).is_number:
+            return -1 if diff < 0 else 1
+    symbols = frozenset(sym.name for sym in (left.free_symbols | right.free_symbols))
+    extents = contract_facts.contract_facts(as_basic(left - right), positive=symbols)
+    # A multi-factor symbolic stride compared against 1 (e.g. ``C * D_out * H_out * W_out`` vs ``1``) is >= 1 whenever
+    # every factor is >= 1, without expanding the product into a multivariate polynomial.
+    if left == sympy.S.One and product_at_least_one(right, extents):
+        return 0 if symbolic.provably_le(right, sympy.S.One, extents) else -1
+    if right == sympy.S.One and product_at_least_one(left, extents):
+        return 0 if symbolic.provably_le(left, sympy.S.One, extents) else 1
     # Non-STRICT: ``1`` vs ``LEN_2D`` orders, though the two coincide at ``LEN_2D == 1``. Both orders proven make the
     # scores equal (``1`` vs ``Min(1, M)``): a tie, which keeps the stable sort's current order, where answering
     # ``-1`` both ways let the sort's comparison order decide. A score is the ``Min`` of a parameter's home strides,

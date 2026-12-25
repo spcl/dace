@@ -13,6 +13,7 @@ from dace import data as dt
 from dace import dtypes, subsets, symbolic
 from dace import memlet as mm
 from dace import sdfg as sd
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.properties import CodeBlock
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
@@ -805,8 +806,23 @@ class MapFission(transformation.SingleStateTransformation):
             return True
         return not (len(working[0]) == 1 and all(isinstance(n, nodes.NestedSDFG) for n in working[0][0]))
 
+    @staticmethod
+    def scope_reductions(graph: sd.SDFGState, map_entry: nodes.MapEntry) -> list[tuple[Reduce, sd.SDFGState, int]]:
+        """Each reduction with explicit axes in the scope of ``map_entry``, nested SDFGs included, with its state and
+        the number of dimensions it reads."""
+        found = []
+        for node in graph.scope_subgraph(map_entry).nodes():
+            inside = node.sdfg.all_nodes_recursive() if isinstance(node, nodes.NestedSDFG) else [(node, graph)]
+            found.extend(
+                (inner, state, len(state.in_edges(inner)[0].data.subset))
+                for inner, state in inside
+                if isinstance(inner, Reduce) and inner.axes is not None
+            )
+        return found
+
     def apply(self, graph: sd.SDFGState, sdfg: sd.SDFG):
         map_entry = self.map_entry
+        reductions = MapFission.scope_reductions(graph, map_entry)
         map_exit = graph.exit_node(map_entry)
         nsdfg_node: nodes.NestedSDFG | None = None
 
@@ -1398,6 +1414,12 @@ class MapFission(transformation.SingleStateTransformation):
                 ):
                     MapFission.widen_integrated_connectors(node, state, widened, squeezed_idx, ptypes)
                     node.integrate_into_parent()
+
+        # A container fission widens gets the map dimensions in front, and the axes a reduction folds count them
+        for node, state, rank in reductions:
+            added = len(state.in_edges(node)[0].data.subset) - rank
+            if added:
+                node.axes = [axis + added for axis in node.axes]
 
         # NOTE: It is better to manually call memlet propagation here to ensure that all subsets are properly updated.
         # This can solve issues when, e.g., applying MapFission through `SDFG.apply_transformations_repeated`.

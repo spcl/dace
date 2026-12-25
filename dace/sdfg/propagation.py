@@ -65,7 +65,7 @@ class SeparableMemlet(MemletPattern):
         data_dims = len(expressions[0])
         self.patterns_per_dim = [None] * data_dims
 
-        exact_range = subsets.Range([tuple(exact_part(bound) for bound in dim) for dim in node_range])
+        node_range = exact_range(node_range)
 
         for dim in range(data_dims):
             dexprs = []
@@ -78,7 +78,7 @@ class SeparableMemlet(MemletPattern):
 
             for pattern_class in SeparableMemletPattern.extensions().keys():
                 smpattern = pattern_class()
-                if smpattern.can_be_applied(dexprs, variable_context, exact_range, orig_edges, dim, data_dims, facts):
+                if smpattern.can_be_applied(dexprs, variable_context, node_range, orig_edges, dim, data_dims, facts):
                     self.patterns_per_dim[dim] = smpattern
                     break
 
@@ -87,7 +87,7 @@ class SeparableMemlet(MemletPattern):
     def propagate(self, array, expressions, node_range, facts: symbolic.Facts):
         result = [(None, None, None)] * len(self.patterns_per_dim)
 
-        exact_range = subsets.Range([tuple(exact_part(bound) for bound in dim) for dim in node_range])
+        node_range = exact_range(node_range)
 
         for i, smpattern in enumerate(self.patterns_per_dim):
             dexprs = []
@@ -98,7 +98,7 @@ class SeparableMemlet(MemletPattern):
                 else:
                     dexprs.append(exact_part(expr_i))
 
-            result[i] = smpattern.propagate(array, dexprs, exact_range, facts)
+            result[i] = smpattern.propagate(array, dexprs, node_range, facts)
 
         # TODO(later): Not necessarily Range (general integer sets)
         return subsets.Range(result)
@@ -2169,13 +2169,13 @@ def propagate_subset(
     # Propagate volume:
     # Number of accesses in the propagated memlet is the sum of the internal
     # number of accesses times the size of the map range set (unbounded dynamic)
+    # ``Range.size`` counts the over-approximation of a ``SymExpr`` bound, a full tile: the exact count of a clipped tile
+    # names the tile's parameter, which nothing outside of its map can read. The memlet is not dynamic for that: a pass
+    # takes a dynamic one for an access that may not happen.
     new_memlet.volume = simplify(
         sum(m.volume for m in memlets) * functools.reduce(lambda a, b: a * b, rng.size(), 1), facts
     )
     if any(m.dynamic for m in memlets):
-        new_memlet.dynamic = True
-    # ``Range.size`` counts the over-approximation of a ``SymExpr`` bound: the volume is an upper bound
-    if isinstance(rng, subsets.Range) and any(is_approximate(bound) for dim in rng.ranges for bound in dim):
         new_memlet.dynamic = True
     if symbolic.issymbolic(new_memlet.volume) and any(
         str(s) not in defined_variables for s in new_memlet.volume.free_symbols
@@ -2204,9 +2204,10 @@ def exact_part(expr: symbolic.SymbolicType | symbolic.SymExpr) -> symbolic.Symbo
     return expr.expr if isinstance(expr, symbolic.SymExpr) else expr
 
 
-def is_approximate(expr: symbolic.SymbolicType | symbolic.SymExpr) -> bool:
-    """Whether ``expr`` is a ``SymExpr`` whose over-approximation differs from its exact part."""
-    return isinstance(expr, symbolic.SymExpr) and expr.expr != expr.approx
+def exact_range(rng: subsets.Range) -> subsets.Range:
+    """``rng`` with every bound its exact part."""
+    dims = zip(rng.ranges, rng.tile_sizes)
+    return subsets.Range([(*(exact_part(bound) for bound in dim), exact_part(tile)) for dim, tile in dims])
 
 
 def clipped_tile_end(
