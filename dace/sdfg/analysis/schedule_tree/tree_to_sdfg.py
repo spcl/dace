@@ -7,13 +7,13 @@ from enum import Enum, auto
 from types import TracebackType
 from typing import Final
 
-from dace import data, subsets, symbolic, utils
+from dace import data, dtypes, subsets, symbolic, utils
 from dace.memlet import Memlet
 from dace.sdfg import memlet_utils as mmu
 from dace.sdfg import nodes, propagation
 from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.sdfg import SDFG, ControlFlowRegion, InterstateEdge
+from dace.sdfg.sdfg import SDFG, ControlFlowRegion, InterstateEdge, memlets_in_ast
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -97,6 +97,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         start_state: SDFGState | None = None,
         boundary_behavior: StateBoundaryBehavior = StateBoundaryBehavior.STATE_TRANSITION,
         max_nested_sdfg: int = 1000,
+        internalizable_transients: dict[int, set[str]] | None = None,
     ) -> None:
         self._boundary_behavior = boundary_behavior
         """How state boundaries that do not require a state transition are converted."""
@@ -145,6 +146,14 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         ] = []
 
         self._max_nested_sdfg = max_nested_sdfg
+
+        self._internalizable_transients: dict[int, set[str]] = internalizable_transients or {}
+        """Mapping of id(scope) -> names of transient containers that are only accessed within that scope and can thus
+        stay internal transients of the nested SDFG built from it, instead of being promoted to connectors."""
+
+        self._internal_transients: dict[int, set[str]] = {}
+        """Mapping of id(nested SDFG) -> names of containers internalized as transients, populated in
+        ``_insert_nested_sdfg``."""
 
     def _parent_sdfg_with_array(self, name: str, sdfg: SDFG) -> SDFG:
         """Find the closest parent SDFG containing an array with the given name."""
@@ -337,6 +346,8 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                 # In case we are inside a nested SDFG, make sure memlet data can be
                 # resolved by explicitly adding inputs.
                 for memlet in input_memlets:
+                    if memlet.data in self._internal_transients.get(id(sdfg), ()):
+                        continue
                     # Copy data descriptor from parent SDFG and add input connector
                     if memlet.data not in sdfg.arrays:
                         parent_sdfg = self._parent_sdfg_with_array(memlet.data, sdfg)
@@ -392,7 +403,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         memlets = loop_region.get_meta_read_memlets(self._ctx.root.containers, include_scalars=True)
         self._ensure_data_descriptors(memlets, sdfg)
 
-        cf_region.add_node(loop_region, ensure_unique_name=True)
+        cf_region.add_node(loop_region, ensure_unique_name=True, reset_cfg_list=False)
         prefix = self._loop_state_name_prefix(node)
         loop_state = loop_region.add_state(f"{prefix}_loop_state_{id(node)}", is_start_block=True)
 
@@ -422,6 +433,8 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         scope_node, to_connect = self._dataflow_stack[-1] if self._dataflow_stack else (None, None)
         if isinstance(scope_node, SDFG):
             for memlet in memlets:
+                if memlet.data in self._internal_transients.get(id(sdfg), ()):
+                    continue
                 # Copy data descriptor from parent SDFG and add input connector
                 if memlet.data not in sdfg.arrays:
                     parent_sdfg = self._parent_sdfg_with_array(memlet.data, sdfg)
@@ -444,7 +457,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         cf_region = before_state.parent_graph
 
         conditional_block = ConditionalBlock(f"if_scope_{id(node)}")
-        cf_region.add_node(conditional_block)
+        cf_region.add_node(conditional_block, reset_cfg_list=False)
         _insert_and_split_assignments(
             before_state,
             conditional_block,
@@ -452,7 +465,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         )
 
         if_body = ControlFlowRegion("if_body", sdfg=sdfg)
-        conditional_block.add_branch(node.condition, if_body)
+        conditional_block.add_branch(node.condition, if_body, reset_cfg_list=False)
 
         memlets = conditional_block.get_meta_read_memlets(self._ctx.root.containers, include_scalars=True)
         self._ensure_data_descriptors(memlets, sdfg)
@@ -526,7 +539,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         :param block: The exit block to add.
         """
         cf_region = self._current_state.parent_graph
-        cf_region.add_node(block, ensure_unique_name=True)
+        cf_region.add_node(block, ensure_unique_name=True, reset_cfg_list=False)
         _insert_and_split_assignments(self._current_state, block, assignments=self._pending_interstate_assignments())
         self._current_state = _insert_and_split_assignments(block, label=f"after_{block.label}")
 
@@ -542,7 +555,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         merge_state = self._pop_state("merge_state")
 
         elif_body = ControlFlowRegion("elif_body", sdfg=sdfg)
-        conditional_block.add_branch(node.condition, elif_body)
+        conditional_block.add_branch(node.condition, elif_body, reset_cfg_list=False)
 
         memlets = conditional_block.get_meta_read_memlets(self._ctx.root.containers, include_scalars=True)
         self._ensure_data_descriptors(memlets, sdfg)
@@ -560,7 +573,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         conditional_block: ConditionalBlock = self._pop_state("if_scope")
 
         else_body = ControlFlowRegion("else_body", sdfg=sdfg)
-        conditional_block.add_branch(None, else_body)
+        conditional_block.add_branch(None, else_body, reset_cfg_list=False)
 
         else_state = else_body.add_state("else_state", is_start_block=True)
         self._current_state = else_state
@@ -596,6 +609,22 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         # prepare inner SDFG
         inner_sdfg = SDFG("nested_sdfg", parent=self._current_state)
         start_state = inner_sdfg.add_state("nested_root", is_start_block=True)
+
+        # Transient containers that are only accessed within this scope keep their original boundary: they become
+        # internal transients of the nested SDFG rather than connectors to a container of the parent SDFG. This
+        # preserves their allocation lifetime (e.g., per-call allocation of a nested SDFG inside a map) across the
+        # roundtrip.
+        internal = self._internalizable_transients.get(id(node))
+        if internal:
+            registered = set()
+            for name in internal:
+                if name not in inner_sdfg.arrays and name in self._ctx.root.containers:
+                    desc = copy.deepcopy(self._ctx.root.containers[name])
+                    desc.transient = True
+                    inner_sdfg.add_datadesc(name, desc)
+                    registered.add(name)
+            if registered:
+                self._internal_transients[id(inner_sdfg)] = registered
 
         # update stacks and current state
         old_state_label = self._current_state.label
@@ -898,20 +927,23 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                 )
             else:
                 if isinstance(outer_map_entry, SDFG):
-                    # Copy data descriptor from parent SDFG and add input connector
-                    if memlet_data not in sdfg.arrays:
-                        parent_sdfg = self._parent_sdfg_with_array(memlet_data, sdfg)
+                    if memlet_data in self._internal_transients.get(id(sdfg), ()):
+                        pass
+                    else:
+                        # Copy data descriptor from parent SDFG and add input connector
+                        if memlet_data not in sdfg.arrays:
+                            parent_sdfg = self._parent_sdfg_with_array(memlet_data, sdfg)
 
-                        sdfg.add_datadesc(memlet_data, parent_sdfg.arrays[memlet_data].clone())
-                        # Transients passed into a nested SDFG become non-transient inside that nested SDFG
-                        if parent_sdfg.arrays[memlet_data].transient:
-                            sdfg.arrays[memlet_data].transient = False
+                            sdfg.add_datadesc(memlet_data, parent_sdfg.arrays[memlet_data].clone())
+                            # Transients passed into a nested SDFG become non-transient inside that nested SDFG
+                            if parent_sdfg.arrays[memlet_data].transient:
+                                sdfg.arrays[memlet_data].transient = False
 
-                        outer_to_connect["inputs"].add(memlet_data)
+                            outer_to_connect["inputs"].add(memlet_data)
 
-                    # Add in_connector in case of read after write of "outside data"
-                    if memlet_data in self._known_data_outside_nestedSDFG:
-                        outer_to_connect["inputs"].add(memlet_data)
+                        # Add in_connector in case of read after write of "outside data"
+                        if memlet_data in self._known_data_outside_nestedSDFG:
+                            outer_to_connect["inputs"].add(memlet_data)
                 else:
                     assert outer_map_entry is None
 
@@ -972,17 +1004,20 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                     )
 
             if isinstance(outer_map_entry, SDFG):
-                if name not in sdfg.arrays:
-                    parent_sdfg = self._parent_sdfg_with_array(name, sdfg)
+                if name in self._internal_transients.get(id(sdfg), ()):
+                    pass
+                else:
+                    if name not in sdfg.arrays:
+                        parent_sdfg = self._parent_sdfg_with_array(name, sdfg)
 
-                    sdfg.add_datadesc(name, parent_sdfg.arrays[name].clone())
-                    # Transients passed into a nested SDFG become non-transient inside that nested SDFG
-                    if parent_sdfg.arrays[name].transient:
-                        sdfg.arrays[name].transient = False
+                        sdfg.add_datadesc(name, parent_sdfg.arrays[name].clone())
+                        # Transients passed into a nested SDFG become non-transient inside that nested SDFG
+                        if parent_sdfg.arrays[name].transient:
+                            sdfg.arrays[name].transient = False
 
-                # Add out connector in any case because we don't know who (if anyone)
-                # is gonna read from it down the line.
-                outer_to_connect["outputs"].add(name)
+                    # Add out connector in any case because we don't know who (if anyone)
+                    # is gonna read from it down the line.
+                    outer_to_connect["outputs"].add(name)
 
             # connect "outside the map"
             # only re-use cached write-only nodes, e.g. don't create a cycle for
@@ -1062,21 +1097,25 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             return scope_node, connector_name
 
         if isinstance(scope_node, SDFG):
-            # Copy data descriptor from parent SDFG and add input connector
-            if name not in sdfg.arrays:
-                parent_sdfg = self._parent_sdfg_with_array(name, sdfg)
+            if name in self._internal_transients.get(id(sdfg), ()):
+                # to the parent SDFG is needed
+                pass
+            else:
+                # Copy data descriptor from parent SDFG and add input connector
+                if name not in sdfg.arrays:
+                    parent_sdfg = self._parent_sdfg_with_array(name, sdfg)
 
-                sdfg.add_datadesc(name, parent_sdfg.arrays[name].clone())
+                    sdfg.add_datadesc(name, parent_sdfg.arrays[name].clone())
 
-                # Transients passed into a nested SDFG become non-transient inside that nested SDFG
-                if parent_sdfg.arrays[name].transient:
-                    sdfg.arrays[name].transient = False
+                    # Transients passed into a nested SDFG become non-transient inside that nested SDFG
+                    if parent_sdfg.arrays[name].transient:
+                        sdfg.arrays[name].transient = False
 
-                to_connect["inputs"].add(name)
+                    to_connect["inputs"].add(name)
 
-            # Add in_connector in case of read after (partial) write of "outside data"
-            if name in self._known_data_outside_nestedSDFG:
-                to_connect["inputs"].add(name)
+                # Add in_connector in case of read after (partial) write of "outside data"
+                if name in self._known_data_outside_nestedSDFG:
+                    to_connect["inputs"].add(name)
         else:
             assert scope_node is None
 
@@ -1133,18 +1172,21 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             return
 
         if isinstance(scope_node, SDFG):
-            if name not in sdfg.arrays:
-                parent_sdfg: SDFG = self._parent_sdfg_with_array(name, sdfg)
+            if name in self._internal_transients.get(id(sdfg), ()):
+                pass
+            else:
+                if name not in sdfg.arrays:
+                    parent_sdfg: SDFG = self._parent_sdfg_with_array(name, sdfg)
 
-                sdfg.add_datadesc(name, parent_sdfg.arrays[name].clone())
+                    sdfg.add_datadesc(name, parent_sdfg.arrays[name].clone())
 
-                # Transients passed into a nested SDFG become non-transient inside that nested SDFG
-                if parent_sdfg.arrays[name].transient:
-                    sdfg.arrays[name].transient = False
+                    # Transients passed into a nested SDFG become non-transient inside that nested SDFG
+                    if parent_sdfg.arrays[name].transient:
+                        sdfg.arrays[name].transient = False
 
-            # Add out connector in any case because we don't know who (if anyone)
-            # is gonna read from it down the line.
-            to_connect["outputs"].add(name)
+                # Add out connector in any case because we don't know who (if anyone)
+                # is gonna read from it down the line.
+                to_connect["outputs"].add(name)
         else:
             assert scope_node is None
 
@@ -1367,6 +1409,97 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         return assignments
 
 
+def _find_internalizable_transients(stree: tn.ScheduleTreeRoot) -> dict[int, set[str]]:
+    """
+    Finds transient containers (scalars and arrays) that are only accessed within a single scope that is converted
+    into a nested SDFG, and nowhere else in the tree. Such containers keep their original boundary as internal
+    transients of that nested SDFG, instead of being promoted to a container of the parent SDFG and connected back
+    as connectors.
+
+    Promotion changes the allocation lifetime: an internal transient of a nested SDFG is allocated per call of that
+    SDFG, whereas a promoted container is allocated once in the parent and shared between all calls. Containers that
+    are read before being written within a call then observe stale values written by other calls instead of fresh
+    storage, which changes numerical results; under parallel schedules, the shared container can additionally race.
+
+    The analysis is conservative: a container is only internalized if every detected access to it lies within one
+    such scope, and only if its allocation lifetime is ``Scope``.
+
+    :param stree: The schedule tree, after forward-goto lowering and state boundary insertion.
+    :return: A mapping of id(scope) -> names of the containers internalizable into the nested SDFG built from that
+             scope.
+    """
+    # Scopes whose children are converted into a nested SDFG, mirroring the wrap decisions in
+    # ``_visit_dataflow_scope`` and ``visit__NestedSDFGScope``
+    nested_scopes: set[int] = set()
+    for node in stree.preorder_traversal():
+        if isinstance(node, _NestedSDFGScope):
+            nested_scopes.add(id(node))
+        elif isinstance(node, (tn.MapScope, tn.ConsumeScope)):
+            type_of_children = [type(child) for child in node.children]
+            last_child_is_MapScope = bool(type_of_children) and type_of_children[-1] == tn.MapScope
+            all_others_are_Boundaries = type_of_children.count(tn.StateBoundaryNode) == len(type_of_children) - 1
+            if not (last_child_is_MapScope and all_others_are_Boundaries) and any(
+                isinstance(child, tn.StateBoundaryNode) for child in node.children
+            ):
+                nested_scopes.add(id(node))
+
+    # Attribute every container access to the innermost enclosing nested scope; accesses outside any nested scope
+    # are collected separately
+    accesses: dict[str, set[int]] = defaultdict(set)
+    outside: set[str] = set()
+
+    def attribute(name: str | None, enclosing: int | None) -> None:
+        if name is None:
+            return
+        if enclosing is None:
+            outside.add(name)
+        else:
+            accesses[name].add(enclosing)
+
+    def own_memlets(node: tn.ScheduleTreeNode) -> list[Memlet]:
+        """Returns the memlets of the node itself, excluding those of its descendants."""
+        if isinstance(node, tn.ScheduleTreeScope):
+            # Control flow scopes read containers in their conditions. Other scopes have no own memlets, e.g.,
+            # dynamic map ranges are represented by DynScopeCopyNode siblings of the scope.
+            if isinstance(node, (tn.IfScope, tn.ElifScope)):
+                return list(memlets_in_ast(node.condition.code[0], stree.containers, include_scalars=True))
+            if isinstance(node, tn.LoopScope):
+                return list(node.loop.get_meta_read_memlets(stree.containers, include_scalars=True))
+            return []
+        try:
+            return list(node.input_memlets(root=stree)) + list(node.output_memlets(root=stree))
+        except NotImplementedError:
+            return []
+
+    def visit(node: tn.ScheduleTreeNode, enclosing: int | None) -> None:
+        if id(node) in nested_scopes:
+            enclosing = id(node)
+        for memlet in own_memlets(node):
+            attribute(memlet.data, enclosing)
+        if isinstance(node, tn.ScheduleTreeScope):
+            for child in node.children:
+                visit(child, enclosing)
+
+    visit(stree, None)
+
+    result: dict[int, set[str]] = {}
+    for name, scopes in accesses.items():
+        if name in outside or len(scopes) != 1:
+            continue
+        desc = stree.containers.get(name)
+        if desc is None or not desc.transient:
+            continue
+        # Only plain arrays and scalars are internalized; views, streams, and references keep their own handling
+        if isinstance(desc, data.View) or not isinstance(desc, (data.Array, data.Scalar)):
+            continue
+        # Only scope-lifetime containers keep their allocation span when internalized; broader lifetimes rely on
+        # being allocated once in the parent and possibly carrying values between calls of the scope
+        if desc.lifetime != dtypes.AllocationLifetime.Scope:
+            continue
+        result.setdefault(next(iter(scopes)), set()).add(name)
+    return result
+
+
 def from_schedule_tree(
     stree: tn.ScheduleTreeRoot,
     state_boundary_behavior: StateBoundaryBehavior = StateBoundaryBehavior.STATE_TRANSITION,
@@ -1405,13 +1538,24 @@ def from_schedule_tree(
     # Restructure or nest the targets of forward gotos, such that they can be lowered to return blocks
     _lower_forward_gotos(stree)
 
+    zeroed = set(stree.zero_initialized)
+
     # Insert artificial state boundaries after WAW, before label, etc.
     stree = _insert_state_boundaries_to_tree(stree, state_boundary_behavior)
 
+    # Find transient containers that keep their original boundary as internal transients of the nested SDFGs built
+    # from single scopes, instead of being promoted to connectors
+    internalizable_transients = _find_internalizable_transients(stree)
+
     # Traverse tree and incrementally build SDFG, finally propagate memlets
-    converter = _StreeToSDFG(boundary_behavior=state_boundary_behavior, max_nested_sdfg=max_nested_sdfgs)
+    converter = _StreeToSDFG(
+        boundary_behavior=state_boundary_behavior,
+        max_nested_sdfg=max_nested_sdfgs,
+        internalizable_transients=internalizable_transients,
+    )
     converter.visit(stree, sdfg=result)
     converter.connect_barriers()
+    result.reset_cfg_list()  # Regions are added without updating the list each time (quadratic in their number)
 
     # Memlet directions (src/dst subsets) are determined when edges are added. Scope pass-through edges are
     # connected later than the edges inside the scope, so re-initialize them before propagation.
@@ -1420,6 +1564,28 @@ def from_schedule_tree(
             for edge in state.edges():
                 edge.data.try_initialize(nested_sdfg, state, edge)
     propagation.propagate_memlets_sdfg(result)
+
+    # Zero-initialized containers: code generation zeroes an array where it allocates it, at one of its access nodes
+    if zeroed:
+        for node, _ in result.all_nodes_recursive():
+            if isinstance(node, nodes.AccessNode) and node.data in zeroed:
+                node.setzero = True
+
+    # Remove top-level descriptors of internalized containers that are no longer referenced at the top level
+    if converter._internal_transients:
+        internalized = set()
+        for names in converter._internal_transients.values():
+            internalized.update(names)
+        for name in internalized:
+            if name not in result.arrays or name in result.arg_names:
+                continue
+            used = any(
+                isinstance(node, nodes.AccessNode) and node.data == name
+                for state in result.states()
+                for node in state.nodes()
+            ) or any(edge.data.data == name for state in result.states() for edge in state.edges())
+            if not used:
+                del result.arrays[name]
 
     return result
 

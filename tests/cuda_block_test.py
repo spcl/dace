@@ -166,8 +166,8 @@ def test_custom_block_size_twomaps():
 def test_block_thread_specialization():
 
     @dace.program
-    def tester(A: dace.float64[200]):
-        for i in dace.map[0:200:32]:
+    def tester(A: dace.float64[224]):
+        for i in dace.map[0:224:32]:
             for bi in dace.map[0:32]:
                 with dace.tasklet:
                     a >> A[i + bi]
@@ -188,7 +188,7 @@ def test_block_thread_specialization():
     assert ">= 2" in code and "<= 8" in code
     assert " == 1" in code
 
-    a = np.random.rand(200)
+    a = np.random.rand(224)
     ref = np.ones_like(a)
     ref[32:64][2:9:3] = 2
     sdfg(a)

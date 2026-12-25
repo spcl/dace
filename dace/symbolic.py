@@ -2761,6 +2761,40 @@ def simplify(expr: SymbolicType) -> SymbolicType:
     return sympy.simplify(expr)
 
 
+def as_number(expr: SymbolicType) -> sympy.Number | None:
+    """
+    The value of an expression that simplifies to a number (e.g., ``(N + 3) - N``).
+
+    :param expr: The expression.
+    :return: The number, or ``None`` if the expression depends on the value of a symbol.
+    """
+    simplified = simplify(pystr_to_symbolic(expr.expr if isinstance(expr, SymExpr) else expr))
+    return simplified if simplified.is_number else None
+
+
+def as_integer(expr: SymbolicType) -> int | None:
+    """
+    The value of an expression that is an integer literal. Does not simplify the expression; see ``as_number``.
+
+    :param expr: The expression.
+    :return: The value as a Python integer, or ``None`` if the expression is anything else.
+    """
+    expr = pystr_to_symbolic(expr.expr if isinstance(expr, SymExpr) else expr)
+    return int(expr) if expr.is_Integer else None
+
+
+def is_zero(expr: SymbolicType) -> bool:
+    """
+    Whether an expression is zero for all values of its symbols.
+
+    :param expr: The expression.
+    :return: ``True`` if the expression simplifies to zero. ``False`` if it does not, also when it may be zero for some
+             values of its symbols.
+    """
+    number = as_number(expr)
+    return number is not None and bool(number == 0)
+
+
 class DaceSympyPrinter(sympy.printing.str.StrPrinter):
     """Several notational corrections for integer math and C++ translation
     that sympy.printing.cxxcode does not provide."""
