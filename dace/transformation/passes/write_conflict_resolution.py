@@ -60,6 +60,7 @@ classic Python frontend's table, which is why that frontend miscompiles it.
 
 import ast
 import copy
+import functools
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -341,6 +342,11 @@ class _ScopeWrite:
     local_ranges: Ranges
     """The bounds of symbols in the subset that are defined in a nested SDFG."""
 
+    @functools.cached_property
+    def elements(self) -> tuple:
+        """What identifies the written elements: the subset, and the ranges of the symbols in it."""
+        return str(self.subset), tuple(self.scopes), str(self.local_ranges)
+
     def is_update(self) -> bool:
         """Whether the written value depends on the element, or is accumulated into it."""
         if self.edge.data.wcr is not None:
@@ -435,6 +441,7 @@ def _neighboring_writes(
     updates: list[_ScopeWrite] = []
     reports: list[ConflictReport] = []
     facts: SignFacts | None = None
+    collisions: dict[tuple, bool | None] = {}  # Many writes in the same scopes write the same elements
     for data_name, candidates in writes.items():
         if len(candidates) < 2:
             continue
@@ -449,8 +456,11 @@ def _neighboring_writes(
                     continue
                 if first in updates and second in updates:
                     continue
-                facts = facts or SignFacts.of_sdfg(sdfg)
-                collide = _iterations_collide(first, second, shared, facts)
+                key = (first.elements, second.elements, len(shared))
+                if key not in collisions:
+                    facts = facts or SignFacts.of_sdfg(sdfg)
+                    collisions[key] = _iterations_collide(first, second, shared, facts)
+                collide = collisions[key]
                 if collide is False or _write_same_constant(first.edge, second.edge):
                     continue
                 if first.is_update() and second.is_update():
