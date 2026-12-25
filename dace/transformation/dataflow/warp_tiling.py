@@ -64,7 +64,7 @@ def owns_element(kernel: nodes.MapEntry, memlet: Memlet) -> bool:
 
 
 def accumulate_per_lane(state: SDFGState, inner_map: nodes.MapEntry, out_edge: gr.MultiConnectorEdge[Memlet]) -> None:
-    """Give each lane a private partial per element that the tasklets of ``inner_map`` reduce into behind ``out_edge``,
+    """Give each lane a private partial per element that ``inner_map`` reduces single values into behind ``out_edge``,
     and combine it into that element once, when the lane's share is done. The combine keeps the conflict resolution,
     so this changes how often lanes meet on an element, never whether it is resolved. An element that varies along
     ``inner_map`` keeps its per-iteration reduction."""
@@ -75,7 +75,8 @@ def accumulate_per_lane(state: SDFGState, inner_map: nodes.MapEntry, out_edge: g
     elements: dict[str, list[gr.MultiConnectorEdge[Memlet]]] = {}
     for edge in writes:
         subset = edge.data.subset
-        if not isinstance(edge.src, nodes.Tasklet) or edge.data.wcr is None or edge.data.dynamic:
+        scalar = isinstance(edge.src, nodes.AccessNode) and sdfg.arrays[edge.src.data].total_size == 1
+        if not (isinstance(edge.src, nodes.Tasklet) or scalar) or edge.data.wcr is None or edge.data.dynamic:
             return
         if subset.num_elements() != 1 or {str(s) for s in subset.free_symbols} & set(inner_map.map.params):
             return

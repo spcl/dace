@@ -12,6 +12,7 @@ from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
 from dace.transformation.passes.demote_kernel_internal_arrays_to_scalars import DemoteKernelInternalArraysToScalars
+from dace.transformation.passes.gpu_specialization.accumulate_in_registers import accumulate_in_registers
 from dace.transformation.passes.gpu_specialization.auto_specialize_kernels import AutoSpecializeKernels
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import BlockTileKernels
 from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import (
@@ -106,6 +107,8 @@ def gpu_specialize_offloaded(sdfg: SDFG, options: GPUSpecializationOptions = GPU
         TileKernelsCoalesced(factor=options.coarsen_factor).apply_pass(sdfg, {})
     # Every loop left in a kernel is a single thread's: independent parts of it share its cache only one at a time.
     split_thread_loops(sdfg)
+    # A sum that stays one thread's loop accumulates in a register, not in the element it ends in
+    accumulate_in_registers(sdfg)
     return sdfg
 
 
