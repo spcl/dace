@@ -1760,6 +1760,9 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         # Strip ``IT``: leave a plain ``_o = val`` copy / const, drop the cond input, and
         # re-dispatch so ``_convert_assign`` / ``_convert_const_assign`` lowers the value.
         inner_state.remove_edge(cond_edge)
+        # What an ordering edge holds behind this write comes after the read of the condition as well
+        if inner_state.ordering_neighbors(tasklet)[1]:
+            inner_state.add_order(cond_edge.src, tasklet)
         if cond_conn in tasklet.in_connectors:
             tasklet.remove_in_connector(cond_conn)
         tasklet.code = CodeBlock(f"{out_conn} = {val_arg}", language=dace.dtypes.Language.Python)
