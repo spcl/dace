@@ -722,8 +722,7 @@ def place_prior_operand(node: nodes.LibraryNode, state: "dace.SDFGState", in_out
     connector, sdfg = node.prior_operand, state.sdfg
     edge = sdutil.in_edge_with_name(node, state, connector)
     if is_literal_scale(node, "beta", node.beta, 0):
-        state.remove_memlet_path(edge)
-        node.remove_in_connector(connector)
+        sdutil.drop_operand(state, node, connector)
         return
     write = sdutil.out_edge_with_name(node, state, connector)
     if not in_output or (

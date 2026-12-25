@@ -17,6 +17,7 @@ from dace.libraries.blas.nodes.symm import Symm
 from dace.libraries.blas.nodes.symv import Symv
 from dace.libraries.blas.nodes.syr2k import Syr2k
 from dace.libraries.blas.nodes.syrk import Syrk
+from dace.libraries.sparse import CSRMM, CSRMV
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
 
 ADD = "lambda x, y: x + y"
@@ -221,6 +222,109 @@ def test_an_operand_read_from_the_old_output_is_read_before_the_copy(implementat
     expected = (c + 1) @ b + 2 * d
     sdfg(B=b, C=c, D=d)
     np.testing.assert_allclose(c, expected, rtol=1e-12)
+
+
+def filled_first(state: dace.SDFGState, name: str, value: float) -> dace.nodes.AccessNode:
+    """The access node of ``name`` after a map that stores ``value`` in every element of it."""
+    shape = state.sdfg.arrays[name].shape
+    point = {f"i{d}": f"0:{size}" for d, size in enumerate(shape)}
+    written = {"o": dace.Memlet(f"{name}[{', '.join(point)}]")}
+    filled = state.add_access(name)
+    fill = f"o = {value}"
+    state.add_mapped_tasklet("fill", point, {}, fill, written, output_nodes={name: filled}, external_edges=True)
+    return filled
+
+
+@pytest.mark.parametrize("in_map", [False, True])
+@pytest.mark.parametrize("node_type", [Gemm, Gemv])
+def test_a_value_beta_drops_is_still_written_before_the_node(node_type: type, in_map: bool) -> None:
+    """A map fills the output and beta is 0: the node does not read the fill, but overwrites it."""
+    sdfg = dace.SDFG(f"prior_order_{node_type.__name__}_{int(in_map)}")
+    state = sdfg.add_state()
+    window = "b, 0:64" if in_map else "0:64"
+    matrix, out = (node_type is Gemm), "_c" if node_type is Gemm else "_y"
+    for name in "ABC":
+        shape = [4] * in_map + [64] * (2 if matrix or name == "A" else 1)
+        sdfg.add_array(name, shape, dace.float64)
+    node = node_type("product")
+    node.implementation = "pure"
+    state.add_node(node)
+    node.add_in_connector(out, force=True)
+    scope = state.add_map("batch", {"b": "0:4"}) if in_map else None
+    operands = {"_a" if matrix else "_A": state.add_read("A"), "_b" if matrix else "_x": state.add_read("B")}
+    for connector, read in (operands | {out: filled_first(state, "C", 7.0)}).items():
+        subset = window if len(sdfg.arrays[read.data].shape) == 1 + in_map else f"{window}, 0:64"
+        path = [read, scope[0], node] if scope else [read, node]
+        state.add_memlet_path(*path, dst_conn=connector, memlet=dace.Memlet(f"{read.data}[{subset}]"))
+    path = [node, scope[1], state.add_write("C")] if scope else [node, state.add_write("C")]
+    subset = f"{window}, 0:64" if matrix else window
+    state.add_memlet_path(*path, src_conn=out, memlet=dace.Memlet(f"C[{subset}]"))
+
+    node.expand(state)
+
+    [fill] = [n for n in state.nodes() if isinstance(n, dace.nodes.MapExit) and n.map.label == "fill_map"]
+    [product] = [n for n in state.nodes() if isinstance(n, dace.nodes.NestedSDFG)]
+    assert product in {edge.dst for edge in state.edge_bfs(fill)}
+    a, b, c = (random_array(sdfg.arrays[name].shape, dace.float64, seed) for seed, name in enumerate("ABC"))
+    sdfg(A=a, B=b, C=c)
+    np.testing.assert_allclose(c, a @ b if matrix else (a @ b[..., None])[..., 0], rtol=1e-12)
+
+
+def test_a_complex_product_keeps_the_order_of_a_value_beta_drops() -> None:
+    sdfg = product_after_a_fill(Gemm("product"), "_a", "_b", "_c", dace.complex128)
+    assert ComplexToRealPairs().apply_pass(sdfg, {}) is not None
+    [state] = sdfg.states()
+    [fill] = [n for n in state.nodes() if isinstance(n, dace.nodes.MapExit)]
+    behind = {edge.dst for edge in state.edge_bfs(fill)}
+    assert all(n in behind for n in state.nodes() if isinstance(n, Gemm))
+
+
+def product_after_a_fill(node, a: str, b: str, c: str, dtype) -> dace.SDFG:
+    """``C = 7``, then ``node`` writes its product of ``A`` and ``B`` to ``C``, which it also has as an input."""
+    sdfg = dace.SDFG(f"after_a_fill_{type(node).__name__}")
+    for name in "ABC":
+        sdfg.add_array(name, (8, 8), dtype)
+    state = sdfg.add_state()
+    state.add_node(node)
+    node.add_in_connector(c, force=True)
+    for connector, read in ((a, state.add_read("A")), (b, state.add_read("B")), (c, filled_first(state, "C", 7.0))):
+        state.add_edge(read, None, node, connector, dace.Memlet(f"{read.data}[0:8, 0:8]"))
+    state.add_edge(node, "_c", state.add_write("C"), None, dace.Memlet("C[0:8, 0:8]"))
+    return sdfg
+
+
+@pytest.mark.parametrize("node_type", [CSRMM, CSRMV])
+def test_a_sparse_product_adds_to_what_was_written_before(node_type: type) -> None:
+    """``C = 7``, then ``C = I @ B + C`` in place: the expansion drops the input and keeps its order."""
+    sdfg = dace.SDFG(f"after_a_fill_{node_type.__name__}")
+    columns = [64] if node_type is CSRMM else []
+    for name, shape, dtype in (
+        ("vals", [64], dace.float64),
+        ("rows", [65], dace.int32),
+        ("cols", [64], dace.int32),
+        ("B", [64, *columns], dace.float64),
+        ("C", [64, *columns], dace.float64),
+    ):
+        sdfg.add_array(name, shape, dtype)
+    state = sdfg.add_state()
+    node = node_type("product", beta=1.0)
+    node.implementation = "pure"
+    reads = {"_a_vals": "vals", "_a_rows": "rows", "_a_cols": "cols", "_b": "B"}
+    for connector, read in (
+        {c: state.add_read(n) for c, n in reads.items()} | {"_cin": filled_first(state, "C", 7.0)}
+    ).items():
+        state.add_edge(read, None, node, connector, dace.Memlet.from_array(read.data, sdfg.arrays[read.data]))
+    state.add_edge(node, "_c", state.add_write("C"), None, dace.Memlet.from_array("C", sdfg.arrays["C"]))
+
+    node.expand(state)
+
+    [fill] = [n for n in state.nodes() if isinstance(n, dace.nodes.MapExit) and n.map.label == "fill_map"]
+    [product] = [n for n in state.nodes() if isinstance(n, dace.nodes.NestedSDFG)]
+    assert product in {edge.dst for edge in state.edge_bfs(fill)}
+    b, c = random_array([64, *columns], dace.float64, 0), np.zeros([64, *columns])
+    identity = {"rows": np.arange(65, dtype=np.int32), "cols": np.arange(64, dtype=np.int32), "vals": np.ones(64)}
+    sdfg(**identity, B=b, C=c)
+    np.testing.assert_allclose(c, b + 7, rtol=1e-12)
 
 
 def test_a_product_in_a_parallel_map_and_a_real_value_for_a_complex_output() -> None:
