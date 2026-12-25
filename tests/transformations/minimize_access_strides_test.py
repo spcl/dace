@@ -39,7 +39,14 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow import MapExpansion
-from dace.transformation.passes.minimize_access_strides import MinimizeAccessStrides, score_accesses, score_to_float
+from dace.transformation.passes.minimize_access_strides import (
+    NO_HOME_SCORE,
+    MinimizeAccessStrides,
+    UndecidableStride,
+    score_accesses,
+    score_to_float,
+    stride_difference_sign,
+)
 
 K, N, M = (dace.symbol(s) for s in ("K", "N", "M"))
 NN = dace.symbol("N", nonnegative=True)
@@ -1069,7 +1076,19 @@ def test_a_unit_stride_tie_is_broken_by_the_total_stride_under_a_conditional_ext
     assert outer.map.params == ["j"]
 
 
+# Reproducer: canonical_gpu left bitonic merge's inner loop to one thread per row. idx indexes no axis with a unit
+# coefficient, and that missing stride compared as larger than the row length
+@pytest.mark.parametrize("stride", [1024, dace.symbol("N")])
+def test_a_parameter_without_a_unit_stride_is_not_ordered_against_a_long_stride(stride):
+    with pytest.raises(UndecidableStride):
+        stride_difference_sign(stride, NO_HOME_SCORE)
+    assert stride_difference_sign(1, NO_HOME_SCORE) == -1
+    assert stride_difference_sign(NO_HOME_SCORE, 1) == 1
+    assert stride_difference_sign(NO_HOME_SCORE, NO_HOME_SCORE) == 0
+
+
 if __name__ == "__main__":
+    test_a_parameter_without_a_unit_stride_is_not_ordered_against_a_long_stride(1024)
     test_a_unit_stride_tie_is_broken_by_the_total_stride_under_a_conditional_extent(("j", "i"))
     test_integer_dims_two_level_reordered()
     test_integer_dims_already_canonical_is_noop()
