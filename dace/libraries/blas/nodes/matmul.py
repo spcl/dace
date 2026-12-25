@@ -11,6 +11,7 @@ from dace.libraries.blas.blas_helpers import (
     collapsed_matrix,
     collapsible,
     folds_by_beta,
+    is_literal_scale,
     matrix_view,
     stepped_strides,
 )
@@ -362,9 +363,24 @@ def specialized_type(node, state, sdfg) -> type | None:
     return kinds.get(specialization(*_get_matmul_operands(node, state, sdfg)))
 
 
+def adds_without_conflict(node, state, output) -> bool:
+    """Whether ``node`` adds a product with no ``beta`` term to its ``output`` edge, and nothing else writes there."""
+    from dace.codegen.targets.cpp import is_write_conflicted  # Avoid import loop
+    from dace.frontend.operations import detect_reduction_type
+
+    return (
+        output.data.wcr is not None
+        and detect_reduction_type(output.data.wcr) == dace.dtypes.ReductionType.Sum
+        and is_literal_scale(node, "beta", node.beta, 0)
+        and not is_write_conflicted(state, output)
+    )
+
+
 @dace.library.expansion
 class SpecializeMatMul(dace.transformation.transformation.ExpandTransformation):
     environments = []
+    # The node it becomes places the value beta scales
+    reads_prior_operand = True
 
     @staticmethod
     def expansion(node, state, sdfg):
@@ -376,18 +392,12 @@ class SpecializeMatMul(dace.transformation.transformation.ExpandTransformation):
             from dace.libraries.blas.nodes.gemm import Gemm
 
             beta = node.beta
-            cin = True
-            if "_cin" not in node.in_connectors:
-                cin = False
-            if c[0].data.wcr:
-                from dace.frontend import operations
-
-                redtype = operations.detect_reduction_type(c[0].data.wcr)
-                if redtype == dace.dtypes.ReductionType.Sum:
-                    beta = 1.0
-                    cin = False
-                else:
-                    warnings.warn(f"Unsupported WCR in output of MatMul library node: {c[0].data.wcr}")
+            cin = "_c" in node.in_connectors
+            if adds_without_conflict(node, state, c[0]):
+                # Nothing else writes the output meanwhile: the product adds to it in place, with no scratch to fold
+                beta = 1
+                for hop in state.memlet_path(c[0]):
+                    hop.data.wcr = None
             gemm = Gemm(
                 node.name + "gemm",
                 location=node.location,
@@ -446,6 +456,10 @@ class SpecializeMatMul(dace.transformation.transformation.ExpandTransformation):
         else:
             raise NotImplementedError(f"Matrix multiplication not implemented for shapes: {a[4]} and {b[4]}")
 
+        if kind in ("gemv", "gemvt"):
+            for edge in state.in_edges_by_connector(node, "_c"):
+                edge.dst_conn = result.prior_operand
+                result.add_in_connector(result.prior_operand, force=True)
         result.alpha = node.alpha
         result.beta = node.beta
         if hasattr(result, "alpha_input") and "_alpha" in node.in_connectors:
@@ -463,6 +477,7 @@ class MatMul(dace.sdfg.nodes.LibraryNode):
     GEMV, and DOT."""
 
     operand_subsets = "squeeze"
+    prior_operand = "_c"
 
     def operand_dims(self, connector, subset, array, operand, state=None):
         if state is not None and isinstance(subset, dace.subsets.Range):

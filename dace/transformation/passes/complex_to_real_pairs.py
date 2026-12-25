@@ -491,13 +491,15 @@ def plan_product(node: nodes.LibraryNode, state: SDFGState, names: OrderedSet) -
     operands = [edges.get(conn) for conn in ("_a", "_b", "_c")]
     if any(e is None for e in operands) or operands[2].data.data not in names:
         raise Refused(f"{node.label!r} has a real result of complex operands")
+    if any(e.dst_conn == "_c" and e.data.data not in names for e in state.in_edges(node)):
+        raise Refused(f"{node.label!r} adds a real matrix to a complex result")
     if operands[0].data.data not in names and operands[1].data.data not in names:
         raise Refused(f"{node.label!r} is a real product into a complex result")
     if any(len([s for s in e.data.subset.size() if s != 1]) != 2 for e in operands):
         raise Refused(f"{node.label!r} is no product of two matrices")
     if any(complex(v).imag != 0 for v in (node.alpha, node.beta)):
         raise Refused(f"{node.label!r} has a complex alpha or beta")
-    if set(node.in_connectors) - {"_a", "_b", "_cin", "_c"} or edges["_c"].data.wcr is not None:
+    if set(node.in_connectors) - {"_a", "_b", "_c"} or edges["_c"].data.wcr is not None:
         raise Refused(f"{node.label!r} takes runtime coefficients or accumulates")
 
 
@@ -663,11 +665,17 @@ def lower_product(state: SDFGState, node: nodes.LibraryNode, names: OrderedSet) 
     sdfg = state.sdfg
     edges = {e.dst_conn: e for e in state.in_edges(node)}
     real = tuple(conn for conn in ("_a", "_b") if edges[conn].data.data not in names)
-    cin = next((e for e in state.in_edges(node) if e.dst_conn in ("_cin", "_c")), None)
     out = next(e for e in state.out_edges(node) if e.src_conn == "_c")
+    alpha, beta = complex(node.alpha).real, complex(node.beta).real
+    if beta != 0 and "_c" not in edges:
+        # ``beta`` scales what the output holds, and the first product of a part may go into a transient instead
+        python_expansions.read_output(state, node, out, "_c")
+    cin = next((e for e in state.in_edges(node) if e.dst_conn == "_c"), None)
+    if cin is not None and beta == 0:
+        state.remove_memlet_path(cin)
+        cin = None
     desc = sdfg.arrays[out.data.data]
     shape = [size for size in out.data.subset.size()[:-1] if size != 1]
-    alpha, beta = complex(node.alpha).real, complex(node.beta).real
     before, after = state.ordering_neighbors(node)
     products: list[nodes.LibraryNode] = []
     for part, all_terms in ((0, ((0, 0, alpha), (1, 1, -alpha))), (1, ((0, 1, alpha), (1, 0, alpha)))):

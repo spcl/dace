@@ -363,7 +363,7 @@ def build_gemm(node: Gemm, state: SDFGState, sdfg: SDFG) -> SDFG:
     starts_a = window_starts(edge_a)
     starts_b = window_starts(edge_b)
     starts_c = window_starts(edge_c)
-    use_beta = has_c_in and not is_zero(node.beta)
+    use_beta = not is_zero(node.beta)
     alpha_text = scalar_text(node, node.alpha)
     beta_text = scalar_text(node, node.beta)
     tile_m, tile_n, tile_k = PRODUCT_TILES[dtype]
@@ -746,7 +746,7 @@ def build_gemv(node: Gemv, state: SDFGState, sdfg: SDFG) -> SDFG:
     starts_a = window_starts(edge_a)
     starts_x = window_starts(edge_x)
     starts_y = window_starts(edge_y)
-    use_beta = has_y_in and not is_zero(node.beta)
+    use_beta = not is_zero(node.beta)
     alpha_text = scalar_text(node, node.alpha)
     beta_text = scalar_text(node, node.beta)
     tile_k = PRODUCT_TILES[dtype][2]
@@ -1387,7 +1387,13 @@ def register(node_type: type, builder: Callable[[nodes.LibraryNode, SDFGState, S
         return builder(node, state, sdfg)
 
     name = f"Expand{node_type.__name__}{IMPLEMENTATION}"
-    members = {"environments": [], "runs_inside_kernel": True, "expansion": staticmethod(expansion)}
+    # A value of ``beta`` from elsewhere is refused, not copied: the ``CuPy`` expansion reads it where it is
+    members = {
+        "environments": [],
+        "runs_inside_kernel": True,
+        "expansion": staticmethod(expansion),
+        "reads_prior_operand": True,
+    }
     library.register_expansion(node_type, IMPLEMENTATION)(type(name, (ExpandTransformation,), members))
 
 

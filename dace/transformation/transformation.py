@@ -851,6 +851,10 @@ class ExpandTransformation(PatternTransformation):
     #: implementations for too (TensorDot's TTGT emits transposes and a Gemm).
     composite = False
 
+    #: The expansion reads ``LibraryNode.prior_operand`` from the edge it is on, so the value needs no copy into the
+    #: output first.
+    reads_prior_operand = False
+
     @classmethod
     def expressions(clc):
         return [sdutil.node_path_graph(clc._match_node)]
@@ -897,8 +901,13 @@ class ExpandTransformation(PatternTransformation):
 
     def apply(self, state, sdfg, *args, **kwargs):
         node = state.node(self.subgraph[type(self)._match_node])
-        if isinstance(node, nd.LibraryNode) and node.expansions_overwrite_outputs:
-            fold_outputs_through_scratch(state, sdfg, node)
+        if isinstance(node, nd.LibraryNode):
+            if node.expansions_overwrite_outputs:
+                fold_outputs_through_scratch(state, sdfg, node)
+            if node.prior_operand in node.in_connectors:
+                from dace.libraries.blas.blas_helpers import place_prior_operand  # Avoid import loop
+
+                place_prior_operand(node, state, in_output=not self.reads_prior_operand)
         # Read while the node is still in place: the expansion is inferred as the nested SDFG it becomes.
         enclosing = infer_types.enclosing_schedules(state, node)
         # Expansions build their graphs from strings and descriptors over the node's symbols: parse and declare those
@@ -999,10 +1008,19 @@ class ExpandTransformation(PatternTransformation):
 
 def fold_outputs_through_scratch(state: SDFGState, sdfg: SDFG, node: nd.LibraryNode) -> None:
     """Lets ``node`` write a scratch container for each output that has a write-conflict resolution, and folds it into
-    the output with a map. A node that reads its output, scaling it by ``beta``, is left as it is."""
-    if "_beta" in node.in_connectors or not symbolic.equal_valued(0, getattr(node, "beta", 0)):
-        return
-    for edge in [e for e in state.out_edges(node) if e.data.wcr is not None]:
+    the output with a map: ``C = C (+) (alpha * A @ B + beta * D)``, with ``D`` the value on ``node.prior_operand``.
+
+    :raises ValueError: If ``beta`` scales the old value of the output itself, with no edge that gives it. The resolution
+                        folds that value too, and nothing says whether it counts once or twice.
+    """
+    folded = [e for e in state.out_edges(node) if e.data.wcr is not None]
+    scales_output = "_beta" in node.in_connectors or not symbolic.equal_valued(0, getattr(node, "beta", 0))
+    if folded and scales_output and node.prior_operand not in node.in_connectors:
+        raise ValueError(
+            f"{node.label}: beta scales the output {folded[0].data.data}, whose write-conflict resolution "
+            f"{folded[0].data.wcr} folds the same old value; use one of the two"
+        )
+    for edge in folded:
         desc = sdfg.arrays[edge.data.data]
         shape = edge.data.subset.size()
         name, scratch = sdfg.add_transient(

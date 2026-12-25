@@ -1501,9 +1501,8 @@ LOOP_IMPLEMENTATIONS = ("pure", "rowwise", "CUDA (block strided)")
 
 @dace.library.node
 class Gemm(dace.sdfg.nodes.LibraryNode):
-    """Executes alpha * (A @ B) + beta * C. C should be unidirectionally
-    broadcastable (ONNX terminology) to A @ B.
-    """
+    """Executes ``alpha * (A @ B) + beta * C``. ``C`` is the value that comes in on ``_c``, whichever container or subset
+    it is read from. Without an edge there (``cin`` false) it is what the output holds."""
 
     #: Every expansion reads the matrices from the memlet subsets (``_get_matmul_operands``)
     operand_subsets = "squeeze"
@@ -1511,6 +1510,7 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
 
     # Global properties
     expansions_overwrite_outputs = True
+    prior_operand = "_c"
     implementations = {
         "pure": ExpandGemmPure,
         "rowwise": ExpandGemmPureRowWise,
@@ -1578,7 +1578,10 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
         desc="A scalar which will be multiplied with C before adding C",
     )
     cin = properties.Property(
-        dtype=bool, default=True, category="Semantics", desc="Whether to have a _c in connector when beta != 0"
+        dtype=bool,
+        default=True,
+        category="Semantics",
+        desc="Whether a _c in connector gives the value beta scales. Without it beta scales the old value of the output",
     )
     alpha_input = properties.Property(
         dtype=bool,
@@ -1664,7 +1667,7 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
         impl = state_or_impl if isinstance(state_or_impl, str) else kwargs.get("implementation", self.implementation)
         if (impl or dace.Config.get("library", "blas", "default_implementation")) not in LOOP_IMPLEMENTATIONS:
             out_edge = next(e for e in state.out_edges(self) if e.src_conn == "_c")
-            blas_helpers.promote_operands(self, state, ("_a", "_b", "_c"), state.sdfg.arrays[out_edge.data.data].dtype)
+            blas_helpers.promote_operands(self, state, ("_a", "_b"), state.sdfg.arrays[out_edge.data.data].dtype)
         return super().expand(state_or_sdfg, state_or_impl, **kwargs)
 
     def matrix_size(self, sdfg, connector: str, memlet) -> list:

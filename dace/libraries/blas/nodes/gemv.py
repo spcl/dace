@@ -499,13 +499,15 @@ ExpandGemvHipBLAS = hip_dialect.hip_expansion(
 
 @dace.library.node
 class Gemv(dace.sdfg.nodes.LibraryNode):
-    """BLAS ``?gemv``: ``_y = alpha * _A @ _x + beta * _y``, with ``_A^T`` if ``transA``."""
+    """BLAS ``?gemv``: ``_y = alpha * _A @ _x + beta * _y``, with ``_A^T`` if ``transA``. The ``_y`` that ``beta`` scales is
+    the value on the input connector, whichever container or subset it is read from, else what the output holds."""
 
     # Global properties
     #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
     operand_subsets = "squeeze"
 
     expansions_overwrite_outputs = True
+    prior_operand = "_y"
     implementations = {
         "pure": ExpandGemvPure,
         "OpenBLAS": ExpandGemvOpenBLAS,
