@@ -8,6 +8,7 @@ programs, so a missing rule is a bug in the frontend and not a user error.
 
 import ast
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import Any
 
 from dace.frontend.python.nextgen import provenance
@@ -21,6 +22,16 @@ from dace.sdfg.analysis.schedule_tree import treenodes as tn
 LoweringRule = Callable[[ast.stmt, "LoweringState"], None]
 
 _RULES: dict[type[ast.stmt], LoweringRule] = {}
+
+
+@dataclass
+class RecordedCall:
+    """A call that results in an SDFG, which was not created."""
+
+    callee: Any
+    arguments: tuple[Any, ...]  #: The types or values of the arguments
+    keywords: dict[str, Any]
+    convert: Callable[[], Any]  #: Creates the SDFG
 
 
 class LoweringState:
@@ -46,6 +57,8 @@ class LoweringState:
         #: For each loop around the current statement, the points at which an iteration ends
         #: (``mechanisms.loop_carried.LoopExit``).
         self.loop_exits: list[list[Any]] = []
+        #: If not None, calls that result in an SDFG are added to this list instead of creating the SDFG
+        self.recorded_calls: list[RecordedCall] | None = None
 
     def lower_body(self, body) -> None:
         """Lower a list of canonical statements into the current scope."""

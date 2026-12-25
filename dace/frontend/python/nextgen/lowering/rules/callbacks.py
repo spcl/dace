@@ -98,7 +98,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         or Config.get_bool("frontend", "dont_fuse_callbacks")
         or not _merge(previous, node)
     ):
-        node.outlined_function_name = state.context.fresh_name("__nextgen_callback")
+        node.outlined_function_name = state.context.fresh_callback_name()
         state.emitter.root.callback_mapping[node.outlined_function_name] = node.outlined_function_name
         state.emitter.emit(node)
 

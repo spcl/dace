@@ -124,6 +124,23 @@ removed. Consequently, a missing feature makes a program slower, but does not ch
 - Keep callbacks small. Give a value of unknown type a name of its own, instead of running the statements around it in
   the interpreter.
 
+Parsing in parallel
+-------------------
+
+A large program mostly consists of calls to other programs and to objects that create SDFGs. With
+``DACE_frontend_parse_jobs=6``, up to six of them are parsed at the same time (0 uses all cores). The result does not
+depend on this number.
+
+``parallel_calls.py`` first lowers the program once without these calls, to find their arguments. ``parse_workers.py``
+then runs the calls in workers: copies of the process (``fork``), or threads if Python has no global interpreter lock.
+Workers can start workers for the calls that they find, within the same limit. When the program is lowered, it takes the
+SDFG of a call from the results. If there is none, for example because of an error in the worker, the frontend parses the
+callee as usual, so that errors are the same as well.
+
+A copy of the process only sends its results back, so changes to other Python objects are lost. Objects that depend on
+such changes can set ``can_parse_in_worker`` (see :doc:`/extensions/sdfgconvertible`). Everything runs in one process if
+the operating system does not support copies (Windows and macOS), or if other Python threads are running.
+
 Extending the frontend
 ----------------------
 

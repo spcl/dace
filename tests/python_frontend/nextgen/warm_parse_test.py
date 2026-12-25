@@ -1,10 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Tests for the speculative parallel warm-up of nested ``@dace.program``
-parses: statically-resolvable callees pre-parse in a thread pool before
-sequential lowering, sharing work with the lowering path through the
-per-program parse cache (so nothing ever parses twice), recursing bottom-up
-inside workers, and terminating on recursive programs.
+Tests for parsing nested programs that are inlined in worker threads, before the program is lowered. Lowering finds the
+results in the cache of the program, so that nothing is parsed twice.
 """
 
 import threading
@@ -12,7 +9,7 @@ import threading
 import numpy as np
 
 import dace
-from dace.frontend.python import nextgen
+from dace.frontend.python import nextgen, parse_workers
 from dace.frontend.python.nextgen.lowering.rules import calls
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -29,6 +26,9 @@ class _ParseRecorder:
     def __init__(self, monkeypatch):
         self.calls = []
         original = calls._parse_callee
+        # Threads also work in an interpreter with a global interpreter lock, although they do not make it faster
+        monkeypatch.setattr(parse_workers, "available_worker_kind", lambda: parse_workers.WorkerKind.THREAD)
+        monkeypatch.setattr(parse_workers, "configured_jobs", lambda: 4)
 
         def recording(callee, *args, **kwargs):
             # DaceProgram names are module-qualified; keep the bare suffix
@@ -65,10 +65,9 @@ def test_parallel_warmup(monkeypatch):
     tree = nextgen.parse_program(caller)
     assert not _nodes_of_type(tree, tn.PythonCallbackNode)
 
-    # Each unique callee parsed exactly once (warm-up and lowering share the
-    # cache), and the warm-up ran the parses on pool worker threads.
+    # Each callee is parsed exactly once, and in a worker thread
     assert sorted(name for name, _ in recorder.calls) == ["add1", "scale2", "sub3"]
-    assert all("ThreadPoolExecutor" in thread for _, thread in recorder.calls)
+    assert all(thread != threading.current_thread().name for _, thread in recorder.calls)
 
     func = tree.as_sdfg().compile()
     a = np.random.rand(8)
@@ -130,7 +129,7 @@ def test_non_static_arguments_skip_warmup(monkeypatch):
     # The argument is a lowering-created view, unknown at warm time: the call
     # is skipped by the warm-up and parses inline exactly once.
     assert [name for name, _ in recorder.calls] == ["scale2"]
-    assert all("ThreadPoolExecutor" not in thread for _, thread in recorder.calls)
+    assert all(thread == threading.current_thread().name for _, thread in recorder.calls)
 
 
 if __name__ == "__main__":

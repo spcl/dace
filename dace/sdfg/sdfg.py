@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import collections
+import contextlib
 import copy
 import ctypes
 import functools
@@ -12,8 +13,9 @@ import random
 import re
 import shutil
 import sys
+import threading
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from hashlib import md5, sha256
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, AnyStr, BinaryIO, Optional, Union
@@ -574,6 +576,28 @@ class InterstateEdge:
         dace.serialize.set_properties_from_json(ret, json_obj, context=context)
 
         return ret
+
+
+@contextlib.contextmanager
+def _complete_file(filename: str) -> Iterator[str]:
+    """
+    Provides the name of a temporary file that replaces a file at the end, such that other processes never read a file
+    that is not complete.
+    """
+    filename = os.path.realpath(filename)
+    if os.path.exists(filename) and not os.path.isfile(filename):  # For example, a pipe
+        yield filename
+        return
+    temporary = f"{filename}.{os.getpid()}_{threading.get_ident()}.tmp"
+    try:
+        yield temporary
+        if os.path.exists(filename):
+            shutil.copymode(filename, temporary)
+        os.replace(temporary, filename)
+    except BaseException:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+        raise
 
 
 class _UsedNames:
@@ -1998,13 +2022,13 @@ class SDFG(ControlFlowRegion):
             pass
 
         if use_pickle:
-            with fileopen(filename, "wb") as fp:
+            with _complete_file(filename) as target, fileopen(target, "wb") as fp:
                 symbolic.SympyAwarePickler(fp).dump(self)
             if hash is True:
                 return self.hash_sdfg()
         else:
             hash = True if hash is None else hash
-            with fileopen(filename, "w") as fp:
+            with _complete_file(filename) as target, fileopen(target, "w") as fp:
                 json_output = self.to_json(hash=hash, include_transformation_history=include_transformation_history)
                 if exception:
                     json_output["error"] = exception.to_json()

@@ -3,14 +3,15 @@
 Cache of preprocessed and canonicalized callees, which belongs to the context of a program.
 
 Each nested ``@dace.program`` is parsed once for every specialization, i.e., combination of argument descriptors,
-constant values, and bound object. The cache is safe to use from several threads, as :func:`warm_nested_parses` fills it
+constant values, and bound object. The cache is safe to use from several threads, as :func:`inlined_parses` fills it
 in parallel. Errors are stored as well, and raised for every call.
 """
 
 import ast
+import functools
 import threading
 from collections.abc import Callable, Hashable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -52,29 +53,19 @@ class CalleeParseCache:
         return result
 
 
-def warm_nested_parses(body: list[ast.stmt], context) -> None:
+def inlined_parses(body: list[ast.stmt], context) -> list[Callable[[], None]]:
     """
-    Parses the nested ``@dace.program`` callees of a program in parallel before lowering.
+    Creates functions that parse the nested ``@dace.program`` callees of a program before lowering, for threads.
 
     Only calls whose arguments are known before lowering are included, others are parsed when they are lowered. Lowering
-    computes the key again, so a wrong assumption only leads to a missing cache entry. Each thread also parses the
-    callees of its own callee, since submitting them to the thread pool could lead to a deadlock.
+    computes the key again, so a wrong assumption only leads to a missing cache entry. Each function also parses the
+    callees of its own callee.
 
     :param body: The canonical statements of the program.
     :param context: The :class:`~dace.frontend.python.nextgen.semantics.context.ProgramContext`, whose cache is filled.
     """
-    from dace.cli.progress import optional_progressbar
-
     tasks = _collect_warm_tasks(body, context, visited=set())
-    if not tasks:
-        return
-    if len(tasks) == 1:
-        _run_warm_task(context.parse_cache, *tasks[0])
-        return
-    with ThreadPoolExecutor() as pool:
-        futures = [pool.submit(_run_warm_task, context.parse_cache, key, thunk) for key, thunk in tasks]
-        for _ in optional_progressbar(as_completed(futures), title="Parsing nested DaCe functions", n=len(futures)):
-            pass
+    return [functools.partial(_run_warm_task, context.parse_cache, key, thunk) for key, thunk in tasks]
 
 
 def _run_warm_task(cache: CalleeParseCache, key: Hashable, thunk: Callable[[], CalleeParse]) -> None:

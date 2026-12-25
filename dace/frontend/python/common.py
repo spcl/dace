@@ -143,6 +143,10 @@ class SDFGConvertible:
     A mixin that defines the interface to annotate SDFG-convertible objects.
     """
 
+    #: Whether :meth:`__sdfg__` can run in another process (see the ``frontend.parse_jobs`` configuration entry). Changes
+    #: that it makes to Python objects are then lost, so set this to False if other parts of the program depend on them.
+    can_parse_in_worker: bool = True
+
     def __sdfg__(self, *args, **kwargs) -> SDFG:
         """
         Returns an SDFG representation of this object.
@@ -232,6 +236,9 @@ class SDFGClosure:
     # Specializations of function operands in the call tree, in traversal order.
     function_args: list[Any]
 
+    # The called SDFG-convertible objects and their closures, by the `id` of the object
+    callee_closures: dict[int, tuple[SDFGConvertible, "SDFGClosure"]]
+
     # Trace of called functions (as their `id`) until this point
     callstack: list[int]
 
@@ -245,6 +252,7 @@ class SDFGClosure:
         self.closure_sdfgs = collections.OrderedDict()
         self.callbacks = collections.OrderedDict()
         self.nested_closures = []
+        self.callee_closures = {}
         self.array_mapping = {}
         self.callstack = []
         self.function_args = []

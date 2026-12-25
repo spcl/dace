@@ -1,18 +1,38 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Progress bar command line interface."""
 
 try:
-    from tqdm import tqdm
+    from tqdm import TMonitor, tqdm
 except ImportError:
     tqdm = None
 
+import contextlib
+import threading
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
+from contextvars import ContextVar
 from typing import TypeVar
 
 from dace import config
 
 T = TypeVar("T")
+
+_HIDDEN: ContextVar[bool] = ContextVar("hidden_progress", default=False)
+
+
+@contextlib.contextmanager
+def hidden_progress() -> Iterator[None]:
+    """Shows no progress bars, for example while several parts of a process run at the same time."""
+    token = _HIDDEN.set(True)
+    try:
+        yield
+    finally:
+        _HIDDEN.reset(token)
+
+
+def is_progress_thread(thread: threading.Thread) -> bool:
+    """Whether a thread only updates progress bars."""
+    return tqdm is not None and isinstance(thread, TMonitor)
 
 
 def optional_progressbar(
@@ -37,7 +57,7 @@ def optional_progressbar(
         yield from iter
         return
     # Config override
-    if progress is None and not config.Config.get_bool("progress"):
+    if progress is None and (_HIDDEN.get() or not config.Config.get_bool("progress")):
         yield from iter
         return
 
@@ -77,7 +97,7 @@ class OptionalProgressBar:
         self, n: int, title: str | None = None, progress: bool | None = None, time_threshold: float = 5.0
     ) -> None:
         # Config override
-        if tqdm is None or (progress is None and not config.Config.get_bool("progress")):
+        if tqdm is None or (progress is None and (_HIDDEN.get() or not config.Config.get_bool("progress"))):
             self.skip = True
         else:
             self.skip = progress is False

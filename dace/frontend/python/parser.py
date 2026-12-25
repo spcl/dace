@@ -391,8 +391,11 @@ class DaceProgram(pycommon.SDFGConvertible):
         if self.methodobj is not None:
             self.global_vars[self.objname] = self.methodobj
 
-        parsed_ast, closure, argtypes, removed_args, _, _ = self._preprocess_program(args, kwargs, next_frontend=True)
-        return self._schedule_tree_from_closure(parsed_ast, closure, argtypes, removed_args, debug=debug)
+        with parse_session.parse_session():
+            parsed_ast, closure, argtypes, removed_args, _, _ = self._preprocess_program(
+                args, kwargs, next_frontend=True
+            )
+            return self._schedule_tree_from_closure(parsed_ast, closure, argtypes, removed_args, debug=debug)
 
     def __sdfg__(self, *args, **kwargs) -> SDFG:
         return self._parse(args, kwargs, simplify=None, save=False, validate=False)
@@ -1111,6 +1114,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         """
         # If exist, obtain type annotations (for compilation)
         argtypes, _, gvars, specified = self._get_type_annotations(args, kwargs)
+        constants = dict(gvars)
 
         # Move "self" from an argument into the closure
         if self.methodobj is not None:
@@ -1168,6 +1172,10 @@ class DaceProgram(pycommon.SDFGConvertible):
             default_args=unspecified_default_args.keys(),
             **(preprocessing.next_frontend_options() if next_frontend else {}),
         )
+
+        session = parse_session.current_session()
+        if session is not None:
+            session.share_callbacks(self, constants, specified, closure)
 
         # The closures of nested programs are shared by all their callers, which can modify the descriptors
         for name, (qualname, descriptor, evaluate, nested) in closure.closure_arrays.items():
@@ -1250,9 +1258,18 @@ class DaceProgram(pycommon.SDFGConvertible):
             existing = sdfgs.get(self._parsed_key(args, kwargs))
             if existing is not None:
                 return existing.load(), False
-        sdfg, cached = self._generate_new_pdp(args, kwargs, simplify)
-        if not cached:
-            sdfgs[self._parsed_key(args, kwargs)] = StoredSDFG(sdfg)  # The caller can modify the result
+        if session.received:
+            received = session.received.pop((id(self), parse_session.arguments_key(args, kwargs)), None)
+            if received is not None:
+                self._preprocess_program(args, kwargs, next_frontend=True)  # Sets the closure of this program
+                sdfgs[self._parsed_key(args, kwargs)] = received
+                return received.load(), False
+        with parse_session.record_parsed_program(self, args, kwargs) as recorded:
+            sdfg, cached = self._generate_new_pdp(args, kwargs, simplify)
+            if not cached:
+                stored = StoredSDFG(sdfg)  # The caller can modify the result
+                sdfgs[self._parsed_key(args, kwargs)] = stored
+                recorded.append(stored)
         return sdfg, cached
 
     def _parsed_key(self, args: tuple[Any], kwargs: dict[str, Any]) -> cached_program.ProgramCacheKey:

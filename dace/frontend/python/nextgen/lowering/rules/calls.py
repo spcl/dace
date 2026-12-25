@@ -8,6 +8,7 @@ nested ``@dace.program`` functions and creates calls to objects that can be conv
 
 import ast
 import builtins
+import contextlib
 import copy
 import dis
 import functools
@@ -19,9 +20,10 @@ import sympy
 
 from dace import data, dtypes, symbolic
 from dace.config import Config
-from dace.frontend.python import astutils, preprocessing
+from dace.frontend.python import astutils, parse_session, preprocessing
 from dace.frontend.python.common import (
     DaceSyntaxError,
+    SDFGConvertible,
     closure_array_identities,
     closure_constant_descriptor,
     interpreter_callable,
@@ -32,7 +34,7 @@ from dace.frontend.python.nextgen.common import UnsupportedFeatureError, sdfg_ex
 from dace.frontend.python.nextgen.lowering import call_dispatch, fallback, parse_cache
 from dace.frontend.python.nextgen.lowering.access import DataAccess, indirect_index_reads, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, streams
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement, rule
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, RecordedCall, lower_statement, rule
 from dace.frontend.python.nextgen.lowering.rules.returns import always_returns
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -88,6 +90,29 @@ def is_sdfg_convertible(callee: Any) -> bool:
     return isinstance(callee, SDFG) or hasattr(callee, "__sdfg__")
 
 
+def is_inlined(callee: Any) -> bool:
+    """Whether calls to an object are inlined, which only applies to nested DaCe programs without ``inline=False``."""
+    from dace.frontend.python.parser import DaceProgram  # Avoid import loop
+
+    return isinstance(callee, DaceProgram) and callee.inline and Config.get_bool("frontend", "function_call_regions")
+
+
+def can_parse_in_worker(callee: Any) -> bool:
+    """Whether the SDFG of a called object can be created in another thread or process."""
+    if isinstance(callee, SDFGConvertible):
+        return callee.can_parse_in_worker
+    # As everywhere in the frontend, other classes only need to define ``__sdfg__``
+    return hasattr(callee, "__sdfg__") and getattr(callee, "can_parse_in_worker", True)
+
+
+def _record_call(callee: Any, call: ast.Call, state: LoweringState) -> None:
+    """Records a call for a worker, which creates its SDFG."""
+    given = sdfg_call_arguments(call, state) if can_parse_in_worker(callee) else None
+    if given is not None:
+        convert = functools.partial(create_callee_sdfg, callee, *given)
+        state.recorded_calls.append(RecordedCall(callee, *given, convert))
+
+
 def lower_nested_call(
     target: ast.expr | None, call: ast.Call, callee: Any, statement: ast.stmt, state: LoweringState
 ) -> None:
@@ -102,23 +127,30 @@ def lower_nested_call(
     from dace.frontend.python.parser import DaceProgram  # Avoid import loop
     from dace.sdfg import SDFG
 
-    # Programs with ``inline=False`` keep their own SDFG
-    can_inline = isinstance(callee, DaceProgram) and getattr(callee, "inline", True)
-    if not can_inline or not Config.get_bool("frontend", "function_call_regions"):
-        sdfg = callee if isinstance(callee, SDFG) else _convertible_to_sdfg(callee, call, state)
-        if can_inline and sdfg is None:
-            return _inline_nested_call(target, call, callee, statement, state)
-        if sdfg is None:
-            fallback.fallback_to_callback(
-                statement,
-                state,
-                "SDFG-convertible callee could not produce an SDFG",
-                category="inline-fallback:no-sdfg",
-            )
-            return
-        _lower_sdfg_call(target, call, sdfg, statement, state, callee)
+    if is_inlined(callee):
+        _inline_nested_call(target, call, callee, statement, state)
         return
-    _inline_nested_call(target, call, callee, statement, state)
+    if state.recorded_calls is not None:
+        _record_call(callee, call, state)
+        return
+    session = parse_session.current_session()
+    with session.lock_of(callee) if session is not None else contextlib.nullcontext():
+        # ``to_sdfg`` of a DaCe program creates a new SDFG, but other objects can return the same one for each call
+        sdfg, owns_sdfg = callee, False
+        if not isinstance(callee, SDFG):
+            sdfg, owns_sdfg = _convertible_to_sdfg(callee, call, state)
+        if sdfg is not None:
+            _lower_sdfg_call(target, call, sdfg, statement, state, callee, owns_sdfg)
+            return
+    if isinstance(callee, DaceProgram) and callee.inline:
+        _inline_nested_call(target, call, callee, statement, state)
+        return
+    fallback.fallback_to_callback(
+        statement,
+        state,
+        "SDFG-convertible callee could not produce an SDFG",
+        category="inline-fallback:no-sdfg",
+    )
 
 
 def _inline_nested_call(
@@ -886,19 +918,35 @@ def _bind_call_results(target: ast.expr | None, returned: list[str], statement: 
     )
 
 
-def _convertible_to_sdfg(callee: Any, call: ast.Call, state: LoweringState) -> Any | None:
+def _convertible_to_sdfg(callee: Any, call: ast.Call, state: LoweringState) -> tuple[Any | None, bool]:
     """
     Calls ``__sdfg__`` of an object with the descriptors and compile-time values of the arguments.
 
-    :return: The SDFG, or None if the arguments are unsupported or the method does not return an SDFG. Errors in
-        ``__sdfg__`` propagate to the user.
+    :return: The SDFG, and whether only this call uses it. The SDFG is None if the arguments are unsupported or the
+        method does not return an SDFG. Errors in ``__sdfg__`` propagate to the user.
     """
+    from dace.frontend.python.parser import DaceProgram  # Avoid import loop
     from dace.sdfg import SDFG
 
-    if not hasattr(callee, "__sdfg__"):
-        return None
+    given = sdfg_call_arguments(call, state)
+    if given is None:
+        return None, False
+    session = parse_session.current_session()
+    if session is not None and session.calls:
+        result = session.take_call(callee, parse_session.arguments_key(*given))
+        if result is not None and result.sdfg is not None:
+            return result.sdfg.load(), True
+    sdfg = create_callee_sdfg(callee, *given)
+    return (sdfg, isinstance(callee, DaceProgram)) if isinstance(sdfg, SDFG) else (None, False)
 
-    # Unsupported arguments are not an error of the callee, so the caller creates a callback
+
+def sdfg_call_arguments(call: ast.Call, state: LoweringState) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
+    """
+    Returns the data descriptors or compile-time values that a call passes to ``__sdfg__``.
+
+    :return: The arguments and keywords, or None if ``__sdfg__`` does not support them. This is not an error of the
+        callee, so the call becomes a callback.
+    """
     try:
         arguments = [_sdfg_convertible_argument(argument, state) for argument in call.args]
         keywords = {
@@ -908,16 +956,17 @@ def _convertible_to_sdfg(callee: Any, call: ast.Call, state: LoweringState) -> A
         }
     except Exception:
         return None
+    return tuple(arguments), keywords
 
-    # Errors in ``__sdfg__`` must reach the user rather than turn into a callback
+
+def create_callee_sdfg(callee: Any, arguments: tuple[Any, ...], keywords: dict[str, Any]) -> Any:
+    """Converts a called object to an SDFG. Errors must reach the user rather than turn into a callback."""
     from dace.frontend.python.parser import DaceProgram  # Avoid import loop
 
     if isinstance(callee, DaceProgram):
         # ``__sdfg__`` would simplify the callee, but only the simplification of the caller should decide this
-        sdfg = callee.to_sdfg(*arguments, simplify=False, save=False, **keywords)
-    else:
-        sdfg = callee.__sdfg__(*arguments, **keywords)
-    return sdfg if isinstance(sdfg, SDFG) else None
+        return callee.to_sdfg(*arguments, simplify=False, save=False, **keywords)
+    return callee.__sdfg__(*arguments, **keywords)
 
 
 def _sdfg_convertible_argument(argument: ast.expr, state: LoweringState) -> Any:
@@ -969,7 +1018,8 @@ def _sdfg_positional_parameters(callee: Any, sdfg: Any) -> tuple[list[str | None
 
 def _with_unique_callbacks(sdfg: Any, state: LoweringState, owns_sdfg: bool) -> tuple[Any, bool]:
     """
-    Gives the callbacks that this frontend created in an SDFG names that are unique in the caller.
+    Gives the callbacks that this frontend created in an SDFG other names if the caller uses the names for other
+    functions.
 
     The source code of a callback is only used if the program is loaded from a file. The functions that it calls are
     renamed to the names that they have in the closure of the caller, as two objects can have methods with one name.
@@ -984,9 +1034,14 @@ def _with_unique_callbacks(sdfg: Any, state: LoweringState, owns_sdfg: bool) -> 
     if not owns_sdfg:
         sdfg = copy_sdfg(sdfg)
     callables = state.context.callback_callables
+    known = state.context.callback_functions
+    for name, function in sdfg.callback_objects.items():
+        known.setdefault(name, function)
     objects, sources, mapping, names = {}, {}, dict(sdfg.callback_mapping), {}
     for name, function in sdfg.callback_objects.items():
-        names[name] = new_name = state.context.fresh_name("__nextgen_callback")
+        new_name = name
+        if not _is_same_function(known[name], function):
+            names[name] = new_name = state.context.fresh_callback_name(function)
         mapping.pop(name, None)
         mapping[new_name] = new_name
         objects[new_name] = function
@@ -1005,7 +1060,7 @@ def _with_unique_callbacks(sdfg: Any, state: LoweringState, owns_sdfg: bool) -> 
         source = ast.parse(sdfg.callback_sources[name])
         source.body[0].name = new_name
         sources[new_name] = ast.unparse(astutils.ASTFindReplace(replacements).visit(source))
-    for each in sdfg.all_sdfgs_recursive():
+    for each in sdfg.all_sdfgs_recursive() if names else ():
         each.replace_dict(names)
         node = each.parent_nsdfg_node
         if node is not None:
@@ -1014,16 +1069,32 @@ def _with_unique_callbacks(sdfg: Any, state: LoweringState, owns_sdfg: bool) -> 
     return sdfg, True
 
 
+def _is_same_function(first: types.FunctionType | None, second: types.FunctionType) -> bool:
+    """
+    Whether two callbacks have the same code and use the same objects. The same program can be parsed more than once,
+    for example in different processes.
+    """
+    if first is None or first.__code__ != second.__code__ or first.__defaults__ != second.__defaults__:
+        return first is second
+    return all(
+        parse_session.value_key(first.__globals__.get(name)) == parse_session.value_key(second.__globals__.get(name))
+        for name in parse_session.global_names(first.__code__)
+    )
+
+
 def _lower_sdfg_call(
-    target: ast.expr | None, call: ast.Call, sdfg: Any, statement: ast.stmt, state: LoweringState, callee: Any = None
+    target: ast.expr | None,
+    call: ast.Call,
+    sdfg: Any,
+    statement: ast.stmt,
+    state: LoweringState,
+    callee: Any,
+    owns_sdfg: bool,
 ) -> None:
     """
     Emits an :class:`SDFGCallNode`, which does not inspect the SDFG. Its return containers are registered with the caller.
     """
-    from dace.frontend.python.parser import DaceProgram  # Avoid import loop
-
-    # ``to_sdfg`` of a DaCe program creates a new SDFG, but other objects can return the same one for each call
-    sdfg, owns_sdfg = _with_unique_callbacks(sdfg, state, owns_sdfg=isinstance(callee, DaceProgram))
+    sdfg, owns_sdfg = _with_unique_callbacks(sdfg, state, owns_sdfg)
     arguments: dict[str, str] = {}
     argument_names, constant_names = _sdfg_positional_parameters(callee, sdfg)
     for name, argument in zip(argument_names, call.args):

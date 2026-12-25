@@ -878,6 +878,20 @@ required:
                     tree and converts it into an SDFG. If False, the classic
                     AST-to-SDFG frontend is used instead.
 
+            parse_jobs:
+                type: int
+                title: Number of parallel parsing jobs
+                default: 1
+                description: >
+                    The largest number of nested programs that are parsed at the
+                    same time, like ``make -j``. 1 parses everything in the
+                    current process, and 0 uses all available cores. Programs
+                    are parsed in copies of the current process, or in threads
+                    if Python has no global interpreter lock. Has no effect if
+                    copies are not supported (Windows and macOS) or if the
+                    program already uses other Python threads. Only used by the
+                    next-generation frontend.
+
             boolean_index_strategy:
                 type: str
                 title: Size of the containers of boolean selections

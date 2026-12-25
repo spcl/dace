@@ -5,6 +5,7 @@ Next-generation Python frontend, which lowers preprocessed ``@dace.program`` AST
 """
 
 import ast
+import copy
 import dataclasses
 from typing import Any
 from collections.abc import Sequence
@@ -31,7 +32,7 @@ from dace.frontend.python.nextgen.lowering.mechanisms.reachable_arrays import co
 from dace.frontend.python.nextgen.lowering.mechanisms.return_elision import elide_return_copies
 from dace.frontend.python.nextgen.lowering.mechanisms.runtime_indices import warn_about_runtime_indices
 from dace.frontend.python.nextgen.lowering.mechanisms.thread_local import serialize_thread_local_scopes
-from dace.frontend.python.nextgen.lowering.parse_cache import warm_nested_parses
+from dace.frontend.python.nextgen.lowering.parallel_calls import parse_callees
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.lowering.rules.returns import convert_return_values, warn_about_missing_results
 from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
@@ -90,40 +91,54 @@ def build_schedule_tree(
     pipeline = CanonicalizationPipeline(default_passes(), debug=debug)
     program = pipeline.run(program, pipeline_context)
 
-    # Semantic context, which shares its containers with the tree
-    context = ProgramContext(
-        name, parsed_ast.filename, argtypes, parsed_ast.program_globals, constants or {}, symbolic_arguments
-    )
-    context.closure = closure or context.closure
-    context.foldable_scalar_names = foldable_scalar_names(program.body)
-    context.python_number_names = python_number_names(program.body)
-    context.assigned_source_names = assigned_source_names(program.body)
-    context.data_sourced_scalar_names = data_sourced_scalar_names(program.body)
-    context.callback_callables.update(
-        {name: interpreter_callable(function) for name, function in (callbacks or {}).items()}
-    )
-    for reference_name, (qualified_name, descriptor, identity) in (closure_arrays or {}).items():
-        container = context.register_closure_array(reference_name, qualified_name, descriptor, identity)
-        context.bind(reference_name, container)
+    def create_context(descriptors: dict[int, data.Data]) -> ProgramContext:
+        """Creates the semantic context, with copies of the given descriptors (by ``id``) instead of themselves."""
+        types = {name: descriptors.get(id(descriptor), descriptor) for name, descriptor in argtypes.items()}
+        context = ProgramContext(
+            name, parsed_ast.filename, types, parsed_ast.program_globals, constants or {}, symbolic_arguments
+        )
+        context.closure = closure or context.closure
+        context.foldable_scalar_names = foldable_scalar_names(program.body)
+        context.python_number_names = python_number_names(program.body)
+        context.assigned_source_names = assigned_source_names(program.body)
+        context.data_sourced_scalar_names = data_sourced_scalar_names(program.body)
+        context.callback_callables.update(
+            {name: interpreter_callable(function) for name, function in (callbacks or {}).items()}
+        )
+        for reference_name, (qualified_name, descriptor, identity) in (closure_arrays or {}).items():
+            descriptor = descriptors.get(id(descriptor), descriptor)
+            container = context.register_closure_array(reference_name, qualified_name, descriptor, identity)
+            context.bind(reference_name, container)
+        return context
+
+    def create_state(context: ProgramContext) -> LoweringState:
+        """Creates an empty tree, which shares its containers with the context."""
+        root = tn.ScheduleTreeRoot(
+            name=name,
+            children=[],
+            containers=context.containers,
+            symbols=context.symbols,
+            constants=context.constants,
+            folded_constants=context.folded_constants,
+            callback_mapping=dict(callback_mapping or {}),
+            arg_names=list(arg_names or argtypes.keys()),
+        )
+        return LoweringState(context, TreeEmitter(root))
+
+    def create_separate_state() -> LoweringState:
+        used = [*argtypes.values(), *(descriptor for _, descriptor, _ in (closure_arrays or {}).values())]
+        return create_state(create_context({id(descriptor): copy.deepcopy(descriptor) for descriptor in used}))
+
+    context = create_context({})
 
     warn_about_missing_results(program, context)
 
-    # Parse nested programs in parallel, so that lowering finds them in the cache
-    warm_nested_parses(program.body, context)
-
-    root = tn.ScheduleTreeRoot(
-        name=name,
-        children=[],
-        containers=context.containers,
-        symbols=context.symbols,
-        constants=context.constants,
-        folded_constants=context.folded_constants,
-        callback_mapping=dict(callback_mapping or {}),
-        arg_names=list(arg_names or argtypes.keys()),
-    )
+    # Lowering finds the results in the session of the outermost program
+    parse_callees(program.body, context, create_separate_state)
 
     # Lowering. The number of statements is a lower bound, as inlined functions also advance the progress bar.
-    state = LoweringState(context, TreeEmitter(root))
+    state = create_state(context)
+    root = state.emitter.root
     total_statements = sum(1 for node in ast.walk(program) if isinstance(node, ast.stmt))
     state.progress = OptionalProgressBar(n=total_statements, title=f"Parsing {name}")
     try:

@@ -383,6 +383,9 @@ class ProgramContext:
         #: Preprocessed and canonicalized callees, which all calls share.
         self.parse_cache = CalleeParseCache()
 
+        #: The callbacks of the program and its callees by name. The function is None for those of the program itself.
+        self.callback_functions: dict[str, Any] = {}
+
         self._name_counter = 0
         self._map_label_counters: dict[str, int] = {}
 
@@ -419,6 +422,19 @@ class ProgramContext:
             candidate = f"{prefix}{self._name_counter}"
             self._name_counter += 1
             if candidate not in self.containers and candidate not in self.symbols:
+                return candidate
+
+    def fresh_callback_name(self, function: Any = None) -> str:
+        """
+        Creates the name of a callback. It contains the name of the program, so that the callbacks of most callees can
+        keep their names.
+
+        :param function: The Python function, if it exists already.
+        """
+        while True:
+            candidate = self.fresh_name(f"__nextgen_callback_{self.name}_")
+            if candidate not in self.callback_functions:
+                self.callback_functions[candidate] = function
                 return candidate
 
     def fresh_map_label(self, line: int) -> str:

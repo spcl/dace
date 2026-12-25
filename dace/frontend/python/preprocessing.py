@@ -1834,6 +1834,7 @@ class CallTreeResolver(ast.NodeVisitor):
 
                 child = value.closure_resolver(constant_args, given_args, self.closure)
                 self.closure.nested_closures.append((qualname, child))
+                self.closure.callee_closures[id(value)] = (value, child)
                 self.closure.depends_on_callers |= child.depends_on_callers
             else:
                 self.closure.nested_closures.append((qualname, SDFGClosure()))
