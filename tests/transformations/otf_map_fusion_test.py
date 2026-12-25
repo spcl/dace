@@ -1488,6 +1488,40 @@ def test_no_fusion_into_consume_scope():
     assert np.array_equal(B, A + 1)
 
 
+def test_an_input_whose_name_holds_in_or_out_keeps_its_connectors():
+    sdfg = dace.SDFG("connector_names")
+    for name in ("MIN", "C"):
+        sdfg.add_array(name, [8], dace.float64)
+    sdfg.add_array("B", [8], dace.float64, transient=True)
+    state = sdfg.add_state()
+    doubled = state.add_access("B")
+    state.add_mapped_tasklet(
+        "double",
+        {"i": "0:8"},
+        {"a": dace.Memlet("MIN[i]")},
+        "b = 2 * a",
+        {"b": dace.Memlet("B[i]")},
+        output_nodes={"B": doubled},
+        external_edges=True,
+    )
+    state.add_mapped_tasklet(
+        "shift",
+        {"j": "0:8"},
+        {"a": dace.Memlet("B[j]")},
+        "b = a + 1",
+        {"b": dace.Memlet("C[j]")},
+        input_nodes={"B": doubled},
+        external_edges=True,
+    )
+
+    assert sdfg.apply_transformations_repeated(OTFMapFusion) == 1
+    sdfg.validate()
+
+    MIN, C = np.arange(8, dtype=np.float64), np.zeros(8)
+    sdfg(MIN=MIN, C=C)
+    np.testing.assert_array_equal(C, 2 * MIN + 1)
+
+
 if __name__ == "__main__":
     test_a_producer_ranging_over_a_value_it_reads_is_not_fused()
     # Solver
@@ -1534,6 +1568,8 @@ if __name__ == "__main__":
     test_an_empty_memlet_into_the_consumer_is_not_fused()
     for through_view in [False, True]:
         test_a_producer_whose_input_is_overwritten_before_the_consumer_is_not_fused(through_view)
+    test_an_input_whose_name_holds_in_or_out_keeps_its_connectors()
+
     # Symbol replacement
     test_advanced_replace_nested_sdfg_symbol_mapping()
     test_a_producer_reading_the_intermediate_is_not_fused()

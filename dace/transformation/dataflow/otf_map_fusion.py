@@ -475,9 +475,9 @@ class OTFMapFusion(transformation.SingleStateTransformation):
                             memlet = copy.deepcopy(edge.data)
 
                             if edge.src_conn is not None:
-                                in_connector = edge.src_conn.replace("OUT", "IN")
+                                in_connector = "IN_" + edge.src_conn.removeprefix("OUT_")
                                 if in_connector in connector_mapping:
-                                    out_connector = connector_mapping[in_connector].replace("IN", "OUT")
+                                    out_connector = "OUT_" + connector_mapping[in_connector].removeprefix("IN_")
                                 else:
                                     out_connector = edge.src_conn
 
