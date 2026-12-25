@@ -431,6 +431,12 @@ def test_a_kernel_with_a_guarded_store_computes_what_numpy_does():
     np.testing.assert_allclose(cupy.asnumpy(actual), expected, rtol=1e-14)
 
 
+def test_a_kernel_that_reads_an_element_after_its_guarded_store_is_vectorized():
+    """Reproducer (12-25): with ``spread`` fused into one kernel, the tile conversion raised out of the pass."""
+    report = AutoSpecializeKernels().apply_pass(offloaded(spread, "auto_specialize_spread"), {})
+    assert report and all("vectorized, 2 elements" in line for line in report.values()), report
+
+
 def test_a_branch_every_lane_takes_alike_stays_a_branch():
     """Both arms of WarpX's push type were computed for every element, which took twice the time of the scalar form."""
     sdfg = offloaded(push, "auto_specialize_push")

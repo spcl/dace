@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Masked-write lowering: a frontend boolean-masked assignment ``A[mask] = value``
 lowers (``newast.py``) to a bare-if tasklet ``if __in_cond: __out = value``.
 
@@ -19,6 +20,7 @@ os.environ.setdefault("OMPI_MCA_btl", "self,vader")
 os.environ.setdefault("UCX_VFS_ENABLE", "n")
 
 import ast
+import copy
 
 import numpy as np
 import pytest
@@ -30,6 +32,7 @@ from dace.transformation.dataflow import MapFusionVertical
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
+from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import unlowerable_tasklet_violations
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
 from dace.transformation.passes.vectorization.normalize_masked_write_tasklets import NormalizeMaskedWriteTasklets
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
@@ -297,6 +300,84 @@ def test_a_blend_read_through_an_access_node_in_the_map_tiles_and_matches_numpy(
     expected = np.where(c > 0, x, out)
     sdfg(c=c, x=x, out=out, N=37)
     assert np.array_equal(out, expected)
+
+
+def guarded_store_of_a_scalar(ordered: bool) -> dace.SDFG:
+    """``value = sqrt(x[i]); if value <= 0.5: value = 1; out[i] = 2 value``, the body of one map. The guard reads
+    ``value`` if ``ordered``, else ``x[i]``, and then no path orders the two writes of ``value``."""
+    sdfg = dace.SDFG(f"guarded_store_of_a_scalar_{ordered}")
+    for name in ("x", "out"):
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_scalar("value", dace.float64, transient=True)
+    sdfg.add_scalar("small", dace.bool_, transient=True)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", dict(i="0:N"))
+    x = state.add_read("x")
+    root = state.add_tasklet("root", {"a"}, {"r"}, "r = sqrt(a)")
+    test = state.add_tasklet("test", {"a"}, {"r"}, "r = a <= 0.5")
+    guarded = state.add_tasklet("guarded", {"c"}, {"r"}, "if c:\n    r = 1.0")
+    double = state.add_tasklet("double", {"a"}, {"r"}, "r = 2.0 * a")
+    first, small, last = state.add_access("value"), state.add_access("small"), state.add_access("value")
+    state.add_memlet_path(x, entry, root, dst_conn="a", memlet=dace.Memlet("x[i]"))
+    state.add_edge(root, "r", first, None, dace.Memlet("value[0]"))
+    if ordered:
+        state.add_edge(first, None, test, "a", dace.Memlet("value[0]"))
+    else:
+        state.add_memlet_path(x, entry, test, dst_conn="a", memlet=dace.Memlet("x[i]"))
+    state.add_edge(test, "r", small, None, dace.Memlet("small[0]"))
+    state.add_edge(small, None, guarded, "c", dace.Memlet("small[0]"))
+    state.add_edge(guarded, "r", last, None, dace.Memlet("value[0]", dynamic=True))
+    state.add_edge(last, None, double, "a", dace.Memlet("value[0]"))
+    state.add_memlet_path(double, exit_, state.add_write("out"), src_conn="r", memlet=dace.Memlet("out[i]"))
+    return sdfg
+
+
+def test_a_guarded_store_the_body_reads_later_tiles_and_matches_numpy():
+    """Reproducer (12-25): the write has no store to mask, and the tile conversion raised in the middle of
+    AutoSpecializeKernels (``value[value <= 0.5] = 1.0; width = 2 * value`` in one kernel)."""
+    sdfg = guarded_store_of_a_scalar(ordered=True)
+    VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), target_isa=HOST_ISA, validate=True)).apply_pass(sdfg, {})
+    assert_tiled(sdfg, guarded_store_of_a_scalar(ordered=True))
+    x, out = np.linspace(0.0, 2.0, 37), np.zeros(37)
+    sdfg(x=x, out=out, N=37)
+    root = np.sqrt(x)
+    np.testing.assert_allclose(out, 2.0 * np.where(root <= 0.5, 1.0, root), rtol=1e-14)
+
+
+def test_two_guarded_stores_in_a_row_tile_and_match_numpy():
+    """The second blend reads what the first one wrote. The second guard reads ``x``, so no reader but that blend asks
+    the first write for a value on every lane."""
+    sdfg = guarded_store_of_a_scalar(ordered=True)
+    (state,) = sdfg.states()
+    double = next(node for node in state.nodes() if isinstance(node, nd.Tasklet) and node.label == "double")
+    entry = state.entry_node(double)
+    (read,) = state.in_edges(double)
+    sdfg.add_scalar("large", dace.bool_, transient=True)
+    test = state.add_tasklet("test_large", {"a"}, {"r"}, "r = a >= 1.5")
+    guarded = state.add_tasklet("guarded_large", {"c"}, {"r"}, "if c:\n    r = 3.0")
+    large, last = state.add_access("large"), state.add_access("value")
+    state.add_edge(entry, "OUT_x", test, "a", dace.Memlet("x[i]"))
+    state.add_edge(test, "r", large, None, dace.Memlet("large[0]"))
+    state.add_edge(large, None, guarded, "c", dace.Memlet("large[0]"))
+    state.add_nedge(read.src, guarded, dace.Memlet())
+    state.add_edge(guarded, "r", last, None, dace.Memlet("value[0]", dynamic=True))
+    state.add_edge(last, None, double, "a", dace.Memlet("value[0]"))
+    state.remove_edge(read)
+    sdfg.validate()
+    scalar = copy.deepcopy(sdfg)
+    VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), target_isa=HOST_ISA, validate=True)).apply_pass(sdfg, {})
+    assert_tiled(sdfg, scalar)
+    x, out = np.linspace(0.0, 2.0, 37), np.zeros(37)
+    sdfg(x=x, out=out, N=37)
+    root = np.sqrt(x)
+    np.testing.assert_allclose(out, 2.0 * np.where(x >= 1.5, 3.0, np.where(root <= 0.5, 1.0, root)), rtol=1e-14)
+
+
+def test_a_guarded_store_without_its_old_value_is_refused_before_the_graph_changes():
+    """No edge says which value the lanes keep, so the entry gate names the tasklet."""
+    sdfg = guarded_store_of_a_scalar(ordered=False)
+    ((reason, refused),) = unlowerable_tasklet_violations(sdfg, (8,))
+    assert "'guarded'" in reason and refused.label == "m"
 
 
 if __name__ == "__main__":
