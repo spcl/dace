@@ -503,8 +503,7 @@ def build_guard_states(
     # Preserve ``region.start_block`` while the new guard states are detached: adding an unconnected
     # state creates a second zero-in-degree block, making ``region.start_block`` ambiguous unless pinned.
     if region.number_of_nodes() > 0:
-        if region._start_block is None:
-            region.start_block = region.node_id(region.start_block)
+        region.start_block = region.node_id(region.start_block)
         check_state = region.add_state(f"_scatter_guard_check_{idx_name}")
     else:
         check_state = region.add_state(f"_scatter_guard_check_{idx_name}", is_start_block=True)
@@ -551,12 +550,17 @@ def insert_row_injective_guard(sdfg: SDFG, source: str) -> str:
     rows, cols = sdfg.arrays[source].shape
     row = f"__row_guard_r_{source}"
     original_start = sdfg.start_block
+    # Derive the scatter domain before mutating ``sdfg``: adding a detached ``init`` as start_block
+    # disconnects ``original_start`` from the CFG entry until the guard loop is wired in below.
+    domain = scatter_index_domain(sdfg, source)
     init = sdfg.add_state(f"_row_guard_init_{source}", is_start_block=True)
     loop = LoopRegion(f"_row_guard_{source}", f"{row} < {rows}", row, f"{row} = 0", f"{row} = {row} + 1", sdfg=sdfg)
     sdfg.add_node(loop)
     sdfg.add_symbol(total, dtypes.int64)
     window = ScatterIndexSlice(dim=1, offset="0", extent=str(cols), stride="1", fixed={0: row})
-    check, no_trap, count, flag = build_guard_states(sdfg, source, emit_trap=False, index_slice=window, region=loop)
+    check, no_trap, count, flag = build_guard_states(
+        sdfg, source, emit_trap=False, index_slice=window, region=loop, domain=domain, derive_domain=False
+    )
     found = loop.add_state(f"_row_guard_found_{source}")
     summed = loop.add_state(f"_row_guard_sum_{source}")
     loop.add_edge(check, found, dace.InterstateEdge(assignments={flag: count}))

@@ -19,6 +19,7 @@ from dace.libraries.blas.blas_helpers import (
 )
 from dace.libraries.sparse import environments, sparse_dialect
 from dace.libraries.sparse.block import csr_block_sdfg
+from dace.libraries.sparse.nodes.csrmv import mkl_sparse_operands
 from dace.libraries.sparse.staging import (
     CONNECTORS,
     needs_copy,
@@ -260,24 +261,17 @@ class ExpandCSRMMMKL(ExpandTransformation):
 
         opt = {}
 
-        opt["arr_prefix"] = "_conn" if copy_cin else ""
         opt["func"] = func
 
         opt["opA"] = "SPARSE_OPERATION_NON_TRANSPOSE"
 
         opt["layout"] = "SPARSE_LAYOUT_ROW_MAJOR" if layout.row_major else "SPARSE_LAYOUT_COLUMN_MAJOR"
 
-        code = ""
-        if dtype in (dace.complex64, dace.complex128):
-            code = f"""
+        code = f"""
             {dtype.ctype} alpha = {alpha};
             {dtype.ctype} beta = {beta};
             """
-            opt["alpha"] = "&alpha"
-            opt["beta"] = "&beta"
-        else:
-            opt["alpha"] = alpha
-            opt["beta"] = beta
+        opt.update(mkl_sparse_operands(dtype, "_conn" if copy_cin else ""))
 
         opt["nrows"] = c.shape[0]
         opt["ncols"] = c.shape[1]
@@ -289,13 +283,13 @@ class ExpandCSRMMMKL(ExpandTransformation):
 
         code += """
             sparse_matrix_t __csrA;
-            {func}_create_csr(&__csrA, SPARSE_INDEX_BASE_ZERO, {arows}, {acols}, {arr_prefix}_a_rows, {arr_prefix}_a_rows + 1, {arr_prefix}_a_cols, {arr_prefix}_a_vals);
+            {func}_create_csr(&__csrA, SPARSE_INDEX_BASE_ZERO, {arows}, {acols}, {rows}, {rows} + 1, {cols}, {vals});
             struct matrix_descr __descrA;
             __descrA.type = SPARSE_MATRIX_TYPE_GENERAL;
             __descrA.mode = SPARSE_FILL_MODE_UPPER;
             __descrA.diag = SPARSE_DIAG_NON_UNIT;
 
-            {func}_mm({opA}, {alpha}, __csrA, __descrA, {layout}, {arr_prefix}_b, {ncols}, {ldb}, {beta}, {arr_prefix}_c, {ldc});
+            {func}_mm({opA}, {alpha}, __csrA, __descrA, {layout}, {x}, {ncols}, {ldb}, {beta}, {y}, {ldc});
         """.format_map(opt)
 
         tasklet = dace.sdfg.nodes.Tasklet(

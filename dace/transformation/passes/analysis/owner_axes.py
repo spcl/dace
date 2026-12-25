@@ -43,14 +43,24 @@ def writes_meet(state: SDFGState, entry: nodes.MapEntry, name: str, params: set[
     written = [e.data.get_dst_subset(e, state) for e in edges]
     if any(subset is None for subset in written):
         return True
+    if one_position(written, params):
+        return False
+    windows = [propagate_memlet(state, Memlet(data=name, subset=w), entry, False).subset for w in written]
+    return windows_meet(windows, SymbolResolver().facts_at(state, entry))
+
+
+def one_position(written: list[subsets.Subset], params: set[str]) -> bool:
+    """Whether every write of ``written`` names the same index in the dimensions that name ``params``, and some
+    dimension does."""
     positions = [
         [(dim, *rng) for dim, rng in enumerate(subset.ndrange()) if params & {str(s) for e in rng for s in names_of(e)}]
         for subset in written
     ]
-    if positions[0] and all(same_position(positions[0], other) for other in positions[1:]):
-        return False
-    facts = SymbolResolver().facts_at(state, entry)
-    windows = [propagate_memlet(state, Memlet(data=name, subset=w), entry, False).subset for w in written]
+    return bool(positions[0]) and all(same_position(positions[0], other) for other in positions[1:])
+
+
+def windows_meet(windows: list[subsets.Subset], facts: symbolic.Facts) -> bool:
+    """Whether two of ``windows``, the elements each write reaches over its whole scope, may share one."""
     return any(
         subsets.intersects(first, second, facts) is not symbolic.Truth.FALSE
         for first, second in itertools.combinations(windows, 2)

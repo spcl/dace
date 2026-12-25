@@ -1,13 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-import copy
-
 from ordered_set import OrderedSet
 
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
-from dace import dtypes
+from dace import dtypes, symbolic
 from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers
 from dace.libraries.blas import environments as blas_environments
@@ -30,6 +28,92 @@ class ExpandGetrsPure(ExpandTransformation):
         raise (NotImplementedError)
 
 
+def check_common_vendor_getrs(node: "Getrs", parent_state, parent_sdfg):
+    """Verify in-place ``_rhs_in``/``_rhs_out`` aliasing and contiguous ``_ipiv`` for vendor ``?getrs``."""
+    if not blas_helpers.same_memory(node, parent_state, "_rhs_in", "_rhs_out"):
+        raise ValueError(f"Getrs {node.label}: _rhs_in and _rhs_out must refer to the same array slice (in-place)")
+    ipiv_op = blas_helpers.operand(node, parent_state, parent_sdfg, "_ipiv")
+    if len(ipiv_op.shape) != 1 or symbolic.equal(ipiv_op.strides[0], 1) is not True:
+        raise NotImplementedError(
+            f"Getrs {node.label}: _ipiv has strides {ipiv_op.strides}, and the LAPACK call needs contiguous pivots. "
+            "Copy it into an array of its own first."
+        )
+
+
+def prepare_host_getrs(node: "Getrs", parent_state, parent_sdfg):
+    """Return ``(lapack_order, lda, ldb)`` for LAPACKE ``?getrs``, refusing unsupported layouts."""
+    check_common_vendor_getrs(node, parent_state, parent_sdfg)
+    op_a = blas_helpers.operand(node, parent_state, parent_sdfg, "_a")
+    op_rhs = blas_helpers.operand(node, parent_state, parent_sdfg, "_rhs_in")
+    layout_a = blas_helpers.matrix_layout(op_a)
+    if layout_a is None:
+        raise NotImplementedError(
+            f"Getrs {node.label}: _a has strides {op_a.strides} and must be contiguous along one axis"
+        )
+    if symbolic.equal(op_rhs.shape[0], op_a.shape[0]) is False:
+        raise ValueError(f"Getrs {node.label}: RHS rows {op_rhs.shape[0]} must match A order {op_a.shape[0]}")
+    lda = layout_a.leading[0]
+    if len(op_rhs.shape) == 1:
+        if layout_a.row_major:
+            return "LAPACK_ROW_MAJOR", lda, op_rhs.strides[0]
+        if symbolic.equal(op_rhs.strides[0], 1) is not True:
+            raise NotImplementedError(
+                f"Getrs {node.label}: column-major LAPACK needs a contiguous 1-D _rhs_in, got strides {op_rhs.strides}"
+            )
+        return "LAPACK_COL_MAJOR", lda, op_a.shape[0]
+    if layout_a.row_major and symbolic.equal_valued(1, op_rhs.shape[1]):
+        return "LAPACK_ROW_MAJOR", lda, op_rhs.strides[0]
+    layout_rhs = blas_helpers.matrix_layout(op_rhs)
+    if layout_rhs is None or layout_rhs.row_major != layout_a.row_major:
+        raise NotImplementedError(
+            f"Getrs {node.label}: _a (strides {op_a.strides}) and _rhs_in (strides {op_rhs.strides}) "
+            "must share one contiguous matrix layout for LAPACKE."
+        )
+    order = "LAPACK_ROW_MAJOR" if layout_a.row_major else "LAPACK_COL_MAJOR"
+    return order, lda, layout_rhs.leading[0]
+
+
+def prepare_gpu_getrs(node: "Getrs", parent_state, parent_sdfg):
+    """Return ``(rhs_count, lda, ldb)`` for cuSolverDn / hipSolverDn ``?getrs``, refusing unsupported layouts."""
+    check_common_vendor_getrs(node, parent_state, parent_sdfg)
+    op_a = blas_helpers.operand(node, parent_state, parent_sdfg, "_a")
+    op_rhs = blas_helpers.operand(node, parent_state, parent_sdfg, "_rhs_in")
+    layout_a = blas_helpers.matrix_layout(op_a)
+    if layout_a is None:
+        raise NotImplementedError(
+            f"Getrs {node.label}: _a has strides {op_a.strides} and must be contiguous along one axis"
+        )
+    lda = layout_a.leading[0]
+    if len(op_rhs.shape) == 1:
+        if symbolic.equal(op_rhs.strides[0], 1) is not True:
+            raise NotImplementedError(
+                f"Getrs {node.label}: GPU solver needs a contiguous 1-D _rhs_in, got strides {op_rhs.strides}. "
+                "Copy it into an array of its own first."
+            )
+        if symbolic.equal(op_rhs.shape[0], op_a.shape[0]) is False:
+            raise ValueError(f"Getrs {node.label}: RHS length {op_rhs.shape[0]} must match A order {op_a.shape[0]}")
+        return 1, lda, op_rhs.shape[0]
+    layout_rhs = blas_helpers.matrix_layout(op_rhs)
+    if layout_rhs is None:
+        raise NotImplementedError(
+            f"Getrs {node.label}: _rhs_in has strides {op_rhs.strides} and must be contiguous along one axis"
+        )
+    if layout_rhs.row_major:
+        # Callers stage column-major data (``Solve`` / ``LUSolve`` transpose B into ``[nrhs, n]``), so the
+        # right-hand sides are the descriptor's rows and its columns are the solve's ``n``.
+        if symbolic.equal(op_rhs.shape[1], op_a.shape[0]) is False:
+            raise ValueError(
+                f"Getrs {node.label}: row-major staged _rhs_in columns {op_rhs.shape[1]} must match A order {op_a.shape[0]}"
+            )
+        return op_rhs.shape[0], lda, layout_rhs.leading[0]
+    # Fortran-order ``[n, nrhs]`` buffer is column-major directly.
+    if symbolic.equal(op_rhs.shape[0], op_a.shape[0]) is False:
+        raise ValueError(
+            f"Getrs {node.label}: column-major _rhs_in rows {op_rhs.shape[0]} must match A order {op_a.shape[0]}"
+        )
+    return op_rhs.shape[1], lda, layout_rhs.leading[0]
+
+
 @dace.library.expansion
 class ExpandGetrsOpenBLAS(ExpandTransformation):
     environments = [blas_environments.openblas.OpenBLAS, blas_environments.openblas.OpenBLASLapack]
@@ -39,7 +123,7 @@ class ExpandGetrsOpenBLAS(ExpandTransformation):
         (desc_a, stride_a, rows_a, cols_a), (desc_rhs, stride_rhs, rows_rhs, cols_rhs), desc_ipiv, desc_res = (
             node.validate(parent_sdfg, parent_state)
         )
-        blas_helpers.require_rows(node, parent_state, parent_sdfg, "_a", "_rhs_in", "_ipiv")
+        order, stride_a, stride_rhs = prepare_host_getrs(node, parent_state, parent_sdfg)
         dtype = desc_a.dtype.base_type
         lapack_dtype = blas_helpers.to_blastype(dtype.type).lower()
         cast = ""
@@ -51,7 +135,7 @@ class ExpandGetrsOpenBLAS(ExpandTransformation):
             raise (NotImplementedError)
 
         n = n or node.n
-        code = f"_res = LAPACKE_{lapack_dtype}getrs(LAPACK_ROW_MAJOR, '{node.trans}', {rows_a}, {cols_rhs}, {cast}_a, {stride_a}, _ipiv, {cast}_rhs_in, {stride_rhs});"
+        code = f"_res = LAPACKE_{lapack_dtype}getrs({order}, '{node.trans}', {rows_a}, {cols_rhs}, {cast}_a, {stride_a}, _ipiv, {cast}_rhs_in, {stride_rhs});"
         tasklet = dace.sdfg.nodes.Tasklet(
             node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
         )
@@ -67,7 +151,7 @@ class ExpandGetrsMKL(ExpandTransformation):
         (desc_a, stride_a, rows_a, cols_a), (desc_rhs, stride_rhs, rows_rhs, cols_rhs), desc_ipiv, desc_res = (
             node.validate(parent_sdfg, parent_state)
         )
-        blas_helpers.require_rows(node, parent_state, parent_sdfg, "_a", "_rhs_in", "_ipiv")
+        order, stride_a, stride_rhs = prepare_host_getrs(node, parent_state, parent_sdfg)
         dtype = desc_a.dtype.base_type
         lapack_dtype = blas_helpers.to_blastype(dtype.type).lower()
         cast = ""
@@ -79,7 +163,7 @@ class ExpandGetrsMKL(ExpandTransformation):
             raise (NotImplementedError)
 
         n = n or node.n
-        code = f"_res = LAPACKE_{lapack_dtype}getrs(LAPACK_ROW_MAJOR, '{node.trans}', {rows_a}, {cols_rhs}, {cast}_a, {stride_a}, _ipiv, {cast}_rhs_in, {stride_rhs});"
+        code = f"_res = LAPACKE_{lapack_dtype}getrs({order}, '{node.trans}', {rows_a}, {cols_rhs}, {cast}_a, {stride_a}, _ipiv, {cast}_rhs_in, {stride_rhs});"
         tasklet = dace.sdfg.nodes.Tasklet(
             node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
         )
@@ -97,6 +181,7 @@ class ExpandGetrsGPUSolver(ExpandTransformation):
         (desc_a, stride_a, rows_a, cols_a), (desc_rhs, stride_rhs, rows_rhs, cols_rhs), desc_ipiv, desc_res = (
             node.validate(parent_sdfg, parent_state)
         )
+        rhs_count, stride_a, stride_rhs = prepare_gpu_getrs(node, parent_state, parent_sdfg)
         dtype = desc_a.dtype.base_type
         veclen = desc_a.dtype.veclen
 
@@ -106,17 +191,6 @@ class ExpandGetrsGPUSolver(ExpandTransformation):
         n = n or node.n
         if veclen != 1:
             n /= veclen
-
-        # NOTE: In the case where the RHS is only a single vector (1D array),
-        # cuSOLVER still expects ldb to be the "number of rows"
-        nrhs = rows_rhs
-        if len(desc_rhs.shape) == 1:
-            stride_rhs = rows_rhs
-            rhs_count = 1
-        else:
-            # Callers stage column-major data (``Solve`` transposes B into ``[nrhs, n]``), so the
-            # right-hand sides are the descriptor's ROWS; its columns are the solve's ``n``.
-            rhs_count = rows_rhs
 
         code = cls.environments[0].handle_setup_code(node) + cls.call(
             func, cuda_type, rows_a, rhs_count, stride_a, stride_rhs, node.trans
@@ -174,6 +248,7 @@ class Getrs(dace.sdfg.nodes.LibraryNode):
     # Global properties
     #: Its expansions read the operands from the memlet subsets
     operand_subsets = "squeeze"
+    matrix_connectors = ("_a",)
     implementations = {
         "OpenBLAS": ExpandGetrsOpenBLAS,
         "MKL": ExpandGetrsMKL,
@@ -205,22 +280,9 @@ class Getrs(dace.sdfg.nodes.LibraryNode):
         in_edges = blas_helpers.data_in_edges(self, state)
         if len(in_edges) != 3:
             raise ValueError("Expected exactly three inputs to getrs")
-        in_memlets = [None] * 2
-        for _, _, _, conn, data in in_edges:
-            if conn == "_a":
-                in_memlets[0] = data
-            elif conn == "_rhs_in":
-                in_memlets[1] = data
         out_edges = blas_helpers.data_out_edges(self, state)
         if len(out_edges) != 2:
             raise ValueError("Expected exactly two outputs from getrs")
-        out_memlets = out_edges[0].data
-
-        # Squeeze input memlets
-        squeezed1 = copy.deepcopy(in_memlets[0].subset)
-        squeezed1.squeeze()
-        squeezed2 = copy.deepcopy(in_memlets[1].subset)
-        squeezed2.squeeze()
 
         desc_a, desc_rhs_in, desc_rhs_out, desc_ipiv, desc_res = None, None, None, None, None
         for e in state.in_edges(self):
@@ -242,20 +304,30 @@ class Getrs(dace.sdfg.nodes.LibraryNode):
         if desc_ipiv.dtype.base_type != dace.dtypes.int32:
             raise ValueError("Pivot input must be an integer array!")
 
-        stride_a = blas_helpers.operand(self, state, sdfg, "_a").strides[0]
-        shape_a = squeezed1.size()
-        rows_a = shape_a[0]
-        cols_a = shape_a[1]
-
-        stride_rhs = blas_helpers.operand(self, state, sdfg, "_rhs_in").strides[0]
-        shape_rhs = squeezed2.size()
-        rows_rhs = shape_rhs[0]
-        if len(shape_rhs) < 2:
-            cols_rhs = 1
-        else:
-            cols_rhs = shape_rhs[1]
-
-        if rows_a != cols_a:
+        op_a = blas_helpers.operand(self, state, sdfg, "_a")
+        if len(op_a.shape) != 2:
+            raise ValueError("Matrix A must be 2-dimensional")
+        rows_a, cols_a = op_a.shape
+        if symbolic.equal(rows_a, cols_a) is False:
             raise ValueError("Matrix A must be square")
+        layout_a = blas_helpers.matrix_layout(op_a)
+        if layout_a is None:
+            raise ValueError("Matrix A must be contiguous along one dimension")
+        stride_a = layout_a.leading[0]
+
+        op_rhs = blas_helpers.operand(self, state, sdfg, "_rhs_in")
+        shape_rhs = op_rhs.shape
+        if len(shape_rhs) == 1:
+            rows_rhs = shape_rhs[0]
+            cols_rhs = 1
+            stride_rhs = op_rhs.strides[0]
+        elif len(shape_rhs) == 2:
+            rows_rhs, cols_rhs = shape_rhs
+            layout_rhs = blas_helpers.matrix_layout(op_rhs)
+            if layout_rhs is None and not symbolic.equal_valued(1, cols_rhs):
+                raise ValueError("RHS matrix must be contiguous along one dimension")
+            stride_rhs = layout_rhs.leading[0] if layout_rhs is not None else op_rhs.strides[0]
+        else:
+            raise ValueError("RHS must be 1-dimensional or 2-dimensional")
 
         return (desc_a, stride_a, rows_a, cols_a), (desc_rhs, stride_rhs, rows_rhs, cols_rhs), desc_ipiv, desc_res

@@ -92,9 +92,10 @@ CASES = [
         ["hipsolverDnZpotrf(", "(hipDoubleComplex*)_xin"],
     ),
     (
+        # The solver reads column-major: the two right-hand sides are the rows of a C-order B
         Getrs("getrs"),
-        {"_a": ("A", [4, 4], F64), "_rhs_in": ("B", [4, 2], F64), "_ipiv": ("p", [4], dace.int32)},
-        {"_rhs_out": ("B", [4, 2], F64), "_res": ("info", [1], dace.int32)},
+        {"_a": ("A", [4, 4], F64), "_rhs_in": ("B", [2, 4], F64), "_ipiv": ("p", [4], dace.int32)},
+        {"_rhs_out": ("B", [2, 4], F64), "_res": ("info", [1], dace.int32)},
         "hipSolverDn",
         ["hipsolverDnDgetrs(", "HIPSOLVER_OP_N"],
     ),

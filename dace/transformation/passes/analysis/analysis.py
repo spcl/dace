@@ -1691,6 +1691,9 @@ def writes_whole_array(state: SDFGState, edge: Edge[Memlet], desc: dt.Data) -> b
     # one write, propagated alone through its maps, must cover the extent, and its volume must fill that subset
     # (``aa[i, i]`` over a map is ``aa[0:N, 0:N]`` with volume N).
     if isinstance(edge.src, nd.ExitNode):
+        # An edge from outside into the body, as the state of a callback, leaves the exit without an entry
+        if state.entry_node(edge.src) is None:
+            return False
         alone = [propagated_alone(state, leaf) for leaf in state.memlet_tree(edge).leaves() if not leaf.data.is_empty()]
         return any(
             symbolic.provably_equal(memlet.volume, memlet.subset.num_elements())

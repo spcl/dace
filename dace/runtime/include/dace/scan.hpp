@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Header-only prefix-scan routines for the DaCe Scan library node's parallel CPU
 // expansion (+, *, min, max; inclusive and exclusive, plus a seeded inclusive form).
@@ -1065,15 +1066,24 @@ namespace dace {
 
         namespace detail {
 
-            // Random-access view of every stride-th element from origin, so a residue class looks
-            // contiguous to fold_affine / scan_incl_affine.
+            // Random-access iterator over every stride-th element from origin, so a residue class and a
+            // stepped operand look contiguous to the routines above.
             template <typename It>
             struct strided_view {
+                using iterator_category = std::random_access_iterator_tag;
+                using value_type = typename std::iterator_traits<It>::value_type;
+                using difference_type = long;
+                using pointer = It;
+                using reference = typename std::iterator_traits<It>::reference;
+
                 It base;
                 long origin;
                 long stride;
 
-                inline auto operator[](long i) const -> decltype(base[0]) { return base[origin + i * stride]; }
+                inline reference operator[](long i) const { return base[origin + i * stride]; }
+                inline reference operator*() const { return base[origin]; }
+                inline strided_view operator+(long n) const { return {base, origin + n * stride, stride}; }
+                inline long operator-(const strided_view &other) const { return (origin - other.origin) / stride; }
             };
 
             template <typename It>

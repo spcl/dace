@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the ``MinimizeAccessStrides`` canonicalization pass: map nests and loop nests.
 
 The pass permutes perfectly-nested, single-parameter map dimensions so the
@@ -38,7 +39,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow import MapExpansion
-from dace.transformation.passes.minimize_access_strides import MinimizeAccessStrides
+from dace.transformation.passes.minimize_access_strides import MinimizeAccessStrides, score_accesses, score_to_float
 
 K, N, M = (dace.symbol(s) for s in ("K", "N", "M"))
 NN = dace.symbol("N", nonnegative=True)
@@ -1024,6 +1025,20 @@ def test_trapezoid_interchange_is_faster():
     unit, aa_unit = best(build(True))
     assert np.allclose(aa_strided, aa_unit)
     assert unit * 2 < strided, f"unit-stride {unit:.4f}s not faster than strided {strided:.4f}s"
+
+
+def test_constant_strides_score_as_a_number():
+    """``i`` strides 320 in one array and 64 in the other: its score is 64, which the passes compare with ``<``. With a
+    symbolic stride among them the score stays unknown to :func:`score_to_float`."""
+    sdfg = dace.SDFG("constant_strides")
+    begins = [dace.symbolic.pystr_to_symbolic(index) for index in ("i", "0")]
+    accesses = []
+    for name, row in (("wide", 320), ("narrow", 64), ("by_symbol", N)):
+        _, desc = sdfg.add_array(name, [8, row], dace.float64)
+        accesses.append((desc, dace.Memlet(f"{name}[i, 0]"), begins))
+    smallest = score_accesses(accesses[:2], ["i"])["i"][0]
+    assert smallest == 64 and smallest < 65
+    assert score_to_float(score_accesses(accesses, ["i"])["i"][0]) == float("inf")
 
 
 if __name__ == "__main__":

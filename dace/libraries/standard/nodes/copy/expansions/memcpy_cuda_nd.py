@@ -27,7 +27,8 @@ if TYPE_CHECKING:
 class ExpandMemcpyCUDANDStrided(ExpandTransformation):
     """Fallback for >=3D-strided cross-boundary copies that can't collapse to one
     ``gpuMemcpyAsync`` / ``cudaMemcpy2DAsync``: a Sequential map issuing one ``gpuMemcpyAsync``
-    per row over every collapsed dim except the chunk axis (``stride == 1`` both sides)."""
+    per row over every collapsed dim except the chunk axis (``stride == 1`` both sides). Without such an axis (a
+    stepped slice, ``h[:, ::2]``), the innermost axis goes as one pitched copy of one-element rows."""
 
     environments = [environments.CUDA]
 
@@ -54,18 +55,19 @@ class ExpandMemcpyCUDANDStrided(ExpandTransformation):
             if in_strides_collapsed[d] == 1 and out_strides_collapsed[d] == 1:
                 chunk_dim = d
                 break
-        if chunk_dim is None:
+        stepped = chunk_dim is None
+        if stepped and any(symbolic.inequal_symbols(a, b) for a, b in zip(in_shape_collapsed, out_shape_collapsed)):
             raise NotImplementedError(
-                "ExpandCUDANDStrided requires at least one common stride-1 axis on both sides "
-                f"(got src_strides={in_strides_collapsed}, dst_strides={out_strides_collapsed})."
+                "ExpandCUDANDStrided requires a common stride-1 axis or equal collapsed shapes on both sides "
+                f"(got src_shape={in_shape_collapsed}, dst_shape={out_shape_collapsed})."
             )
 
         ctype = inp.dtype.ctype
-        chunk = sym2cpp(in_shape_collapsed[chunk_dim])
+        chunk = "1" if stepped else sym2cpp(in_shape_collapsed[chunk_dim])
         kind = _memcpy_kind(inp, out)
         backend = get_gpu_backend()
 
-        if ndims == 1:
+        if ndims == 1 and not stepped:
             code = (
                 f"DACE_GPU_CHECK({backend}MemcpyAsync({OUTPUT_CONNECTOR_NAME}, {INPUT_CONNECTOR_NAME}, "
                 f"{chunk} * sizeof({ctype}), {kind}, {CURRENT_STREAM_NAME}));"
@@ -84,9 +86,14 @@ class ExpandMemcpyCUDANDStrided(ExpandTransformation):
         # outer axes: a 3D interior is one call, not one per row. HIP refuses a pitched copy out of pooled
         # memory whose rows end exactly at the pitch, so a pooled operand keeps one gpuMemcpyAsync per row.
         pooled = backend == "hip" and (getattr(inp, "pool", False) or getattr(out, "pool", False))
-        pitched = 0 if pooled or chunk_dim != ndims - 1 else pitched_axes(in_strides_collapsed, out_strides_collapsed)
+        if pooled or (not stepped and chunk_dim != ndims - 1):
+            pitched = 0
+        else:
+            pitched = 1 if stepped else pitched_axes(in_strides_collapsed, out_strides_collapsed)
         if pitched:
             map_axes = list(range(ndims - pitched))
+        elif stepped:
+            map_axes = list(range(ndims))
         else:
             map_axes = [d for d in range(ndims) if d != chunk_dim]
         map_params = free_parameters([f"__cpy_i{d}" for d in map_axes], ctx.sdfg.arrays.values())
@@ -109,16 +116,11 @@ class ExpandMemcpyCUDANDStrided(ExpandTransformation):
         out_memlet = dace.memlet.Memlet(data=ctx.out_name, subset=_row_subset(ctx.out_shape_collapsed))
         inner_in, inner_out = "_in", "_out"
         if pitched:
-            code = _pitched_copy_code(
-                backend,
-                inner_out,
-                inner_in,
-                in_shape_collapsed[ndims - pitched :],
-                in_strides_collapsed[ndims - pitched :],
-                out_strides_collapsed[ndims - pitched :],
-                ctype,
-                kind,
-            )
+            box = [in_shape_collapsed, in_strides_collapsed, out_strides_collapsed]
+            box = [values[ndims - pitched :] for values in box]
+            if stepped:  # one-element rows, the stride as the pitch
+                box = [values + [1] for values in box]
+            code = _pitched_copy_code(backend, inner_out, inner_in, *box, ctype, kind)
         else:
             code = (
                 f"DACE_GPU_CHECK({backend}MemcpyAsync({inner_out}, {inner_in}, "

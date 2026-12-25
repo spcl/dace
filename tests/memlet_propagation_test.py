@@ -701,9 +701,9 @@ def test_propagate_tile_through_symexpr(use_exact: bool):
     """
     Tests propagating through (1) bounded symbolic expressions; and (2) tiling expressions.
 
-    A ``SymExpr(exact, approx)`` range bound propagates the subset through its exact part, so the clipped tiles
-    of ``MapTiling`` stay in bounds, and the volume through its approximation, which makes the memlet dynamic
-    ("up to" the full tile).
+    A ``SymExpr(exact, approx)`` range bound propagates the subset through its exact part, so the clipped tiles of
+    ``MapTiling`` stay in bounds, and the volume through its approximation, the full tile. The memlet is not dynamic:
+    the GPU passes take a dynamic memlet for an access that may not happen.
     """
     TS = 128
     N = dace.symbol("N")
@@ -729,12 +729,9 @@ def test_propagate_tile_through_symexpr(use_exact: bool):
         [(tile_i, sympy.Min(N - 1, tile_i + TS - 1), 1), (tile_j, sympy.Min(M - 1, tile_j + TS - 1), 1)]
     )
     assert result.subset == expected, result.subset
-    if use_exact:
-        assert not result.dynamic
-        assert dace.symbolic.simplify(result.volume - expected.num_elements()) == 0, result.volume
-    else:
-        assert result.dynamic
-        assert result.volume == TS * TS, result.volume
+    assert not result.dynamic
+    volume = expected.num_elements() if use_exact else TS * TS
+    assert dace.symbolic.simplify(result.volume - volume) == 0, result.volume
 
     # Through the tile map: the clipped tiles cover exactly the array
     outer = propagate_subset(
@@ -746,9 +743,9 @@ def test_propagate_tile_through_symexpr(use_exact: bool):
         defined_variables=[N, M],
     )
     assert outer.subset == dace.subsets.Range.from_array(arr), outer.subset
-    assert outer.dynamic
+    # The exact volume of a clipped tile depends on the tile parameters, which the outside does not know
+    assert outer.dynamic == use_exact
     if not use_exact:
-        # A bounded volume: up to the full tiles (an exact clipped volume depends on the tile parameters)
         assert outer.volume == TS * TS * sympy.ceiling(N / TS) * sympy.ceiling(M / TS), outer.volume
 
 

@@ -768,10 +768,18 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                     and any(not e.data.is_empty() for e in state.out_edges(o))
                     and not any(ap.writes_whole_array(state, e, desc) for e in state.in_edges(o))
                 ]
-                # An upstream reader runs BEFORE this write and cannot observe it.
-                upstream = sdutil.find_upstream_nodes(node, state) if readers else ()
-                if any(r not in upstream for r in readers):
-                    return False
+                # A reader upstream of a write runs BEFORE it and cannot observe it. Merged access nodes take writes
+                # from different times, so the reader has to be upstream of every one of them: a zero fill and the
+                # later result share a node while a fold onto another node of the container starts from the fill.
+                if readers:
+                    writers = [e.src for e in state.in_edges(node) if not e.data.is_empty()]
+                    before_all = (
+                        set.intersection(*({w, *sdutil.find_upstream_nodes(w, state)} for w in writers))
+                        if writers
+                        else sdutil.find_upstream_nodes(node, state)
+                    )
+                    if any(r not in before_all for r in readers):
+                        return False
 
             # If it is a stream and is read somewhere in the state, it may be popped after pushing
             if isinstance(desc, data.Stream) and node.data in access_set[0]:

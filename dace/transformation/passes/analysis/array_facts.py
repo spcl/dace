@@ -1804,7 +1804,15 @@ def sympy_logic(value: Any) -> Any:
     or ``Not`` guard accepts as an argument (it refuses a DaCe function with a ``TypeError``)."""
     if not isinstance(value, sympy.Basic):
         return value
-    return value.replace(symbolic.AND, sympy.And).replace(symbolic.OR, sympy.Or)
+
+    def connect(node: sympy.Basic) -> sympy.Basic:
+        # sympy's connectives take Booleans only: a flag read from an array leaves its AND or OR opaque
+        if not all(isinstance(arg, sympy.logic.boolalg.Boolean) for arg in node.args):
+            return node
+        return (sympy.And if isinstance(node, symbolic.AND) else sympy.Or)(*node.args)
+
+    # Both heads in one walk from the leaves up: ``a and (b or c)`` needs the inner one first
+    return value.replace(lambda node: isinstance(node, (symbolic.AND, symbolic.OR)), connect)
 
 
 def truth_values(bindings: dict[str, Any]) -> dict[str, Any]:
