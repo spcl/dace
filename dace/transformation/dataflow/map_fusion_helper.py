@@ -3,7 +3,7 @@
 import copy
 import dataclasses
 import itertools
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 import sympy
@@ -856,6 +856,7 @@ def anti_dependences(
 
     A nested scope stands for its whole body: a reader by its exit, a writer by its entry. An access node at the
     boundary only passes the access on: the nodes reading out of it read, the nodes writing into it write.
+    An access node deeper in a body counts too: the second body may store a value, read it back and store it again.
 
     :param state: The state of both Maps.
     :param first_entry: The entry of the first Map.
@@ -881,6 +882,10 @@ def anti_dependences(
     for edge in state.in_edges(state.exit_node(first_entry)):
         if not edge.data.is_empty() and edge.data.data is not None:
             readers.setdefault(edge.data.data, []).append(edge.src)
+    for name, edge in inner_accesses(state, first_entry):
+        node = edge.dst if isinstance(edge.src, nodes.AccessNode) and edge.src.data == name else edge.src
+        node = state.exit_node(node) if isinstance(node, nodes.EntryNode) else node
+        readers.setdefault(name, []).append(node)
     pairs: list[tuple[nodes.Node, nodes.Node]] = []
     for edge in state.in_edges(second_exit):
         if edge.data.is_empty() or edge.data.data not in readers:
@@ -898,7 +903,24 @@ def anti_dependences(
         for writer in found or [edge.src]:
             writer = state.entry_node(writer) if isinstance(writer, nodes.ExitNode) else writer
             pairs.extend((reader, writer) for reader in readers[edge.data.data] if reader is not writer)
-    return pairs
+    for name, edge in inner_accesses(state, state.entry_node(second_exit)):
+        if isinstance(edge.dst, nodes.AccessNode) and edge.dst.data == name:
+            writer = state.entry_node(edge.src) if isinstance(edge.src, nodes.ExitNode) else edge.src
+            pairs.extend((reader, writer) for reader in readers.get(name, ()) if reader is not writer)
+    return list(dict.fromkeys(pairs))
+
+
+def inner_accesses(
+    state: dace.SDFGState, entry: nodes.MapEntry
+) -> Iterator[tuple[str, graph.MultiConnectorEdge[dace.Memlet]]]:
+    """Each data edge of an access node directly in the body of the Map ``entry`` that does not cross the Map's
+    boundary, with the container of the access node."""
+    boundary = (entry, state.exit_node(entry))
+    for node in state.scope_children()[entry]:
+        if isinstance(node, nodes.AccessNode):
+            for edge in state.all_edges(node):
+                if not edge.data.is_empty() and edge.src not in boundary and edge.dst not in boundary:
+                    yield node.data, edge
 
 
 def keep_anti_dependences(state: dace.SDFGState, pairs: list[tuple[nodes.Node, nodes.Node]]) -> None:
