@@ -1,4 +1,5 @@
 # Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """An empty ordering memlet into or out of a library node is not a data operand.
 
 A pass that orders a node after another write adds such an edge. The validation of a library node counted every edge
@@ -32,6 +33,8 @@ class Case(NamedTuple):
     outputs: dict[str | None, tuple[tuple[int, ...], type]]
     #: Connector to what NumPy returns there; absent where only the baseline check applies
     expected: dict[str | None, np.ndarray]
+    #: Output connector to the input connector whose container it overwrites, for LAPACK calls that work in place
+    in_place: dict[str, str] = {}
 
 
 def rand(*shape: int) -> np.ndarray:
@@ -130,14 +133,22 @@ def eigh() -> Case:
 
 
 def getrf() -> Case:
+    factors = DIAGONAL_DOMINANT.copy()  # diagonally dominant: no row is exchanged
+    for k in range(N):
+        factors[k + 1 :, k] /= factors[k, k]
+        factors[k + 1 :, k + 1 :] -= np.outer(factors[k + 1 :, k], factors[k, k + 1 :])
     outputs = {"_xout": out(N, N), "_ipiv": out(N, dtype=np.int32), "_res": out(1, dtype=np.int32)}
-    return Case(lapack.Getrf("getrf"), {"_xin": DIAGONAL_DOMINANT}, outputs, {})
+    expected = {"_xout": factors, "_ipiv": PIVOTS, "_res": np.zeros(1)}
+    return Case(lapack.Getrf("getrf"), {"_xin": DIAGONAL_DOMINANT}, outputs, expected, {"_xout": "_xin"})
 
 
 def getrs() -> Case:
-    inputs = {"_a": DIAGONAL_DOMINANT, "_rhs_in": rand(N), "_ipiv": PIVOTS}
+    rhs = rand(N)
+    inputs = {"_a": DIAGONAL_DOMINANT, "_rhs_in": rhs, "_ipiv": PIVOTS}
     outputs = {"_rhs_out": out(N), "_res": out(1, dtype=np.int32)}
-    return Case(lapack.Getrs("getrs"), inputs, outputs, {})
+    lower, upper = np.tril(DIAGONAL_DOMINANT, -1) + np.eye(N), np.triu(DIAGONAL_DOMINANT)
+    expected = {"_rhs_out": np.linalg.solve(upper, np.linalg.solve(lower, rhs)), "_res": np.zeros(1)}
+    return Case(lapack.Getrs("getrs"), inputs, outputs, expected, {"_rhs_out": "_rhs_in"})
 
 
 def getri() -> Case:
@@ -198,10 +209,14 @@ def run(case: Callable[[], Case], order_in: bool, order_out: bool) -> dict[str |
         args[name] = value.copy()
     results: dict[str | None, np.ndarray] = {}
     for conn, (shape, dtype) in spec.outputs.items():
-        name = container("out", conn)
-        sdfg.add_array(name, shape, dace.dtypes.typeclass(dtype))
+        if conn in spec.in_place:
+            name = container("in", spec.in_place[conn])
+        else:
+            name = container("out", conn)
+            sdfg.add_array(name, shape, dace.dtypes.typeclass(dtype))
+            args[name] = np.zeros(shape, dtype)
         state.add_edge(spec.node, conn, state.add_write(name), None, dace.Memlet.from_array(name, sdfg.arrays[name]))
-        results[conn] = args[name] = np.zeros(shape, dtype)
+        results[conn] = args[name]
     if order_in:
         sdfg.add_array("gate_before", [1], dace.float64)
         state.add_nedge(state.add_read("gate_before"), spec.node, dace.Memlet())
