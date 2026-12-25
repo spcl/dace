@@ -138,7 +138,7 @@ dace = [
     "libraries/**/include/**/*",
     "libraries/**/*.cmake",
     "viewer/webclient/dist/*.js",
-    "viewer/webclient/external_libs/**/*",
+    "viewer/webclient/external_lib/**/*",
     "viewer/webclient/*.css",
     "viewer/webclient/*.html",
     "viewer/templates/**/*",
