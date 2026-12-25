@@ -1662,6 +1662,13 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             resolved_sets.append(set(resolved_names))
             repeated.append({name for name, count in collections.Counter(resolved_names).items() if count > 1})
         read_map_1, write_map_1, read_map_2, write_map_2 = access_sets
+        # A read through the enclosing scope names no AccessNode, so nothing would route the first Map's value to it:
+        #  fused, it runs in no order with the write
+        if any(
+            isinstance(e.src, nodes.EntryNode) and not e.data.is_empty() and e.data.data in resolved_sets[1]
+            for e in state.in_edges(second_map_entry)
+        ):
+            return True
         # Multiple accesses to one container from a single scope node are unanalyzable here.
         written_twice = repeated[1] | repeated[3]
         reads = resolved_sets[0] | resolved_sets[2]

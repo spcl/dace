@@ -8,6 +8,7 @@ from dace import SDFG, SDFGState, dtypes, properties, symbolic
 from dace.memlet import Memlet
 from dace.sdfg import nodes, utils
 from dace.sdfg.analysis import cfg
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import helpers
 from dace.transformation import transformation as pm
 
@@ -151,6 +152,22 @@ class PruneConnectors(pm.SingleStateTransformation):
         # Read before the pruning: a node it leaves without input breaks the scope dictionary
         exit_node = nsdfg_state.exit_node(scope) if scope is not None else None
 
+        # The access nodes outside, by the edge that ties them to the scope: with a pruned path goes its order
+        entering = [
+            path[0]
+            for conn in prune_in
+            for e in nsdfg_state.in_edges_by_connector(nsdfg, conn)
+            for path in [nsdfg_state.memlet_path(e)]
+            if isinstance(path[0].src, nodes.AccessNode)
+        ]
+        leaving = [
+            path[-1]
+            for conn in prune_out
+            for e in nsdfg_state.out_edges_by_connector(nsdfg, conn)
+            for path in [self.path_out_of_scope(nsdfg_state, e, exit_node)]
+            if isinstance(path[-1].dst, nodes.AccessNode)
+        ]
+
         # An access node inside the scope whose only reader goes would end inside it
         read = (
             [e.src for conn in prune_in for e in nsdfg_state.in_edges_by_connector(nsdfg, conn)]
@@ -182,6 +199,7 @@ class PruneConnectors(pm.SingleStateTransformation):
         if scope is not None:
             for node in written:
                 self._settle_unwritten_node(nsdfg_state, node, scope, exit_node)
+        self.keep_order(nsdfg_state, entering, leaving)
 
         for conn in prune_in:
             if conn in nsdfg.sdfg.arrays and conn not in all_data_used:
@@ -191,6 +209,51 @@ class PruneConnectors(pm.SingleStateTransformation):
             if conn in nsdfg.sdfg.arrays and conn not in all_data_used:
                 # If the data is now unused, we can purge it from the SDFG
                 nsdfg.sdfg.remove_data(conn)
+
+    @staticmethod
+    def path_out_of_scope(
+        state: SDFGState, edge: MultiConnectorEdge[Memlet], exit_node: nodes.ExitNode | None
+    ) -> list[MultiConnectorEdge[Memlet]]:
+        """The memlet path of ``edge``, continued through an access node in the scope that only hands the container on
+        to ``exit_node``."""
+        path = state.memlet_path(edge)
+        node = path[-1].dst
+        while exit_node is not None and isinstance(node, nodes.AccessNode):
+            onward = state.out_edges(node)
+            if not onward or any(e.dst is not exit_node or e.data.is_empty() for e in onward):
+                break
+            path = state.memlet_path(onward[0])
+            node = path[-1].dst
+        return path
+
+    @staticmethod
+    def keep_order(
+        state: SDFGState, entering: list[MultiConnectorEdge[Memlet]], leaving: list[MultiConnectorEdge[Memlet]]
+    ) -> None:
+        """Keep the order that pruned paths gave with empty memlets.
+
+        A container that passes through a scope unwritten still orders what comes after the scope behind its earlier
+        writer: ``fill -> m -> map -> m -> fold``. Without the edges ``fill`` and ``fold`` may run in either order.
+
+        :param state: The state holding the nested SDFG.
+        :param entering: The first edges of the pruned input paths.
+        :param leaving: The last edges of the pruned output paths.
+        """
+        needed: set[str] = set()
+        for edge in leaving:
+            node = edge.dst
+            if node in state.nodes() and edge.src in state.nodes() and state.out_degree(node) > 0:
+                needed.add(node.data)
+                if not state.edges_between(edge.src, node):
+                    state.add_nedge(edge.src, node, Memlet())
+        for edge in entering:
+            node, scope = edge.src, edge.dst
+            if node not in state.nodes() or state.in_degree(node) == 0 or state.edges_between(node, scope):
+                continue
+            end = state.exit_node(scope) if isinstance(scope, nodes.EntryNode) else scope
+            # A write of the container that stays has to follow the earlier one as well
+            if node.data in needed or any(e.data.data == node.data for e in state.out_edges(end)):
+                state.add_nedge(node, scope, Memlet())
 
     @staticmethod
     def _settle_unwritten_node(
