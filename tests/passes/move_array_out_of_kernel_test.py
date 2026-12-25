@@ -1988,6 +1988,47 @@ def test_slope_sign_of_a_max_min_and_sum_takes_the_sign_their_terms_share() -> N
     assert slope_sign(sympy.Max(N, -N), N, facts) is None
 
 
+def kernel_reading_a_constant_table(size: int) -> tuple[dace.SDFG, np.ndarray]:
+    """``out[i] = 2 * table[i] + x[i]`` in a kernel over a constant ``table`` of the device code."""
+    table = np.linspace(-1.0, 3.0, size)
+    sdfg = dace.SDFG(f"kernel_reading_a_constant_table_{size}")
+    for name in ("x", "out"):
+        sdfg.add_array(name, [size], dace.float64, storage=GLOBAL)
+    sdfg.add_array("table", [size], dace.float64, transient=True)
+    sdfg.add_constant("table", table, dace.data.Array(dace.float64, [size]))
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("rows", {"i": f"0:{size}"}, schedule=GPU_DEVICE)
+    scale = state.add_tasklet("scale", {"t": None, "a": None}, {"r": None}, "r = 2.0 * t + a")
+    read = state.add_access("table")
+    state.add_nedge(entry, read, dace.Memlet())
+    state.add_edge(read, None, scale, "t", dace.Memlet("table[i]"))
+    state.add_memlet_path(state.add_read("x"), entry, scale, dst_conn="a", memlet=dace.Memlet("x[i]"))
+    state.add_memlet_path(scale, exit_node, state.add_write("out"), src_conn="r", memlet=dace.Memlet("out[i]"))
+    sdfg.validate()
+    return sdfg, table
+
+
+@pytest.mark.parametrize("size", [LIMIT, LIMIT + 4])
+def test_a_constant_table_is_not_moved_out_of_its_kernel(size: int):
+    """The device code holds the values of a constant: an array allocated outside would have none."""
+    sdfg, _ = kernel_reading_a_constant_table(size)
+    sdfg.arrays["table"].storage = REGISTER  # As the offload leaves a transient that only a kernel uses
+    MoveArrayOutOfKernel().apply_pass(sdfg, {})
+    assert sdfg.arrays["table"].storage != GLOBAL
+    assert tuple(sdfg.arrays["table"].shape) == (size,)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("size", [LIMIT, LIMIT + 4])
+def test_a_kernel_reads_the_values_of_a_constant_table(size: int):
+    import cupy as cp
+
+    sdfg, table = kernel_reading_a_constant_table(size)
+    x, out = np.arange(size, dtype=np.float64), cp.zeros(size)
+    sdfg(x=cp.asarray(x), out=out)
+    np.testing.assert_allclose(cp.asnumpy(out), 2.0 * table + x, rtol=1e-14)
+
+
 if __name__ == "__main__":
     test_a_loop_transient_the_gpu_target_forces_onto_the_stack_is_moved_out_of_the_kernel()
     test_tile_extent(sympy.Min(N - 1, B_I + 31), B_I, 32)
@@ -2081,3 +2122,6 @@ if __name__ == "__main__":
     test_a_copy_into_a_lifted_array_naming_only_its_source_gains_the_kernel_index()
     test_slope_sign_of_a_max_min_and_sum_takes_the_sign_their_terms_share()
     test_an_extent_is_folded_after_the_copy_that_brings_its_counts_to_the_device()
+    for size in (LIMIT, LIMIT + 4):
+        test_a_constant_table_is_not_moved_out_of_its_kernel(size)
+        test_a_kernel_reads_the_values_of_a_constant_table(size)
