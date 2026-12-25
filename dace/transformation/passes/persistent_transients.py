@@ -17,8 +17,8 @@ from dace.transformation import transformation
 #: Storages a Persistent allocation can live in; the rest (registers, pinned, thread-local, shared) are scoped.
 PERSISTENT_STORAGES = (dtypes.StorageType.CPU_Heap, dtypes.StorageType.GPU_Global, dtypes.StorageType.Default)
 
-#: Lifetimes a promotion would DEMOTE: Global belongs to the program, External to the caller.
-#: Lifetimes this pass may replace. Any other ``Scope`` or ``Region`` level is the caller's explicit request.
+#: Lifetimes this pass may replace. Any other ``Scope`` or ``Region`` level is the caller's explicit request, Global
+#: belongs to the program, and External to the caller.
 WIDENABLE_LIFETIMES = (
     dtypes.AllocationLifetime.Automatic,
     dtypes.AllocationLifetime.State,
