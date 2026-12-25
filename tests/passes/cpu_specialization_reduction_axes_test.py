@@ -699,9 +699,9 @@ def test_a_map_of_few_iterations_hands_the_team_to_the_inner_map_that_owns_the_s
         np.testing.assert_allclose(total, expected, rtol=1e-12)
 
 
-def spinor_folds(nested: bool) -> dace.SDFG:
+def spinor_folds(nested: bool, block: tuple[str, str] = ("bands", "waves")) -> dace.SDFG:
     """``out[j, p * stride + i] += scaled[j, i]`` for ``p < P``, ``scaled`` filled by a map of the same body: per spinor
-    component ``p``, one block of every band, in a nested SDFG or directly in the map over ``p``."""
+    component ``p``, one ``block`` of bands and waves, in a nested SDFG or directly in the map over ``p``."""
     sizes = {name: dace.symbol(name, dace.int64) for name in ("P", "bands", "waves", "stride")}
     shape = [sizes["bands"], sizes["P"] * sizes["stride"]]
     sdfg = dace.SDFG(f"spinor_folds_{'nested' if nested else 'direct'}")
@@ -718,7 +718,7 @@ def spinor_folds(nested: bool) -> dace.SDFG:
     outer, outer_exit = state.add_map("components", {"p": "0:P"})
     inside = body.add_state() if nested else state
     before, behind = ([], []) if nested else ([outer], [outer_exit])
-    ranges = {"j": "0:bands", "i": "0:waves"}
+    ranges = {"j": f"0:{block[0]}", "i": f"0:{block[1]}"}
     fill, fill_exit = inside.add_map("fill", ranges)
     fold, fold_exit = inside.add_map("fold", ranges)
     twice = inside.add_tasklet("twice", {"a"}, {"b"}, "b = 2 * a")
@@ -773,6 +773,22 @@ def test_a_short_axis_of_blocks_it_may_not_own_hands_the_team_to_the_maps_inside
             expected[:, p * 30 : p * 30 + 25] += 2 * psi[:, p * 30 : p * 30 + 25]
         sdfg(psi=psi, out=out, P=components, bands=7, waves=25, stride=30)
         np.testing.assert_allclose(out, expected, rtol=1e-12)
+
+
+# Reproducer: omen_distributed and scattering_self_energies fold blocks of 10 x 10 orbitals. The version for few trips
+# gave the team to maps of 100 iterations, too few to pay for a region
+@pytest.mark.parametrize(("block", "versioned"), [(("10", "10"), False), (("16", "16"), True)])
+def test_maps_inside_with_too_few_literal_iterations_get_no_version_of_their_own(
+    block: tuple[str, str], versioned: bool
+):
+    sdfg = spinor_folds(nested=True, block=block)
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
+    assert ("few_trips" in {region.label for region in sdfg.all_control_flow_regions(recursive=True)}) == versioned
+    if not versioned:
+        code = sdfg.generate_code()[0].clean_code
+        [pragma] = [line.strip() for line in code.splitlines() if "#pragma omp parallel" in line]
+        following = code[code.index(pragma) :].split("for (", 1)[1]
+        assert following.split("{")[0].count("p < P") == 1, code
 
 
 def test_a_library_node_in_a_short_axis_keeps_its_team():
