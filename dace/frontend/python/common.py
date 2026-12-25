@@ -235,6 +235,10 @@ class SDFGClosure:
     # Trace of called functions (as their `id`) until this point
     callstack: list[int]
 
+    # Whether another chain of callers could lead to another closure, because a nested function was not parsed due to
+    # recursion or the maximum depth of the chain
+    depends_on_callers: bool
+
     def __init__(self):
         self.closure_constants = {}
         self.closure_arrays = {}
@@ -244,6 +248,7 @@ class SDFGClosure:
         self.array_mapping = {}
         self.callstack = []
         self.function_args = []
+        self.depends_on_callers = False
 
     def specialization(self):
         """Constants and callees folded into a function argument, including its nested calls."""

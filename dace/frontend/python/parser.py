@@ -9,7 +9,6 @@ import sys
 import types as pytypes
 import warnings
 from collections.abc import Callable, Sequence
-from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, ForwardRef, Union, get_args, get_origin
 
 import sympy
@@ -17,10 +16,11 @@ import sympy
 from dace import data, dtypes, hooks, symbolic
 from dace.config import Config
 from dace.data import Data, create_datadescriptor
-from dace.frontend.python import astutils, cached_program, newast, preprocessing
+from dace.frontend.python import astutils, cached_program, newast, parse_session, preprocessing
 from dace.frontend.python import common as pycommon
 from dace.sdfg import SDFG
 from dace.sdfg import utils as sdutils
+from dace.sdfg.copying import StoredSDFG
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 
 if TYPE_CHECKING:
@@ -35,11 +35,6 @@ except ImportError:
     mpi4py = None
 
 ArgTypes = dict[str, Data]
-
-#: The SDFGs of the programs that were parsed for the current outermost program, which can call them many times
-_PARSED_PROGRAMS: ContextVar["dict[DaceProgram, dict[cached_program.ProgramCacheKey, SDFG]] | None"] = ContextVar(
-    "parsed_programs", default=None
-)
 
 
 def _get_argnames(f) -> list[str]:
@@ -462,8 +457,13 @@ class DaceProgram(pycommon.SDFGConvertible):
             return {k: eval(v, self.global_vars) if isinstance(v, str) else v for k, v in reevaluate.items()}
 
     def closure_resolver(self, constant_args, given_args, parent_closure=None):
-        _, closure = self._preprocess(constant_args, given_args, parent_closure)
-        return closure
+        def resolve() -> "pycommon.SDFGClosure":
+            return self._preprocess(constant_args, given_args, parent_closure)[1]
+
+        session = parse_session.current_session()
+        if session is None or parent_closure is None:
+            return resolve()
+        return session.resolve_closure(self, constant_args, given_args, parent_closure, resolve)
 
     def _preprocess(self, constant_args, given_args, parent_closure=None):
         # Parse allowed global variables
@@ -1169,6 +1169,11 @@ class DaceProgram(pycommon.SDFGConvertible):
             **(preprocessing.next_frontend_options() if next_frontend else {}),
         )
 
+        # The closures of nested programs are shared by all their callers, which can modify the descriptors
+        for name, (qualname, descriptor, evaluate, nested) in closure.closure_arrays.items():
+            if nested and next_frontend:
+                closure.closure_arrays[name] = (qualname, copy.deepcopy(descriptor), evaluate, nested)
+
         self._set_closure(closure, removed_args)
 
         return parsed_ast, closure, argtypes, removed_args, gvars, specified
@@ -1233,22 +1238,21 @@ class DaceProgram(pycommon.SDFGConvertible):
         Generates the SDFG of a DaCe program, or copies it if the program that is being parsed already called this
         program with the same argument types and closure. See :meth:`_generate_new_pdp`.
         """
-        parsed = _PARSED_PROGRAMS.get()
-        if parsed is None or not Config.get_bool("frontend", "use_nextgen"):
-            token = _PARSED_PROGRAMS.set({})
-            try:
+        if not Config.get_bool("frontend", "use_nextgen"):
+            return self._generate_new_pdp(args, kwargs, simplify)
+        session = parse_session.current_session()
+        if session is None:
+            with parse_session.parse_session():
                 return self._generate_new_pdp(args, kwargs, simplify)
-            finally:
-                _PARSED_PROGRAMS.reset(token)
 
-        sdfgs = parsed.setdefault(self, {})
+        sdfgs = session.programs.setdefault(self, {})
         if sdfgs:  # The closure is only known after parsing the program once
             existing = sdfgs.get(self._parsed_key(args, kwargs))
             if existing is not None:
-                return copy.deepcopy(existing), False
+                return existing.load(), False
         sdfg, cached = self._generate_new_pdp(args, kwargs, simplify)
         if not cached:
-            sdfgs[self._parsed_key(args, kwargs)] = copy.deepcopy(sdfg)  # The caller can modify the result
+            sdfgs[self._parsed_key(args, kwargs)] = StoredSDFG(sdfg)  # The caller can modify the result
         return sdfg, cached
 
     def _parsed_key(self, args: tuple[Any], kwargs: dict[str, Any]) -> cached_program.ProgramCacheKey:

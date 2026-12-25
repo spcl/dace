@@ -164,7 +164,7 @@ def _dace_program_calls(body: list[ast.stmt], context) -> Iterator[tuple[ast.Cal
     """
     Finds the ``@dace.program`` calls in canonical statements. The callee is either a constant that preprocessing
     embedded or a global variable. Opaque statements and tasklets have no AST fields, so their contents are not
-    included.
+    included. Programs with ``inline=False`` are converted to their own SDFG instead.
     """
     from dace.frontend.python.parser import DaceProgram  # Avoid import loop
 
@@ -179,5 +179,5 @@ def _dace_program_calls(body: list[ast.stmt], context) -> Iterator[tuple[ast.Cal
                 value = context.globals.get(node.func.id)
                 if isinstance(value, DaceProgram):
                     callee = value
-            if callee is not None:
+            if callee is not None and callee.inline:
                 yield node, callee

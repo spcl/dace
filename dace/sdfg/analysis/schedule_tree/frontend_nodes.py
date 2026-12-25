@@ -15,6 +15,7 @@ from dace.frontend.python.common import DaceSyntaxError
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.sdfg.copying import copy_sdfg
 from dace.sdfg.replace import replace_datadesc_names
 from dace.sdfg.sdfg import SDFG, InterstateEdge
 from dace.sdfg.state import (
@@ -65,7 +66,8 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
         Converts an SDFG call to a nested SDFG. Arguments that name containers become connectors in the directions the
         callee accesses them, all others are passed as symbols.
         """
-        inner = copy.deepcopy(node.sdfg)
+        inner = node.sdfg if node.owns_sdfg else copy_sdfg(node.sdfg)
+        node.owns_sdfg = False  # The SDFG is part of the result now
         containers = self._ctx.root.containers
         connections: dict[str, str] = {}  # Callee container -> caller container
         symbol_mapping: dict[str, Any] = {}

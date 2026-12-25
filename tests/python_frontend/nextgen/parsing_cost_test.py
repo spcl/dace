@@ -10,9 +10,12 @@ import numpy as np
 import pytest
 
 import dace
-from dace.frontend.python import parser
+from dace.frontend.python import parse_session, parser, preprocessing
+from dace.frontend.python.common import SDFGClosure
 from dace.frontend.python.nextgen.semantics import accesses, context
 from dace.memlet import Memlet
+from dace.sdfg import dealias
+from dace.sdfg.copying import StoredSDFG, copy_sdfg
 from dace.transformation.passes import write_conflict_resolution
 
 
@@ -277,6 +280,142 @@ def test_writes_to_constant_positions_need_no_proof(monkeypatch):
     assert calls["proven_nonnegative"] == 0
 
 
+def test_closures_are_resolved_once(monkeypatch):
+    """Without sharing them, each of the programs resolves the closures of all programs that it calls again."""
+
+    def level(called):
+        class Level:
+            def __init__(self):
+                self.values = np.ones(10)
+
+            @dace.method(inline=False)
+            def __call__(self, a):
+                a[:] = a + self.values
+                if called is not None:
+                    called(a)
+
+        return Level()
+
+    outermost = None
+    for _ in range(5):
+        outermost = level(outermost)
+
+    @dace.program
+    def program(a: dace.float64[10]):
+        outermost(a)
+
+    calls = _counted(monkeypatch, preprocessing, "preprocess_dace_program")
+    sdfg = program.to_sdfg(simplify=False)
+    assert calls["preprocess_dace_program"] == 1 + 2 * 5  # Each called program is a closure once and parsed once
+    assert sum(not array.transient for array in sdfg.arrays.values()) == 1 + 5
+    a = np.ones(10)
+    program(a)
+    assert np.all(a == 6)
+
+
+def test_shared_closures_depend_on_the_callers():
+    """A function that is already among the callers is a recursion, which an existing closure does not show."""
+
+    @dace.program
+    def called(a: dace.float64[10]):
+        a[0] = 1
+
+    resolved = []
+
+    def resolve():
+        closure = SDFGClosure()
+        closure.callstack = [1, 2]
+        resolved.append(closure)
+        return closure
+
+    session = parse_session.ParseSession()
+    parent, recursion, deep, stopped = (SDFGClosure() for _ in range(4))
+    recursion.callstack = [2, 5]
+    deep.callstack = list(range(100, 100 + dace.Config.get("frontend", "implicit_recursion_depth")))
+    first = session.resolve_closure(called, {0: 1.0}, {"a"}, parent, resolve)
+    assert session.resolve_closure(called, {0: 1.0}, {"a"}, parent, resolve) is first and len(resolved) == 1
+    session.resolve_closure(called, {0: 1.0}, {"a"}, recursion, resolve)
+    session.resolve_closure(called, {0: 1.0}, {"a"}, deep, resolve)
+    session.resolve_closure(called, {0: 2.0}, {"a"}, parent, resolve)
+    session.resolve_closure(called, {0: 1}, {"a"}, parent, resolve)
+    session.resolve_closure(called, {0: 1.0}, set(), parent, resolve)
+    assert len(resolved) == 6
+
+    stopped.depends_on_callers = True
+    session.resolve_closure(called, {}, set(), parent, lambda: stopped)
+    assert session.resolve_closure(called, {}, set(), parent, resolve) is not stopped
+
+
+def test_stored_sdfg_shares_callbacks():
+    def callback():
+        return 1
+
+    sdfg = dace.SDFG("outer")
+    inner = dace.SDFG("inner")
+    inner.add_state()
+    inner.callback_objects = {"callback": callback}
+    sdfg.add_state().add_nested_sdfg(inner, {}, {})
+    stored = StoredSDFG(sdfg)
+    assert inner.callback_objects == {"callback": callback}
+    first, second = stored.load(), stored.load()
+    assert first is not second and first.hash_sdfg() == sdfg.hash_sdfg()
+    assert copy_sdfg(inner).parent_sdfg is None and inner.parent_sdfg is sdfg
+    assert [each.callback_objects for each in first.all_sdfgs_recursive()] == [{}, {"callback": callback}]
+
+    # Objects that cannot be pickled
+    sdfg.constants_prop["value"] = (dace.data.Scalar(dace.pyobject()), lambda: 1)
+    assert StoredSDFG(sdfg).load().constants_prop.keys() == {"value"}
+
+
+def test_sdfg_of_other_objects_is_not_modified():
+    """An object can return the same SDFG for each call, so the conversion must copy it."""
+
+    @dace.program
+    def add_one(a: dace.float64[10]):
+        a[:] = a + 1
+
+    class SameSDFG:
+        def __init__(self):
+            self.sdfg = add_one.to_sdfg(simplify=False)
+
+        def __sdfg__(self, *args, **kwargs):
+            return self.sdfg
+
+        def __sdfg_signature__(self):
+            return ["a"], []
+
+    same = SameSDFG()
+    before = same.sdfg.hash_sdfg()
+
+    @dace.program
+    def program(a: dace.float64[10], b: dace.float64[10]):
+        same(a)
+        same(b)
+
+    sdfg = program.to_sdfg(simplify=False)
+    nested = [node.sdfg for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.NestedSDFG)]
+    assert same.sdfg not in nested and len(set(map(id, nested))) == len(nested)
+    assert same.sdfg.parent is None and same.sdfg.hash_sdfg() == before
+
+
+def test_unchanged_descriptions_are_not_passed_down():
+    """Nested SDFGs that already describe a container in the same way as the caller are left alone."""
+    sdfg = dace.SDFG("outer")
+    sdfg.add_array("a", [10], dace.float64)
+    inner = dace.SDFG("inner")
+    inner.add_array("a", [10], dace.float64)
+    state = sdfg.add_state()
+    node = state.add_nested_sdfg(inner, {"a"}, {})
+    state.add_edge(state.add_read("a"), None, node, "a", Memlet("a[0:10]"))
+    kept = inner.arrays["a"]
+    dealias.rebase_descendants(sdfg, "a", copy.deepcopy(sdfg.arrays["a"]), sdfg.arrays["a"])
+    assert inner.arrays["a"] is kept
+    old = copy.deepcopy(sdfg.arrays["a"])
+    sdfg.arrays["a"].storage = dace.StorageType.CPU_Heap
+    dealias.rebase_descendants(sdfg, "a", old, sdfg.arrays["a"])
+    assert inner.arrays["a"].storage == dace.StorageType.CPU_Heap
+
+
 def test_copies_of_immutable_and_mutable_parts():
     assert copy.deepcopy(dace.float64) is dace.float64
     structure = dace.data.Structure({"x": dace.float64}, name="Point").dtype
@@ -308,7 +447,12 @@ if __name__ == "__main__":
     test_repeated_nested_program_with_a_changed_closure()
     test_called_sdfg_without_propagated_memlets()
     test_copies_of_immutable_and_mutable_parts()
+    test_shared_closures_depend_on_the_callers()
+    test_stored_sdfg_shares_callbacks()
+    test_sdfg_of_other_objects_is_not_modified()
+    test_unchanged_descriptions_are_not_passed_down()
     for test in (
+        test_closures_are_resolved_once,
         test_repeated_nested_programs_are_parsed_once,
         test_called_sdfgs_are_not_processed_again,
         test_writes_to_constant_positions_need_no_proof,

@@ -1797,6 +1797,7 @@ class CallTreeResolver(ast.NodeVisitor):
         if not isinstance(program, DaceProgram):
             for name, array in program.__sdfg_closure__().items():
                 child.closure_arrays[name] = (name, data.create_datadescriptor(array), lambda array=array: array, False)
+        self.closure.depends_on_callers |= child.depends_on_callers
         self.closure.function_args.append((value, child.specialization()))
         self.closure.nested_closures.append((getattr(value, "__name__", type(value).__name__), child))
 
@@ -1831,9 +1832,9 @@ class CallTreeResolver(ast.NodeVisitor):
                 # Get given arguments from signature and args/kwargs
                 given_args = self._get_given_args(node, value)
 
-                self.closure.nested_closures.append(
-                    (qualname, value.closure_resolver(constant_args, given_args, self.closure))
-                )
+                child = value.closure_resolver(constant_args, given_args, self.closure)
+                self.closure.nested_closures.append((qualname, child))
+                self.closure.depends_on_callers |= child.depends_on_callers
             else:
                 self.closure.nested_closures.append((qualname, SDFGClosure()))
         except DaceRecursionError:  # Parsing failed in a nested context, raise
@@ -2313,8 +2314,10 @@ def preprocess_dace_program(
     if parent_closure is not None:
         fid = id(f)
         if fid in parent_closure.callstack:
+            parent_closure.depends_on_callers = True
             raise DaceRecursionError(fid)
         if len(parent_closure.callstack) > Config.get("frontend", "implicit_recursion_depth"):
+            parent_closure.depends_on_callers = True
             raise TypeError(
                 "Implicit (automatically parsed) recursion depth "
                 "exceeded. Functions below this call will not be "

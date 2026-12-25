@@ -36,6 +36,7 @@ from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_
 from dace.frontend.python.nextgen.lowering.rules.returns import always_returns
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.sdfg.copying import copy_sdfg
 from dace.utils import find_new_name, prod
 
 
@@ -966,18 +967,22 @@ def _sdfg_positional_parameters(callee: Any, sdfg: Any) -> tuple[list[str | None
     return list(getattr(sdfg, "arg_names", None) or []), constants
 
 
-def _with_unique_callbacks(sdfg: Any, state: LoweringState) -> Any:
+def _with_unique_callbacks(sdfg: Any, state: LoweringState, owns_sdfg: bool) -> tuple[Any, bool]:
     """
-    Copies an SDFG whose callbacks were created by this frontend, and gives them names that are unique in the caller.
+    Gives the callbacks that this frontend created in an SDFG names that are unique in the caller.
 
     The source code of a callback is only used if the program is loaded from a file. The functions that it calls are
     renamed to the names that they have in the closure of the caller, as two objects can have methods with one name.
 
-    :return: The copy, or the SDFG itself if it has no such callbacks.
+    :param sdfg: The called SDFG.
+    :param state: The lowering state of the caller.
+    :param owns_sdfg: Whether only this call uses the SDFG. It is copied otherwise, if it has such callbacks.
+    :return: The SDFG or its copy, and whether only this call uses it.
     """
     if not sdfg.callback_objects:
-        return sdfg
-    sdfg = copy.deepcopy(sdfg)
+        return sdfg, owns_sdfg
+    if not owns_sdfg:
+        sdfg = copy_sdfg(sdfg)
     callables = state.context.callback_callables
     objects, sources, mapping, names = {}, {}, dict(sdfg.callback_mapping), {}
     for name, function in sdfg.callback_objects.items():
@@ -988,7 +993,11 @@ def _with_unique_callbacks(sdfg: Any, state: LoweringState) -> Any:
         if name not in sdfg.callback_sources:
             continue
         replacements = {name: new_name}
-        for used in {each.argval for each in dis.get_instructions(function) if each.opname == "LOAD_GLOBAL"}:
+        # In the order of use, so that the names are the same in every run
+        used_names = dict.fromkeys(
+            each.argval for each in dis.get_instructions(function) if each.opname == "LOAD_GLOBAL"
+        )
+        for used in used_names:
             value = function.__globals__.get(used)
             if callable(value) and not hasattr(builtins, used):
                 in_caller = (each for each, other in callables.items() if other == interpreter_callable(value))
@@ -1002,7 +1011,7 @@ def _with_unique_callbacks(sdfg: Any, state: LoweringState) -> Any:
         if node is not None:
             node.symbol_mapping = {names.get(symbol, symbol): value for symbol, value in node.symbol_mapping.items()}
     sdfg.callback_objects, sdfg.callback_sources, sdfg.callback_mapping = objects, sources, mapping
-    return sdfg
+    return sdfg, True
 
 
 def _lower_sdfg_call(
@@ -1011,7 +1020,10 @@ def _lower_sdfg_call(
     """
     Emits an :class:`SDFGCallNode`, which does not inspect the SDFG. Its return containers are registered with the caller.
     """
-    sdfg = _with_unique_callbacks(sdfg, state)
+    from dace.frontend.python.parser import DaceProgram  # Avoid import loop
+
+    # ``to_sdfg`` of a DaCe program creates a new SDFG, but other objects can return the same one for each call
+    sdfg, owns_sdfg = _with_unique_callbacks(sdfg, state, owns_sdfg=isinstance(callee, DaceProgram))
     arguments: dict[str, str] = {}
     argument_names, constant_names = _sdfg_positional_parameters(callee, sdfg)
     for name, argument in zip(argument_names, call.args):
@@ -1045,6 +1057,7 @@ def _lower_sdfg_call(
             sdfg=sdfg,
             call=tn.FrontendFunctionCall(callee_name=sdfg.name, arguments=arguments),
             return_targets=return_targets,
+            owns_sdfg=owns_sdfg,
         )
     )
     _bind_call_results(target, return_targets, statement, state)

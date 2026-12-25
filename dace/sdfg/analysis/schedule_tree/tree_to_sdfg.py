@@ -652,7 +652,8 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         views = {name: Memlet(data=view.source) for name, view in self._views.items()}
         read = {tn.resolve_views(memlet, views).data for memlet in node.input_memlets(self._ctx.root)}
         connectors["inputs"] |= read & inner_sdfg.read_and_write_sets()[0]
-        connectors = {direction: names - local_containers.keys() for direction, names in connectors.items()}
+        # Sorted, so that the connectors have the same order in every run
+        connectors = {direction: sorted(names - local_containers.keys()) for direction, names in connectors.items()}
 
         # insert nested SDFG
         nsdfg = self._current_state.add_nested_sdfg(
@@ -1506,15 +1507,20 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
             preceding = in_scope & before
             following = in_scope - before
 
+            # In the order of the state, so that the edges have the same order in every run
             sinks = [
                 n
-                for n in preceding
-                if not isinstance(n, nodes.EntryNode) and not any(e.dst in preceding for e in state.out_edges(n))
+                for n in state.nodes()
+                if n in preceding
+                and not isinstance(n, nodes.EntryNode)
+                and not any(e.dst in preceding for e in state.out_edges(n))
             ]
             sources = [
                 n
-                for n in following
-                if not isinstance(n, nodes.ExitNode) and not any(e.src in following for e in state.in_edges(n))
+                for n in state.nodes()
+                if n in following
+                and not isinstance(n, nodes.ExitNode)
+                and not any(e.src in following for e in state.in_edges(n))
             ]
             for sink in sinks:
                 for source in sources:

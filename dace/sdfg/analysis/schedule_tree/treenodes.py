@@ -831,6 +831,8 @@ class SDFGCallNode(ContainerAccessNode):
     sdfg: "SDFG"
     call: FrontendFunctionCall = field(default_factory=lambda: FrontendFunctionCall(""))
     return_targets: list[str] = field(default_factory=list)
+    #: Whether only this node uses the SDFG. An in-place conversion of the tree then uses it without copying it.
+    owns_sdfg: bool = False
 
     def as_string(self, indent: int = 0):
         args = ", ".join(f"{k}={v}" for k, v in self.call.arguments.items())

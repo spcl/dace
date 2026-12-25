@@ -430,6 +430,15 @@ def _rebase_views(
     return followed
 
 
+def _same_description(first: data.Data, second: data.Data) -> bool:
+    """Whether two descriptors have the same type and properties, except for debug information."""
+    return type(first) is type(second) and all(
+        value == other
+        for (prop, value), (_, other) in zip(first.properties(), second.properties())
+        if prop.attr_name != "debuginfo"
+    )
+
+
 def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: data.Data) -> None:
     """
     Restates the descriptor of every connector below that stands for one of this SDFG's containers.
@@ -442,8 +451,11 @@ def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: dat
     :param name: The name of that container.
     :param old_desc: How the container was described before.
     :param new_desc: How it is described now.
-    :note: This function operates in-place, and recurses into the whole subtree.
+    :note: This function operates in-place, and recurses into the whole subtree if the description changed.
     """
+    if _same_description(old_desc, new_desc):
+        return  # The connectors below already follow this description
+
     for view_name, old_view, new_view in _rebase_views(sdfg, name, old_desc, new_desc):
         rebase_descendants(sdfg, view_name, old_view, new_view)
 
@@ -477,14 +489,12 @@ def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: dat
 
                 # Add any symbol the replacement uses that the nested SDFG does not have, binding
                 # it to the parent's of the same name.
-                defined_here = symbols.defined_at(state, node)
-                for sym in replacement.free_symbols:
-                    sym_name = str(sym)
-                    if sym_name not in node.sdfg.symbols:
-                        sym_type = defined_here.get(sym_name) or dtypes.typeclass(int)
-                        node.sdfg.add_symbol(sym_name, sym_type)
-                        if sym_name not in node.symbol_mapping:
-                            node.symbol_mapping[sym_name] = symbolic.pystr_to_symbolic(sym_name)
+                missing = sorted({str(sym) for sym in replacement.free_symbols} - node.sdfg.symbols.keys())
+                defined_here = symbols.defined_at(state, node) if missing else {}
+                for sym_name in missing:
+                    node.sdfg.add_symbol(sym_name, defined_here.get(sym_name) or dtypes.typeclass(int))
+                    if sym_name not in node.symbol_mapping:
+                        node.symbol_mapping[sym_name] = symbolic.pystr_to_symbolic(sym_name)
 
                 rebase_descendants(node.sdfg, connector, inner_desc, replacement)
 
