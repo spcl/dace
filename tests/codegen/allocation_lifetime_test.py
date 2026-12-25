@@ -1789,3 +1789,35 @@ if __name__ == "__main__":
     test_python_branch_sized_transient_after_if_else()
     test_python_loop_counted_branch_transient()
     test_a_register_of_literal_size_shared_by_states_is_declared_once()
+
+
+@pytest.mark.parametrize("implementation", ("legacy", "experimental_readable"))
+def test_scalar_of_simd_lane_in_loop_is_declared_in_the_lane(implementation):
+    """A scalar declared outside of an ``omp simd`` loop would be shared by its lanes."""
+    sdfg = dace.SDFG(f"scalar_of_simd_lane_in_loop_{implementation}")
+    sdfg.add_array("A", [16], dace.float64)
+    sdfg.add_array("B", [16], dace.float64)
+    sdfg.add_scalar("lane", dace.float64, transient=True)
+    loop = LoopRegion("loop", "k < 3", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+    entry, exit_ = state.add_map("lanes", {"i": "0:16"}, schedule=dace.ScheduleType.Sequential)
+    entry.map.omp_simd = True
+    first = state.add_tasklet("first", {"inp"}, {"out"}, "out = inp + 1")
+    second = state.add_tasklet("second", {"inp"}, {"out"}, "out = inp * 2")
+    lane = state.add_access("lane")
+    state.add_memlet_path(state.add_read("A"), entry, first, dst_conn="inp", memlet=dace.Memlet("A[i]"))
+    state.add_edge(first, "out", lane, None, dace.Memlet("lane[0]"))
+    state.add_edge(lane, None, second, "inp", dace.Memlet("lane[0]"))
+    state.add_memlet_path(second, exit_, state.add_write("B"), src_conn="out", memlet=dace.Memlet("B[i]"))
+
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value=implementation):
+        code = sdfg.generate_code()[0].clean_code
+        values = np.arange(16.0)
+        result = np.zeros(16)
+        sdfg(A=values, B=result)
+
+    declaration = re.search(r"\bdouble lane\b", code)
+    assert declaration.start() > code.index("for (int i = 0;")
+    assert len(re.findall(r"\bdouble lane\b", code)) == 1
+    assert np.allclose(result, (values + 1) * 2)
