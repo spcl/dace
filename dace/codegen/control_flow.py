@@ -10,7 +10,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from dace import cpf_lowering, dtypes, properties
-from dace.codegen.common import unparse_condition, unparse_interstate_edge
+from dace.codegen.common import unparse_interstate_edge
 from dace.codegen.prettycode import CodeIOStream
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.graph import Edge
@@ -66,7 +66,7 @@ def _generate_interstate_edge_code(
     :return:                 C++ string with the generated code for the interstate edge.
     """
     expr = ""
-    condition_string = unparse_condition(edge.data.condition.code[0], sdfg, codegen=codegen)
+    condition_string = unparse_interstate_edge(edge.data.condition.code[0], sdfg, codegen=codegen)
 
     if not edge.data.is_unconditional() and not assignments_only:
         expr += f"if ({condition_string}) {{\n"
@@ -155,7 +155,7 @@ def _loop_region_to_code(
     ):
         lsyms[loop.loop_variable] = codegen.dispatcher.defined_vars.get(loop.loop_variable)[1]
     # The condition reads the loop variable as the update does, so it is printed against its type.
-    cond = unparse_condition(loop.loop_condition.code[0], sdfg, codegen=codegen, symbols=lsyms)
+    cond = unparse_interstate_edge(loop.loop_condition.code[0], sdfg, codegen=codegen, symbols=lsyms)
 
     if loop.init_statement:
         inits = [
@@ -234,7 +234,7 @@ def _conditional_block_to_code(
     expr = ""
     for i, (cond, body) in enumerate(region.branches):
         if cond is not None:
-            cond_str = unparse_condition(cond.code, sdfg, codegen=codegen, symbols=symbols)
+            cond_str = unparse_interstate_edge(cond.code, sdfg, codegen=codegen, symbols=symbols)
             cond_str = cond_str.strip(";")
             if i == 0:
                 expr += f"if ({cond_str}) {{\n"

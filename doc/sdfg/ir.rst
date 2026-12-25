@@ -395,10 +395,6 @@ written:
 |                                           |                                | ``MODULO``: floor (``FtnModulo``) |
 +-------------------------------------------+--------------------------------+-----------------------------------+
 
-A single ``/`` between two integers is a true division in the condition of a branch, a loop, or an interstate edge, as
-in Python: ``i / 2 > 1`` holds for ``i = 3``. In a tasklet and in an interstate assignment it is C's truncating division.
-Write ``//`` or ``int_floor`` where a rounded quotient is meant.
-
 Each frontend keeps its own spelling, so a call shows where it came from. Symbolically, ``Mod``, ``PyMod``
 and ``FtnModulo`` are one ``sympy.Mod`` (C++ ``py_mod``), and ``FtnMod`` is ``CMod`` (C++ ``%`` on
 integers, ``c_mod`` otherwise).

@@ -1,20 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""One integer-division spelling: ``py_floor`` in symbolic code, truncation in the assignments of interstate edges, and
-true division in conditions."""
+"""One integer-division spelling: ``py_floor`` in symbolic code, truncation on interstate edges."""
 
 import ast
 from typing import Any
 
 import sympy
 
-from dace import SDFG, dtypes, symbolic
+from dace import SDFG, symbolic
 from dace import data as dt
 from dace.frontend.python import astutils
-from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.sdfg.type_inference import condition_types, has_division, true_integer_divisions
 from dace.subsets import Range, Subset
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
@@ -97,35 +93,9 @@ def truncate_edge_divisions(sdfg: SDFG) -> int:
     return count
 
 
-def divide_exactly(condition: CodeBlock | None, types: dict[str, dtypes.typeclass]) -> int:
-    """Respell the ``/`` between integers in ``condition``, which Python and SymPy take as a true division, so that no
-    pass and no tasklet the condition moves to truncates it. Returns the rewrite count."""
-    expression = condition.as_expression if condition is not None else None
-    if expression is None or not has_division(expression):
-        return 0
-    rewritten = astutils.unparse(true_integer_divisions(expression, types))
-    if rewritten == astutils.unparse(expression):
-        return 0
-    condition.as_string = rewritten
-    return 1
-
-
-def true_condition_divisions(sdfg: SDFG) -> int:
-    """:func:`divide_exactly` for every branch, loop, and interstate edge of ``sdfg`` (not nested SDFGs)."""
-    types = condition_types(sdfg)
-    count = sum(divide_exactly(edge.data.condition, types) for edge in sdfg.all_interstate_edges())
-    for block in sdfg.all_control_flow_blocks():
-        if isinstance(block, ConditionalBlock):
-            count += sum(divide_exactly(condition, types) for condition, _ in block.branches)
-        elif isinstance(block, LoopRegion):
-            count += divide_exactly(block.loop_condition, types)
-    return count
-
-
 @transformation.explicit_cf_compatible
 class NormalizeIntegerDivision(ppl.Pass):
-    """Replace ``sympy.floor(a / b)`` with ``py_floor(a, b)`` wherever it can reach codegen, and an interstate assignment's ``/`` between integers with the truncation C computes.
-    A condition's ``/`` between integers becomes an explicit true division."""
+    """Replace ``sympy.floor(a / b)`` with ``py_floor(a, b)`` wherever it can reach codegen, and an interstate assignment's ``/`` between integers with the truncation C computes."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -140,11 +110,10 @@ class NormalizeIntegerDivision(ppl.Pass):
         return []
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """Normalize descriptors, map ranges, memlet subsets, interstate assignments and conditions, recursively."""
+        """Normalize descriptors, map ranges, memlet subsets and interstate assignments, recursively."""
         count = 0
         for sub in sdfg.all_sdfgs_recursive():
             count += truncate_edge_divisions(sub)
-            count += true_condition_divisions(sub)
             for desc in sub.arrays.values():
                 count += normalize_descriptor(desc)
             for state in sub.states():
