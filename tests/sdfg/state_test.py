@@ -500,6 +500,13 @@ def test_unordered_arglist_with_empty_shared_transients_skips_recomputation() ->
     assert scanned.call_count == 0
 
 
+def test_map_ranges_are_a_mapping_or_any_sequence_of_pairs():
+    state = SDFG("map_ranges").add_state()
+    pairs = [("i", "0:4"), ("j", "0:8:2")]
+    maps = [state.add_map("m", ranges)[0].map for ranges in (dict(pairs), pairs, tuple(pairs))]
+    assert all(m.params == ["i", "j"] and m.range == maps[0].range for m in maps)
+
+
 if __name__ == "__main__":
     test_a_state_moves_whole_into_an_empty_one()
     test_scope_schedule_queries_do_not_copy_the_scope_dict()
@@ -524,3 +531,4 @@ if __name__ == "__main__":
     test_removing_the_edge_behind_a_map_exit_removes_the_write()
     test_removing_the_edge_ahead_of_a_map_entry_keeps_it_for_the_other_reads()
     test_a_local_transient_scalar_a_tasklet_names_is_no_argument()
+    test_map_ranges_are_a_mapping_or_any_sequence_of_pairs()

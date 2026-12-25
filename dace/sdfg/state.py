@@ -107,15 +107,15 @@ def last_condition_negates_the_others(conditions: tuple[str, ...]) -> bool:
 #: One map dimension: a range string, a subset, or a ``(begin, end, step)`` triple of bounds.
 MapBound = sympy.Basic | symbolic.SymExpr | int
 MapDimension = str | sbs.Subset | tuple[MapBound, MapBound, MapBound]
-#: The dimensions of a map by parameter name, as a mapping or as a list of pairs.
-MapRanges = Mapping[str, MapDimension] | list[tuple[str, MapDimension]]
+#: The dimensions of a map by parameter name, as a mapping or as a sequence of pairs.
+MapRanges = Mapping[str, MapDimension] | Sequence[tuple[str, MapDimension]]
 #: Connector names, or their types by name (None to infer one). The node's property takes a ``dict``, no other mapping.
 Connectors = AbstractSet[str] | dict[str, dtypes.typeclass] | dict[str, None] | dict[str, dtypes.typeclass | None]
 
 
 def _make_iterators(ndrange):
-    # Input can either be a dictionary or a list of pairs
-    if isinstance(ndrange, list):
+    # Input can either be a dictionary or a sequence of pairs
+    if isinstance(ndrange, Sequence):
         params = [k for k, _ in ndrange]
         ndrange = dict(ndrange)
     else:
