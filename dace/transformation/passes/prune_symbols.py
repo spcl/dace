@@ -115,7 +115,7 @@ class RemoveUnusedSymbols(ppl.Pass):
             yield symbolic.symbols_in_code(code.as_string)
 
         # Keeps symbols named by the relations the program checks on entry
-        for relation in (*sdfg.symbol_repo.params.relations, *sdfg.symbol_repo.runtime_assumptions):
+        for relation in (*sdfg.symbol_repo.params.relations, *sdfg.symbol_repo.runtime_premises):
             yield symbolic.relation_names(relation)
 
         for block in sdfg.all_control_flow_blocks():

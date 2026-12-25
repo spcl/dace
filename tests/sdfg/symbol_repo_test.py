@@ -10,8 +10,9 @@ import pytest
 
 import dace
 from dace import symbolic
+from dace.properties import CodeBlock
 from dace.sdfg import nodes, symbol_repo
-from dace.sdfg.state import LoopRegion, SymbolResolver
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
 
 POSITIVE = frozenset({symbolic.Predicate.POSITIVE})
 
@@ -89,6 +90,38 @@ def test_scopes_round_trip_to_their_owners():
     assert repo.scopes[inner].types == {"i": dace.int32}
     assert repo.scopes[entry].types == {"j": dace.int16}
     assert json.dumps(loaded.to_json()) == json.dumps(sdfg.to_json())
+
+
+def test_a_scope_is_saved_with_the_number_of_its_owner():
+    """Edges, loops and entries are numbered as spcl/dace does; a branch, an owner here only, comes after them."""
+    sdfg = loop_in_loop_sdfg()
+    guard = ConditionalBlock("guard")
+    sdfg.add_node(guard)
+    guard.add_branch(CodeBlock("N > 1"), ControlFlowRegion("branch", sdfg=sdfg))
+    saved = sdfg.to_json()["attributes"]["symbol_repo"]["scopes"]
+    assert [scope["owner"] for scope in saved] == [0, 2, 3]
+    assert [type(owner) for owner in symbol_repo.scope_owners(sdfg)] == [
+        LoopRegion,
+        dace.InterstateEdge,
+        LoopRegion,
+        nodes.MapEntry,
+        ControlFlowRegion,
+    ]
+
+
+@pytest.mark.parametrize(
+    "repository",
+    [
+        {"scopes": [{"owner": {"kind": "LOOP", "graph": [], "position": 0}, "types": {}}]},
+        {"runtime_assumptions": []},
+    ],
+    ids=["scope", "runtime"],
+)
+def test_a_repository_of_an_older_version_is_refused_by_name(repository):
+    saved = loop_in_loop_sdfg().to_json()
+    saved["attributes"]["symbol_repo"].update(repository)
+    with pytest.raises(ValueError, match=r"older dace-extended \(before 1.2.0\).*save it again"):
+        dace.SDFG.from_json(saved)
 
 
 def test_an_undefined_mapped_value_has_no_scale() -> None:
@@ -223,7 +256,7 @@ def declared_program(name: str) -> dace.SDFG:
     return sdfg
 
 
-def test_call_checks_declared_assumptions():
+def test_call_checks_declared_premises():
     csdfg = declared_program("declared_checked_call").compile()
     A, B = np.arange(8, dtype=np.float64), np.zeros(8)
     csdfg(A=A, B=B, M=5, N=8)
@@ -234,7 +267,7 @@ def test_call_checks_declared_assumptions():
         csdfg(A=np.zeros(0), B=np.zeros(0), M=0, N=0)
 
 
-def test_init_refuses_values_that_break_declared_assumptions():
+def test_init_refuses_values_that_break_declared_premises():
     sdfg = declared_program("declared_checked_init")
     csdfg = sdfg.compile()
     init = csdfg._lib.get_symbol(f"__dace_init_{sdfg.name}", restype=ctypes.c_void_p)
@@ -362,6 +395,7 @@ if __name__ == "__main__":
     test_params_and_facts_round_trip()
     test_symbols_is_a_read_only_view_of_the_params()
     test_scopes_round_trip_to_their_owners()
+    test_a_scope_is_saved_with_the_number_of_its_owner()
     test_an_undefined_mapped_value_has_no_scale()
     test_moving_scopes_walks_the_target_only_for_declared_scopes()
     test_inner_scope_shadows_outer_after_round_trip()
@@ -370,8 +404,8 @@ if __name__ == "__main__":
     test_scopes_of_removed_owners_are_ignored()
     test_edge_scopes_declare_no_facts()
     test_dynamic_map_range_round_trips()
-    test_call_checks_declared_assumptions()
-    test_init_refuses_values_that_break_declared_assumptions()
+    test_call_checks_declared_premises()
+    test_init_refuses_values_that_break_declared_premises()
     test_divisibility_relations_require_integer_symbols()
     test_checked_scoped_data_fact_on_transient_validates_while_declared_refuses()
     test_removing_a_partner_container_drops_the_facts_naming_it()

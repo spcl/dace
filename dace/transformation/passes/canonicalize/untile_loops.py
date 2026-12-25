@@ -215,7 +215,7 @@ def union_stop(
         or not readable_on_entry(sdfg, symbolic.relation_names(whole_tiles))
     ):
         return symbolic.simplify(start + tiles_end)
-    sdfg.symbol_repo.runtime_assumptions.add(whole_tiles)
+    sdfg.symbol_repo.runtime_premises.add(whole_tiles)
     return stop_excl
 
 
@@ -298,7 +298,7 @@ def classify_inner_range(
                 return None
         else:
             # Concrete stride into a symbolic tile: divisibility unprovable -> admit
-            # under a runtime assumption ``K % S == 0``.
+            # under a runtime premise ``K % S == 0``.
             needs_div_assumption = True
     else:
         # Symbolic inner stride: accept only a bare positive symbol (a block-size parameter -- the inner tile ``T2`` of
@@ -630,7 +630,7 @@ def untile_map_pair(sdfg: SDFG, state: SDFGState, pair: MapTilePair) -> None:
         ranges[pair.inner_dim] = widen_scaled_point(state, inner, outer_var, inner_var, begin, end, pair.K_expr)
     else:
         if pair.needs_div:
-            sdfg.symbol_repo.runtime_assumptions.add(divides(pair.stride, pair.K_expr))
+            sdfg.symbol_repo.runtime_premises.add(divides(pair.stride, pair.K_expr))
         scope = state.scope_dict()[outer]
         names = []
         while scope is not None:
@@ -846,7 +846,7 @@ class UntileLoops(ppl.Pass):
         # A cascade rung whose stride divides the tile only under an unprovable relation (symbolic tile and/or symbolic
         # stride) is admitted here on ``K % S == 0``, which the program checks on every call.
         if needs_div_assumption:
-            sdfg.symbol_repo.runtime_assumptions.add(divides(inner_stride, K_expr))
+            sdfg.symbol_repo.runtime_premises.add(divides(inner_stride, K_expr))
 
         # New iterator with step ``inner_stride``; > 1 is a cascade rung collapsed on a later sweep.
         k_var = f"{UNTILE_PREFIX}{lowest_free_suffix(sdfg, (UNTILE_PREFIX,))}"

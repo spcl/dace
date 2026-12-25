@@ -13,7 +13,7 @@ import dace
 from dace import symbolic
 from dace.sdfg.sdfg import NameCollisionError
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.symbol_repo import assumption_check, program_assumptions, relation_holds, scope_bound_names
+from dace.sdfg.symbol_repo import premise_check, program_premises, relation_holds, scope_bound_names
 from dace.sdfg.type_inference import infer_types
 from dace.sdfg.validation import InvalidSDFGError
 
@@ -55,7 +55,7 @@ def test_readd_with_other_type_or_predicates_raises(name, dtype, predicates):
         sdfg.add_symbol(name, dtype, predicates=predicates)
 
 
-def test_add_symbol_takes_dtype_and_declared_assumptions_of_a_symbol():
+def test_add_symbol_takes_dtype_and_declared_premises_of_a_symbol():
     by_symbol = dace.SDFG("add_by_symbol")
     by_symbol.add_symbol(dace.symbol("Px", dtype=dace.int32, positive=True))
     by_name = dace.SDFG("add_by_name")
@@ -637,7 +637,7 @@ def test_constants_are_substituted_before_declared_facts_are_filtered():
     sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LE, k, n))
     sdfg.add_constant("N", 5)
     substituted = symbolic.Relation(symbolic.RelationKind.LE, k, symbolic.pystr_to_symbolic("5"))
-    assert program_assumptions(sdfg) == [substituted]
+    assert program_premises(sdfg) == [substituted]
 
     compiled = sdfg.compile()
     A = np.zeros(1, dtype=np.float64)
@@ -649,9 +649,9 @@ def test_constants_are_substituted_before_declared_facts_are_filtered():
     # A relation still naming a symbol outside the signature stays out of the checks and is refused loudly.
     unreadable = symbolic.Relation(symbolic.RelationKind.LE, k, z)
     sdfg.add_symbol_relation(unreadable)
-    assert program_assumptions(sdfg) == [substituted]
+    assert program_premises(sdfg) == [substituted]
     with pytest.raises(ValueError, match=r"names \['Z'\].*does not take"):
-        assumption_check(sdfg.name, "long long K", [substituted, unreadable], {"K": dace.int64})
+        premise_check(sdfg.name, "long long K", [substituted, unreadable], {"K": dace.int64})
 
 
 if __name__ == "__main__":
@@ -683,7 +683,7 @@ if __name__ == "__main__":
     test_identical_readd_is_a_no_op()
     test_readd_with_other_type_or_predicates_raises("N", dace.int64, NONNEGATIVE)
     test_readd_with_other_type_or_predicates_raises("K", dace.int32, frozenset())
-    test_add_symbol_takes_dtype_and_declared_assumptions_of_a_symbol()
+    test_add_symbol_takes_dtype_and_declared_premises_of_a_symbol()
     test_symbol_and_descriptor_names_collide()
     test_contradicting_add_leaves_sdfg_unchanged()
     test_symbol_predicates_check_existing_scope_relations()

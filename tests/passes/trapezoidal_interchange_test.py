@@ -140,7 +140,7 @@ def test_a_slope_positive_by_the_sdfg_facts_records_no_runtime_assumption():
     outer, inner = nest(sdfg)
     options = {"transform_bounds": True}
     MapInterchange.apply_to(sdfg, options=options, outer_map_entry=outer, inner_map_entry=inner)
-    assert not sdfg.symbol_repo.runtime_assumptions
+    assert not sdfg.symbol_repo.runtime_premises
 
 
 def test_a_slope_negative_by_the_sdfg_facts_is_refused():

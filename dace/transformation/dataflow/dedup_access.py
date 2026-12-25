@@ -128,13 +128,13 @@ class DeduplicateAccess(xf.SingleStateTransformation):
         try:
             # Start from stride-1 dimension
             contiguous_subsets = helpers.find_contiguous_subsets(
-                unique_subsets, facts, dim=next(i for i, s in enumerate(desc.strides) if s == 1)
+                unique_subsets, facts=facts, dim=next(i for i, s in enumerate(desc.strides) if s == 1)
             )
         except (StopIteration, NotImplementedError):
             warnings.warn("DeduplicateAcces::Not operating on Stride One Dimension!")
             contiguous_subsets = unique_subsets
         # Then find subsets for rest of the dimensions
-        contiguous_subsets = helpers.find_contiguous_subsets(contiguous_subsets, facts)
+        contiguous_subsets = helpers.find_contiguous_subsets(contiguous_subsets, facts=facts)
         # Map original edges to subsets
         edge_mapping = defaultdict(list)
         for e in edges:

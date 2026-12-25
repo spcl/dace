@@ -37,7 +37,7 @@ def test_small_symbols_are_much_less_than_default_ones():
     assert symbolic.ask(Relation(RelationKind.LT, n1**2, N), facts) is Truth.UNKNOWN
     assert symbolic.ask(Relation(RelationKind.LT, 2**n1, N), facts) is Truth.UNKNOWN
     assert symbolic.ask(Relation(RelationKind.LT, n1, N * n2), facts) is Truth.UNKNOWN
-    assert list(sdfg.symbol_repo.runtime_assumptions) == [
+    assert list(sdfg.symbol_repo.runtime_premises) == [
         Relation(RelationKind.LT, n1 + n2, N),
         Relation(RelationKind.LT, n1, N - 1),
         Relation(RelationKind.LT, n1, N),
@@ -54,7 +54,7 @@ def test_scales_and_assumptions_survive_serialization():
     symbolic.ask(Relation(RelationKind.LT, n1 + n2, N), sdfg.facts())
     loaded = dace.SDFG.from_json(sdfg.to_json())
     assert list(loaded.symbol_repo.small) == ["n1", "n2"]
-    assert list(loaded.symbol_repo.runtime_assumptions) == [Relation(RelationKind.LT, n1 + n2, N)]
+    assert list(loaded.symbol_repo.runtime_premises) == [Relation(RelationKind.LT, n1 + n2, N)]
 
 
 def test_a_symbol_declared_small_in_the_program():
@@ -137,7 +137,7 @@ def test_a_cached_proof_records_its_assumption_in_every_sdfg():
     first, second = scaled_sdfg("scale_cache_first"), scaled_sdfg("scale_cache_second")
     for sdfg in (first, second):
         assert symbolic.simplify(sympy.Max(n1, N), sdfg.facts()) == N
-        assert Relation(RelationKind.LT, n1, N) in sdfg.symbol_repo.runtime_assumptions
+        assert Relation(RelationKind.LT, n1, N) in sdfg.symbol_repo.runtime_premises
     facts = first.facts()
     unrecorded = symbolic.Facts(facts.relations, facts.integers, facts.small, facts.parameters)
     assert symbolic.simplify(sympy.Max(n1, N), unrecorded) == sympy.Max(n1, N)
@@ -147,9 +147,9 @@ def test_a_scale_disproof_is_not_recorded_by_a_true_only_query():
     """``provably_le`` acts on TRUE alone, so an order that only disproves its query is not checked at run time."""
     sdfg = scaled_sdfg("scale_disproof")
     assert not symbolic.provably_le(N, n1, sdfg.facts())
-    assert list(sdfg.symbol_repo.runtime_assumptions) == []
+    assert list(sdfg.symbol_repo.runtime_premises) == []
     assert symbolic.provably_le(n1, N, sdfg.facts())
-    assert list(sdfg.symbol_repo.runtime_assumptions) == [Relation(RelationKind.LT, n1, N)]
+    assert list(sdfg.symbol_repo.runtime_premises) == [Relation(RelationKind.LT, n1, N)]
 
 
 def declared_program(name: str) -> dace.SDFG:
@@ -174,7 +174,7 @@ def declared_program(name: str) -> dace.SDFG:
     return sdfg
 
 
-def test_call_checks_the_declared_assumptions():
+def test_call_checks_the_declared_premises():
     """What the caller declared is a precondition the proofs build on, so a call that breaks it is refused."""
     csdfg = declared_program("declared_checked_call").compile()
     A, B = np.arange(8, dtype=np.float64), np.zeros(8)
@@ -199,14 +199,14 @@ def test_only_linear_sums_of_small_symbols_are_small():
     assert not grid_small(n1 * n2, {"n1", "n2"})
     assert symbolic.ask(Relation(RelationKind.LT, n1, N - n1**2), facts) is Truth.UNKNOWN
     assert symbolic.ask(Relation(RelationKind.LT, n1, N - n2), facts) is Truth.TRUE
-    assert list(sdfg.symbol_repo.runtime_assumptions) == [Relation(RelationKind.LT, n1, N - n2)]
+    assert list(sdfg.symbol_repo.runtime_premises) == [Relation(RelationKind.LT, n1, N - n2)]
 
 
 def test_much_less_by_scales_and_by_declared_orders():
     # Reproducer: ``N << n1`` is not refuted by the scales, and ``a << b`` with ``b <= c`` does not give ``a << c``.
     sdfg = scaled_sdfg("scale_much_less")
     assert symbolic.ask(Relation(RelationKind.MUCH_LT, N, n1), sdfg.facts()) is Truth.FALSE
-    assert list(sdfg.symbol_repo.runtime_assumptions) == [Relation(RelationKind.LT, n1, N)]
+    assert list(sdfg.symbol_repo.runtime_premises) == [Relation(RelationKind.LT, n1, N)]
     a, b, c = (symbolic.symbol(name) for name in "abc")
     declared = symbolic.Facts([Relation(RelationKind.MUCH_LT, a, b), Relation(RelationKind.LE, b, c)], frozenset("abc"))
     assert symbolic.ask(Relation(RelationKind.MUCH_LT, a, c), declared) is Truth.TRUE
@@ -269,7 +269,7 @@ def test_a_nested_symbol_has_the_scale_of_its_mapped_value():
     host, (inner,) = nested_host("scale_nested_sum", {"s": "n1 + n2", "n": "2 * N"})
     for facts in (SymbolResolver().facts_at(inner.start_block), inner.facts()):
         assert symbolic.ask(Relation(RelationKind.LT, s, n), facts) is Truth.TRUE
-    assert symbol_repo.program_assumptions(host) == [Relation(RelationKind.LT, n1 + n2, 2 * N)]
+    assert symbol_repo.program_premises(host) == [Relation(RelationKind.LT, n1 + n2, 2 * N)]
 
 
 def test_a_nested_small_declaration_yields_to_the_mapped_scale():
@@ -278,7 +278,7 @@ def test_a_nested_small_declaration_yields_to_the_mapped_scale():
     host, (inner,) = nested_host("scale_nested_declared", {"s": "N", "n": "N - 1"})
     inner.set_symbol_scale("s", Scale.SMALL)
     assert symbolic.ask(Relation(RelationKind.LT, s, n), inner.facts()) is Truth.UNKNOWN
-    assert symbol_repo.program_assumptions(host) == []
+    assert symbol_repo.program_premises(host) == []
 
 
 def test_a_nested_symbol_mapped_to_an_iterator_takes_no_scale_order():
@@ -295,7 +295,7 @@ def test_a_nested_symbol_mapped_to_an_iterator_takes_no_scale_order():
     state.add_nedge(entry, node, dace.Memlet())
     state.add_nedge(node, exit_, dace.Memlet())
     assert symbolic.ask(Relation(RelationKind.LT, s, n), inner.facts()) is Truth.UNKNOWN
-    assert symbol_repo.program_assumptions(host) == []
+    assert symbol_repo.program_premises(host) == []
 
 
 def test_a_nested_symbol_mapped_to_a_shadowing_iterator_takes_no_scale_order():
@@ -313,7 +313,7 @@ def test_a_nested_symbol_mapped_to_a_shadowing_iterator_takes_no_scale_order():
     state.add_nedge(node, exit_, dace.Memlet())
     for facts in (SymbolResolver().facts_at(inner.start_block), inner.facts()):
         assert symbolic.ask(Relation(RelationKind.LT, s, n), facts) is Truth.UNKNOWN
-    assert symbol_repo.program_assumptions(host) == []
+    assert symbol_repo.program_premises(host) == []
 
 
 def test_sibling_nested_sdfgs_record_their_own_orders():
@@ -323,8 +323,8 @@ def test_sibling_nested_sdfgs_record_their_own_orders():
     resolver = SymbolResolver()
     resolver.facts_at(first.start_block)
     assert symbolic.ask(Relation(RelationKind.LT, s, n), resolver.facts_at(second.start_block)) is Truth.TRUE
-    assert list(first.symbol_repo.runtime_assumptions) == []
-    assert list(second.symbol_repo.runtime_assumptions) == [Relation(RelationKind.LT, s, n)]
+    assert list(first.symbol_repo.runtime_premises) == []
+    assert list(second.symbol_repo.runtime_premises) == [Relation(RelationKind.LT, s, n)]
 
 
 def test_an_order_taken_in_a_guarded_nest_is_checked_on_entry():
@@ -332,7 +332,7 @@ def test_an_order_taken_in_a_guarded_nest_is_checked_on_entry():
     # never checked.
     host, (inner,) = nested_host("scale_guarded", {"s": "n1", "n": "N"}, guarded=True)
     assert symbolic.ask(Relation(RelationKind.LT, s, n), SymbolResolver().facts_at(inner.start_block)) is Truth.TRUE
-    assert symbol_repo.program_assumptions(host) == [Relation(RelationKind.LT, n1, N)]
+    assert symbol_repo.program_premises(host) == [Relation(RelationKind.LT, n1, N)]
 
 
 if __name__ == "__main__":
@@ -346,7 +346,7 @@ if __name__ == "__main__":
     test_init_refuses_values_that_break_an_assumed_order()
     test_a_cached_proof_records_its_assumption_in_every_sdfg()
     test_a_scale_disproof_is_not_recorded_by_a_true_only_query()
-    test_call_checks_the_declared_assumptions()
+    test_call_checks_the_declared_premises()
     test_only_linear_sums_of_small_symbols_are_small()
     test_much_less_by_scales_and_by_declared_orders()
     test_a_small_symbol_merged_into_a_default_one_leaves_it_default()

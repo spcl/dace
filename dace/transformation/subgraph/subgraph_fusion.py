@@ -324,7 +324,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
             # We assume that upper_subsets are contiguous
             # Check for this.
             try:
-                contiguous_upper = find_contiguous_subsets(upper_subsets, facts)
+                contiguous_upper = find_contiguous_subsets(upper_subsets, facts=facts)
                 if len(contiguous_upper) > 1:
                     return False
             except TypeError:

@@ -3255,7 +3255,7 @@ def only_definitions_in(sdfg: SDFG, loop: LoopRegion, names: set[str], ctx: Lift
     if ctx.scope_bound is None:
         ctx.scope_bound = scope_bound_names(sdfg)
     extents = array_extent_types(sdfg, ctx)
-    assumed = {name for relation in sdfg.symbol_repo.runtime_assumptions for name in symbolic.relation_names(relation)}
+    assumed = {name for relation in sdfg.symbol_repo.runtime_premises for name in symbolic.relation_names(relation)}
     return all(
         edge_assignments[name] == inside[name]
         and not loop_variables[name]

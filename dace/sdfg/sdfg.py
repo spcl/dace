@@ -2083,7 +2083,7 @@ class SDFG(ControlFlowRegion):
         defined_syms |= set(self.constants_prop.keys())
 
         # The program checks the orders it was optimized under, so it takes their symbols
-        for relation in self._symbol_repo.runtime_assumptions:
+        for relation in self._symbol_repo.runtime_premises:
             free_syms |= symbolic.relation_names(relation)
 
         # Add used symbols from init and exit code

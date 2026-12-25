@@ -12,7 +12,7 @@ from dace import PremiseKind as P
 from dace import subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.symbol_repo import program_assumptions, readable_on_entry
+from dace.sdfg.symbol_repo import program_premises, readable_on_entry
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
@@ -174,9 +174,9 @@ def nested_tiled_copy(tile: str) -> tuple[dace.SDFG, dace.SDFG]:
 def test_what_untiling_assumes_in_a_nested_sdfg_is_checked_on_every_call_of_a_loaded_program():
     sdfg, inner = nested_tiled_copy("T")
     assert UntileLoops().apply_pass(sdfg, {}) == 1
-    assert list(inner.symbol_repo.runtime_assumptions) == [EVEN_TILE]
+    assert list(inner.symbol_repo.runtime_premises) == [EVEN_TILE]
     loaded = dace.SDFG.from_json(sdfg.to_json())
-    assert program_assumptions(loaded) == [EVEN_TILE.replaced({"BS": symbolic.pystr_to_symbolic("T")})]
+    assert program_premises(loaded) == [EVEN_TILE.replaced({"BS": symbolic.pystr_to_symbolic("T")})]
     a, b = np.arange(1.0, 9.0), np.zeros(8)
     loaded(a=a, b=b, N=8, T=4)
     assert np.array_equal(b, np.where(np.arange(8) % 2 == 0, a, 0.0))
@@ -189,7 +189,7 @@ def test_untiling_refuses_an_assumption_the_entry_cannot_check():
     sdfg, inner = nested_tiled_copy("t")
     assert not readable_on_entry(inner, {"BS"}) and readable_on_entry(inner, {"N"})
     assert UntileLoops().apply_pass(sdfg, {}) is None
-    assert program_assumptions(sdfg) == []
+    assert program_premises(sdfg) == []
 
 
 def test_canonicalization_keeps_the_symbol_only_an_assumption_names():
@@ -199,7 +199,7 @@ def test_canonicalization_keeps_the_symbol_only_an_assumption_names():
         sdfg.add_symbol(name, dace.int64)
     tiled_copy(sdfg)
     canonicalize(sdfg, validate=True)
-    assert EVEN_TILE in program_assumptions(sdfg)
+    assert EVEN_TILE in program_premises(sdfg)
     with pytest.raises(ValueError, match="2 divides BS"):
         sdfg(a=np.zeros(8), b=np.zeros(8), N=8, BS=3)
 

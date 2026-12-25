@@ -1542,7 +1542,7 @@ def test_a_two_dim_tile_without_masked_remainder_still_rejects_a_non_divisible_e
     a = cupy.zeros((601, 601))
     with tile_backend("triton"):
         compiled = sdfg.compile()
-        with pytest.raises(RuntimeError, match="an assumption of the program does not hold"):
+        with pytest.raises(RuntimeError, match="a premise of the program does not hold"):
             compiled(cond=cupy.ones(601), src=cupy.ones((601, 601)), a=a, N=601)
 
 

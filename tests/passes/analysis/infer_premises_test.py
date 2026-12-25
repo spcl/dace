@@ -9,7 +9,7 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg.premise_repo import premise_from_json, premise_to_json
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, ReturnBlock
-from dace.sdfg.symbol_repo import program_assumptions
+from dace.sdfg.symbol_repo import program_premises
 from dace.transformation.passes.analysis.infer_premises import InferPremises, infer_in_bounds_extents
 from dace.transformation.passes.fusion_inline import InlineControlFlowRegions
 
@@ -33,7 +33,7 @@ def test_an_always_executed_access_bounds_its_extent():
     sdfg = sdfg_over("always")
     write_at(sdfg, "NZ - 2")
     assert infer_in_bounds_extents(sdfg) == {"NZ": 2}
-    assert any("NZ" in str(relation) for relation in program_assumptions(sdfg))
+    assert any("NZ" in str(relation) for relation in program_premises(sdfg))
 
 
 # Reproducer: the bound was stored as if the caller had declared it
@@ -119,15 +119,15 @@ def test_a_fact_hidden_by_a_region_is_inferred_only_after_normalization():
     sdfg.add_node(wrapper, is_start_block=True)
     write_at(wrapper, "NZ - 2")
     assert InferPremises().apply_pass(sdfg, {}) is None
-    assert not any("NZ" in str(relation) for relation in program_assumptions(sdfg))
+    assert not any("NZ" in str(relation) for relation in program_premises(sdfg))
     inline = InlineControlFlowRegions()
     inline.no_inline_named_regions = False
     inline.no_inline_unstructured = False
     inline.apply_pass(sdfg, {})
     assert InferPremises().apply_pass(sdfg, {}) == {"InferInBoundsExtents": {"NZ": 2}}
-    assert any("NZ" in str(relation) for relation in program_assumptions(sdfg))
+    assert any("NZ" in str(relation) for relation in program_premises(sdfg))
     assert InferPremises().apply_pass(sdfg, {}) == {"InferInBoundsExtents": {"NZ": 2}}
-    assert len([r for r in program_assumptions(sdfg) if "NZ" in str(r)]) == 1
+    assert len([r for r in program_premises(sdfg) if "NZ" in str(r)]) == 1
 
 
 def test_an_unsigned_argument_array_is_nonnegative_and_a_signed_one_is_not():

@@ -341,7 +341,7 @@ def test_inlining_keeps_the_assumptions_proofs_took():
     inner.add_symbol("N", dace.int64)
     inner.add_state(is_start_block=True)
     relation = symbolic.Relation(symbolic.RelationKind.LT, symbolic.symbol("k"), symbolic.symbol("N"))
-    inner.symbol_repo.runtime_assumptions.add(relation)
+    inner.symbol_repo.runtime_premises.add(relation)
     outer = dace.SDFG("assumption_outer")
     outer.add_symbol("k", dace.int64)
     outer.add_symbol("N", dace.int64)
@@ -350,7 +350,7 @@ def test_inlining_keeps_the_assumptions_proofs_took():
 
     InlineMultistateSDFG.apply_to(outer, nested_sdfg=state.nodes()[0], verify=False, save=False)
 
-    assert relation in outer.symbol_repo.runtime_assumptions
+    assert relation in outer.symbol_repo.runtime_premises
 
 
 def halving_loop() -> tuple[dace.SDFG, LoopRegion, dace.SDFGState, dace.SDFGState]:

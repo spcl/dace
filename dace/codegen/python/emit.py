@@ -102,7 +102,7 @@ def ITE(condition, then, otherwise):
 
 
 def abort():
-    raise RuntimeError("an assumption of the program does not hold")
+    raise RuntimeError("a premise of the program does not hold")
 """
 
 

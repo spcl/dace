@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Tests conversion of schedule trees to SDFGs.
 """
@@ -15,7 +16,7 @@ from dace.sdfg import dealias
 from dace.sdfg.analysis.schedule_tree import tree_to_sdfg as t2s
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import BreakBlock, ConditionalBlock, LoopRegion, NamedRegion, ReturnBlock
-from dace.sdfg.symbol_repo import program_assumptions
+from dace.sdfg.symbol_repo import program_premises
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.transformation import ExpandTransformation
@@ -1285,11 +1286,11 @@ def test_roundtrip_keeps_what_the_program_checks_on_entry():
     n, m = dace.symbolic.symbol("N"), dace.symbolic.symbol("M")
     sdfg.add_symbol_relation(dace.symbolic.Relation(dace.symbolic.RelationKind.LE, n, m))
     assert dace.symbolic.simplify(sympy.Min(n, m), sdfg.facts()) == n
-    checked = program_assumptions(sdfg)
+    checked = program_premises(sdfg)
     assert len(checked) == 2
 
     roundtripped = t2s.from_schedule_tree(sdfg.as_schedule_tree())
-    assert set(program_assumptions(roundtripped)) == set(checked)
+    assert set(program_premises(roundtripped)) == set(checked)
 
 
 if __name__ == "__main__":

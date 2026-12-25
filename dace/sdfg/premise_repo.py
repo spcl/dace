@@ -12,7 +12,7 @@ from ordered_set import OrderedSet
 
 from dace import symbolic
 from dace.sdfg.state import ControlFlowRegion
-from dace.sdfg.symbol_repo import ScopeKey, ScopeOwner, as_expr, bound_names, scope_owners
+from dace.sdfg.symbol_repo import ScopeOwner, as_expr, bound_names, saved_scopes, scope_owners
 from dace.sdfg.validation import InvalidSDFGError
 from dace.symbolic_facts import DistinctGroup, FactKind, Premise, PremiseSource
 
@@ -173,9 +173,8 @@ class PremiseRepo:
 
     def validate(self, sdfg: "SDFG") -> None:
         """Raises ``InvalidSDFGError`` if a premise names a container the SDFG does not take, or cannot hold for it."""
-        owned = list(scope_owners(sdfg))
-        owners = {owner for _, owner in owned}
-        visible = sdfg.symbol_repo.params.types.keys() | {name for _, owner in owned for name in bound_names(owner)}
+        owners = OrderedSet(scope_owners(sdfg))
+        visible = sdfg.symbol_repo.params.types.keys() | {name for owner in owners for name in bound_names(owner)}
         for owner, premises in self.scopes.items():
             if owner not in owners:
                 continue  # A transformation removed the owner; serialization drops the scope
@@ -197,29 +196,23 @@ class PremiseRepo:
                 validate_premise(sdfg, name, desc, fact)
 
     def to_json(self, sdfg: "SDFG") -> dict[str, Any]:
-        """Serializes the repository with its scopes keyed by the position of their owners in ``sdfg``. A scope whose
+        """Serializes the repository, each scope with the number of its owner (``scope_owners``). A scope whose
         owner is no longer in ``sdfg`` is left out; validation reports it."""
         result: dict[str, Any] = {}
         if data := premises_to_json(self.data):
             result["data"] = data
-        keys = {owner: key for key, owner in scope_owners(sdfg)} if self.scopes else {}
-        live = [(keys[owner], premises_to_json(premises)) for owner, premises in self.scopes.items() if owner in keys]
-        if scopes := [{"owner": key.to_json(), "data": data} for key, data in live if data]:
+        numbers = {owner: index for index, owner in enumerate(scope_owners(sdfg))} if self.scopes else {}
+        live = [
+            (numbers[owner], premises_to_json(premises)) for owner, premises in self.scopes.items() if owner in numbers
+        ]
+        if scopes := [{"owner": index, "data": data} for index, data in live if data]:
             result["scopes"] = scopes
         return result
 
     @classmethod
     def from_json(cls, obj: dict[str, Any], sdfg: "SDFG") -> "PremiseRepo":
-        """Loads a repository whose scopes are keyed by the position of their owners in ``sdfg``."""
-        owners = dict(scope_owners(sdfg)) if obj.get("scopes") else {}
-
-        def owner_at(key: dict[str, Any]) -> ScopeOwner:
-            scope_key = ScopeKey.from_json(key)
-            if scope_key not in owners:
-                raise KeyError(f'No scope owner at {scope_key} in SDFG "{sdfg.name}"')
-            return owners[scope_key]
-
+        """Loads the repository of ``sdfg``, whose graph is already loaded."""
         return cls(
             premises_from_json(obj.get("data", {})),
-            {owner_at(scope["owner"]): premises_from_json(scope["data"]) for scope in obj.get("scopes", [])},
+            {owner: premises_from_json(scope["data"]) for owner, scope in saved_scopes(obj, sdfg)},
         )

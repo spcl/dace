@@ -11,7 +11,7 @@ from dace import symbolic
 from dace.libraries.tileops.alignment import linear_base_offset
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
-from dace.sdfg.symbol_repo import program_assumptions
+from dace.sdfg.symbol_repo import program_premises
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -66,7 +66,7 @@ def test_an_undeclared_symbol_is_neither_assumed_nor_checked_and_its_sign_is_ver
     predicates = sdfg.symbol_repo.params.predicates
     assert symbolic.Predicate.NONNEGATIVE not in predicates.get("K", frozenset())
     assert symbolic.Predicate.NONNEGATIVE in predicates.get("N", frozenset())
-    assert not [r for r in program_assumptions(sdfg) if "K" in symbolic.relation_names(r)]
+    assert not [r for r in program_premises(sdfg) if "K" in symbolic.relation_names(r)]
     assert any("K" in condition for condition in versions(sdfg))
     run_shifted_recurrence(sdfg, (-3, -1, 0, 2, 5))
 
@@ -123,7 +123,7 @@ def test_nothing_declared_assumes_and_checks_nothing():
     sdfg.name = "contract_none_declared"
     canonicalize(sdfg, stages=[])
     assert not sdfg.symbol_repo.params.predicates.get("N", frozenset())
-    assert program_assumptions(sdfg) == []
+    assert program_premises(sdfg) == []
 
 
 @dace.program

@@ -823,7 +823,7 @@ def test_symbolic_tile_nonunit_inner_stride_collapses_under_assumption():
     """A symbolic tile with a non-unit inner stride collapses as a cascade rung
     under a recorded ``tile % stride == 0`` divisibility assumption. The stride's
     divisibility into a symbol is unprovable, so rather than refuse, the pass
-    admits the rung on a runtime assumption that every call checks. The source nest already requires it (else its
+    admits the rung on a runtime premise that every call checks. The source nest already requires it (else its
     own inner tile overshoots). Value-preserving when the tile divides evenly."""
     BS = dace.symbol("BS")
 
@@ -837,7 +837,7 @@ def test_symbolic_tile_nonunit_inner_stride_collapses_under_assumption():
     res = UntileLoops().apply_pass(sdfg, {})
     assert res == 1, "symbolic tile + non-unit inner stride should collapse (under assumption)"
     divides = dace.symbolic.Relation(dace.symbolic.RelationKind.DIVIDES, 2, BS)
-    assert list(sdfg.symbol_repo.runtime_assumptions) == [divides]
+    assert list(sdfg.symbol_repo.runtime_premises) == [divides]
     # No residual tile loop remains for the collapsed axis.
     tile_loops = [
         r

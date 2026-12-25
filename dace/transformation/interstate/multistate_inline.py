@@ -659,8 +659,8 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
             sym_replacements.get(name, name): symbolic.pystr_to_symbolic(value)
             for name, value in non_identity_mapping.items()
         }
-        sdfg.symbol_repo.runtime_assumptions.update(
-            relation.replaced(mapped) for relation in nsdfg.symbol_repo.runtime_assumptions
+        sdfg.symbol_repo.runtime_premises.update(
+            relation.replaced(mapped) for relation in nsdfg.symbol_repo.runtime_premises
         )
 
         #######################################################

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the DeduplicateAccess transformation."""
 
 import numpy as np
@@ -24,7 +25,7 @@ def test_find_contiguous_subsets():
         Range([(i - 2, i - 1, 1), (j, j + 3, 1)]),
     ]
 
-    result = helpers.find_contiguous_subsets(subset_list, NO_FACTS)
+    result = helpers.find_contiguous_subsets(subset_list, facts=NO_FACTS)
     assert len(result) == 1
     assert list(result)[0] == Range([(i - 2, i, 1), (j, j + 3, 1)])
 
@@ -43,14 +44,14 @@ def test_find_contiguous_subsets_nonsquare():
     ]
 
     # Prioritize on first dimension
-    result2 = helpers.find_contiguous_subsets(subset_list, NO_FACTS, 0)
-    result2 = helpers.find_contiguous_subsets(result2, NO_FACTS, None)
+    result2 = helpers.find_contiguous_subsets(subset_list, 0, facts=NO_FACTS)
+    result2 = helpers.find_contiguous_subsets(result2, facts=NO_FACTS)
     assert len(result2) == 2
 
     # Prioritize on second dimension
-    result3 = helpers.find_contiguous_subsets(subset_list, NO_FACTS, 1)
+    result3 = helpers.find_contiguous_subsets(subset_list, 1, facts=NO_FACTS)
     assert len(result3) == 3
-    result3 = helpers.find_contiguous_subsets(result3, NO_FACTS, None)
+    result3 = helpers.find_contiguous_subsets(result3, facts=NO_FACTS)
     assert len(result3) == 3
 
 

@@ -22,7 +22,7 @@ from triton.language.extra import libdevice
 
 @triton.jit
 def tile_abort():
-    tl.device_assert(False, "an assumption of the program does not hold")
+    tl.device_assert(False, "a premise of the program does not hold")
 
 
 @triton.jit

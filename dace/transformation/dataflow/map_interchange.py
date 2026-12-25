@@ -37,7 +37,7 @@ class MapInterchange(transformation.SingleStateTransformation):
         "triangular / trapezoidal nest -- and those are exactly the nests whose traversal order is "
         "worth fixing (TSVC s1232 keeps a stride-LEN_2D innermost loop because of it). Off by "
         "default: the rewrite derives new bounds and, when the slope is symbolic, records a "
-        "runtime assumption, neither of which a caller asking for a plain swap expects.",
+        "runtime premise, neither of which a caller asking for a plain swap expects.",
     )
 
     def trapezoid(self, state: SDFGState):
@@ -231,7 +231,7 @@ class MapInterchange(transformation.SingleStateTransformation):
         therefore identical; only its traversal order changes, which is what a Map leaves free.
 
         A symbolic ``slope`` must be ``>= 1`` for the inverted bound to mean anything (it is a
-        divisor). Unless the facts at the nest prove it, that becomes a runtime assumption of the SDFG, which the
+        divisor). Unless the facts at the nest prove it, that becomes a runtime premise of the SDFG, which the
         program checks on every call.
         """
         param, plo, phi, slope, base = trapezoid
@@ -243,7 +243,7 @@ class MapInterchange(transformation.SingleStateTransformation):
         reach = symbolic.py_floor(q - base, slope)
         new_inner.range = subsets.Range([(plo, sympy.Min(phi, reach), 1)])
         if not slope.is_number and symbolic.ask(at_least_one(slope), facts) is not symbolic.Truth.TRUE:
-            sdfg.symbol_repo.runtime_assumptions.add(at_least_one(slope))
+            sdfg.symbol_repo.runtime_premises.add(at_least_one(slope))
 
     @staticmethod
     def annotates_memlets():

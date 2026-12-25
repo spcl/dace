@@ -368,7 +368,7 @@ class Facts:
     ``!=`` facts.
 
     ``small`` names the ``SMALL`` symbols and ``parameters`` the symbols a check at program entry can read; an order
-    proven only from their scales is added to ``assumed``, the runtime assumptions of the SDFG the facts belong to.
+    proven only from their scales is added to ``assumed``, the runtime premises of the SDFG the facts belong to.
     Without ``assumed``, scales prove nothing.
     """
 
@@ -1339,7 +1339,7 @@ def is_small_extent(expr: sympy.Expr, facts: Facts) -> bool:
 
 def much_less(lhs: sympy.Expr, rhs: sympy.Expr, facts: Facts) -> bool:
     """Whether ``lhs << rhs`` follows from the scales (:func:`scale_of`): ``lhs`` is ``SMALL``, ``rhs`` is ``DEFAULT``,
-    and the facts record into runtime assumptions that can read both sides."""
+    and the facts record into runtime premises that can read both sides."""
     if facts.assumed is None:
         return False
     names = {str(free) for side in (lhs, rhs) for free in sympy.sympify(_main_expr(side)).free_symbols}

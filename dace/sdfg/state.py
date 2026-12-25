@@ -2400,8 +2400,8 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         location: dict[str, symbolic.SymbolicType] | None = None,
         debuginfo: dtypes.DebugInfo | None = None,
         external_path: str | None = None,
-        bound_inside: AbstractSet[str] = frozenset(),
         defined_symbols: dict[str, dt.Data] | None = None,
+        bound_inside: AbstractSet[str] = frozenset(),
     ):
         """
         Adds a nested SDFG to the SDFG state.
@@ -2420,11 +2420,11 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         :param location: Execution location descriptor for the nested SDFG.
         :param debuginfo: Debug information for the nested SDFG node.
         :param external_path: Path to an external SDFG file. Used when ``sdfg`` parameter is None.
-        :param bound_inside: Free symbols of the nested SDFG that the caller binds inside it next (e.g., by moving
-                             a loop in); they are neither mapped nor declared.
         :param defined_symbols: The result of ``self.defined_symbols()``, for callers that add
                                 many nested SDFGs to one state while the SDFG does not change;
                                 it is computed here if not given.
+        :param bound_inside: Free symbols of the nested SDFG that the caller binds inside it next (e.g., by moving
+                             a loop in); they are neither mapped nor declared.
         :return: The created NestedSDFG node.
         :raises ValueError: If neither sdfg nor external_path is provided.
         :note: Once the node's edges are connected, call ``NestedSDFG.integrate_into_parent()`` on the returned

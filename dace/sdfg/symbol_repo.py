@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The symbol repository of an SDFG: the dtypes and facts of its parameters and of the names its scopes open."""
 
-import enum
 import numbers
 import operator
 from collections.abc import Collection, Iterable, Iterator, Mapping
@@ -69,44 +68,46 @@ class Scope:
         return PremiseSource.INFERRED if relation in self.inferred else PremiseSource.DECLARED
 
 
-class OwnerKind(enum.Enum):
-    LOOP = enum.auto()
-    ENTRY = enum.auto()
-    EDGE = enum.auto()
-    REGION = enum.auto()
-
-
-class ScopeKey(NamedTuple):
-    """Where a scope owner sits in its SDFG: the block indices down to the region (or state) holding it, and its
-    position among the blocks (``LOOP``), nodes (``ENTRY``) or edges (``EDGE``) there."""
-
-    kind: OwnerKind
-    graph: tuple[int, ...]
-    position: int
-
-    def to_json(self) -> dict[str, Any]:
-        return {"kind": self.kind.name, "graph": list(self.graph), "position": self.position}
-
-    @classmethod
-    def from_json(cls, obj: dict[str, Any]) -> "ScopeKey":
-        return cls(OwnerKind[obj["kind"]], tuple(obj["graph"]), obj["position"])
-
-
-def scope_owners(graph: AbstractControlFlowRegion, path: tuple[int, ...] = ()) -> Iterator[tuple[ScopeKey, ScopeOwner]]:
-    """Every loop, scope entry and interstate edge of an SDFG (not of its nested SDFGs), with its key."""
-    for index, edge in enumerate(graph.edges()):
-        yield ScopeKey(OwnerKind.EDGE, path, index), edge.data
-    for index, block in enumerate(graph.nodes()):
+def binding_owners(graph: AbstractControlFlowRegion) -> Iterator[ScopeOwner]:
+    """Every interstate edge, loop and scope entry of an SDFG (not of its nested SDFGs), in a fixed order."""
+    for edge in graph.edges():
+        yield edge.data
+    for block in graph.nodes():
         if isinstance(block, LoopRegion):
-            yield ScopeKey(OwnerKind.LOOP, path, index), block
-        elif isinstance(block, ControlFlowRegion):
-            yield ScopeKey(OwnerKind.REGION, path, index), block
+            yield block
         if isinstance(block, SDFGState):
-            for position, node in enumerate(block.nodes()):
-                if isinstance(node, nodes.EntryNode):
-                    yield ScopeKey(OwnerKind.ENTRY, (*path, index), position), node
+            yield from (node for node in block.nodes() if isinstance(node, nodes.EntryNode))
         elif isinstance(block, AbstractControlFlowRegion):
-            yield from scope_owners(block, (*path, index))
+            yield from binding_owners(block)
+
+
+def scope_owners(sdfg: AbstractControlFlowRegion) -> Iterator[ScopeOwner]:
+    """What may open a scope in an SDFG (not in its nested SDFGs), in a fixed order: a saved scope names its owner by
+    its index here. The other control-flow regions come last, so the index of an owner spcl/dace knows is the same."""
+    yield from binding_owners(sdfg)
+    for region in sdfg.all_control_flow_regions():
+        if region is not sdfg and isinstance(region, ControlFlowRegion) and not isinstance(region, LoopRegion):
+            yield region
+
+
+def outdated(sdfg: "SDFG", what: str) -> ValueError:
+    """The error of loading ``sdfg`` with ``what``, which this version does not read."""
+    return ValueError(
+        f'SDFG "{sdfg.name}" was saved by an older dace-extended (before 1.2.0) with {what}, which this version cannot '
+        "read. Build it again from its source program and save it again."
+    )
+
+
+def saved_scopes(obj: dict[str, Any], sdfg: "SDFG") -> list[tuple[ScopeOwner, dict[str, Any]]]:
+    """The scopes in the JSON ``obj`` of a repository of ``sdfg``, whose graph is already loaded, with their owners."""
+    scopes = obj.get("scopes", [])
+    if any(not isinstance(scope["owner"], int) for scope in scopes):
+        raise outdated(sdfg, "scopes named by the position of their owners")
+    owners = list(scope_owners(sdfg)) if scopes else []
+    missing = [scope["owner"] for scope in scopes if not 0 <= scope["owner"] < len(owners)]
+    if missing:
+        raise ValueError(f'SDFG "{sdfg.name}" has {len(owners)} scope owners, none with the saved numbers {missing}')
+    return [(owners[scope["owner"]], scope) for scope in scopes]
 
 
 def bound_names(owner: ScopeOwner) -> set[str]:
@@ -223,7 +224,7 @@ def move_scopes(source: "SDFG", target: "SDFG") -> None:
     # Most SDFGs declare nothing in a scope: ``target`` need not be walked for them
     if not source.symbol_repo.scopes and not source.premise_repo.scopes:
         return
-    owners = {owner for scope, owner in scope_owners(target)}
+    owners = set(scope_owners(target))
     for owner in [owner for owner in source.symbol_repo.scopes if owner in owners]:
         target.symbol_repo.scopes[owner] = source.symbol_repo.scopes.pop(owner)
     for owner in [owner for owner in source.premise_repo.scopes if owner in owners]:
@@ -321,7 +322,7 @@ class SymbolRepo:
     for the names a loop, scope entry or interstate edge opens, only for owners that declare something. Which scopes
     enclose a point, and the facts holding there, come from the graph (``SymbolResolver.facts_at``).
 
-    ``small`` names the parameters of ``Scale.SMALL``. ``runtime_assumptions`` are the relations a pass relied on
+    ``small`` names the parameters of ``Scale.SMALL``. ``runtime_premises`` are the relations a pass relied on
     without a proof (an order taken from the scales, a tile that divides its loop), which the compiled program checks
     on every call. ``shape_declared`` names the parameters only a data descriptor's shape declared, which a scope
     binding the name takes over.
@@ -330,7 +331,7 @@ class SymbolRepo:
     params: Scope = field(default_factory=Scope)
     scopes: dict[ScopeOwner, Scope] = field(default_factory=dict)
     small: OrderedSet[str] = field(default_factory=lambda: OrderedSet[str]([]))
-    runtime_assumptions: OrderedSet[Relation] = field(default_factory=lambda: OrderedSet[Relation]([]))
+    runtime_premises: OrderedSet[Relation] = field(default_factory=lambda: OrderedSet[Relation]([]))
     shape_declared: OrderedSet[str] = field(default_factory=lambda: OrderedSet[str]([]))
 
     def scope(self, at: ScopeOwner | None) -> Scope:
@@ -349,7 +350,7 @@ class SymbolRepo:
         """The facts of the parameters, for explicit use in proofs; orders proven from scales are recorded here."""
         own = scope_facts(self.params)
         return Facts(
-            own.relations, own.integers, frozenset(self.small), frozenset(self.params.types), self.runtime_assumptions
+            own.relations, own.integers, frozenset(self.small), frozenset(self.params.types), self.runtime_premises
         )
 
     def set_scale(self, name: str, scale: Scale) -> None:
@@ -477,7 +478,7 @@ class SymbolRepo:
         rewrites the relations. A name replaced by an expression becomes relations over it; the free symbols of a
         parameter's expression that are not declared yet, nor ``reserved`` (data and scope-bound names), are declared
         with its dtype."""
-        self.runtime_assumptions = OrderedSet(relation.replaced(replacements) for relation in self.runtime_assumptions)
+        self.runtime_premises = OrderedSet(relation.replaced(replacements) for relation in self.runtime_premises)
         # A parameter replaced by an expression loses its scale; one merged into a declared parameter is that one
         staying = self.params.types.keys() - names.keys()
         self.small = OrderedSet(
@@ -527,9 +528,8 @@ class SymbolRepo:
     def validate(self, sdfg: "SDFG") -> None:
         """Raises ``InvalidSDFGError`` if a declaring owner is not in ``sdfg`` or does not bind the names it declares,
         or if the parameters' facts contradict. The facts at each point are checked where they are derived."""
-        owned = list(scope_owners(sdfg))
-        owners = {owner for _, owner in owned}
-        bound = {name for _, owner in owned for name in bound_names(owner)}
+        owners = OrderedSet(scope_owners(sdfg))
+        bound = {name for owner in owners for name in bound_names(owner)}
         for owner, scope in [(None, self.params), *self.scopes.items()]:
             if owner is not None and owner not in owners:
                 continue  # A transformation removed the owner, and its names with it; serialization drops the scope
@@ -551,43 +551,34 @@ class SymbolRepo:
             raise InvalidSDFGError(str(error), sdfg, None) from error
 
     def to_json(self, sdfg: "SDFG") -> dict[str, Any]:
-        """Serializes the repository with its scopes keyed by the position of their owners in ``sdfg``. A scope whose
+        """Serializes the repository, each scope with the number of its owner (:func:`scope_owners`). A scope whose
         owner is no longer in ``sdfg`` is left out; validation reports it."""
         result: dict[str, Any] = {"params": scope_to_json(self.params)}
         if self.small:
             result["small"] = list(self.small)
-        if self.runtime_assumptions:
-            result["runtime_assumptions"] = [relation_to_json(relation) for relation in self.runtime_assumptions]
+        if self.runtime_premises:
+            result["runtime_premises"] = [relation_to_json(relation) for relation in self.runtime_premises]
         if self.shape_declared:
             result["shape_declared"] = list(self.shape_declared)
-        keys = {owner: key for key, owner in scope_owners(sdfg)} if self.scopes else {}
-        live = [(keys[owner], scope) for owner, scope in self.scopes.items() if owner in keys]
+        numbers = {owner: index for index, owner in enumerate(scope_owners(sdfg))} if self.scopes else {}
+        live = [(numbers[owner], scope) for owner, scope in self.scopes.items() if owner in numbers]
         if live:
-            result["scopes"] = [{"owner": key.to_json(), **scope_to_json(scope)} for key, scope in live]
+            result["scopes"] = [{"owner": index, **scope_to_json(scope)} for index, scope in live]
         return result
 
     @classmethod
     def from_json(cls, obj: dict[str, Any], sdfg: "SDFG", context: dict[str, Any] | None = None) -> "SymbolRepo":
-        """Loads a repository whose scopes are keyed by the position of their owners in ``sdfg``."""
+        """Loads the repository of ``sdfg``, whose graph is already loaded."""
         if "data" in obj or any("data" in scope for scope in obj.get("scopes", [])):
             # Premises about data live in ``premise_repo``: loading them here would drop them unseen
-            raise ValueError(
-                f'SDFG "{sdfg.name}" was saved by an older dace-extended (before 1.2.0) with premises about data, which '
-                "this version cannot read. Build it again from its source program."
-            )
-        owners = dict(scope_owners(sdfg)) if obj.get("scopes") else {}
-
-        def owner_at(key: dict[str, Any]) -> ScopeOwner:
-            scope_key = ScopeKey.from_json(key)
-            if scope_key not in owners:
-                raise KeyError(f'No scope owner at {scope_key} in SDFG "{sdfg.name}"')
-            return owners[scope_key]
-
+            raise outdated(sdfg, "premises about data among its symbols")
+        if "runtime_assumptions" in obj:
+            raise outdated(sdfg, "runtime assumptions")
         return cls(
             scope_from_json(obj["params"], context),
-            {owner_at(scope["owner"]): scope_from_json(scope, context) for scope in obj.get("scopes", [])},
+            {owner: scope_from_json(scope, context) for owner, scope in saved_scopes(obj, sdfg)},
             OrderedSet(obj.get("small", [])),
-            OrderedSet(relation_from_json(relation) for relation in obj.get("runtime_assumptions", [])),
+            OrderedSet(relation_from_json(relation) for relation in obj.get("runtime_premises", [])),
             OrderedSet(obj.get("shape_declared", [])),
         )
 
@@ -612,7 +603,7 @@ def mapped_scales(node: nodes.NestedSDFG, small: AbstractSet[str], parameters: A
 def readable_on_entry(sdfg: "SDFG", names: AbstractSet[str]) -> bool:
     """Whether a check at the program's entry sees the values ``names`` have everywhere in ``sdfg``: parameters nothing
     in it rebinds, which a nested SDFG maps to values over such parameters outside. Only a relation over such names
-    may join ``SymbolRepo.runtime_assumptions``."""
+    may join ``SymbolRepo.runtime_premises``."""
     if not names <= sdfg.symbol_repo.params.types.keys() or names & (
         scope_bound_names(sdfg) | interstate_bound_names(sdfg)
     ):
@@ -640,10 +631,10 @@ def reached_on_every_call(state: SDFGState, sdfg: "SDFG") -> bool:
     return True
 
 
-def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
+def declared_premises(sdfg: "SDFG") -> list[Relation]:
     """The signs and relations known of the symbols ``sdfg`` takes, declared by the caller or implied by an access that
     always runs, and those of its unconditionally reachable nested SDFGs, translated through each nesting node's symbol
-    mapping. The program checks them on every call, alongside its runtime assumptions. One naming a symbol bound inside
+    mapping. The program checks them on every call, alongside its runtime premises. One naming a symbol bound inside
     (a loop iterator) has no value at the call."""
     # What the generated code passes (the used symbols), less what a scope binds inside (iterators)
     free = {str(name) for name in sdfg.free_symbols}
@@ -665,31 +656,31 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
         mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
         declared.update(
             relation
-            for relation in (relation.replaced(mapped) for relation in declared_assumptions(node.sdfg))
+            for relation in (relation.replaced(mapped) for relation in declared_premises(node.sdfg))
             if relation_names(relation) <= taken
         )
     return list(declared)
 
 
-def runtime_assumptions(sdfg: "SDFG") -> list[Relation]:
-    """The runtime assumptions stated of ``sdfg`` and of every nested SDFG, over the declared parameters of ``sdfg``.
+def runtime_premises(sdfg: "SDFG") -> list[Relation]:
+    """The runtime premises stated of ``sdfg`` and of every nested SDFG, over the declared parameters of ``sdfg``.
     A nested one is checked even where the call may skip the nest: a proof there relied on it, and it follows from the
     declared scales of the parameters its symbols are mapped to (``mapped_scales``)."""
     declared_params = sdfg.symbol_repo.params.types.keys()
-    assumptions = OrderedSet(sdfg.symbol_repo.runtime_assumptions)
+    premises = OrderedSet(sdfg.symbol_repo.runtime_premises)
     for node in nested_sdfg_nodes(sdfg):
         mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
-        for relation in (relation.replaced(mapped) for relation in runtime_assumptions(node.sdfg)):
+        for relation in (relation.replaced(mapped) for relation in runtime_premises(node.sdfg)):
             undeclared = relation_names(relation) - declared_params
             if undeclared:
                 raise InvalidSDFGError(
-                    f'Runtime assumption {relation_text(relation)} of nested SDFG "{node.sdfg.name}" names '
+                    f'Runtime premise {relation_text(relation)} of nested SDFG "{node.sdfg.name}" names '
                     f"undeclared symbols {sorted(undeclared)}",
                     sdfg,
                     None,
                 )
-            assumptions.add(relation)
-    return list(assumptions)
+            premises.add(relation)
+    return list(premises)
 
 
 def nested_sdfg_entries(sdfg: "SDFG") -> list[tuple[SDFGState, nodes.NestedSDFG]]:
@@ -700,37 +691,35 @@ def nested_sdfg_nodes(sdfg: "SDFG") -> list[nodes.NestedSDFG]:
     return [node for _, node in nested_sdfg_entries(sdfg)]
 
 
-def program_assumptions(sdfg: "SDFG") -> list[Relation]:
-    """The assumptions ``sdfg`` checks on entry, in a fixed order: the declared ones (:func:`declared_assumptions`)
+def program_premises(sdfg: "SDFG") -> list[Relation]:
+    """The premises ``sdfg`` checks on entry, in a fixed order: the declared ones (:func:`declared_premises`)
     first, then the stated runtime ones, constants substituted."""
-    assumptions = OrderedSet(declared_assumptions(sdfg))
-    assumptions.update(runtime_assumptions(sdfg))
+    premises = OrderedSet(declared_premises(sdfg))
+    premises.update(runtime_premises(sdfg))
     constants = {name: value for name, value in sdfg.constants.items() if name not in sdfg.arrays}
-    return [relation.replaced(constants) for relation in assumptions]
+    return [relation.replaced(constants) for relation in premises]
 
 
-def assumption_check(
-    name: str, params: str, assumptions: list[Relation], readable: Mapping[str, dtypes.typeclass]
-) -> str:
-    """C++ of ``__dace_check_assumptions_<name>``, which returns the 1-based index of the first assumption that does not
+def premise_check(name: str, params: str, premises: list[Relation], readable: Mapping[str, dtypes.typeclass]) -> str:
+    """C++ of ``__dace_check_premises_<name>``, which returns the 1-based index of the first premise that does not
     hold for the symbol values it is given (the parameters of ``__dace_init_<name>``), or 0. Compares integers as
     ``int64_t``, as C++ would convert a negative ``int`` compared with an ``unsigned`` one, so a ``uint64`` value of
     2^63 or more reads as negative.
 
     :param readable: The symbols the program takes, with their types.
-    :raise ValueError: If an assumption names a symbol the program does not take.
+    :raise ValueError: If a premise names a symbol the program does not take.
     """
     wide = {
         symbol: symbolic.symbol(f"__dace_wide_{symbol}")
-        for symbol in sorted({symbol for relation in assumptions for symbol in relation_names(relation)})
+        for symbol in sorted({symbol for relation in premises for symbol in relation_names(relation)})
         if readable.get(symbol) in dtypes.INTEGER_TYPES
     }
     lines = [f"    const int64_t {copy} = {symbol};" for symbol, copy in wide.items()]
-    for index, relation in enumerate(assumptions, start=1):
+    for index, relation in enumerate(premises, start=1):
         unreadable = relation_names(relation) - readable.keys()
         if unreadable:
             raise ValueError(
-                f"Runtime assumption {relation_text(relation)} names {sorted(unreadable)}, which {name} does not take"
+                f"Runtime premise {relation_text(relation)} names {sorted(unreadable)}, which {name} does not take"
             )
         # C++ truncates ``A / 2``, so both sides are compared times their common denominator
         sides = (sympy.together(relation.lhs), sympy.together(relation.rhs))
@@ -743,7 +732,7 @@ def assumption_check(
         lines.append(f"    if (!({relation_cpp(relation.kind, lhs, rhs)})) return {index};")
     body = "\n".join(lines)
     return f"""
-DACE_EXPORTED int __dace_check_assumptions_{name}({params})
+DACE_EXPORTED int __dace_check_premises_{name}({params})
 {{
 {body}
     return 0;
@@ -779,7 +768,7 @@ def relation_holds(relation: Relation, values: Mapping[str, Any]) -> bool:
     return bool(COMPARISONS[RELATION_OPERATORS[relation.kind]](lhs, rhs))
 
 
-def broken_assumption(program: str, relation: Relation, values: Mapping[str, Any]) -> ValueError:
+def broken_premise(program: str, relation: Relation, values: Mapping[str, Any]) -> ValueError:
     """The error of a call of ``program`` whose symbol ``values`` break ``relation``."""
     named = ", ".join(f"{name}={value}" for name, value in values.items() if name in relation_names(relation))
     return ValueError(
