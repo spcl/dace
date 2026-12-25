@@ -501,7 +501,7 @@ def test_unordered_arglist_with_empty_shared_transients_skips_recomputation() ->
 
 
 def test_map_ranges_are_a_mapping_or_any_sequence_of_pairs():
-    state = SDFG("map_ranges").add_state()
+    state = dace.SDFG("map_ranges").add_state()
     pairs = [("i", "0:4"), ("j", "0:8:2")]
     maps = [state.add_map("m", ranges)[0].map for ranges in (dict(pairs), pairs, tuple(pairs))]
     assert all(m.params == ["i", "j"] and m.range == maps[0].range for m in maps)
