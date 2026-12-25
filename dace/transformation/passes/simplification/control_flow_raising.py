@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import ast
 import warnings
@@ -11,8 +11,17 @@ from dace import properties
 from dace.frontend.python import astutils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
+from dace.sdfg.graph import Edge
 from dace.sdfg.sdfg import SDFG, InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, ReturnBlock, UnstructuredControlFlow
+from dace.sdfg.state import (
+    BreakBlock,
+    ConditionalBlock,
+    ContinueBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    ReturnBlock,
+    UnstructuredControlFlow,
+)
 from dace.sdfg.utils import dfs_conditional
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -25,6 +34,28 @@ def _negates(condition: sympy.Basic, previous: list[sympy.Basic]) -> bool:
     if not previous or not all(isinstance(c, sympy.logic.boolalg.Boolean) for c in [condition, *previous]):
         return False
     return condition == sympy.Not(sympy.Or(*previous))
+
+
+def _branches_are_separate(
+    graph: ControlFlowRegion, branches: list[Edge[InterstateEdge]], merge_block: ControlFlowBlock | None
+) -> bool:
+    """
+    Whether the blocks of each branch are only reachable through its first edge, and all branches end at the merge block.
+
+    This is not the case if a path skips the merge block, as in an inlined function with an early return. The blocks after
+    the merge block are then part of a branch as well as of the path after all branches.
+
+    :param graph: The region that contains the branches.
+    :param branches: The first edge of each branch.
+    :param merge_block: The block at which all branches end.
+    """
+    for first in branches:
+        if first.dst is merge_block:
+            continue
+        blocks = OrderedSet(dfs_conditional(graph, [first.dst], lambda _, block: block is not merge_block))
+        if any(edge is not first and edge.src not in blocks for block in blocks for edge in graph.in_edges(block)):
+            return False
+    return True
 
 
 @properties.make_properties
@@ -134,10 +165,12 @@ class ControlFlowRaising(ppl.Pass):
                 continue
 
             # If there are multiple sinks, create a dummy exit node for finding branch merges. If there is at least one
-            # non-return block sink, do not count return blocks as sink nodes. Doing so could cause branches to inter-
-            # connect unnecessarily, thus preventing lifting.
-            non_return_sinks = [s for s in region.sink_nodes() if not isinstance(s, ReturnBlock)]
-            sinks = non_return_sinks if len(non_return_sinks) > 0 else region.sink_nodes()
+            # other sink, do not count blocks that leave the region (e.g., return) as sink nodes. Doing so could cause
+            # branches to interconnect unnecessarily, thus preventing lifting.
+            other_sinks = [
+                s for s in region.sink_nodes() if not isinstance(s, (ReturnBlock, BreakBlock, ContinueBlock))
+            ]
+            sinks = other_sinks if len(other_sinks) > 0 else region.sink_nodes()
             if len(sinks) <= 1 and all(len(region.out_edges(block)) <= 1 for block in region.nodes()):
                 # Without branches there is nothing to lift, so the (costly) dominator analysis is skipped. The start
                 # block is still queried to fail on an ambiguous start block as the analysis would.
@@ -157,6 +190,8 @@ class ControlFlowRaising(ppl.Pass):
                 oedges = graph.out_edges(block)
                 if len(oedges) > 1 and block in branch_merges:
                     merge_block = branch_merges[block]
+                    if not _branches_are_separate(graph, oedges, merge_block):
+                        continue  # Remains a branch with interstate edges
 
                     # Construct the branching block.
                     conditional = ConditionalBlock("conditional_" + block.label, sdfg, graph)
