@@ -40,7 +40,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fusion_helper import scope_accesses
 from dace.transformation.passes.analysis.owner_axes import (
     injective_scatters,
-    owned_by_iteration,
+    one_writer_folds,
     reduction_output_params,
 )
 from dace.transformation.passes.gpu_specialization.block_per_sum import block_per_sum, version_by_owners
@@ -79,11 +79,9 @@ def owner_axes(
     scattered = {name for _, _, name in scatters}
     owners = sorted(indexing)
     ranges = dict(zip(kernel.map.params, kernel.map.range.ndrange()))
-    if not all(
-        owned_by_iteration(e.data.get_dst_subset(e, state), owners, ranges, allow_slice=True)
-        or (e.data.dynamic and e.data.data in scattered)
-        for e in wcr
-    ):
+    indexed = [e for e in wcr if not (e.data.dynamic and e.data.data in scattered)]
+    stores = [(e.data.data, e.data.get_dst_subset(e, state)) for e in indexed]
+    if one_writer_folds(stores, owners, ranges, allow_slice=True) != {e.data.data for e in indexed}:
         return None
     reads, writes = scope_accesses(state, kernel, state.exit_node(kernel))
     read, written = {name for name, _ in reads}, {name for name, _ in writes}

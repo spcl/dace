@@ -80,6 +80,7 @@ from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.analysis.owner_axes import (
     injective_scatter_params,
     injective_scatters,
+    one_writer_folds,
     owned_by_iteration,
     reduction_output_params,
     rows_owned,
@@ -634,18 +635,13 @@ def mark_owned_folds_nonatomic(state: SDFGState, entry: nodes.MapEntry) -> None:
     thread, so no other thread updates ``x_sqnorm[i]``. :func:`reduction_output_params` splits nothing off such a
     map, as no axis is reduced."""
     exit_node = state.exit_node(entry)
-    owned = [
-        edge
-        for edge in state.in_edges(exit_node)
-        if not edge.data.is_empty()
-        and edge.data.wcr is not None
-        and owned_by_iteration(
-            edge.data.get_dst_subset(edge, state),
-            entry.map.params,
-            dict(zip(entry.map.params, entry.map.range.ndrange())),
-        )
-    ]
-    names = {edge.data.data for edge in owned}
+    folds = [edge for edge in state.in_edges(exit_node) if not edge.data.is_empty() and edge.data.wcr is not None]
+    names = one_writer_folds(
+        [(edge.data.data, edge.data.get_dst_subset(edge, state)) for edge in folds],
+        entry.map.params,
+        dict(zip(entry.map.params, entry.map.range.ndrange(), strict=True)),
+    )
+    owned = [edge for edge in folds if edge.data.data in names]
     if not names:
         return
     for edge in state.out_edges(exit_node):
@@ -907,13 +903,20 @@ def stripe_inside_reduced_axes(
     stripes.map.collapse = len(shared) + 1
     inner.map.schedule = dtypes.ScheduleType.Sequential
     # The stripes cut ``axis`` into disjoint ranges, so a fold into an element the indexing axes name has one writer
-    owned = [
+    inside = [
         edge
         for edge in state.scope_subgraph(stripes, include_entry=False, include_exit=False).edges()
         if edge.data.wcr is not None
+    ]
+    # The edges out of the inner map exits repeat those into them, over a whole range
+    stores = [(e.data.data, e.data.get_dst_subset(e, state)) for e in inside if not isinstance(e.src, nodes.MapExit)]
+    names = one_writer_folds(stores, sorted(indexing), ranges)
+    owned = [
+        edge
+        for edge in inside
+        if edge.data.data in names
         and owned_by_iteration(edge.data.get_dst_subset(edge, state), sorted(indexing), ranges)
     ]
-    names = {edge.data.data for edge in owned}
     for edge in owned + state.out_edges(state.exit_node(stripes)):
         if edge.data.wcr is not None and edge.data.data in names:
             edge.data.wcr_nonatomic = True

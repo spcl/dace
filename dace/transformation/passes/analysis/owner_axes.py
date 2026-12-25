@@ -12,6 +12,7 @@ classification here.
 """
 
 import itertools
+from collections.abc import Iterable
 from typing import Any
 
 import sympy
@@ -252,6 +253,51 @@ def owned_by_iteration(
                 return False
         owners.extend(str(s) for s in named)
     return sorted(owners) == sorted(params)
+
+
+def one_writer_folds(
+    folds: Iterable[tuple[str, subsets.Subset | None]],
+    params: list[str],
+    ranges: dict[str, Any] | None = None,
+    *,
+    allow_slice: bool = False,
+) -> set[str]:
+    """The containers each element of which one iteration of the map over ``params`` folds into: every fold is
+    :func:`owned_by_iteration`, and any two of them name the same position along ``params`` or touch disjoint elements.
+    ``a[j] += ...`` beside ``a[j + 1] += ...`` is owned fold by fold, yet iterations ``j`` and ``j + 1`` share an element.
+
+    :param folds: ``(container, subset written)`` of every fold in the map, in the names of one SDFG.
+    """
+    found: dict[str, list[subsets.Subset]] = {}
+    refused: set[str] = set()
+    for name, subset in folds:
+        if owned_by_iteration(subset, params, ranges, allow_slice=allow_slice):
+            found.setdefault(name, []).append(subset)
+        else:
+            refused.add(name)
+
+    def names_param(begin: Any, end: Any) -> bool:
+        return any(str(s) in params for b in (begin, end) for s in symbolic.pystr_to_symbolic(b).free_symbols)
+
+    def agree(first: subsets.Subset, second: subsets.Subset) -> bool:
+        same_position = True
+        for (begin, end, _), (other_begin, other_end, _) in zip(first.ndrange(), second.ndrange(), strict=True):
+            if names_param(begin, end) or names_param(other_begin, other_end):
+                same_position &= symbolic.provably_equal(begin, other_begin)
+                continue
+            gaps = (
+                symbolic.as_expr(other_begin) - symbolic.as_expr(end),
+                symbolic.as_expr(begin) - symbolic.as_expr(other_end),
+            )
+            if any(symbolic.simplify(gap).is_positive for gap in gaps):
+                return True  # disjoint in a dimension no parameter indexes
+        return same_position
+
+    return {
+        name
+        for name, written in found.items()
+        if name not in refused and all(agree(a, b) for a, b in itertools.combinations(written, 2))
+    }
 
 
 def rows_owned(state: SDFGState, entry: nodes.MapEntry, name: str) -> bool:

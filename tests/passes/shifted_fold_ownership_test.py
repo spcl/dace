@@ -1,0 +1,101 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""``a[j] += ...`` beside ``a[j + 1] += ...``: each fold is distinct per iteration of ``j``, and two threads still meet."""
+
+import numpy as np
+
+import dace
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
+from dace.transformation.passes.gpu_specialization.owner_axes_to_threads import owner_axes
+
+N = dace.symbol("N", dtype=dace.int64)
+K = dace.symbol("K", dtype=dace.int64)
+
+
+@dace.program
+def shifted_folds(x: dace.float64[K, N], b: dace.float64[N], a: dace.float64[N + 1]):
+    for k in range(K):
+        for j in dace.map[0:N]:
+            b[j] = b[j] * 0.5 + x[k, j]
+            a[j] += b[j]
+            a[j + 1] += b[j] * 2
+
+
+def test_shifted_folds_in_one_map_stay_atomic():
+    sdfg = shifted_folds.to_sdfg(simplify=True)
+    sdfg.name = "shifted_folds_cpu"
+    canonicalize(sdfg)
+    finalize_for_target(sdfg, "cpu")
+    code = sdfg.generate_code()[0].clean_code
+    assert "reduce_atomic" in code, code
+
+    rng = np.random.default_rng(0)
+    k, n = 40, 4096
+    x, a, b = rng.random((k, n)), rng.random(n + 1), rng.random(n)
+    expected_a, expected_b = a.copy(), b.copy()
+    for i in range(k):
+        expected_b = expected_b * 0.5 + x[i]
+        expected_a[:n] += expected_b
+        expected_a[1:] += 2 * expected_b
+    sdfg(x=x, b=b, a=a, K=k, N=n)
+    np.testing.assert_allclose(a, expected_a, rtol=1e-12)
+    np.testing.assert_allclose(b, expected_b, rtol=1e-12)
+
+
+@dace.program
+def shifted_maps(x: dace.float64[K, N], y: dace.float64[K, N], a: dace.float64[N + 1]):
+    for k in range(K):
+        for j in dace.map[0:N]:
+            a[j] += x[k, j]
+        for j in dace.map[0:N]:
+            a[j + 1] += y[k, j]
+
+
+# Reproducer: canonicalize raised "Leftover nodes in queue" from the range-private scatter's pre-pass, and the stripes
+# of the two maps folded without atomics, so neighbouring threads lost updates
+def test_two_maps_folding_shifted_positions_stay_atomic():
+    sdfg = shifted_maps.to_sdfg(simplify=True)
+    sdfg.name = "shifted_maps_cpu"
+    canonicalize(sdfg)
+    finalize_for_target(sdfg, "cpu")
+    code = sdfg.generate_code()[0].clean_code
+    assert "reduce_atomic" in code, code
+
+    rng = np.random.default_rng(0)
+    k, n = 40, 4096
+    x, y, a = rng.random((k, n)), rng.random((k, n)), rng.random(n + 1)
+    expected = a.copy()
+    expected[:n] += x.sum(axis=0)
+    expected[1:] += y.sum(axis=0)
+    sdfg(x=x, y=y, a=a, K=k, N=n)
+    np.testing.assert_allclose(a, expected, rtol=1e-12)
+
+
+def fold_kernel(offset: int) -> tuple[dace.SDFGState, dace.nodes.MapEntry]:
+    """A kernel over ``(k, j)`` folding into ``a[j]`` and ``a[j + offset]``."""
+    sdfg = dace.SDFG(f"fold_kernel_{offset}")
+    sdfg.add_array("x", [K, N], dace.float64)
+    sdfg.add_array("a", [N + 1], dace.float64)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "fold",
+        {"k": "0:K", "j": "0:N"},
+        {"v": dace.Memlet("x[k, j]")},
+        "p = v\nq = v",
+        {
+            "p": dace.Memlet("a[j]", wcr="lambda s, t: s + t"),
+            "q": dace.Memlet(f"a[j + {offset}]", wcr="lambda s, t: s + t"),
+        },
+        external_edges=True,
+    )
+    return state, next(n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry))
+
+
+def test_a_kernel_with_shifted_folds_has_no_owner_axis():
+    assert owner_axes(*fold_kernel(1)) is None
+
+
+def test_a_kernel_folding_twice_into_one_element_keeps_its_owner_axis():
+    found = owner_axes(*fold_kernel(0))
+    assert found is not None and found[0] == {"j"}
