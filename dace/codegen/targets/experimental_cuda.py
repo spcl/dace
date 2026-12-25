@@ -576,7 +576,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self._localcode.write(
             f"""
             void  *{kernel_name}_args[] = {{ {kargs} }};
-            gpuError_t __err = {self.backend}{launch}((void*){kernel_name}, ::dim3({gdims}), ::dim3({bdims}), {kernel_name}_args, {sym2cpp(dynsmem_size)}, {KERNEL_STREAM_ARG});
+            gpuError_t __err = {self.backend}{launch}((void*){kernel_name}, gpu_launch_dim3({gdims}), gpu_launch_dim3({bdims}), {kernel_name}_args, {sym2cpp(dynsmem_size)}, {KERNEL_STREAM_ARG});
             """,
             cfg,
             state_id,
@@ -627,7 +627,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         request = dynamic_shared_memory_request(kernel_name, scope_entry)
         launch = (
             (f"{request}\n" if request else "")
-            + f"{kernel_name}<<<::dim3({gdims}), ::dim3({bdims}), {sym2cpp(dynsmem_size)}>>>({arguments});\n"
+            + f"{kernel_name}<<<gpu_launch_dim3({gdims}), gpu_launch_dim3({bdims}), {sym2cpp(dynsmem_size)}>>>({arguments});\n"
             + f"DACE_GPU_CHECK({self.backend}GetLastError());\n"
             + generate_sync_debug_call()
         )

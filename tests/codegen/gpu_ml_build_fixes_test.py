@@ -409,8 +409,9 @@ def test_ceiling_int64_cpu_compiles_and_runs():
 
 
 @pytest.mark.parametrize("implementation", ["legacy", "experimental"])
-def test_a_launch_names_the_global_dim3(implementation: str):
-    """A size symbol named ``dim3`` is a parameter of the launching function and hid the type (max_pooling_3d)."""
+def test_a_launch_does_not_name_the_type_dim3(implementation: str):
+    """A size symbol named ``dim3`` is a parameter of the launching function and hid the type (max_pooling_3d). The
+    front end of nvcc 12.9 prints ``::dim3(16, 8, 4)`` back as ``struct dim3(16, 8, 4)``, which does not compile."""
     sdfg = dace.SDFG(f"launch_dim3_{implementation}")
     sdfg.add_symbol("dim3", dace.int64)
     sdfg.add_array("a", ["dim3"], dace.float64, storage=dtypes.StorageType.GPU_Global)
@@ -425,13 +426,13 @@ def test_a_launch_names_the_global_dim3(implementation: str):
     )
     with set_temporary("compiler", "cuda", "implementation", value=implementation):
         code = "".join(obj.clean_code for obj in sdfg.generate_code())
-    launches = re.findall(r"(\S*)dim3\(", code)
-    assert len(launches) >= 2 and all(before.endswith("::") for before in launches), launches
+    launches = re.findall(r"(\w*)dim3\(", code)
+    assert len(launches) >= 2 and set(launches) == {"gpu_launch_"}, launches
 
 
 @pytest.mark.gpu
 def test_cuda_launch_with_dim3_symbol_parameter():
-    """A symbol parameter named ``dim3`` must not shadow CUDA's global ``::dim3`` type in kernel launches."""
+    """A symbol parameter named ``dim3`` must not hide CUDA's type ``dim3`` in kernel launches."""
     dim3 = dace.symbol("dim3", dtype=dace.int64)
 
     @dace.program

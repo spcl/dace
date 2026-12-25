@@ -995,7 +995,8 @@ def test_a_megakernel_body_keeps_no_thread_block_map_and_launches_its_resident_b
     with dace.config.set_temporary("compiler", "cuda", "device_multiprocessors", value=132):
         rendering = render(megakernel_with_a_library_node(), language="cuda")
     grids = re.findall(
-        r"LaunchCooperativeKernel\([^;]*?, ::dim3\((.*?)\), ::dim3\((\d+), 1, 1\)", rendering.device_code
+        r"LaunchCooperativeKernel\([^;]*?, cpf_launch_dim3\((.*?)\), cpf_launch_dim3\((\d+), 1, 1\)",
+        rendering.device_code,
     )
     assert len(grids) == 1, "one cooperative launch"
     grid, block = grids[0]

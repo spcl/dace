@@ -2594,7 +2594,7 @@ int dace_number_blocks = ((int) ceil({fraction} * dace_number_SMs)) * {occupancy
         self._localcode.write(
             """
 void  *{kname}_args[] = {{ {kargs} }};
-gpuError_t __err = {backend}{launch}((void*){kname}, ::dim3({gdims}), ::dim3({bdims}), {kname}_args, {dynsmem}, {stream});""".format(
+gpuError_t __err = {backend}{launch}((void*){kname}, gpu_launch_dim3({gdims}), gpu_launch_dim3({bdims}), {kname}_args, {dynsmem}, {stream});""".format(
                 kname=kernel_name,
                 # A grid barrier needs every block resident at once, which only a cooperative launch guarantees (a
                 # kernel that does not synchronize its grid, e.g., a grid-strided map, is launched as any other)

@@ -80,6 +80,11 @@ static inline gpuError_t gpuMallocHost(T **ptr, size_t size) {
 #endif
 }
 
+// The grid or the block of a kernel launch. The generated launcher calls this and does not name ``dim3``: a program
+// symbol of that name is a parameter there and hides the type. ``::dim3(16, 8, 4)`` is no way around it, because the
+// front end of nvcc 12.9 prints it back as ``struct dim3(16, 8, 4)``, which the host compiler rejects.
+static inline dim3 gpu_launch_dim3(unsigned int x, unsigned int y, unsigned int z) { return dim3(x, y, z); }
+
 // The context guard covers the calls checked during __dace_init_cuda before the context has been
 // constructed (the runtime warm-up allocation). The message is printed either way; only the
 // recording needs a context to record into.

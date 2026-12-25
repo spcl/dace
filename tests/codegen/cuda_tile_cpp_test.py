@@ -68,7 +68,7 @@ def test_a_vectorized_map_with_a_ragged_tail_is_one_tile_kernel():
 
     assert np.array_equal(z.get(), 2 * np.arange(1000, dtype=np.float32) + 1)
     source = device_source(sdfg)
-    assert "__tile_global__ void" in source and "dim3(int_ceil(N, 512), 1, 1), dim3(1, 1, 1)" in source
+    assert "__tile_global__ void" in source and "dim3(int_ceil(N, 512), 1, 1), gpu_launch_dim3(1, 1, 1)" in source
     assert "ct::load_masked(" in source and builds_with_tile_flags(sdfg)
 
 

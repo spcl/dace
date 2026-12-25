@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF's CUDA dialect: the host and device units of the ``hip`` language, spelled for nvcc.
 
 Both device languages share one rendering path and differ only in spelling tables and toolkit
@@ -245,9 +246,44 @@ def test_an_offloaded_kernel_renders_as_cuda_units_with_the_host_entry_prototype
         assert "__dace_" not in unit, "the units must name nothing of the DaCe runtime"
     device = rendering.device_code
     assert re.search(r"^__global__ void __launch_bounds__\(\d+\) %s_\w+\(" % name, device, re.MULTILINE), "no kernel"
-    assert re.search(r"= cudaLaunchKernel\(\s*\(void\*\)%s_\w+, ::dim3\(" % name, device), "no kernel launch"
+    assert re.search(r"= cudaLaunchKernel\(\s*\(void\*\)%s_\w+, cpf_launch_dim3\(" % name, device), "no kernel launch"
     assert re.search(r"cpf_gpu_check\(cudaStreamSynchronize\(gpu_streams\[", rendering.code), "no stream synchronize"
     assert entry_prototypes(rendering.code, name) == entry_prototypes(host_code, name) != [], "the c++ entry prototype"
+
+
+@pytest.mark.parametrize("no_boilerplate", [False, True])
+def test_a_launch_with_a_size_named_dim3_builds_with_nvcc(no_boilerplate: bool, tmp_path: pathlib.Path):
+    """The size is a parameter where the kernel is launched and hides CUDA's type ``dim3``, so only the unit's own
+    helper names the type (max_pooling_3d). nvcc 12.9 refuses the qualified ``::dim3(16, 8, 4)`` too."""
+    name = f"cpf_cuda_launch_dim3_{'lean' if no_boilerplate else 'full'}"
+    sdfg = dace.SDFG(name)
+    sdfg.add_symbol("dim3", dace.int64)
+    sdfg.add_array("a", ["dim3"], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_state().add_mapped_tasklet(
+        "scale",
+        {"i": "0:dim3"},
+        {"x": dace.Memlet("a[i]")},
+        "y = dim3 * x",
+        {"y": dace.Memlet("a[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+
+    rendering = render(sdfg, language="cuda", no_boilerplate=no_boilerplate, check_compiles=False)
+
+    units = [unit for unit in (rendering.code, rendering.device_code) if unit]
+    named = re.findall(r"(return |\S*)\bdim3\(", "\n".join(units))
+    assert named == ["return "], "the type is named once, in the helper"
+    assert len(re.findall(r"\bcpf_launch_dim3\(", "\n".join(units))) == 3, "the helper, one grid and one block"
+    nvcc = shutil.which("nvcc")
+    if nvcc is None:
+        pytest.skip("nvcc is not on PATH")
+    for number, unit in enumerate(units):
+        source = tmp_path / f"{name}_{number}.cu"
+        source.write_text(unit)
+        command = [nvcc, *CUDA_BUILD_FLAGS, "-arch=sm_80", "-c", str(source), "-o", f"{source}.o"]
+        result = subprocess.run(command, capture_output=True, text=True)
+        assert result.returncode == 0, f"{' '.join(command)}\n{result.stderr}"
 
 
 # Reproducer: Standalone GPU nests no longer declare inline twice (#2665) (188a483daa)
