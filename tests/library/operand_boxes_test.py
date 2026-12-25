@@ -110,6 +110,7 @@ def check(name: str, implementation: str, moved: list[tuple[str, str]], storage=
         ("einsum_matrix", "specialize"),
         ("einsum_permuted", "specialize"),
         ("scan", "Auto"),
+        ("scan", "CPU"),
         ("scan", "pure"),
         ("cholesky", "pure"),
         ("triangular_solve", "pure"),
@@ -129,8 +130,6 @@ def test_reduce(implementation: str):
 @pytest.mark.parametrize(
     "name, implementation, read_place, write_place",
     [
-        ("scan", "CPU", "stepped", "whole"),
-        ("scan", "CPU", "whole", "stepped"),
         ("scan", "CUDA", "stepped", "whole"),
         ("scan", "CUDA", "whole", "before_index"),
         ("cholesky", "OpenBLAS", "whole", "stepped"),
