@@ -15,9 +15,8 @@ import ast
 import copy
 from typing import Any
 
-import networkx as nx
-
 import dace
+from dace import graphlib as nx
 from dace.codegen.cppunparse import CONDITIONAL_WRITE_FUNC
 from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState
