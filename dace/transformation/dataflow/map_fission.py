@@ -702,8 +702,15 @@ class MapFission(transformation.SingleStateTransformation):
                     {n.data for s in sdfg.states() if s != graph for n in s.nodes() if isinstance(n, nodes.AccessNode)}
                 )
 
+                invariant = MapFission.iteration_invariant_copies(graph, map_node, sg, border_arrays)
+                disjoint = MapFission.iteration_disjoint_arrays(graph, map_node, sg, border_arrays)
+                # Any border transient fission will widen (prepending map dimensions to its descriptor) must have no
+                # accesses outside the fissioned map, because only memlets inside the subgraph are updated.
+                if (border_arrays - invariant - disjoint) & not_subgraph:
+                    return False
+
                 # Unless kept unwidened, which leaves those other uses as they are
-                not_subgraph -= MapFission.iteration_disjoint_arrays(graph, map_node, sg, border_arrays)
+                not_subgraph -= disjoint
                 for _, component_out in components:
                     for e in sg.out_edges(component_out):
                         # A global output keeps its subset in every fissioned map, so other uses of it stay valid
@@ -724,7 +731,6 @@ class MapFission(transformation.SingleStateTransformation):
                 # transient as it is (see ``iteration_invariant_copies``); one that reads with only some of the
                 # map parameters would have to broadcast, which one copy cannot express.
                 params = set(map_node.map.params)
-                invariant = MapFission.iteration_invariant_copies(graph, map_node, sg, border_arrays)
                 for e in graph.out_edges(map_node):
                     if (
                         isinstance(e.dst, nodes.AccessNode)
@@ -1008,8 +1014,12 @@ class MapFission(transformation.SingleStateTransformation):
                     edge_to_outer[edge] = outer_edge
                     outer_of_end[(edge, edge.dst)] = outer_edge
 
-            # Collect all border arrays
-            arrays = MapFission._border_arrays(nsdfg_node.sdfg if self.expr_index == 1 else sdfg, state, subgraph)
+            # Collect all border arrays. For a nested SDFG, every state must update memlets of any transient widened
+            # in another state (e.g. written at top-level in one state and read inside a map in another).
+            if self.expr_index == 1:
+                arrays = set(border_arrays)
+            else:
+                arrays = MapFission._border_arrays(sdfg, state, subgraph)
             handed_over = OrderedSet(sorted(arrays))
             if self.expr_index == 0:
                 arrays -= MapFission.iteration_invariant_copies(state, map_entry, subgraph, arrays)

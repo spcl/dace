@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Provides a transformation to add missing GPU_ThreadBlock maps to
 GPU_Device maps, along with helper functions.
@@ -48,12 +49,13 @@ def to_3d_dims(dim_sizes: list) -> list:
 def spill_block_threads(block_size: list, domain: list) -> list:
     """Move threads a block dimension cannot use (its extent is a constant at most half the block) to the next
     dimension of the domain, halving and doubling; ``[256, 1, 1]`` over ``[8, N]`` becomes ``[8, 32, 1]``."""
+    lastdim_limit = int(Config.get("compiler", "cuda", "block_size_lastdim_limit"))
     block = list(block_size)
     for d in range(2):
         extent = domain[d]
         if symbolic.issymbolic(extent) or domain[d + 1] == 1:
             continue
-        while block[d] % 2 == 0 and 2 * int(extent) <= block[d]:
+        while block[d] % 2 == 0 and 2 * int(extent) <= block[d] and (d < 1 or block[d + 1] * 2 <= lastdim_limit):
             block[d] //= 2
             block[d + 1] *= 2
     return block

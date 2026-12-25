@@ -1442,8 +1442,9 @@ class OffloadToAccelerator(ppl.Pass):
                 if not MapFission.can_be_applied_to(state.sdfg, map_entry=entry):
                     self.restore_ordering_tasklets(state, bypassed)
                     continue
-                if producers:
-                    self.nest_readers(state, entry, producers)
+                readers = self.readers_to_nest(state, entry, producers) if producers else []
+                if readers and not self.shares_outside(state, entry, readers):
+                    nest_state_subgraph(state.sdfg, state, SubgraphView(state, readers))
             parent, params = state.entry_node(entry), list(entry.map.params)
             if body is not None:
                 MapFission.apply_to(state.sdfg, map_entry=entry, nested_sdfg=body, expr_index=1, annotate=False)
@@ -1533,8 +1534,9 @@ class OffloadToAccelerator(ppl.Pass):
         ]
 
     @staticmethod
-    def nest_readers(state: SDFGState, entry: nodes.MapEntry, producers: list[nodes.MapEntry]) -> None:
-        """Nest what kernel ``entry`` does beside ``producers`` and what feeds them, so fission keeps it one part."""
+    def readers_to_nest(state: SDFGState, entry: nodes.MapEntry, producers: list[nodes.MapEntry]) -> list[nodes.Node]:
+        """What kernel ``entry`` does beside ``producers`` and what feeds them, to nest so that fission keeps it one
+        part; nothing if it is one part already."""
         before = set()
         for part in producers:
             before |= set(state.scope_subgraph(part).nodes())
@@ -1558,8 +1560,19 @@ class OffloadToAccelerator(ppl.Pass):
                 )
             )
         ]
-        if sum(not isinstance(node, nodes.AccessNode) for node in rest) > 1:
-            nest_state_subgraph(state.sdfg, state, SubgraphView(state, rest))
+        return rest if sum(not isinstance(node, nodes.AccessNode) for node in rest) > 1 else []
+
+    @staticmethod
+    def shares_outside(state: SDFGState, entry: nodes.MapEntry, readers: list[nodes.Node]) -> bool:
+        """Whether something outside of the kernel ``entry`` accesses an array of an access node ``readers`` hold or
+        are connected to. Fission keeps such an array as it is while every access names its own iteration's part. A
+        nested SDFG takes the whole array, and widened for the new kernels, it would not fit its other accesses."""
+        ends = OrderedSet(end for node in readers for edge in state.all_edges(node) for end in (edge.src, edge.dst))
+        names = {node.data for node in ends if isinstance(node, nodes.AccessNode)}
+        inside = set(state.scope_subgraph(entry).nodes())
+        return any(
+            node.data in names and node not in inside for other in state.sdfg.states() for node in other.data_nodes()
+        )
 
     @staticmethod
     def bypass_ordering_tasklets(

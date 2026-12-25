@@ -122,7 +122,10 @@ static DACE_CONSTEXPR DACE_HDFI T int_ceil(T numerator, T2 denominator) {
     return T(std::ceil(numerator / denominator));
 }
 
-static DACE_CONSTEXPR DACE_HDFI int ceiling(int arg) { return arg; }
+template <typename T, std::enable_if_t<std::is_integral<T>::value> * = nullptr>
+static DACE_CONSTEXPR DACE_HDFI T ceiling(T arg) {
+    return arg;
+}
 
 static DACE_HDFI float ceiling(float arg) { return std::ceil(arg); }
 

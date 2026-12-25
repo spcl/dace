@@ -24,6 +24,7 @@ from dace.libraries.standard.helper import (
     collapse_to_elements,
     element_map,
     exact_element_count,
+    free_connectors,
     free_parameters,
     transfer_runs_on_one_core,
 )
@@ -296,8 +297,8 @@ def _make_mapped_tasklet_expansion(
 
     ctx.sdfg.schedule = dtypes.ScheduleType.Default
 
-    # Must not collide with the wrapper SDFG's parameter arrays (named after outer connectors).
-    inner_in, inner_out = "_in", "_out"
+    # Must not collide with wrapper or parent SDFG arrays, symbols, or constants (e.g. inside Reduce's ``_in``/``_out``).
+    inner_in, inner_out = free_connectors(["_in", "_out"], (ctx.sdfg, parent_state.sdfg))
     in_shape, out_shape = ctx.in_shape_collapsed, ctx.out_shape_collapsed
 
     # A copy of zero elements moves nothing; the map below has an empty range, so the per-dim shape
