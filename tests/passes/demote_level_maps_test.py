@@ -24,6 +24,7 @@ NAT = dace.symbol("NAT")
 G = dace.symbol("G")
 M = dace.symbol("M")
 B = dace.symbol("B")
+C = dace.symbol("C")
 L = dace.symbol("L")
 P = dace.symbol("P")
 SUM = "lambda a, b: a + b"
@@ -426,6 +427,46 @@ def test_a_value_the_values_read_too_leaves_the_graph_as_it_was():
     assert_refused_unchanged(sdfg)
 
 
+@dace.program
+def edge_and_cell_planes(
+    vn: dace.float64[B, L, P], w: dace.float64[C, L, P], edges: dace.float64[B, L, P], cells: dace.float64[C, L, P]
+):
+    """One level map over the planes of edges and those of cells, as two level maps of ICON's velocity tendencies fuse."""
+    for jk in dace.map[0:L]:
+        edges[:, jk, :] = vn[:, jk, :] * 2.0
+        cells[:, jk, :] = w[:, jk, :] + 1.0
+
+
+@pytest.mark.parametrize("cells, loops", [(C, 2), (B + 1, 1)], ids=["unrelated blocks", "one block more"])
+def test_planes_without_a_common_outer_axis_get_a_level_loop_each(cells, loops):
+    """In one loop, planes over ``B x P`` and ``C x P`` left the threads only the ``P`` axis both have."""
+    sdfg = edge_and_cell_planes.to_sdfg(simplify=True)
+    sdfg.name = f"edge_and_cell_planes_{loops}"
+    sdfg.replace("C", cells)
+    assert demote_strided_level_maps(sdfg) == 1
+    assert sum(isinstance(region, LoopRegion) for region in sdfg.all_control_flow_regions()) == loops
+
+
+def test_edge_and_cell_blocks_are_shared_out():
+    """Each parallel loop runs over the blocks of its own planes, and the values stay."""
+    sdfg = edge_and_cell_planes.to_sdfg(simplify=True)
+    demote_strided_level_maps(sdfg)
+    finalize_for_target(sdfg, "cpu")
+    shared = {
+        str(size)
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.CPU_Multicore
+        for size in node.map.range.size()[:1]
+    }
+    assert {"B", "C"} <= shared and "P" not in shared
+    rng = np.random.default_rng(0)
+    vn, w = rng.random((6, 5, 8)), rng.random((9, 5, 8))
+    edges, cells = np.zeros_like(vn), np.zeros_like(w)
+    sdfg(vn=vn, w=w, edges=edges, cells=cells, B=6, C=9, L=5, P=8)
+    np.testing.assert_array_equal(edges, vn * 2.0)
+    np.testing.assert_array_equal(cells, w + 1.0)
+
+
 if __name__ == "__main__":
     test_a_row_map_over_csr_segments_stays_a_map()
     test_an_atom_map_over_small_planes_stays_a_map()
@@ -445,3 +486,6 @@ if __name__ == "__main__":
     for case in (("N", "rho[g]"), ("5", "rho[a, g]"), ("5", "rho[0]")):
         test_other_nests_stay(*case)
     test_a_value_the_values_read_too_leaves_the_graph_as_it_was()
+    test_planes_without_a_common_outer_axis_get_a_level_loop_each(C, 2)
+    test_planes_without_a_common_outer_axis_get_a_level_loop_each(B + 1, 1)
+    test_edge_and_cell_blocks_are_shared_out()
