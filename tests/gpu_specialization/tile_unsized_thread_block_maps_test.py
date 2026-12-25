@@ -165,7 +165,7 @@ def test_range_connectors_of_the_kernel_are_declared_before_the_launch(nested, i
         code = "\n".join(obj.clean_code for obj in range_connector_program(nested).generate_code())
     r, c = ("r", "c") if nested else ("rows", "cols")
     wrapper = re.search(r"\nvoid __dace_runkernel_\w+\((.*?)\)\s*\{(.*?LaunchKernel\([^\n]*)", code, re.DOTALL)
-    assert f"dim3({r}, 1, 1), dim3({c}, 1, 1)" in wrapper[2]
+    assert f"dim3({r}, 1, 1), gpu_launch_dim3({c}, 1, 1)" in wrapper[2]
     for conn, name in ((r, "rows"), (c, "cols")):
         assert re.search(rf"const int64_t {name}\b", wrapper[1])
         if conn != name:

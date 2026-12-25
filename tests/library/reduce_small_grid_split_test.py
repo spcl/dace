@@ -34,7 +34,7 @@ def test_small_grid_contiguous_reduction_splits_across_blocks():
     finalize_for_target(sdfg, "gpu")
     sdfg.validate()
     cu = "\n".join(c.clean_code for c in sdfg.generate_code() if c.title == "CUDA")
-    assert "dim3(nblks, 1, 1), dim3(32, 1, 1)" not in cu
+    assert "dim3(nblks, 1, 1), gpu_launch_dim3(32, 1, 1)" not in cu
     assert "Min(2048, int_ceil(" in cu
 
 

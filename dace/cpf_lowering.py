@@ -1695,6 +1695,10 @@ __host__ __device__ inline void cpf_abort() {
 #endif
 }
 """,
+    "cpf_launch_dim3": """\
+//: The grid or the block of a kernel launch, for a launcher in which a parameter called dim3 hides the type.
+static inline dim3 cpf_launch_dim3(unsigned int x, unsigned int y, unsigned int z) { return dim3(x, y, z); }
+""",
     "cpf_kernel_launch_check": """\
 //: A failed kernel launch ends the program, naming the kernel and its launch geometry.
 static inline void cpf_kernel_launch_check(gpuError_t err, const char *name, long long gx, long long gy, long long gz,
@@ -1879,6 +1883,7 @@ HIP_SPELLINGS: dict[str, str] = {
     "DACE_GPU_CHECK": "cpf_gpu_check",
     "DACE_KERNEL_LAUNCH_CHECK": "cpf_kernel_launch_check",
     "DACE_KERNEL_REQUEST_DYNAMIC_SHARED_MEMORY": "cpf_request_dynamic_shared_memory",
+    "gpu_launch_dim3": "cpf_launch_dim3",
     "DACE_CUB_SUM_OP": "::gpucub::Sum()",
     "DACE_CUB_MIN_OP": "::gpucub::Min()",
     "DACE_CUB_MAX_OP": "::gpucub::Max()",
