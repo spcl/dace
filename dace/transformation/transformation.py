@@ -904,7 +904,7 @@ class ExpandTransformation(PatternTransformation):
         before, after = list(state.predecessors(node)), list(state.successors(node))
         if isinstance(node, nd.LibraryNode):
             if node.expansions_overwrite_outputs:
-                fold_outputs_through_scratch(state, sdfg, node)
+                fold_outputs_through_scratch(state, sdfg, node, type(self))
             if node.prior_operand in node.in_connectors:
                 from dace.libraries.blas.blas_helpers import place_prior_operand  # Avoid import loop
 
@@ -1009,12 +1009,50 @@ class ExpandTransformation(PatternTransformation):
         return ret
 
 
-def fold_outputs_through_scratch(state: SDFGState, sdfg: SDFG, node: nd.LibraryNode) -> None:
+def runs_on_each_thread(state: SDFGState, node: nd.LibraryNode) -> bool:
+    """Whether every thread runs ``node``, which is in a GPU kernel, for itself: under a thread-block map, in a kernel
+    with a grid barrier, with an output in the thread's registers, or as a ``Sequential`` node of a kernel without
+    thread-block maps."""
+    from dace.libraries.standard.block_reduce import THREAD_LEVEL_SCHEDULES, enclosing_maps  # Avoid import loops
+    from dace.libraries.standard.nodes.sync import in_grid_synchronized_kernel
+
+    if any(entry.map.schedule in THREAD_LEVEL_SCHEDULES for entry in enclosing_maps(node, state)):
+        return True
+    if in_grid_synchronized_kernel(state.sdfg, state, node):
+        return True
+    outputs = [state.sdfg.arrays[edge.data.data] for edge in state.out_edges(node) if not edge.data.is_empty()]
+    if any(desc.storage == StorageType.Register for desc in outputs):
+        return True
+    levels = infer_types.enclosing_schedules(state, node)
+    return node.schedule is ScheduleType.Sequential and ScheduleType.GPU_ThreadBlock in levels
+
+
+def kernel_scratch_storage(sdfg: SDFG, scratch: dt.Data, on_each_thread: bool) -> StorageType:
+    """The storage of ``scratch`` that a node in a GPU kernel fills: registers for a thread's own result, and memory
+    that the block shares for one its threads fill together. Shared memory is bounded, so a larger scratch is
+    ``GPU_Global``, of which ``MoveArrayOutOfKernel`` gives each block its slice."""
+    from dace.codegen.common import gpu_max_static_shared_memory  # Avoid import loop
+
+    if on_each_thread:
+        return StorageType.Register
+    size = scratch.total_size_in_bytes
+    if symbolic.issymbolic(size, sdfg.constants):
+        return StorageType.GPU_Global
+    fits = symbolic.evaluate(size, sdfg.constants) <= gpu_max_static_shared_memory()
+    return StorageType.GPU_Shared if fits else StorageType.GPU_Global
+
+
+def fold_outputs_through_scratch(
+    state: SDFGState, sdfg: SDFG, node: nd.LibraryNode, expansion: type[ExpandTransformation]
+) -> None:
     """Lets ``node`` write a scratch container for each output that has a write-conflict resolution, and folds it into
     the output with a map: ``C = C (+) (alpha * A @ B + beta * D)``, with ``D`` the value on ``node.prior_operand``.
+    In a GPU kernel, ``node`` and the map either run on each thread or are both split over the threads of the block. If
+    ``expansion``, which is about to replace ``node``, is a block collective, the map takes the collective's lanes.
 
     :raises ValueError: If ``beta`` scales the old value of the output itself, with no edge that gives it. The resolution
                         folds that value too, and nothing says whether it counts once or twice.
+    :raises NotImplementedError: If a block collective would run on each thread for itself.
     """
     folded = [e for e in state.out_edges(node) if e.data.wcr is not None]
     scales_output = "_beta" in node.in_connectors or not symbolic.equal_valued(0, getattr(node, "beta", 0))
@@ -1023,29 +1061,50 @@ def fold_outputs_through_scratch(state: SDFGState, sdfg: SDFG, node: nd.LibraryN
             f"{node.label}: beta scales the output {folded[0].data.data}, whose write-conflict resolution "
             f"{folded[0].data.wcr} folds the same old value; use one of the two"
         )
+    from dace.libraries.standard import block_reduce  # Avoid import loop
+
+    in_kernel = bool(folded) and is_devicelevel_gpu(sdfg, state, node)
+    # Read before the first map enters the kernel, which makes thread blocks of it
+    collective = in_kernel and any(
+        node.implementations.get(key) is expansion for key in block_reduce.GPU_BLOCK_IMPLEMENTATIONS
+    )
+    on_each_thread = in_kernel and runs_on_each_thread(state, node)
+    if collective and on_each_thread:
+        raise NotImplementedError(
+            f"{node.label}: a block collective cannot run on each thread for itself; use the pure implementation"
+        )
+    if in_kernel:
+        node.schedule = ScheduleType.Sequential if on_each_thread else ScheduleType.GPU_ThreadBlock
     for edge in folded:
         desc = sdfg.arrays[edge.data.data]
         shape = edge.data.subset.size()
+        on_device = desc.storage == StorageType.GPU_Global
+        schedule = ScheduleType.GPU_Device if on_device else ScheduleType.Default
         name, scratch = sdfg.add_transient(
             f"{edge.data.data}_unfolded", shape, desc.dtype, storage=desc.storage, find_new_name=True
         )
+        if in_kernel:
+            scratch.storage, schedule = kernel_scratch_storage(sdfg, scratch, on_each_thread), node.schedule
         held = state.add_access(name)
         state.add_edge(node, edge.src_conn, held, None, Memlet.from_array(name, scratch))
         params = [f"__fold{i}" for i in range(len(shape))]
-        on_host_to_device = desc.storage == StorageType.GPU_Global and not is_devicelevel_gpu(sdfg, state, node)
-        entry, exit_node = state.add_map(
-            f"{node.label}_fold",
-            {p: f"0:{symbolic.symstr(size)}" for p, size in zip(params, shape)},
-            schedule=ScheduleType.GPU_Device if on_host_to_device else ScheduleType.Default,
-        )
+        ranges = {p: f"0:{symbolic.symstr(size)}" for p, size in zip(params, shape)}
+        entries, exits = [], []
+        if collective:
+            lanes, lanes_exit = block_reduce.add_block_lane_map(state, f"{node.label}_fold_lanes")
+            entries, exits, schedule = [lanes], [lanes_exit], ScheduleType.Sequential
+            (lane,), width = lanes.map.params, lanes.map.range.num_elements()
+            ranges[params[-1]] = f"{lane}:{symbolic.symstr(shape[-1])}:{width}"
+        entry, exit_node = state.add_map(f"{node.label}_fold", ranges, schedule=schedule)
+        entries, exits = [*entries, entry], [exit_node, *exits]
         tasklet = state.add_tasklet(f"{node.label}_fold", {"inp"}, {"out"}, "out = inp")
-        state.add_memlet_path(held, entry, tasklet, dst_conn="inp", memlet=Memlet(f"{name}[{', '.join(params)}]"))
+        state.add_memlet_path(held, *entries, tasklet, dst_conn="inp", memlet=Memlet(f"{name}[{', '.join(params)}]"))
         position = ", ".join(
             f"{symbolic.symstr(begin)} + {p} * {symbolic.symstr(step)}"
             for p, (begin, _, step) in zip(params, edge.data.subset.ndrange())
         )
         written = Memlet(f"{edge.data.data}[{position}]", wcr=edge.data.wcr, wcr_nonatomic=edge.data.wcr_nonatomic)
-        state.add_memlet_path(tasklet, exit_node, edge.dst, src_conn="out", dst_conn=edge.dst_conn, memlet=written)
+        state.add_memlet_path(tasklet, *exits, edge.dst, src_conn="out", dst_conn=edge.dst_conn, memlet=written)
         state.remove_edge(edge)
 
 
