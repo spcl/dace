@@ -188,7 +188,7 @@ class WarpTiling(xf.SingleStateTransformation):
                         rep_subgraph = xfh.replicate_scope(nsdfg, nstate, subgraph)
                         rep_edge = nstate.out_edges(rep_subgraph.sink_nodes()[0])[0]
                         # Add copy of data
-                        newdesc = copy.deepcopy(sdfg.arrays[dst.data])
+                        newdesc = copy.deepcopy(nsdfg.arrays[dst.data])
                         newname = nsdfg.add_datadesc(dst.data, newdesc, find_new_name=True)
                         newaccess = nstate.add_access(newname)
                         # Redirect edges
