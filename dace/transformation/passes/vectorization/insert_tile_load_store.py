@@ -50,6 +50,7 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
     no_memlet_dim_mismatch,
     no_transient_scalar_stores,
 )
+from dace.transformation.passes.vectorization.utils.staged_order import StagedOrder
 from dace.transformation.passes.vectorization.utils.subsets import an_side_subset, infer_edge_endpoints
 from dace.transformation.passes.vectorization.utils.tasklets import materialise_lane_id_index_tile
 from dace.transformation.passes.vectorization.utils.tile_access import (
@@ -543,6 +544,7 @@ class InsertTileLoadStore(ppl.Pass):
                 ):
                     inner_state.remove_edge(edge)
                     inner_state.add_nedge(edge.src, edge.dst, Memlet())
+            order = StagedOrder(inner_state)
             staged += self._stage_reads_in_state(inner_state, inner_sdfg, iter_vars, mask_name)
             # Between reads and writes: resize every Scalar / (1,) Array transient AN
             # downstream of a tile-input tasklet to tile-shape (W,). Recursive BFS so multi-hop
@@ -550,6 +552,7 @@ class InsertTileLoadStore(ppl.Pass):
             # only on the first chain link.
             self._resize_scalar_chain_downstream_of_tiles(inner_state, lane_widths(self.body_widths, iter_vars))
             staged += self._stage_writes_in_state(inner_state, inner_sdfg, iter_vars, mask_name)
+            order.restore()
         return staged
 
     def _stage_reads_in_state(
