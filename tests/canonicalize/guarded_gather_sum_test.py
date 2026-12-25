@@ -165,6 +165,44 @@ def test_a_map_the_guard_leaves_empty_goes_from_the_arm_without_it(order: str):
         np.testing.assert_allclose(w, a + 1.0)
 
 
+def test_the_arm_without_the_guard_owns_a_transient_a_copy_fills():
+    """Reproducer (cloudsc): in a loop, whether the arm may own a transient is asked of its writes, and one is a copy
+    between access nodes, whose descriptors the arm could not look up before it had its SDFG."""
+    sdfg = dace.SDFG("guard_beside_a_copied_row")
+    sdfg.add_symbol("flag", dace.int64)
+    for name in ("a", "o", "w"):
+        sdfg.add_array(name, [4, 5], dace.float64)
+    sdfg.add_transient("row", [5], dace.float64)
+    sdfg.add_transient("buffer", [1], dace.float64)
+    loop = LoopRegion("rows", "j < 4", "j", "j = 0", "j = j + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+    row = state.add_access("row")
+    state.add_edge(state.add_read("a"), None, row, None, dace.Memlet("a[j, 0:5] -> [0:5]"))
+    entry, exit_ = state.add_map("cells", {"i": "0:5"})
+    nest = state.add_nested_sdfg(guarded_store(), {"a"}, {"o"}, {name: name for name in ("flag", "i", "j")})
+    increment = state.add_tasklet("increment", {"x"}, {"y"}, "y = x + 1.0")
+    take, buffer = state.add_tasklet("take", {"x"}, {"y"}, "y = x"), state.add_access("buffer")
+    state.add_memlet_path(row, entry, take, dst_conn="x", memlet=dace.Memlet("row[i]"))
+    state.add_edge(take, "y", buffer, None, dace.Memlet("buffer[0]"))
+    state.add_edge(buffer, None, nest, "a", dace.Memlet("buffer[0]"))
+    state.add_memlet_path(row, entry, increment, dst_conn="x", memlet=dace.Memlet("row[i]"))
+    whole = dace.Memlet("o[0:4, 0:5]")
+    state.add_memlet_path(nest, exit_, state.add_write("o"), src_conn="o", memlet=whole)
+    state.add_memlet_path(increment, exit_, state.add_write("w"), src_conn="y", memlet=dace.Memlet("w[j, i]"))
+    sdfg.validate()
+
+    move_equal_map_guards(state, entry, [nest])
+    propagate_memlets_sdfg(sdfg)
+    sdfg.validate()
+    a = np.random.default_rng(0).random((4, 5))
+    for flag in (0, 1):
+        o, w = np.zeros((4, 5)), np.zeros((4, 5))
+        sdfg(a=a, o=o, w=w, flag=flag)
+        np.testing.assert_array_equal(o, a * flag)
+        np.testing.assert_array_equal(w, a + 1.0)
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("step", [1, 2])
 def test_a_guarded_gather_sum_computes_what_numpy_does(step: int):
