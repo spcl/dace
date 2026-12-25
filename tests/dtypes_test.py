@@ -11,7 +11,7 @@ from dace import dtypes
     [
         (dace.struct("Pair", a=dace.int32, b=dace.float64), "Pair"),
         (dtypes.pointer(dace.float32), "float32"),
-        (dtypes.vector(dace.float32, 4), "float32"),
+        (dtypes.vector(dace.float32, 4), "vector(float32, 4)"),
     ],
 )
 def test_every_typeclass_kind_has_a_string_form(typeclass, expected):
@@ -26,5 +26,5 @@ def test_the_identity_of_an_exclusive_or_reduction_is_zero():
 if __name__ == "__main__":
     test_every_typeclass_kind_has_a_string_form(dace.struct("Pair", a=dace.int32, b=dace.float64), "Pair")
     test_every_typeclass_kind_has_a_string_form(dtypes.pointer(dace.float32), "float32")
-    test_every_typeclass_kind_has_a_string_form(dtypes.vector(dace.float32, 4), "float32")
+    test_every_typeclass_kind_has_a_string_form(dtypes.vector(dace.float32, 4), "vector(float32, 4)")
     test_the_identity_of_an_exclusive_or_reduction_is_zero()

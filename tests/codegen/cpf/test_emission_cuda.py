@@ -245,7 +245,7 @@ def test_an_offloaded_kernel_renders_as_cuda_units_with_the_host_entry_prototype
         assert "__dace_" not in unit, "the units must name nothing of the DaCe runtime"
     device = rendering.device_code
     assert re.search(r"^__global__ void __launch_bounds__\(\d+\) %s_\w+\(" % name, device, re.MULTILINE), "no kernel"
-    assert re.search(r"= cudaLaunchKernel\(\s*\(void\*\)%s_\w+, dim3\(" % name, device), "no kernel launch"
+    assert re.search(r"= cudaLaunchKernel\(\s*\(void\*\)%s_\w+, ::dim3\(" % name, device), "no kernel launch"
     assert re.search(r"cpf_gpu_check\(cudaStreamSynchronize\(gpu_streams\[", rendering.code), "no stream synchronize"
     assert entry_prototypes(rendering.code, name) == entry_prototypes(host_code, name) != [], "the c++ entry prototype"
 

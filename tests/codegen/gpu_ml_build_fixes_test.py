@@ -37,14 +37,20 @@ def test_copy_and_fill_connector_collision_with_parent_in_out():
     fill = FillLibraryNode("fill_out", value=2.5)
     fill.implementation = "pure"
     fill_state.add_node(fill)
-    fill_state.add_edge(fill, "_fill_out", fill_state.add_write("_out"), None, dace.Memlet("_out[1, 0:8]"))
+    fill_state.add_edge(
+        fill, FillLibraryNode.OUTPUT_CONNECTOR_NAME, fill_state.add_write("_out"), None, dace.Memlet("_out[1, 0:8]")
+    )
 
     copy_state = sdfg.add_state_after(fill_state, "copy_state")
     copy = CopyLibraryNode("copy__in_to__out")
     copy.implementation = "MappedTasklet"
     copy_state.add_node(copy)
-    copy_state.add_edge(copy_state.add_read("_in"), None, copy, "_cpy_in", dace.Memlet("_in[1, 0:8]"))
-    copy_state.add_edge(copy, "_cpy_out", copy_state.add_write("_out"), None, dace.Memlet("_out[2, 0:8]"))
+    copy_state.add_edge(
+        copy_state.add_read("_in"), None, copy, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("_in[1, 0:8]")
+    )
+    copy_state.add_edge(
+        copy, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, copy_state.add_write("_out"), None, dace.Memlet("_out[2, 0:8]")
+    )
 
     sdfg.expand_library_nodes()
     sdfg.validate()
