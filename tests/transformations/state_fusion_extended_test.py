@@ -2711,6 +2711,42 @@ def test_a_reassigned_symbol_keeps_no_fact_of_its_old_value(first: str, second: 
     assert D[0] == (1.0 if first == "0" else 7.0)
 
 
+def test_a_copy_that_may_overwrite_the_first_state_runs_after_it():
+    """Reproducer (s353_scatter_unroll_17): ``B[p] = A[0] + 1; t = A[1] + 1``, then ``B[q] = t``. The write of ``B[p]``
+    was ordered before the node of the second one, but the copy into that node runs with ``t``."""
+    sdfg = SDFG("copy_after_an_overlapping_write")
+    for name, size in (("A", 2), ("B", 8)):
+        sdfg.add_array(name, [size], dtypes.float64)
+    sdfg.add_transient("t", [1], dtypes.float64)
+    for name in ("p", "q"):
+        sdfg.add_symbol(name, dtypes.int64)
+    first = sdfg.add_state("first", is_start_block=True)
+    second = sdfg.add_state_after(first, "second")
+    read, written = first.add_read("A"), first.add_write("B")
+    for index, (target, memlet) in enumerate(((first.add_write("t"), "t[0]"), (written, "B[p]"))):
+        tasklet = first.add_tasklet(f"add_{memlet[0]}", {"x"}, {"y"}, "y = x + 1.0")
+        first.add_edge(read, None, tasklet, "x", Memlet(f"A[{1 - index}]"))
+        first.add_edge(tasklet, "y", target, None, Memlet(memlet))
+    copied = Memlet(data="t", subset="0", other_subset="q")
+    second.add_edge(second.add_read("t"), None, second.add_write("B"), None, copied)
+    sdfg.validate()
+
+    assert sdfg.apply_transformations_repeated(StateFusionExtended, options={"aggressive_merges": True}) == 1
+    sdfg.validate()
+    (state,) = sdfg.states()
+    (copy_edge,) = [
+        e for e in state.edges() if e.src in state.data_nodes() and e.dst in state.data_nodes() and e.data.data
+    ]
+    assert nx.has_path(state.nx, written, copy_edge.src)
+    for p, q in ((3, 3), (3, 4)):
+        a, b = np.array([1.0, 5.0]), np.zeros(8)
+        expected = np.zeros(8)
+        expected[p] = 2.0
+        expected[q] = 6.0
+        sdfg(A=a, B=b, p=p, q=q)
+        np.testing.assert_array_equal(b, expected)
+
+
 if __name__ == "__main__":
     for values in (("4", "0"), ("4", "5"), ("0", "0"), ("0", "4")):
         test_a_reassigned_symbol_keeps_no_fact_of_its_old_value(*values)
@@ -2774,3 +2810,4 @@ if __name__ == "__main__":
     test_a_held_read_whose_holder_follows_the_bound_instance_fuses_without_a_cycle()
     test_a_read_inside_a_scope_is_ordered_after_the_first_state_write_or_not_fused()
     test_a_read_held_by_an_ordering_edge_in_its_own_state_reads_the_last_instance()
+    test_a_copy_that_may_overwrite_the_first_state_runs_after_it()

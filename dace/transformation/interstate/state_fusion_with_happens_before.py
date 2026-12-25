@@ -990,12 +990,16 @@ class StateFusionExtended(StateFusion):
                 if node in second_nodes:
                     for i in second_sources:
                         if kind in ("seed", "read_before") and isinstance(i, nodes.AccessNode):
-                            # Order through the source's consumers; a library consumer receives the ordering edge.
+                            # Order through the source's consumers; for a library consumer the source takes the edge.
                             for j in first_nodes:
                                 for k in dict.fromkeys(e.dst for e in second_state.out_edges(i)):
                                     if j not in first_state._nodes or not nx.has_path(second_state._nx, k, node):
                                         continue
-                                    target = i if isinstance(k, nodes.LibraryNode) else k
+                                    # A copy into an access node runs with its source; a view is only a pointer
+                                    copied = isinstance(k, nodes.AccessNode) and not isinstance(
+                                        sdfg.arrays.get(k.data), dt.View
+                                    )
+                                    target = i if copied or isinstance(k, nodes.LibraryNode) else k
                                     if not first_state.edges_between(j, target):
                                         first_state.add_order(j, target)
                             continue
