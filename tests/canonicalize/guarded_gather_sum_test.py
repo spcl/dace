@@ -73,6 +73,8 @@ def test_a_guarded_gather_sum_is_one_fill_and_one_kernel():
 @pytest.mark.gpu
 @pytest.mark.parametrize("step", [1, 2])
 def test_a_guarded_gather_sum_computes_what_numpy_does(step: int):
+    import cupy as cp
+
     rng = np.random.default_rng(20261224)
     b, e, levels, q = 3, 4, 9, 70
     values, weight = rng.random((e, levels, q)), rng.random((b, 3, q))
@@ -85,5 +87,7 @@ def test_a_guarded_gather_sum_computes_what_numpy_does(step: int):
             expected[:, level] = sum(weight[:, n] * values[blk[n], level, idx[n]] for n in range(3))
     sdfg = recomposed(f"guarded_gather_sum_values_{step}")
     offload_to_gpu(sdfg, validate=True)
+    # The arguments of an offloaded program live on the device
+    values, blk, idx, weight, out = (cp.asarray(a) for a in (values, blk, idx, weight, out))
     sdfg(values=values, blk=blk, idx=idx, weight=weight, out=out, B=b, E=e, L=levels, Q=q, istep=step)
-    np.testing.assert_allclose(out, expected, rtol=1e-13)
+    np.testing.assert_allclose(cp.asnumpy(out), expected, rtol=1e-13)
