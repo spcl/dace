@@ -125,3 +125,37 @@ def test_folds_of_a_nested_body_drop_their_atomics_only_at_one_position(offset):
     mark_segment_folds_nonatomic(state, entry)
     marks = [e.data.wcr_nonatomic for e in inner_state.edges()]
     assert marks == [offset == 0] * 2, marks
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_bodies_with_a_symbol_of_the_same_name_fold_at_the_positions_they_are_given(offset):
+    """Two nested bodies both fold into ``a[k]``, their own ``k`` being ``j`` in one and ``j + offset`` in the other."""
+    sdfg = dace.SDFG(f"named_folds_{offset}")
+    sdfg.add_array("a", [N + 1], dace.float64)
+    state = sdfg.add_state()
+    body = dace.SDFG("body")
+    body.add_array("a", [N + 1], dace.float64)
+    body.add_symbol("j", dace.int64)
+    body.add_symbol("N", dace.int64)
+    body_state = body.add_state()
+    add = "lambda s, t: s + t"
+    for position in ("j", f"j + {offset}"):
+        leaf = dace.SDFG("leaf")
+        leaf.add_array("a", [N + 1], dace.float64)
+        leaf.add_symbol("k", dace.int64)
+        leaf.add_symbol("N", dace.int64)
+        leaf_state = leaf.add_state()
+        task = leaf_state.add_tasklet("f", {}, {"r"}, "r = 1.0")
+        leaf_state.add_edge(task, "r", leaf_state.add_write("a"), None, dace.Memlet("a[k]", wcr=add))
+        node = body_state.add_nested_sdfg(leaf, {}, {"a"}, symbol_mapping={"k": position, "N": "N"})
+        memlet = dace.Memlet(f"a[{position}]", wcr=add)
+        body_state.add_edge(node, "a", body_state.add_write("a"), None, memlet)
+    entry, exit_node = state.add_map("cols", {"j": "0:N"}, schedule=dace.ScheduleType.CPU_Multicore)
+    node = state.add_nested_sdfg(body, {}, {"a"}, symbol_mapping={"j": "j", "N": "N"})
+    state.add_nedge(entry, node, dace.Memlet())
+    memlet = dace.Memlet("a[0:N + 1]", wcr=add)
+    state.add_memlet_path(node, exit_node, state.add_write("a"), src_conn="a", memlet=memlet)
+    sdfg.validate()
+    mark_segment_folds_nonatomic(state, entry)
+    marks = [e.data.wcr_nonatomic for nested in body.all_sdfgs_recursive() for s in nested.states() for e in s.edges()]
+    assert marks == [offset == 0] * 4, marks
