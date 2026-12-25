@@ -2664,27 +2664,27 @@ class __right_shift(right_shift):
 # Comparisons sympy must not decide. A symbol stands for a finite integer, so ``x == -inf`` folds to False and ``x != x``,
 # the NaN test, too, which is wrong for floating-point data and makes two such guards look equal. They print as
 # the operator.
-class float_eq(DaceFunction):
+class float_eq(DaceFunction, sympy.logic.boolalg.Boolean):
     pass
 
 
-class float_ne(DaceFunction):
+class float_ne(DaceFunction, sympy.logic.boolalg.Boolean):
     pass
 
 
-class float_lt(DaceFunction):
+class float_lt(DaceFunction, sympy.logic.boolalg.Boolean):
     pass
 
 
-class float_le(DaceFunction):
+class float_le(DaceFunction, sympy.logic.boolalg.Boolean):
     pass
 
 
-class float_gt(DaceFunction):
+class float_gt(DaceFunction, sympy.logic.boolalg.Boolean):
     pass
 
 
-class float_ge(DaceFunction):
+class float_ge(DaceFunction, sympy.logic.boolalg.Boolean):
     pass
 
 

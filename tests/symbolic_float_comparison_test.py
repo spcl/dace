@@ -8,11 +8,13 @@ took ``if x == -inf`` and ``if y == -inf`` for the same guard and merged them.
 
 import numpy as np
 import pytest
+import sympy
 
 import dace
 from dace import InterstateEdge, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.transformation.passes.analysis.array_facts import sympy_logic
 from dace.transformation.passes.canonicalize.guards import NormalizeGuards, resolve_through_mapping
 
 
@@ -49,3 +51,15 @@ def test_guards_on_two_floats_stay_two_guards(condition: str, value: float):
     out = np.zeros(2)
     sdfg(out=out, x=value, y=0.0)
     np.testing.assert_array_equal(out, [1, 0])
+
+
+# Reproducer: viterbi's argmax, ``best == best and (score != score or score > best)``, raised a TypeError
+@pytest.mark.parametrize("condition", ["x == x and (y != y or y > x)", "k > 0 and (k < 5 or k == 7)"])
+def test_sympy_logic_takes_nested_connectives(condition):
+    logic = sympy_logic(symbolic.pystr_to_symbolic(condition))
+    assert isinstance(logic, sympy.And) and any(isinstance(arg, sympy.Or) for arg in logic.args)
+
+
+def test_sympy_logic_leaves_a_connective_over_a_number_alone():
+    value = symbolic.pystr_to_symbolic("k > 0 and flag[i]")
+    assert sympy_logic(value) == value
