@@ -2140,9 +2140,43 @@ def add_unguarded_branch(st: SDFGState, outer_cb: ConditionalBlock, guards: list
                         skipped.remove_memlet_path(e)
                 if node in skipped.nodes():
                     skipped.remove_node(node)
+    drop_unread_work(st, skipped)
+    if not any(isinstance(n, (nodes.Tasklet, nodes.NestedSDFG)) for n in skipped.nodes()):
+        return
     wrap = ControlFlowRegion(label=f"{st.label}_branch_1")
     wrap.add_node(skipped, is_start_block=True, ensure_unique_name=True)
     outer_cb.add_branch(None, wrap)
+
+
+def drop_unread_work(st: SDFGState, skipped: SDFGState):
+    """Remove from ``skipped``, a copy of ``st`` without its guards, the work in maps whose results only the guards
+    read: buffers of its own that nothing reads any more, and the code that filled them. Left in, that code is all a map
+    may hold, whose exit then has no edge."""
+    shared = {n.data for state in st.sdfg.states() for n in state.data_nodes()}
+    while True:
+        in_maps = [n for n in skipped.nodes() if skipped.entry_node(n) is not None]
+        unread = OrderedSet(
+            n
+            for n in in_maps
+            if isinstance(n, nodes.AccessNode)
+            and skipped.out_degree(n) == 0
+            and n.data not in shared
+            and n.desc(st.sdfg).transient
+        )
+        dead = [
+            n
+            for n in in_maps
+            if isinstance(n, (nodes.Tasklet, nodes.NestedSDFG))
+            and not n.has_side_effects(st.sdfg)
+            and all(e.dst in unread for e in skipped.out_edges(n))
+        ]
+        if not dead:
+            return
+        for node in dead:
+            for edge in skipped.in_edges(node) + skipped.out_edges(node):
+                skipped.remove_memlet_path(edge)
+            if node in skipped.nodes():
+                skipped.remove_node(node)
 
 
 def hoist_map_invariant_guards(

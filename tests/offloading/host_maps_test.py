@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.libraries.blas.nodes.gemm import Gemm
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
@@ -788,3 +789,115 @@ def test_a_buffer_between_two_kernels_of_a_host_map_holds_what_the_first_one_wro
     OffloadToAccelerator().apply_pass(sdfg, {})
     sdfg(A=values, B=got, NPROMA=1000)
     np.testing.assert_array_equal(got, 2 * (values[:, ::-1] + np.arange(3)[:, None]))
+
+
+def host_map_with_work_between_kernels() -> dace.SDFG:
+    """``for n: s = sum(A[n] ** 2) / NPROMA; B[n] = A[n] - s``, the map over ``n`` kept on the host, like the mean per
+    sample and channel in HB convt3d_bn_sub."""
+    sdfg = dace.SDFG("host_map_work_between_kernels")
+    sdfg.add_array("A", [3, NPROMA], dace.float64)
+    sdfg.add_array("B", [3, NPROMA], dace.float64)
+    sdfg.add_transient("squares", [NPROMA], dace.float64)
+    sdfg.add_scalar("total", dace.float64, transient=True)
+    sdfg.add_scalar("mean", dace.float64, transient=True)
+    state = sdfg.add_state()
+    rows, rows_exit = state.add_map("rows", {"n": "0:3"}, schedule=dace.ScheduleType.Sequential)
+    square, square_exit = state.add_map("square", {"i": "0:NPROMA"})
+    multiply = state.add_tasklet("multiply", {"a"}, {"o"}, "o = a * a")
+    reduction = state.add_reduce("lambda x, y: x + y", None, 0)
+    divide = state.add_tasklet("divide", {"t"}, {"m"}, "m = t / NPROMA")
+    center, center_exit = state.add_map("center", {"i": "0:NPROMA"})
+    subtract = state.add_tasklet("subtract", {"a", "m"}, {"b"}, "b = a - m")
+    values, total, mean = state.add_read("A"), state.add_access("total"), state.add_access("mean")
+    squares = state.add_access("squares")
+    state.add_memlet_path(values, rows, square, multiply, dst_conn="a", memlet=dace.Memlet("A[n, i]"))
+    state.add_memlet_path(multiply, square_exit, squares, src_conn="o", memlet=dace.Memlet("squares[i]"))
+    state.add_edge(squares, None, reduction, "_in", dace.Memlet("squares[0:NPROMA]"))
+    state.add_edge(reduction, "_out", total, None, dace.Memlet("total[0]"))
+    state.add_edge(total, None, divide, "t", dace.Memlet("total[0]"))
+    state.add_edge(divide, "m", mean, None, dace.Memlet("mean[0]"))
+    state.add_memlet_path(mean, center, subtract, dst_conn="m", memlet=dace.Memlet("mean[0]"))
+    state.add_memlet_path(values, rows, center, subtract, dst_conn="a", memlet=dace.Memlet("A[n, i]"))
+    state.add_memlet_path(
+        subtract, center_exit, rows_exit, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[n, i]")
+    )
+    sdfg.validate()
+    return sdfg
+
+
+def test_work_between_the_kernels_of_a_host_map_runs_on_the_device():
+    """Reproducer (12-25): the division reads what a kernel reduced, and the offload raised "GPU->CPU inside a map" on
+    it (HB convt3d_bn_sub, resnet18, shufflenet). It runs where its data is, as in a taskloop."""
+    sdfg = host_map_with_work_between_kernels()
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert map_schedules(sdfg)["rows"] == dace.ScheduleType.Sequential
+    ((divide, state),) = [
+        (node, parent)
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.Tasklet) and node.label == "divide"
+    ]
+    assert required_kernel(state, divide).map.schedule == dace.ScheduleType.GPU_Device
+
+
+def required_kernel(state: dace.SDFGState, node: nodes.Node) -> nodes.MapEntry:
+    """The outermost map around ``node`` below the host map."""
+    scope = state.entry_node(node)
+    assert scope is not None and scope.map.label != "rows", "host code between the kernels"
+    return scope
+
+
+@pytest.mark.gpu
+def test_work_between_the_kernels_of_a_host_map_computes_the_same_on_the_device():
+    values, got = np.random.default_rng(20261225).random((3, 1000)), np.zeros((3, 1000))
+    sdfg = host_map_with_work_between_kernels()
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg(A=values, B=got, NPROMA=1000)
+    np.testing.assert_allclose(got, values - (values**2).mean(axis=1, keepdims=True), rtol=1e-12)
+
+
+def test_a_map_around_a_library_call_in_the_fallback_arm_is_host_code():
+    """Reproducer (12-25): the call made the pinned map a launcher too, which put the arm's arrays on the device while
+    its other maps read them on the host (qe_vexx_k's FFT per band)."""
+    sdfg = dace.SDFG("fallback_arm_around_a_call")
+    sdfg.add_symbol("N", dace.int64)
+    for name, shape in (("A", ["N", "N"]), ("C", ["N", "N", "N"]), ("D", ["N", "N"])):
+        sdfg.add_array(name, shape, dace.float64)
+    sdfg.add_transient("copied", ["N", "N"], dace.float64)
+    guard = ConditionalBlock("guard")
+    sdfg.add_node(guard, is_start_block=True)
+    arm = ControlFlowRegion("seq_arm", sdfg=sdfg)
+    guard.add_branch(CodeBlock("N > 1"), arm)
+    pinned_loop = LoopRegion("carried", "i < N", "i", "i = 0", "i = i + 1")
+    pinned_loop.pinned_by = SPECIALIZATION_FALLBACK_PIN
+    arm.add_node(pinned_loop, is_start_block=True)
+    body = pinned_loop.add_state("body", is_start_block=True)
+    values = body.add_read("A")
+    products, products_exit = body.add_map("products", {"k": "0:N"})
+    product = Gemm("product")
+    body.add_node(product)
+    # Copied in: no code in the map says where ``A`` lives, and a launcher takes such data for the device's
+    copied = body.add_access("copied")
+    body.add_memlet_path(values, products, copied, memlet=dace.Memlet("A[0:N, 0:N]"))
+    for connector in ("_a", "_b"):
+        body.add_edge(copied, None, product, connector, dace.Memlet("copied[0:N, 0:N]"))
+    body.add_memlet_path(
+        product, products_exit, body.add_write("C"), src_conn="_c", memlet=dace.Memlet("C[k, 0:N, 0:N]")
+    )
+    body.add_mapped_tasklet(
+        "shift",
+        {"j": "0:N", "l": "0:N"},
+        {"a": dace.Memlet("A[j, l]")},
+        "d = a + i",
+        {"d": dace.Memlet("D[j, l]")},
+        input_nodes={"A": values},
+        external_edges=True,
+    )
+    sdfg.validate()
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    assert not any(schedule in dace.dtypes.GPU_SCHEDULES for schedule in map_schedules(sdfg).values())
+    read = {edge.data.data for edge in body.in_edges(products)}
+    assert all(sdfg.arrays[name].storage != dace.StorageType.GPU_Global for name in read)
