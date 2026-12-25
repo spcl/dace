@@ -734,6 +734,35 @@ def test_an_access_node_ordered_by_an_empty_tasklet_is_not_assigned_by_it() -> N
     assert "x" not in static
 
 
+def updated_scalars_sdfg(updates: dict[str, tuple[str, str]]) -> dace.SDFG:
+    """One state that runs ``written = expression`` for each ``written: (read, expression)``; ``i`` is the read value."""
+    sdfg = dace.SDFG("updated_scalars")
+    state = sdfg.add_state(is_start_block=True)
+    for name in updates:
+        sdfg.add_array(name, [1], dace.float64)
+    for written, (read, expression) in updates.items():
+        tasklet = state.add_tasklet(f"update_{written}", {"i"}, {"o"}, f"o = {expression}")
+        state.add_edge(state.add_read(read), None, tasklet, "i", dace.Memlet(f"{read}[0]"))
+        state.add_edge(tasklet, "o", state.add_write(written), None, dace.Memlet(f"{written}[0]"))
+    return sdfg
+
+
+# Reproducer: a counter written once from its own value (``steps[0] += 1.0`` in a CG loop) was substituted into itself
+# forever, and the work-depth analysis never returned.
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    "updates, static",
+    [
+        ({"steps": ("steps", "i + 1.0")}, {}),
+        ({"a": ("b", "i + 1.0"), "b": ("a", "i * 2.0")}, {}),
+        ({"steps": ("steps", "i + 1.0"), "twice": ("steps", "i * 2.0")}, {"twice": "2.0*steps"}),
+    ],
+)
+def test_a_scalar_updated_from_its_own_value_is_not_static(updates, static) -> None:
+    found = get_static_symbols(updated_scalars_sdfg(updates))
+    assert {name: str(value) for name, value in found.items() if str(value) != name} == static
+
+
 if __name__ == "__main__":
     test_map_write_conflict_work(False)
     test_map_write_conflict_work(True)
