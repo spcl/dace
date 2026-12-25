@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """InlineSDFG inlines a nested SDFG whose connector access nodes carry empty-memlet ordering edges, as an earlier
 inline leaves them, and keeps every such order on an empty tasklet."""
 
@@ -292,6 +293,70 @@ def test_inline_orders_two_code_nodes_of_one_scope_with_an_empty_edge():
     assert dace.SDFG.from_json(sdfg.to_json()).to_json() == sdfg.to_json()
 
 
+def shifted_history(name: str, width: int, distance: int = 1) -> tuple[dace.SDFG, nodes.NestedSDFG]:
+    """``h[row] = h[row - distance]`` for the last three of ``distance + 3`` rows, last row first and ``width`` columns
+    at a time, in a nested SDFG. Each copy has access nodes of its own and an empty memlet orders it after the one
+    before; the copies are added in the opposite order."""
+    sdfg, inner = dace.SDFG(name), dace.SDFG(f"{name}_inner")
+    count = distance + 3
+    sdfg.add_array("H", [count, N], dace.float64)
+    inner.add_array("h", [count, N], dace.float64)
+    nstate = inner.add_state()
+    rows = range(distance, count)
+    ends = {row: (nstate.add_read("h"), nstate.add_write("h")) for row in rows}
+    for row in rows:
+        copied = dace.Memlet(data="h", subset=f"{row - distance}, 0:{width}", other_subset=f"{row}, 0:{width}")
+        nstate.add_edge(ends[row][0], None, ends[row][1], None, copied)
+    for row in rows[1:]:
+        nstate.add_nedge(ends[row][1], ends[row - 1][0], dace.Memlet())
+    state = sdfg.add_state()
+    node = state.add_nested_sdfg(inner, {"h"}, {"h"})
+    whole = f"H[0:{count}, 0:{N}]"
+    state.add_edge(state.add_read("H"), None, node, "h", dace.Memlet(whole))
+    state.add_edge(node, "h", state.add_write("H"), None, dace.Memlet(whole))
+    sdfg.validate()
+    return sdfg, node
+
+
+def test_inline_keeps_the_order_of_copies_between_connector_nodes():
+    """Reproducer (bdf_newton_krylov on the GPU): the copies became edges side by side between the two outer nodes,
+    and the empty tasklets with their order touched none of them."""
+    sdfg, node = shifted_history("inline_ordered_copies", width=1)
+    InlineSDFG.apply_to(sdfg, nested_sdfg=node)
+    sdfg.validate()
+    state = sdfg.start_block
+    assert not any(isinstance(n, nodes.NestedSDFG) for n in state.nodes())
+    into = {
+        int(e.data.subset[0][0]): e.src
+        for e in state.edges()
+        if isinstance(e.dst, nodes.AccessNode) and not e.data.is_empty()
+    }
+    assert reaches(state, into[3], into[2]) and reaches(state, into[2], into[1])
+    h = np.random.default_rng(0).random((4, N))
+    expected = h.copy()
+    expected[1:, 0] = h[:-1, 0]
+    sdfg(H=h)
+    np.testing.assert_array_equal(h, expected)
+
+
+def test_inline_refuses_ordered_copies_of_more_than_one_element():
+    """No tasklet can carry such a copy, so its order stays inside the nested SDFG."""
+    sdfg, node = shifted_history("inline_ordered_wide_copies", width=N)
+    assert not InlineSDFG.can_be_applied_to(sdfg, nested_sdfg=node)
+
+
+def test_inline_takes_wide_copies_of_different_elements():
+    """The rows read and the rows written are apart: the ordering edges between the copies order nothing."""
+    sdfg, node = shifted_history("inline_unordered_wide_copies", width=N, distance=3)
+    InlineSDFG.apply_to(sdfg, nested_sdfg=node)
+    sdfg.validate()
+    assert not any(isinstance(n, nodes.NestedSDFG) for n in sdfg.start_block.nodes())
+    h = np.random.default_rng(0).random((6, N))
+    expected = np.concatenate([h[:3], h[:3]])
+    sdfg(H=h)
+    np.testing.assert_array_equal(h, expected)
+
+
 if __name__ == "__main__":
     test_inline_keeps_ordering_edges_of_boundary_nodes_on_a_tasklet()
     test_inline_refuses_an_input_copied_into_another_behind_ordering_edges()
@@ -302,3 +367,6 @@ if __name__ == "__main__":
     test_inline_refuses_an_ordered_nest_copying_a_source_into_a_sink()
     test_inline_refuses_an_ordered_library_input_read_through_a_map_entry()
     test_inline_orders_two_code_nodes_of_one_scope_with_an_empty_edge()
+    test_inline_keeps_the_order_of_copies_between_connector_nodes()
+    test_inline_refuses_ordered_copies_of_more_than_one_element()
+    test_inline_takes_wide_copies_of_different_elements()

@@ -17,8 +17,10 @@ from dace import graphlib as nx
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, SDFGState, dealias, nodes, propagation, utils
 from dace.sdfg import utils as sdutil
+from dace.sdfg.facts_analysis import SymbolResolver
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.replace import replace_in_codeblock
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion, is_read, is_written
 from dace.sdfg.symbol_repo import move_scopes
 from dace.transformation import helpers, transformation
@@ -479,6 +481,8 @@ class InlineSDFG(transformation.SingleStateTransformation):
         rem_inpconns = dc(in_connectors)
         rem_outconns = dc(out_connectors)
         nstate: SDFGState = nested_sdfg.sdfg.nodes()[0]
+        if not self.ordered_copies_fit_tasklets(graph, nested_sdfg):
+            return False
         # A carrier's library neighbor is ordered through the outer access node on its connector
         # (``_order_library_neighbors``); one that also reaches the body through another connector (or is reached from
         # it, for an output) would close a cycle. One read from a scope entry would need a fresh access node there,
@@ -873,6 +877,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
                     name = sdfg.add_datadesc(new_name, datadesc)
                     transients[node.data] = name
 
+        self.assign_ordered_copies(state, nsdfg_node)
         deferred_orders = self._order_by_tasklet(nstate, inputs.keys() | outputs.keys())
 
         # Collect nodes to add to top-level graph
@@ -1201,6 +1206,85 @@ class InlineSDFG(transformation.SingleStateTransformation):
             and any(e.data.is_empty() for e in nstate.all_edges(node))
             and not (data_edges(nstate, node, True) and data_edges(nstate, node, False))
         ]
+
+    @staticmethod
+    def ordered_copies(state: SDFGState, node: nodes.NestedSDFG) -> list[MultiConnectorEdge]:
+        """The copies between access nodes in the state within ``node`` that lose an order they need when inlined.
+
+        A copy runs with its source. One that ordering edges place after something loses that place with the source, a
+        boundary node; one from connector to connector becomes an edge between two outer nodes, side by side with every
+        other such copy. The order is needed where another access touches an element the copy writes, or writes one it
+        reads. A reader of the copy's own target follows it by data."""
+        nstate = node.sdfg.node(0)
+        outer = {e.dst_conn: e.data.data for e in state.in_edges(node) if e.dst_conn}
+        outer.update({e.src_conn: e.data.data for e in state.out_edges(node) if e.src_conn})
+        carriers = set(InlineSDFG._order_carriers(nstate, set(outer)))
+        copies = [
+            edge
+            for edge in nstate.edges()
+            if isinstance(edge.src, nodes.AccessNode)
+            and isinstance(edge.dst, nodes.AccessNode)
+            and not edge.data.is_empty()
+            and not any(isinstance(node.sdfg.arrays[end.data], data.View) for end in (edge.src, edge.dst))
+            and (
+                (edge.src in carriers and any(e.data.is_empty() for e in nstate.in_edges(edge.src)))
+                or (
+                    edge.src.data in outer and edge.dst.data in outer and (edge.src in carriers or edge.dst in carriers)
+                )
+            )
+        ]
+        if not copies:
+            return []
+        accesses = [
+            (outer.get(n.data, n.data), written, n, e)
+            for n in nstate.data_nodes()
+            for written in (True, False)
+            for e in data_edges(nstate, n, written)
+        ]
+
+        facts = SymbolResolver().facts_at(nstate)
+
+        def needs_order(copied: MultiConnectorEdge) -> bool:
+            read, target = outer.get(copied.src.data, copied.src.data), outer.get(copied.dst.data, copied.dst.data)
+            source, sink = copied.data.get_src_subset(copied, nstate), copied.data.get_dst_subset(copied, nstate)
+            for name, written, n, e in accesses:
+                if e is copied or (n is copied.dst and not written):
+                    continue
+                subset = e.data.get_dst_subset(e, nstate) if written else e.data.get_src_subset(e, nstate)
+                touched = [sink] * (name == target) + [source] * (name == read and written)
+                for own in touched:
+                    if own is None or subset is None:
+                        return True
+                    if subsets.intersects(own, subset, facts) is not symbolic.Truth.FALSE:
+                        return True
+            return False
+
+        return [edge for edge in copies if needs_order(edge)]
+
+    @staticmethod
+    def ordered_copies_fit_tasklets(state: SDFGState, node: nodes.NestedSDFG) -> bool:
+        """Whether an assignment tasklet can make each of the :meth:`ordered_copies`: one element, within reach."""
+        nstate = node.sdfg.node(0)
+        for edge in InlineSDFG.ordered_copies(state, node):
+            for subset in (edge.data.get_src_subset(edge, nstate), edge.data.get_dst_subset(edge, nstate)):
+                if subset is None or subset.num_elements() != 1:
+                    return False
+            on_gpu = any(node.sdfg.arrays[end.data].storage in dtypes.GPU_STORAGES for end in (edge.src, edge.dst))
+            if on_gpu and not is_devicelevel_gpu(state.sdfg, state, node):
+                return False
+        return True
+
+    @staticmethod
+    def assign_ordered_copies(state: SDFGState, node: nodes.NestedSDFG) -> None:
+        """Makes each of the :meth:`ordered_copies` by an assignment tasklet, which ``_order_by_tasklet`` can order."""
+        nstate = node.sdfg.node(0)
+        for edge in InlineSDFG.ordered_copies(state, node):
+            read = Memlet(data=edge.src.data, subset=dc(edge.data.get_src_subset(edge, nstate)))
+            written = Memlet(data=edge.dst.data, subset=dc(edge.data.get_dst_subset(edge, nstate)), wcr=edge.data.wcr)
+            assign = nstate.add_tasklet("copy", {"__inp"}, {"__out"}, "__out = __inp")
+            nstate.add_edge(edge.src, edge.src_conn, assign, "__inp", read)
+            nstate.add_edge(assign, "__out", edge.dst, edge.dst_conn, written)
+            nstate.remove_edge(edge)
 
     @staticmethod
     def _order_by_tasklet(
