@@ -1140,12 +1140,6 @@ class StateFusionExtended(StateFusion):
 
         self.connections_to_make.clear()
 
-        # The edges above order whole states. Each moves onto the accesses that may meet, so it blocks no fusion.
-        # Imported here: the passes package imports the fusions.
-        from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import drop_unguarding_edges
-
-        drop_unguarding_edges(first_state)
-
         # Cheap post-merge structural check; strict_validate adds full SDFG validation.
         self._post_apply_check(first_state, preexisting)
 
