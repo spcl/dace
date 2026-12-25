@@ -113,11 +113,20 @@ def nested_planes(body: SDFG) -> tuple[list[Plane], bool] | None:
     return (planes, True) if planes else None
 
 
+def share_outer_axis(planes: list[Plane]) -> bool:
+    """Whether the outermost axes of ``planes`` have the same extent, up to a constant. One loop over planes of
+    unrelated extents (ICON's blocks of edges and blocks of cells) leaves the target only an inner axis they all have,
+    64 columns instead of thousands of blocks."""
+    extents = [entry.map.range.size()[0] for _, _, entry in planes]
+    return all(symbolic.simplify(extent - extents[0]).is_number for extent in extents[1:])
+
+
 class Level(NamedTuple):
     """What :func:`level_planes` found in a level map's scope."""
 
     planes: list[Plane]
-    #: The demoted loop is distributed, so a group without plane maps runs as a loop of its own.
+    #: The demoted loop is distributed, so a group without plane maps, or planes over another outer axis
+    #: (:func:`share_outer_axis`), run as a loop of their own.
     distribute: bool
 
 
@@ -141,7 +150,7 @@ def level_planes(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> Level |
             distribute = inner[1]
         elif not isinstance(node, nodes.Tasklet):
             return None
-    return Level(planes, distribute)
+    return Level(planes, distribute or not share_outer_axis(planes))
 
 
 def level_is_more_contiguous(param: str, planes: list[Plane]) -> bool:
