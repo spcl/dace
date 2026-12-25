@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+import ast
 import copy
 from collections.abc import Sequence
 
@@ -1419,7 +1420,7 @@ class BackwardPassGenerator:
         # Add the new access node to a dictionary in case it needs to be connected
         self.conditional_block_entry[map_entry] = replicated_bwd_target_an
 
-    def _conditional_tasklet(self, tasklet_node: nodes.Tasklet):
+    def _conditional_tasklet(self, tasklet_node: nodes.Tasklet) -> bool:
         """Check if this tasklet contains a conditional.
 
         This only happens in conditional array assignments and requires special treatment in reversing the graph.
@@ -1428,9 +1429,12 @@ class BackwardPassGenerator:
         if not isinstance(tasklet_node, nodes.Tasklet):
             raise AutoDiffException(f"Expected Tasklet node, got {type(tasklet_node)}")
 
-        # get the code string and check if there is an if
-        # TODO: How to more accurately check this?
-        return "if" in tasklet_node.code.as_string
+        code = tasklet_node.code
+        if code.language is not dtypes.Language.Python or not code.code:
+            return False
+
+        statements = code.code if isinstance(code.code, list) else [code.code]
+        return any(isinstance(node, (ast.If, ast.IfExp)) for statement in statements for node in ast.walk(statement))
 
     def _conditional_nested_sdfg(self, forward_state: SDFGState, node: nodes.NestedSDFG):
         """Check if this NestedSDFG contains a conditional.
