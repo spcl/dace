@@ -695,7 +695,7 @@ class MustDefinition:
             [Relation(RelationKind.LE, first, itersym), Relation(RelationKind.LE, itersym, last)]
         )
         try:
-            return self.analyze(loop, defined)[1]
+            return self.analyze(loop, self.at_iteration(loop, defined, first))[1]
         finally:
             self.accesses.facts = saved
 
@@ -705,14 +705,21 @@ class MustDefinition:
         bounds = self.counted_range(loop)
         if bounds is None:
             return {}
-        first, last = bounds
+        # The bounds of the loop may name what its body assigns
+        return self.unmoved(self.swept(loop, *bounds), self.shapes.assigned_by(loop))
+
+    def swept(self, loop: LoopRegion, first, last) -> dict:
+        """What the iterations ``first`` to ``last`` of a counted ``loop`` write together."""
         result: dict = {}
         for write in self.unmoved(self.analyze(loop, {})[0], interstate_bound_names(loop, own_loop=loop)).values():
             widened = self.accesses.widen(write, loop.loop_variable, first, last)
             if widened is not None:
                 result[self.accesses.key(widened)] = widened
-        # The bounds of the loop may name what its body assigns
-        return self.unmoved(result, self.shapes.assigned_by(loop))
+        return result
+
+    def at_iteration(self, loop: LoopRegion, defined: dict, first) -> dict:
+        """The writes known at the start of an iteration of a counted ``loop`` that begins at ``first``."""
+        return defined
 
     def code_reads(self, codes) -> list:
         names: set[str] = set()
@@ -758,6 +765,34 @@ class MustDefinition:
                 if not before or not acc.covered(held + writes[node] + before, read):
                     return True
         return False
+
+
+class CarriedDefinition(MustDefinition):
+    """A must-definition in which an iteration also sees what the earlier ones wrote: ``p[0] = a`` and then
+    ``for j in 1..N-1: p[j] = f(p[j - 1])`` reads nothing from before."""
+
+    def at_iteration(self, loop: LoopRegion, defined: dict, first) -> dict:
+        known = dict(defined)
+        for write in self.swept(loop, first, symbolic.pystr_to_symbolic(loop.loop_variable) - 1).values():
+            joined = [write, *(box for box in (adjoined(before, write) for before in defined.values()) if box)]
+            known.update((self.accesses.key(box), box) for box in joined)
+        return known
+
+
+def adjoined(before: subsets.Subset, after: subsets.Range) -> subsets.Range | None:
+    """The box of ``before`` and ``after`` if they differ in one axis, where ``after`` begins right behind ``before``.
+    ``after`` may be empty there, but must not end before the last element of ``before``."""
+    if not isinstance(before, subsets.Range) or before.dims() != after.dims():
+        return None
+    axes = [axis for axis in range(after.dims()) if not axis_equal(before.ranges[axis], after.ranges[axis])]
+    if len(axes) != 1:
+        return None
+    (begin, end, step), (behind, last, stride) = before.ranges[axes[0]], after.ranges[axes[0]]
+    if step != 1 or stride != 1 or not symbolic.provably_equal(behind, end + 1):
+        return None
+    ranges = list(after.ranges)
+    ranges[axes[0]] = (begin, last, 1)
+    return subsets.Range(ranges)
 
 
 @transformation.explicit_cf_compatible
