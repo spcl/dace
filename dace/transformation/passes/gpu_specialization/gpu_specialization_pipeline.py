@@ -39,6 +39,7 @@ from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import 
 from dace.transformation.passes.gpu_specialization.sequentialize_nested_device_scopes import (
     SequentializeNestedDeviceScopes,
 )
+from dace.transformation.passes.gpu_specialization.split_thread_loops import split_thread_loops
 from dace.transformation.passes.gpu_specialization.tile_kernels_coalesced import TileKernelsCoalesced
 from dace.transformation.passes.gpu_specialization.tile_unsized_thread_block_maps import TileUnsizedThreadBlockMaps
 from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
@@ -103,6 +104,8 @@ def gpu_specialize_offloaded(sdfg: SDFG, options: GPUSpecializationOptions = GPU
     # An explicit thread block along the coalesced axis, each thread several points of an outer axis.
     if options.coarsen_factor > 1:
         TileKernelsCoalesced(factor=options.coarsen_factor).apply_pass(sdfg, {})
+    # Every loop left in a kernel is a single thread's: independent parts of it share its cache only one at a time.
+    split_thread_loops(sdfg)
     return sdfg
 
 
