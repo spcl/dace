@@ -359,19 +359,19 @@ class ExpandGPUTensorDot(ExpandTransformation):
             std::vector<int64_t> strides{letter}{{{",".join(sym2cpp(e) for e in operand.strides)}}};
         """
 
-        # cuTENSOR v2: descriptors take an alignment hint (bytes) instead of
-        # a per-pointer query; 256 is safe for all CUDA allocations.
+        # A descriptor promises the alignment of its operand POINTER: an operand at an element offset
+        # into its array is only element-aligned.
         tdesc = f"""
             {cls.vendor_lower}TensorDescriptor_t descA, descB, descC;
             {cls.check}({cls.vendor_lower}CreateTensorDescriptor(
                 {cls.handle}, &descA, modeA.size(),
-                extentA.data(), stridesA.data(), {tensor_dtype}, 256));
+                extentA.data(), stridesA.data(), {tensor_dtype}, dace::linalg::OperandAlignment({left.connector})));
             {cls.check}({cls.vendor_lower}CreateTensorDescriptor(
                 {cls.handle}, &descB, modeB.size(),
-                extentB.data(), stridesB.data(), {tensor_dtype}, 256));
+                extentB.data(), stridesB.data(), {tensor_dtype}, dace::linalg::OperandAlignment({right.connector})));
             {cls.check}({cls.vendor_lower}CreateTensorDescriptor(
                 {cls.handle}, &descC, modeC.size(),
-                extentC.data(), stridesC.data(), {tensor_dtype}, 256));
+                extentC.data(), stridesC.data(), {tensor_dtype}, dace::linalg::OperandAlignment({out.connector})));
         """
 
         # Contraction descriptor: D = alpha * A * B + beta * C; here D == C.
