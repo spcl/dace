@@ -67,6 +67,7 @@ from dace.transformation.passes.canonicalize.split_local_transients import Split
 from dace.transformation.passes.choose_state_scan_chunks import ChooseStateScanChunks
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
 from dace.transformation.passes.constant_tables import read_constant_table_guards
+from dace.transformation.passes.cpu_specialization.carry_stored_element import CarryStoredElement
 from dace.transformation.passes.cpu_specialization.chunk_stream_compaction import GPU_BLOCK, ChunkStreamCompaction
 from dace.transformation.passes.cpu_specialization.demote_level_maps import (
     demote_strided_level_maps,
@@ -1044,6 +1045,9 @@ def finalize_stages(
     # anti-dependence prologue, an outlined team, an if-conversion's branches, an expansion's transposes ahead of its
     # GEMM. The GPU lane barriers are side effects and keep their states apart.
     FuseStates(aggressive_merges=True, order_array_seeds=True).apply_pass(sdfg, {})
+    if specialize and device == dtypes.DeviceType.CPU:
+        # Last: the loops that are left stay sequential, and no pass has to read their dependence through the scalar
+        CarryStoredElement().apply_pass(sdfg, {})
 
 
 def specialize_schedules(
