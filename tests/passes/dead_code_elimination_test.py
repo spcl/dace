@@ -663,6 +663,39 @@ def test_dde_keeps_initialization_of_accumulation():
     assert result[0] == np.sum(values)
 
 
+@pytest.mark.parametrize("is_read", (False, True))
+def test_dde_local_in_scope(is_read):
+    """An empty memlet to the scope exit does not keep data alive, unless another node reads the data."""
+    sdfg = dace.SDFG(f"dde_local_in_scope_{is_read}")
+    sdfg.add_array("a", [20], dace.float64)
+    sdfg.add_scalar("local", dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("map", {"i": "0:20"})
+    compute = state.add_tasklet("compute", {}, {"used", "unused"}, "used = i; unused = i + 1")
+    local = state.add_access("local")
+    state.add_nedge(entry, compute, dace.Memlet())
+    state.add_edge(compute, "unused", local, None, dace.Memlet("local[0]"))
+    state.add_nedge(local, exit_node, dace.Memlet())
+    state.add_memlet_path(compute, exit_node, state.add_access("a"), src_conn="used", memlet=dace.Memlet("a[i]"))
+    if is_read:
+        sdfg.add_array("b", [20], dace.float64)
+        read = state.add_tasklet("read", {"inp"}, {"out"}, "out = inp")
+        state.add_nedge(entry, state.add_access("local"), dace.Memlet())
+        other = next(node for node in state.data_nodes() if node.data == "local" and node is not local)
+        state.add_edge(other, None, read, "inp", dace.Memlet("local[0]"))
+        state.add_memlet_path(read, exit_node, state.add_access("b"), src_conn="out", memlet=dace.Memlet("b[i]"))
+    sdfg.validate()
+
+    Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    assert (local in state.nodes()) == is_read
+    assert ("unused" in compute.out_connectors) == is_read
+    if not is_read:
+        a = np.zeros(20)
+        sdfg(a=a)
+        assert np.array_equal(a, np.arange(20))
+
+
 if __name__ == "__main__":
     test_dse_simple()
     test_dse_unconditional()
@@ -678,6 +711,8 @@ if __name__ == "__main__":
     test_dde_libnode()
     test_dde_access_node_in_scope(False)
     test_dde_access_node_in_scope(True)
+    test_dde_local_in_scope(False)
+    test_dde_local_in_scope(True)
     test_dde_connectors()
     test_dde_scope_reconnect()
     test_dde_inout(False)

@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 import itertools
+import warnings
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -1597,6 +1598,7 @@ def from_schedule_tree(
     ):
         code.update(copy.deepcopy(tree_code))
 
+    _add_missing_allocations(stree)
     allocations = _extract_allocations(stree)
     for scope, containers in allocations:
         if scope is None:
@@ -1735,16 +1737,67 @@ def _declare_symbol_types(sdfg: SDFG, assigned_by_parent: AbstractSet[str] = fro
             descriptor.total_size = retyped(descriptor.total_size)
 
 
+def _has_concurrent_iterations(scope: tn.ScheduleTreeScope) -> bool:
+    """Whether several iterations of a scope may run at the same time."""
+    if not isinstance(scope, tn.DataflowScope) or scope.node.schedule == dtypes.ScheduleType.Sequential:
+        return False
+    return not isinstance(scope, tn.MapScope) or scope.node.map.range.num_elements() != 1
+
+
+def _add_missing_allocations(stree: tn.ScheduleTreeRoot) -> None:
+    """
+    Adds allocation nodes for containers that concurrent iterations of a dataflow scope cannot share. Trees that were not
+    created from an SDFG may omit these nodes, e.g., for scalars that hold a condition in a parallel map.
+
+    This only applies to transients with a single element and an ``Automatic`` lifetime that are only accessed within one
+    such scope. All iterations access the same element, so that sharing it would be a race condition. In other cases, the
+    accesses do not determine where a container is allocated: iterations may use different elements of an array, whose
+    values a loop around the scope carries.
+
+    :param stree: The schedule tree, which is modified in-place.
+    """
+    all_nodes = list(stree.preorder_traversal())
+    candidates = {
+        name
+        for name, desc in stree.containers.items()
+        if type(desc) in (data.Array, data.Scalar)
+        and desc.transient
+        and desc.lifetime.is_automatic
+        and desc.total_size == 1
+    }
+    candidates -= {node.target for node in all_nodes if isinstance(node, tn.AllocNode)}
+    if not candidates:
+        return
+
+    # Find the concurrent scopes around all uses of the containers, from the innermost to the outermost
+    scopes_around_uses: dict[str, list[tn.ScheduleTreeScope]] = {}
+    for node in all_nodes:
+        for name in candidates & (names_read(node) | names_written(node)):
+            if name not in scopes_around_uses:
+                scopes_around_uses[name] = [scope for scope in _ancestors(node) if _has_concurrent_iterations(scope)]
+            elif scopes_around_uses[name]:
+                around_node = {id(scope) for scope in _ancestors(node)}
+                scopes_around_uses[name] = [scope for scope in scopes_around_uses[name] if id(scope) in around_node]
+
+    for name, scopes in scopes_around_uses.items():
+        if scopes:
+            allocation = tn.AllocNode(target=name)
+            allocation.parent = scopes[0]
+            scopes[0].children.insert(0, allocation)
+
+
 def _extract_allocations(
     stree: tn.ScheduleTreeRoot,
 ) -> list[tuple[tn.DataflowScope | None, dict[str, dtypes.AllocationLifetime]]]:
     """
     Removes the allocation nodes from a schedule tree, and returns which containers every dataflow scope allocates.
 
+    Passes may move or split scopes without regard to the allocation nodes. If a container that a scope allocates is also
+    accessed outside of such scopes, its allocation nodes are ignored (with a warning), so that all accesses share it.
+
     :param stree: The schedule tree, which is modified in-place.
     :return: Pairs of a dataflow scope and the containers it allocates, with their lifetimes. Allocations that are not in
              a dataflow scope are returned with None instead of the scope.
-    :raises ValueError: If a container that a scope allocates is also accessed outside of such scopes.
     """
     owners: dict[int | None, tn.DataflowScope | None] = {}
     allocations: dict[tuple[int | None, str], list[tuple[int, tn.AllocNode]]] = defaultdict(list)
@@ -1763,6 +1816,7 @@ def _extract_allocations(
     # Find the scopes around all uses of the containers, from the outermost to the innermost, and the first use
     scopes_around_uses: dict[tuple[int | None, str], list[tn.ScheduleTreeScope]] = {}
     first_use: dict[tuple[int | None, str], int] = {}
+    shared: set[str] = set()
     for position, node in enumerate(all_nodes):
         if isinstance(node, tn.AllocNode):
             continue
@@ -1770,15 +1824,24 @@ def _extract_allocations(
             path = _ancestors(node)[::-1]
             key = next((id(scope) for scope in reversed(path) if (id(scope), name) in allocations), None)
             if key is None and (None, name) not in allocations:
-                raise ValueError(f'Container "{name}" is accessed outside of the dataflow scope that allocates it')
+                shared.add(name)
+                continue
             first_use.setdefault((key, name), position)
             previous = scopes_around_uses.get((key, name), path)
             scopes_around_uses[key, name] = [a for a, b in zip(previous, path) if a is b]
+
+    for name in sorted(shared):
+        warnings.warn(
+            f'Container "{name}" is accessed outside of the dataflow scope that allocates it. It is allocated once '
+            "instead, and shared by all iterations."
+        )
 
     def lifetime_of(key: int | None, name: str) -> dtypes.AllocationLifetime:
         lifetime = stree.containers[name].lifetime
         if not lifetime.is_automatic and not lifetime.is_region:
             return lifetime
+        if lifetime.is_automatic and isinstance(stree.containers[name], data.Scalar):
+            return lifetime  # Code generation declares scalars and cannot allocate them in regions
         if len(allocations[key, name]) == 1 and (key, name) in first_use:
             ((position, allocation),) = allocations[key, name]
             # Control flow scopes between the allocating dataflow scope and the next inner one
@@ -1800,7 +1863,8 @@ def _extract_allocations(
 
     result: dict[int | None, dict[str, dtypes.AllocationLifetime]] = defaultdict(dict)
     for key, name in allocations:
-        result[key][name] = lifetime_of(key, name)
+        if name not in shared:
+            result[key][name] = lifetime_of(key, name)
     for node in all_nodes:
         if isinstance(node, tn.AllocNode):
             del node.parent.children[_list_index(node.parent.children, node)]

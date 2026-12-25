@@ -1,11 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests that schedule trees record which dataflow scope allocates a container."""
 
+import warnings
+
 import numpy as np
 import pytest
 
 import dace
+from dace import data
 from dace.properties import CodeBlock
+from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
@@ -165,8 +169,35 @@ def test_transient_outside_of_maps_is_shared():
 def test_access_outside_of_the_allocating_scope():
     tree = _transient_in_map().as_schedule_tree()
     tree.add_child(tn.CopyNode(target="A", memlet=dace.Memlet("local[0:2] -> [0:2]")))
-    with pytest.raises(ValueError, match="accessed outside of the dataflow scope"):
-        tree.as_sdfg()
+    with pytest.warns(UserWarning, match='"local" is accessed outside of the dataflow scope'):
+        sdfg = tree.as_sdfg(simplify=False)
+    assert "local" in sdfg.arrays
+    assert not _is_local_to_map(sdfg, "local")
+
+
+def test_split_of_the_allocating_scope():
+    """If a pass splits a map without copying its allocations, both parts share the container."""
+    write = _tasklet("out = 5", {}, "local[0]")
+    parts = [
+        _map(
+            "j",
+            4,
+            dace.ScheduleType.Sequential,
+            [_tasklet(f"out = inp + {k}", {"inp": "local[0]"}, f"A[4 * i + j + {8 * k}]")],
+        )
+        for k in range(2)
+    ]
+    tree = tn.ScheduleTreeRoot(
+        name="allocation_split",
+        containers={"A": data.Array(dace.float64, [16]), "local": data.Scalar(dace.float64, transient=True)},
+        children=[
+            _map("i", 2, dace.ScheduleType.Sequential, [tn.AllocNode(target="local"), write, parts[0]]),
+            _map("i", 2, dace.ScheduleType.Sequential, [parts[1]]),
+        ],
+    )
+    with pytest.warns(UserWarning, match='"local" is accessed outside of the dataflow scope'):
+        sdfg = tree.as_sdfg()
+    assert _run(sdfg) == [5] * 8 + [6] * 8
 
 
 def test_copies_of_maps_have_their_own_containers():
@@ -496,6 +527,141 @@ def test_allocation_as_string(dtype, name):
     assert tree.as_string().strip() == f"local = alloc {name}[2, 3]"
 
 
+def _tasklet(code: str, inputs: dict[str, str], output: str) -> tn.TaskletNode:
+    """A tasklet that assigns ``out``."""
+    return tn.TaskletNode(
+        node=nodes.Tasklet("compute", set(inputs), {"out"}, code),
+        in_memlets={connector: dace.Memlet(memlet) for connector, memlet in inputs.items()},
+        out_memlets={"out": dace.Memlet(output)},
+    )
+
+
+def _map(param: str, size: int, schedule: dace.ScheduleType, children: list[tn.ScheduleTreeNode]) -> tn.MapScope:
+    return tn.MapScope(
+        node=nodes.MapEntry(nodes.Map("map", [param], dace.subsets.Range([(0, size - 1, 1)]), schedule=schedule)),
+        children=children,
+    )
+
+
+def _scalars_without_allocation(schedule: dace.ScheduleType, size: int = 20000) -> tn.ScheduleTreeRoot:
+    """
+    A tree that was not created from an SDFG, and does not allocate its scalars. The scalar ``outer`` belongs to an
+    iteration of the outer map, while ``condition`` and ``inner`` belong to the branch or the sequential map in it.
+    """
+    branch = tn.IfScope(
+        condition=CodeBlock("condition"),
+        children=[
+            _tasklet("out = inp + j", {"inp": "outer[0]"}, "inner[0]"),
+            _tasklet("out = inp", {"inp": "inner[0]"}, "A[i, j]"),
+        ],
+    )
+    return tn.ScheduleTreeRoot(
+        name=f"allocation_missing_{schedule.name}_{size}",
+        containers={
+            "A": data.Array(dace.float64, [size, 4]),
+            "outer": data.Scalar(dace.float64, transient=True),
+            "condition": data.Scalar(dace.bool_, transient=True),
+            "inner": data.Array(dace.float64, [1], transient=True),
+        },
+        children=[
+            _map(
+                "i",
+                size,
+                schedule,
+                [
+                    _tasklet("out = i", {}, "outer[0]"),
+                    _tasklet("out = inp + 1", {"inp": "outer[0]"}, "outer[0]"),
+                    _map(
+                        "j",
+                        4,
+                        dace.ScheduleType.Sequential,
+                        [_tasklet("out = inp > j", {"inp": "outer[0]"}, "condition[0]"), branch],
+                    ),
+                ],
+            )
+        ],
+    )
+
+
+def test_missing_allocation_in_concurrent_scope():
+    """Concurrent iterations do not share scalars, even if the tree does not allocate them."""
+    sdfg = _scalars_without_allocation(dace.ScheduleType.CPU_Multicore).as_sdfg(simplify=False)
+    for name in ("outer", "condition", "inner"):
+        assert name not in sdfg.arrays
+        assert any(name in nested.arrays and nested.arrays[name].transient for nested in sdfg.all_sdfgs_recursive())
+
+    result = np.full((20000, 4), -1.0)
+    sdfg(A=result)
+    i, j = np.indices(result.shape)
+    assert np.array_equal(result, np.where(i + 1 > j, i + 1 + j, -1.0))
+
+
+@pytest.mark.parametrize(
+    "schedule, size", ((dace.ScheduleType.Sequential, 20000), (dace.ScheduleType.CPU_Multicore, 1))
+)
+def test_missing_allocation_in_sequential_scope(schedule, size):
+    """Iterations that run one after the other can share a scalar, so that the tree means what it says."""
+    sdfg = _scalars_without_allocation(schedule, size).as_sdfg(simplify=False)
+    assert {"outer", "condition", "inner"} <= sdfg.arrays.keys()
+
+
+@pytest.mark.parametrize("lifetime", (dace.AllocationLifetime.SDFG, dace.AllocationLifetime.Persistent))
+def test_missing_allocation_with_explicit_lifetime(lifetime):
+    tree = _scalars_without_allocation(dace.ScheduleType.CPU_Multicore)
+    tree.containers["outer"].lifetime = lifetime
+    sdfg = tree.as_sdfg(simplify=False)
+    assert sdfg.arrays["outer"].lifetime == lifetime
+    assert "inner" not in sdfg.arrays
+
+
+def test_unused_scalar_is_removed():
+    """Simplification removes scalars that an iteration allocates, but does not read."""
+    computation = nodes.Tasklet("compute", set(), {"out", "unused"}, "out = i; unused = i + 1")
+    tasklet = tn.TaskletNode(
+        node=computation, in_memlets={}, out_memlets={"out": dace.Memlet("A[i]"), "unused": dace.Memlet("local[0]")}
+    )
+    tree = tn.ScheduleTreeRoot(
+        name="allocation_unused_scalar",
+        containers={"A": data.Array(dace.float64, [16]), "local": data.Scalar(dace.float64, transient=True)},
+        children=[_map("i", 16, dace.ScheduleType.CPU_Multicore, [tasklet])],
+    )
+    sdfg = tree.as_sdfg()
+    assert all("local" not in nested.arrays for nested in sdfg.all_sdfgs_recursive())
+    assert _run(sdfg) == list(range(16))
+
+
+def test_scalar_allocation_in_branch():
+    """Passes may move the contents of a map, including its allocations, to a branch. Scalars do not depend on it."""
+    tree = _scalars_without_allocation(dace.ScheduleType.CPU_Multicore, 16)
+    (scope,) = [node for node in tree.children if isinstance(node, tn.MapScope)]
+    guard = tn.IfScope(condition=CodeBlock("i >= 2"), children=[tn.AllocNode(target="outer"), *scope.children])
+    guard.parent = scope
+    for child in guard.children:
+        child.parent = guard
+    scope.children = [guard]
+    sdfg = tree.as_sdfg()
+    sdfg.name += "_branch"
+    assert sdfg.arrays.keys() == {"A"}
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*cannot have the lifetime.*")
+        sdfg.generate_code()
+
+
+@pytest.mark.parametrize("simplify", (False, True))
+def test_loop_carries_array_through_map(simplify):
+    """An array that only a map uses may carry values between the iterations of a loop around the map."""
+    update = _tasklet("out = (i if t == 0 else inp) + 1", {"inp": "carried[i]"}, "carried[i]")
+    # The branch turns the map body into a nested SDFG
+    result = tn.IfScope(condition=CodeBlock("t == 2"), children=[_tasklet("out = inp", {"inp": "carried[i]"}, "A[i]")])
+    loop = LoopRegion("loop", "t < 3", "t", "t = 0", "t = t + 1")
+    tree = tn.ScheduleTreeRoot(
+        name=f"allocation_carried_{simplify}",
+        containers={"A": data.Array(dace.float64, [16]), "carried": data.Array(dace.float64, [16], transient=True)},
+        children=[tn.ForScope(loop=loop, children=[_map("i", 16, dace.ScheduleType.CPU_Multicore, [update, result])])],
+    )
+    assert _run(tree.as_sdfg(simplify=simplify)) == [i + 3 for i in range(16)]
+
+
 if __name__ == "__main__":
     for control_flow in CONTROL_FLOW:
         for simplified in (False, True):
@@ -514,3 +680,14 @@ if __name__ == "__main__":
     test_allocation_around_map("loop")
     test_allocation_around_map("cycle")
     test_allocation_as_string(dace.dtypes.vector(dace.float32, 4), "vector(float32, 4)")
+    test_missing_allocation_in_concurrent_scope()
+    test_missing_allocation_in_sequential_scope(dace.ScheduleType.Sequential, 20000)
+    test_missing_allocation_in_sequential_scope(dace.ScheduleType.CPU_Multicore, 1)
+    test_missing_allocation_with_explicit_lifetime(dace.AllocationLifetime.SDFG)
+    test_missing_allocation_with_explicit_lifetime(dace.AllocationLifetime.Persistent)
+    test_access_outside_of_the_allocating_scope()
+    test_split_of_the_allocating_scope()
+    test_unused_scalar_is_removed()
+    test_scalar_allocation_in_branch()
+    test_loop_carries_array_through_map(False)
+    test_loop_carries_array_through_map(True)
