@@ -1839,10 +1839,9 @@ class OffloadToAccelerator(ppl.Pass):
             host_level: bool = True,
         ):
             is_gpu = is_gpu or map_entry.map.schedule in dtypes.GPU_SCHEDULES  # TODO Q: how not to hardcode?
-            is_taskloop = map_entry in self._taskloops
-            host_level = host_level and is_taskloop
             # A host map launches the kernels under it as a taskloop does, so its body says where its data lives
-            launcher = is_taskloop or map_entry in self._host_map_entries
+            launcher = map_entry in self._taskloops or map_entry in self._host_map_entries
+            host_level = host_level and launcher
 
             # get all nodes within this map's scope
             map_nodes = [n for n, parent in self._cached_scopes[state].items() if parent is map_entry]
@@ -1858,9 +1857,6 @@ class OffloadToAccelerator(ppl.Pass):
             else:
                 cpu_set |= input_and_output
 
-            # Arrays the body of a host map hands from node to node
-            staged: OrderedSet[str] = OrderedSet()
-
             # internal nodes
             for node in map_nodes:
                 if isinstance(node, nodes.MapEntry):  # recurse on inner map
@@ -1868,11 +1864,8 @@ class OffloadToAccelerator(ppl.Pass):
 
                 elif isinstance(node, nodes.AccessNode):  # find accessed arrays -> add
                     # Staging between a launcher and a kernel says nothing about where data belongs.
-                    names = get_data_used_by_outgoing_access_nodes(sdfg, state, node)
-                    if launcher and not host_level:
-                        staged |= names
-                    elif not host_level:
-                        for name in names:
+                    if not host_level:
+                        for name in get_data_used_by_outgoing_access_nodes(sdfg, state, node):
                             _add_data(name, gpu_set, cpu_set, is_gpu, host_level)
 
                 elif isinstance(node, nodes.Tasklet):  # find accessed arrays -> add
@@ -1921,8 +1914,6 @@ class OffloadToAccelerator(ppl.Pass):
             if launcher:
                 # Unclaimed by the body means device data, or every iteration pays for a copy of it.
                 gpu_set |= input_and_output - cpu_set
-                # What no kernel of the body touches is only copied by the host
-                cpu_set |= staged - gpu_set
 
         # function body, calls recursive helper
         gpu_set: OrderedSet[str] = OrderedSet()
@@ -3279,16 +3270,18 @@ class OffloadToAccelerator(ppl.Pass):
             state.add_edge(map_exit, out_conn, outside_access, None, deepcopy(routed))
 
     def host_level_scopes(self, state: SDFGState, scope_children: dict) -> list:
-        """Every scope of ``state`` running as host code: the top level and each taskloop body (not below a kernel)."""
+        """Every scope of ``state`` running as host code: the top level and the body of each taskloop and
+        host map (not below a kernel)."""
+        launchers = self._taskloops | self._host_map_entries
         found: list[nodes.MapEntry | None] = [None]
-        for entry in found:  # grows as taskloops are met; a taskloop under a kernel is never reached
+        for entry in found:  # grows as launchers are met; one under a kernel is never reached
             found.extend(
-                node for node in scope_children[entry] if isinstance(node, nodes.MapEntry) and node in self._taskloops
+                node for node in scope_children[entry] if isinstance(node, nodes.MapEntry) and node in launchers
             )
         return found
 
     def make_size1_map_wrappers(self, sdfg: SDFG, state: SDFGState):
-        # Wrapping never adds or removes taskloops, so the scope list is read once.
+        # Wrapping never adds or removes a taskloop or host map, so the scope list is read once.
         scopes = self.host_level_scopes(state, state.scope_children())
         new_maps: OrderedSet[tuple[nodes.MapEntry, nodes.MapExit]] = OrderedSet()
         for scope_entry in scopes:
