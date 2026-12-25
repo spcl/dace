@@ -43,16 +43,15 @@ def seed_lane_partial(state: SDFGState, inner_map: nodes.MapEntry, name: str, li
     state.add_nedge(write, inner_map, Memlet())
 
 
-def accumulator_source(state: SDFGState, inner_map: nodes.MapEntry, data: str) -> nodes.AccessNode:
-    """The access node holding ``data`` as ``inner_map`` starts: the last one upstream of the map, else a fresh
-    read (the value an earlier state left)."""
+def accumulator_source(state: SDFGState, inner_map: nodes.MapEntry, data: str) -> nodes.AccessNode | None:
+    """The access node holding ``data`` as ``inner_map`` starts: the last one upstream of the map in its scope, else
+    ``None`` (the value an earlier state or kernel left)."""
     upstream = nx.ancestors(state._nx, inner_map)
-    held = [n for n in upstream if isinstance(n, nodes.AccessNode) and n.data == data]
+    scope = state.entry_node(inner_map)
+    held = [n for n in upstream if isinstance(n, nodes.AccessNode) and n.data == data and state.entry_node(n) is scope]
     # The last write before the map is the one no other holder of ``data`` follows
     last = [n for n in held if not any(m is not n and nx.has_path(state._nx, n, m) for m in held)]
-    if len(last) == 1:
-        return last[0]
-    return state.add_read(data)
+    return last[0] if len(last) == 1 else None
 
 
 def owns_element(kernel: nodes.MapEntry, memlet: Memlet) -> bool:
@@ -203,12 +202,10 @@ class WarpTiling(xf.SingleStateTransformation):
                 if not isinstance(dst, nodes.AccessNode):
                     continue
                 leaves = not xfh.contained_in(nstate, dst, new_me)
-                if not leaves and dst.desc(nsdfg).storage == dtypes.StorageType.GPU_Global:
-                    # Skip shared memory
-                    continue
-                # An element only this kernel iteration writes may leave the kernel: the block folds it, and the
-                # plain write below races with no other block
-                if leaves and (nstate is not graph or not owns_element(me, out_edge.data)):
+                # The lanes share the accumulator when it leaves the kernel or lives in global memory. The block folds
+                # it where only this kernel iteration writes the element: the plain write below races with no block
+                shared = leaves or dst.desc(nsdfg).storage == dtypes.StorageType.GPU_Global
+                if shared and (nstate is not graph or not owns_element(me, out_edge.data)):
                     continue
                 if out_edge.data.wcr is not None:
                     ctype = nsdfg.arrays[out_edge.data.data].dtype.ctype
@@ -266,8 +263,10 @@ class WarpTiling(xf.SingleStateTransformation):
                         for outer in path[1:]:
                             outer.data.wcr = None
                         nstate.add_edge(wrt, "__out", out_edge.dst, out_edge.dst_conn, out_edge.data)
-                        if leaves:
-                            # The value the kernel's earlier code (a zero fill) left, read through both scopes
+                        # The value the kernel's earlier code (a zero fill) left, else the one from before the kernel
+                        held = None if leaves else accumulator_source(nstate, nmap, out_edge.data.data)
+                        if held is None and nstate is graph:
+                            # Read through both scopes
                             nstate.add_memlet_path(
                                 nstate.add_read(out_edge.data.data),
                                 me,
@@ -277,9 +276,8 @@ class WarpTiling(xf.SingleStateTransformation):
                                 memlet=acc_memlet,
                             )
                         else:
-                            nstate.add_edge(
-                                accumulator_source(nstate, nmap, out_edge.data.data), None, wrt, "__acc", acc_memlet
-                            )
+                            source = held if held is not None else nstate.add_read(out_edge.data.data)
+                            nstate.add_edge(source, None, wrt, "__acc", acc_memlet)
                     else:  # More than one element: mapped tasklet
                         # Could be a parallel summation
                         # TODO(later): Check if reduction
