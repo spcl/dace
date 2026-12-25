@@ -786,6 +786,20 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             for unused_op, unused_target, dname, declare in self.collect_omp_reductions(sdfg, state_dfg, node)
         ):
             return True
+        # So is the local pointer a team loop reduces a by-reference scalar through (``__rr_<cfg>_<name>``, see
+        # ``bind_reference_reductions``): sibling maps reducing into the scalar declare the same name.
+        if (
+            node.map.schedule == dtypes.ScheduleType.CPU_Multicore
+            and sdfg.parent_nsdfg_node is not None
+            and is_in_scope(sdfg, state_dfg, node, [dtypes.ScheduleType.CPU_Persistent])
+            and any(
+                isinstance(sdfg.arrays[dname], dt.Scalar) and not sdfg.arrays[dname].transient
+                for unused_op, unused_target, dname, unused_declare in self.collect_omp_reductions(
+                    sdfg, state_dfg, node
+                )
+            )
+        ):
+            return True
         # So is a sequential map's register accumulator (``T __acc_<depth>_<index>_<array> = ...;``).
         if node.map.schedule == dtypes.ScheduleType.Sequential:
             return any(held[5] != held[4] for held in self.collect_sequential_accumulators(sdfg, state_dfg, node))
