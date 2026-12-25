@@ -122,6 +122,26 @@ def test_the_cpu_target_carries_the_element() -> None:
     np.testing.assert_allclose(a, expected, rtol=1e-13)
 
 
+def test_an_element_folded_into_another_array_is_not_carried() -> None:
+    """``s += x[i]`` as an edge from ``x`` to ``s``: read from the scalar, the edge stored the element and lost the sum."""
+    sdfg = dace.SDFG("folded_element")
+    sdfg.add_array("x", [10], dace.float64)
+    sdfg.add_array("s", [1], dace.float64)
+    loop = LoopRegion("steps", "i < 9", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+    read = state.add_read("x")
+    tasklet = state.add_tasklet("next", {"a"}, {"b"}, "b = a + 1")
+    state.add_edge(read, None, tasklet, "a", dace.Memlet("x[i]"))
+    state.add_edge(tasklet, "b", state.add_write("x"), None, dace.Memlet("x[i+1]"))
+    fold = dace.Memlet(data="s", subset="0", other_subset="i", wcr="lambda a, b: a + b")
+    state.add_edge(read, None, state.add_write("s"), None, fold)
+    CarryStoredElement().apply_pass(sdfg, {})
+    x, s = np.zeros(10), np.zeros(1)
+    sdfg(x=x, s=s)
+    assert s[0] == 36
+
+
 if __name__ == "__main__":
     for size in (1, 2, 9):
         for case, count in ((smoothed, 1), (backwards, 1), (two_arrays, 2)):
