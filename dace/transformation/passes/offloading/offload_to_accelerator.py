@@ -1564,14 +1564,18 @@ class OffloadToAccelerator(ppl.Pass):
 
     @staticmethod
     def shares_outside(state: SDFGState, entry: nodes.MapEntry, readers: list[nodes.Node]) -> bool:
-        """Whether something outside of the kernel ``entry`` accesses an array of an access node ``readers`` hold or
-        are connected to. Fission keeps such an array as it is while every access names its own iteration's part. A
-        nested SDFG takes the whole array, and widened for the new kernels, it would not fit its other accesses."""
-        ends = OrderedSet(end for node in readers for edge in state.all_edges(node) for end in (edge.src, edge.dst))
-        names = {node.data for node in ends if isinstance(node, nodes.AccessNode)}
+        """Whether fission would widen an array for the parts of the kernel ``entry`` that something outside of the
+        kernel accesses too, once ``readers`` are nested. Fission keeps an array between the parts as it is while every
+        access names its own iteration's part, but a nested SDFG takes the whole array. An array whose access nodes in
+        the kernel all move into the nest is not between the parts: it leaves through the kernel's exit unwidened."""
         inside = set(state.scope_subgraph(entry).nodes())
+        ends = OrderedSet(end for node in readers for edge in state.all_edges(node) for end in (edge.src, edge.dst))
+        taken = {node.data for node in ends if isinstance(node, nodes.AccessNode)}
+        between = {node.data for node in inside - set(readers) if isinstance(node, nodes.AccessNode)}
         return any(
-            node.data in names and node not in inside for other in state.sdfg.states() for node in other.data_nodes()
+            node.data in taken & between and node not in inside
+            for other in state.sdfg.states()
+            for node in other.data_nodes()
         )
 
     @staticmethod
