@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The comment above a conflicting accumulation names its operator, its container and why iterations collide."""
 
 from dace.codegen.targets.experimental_cpu import atomic_hint

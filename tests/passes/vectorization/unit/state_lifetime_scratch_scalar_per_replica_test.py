@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A ``State``-lifetime scratch scalar written in a map gets its own name in every scope replica.
 
 ``replicate_scope`` renamed only ``Scope``-lifetime transients. The tile splitter replicates a map into

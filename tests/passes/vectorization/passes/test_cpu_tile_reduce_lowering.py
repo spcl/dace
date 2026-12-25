@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lowering + end-to-end tests for the CPU (scalar / avx512 / avx2 / neon / sve)
 K=1 ``TileReduce`` backend.
 

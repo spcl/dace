@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``MapEntry.used_symbols_within_scope`` reports the symbols the scope's contents use, as on main: the map's own
 range symbols count only where the scope mentions them."""
 

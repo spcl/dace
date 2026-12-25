@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``all_nodes_between`` discards its whole walk when the region holds a sink.
 
 The docstring now says so, and these pin it. The behavior is easy to read as "omit the dead-ending

@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // argmax / argmin as OpenMP reductions over a (value, index) pair. Ties keep the LOWER index (the HIGHER one for the
 // ``_last`` forms), so a parallel answer is the sequential one however the range is split. A complex value orders
 // lexicographically, real part first, as NumPy's argmax does. CPF carries the same definitions

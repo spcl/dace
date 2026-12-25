@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A per-row hash table the lanes would fill strided but control flow probes (spgemm_hash, E1 job 772178)."""
 
 import numpy as np

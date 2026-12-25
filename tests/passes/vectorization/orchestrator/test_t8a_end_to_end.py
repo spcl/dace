@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end numerical-equivalence tests for the v2 tile-op pipeline.
 
 The test fixture is parametrized over the two paths the v2 plan locks:

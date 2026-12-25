@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Split a small constant-indexed transient buffer into one scalar per element.
 
 Vectorized, every element holds one value per lane, so one scalar per element is

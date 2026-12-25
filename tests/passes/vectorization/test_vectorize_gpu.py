@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``VectorizeGPUMultiDim`` — CUDA half2 (FP16x2) vectorization entry.
 
 The lowering-selection + header contract is covered by

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``Transpose`` must decline OpenBLAS when the linked CBLAS has no ``?omatcopy``.
 
 ``cblas_domatcopy`` is an OpenBLAS/MKL extension, not part of CBLAS. Where the BLAS that gets

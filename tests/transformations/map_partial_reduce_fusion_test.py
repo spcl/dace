@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``r[i, j] = sqrt(sum_k (p[i, k] - q[j, k])^2)``: the partial sum fuses into its consumer and leaves no array."""
 
 import numpy as np

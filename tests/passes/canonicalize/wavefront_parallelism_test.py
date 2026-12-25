@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalization exposes the anti-diagonal wavefront of a 2-D DP or Gauss-Seidel nest as a parallel map.
 
 The programs are written the way HPCAgent-Bench emits them (``numpyto_c.dace_emit``), because that is the

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """SDFG API sample that showcases state machine creation and the `simplify` call, which will fuse them."""
 
 import numpy as np

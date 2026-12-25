@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A loop moves into the maps of its body when a copy between containers outside the maps moves one lane's slice per
 lane, as a map over the lanes would. On CPU a loop that only repeats its body (time steps) moves into the maps its body
 shares an axis with: the column map runs outermost with the step and level loops inside. On GPU a reseed of several

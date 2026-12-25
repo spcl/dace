@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``x ** e`` with a negative base must not be lowered through ``exp(e * log(x))``.
 
 ``PowerOperatorExpansion._expand_pow`` used to rewrite a non-literal exponent

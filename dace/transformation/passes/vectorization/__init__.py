@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Multi-dim CPU/GPU tile-op vectorization; the pipelines live in
 :mod:`~dace.transformation.passes.vectorization.vectorize_multi_dim`."""
 

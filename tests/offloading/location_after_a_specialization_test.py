@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A container the device writes before a guarded specialization is copied back for a host read after it.
 
 The location propagation walked the IR in pre-order, so the close node of a conditional passed its

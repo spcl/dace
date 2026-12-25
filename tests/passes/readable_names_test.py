@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ReadableNames gives generated containers short free names, also when their stem starts with a reserved prefix."""
 
 import numpy as np

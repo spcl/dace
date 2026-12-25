@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The floor/ceil relaxation that lets a subset overlap test decide an index-set split.
 
 ``subsets.Range.intersects`` decides overlap with raw sympy relationals, and sympy gives up on a

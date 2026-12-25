@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fused multiply-add: the ``a*b + c`` -> ``fma`` fusion pass, its ``TileFMA`` lowering, and the
 native FMA it emits per backend (scalar ``std::fma`` / AVX ``_mm*_fmadd`` / CUDA ``__hfma2``).
 

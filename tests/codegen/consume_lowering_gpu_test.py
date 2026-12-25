@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests consume scopes on the GPU: every thread a PE (kernel level), or every thread block a PE."""
 
 import functools

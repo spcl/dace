@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Overall configuration for the multi-dim tile-op vectorizer.
 
 :class:`VectorizeConfig` bundles every vectorizer knob into one dataclass.

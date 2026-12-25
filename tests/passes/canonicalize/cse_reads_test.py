@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tasklets reading one element in one map iteration share one read, unless a write may land between the reads."""
 
 import numpy as np

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for :func:`collapse_noop_casts`.
 
 The pass rewrites a no-op cast tasklet ``x = cast(y)`` into the plain assignment

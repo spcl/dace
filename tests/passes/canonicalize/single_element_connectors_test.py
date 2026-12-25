@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ConvertLengthOneArraysToScalars``: a single-element transient a nested SDFG writes, or reads in a guard, is a
 scalar on both sides of the connector (icon_gather's ``arr1``, mandelbrot's ``active``); an argument keeps its array."""
 

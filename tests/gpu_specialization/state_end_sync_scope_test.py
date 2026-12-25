@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The state-end Sync node waits only on top-level sinks, never on a sink inside a kernel scope."""
 
 from ordered_set import OrderedSet

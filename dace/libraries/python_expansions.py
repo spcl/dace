@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The ``CuPy`` expansions of the common library nodes: one Python tasklet over NumPy or CuPy arrays.
 
 The array module follows the storage of the operands: ``cupy`` when they are on the GPU, ``numpy`` when they are on
@@ -105,9 +106,11 @@ class Operands:
         return self.squeezed(self.inputs[conn].dst_conn, self.inputs[conn])
 
     def coefficient(self, value, conn: str | None = None) -> str:
-        """A ``value`` property, times the runtime scalar of ``conn`` when it is connected."""
-        text = expr(value)
-        return f"({text}) * {conn}" if conn in self.inputs else text
+        """A ``value`` property and the runtime scalar of ``conn`` when it is connected, which multiplies the property
+        or replaces it (``LibraryNode.composed_coefficients``)."""
+        if conn not in self.inputs:
+            return expr(value)
+        return f"({expr(value)}) * {conn}" if conn in self.node.composed_coefficients else conn
 
     def single(self, conn: str) -> bool:
         """Whether the output ``conn`` is one element, which the tasklet assigns rather than copies into."""
@@ -118,6 +121,19 @@ class Operands:
         """The value the output ``conn`` holds before the node runs, read through an input connector of its own."""
         self.reads.append(conn)
         return f"{conn}_in"
+
+    def prior(self, conn: str) -> str:
+        """The value ``beta`` scales: what comes in on the input ``conn``, else what the output ``conn`` holds."""
+        if conn in self.inputs:
+            # The read of an in-out connector is renamed ``<conn>_in`` (``register``); its source may be another array
+            return self.squeezed(f"{conn}_in", self.inputs[conn])
+        return self.current(conn) if self.single(conn) else self.squeezed(conn, self.outputs[conn])
+
+    def scaled_prior(self, conn: str, beta, beta_conn: str | None = None) -> str:
+        """The term ``+ beta * C`` of an expression, empty for a ``beta`` of 0."""
+        if beta_conn not in self.inputs and symbolic.equal_valued(0, beta):
+            return ""
+        return f" + {self.coefficient(beta, beta_conn)} * {self.prior(conn)}"
 
     def store(self, conn: str, value: str) -> str:
         """The statement that writes ``value`` to the output ``conn``."""
@@ -166,7 +182,7 @@ def register(
         return nodes.Tasklet(node.label, inputs, outputs, code, language=dtypes.Language.Python)
 
     name = f"Expand{node_type.__name__}{implementation}"
-    members = {"environments": [], "expansion": staticmethod(expansion)}
+    members = {"environments": [], "expansion": staticmethod(expansion), "reads_prior_operand": True}
     library.register_expansion(node_type, implementation)(type(name, (ExpandTransformation,), members))
 
 
@@ -196,17 +212,12 @@ def transposed(operand: str, transpose: bool) -> str:
 def gemm(o: Operands) -> str:
     node = o.node
     value = f"{o.coefficient(node.alpha, '_alpha')} * ({transposed(o['_a'], node.transA)} @ {transposed(o['_b'], node.transB)})"
-    if "_c" in node.in_connectors:
-        # The read of the in-out ``_c`` is renamed ``_c_in`` (``register``); its source may be another array
-        value += f" + {o.coefficient(node.beta, '_beta')} * {o.squeezed('_c_in', o.inputs['_c'])}"
-    return o.store("_c", value)
+    return o.store("_c", value + o.scaled_prior("_c", node.beta, "_beta"))
 
 
 def gemv(o: Operands) -> str:
-    value = f"{o.coefficient(o.node.alpha)} * ({transposed(o['_A'], o.node.transA)} @ {o['_x']})"
-    if "_y" in o.node.in_connectors:
-        value += f" + {o.coefficient(o.node.beta)} * {o['_y']}"
-    return o.store("_y", value)
+    value = f"{o.coefficient(o.node.alpha, '_alpha')} * ({transposed(o['_A'], o.node.transA)} @ {o['_x']})"
+    return o.store("_y", value + o.scaled_prior("_y", o.node.beta, "_beta"))
 
 
 def dot(o: Operands) -> str:
@@ -219,15 +230,13 @@ def axpy(o: Operands) -> str:
 
 
 def ger(o: Operands) -> str:
-    return o.store("_res", f"{o.coefficient(o.node.alpha)} * {o.xp}.outer({o['_x']}, {o['_y']}) + {o['_A']}")
+    return o.store("_res", f"{o.coefficient(o.node.alpha, '_alpha')} * {o.xp}.outer({o['_x']}, {o['_y']}) + {o['_A']}")
 
 
 def batched_matmul(o: Operands) -> str:
     node = o.node
-    value = f"{o.coefficient(node.alpha)} * ({transposed(o['_a'], node.transA)} @ {transposed(o['_b'], node.transB)})"
-    if symbolic.symstr(node.beta, cpp_mode=False) not in ("0", "0.0"):
-        value += f" + {o.coefficient(node.beta)} * {o.squeezed('_c', o.outputs['_c'])}"
-    return o.store("_c", value)
+    value = f"{o.coefficient(node.alpha, '_alpha')} * ({transposed(o['_a'], node.transA)} @ {transposed(o['_b'], node.transB)})"
+    return o.store("_c", value + o.scaled_prior("_c", node.beta, "_beta"))
 
 
 def einsum(o: Operands) -> str:
@@ -235,9 +244,7 @@ def einsum(o: Operands) -> str:
     inputs = ", ".join(o[conn] for conn in sorted(o.node.in_connectors) if conn not in ("_alpha", "_beta"))
     (output,) = node.out_connectors
     value = f"{o.coefficient(node.alpha, '_alpha')} * {o.xp}.einsum({node.einsum_str!r}, {inputs})"
-    if symbolic.symstr(node.beta, cpp_mode=False) not in ("0", "0.0") or "_beta" in o.inputs:
-        value += f" + {o.coefficient(node.beta, '_beta')} * {o.squeezed(output, o.outputs[output])}"
-    return o.store(output, value)
+    return o.store(output, value + o.scaled_prior(output, node.beta, "_beta"))
 
 
 def cholesky(o: Operands) -> str:

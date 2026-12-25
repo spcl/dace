@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The GPU-vectorizer ``vadv`` float16 report, end to end and numerically.
 
 ``vadv`` with one ``float16`` field takes the tile path, where ``MoveArrayOutOfKernel`` prefixed

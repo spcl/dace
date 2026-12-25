@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """An accumulator the generator holds outside memory (an OpenMP reduction's private copy, a loop's register) covers
 every write of the loop to its array, and its declaration stays inside its own map's scope. Each case runs on four
 OpenMP threads and is checked against numpy. The register case of a top-level loop is in

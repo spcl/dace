@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Turn a symbol an interstate edge assigns FROM ARRAY DATA back into data flow.
 
 The frontend spells an array-element read as an interstate assignment

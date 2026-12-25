@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Rewrites of the loop structure that must refuse, or keep a value, on a shape they used to miscompile."""
 
 import copy

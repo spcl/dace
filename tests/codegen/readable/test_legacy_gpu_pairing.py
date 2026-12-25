@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The readable CPU code generator driven by the legacy CUDA/HIP generator, after GPU canonicalization.
 
 Code generation only: no GPU is needed to see the generated device unit.

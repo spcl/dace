@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The planned OpenBLAS GEMM: a small result over a long K splits K across threads, ``X.T @ X`` takes syrk per
 slice, any other shape is one threaded call; every path matches NumPy."""
 

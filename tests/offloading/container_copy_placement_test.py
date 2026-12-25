@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A copy between two containers runs no code, so it does not decide which side of the machine either lives on."""
 
 import numpy as np

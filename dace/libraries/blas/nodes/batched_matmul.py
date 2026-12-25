@@ -28,6 +28,7 @@ from dace.libraries.blas.blas_helpers import (
     host_scale,
     on_device,
     packed_unit_extent,
+    reject_overlapping_output,
     stepped_strides,
     to_blastype,
     to_cublas_computetype,
@@ -1186,6 +1187,7 @@ class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
     operand_subsets = "exact"
 
     # Global properties
+    expansions_overwrite_outputs = True
     implementations = {
         "pure": ExpandBatchedMatMulPure,
         "rowwise": ExpandBatchedMatMulPureRowWise,
@@ -1344,6 +1346,7 @@ class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
             raise ValueError(
                 f"Batched matrix-matrix product output must be at least 3D, got {len(out_memlet.subset)} dimensions"
             )
+        reject_overlapping_output(self, state, "_c")
 
 
 # Numpy replacement

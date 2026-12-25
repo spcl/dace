@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """In-kernel BLAS by ONE thread block: each lane computes output elements, strided over the block.
 
 ``Gemv``, ``Ger``, ``Axpy``, ``Scal``, the symmetric routines, ``BatchedMatMul`` and ``Einsum`` all compute every

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Grid barriers of a persistent megakernel body: every kernel and top-level copy becomes a stage of its own, and a
 ``Sync(GRID)`` separates two stages wherever the later one may read what the earlier one wrote or write what it read
 or wrote.

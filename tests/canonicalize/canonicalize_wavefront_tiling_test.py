@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the skewed-TILING lowering of :class:`WavefrontSkew`.
 
 The pass emits a sequential tile-diagonal loop over a parallel tile-column Map over

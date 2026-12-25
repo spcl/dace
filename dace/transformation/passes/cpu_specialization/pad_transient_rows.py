@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPU data layout of a transient read row by row per thread-loop iteration: pad each row by one cache line.
 
 NumPy code batched over a long axis spells per-item tables as ``(taps, n)`` arrays (warpx_field_gather's shape

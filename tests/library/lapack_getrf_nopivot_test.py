@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``GetrfNoPivot``: in-place LU without pivoting, ``A = L @ U`` with ``L`` unit lower triangular, on every
 expansion. The vendor expansions are checked against the same row-major factors as ``pure``: the GPU solvers are
 column-major, and a call on the operand as it lies would factor its transpose."""

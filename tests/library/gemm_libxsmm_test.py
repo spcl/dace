@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The LIBXSMM GEMM: a small real product inside a parallel region lowers to ``libxsmm_?gemm`` and matches NumPy."""
 
 import numpy as np

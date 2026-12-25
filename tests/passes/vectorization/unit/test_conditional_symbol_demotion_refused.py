@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LowerInterstateConditionalAssignmentsToTasklets`` must REFUSE undemotable symbols.
 
 The pass turns a symbol read by a ``condition_symbol_to_scalar`` tasklet into an fp64

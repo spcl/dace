@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LoopTiling strip-mines a sequential loop into a tile loop holding a point loop, and UntileLoops takes it back."""
 
 import numpy as np

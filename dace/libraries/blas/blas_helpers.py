@@ -6,6 +6,7 @@ from numbers import Real
 from typing import Any, NamedTuple
 
 import numpy as np
+from ordered_set import OrderedSet
 
 import dace
 from dace import Memlet, data, dtypes, subsets, symbolic
@@ -14,6 +15,7 @@ from dace.libraries.standard.helper import call_scratch_lifetime, free_parameter
 from dace.libraries.standard.nodes.fill import node as fill
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.symbolic import symstr
 from dace.utils import prod
@@ -265,34 +267,61 @@ def promote_operands(node, state, connectors, dtype: dtypes.typeclass) -> None:
             lifetime=lifetime,
             find_new_name=True,
         )
-        params = free_parameters([f"__promote{d}" for d in range(len(shape))], [src_desc, subset])
-        index = ", ".join(
-            f"{symstr(begin)} + ({symstr(step)}) * {p}" for (begin, _, step), p in zip(subset.ranges, params)
-        )
-        # A device-resident operand is cast by a kernel: host code cannot read GPU_Global memory.
-        schedule = (
-            dtypes.ScheduleType.GPU_Device
-            if src_desc.storage == dtypes.StorageType.GPU_Global
-            else dtypes.ScheduleType.Default
-        )
-        entry, exit_ = state.add_map(
-            f"{name}_cast", {p: f"0:{symstr(n)}" for p, n in zip(params, shape)}, schedule=schedule
-        )
-        cast = state.add_tasklet(f"{name}_cast", {"__inp"}, {"__out"}, "__out = __inp")
-        promoted = state.add_access(name)
-        state.add_memlet_path(
-            edge.src,
-            entry,
-            cast,
-            src_conn=edge.src_conn,
-            dst_conn="__inp",
-            memlet=Memlet(data=edge.data.data, subset=index),
-        )
-        state.add_memlet_path(
-            cast, exit_, promoted, src_conn="__out", memlet=Memlet(data=name, subset=", ".join(params))
-        )
+        _, promoted = add_copy(state, edge, name, subsets.Range.from_array(desc))
         state.add_edge(promoted, None, node, edge.dst_conn, Memlet.from_array(name, desc))
         state.remove_edge(edge)
+
+
+def add_copy(
+    state: "dace.SDFGState", edge, name: str, subset: subsets.Range
+) -> tuple[nodes.MapEntry, nodes.AccessNode]:
+    """Copies the elements ``edge`` reads into ``subset`` of ``name`` with a map, cast to its element type, and returns
+    the map and the access node of ``name``. The two subsets pair up dimension by dimension, or without their unit dimensions.
+
+    :raises ValueError: If the subsets do not pair up, or only one of the two containers is in GPU memory.
+    """
+    sdfg = state.sdfg
+    source, target = sdfg.arrays[edge.data.data], sdfg.arrays[name]
+    if on_device(source) != on_device(target):
+        raise ValueError(
+            f"{edge.dst.label}: {edge.data.data} on {edge.dst_conn} and {name} are not both in GPU memory; copy one"
+        )
+    reads, writes = edge.data.subset, subset
+    dims = [(d, d) for d in range(reads.dims())]
+    if reads.dims() != writes.dims():
+        moving = [[d for d, n in enumerate(s.size()) if symbolic.equal(n, 1) is not True] for s in (reads, writes)]
+        dims = list(zip(*moving)) if len(moving[0]) == len(moving[1]) else None
+    if dims is None or any(symbolic.equal(reads.size()[r], writes.size()[w]) is False for r, w in dims):
+        raise ValueError(f"{edge.dst.label}: {edge.data.data}[{reads}] does not have the shape of {name}[{writes}]")
+    params = free_parameters([f"__promote{d}" for d in range(len(dims))], [source, target, reads, writes])
+
+    def position(box: subsets.Range, walked: dict[int, str]) -> str:
+        return ", ".join(
+            f"{symstr(begin)} + ({symstr(step)}) * {walked[d]}" if d in walked else symstr(begin)
+            for d, (begin, _, step) in enumerate(box.ranges)
+        )
+
+    # A device-resident operand is copied by a kernel: host code cannot read GPU_Global memory.
+    launches = on_device(source) and not is_devicelevel_gpu(sdfg, state, edge.dst)
+    entry, exit_ = state.add_map(
+        f"{name}_copy",
+        {p: f"0:{symstr(writes.size()[w])}" for p, (_, w) in zip(params, dims)} or {"__promote": "0:1"},
+        schedule=dtypes.ScheduleType.GPU_Device if launches else dtypes.ScheduleType.Default,
+    )
+    copy = state.add_tasklet(f"{name}_copy", {"__inp"}, {"__out"}, "__out = __inp")
+    copied = state.add_access(name)
+    read_at = position(reads, {r: p for p, (r, _) in zip(params, dims)})
+    write_at = position(writes, {w: p for p, (_, w) in zip(params, dims)})
+    state.add_memlet_path(
+        edge.src,
+        entry,
+        copy,
+        src_conn=edge.src_conn,
+        dst_conn="__inp",
+        memlet=Memlet(data=edge.data.data, subset=read_at),
+    )
+    state.add_memlet_path(copy, exit_, copied, src_conn="__out", memlet=Memlet(data=name, subset=write_at))
+    return entry, copied
 
 
 class Operand(NamedTuple):
@@ -615,7 +644,7 @@ def scalar_arguments(dtype: dtypes.typeclass, **values: Any) -> tuple[str, dict[
 
 
 def reject_overlapping_output(
-    node: nodes.LibraryNode, state: "dace.SDFGState", output: str, accumulator: str | None = None
+    node: nodes.LibraryNode, state: "dace.SDFGState", output: str, *accumulators: str
 ) -> None:
     """Raise if ``output`` provably overlaps an input: expansions write it before reading that input, and BLAS forbids
     the overlap. An overlap the subsets cannot prove stays allowed.
@@ -623,12 +652,12 @@ def reject_overlapping_output(
     :param node: The node.
     :param state: The state of the node.
     :param output: The output connector.
-    :param accumulator: The input the node updates in place, legal on exactly the output's subset.
+    :param accumulators: The inputs the node updates in place, legal on exactly the output's subset.
     """
     write = sdutil.out_edge_with_name(node, state, output).data
     for edge in state.in_edges(node):
         read = edge.data
-        if read.data != write.data or (edge.dst_conn == accumulator and read.subset == write.subset):
+        if read.data != write.data or (edge.dst_conn in accumulators and read.subset == write.subset):
             continue
         if subsets.intersects(read.subset, write.subset, state.sdfg.facts()) is symbolic.Truth.TRUE:
             raise ValueError(f"{node.label}: {output} overlaps {edge.dst_conn} on {read.data}")
@@ -680,6 +709,71 @@ def same_memory(node: nodes.LibraryNode, state: "dace.SDFGState", source: str, t
     read_edge = sdutil.in_edge_with_name(node, state, source)
     write_edge = sdutil.out_edge_with_name(node, state, target)
     return resolved_memory(state, read_edge, True) == resolved_memory(state, write_edge, False)
+
+
+def place_prior_operand(node: nodes.LibraryNode, state: "dace.SDFGState", in_output: bool = True) -> None:
+    """Makes the value ``beta`` scales, on ``node.prior_operand``, the one an in-place update reads.
+
+    ``beta`` scales the value that comes in on that connector, and the old value of the output only without an edge
+    there. The expansions and the BLAS update the output in place, so a value from anywhere else, another subset of the
+    same array included, is copied into the output first. As in BLAS, a ``beta`` of 0 does not read it.
+
+    :param in_output: Whether the expansion needs the value in the output; otherwise it reads the edge itself.
+    """
+    connector, sdfg = node.prior_operand, state.sdfg
+    edge = sdutil.in_edge_with_name(node, state, connector)
+    if is_literal_scale(node, "beta", node.beta, 0):
+        state.remove_memlet_path(edge)
+        node.remove_in_connector(connector)
+        return
+    write = sdutil.out_edge_with_name(node, state, connector)
+    if not in_output or (
+        same_memory(node, state, connector, connector) and walked_strides(sdfg, edge) == walked_strides(sdfg, write)
+    ):
+        return
+    # The copy overwrites what the output holds, which every other input may still have to be computed from
+    before = [e.src for e in state.in_edges(node) if e is not edge and not isinstance(e.src, nodes.EntryNode)]
+    if base_container(state, edge, True) == base_container(state, write, False) and (
+        subsets.intersects(edge.data.subset, write.data.subset, sdfg.facts()) is not symbolic.Truth.FALSE
+        or edge.data.data != write.data.data
+    ):
+        # The two may share elements: read all of them before the first is written
+        shape = edge.data.subset.size()
+        lifetime = call_scratch_lifetime(node, state, sdfg, *shape)
+        desc = sdfg.arrays[write.data.data]
+        name, scratch = sdfg.add_transient(
+            f"{node.label}{connector}_prior",
+            shape,
+            desc.dtype,
+            storage=scratch_storage(desc.storage, lifetime),
+            lifetime=lifetime,
+            find_new_name=True,
+        )
+        _, held = add_copy(state, edge, name, subsets.Range.from_array(scratch))
+        state.remove_edge(edge)
+        edge = state.add_edge(held, None, node, connector, Memlet.from_array(name, scratch))
+    entry, copied = add_copy(state, edge, write.data.data, write.data.subset)
+    for source in OrderedSet(before):
+        if source is not edge.src:
+            state.add_nedge(source, entry, Memlet())
+    state.remove_edge(edge)
+    state.add_edge(copied, None, node, connector, Memlet(data=write.data.data, subset=dc(write.data.subset)))
+
+
+def walked_strides(sdfg: "dace.SDFG", edge) -> list:
+    """The strides ``edge`` walks its container with, but those of its unit dimensions."""
+    strides = stepped_strides(sdfg.arrays[edge.data.data], edge.data.subset)
+    return [s for s, n in zip(strides, edge.data.subset.size()) if symbolic.equal(n, 1) is not True]
+
+
+def base_container(state: "dace.SDFGState", edge, is_input: bool) -> str:
+    """The container behind ``edge``, past every ``View``."""
+    path = state.memlet_path(edge)
+    access = path[0].src if is_input else path[-1].dst
+    if not isinstance(access, nodes.AccessNode) or not isinstance(access.desc(state.sdfg), data.View):
+        return edge.data.data
+    viewed = sdutil.get_last_view_node(state, access)
+    return edge.data.data if viewed is None else viewed.data
 
 
 def in_place_call(

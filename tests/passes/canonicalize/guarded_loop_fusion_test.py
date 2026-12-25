@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for the guarded-fusion planner ``plan_guarded_fusion``.
 
 The planner reads sibling loops over adjacent ranges of one iterator as a single range, each sibling paired with

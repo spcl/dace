@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A tiled map dim shorter than its tile width gets the least power-of-two tile covering it.
 
 One iteration is a width-1 tile, three are one masked tile of four, a ``SMALL`` or fact-bounded symbolic extent

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Four defects ls3df_scf hit on the way to the device; each test fails without its fix."""
 
 import dace

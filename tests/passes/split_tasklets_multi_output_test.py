@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for the multi-output extension of the ``SplitTasklets`` pass.
 
 A tasklet whose body is a list of straight-line ``target = expr`` assignments -- one per

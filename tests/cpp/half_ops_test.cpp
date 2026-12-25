@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Host-side ``dace::float16`` conformance test. Driven by tests/half_ops_cpp_test.py,
 // which compiles it twice -- once letting <dace/types.h> pick the native binary16

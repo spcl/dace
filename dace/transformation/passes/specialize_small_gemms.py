@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lower a small GEMM that a map or loop runs once per iteration inside that iteration.
 
 Such a product (scattering_self_energies' ``Norb x Norb`` products, Norb = 10) is one iteration's work. As a

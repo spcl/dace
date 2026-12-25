@@ -1,4 +1,5 @@
 # Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A NaN-propagating max fold (arg-reduction phase's ``np.max`` row reduction) lowers to one block per row inside the kernel.
 
 Reproducer: cross_entropy_loss's row max refused the block lowering as a ``Custom`` reduction, so the offload kept the

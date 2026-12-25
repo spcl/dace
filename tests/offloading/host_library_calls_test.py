@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A map around library calls no kernel can run stays on the host whole, as in the CPU form (quatrex_rgf's energy map);
 one around a call a kernel can run is that kernel (polybench doitgen's matrix-vector product per ``(r, q)``); one
 around a call that grows with the problem issues it on the device per iteration (QE vexx's FFT per band block)."""

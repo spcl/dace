@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression tests for the DaCe capabilities that LLVM (vanilla, without MLIR
 dialects) structurally cannot reproduce. Each test demonstrates a concrete
 pattern; the docstring names the LLVM equivalent (or its absence) so the test

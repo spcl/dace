@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Exact memory-based dependences between the statement instances of a wavefront candidate.
 
 For every pair of accesses to one container, at least one of them a write, a :class:`Piece` is the

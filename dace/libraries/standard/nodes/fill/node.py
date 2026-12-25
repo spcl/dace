@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``FillLibraryNode``: write one constant over a contiguous output subset, or broadcast a
 single-element value supplied through an input connector."""
 

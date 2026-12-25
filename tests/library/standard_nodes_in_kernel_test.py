@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The pure-only standard library nodes run inside a GPU kernel as one thread block.
 
 One kernel iteration per row: a whole-row reduction (``Norm2``, ``ArgMax`` / ``ArgMin``, ``ALL`` / ``ANY`` /

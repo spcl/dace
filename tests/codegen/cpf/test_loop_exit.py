@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A loop with a data-dependent ``break`` keeps its exit through canonicalization and CPF rendering.
 
 Splitting such a loop at an ``if k == 1`` guard, or unrolling it, leaves the ``break`` outside every

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A map that REDUCES (possibly multi-dim) into a SCALAR must still vectorize -- expand the
 accumulator to a per-lane partial-sum tile and fold with a horizontal ``TileReduce``.
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A per-row reduction inside a host loop survives the GPU vectorizer (CloudSC fluxes).
 
 Canonicalizing for the GPU lowers ``acc += a[jl, jm]`` to a ``Reduce`` over a row view ``x[0:M]`` and a

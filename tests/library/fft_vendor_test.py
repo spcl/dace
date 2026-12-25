@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The FFT / IFFT library node against numpy, through every implementation that can run here.
 
 ``pure`` is the separable DFT; ``FFTW3`` (CPU) and ``cuFFT`` / ``hipFFT`` (GPU) wrap the vendor transform in a

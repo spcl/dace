@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalize on patterns mined from real ICON / CLOUDSC kernels.
 
 Distilled mock kernels for the load-bearing shapes found in

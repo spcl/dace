@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``DistributeLoops`` on a STRAIGHT-LINE multi-output loop body.
 
 The pass used to require a ``ConditionalBlock`` or an interstate-edge assignment before it would

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Row 4's merge: equal or opposite consecutive guards merge, a guard alone inside another folds into it, and
 anything else stays apart, so no body is ever copied."""
 

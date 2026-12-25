@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``i < n and a[i] != 0`` reads ``a[i]`` only when ``i < n`` holds (gromacs_nbnxm): the read at the end of the
 list would be out of bounds."""
 

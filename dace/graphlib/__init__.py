@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """dace.graphlib -- static networkx graph layer.
 
 Mechanical migration target for every `import networkx as nx` in dace: `from dace import graphlib as nx`.

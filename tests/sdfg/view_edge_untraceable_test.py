@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Reproducer: Tactics item 8 family - a view edge from a scope boundary with no connector cannot
 # resolve; get_view_edge/get_view_node return None instead of crashing inside the memlet-path walk.
 import warnings

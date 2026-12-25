@@ -591,6 +591,7 @@ class TensorDot(nodes.LibraryNode):
 
     operand_subsets = "squeeze"
 
+    expansions_overwrite_outputs = True
     implementations = {
         "pure": ExpandPure,
         "TTGT": ExpandTTGT,

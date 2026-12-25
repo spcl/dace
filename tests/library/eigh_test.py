@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``numpy.linalg.eigh`` / ``eigvalsh`` lower to the ``Eigh`` library node and match numpy.
 
 Eigenvalues are compared directly (both sides sort ascending). Eigenvectors are fixed only up to a

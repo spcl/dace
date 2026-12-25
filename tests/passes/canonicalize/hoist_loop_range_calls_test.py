@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`~dace.transformation.passes.finalize.hoist_loop_range_calls.HoistLoopRangeCalls`.
 
 The pass binds a call-bearing map STEP to a fresh symbol so the emitted increment is a plain

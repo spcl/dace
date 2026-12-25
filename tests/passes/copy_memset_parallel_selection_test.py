@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Size-gated CPU expansion selection for ``CopyLibraryNode`` / ``FillLibraryNode``, plus the
 fork/join cost model the CPU specialization band consumes.
 

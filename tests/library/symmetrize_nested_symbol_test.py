@@ -1,4 +1,5 @@
 # Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Symmetrize expansion declares its nested free symbols with parent metadata.
 
 ``ExpandSymmetrize{,BoundingBox}.expansion`` clones the parent descriptor into a

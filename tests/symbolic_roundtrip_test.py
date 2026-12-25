@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Round-trip tests for symbolic expressions through ``pystr_to_symbolic`` and ``symstr``
 (and through interstate-edge serialization), covering subscripts, operators, infinities,
 NaN, booleans and float precision."""

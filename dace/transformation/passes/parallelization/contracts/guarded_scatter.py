@@ -140,7 +140,7 @@ class ScatterToGuardedMaps(ppl.Pass):
             scatter_loops = [
                 loop
                 for loop in scatter_loops
-                if not writes_own_index(loop, _owning_sdfg(sdfg, loop))
+                if not writes_own_index(loop, owning_sdfg(sdfg, loop))
                 and needs_contract(sdfg, loop, joint_writes, session)
             ]
         if self.target == "gpu":
@@ -152,7 +152,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         idx_arrays = {
             name
             for loop in scatter_loops
-            for name, (_targets, window) in _scatter_idx_targets_for_loop(loop, _owning_sdfg(sdfg, loop)).items()
+            for name, (_targets, window) in _scatter_idx_targets_for_loop(loop, owning_sdfg(sdfg, loop)).items()
             if window is None
         } & idx_arrays
 
@@ -182,7 +182,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         # is injective when every row of that input is: checked once at the entry, O(rows * cols), not per copy.
         row_guarded: dict[tuple[int, str], str] = {}
         for loop in scatter_loops:
-            if _owning_sdfg(sdfg, loop) is not sdfg:
+            if owning_sdfg(sdfg, loop) is not sdfg:
                 continue
             for idx_name in sorted(_scatter_idx_arrays_for_loop(loop, sdfg) & idx_arrays):
                 source = row_guard_source(sdfg, loop, idx_name)
@@ -196,7 +196,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         # A loop with an index array that is written on every path to no such place stays sequential.
         placed: list[tuple[LoopRegion, str, IndexSite | None]] = []
         for loop in scatter_loops:
-            owner_sdfg = _owning_sdfg(sdfg, loop)
+            owner_sdfg = owning_sdfg(sdfg, loop)
             for idx_name, (targets, window) in _scatter_idx_targets_for_loop(loop, owner_sdfg, window_1d=True).items():
                 if idx_name in idx_arrays and (id(loop), idx_name) not in row_guarded:
                     placed.append((loop, idx_name, index_site(sdfg, loop, idx_name, window, targets)))
@@ -277,7 +277,7 @@ class ScatterToGuardedMaps(ppl.Pass):
             parent = loop.parent_graph
             if parent is None or loop not in parent.nodes():
                 continue  # already removed by a sibling lift
-            owner_sdfg = _owning_sdfg(sdfg, loop)
+            owner_sdfg = owning_sdfg(sdfg, loop)
             targets = frozenset(scatter_targets(sdfg, loop, joint_writes))
 
             if joint_dup_syms.get(id(loop)):
@@ -332,7 +332,7 @@ def needs_contract(
     parallel needs no runtime check), and lifted once only its scatter targets' conflicts are waived (any other
     carried dependence, such as a compaction counter, keeps it sequential). A refusal for another reason than a
     scatter conflict ends the question, wherever the ``session`` got the verdict."""
-    owner = _owning_sdfg(root, loop)
+    owner = owning_sdfg(root, loop)
     verdict = session.verdict(loop)
     if verdict.accepted or (verdict.refusal is not None and verdict.refusal.kind not in SCATTER_REFUSALS):
         return False
@@ -364,7 +364,7 @@ def scatter_targets(root: SDFG, loop: LoopRegion, joint_writes: list) -> set[str
     targets = {w.target for joint_loop, w in joint_writes if joint_loop is loop}
     if targets:
         return targets
-    for scattered, _window in _scatter_idx_targets_for_loop(loop, _owning_sdfg(root, loop)).values():
+    for scattered, _window in _scatter_idx_targets_for_loop(loop, owning_sdfg(root, loop)).values():
         targets |= scattered
     return targets
 
@@ -943,7 +943,7 @@ def joint_guard_plan(root: SDFG, loop: LoopRegion, write: JointScatterWrite) -> 
 
     :returns: the plan, or ``None`` when the guard cannot be placed without changing its meaning.
     """
-    owner = _owning_sdfg(root, loop)
+    owner = owning_sdfg(root, loop)
     plan = JointGuardPlan(owner, loop.parent_graph, loop, ())
     if not owner_is_trivial_map_wrapper(owner):
         return plan
@@ -1682,7 +1682,7 @@ def chained_bindings(
     return chained
 
 
-def _owning_sdfg(root: SDFG, loop: LoopRegion) -> SDFG:
+def owning_sdfg(root: SDFG, loop: LoopRegion) -> SDFG:
     """Walk the SDFG tree to find the SDFG that owns ``loop``. Used so
     ``LoopToMap.apply`` reads / writes the correct arrays table on nested
     SDFGs.
@@ -1714,7 +1714,7 @@ def pass_symbol_down_to(inner: SDFG, name: str) -> None:
 def slice_region(root: SDFG, loop: LoopRegion, idx_name: str, index_slice: ScatterIndexSlice) -> ControlFlowRegion:
     """The region a hoisted guard of a window of ``idx_name`` goes into: the outermost one with its symbols, unless the
     SDFG there does not have the array."""
-    owner = _owning_sdfg(root, loop)
+    owner = owning_sdfg(root, loop)
     region = _hoist_slice_region(root, owner, index_slice)
     return region if idx_name in region.sdfg.arrays else owner
 

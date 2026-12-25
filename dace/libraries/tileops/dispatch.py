@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Which implementation a tile library node lowers to.
 
 The vectorizer stamps ``node.target_isa`` and sets ``node.implementation = select_tile_implementation(node, state)``

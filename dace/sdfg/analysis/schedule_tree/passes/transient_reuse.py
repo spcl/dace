@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Reusing the memory of transients whose live ranges do not overlap, and moving small transients to the stack."""
 
 import copy

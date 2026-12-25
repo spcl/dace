@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LiftContractions`` on the matmul family (gemm / 2mm / 3mm), end to end.
 
 Two paths per kernel, both checked against a numpy oracle:

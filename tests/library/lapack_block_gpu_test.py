@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LAPACK and dense ``linalg`` nodes inside a GPU kernel lower to ONE thread block per matrix.
 
 A ``GPU_Device`` map over a batch of small matrices holds the node; the in-kernel pick is ``'CUDA (block)'``, a

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Make every thread of a kernel compute several elements (thread coarsening).
 
 After the offload a kernel runs one thread per iteration of its ``GPU_Device`` map::

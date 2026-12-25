@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared pieces of the ``FillLibraryNode`` expansions.
 
 Imported by both the node and its expansions, so it must not import either.

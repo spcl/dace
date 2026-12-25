@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``UnrollStraightLineMaps`` and ``SplitConstantIndexedBuffers(scopes=True)``: a pair loop's three-coordinate
 accumulator becomes three scalars, and the loop over pairs takes ``simd reduction``."""
 

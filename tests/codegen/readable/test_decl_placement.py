@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the readable generator's late scalar declaration.
 
 A mutable scope-lifetime value scalar is declared at its first use: folded into that write

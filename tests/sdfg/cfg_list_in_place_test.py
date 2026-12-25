@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The core graph operations keep the CFG list and every parent pointer equal to a fresh reset, in place."""
 
 import copy

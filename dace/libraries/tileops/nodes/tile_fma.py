@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``TileFMA``: a fused multiply-add on K-dim register tiles."""
 
 from typing import Final

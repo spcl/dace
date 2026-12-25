@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end checks that K=1 tile ops lower through the per-ISA tile functions
 (:mod:`dace.tile_functions`), not just the scalar reference.
 

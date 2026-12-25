@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Widening a window connector keeps a reduction over it folding the dimensions it folded."""
 
 import numpy as np

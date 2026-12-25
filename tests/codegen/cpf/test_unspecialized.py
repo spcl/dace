@@ -1,4 +1,5 @@
 # Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The unspecialized form (``finalize_for_target(..., specialize=False)``): default schedules, the fast library
 implementations and atomics for an array scatter, with no CPU or GPU specialization pass."""
 

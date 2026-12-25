@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fuse a tiled main map and its remainder map into ONE map with an ``if/else`` body.
 
 Full tile -> mask-free tile ops; else -> masked tile (``branched_masked_tail``,

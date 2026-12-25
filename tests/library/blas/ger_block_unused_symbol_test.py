@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """GER must not map the dead ``m``/``n`` dimension properties into its expansion.
 
 ``Ger`` reads its sizes from the memlets, never from ``node.m``/``node.n``.

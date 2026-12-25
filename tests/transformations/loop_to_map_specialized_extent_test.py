@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A loop lifted into a map over a nested SDFG keeps every symbol its moved descriptors use mapped, also a
 compile-time constant (``SDFG.specialize``): the nested SDFG inherits the constant, so ``free_symbols`` leaves it
 out, but a connector's descriptor is still compared in the parent's symbols (scattering_self_energies' ``Norb``)."""

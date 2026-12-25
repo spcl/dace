@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The CPU (CBLAS) and GPU (cuBLAS, hipBLAS) expansions every vendor-backed BLAS node shares."""
 
 from collections.abc import Callable

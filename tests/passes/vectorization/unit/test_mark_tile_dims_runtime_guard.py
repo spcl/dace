@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``MarkTileDims`` trip-size contract.
 
 The K-dim vectorization pipeline does NOT require ``trip >= W`` on a tiled

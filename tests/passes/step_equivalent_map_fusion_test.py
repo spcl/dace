@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Full map fusion treats ranges that differ only in step (``0:2N:2`` and ``0:N:1``) as the same domain."""
 
 import numpy as np

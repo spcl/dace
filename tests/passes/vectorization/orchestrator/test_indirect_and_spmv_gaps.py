@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Kernels that need ``TileGather`` (gather) / ``TileScatter`` (scatter) / ``TileReduce``.
 
 The **1D** and **2D data gathers** (``a[i] = b[idx[i]] + ...``) land through the walker --

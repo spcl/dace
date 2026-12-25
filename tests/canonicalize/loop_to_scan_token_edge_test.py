@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A dependency token into a scan's update tasklet orders it but is no operand of the scan."""
 
 import numpy as np

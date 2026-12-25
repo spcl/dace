@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A point read through a strided range (``a[i*S + k : i*S + k : S]``) is one element, whatever the step.
 
 Canonicalization reads ``a[k : k + N*S : S]`` element by element as the range ``i*S + k`` to ``i*S + k`` with step

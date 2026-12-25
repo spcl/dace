@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Strengthening tests for ``LiftReductions``' masked-reduce row.
 
 Former soundness hole: when the accumulated addend is a COMPUTED expression (not

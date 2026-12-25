@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``NormalizeIntegerDivision``: residual sympy floor() must not reach codegen, and an interstate
 ``nb = (n + 255) / 256`` keeps C's truncation through canonicalization (QE newdxx's block count)."""
 

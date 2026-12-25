@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Standalone reproducers for reduction-expressed-as-``dace.map`` shapes that the
 multi-dim tile vectorizer must handle end-to-end (extracted from npbench
 ``azimint_naive`` / ``azimint_hist``).

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A constant-stride residue-class scan is a CPU lift, not a GPU one.
 
 The decomposition of ``b[i] = b[i - S] + a[i]`` into ``S`` independent prefix scans exposes exactly

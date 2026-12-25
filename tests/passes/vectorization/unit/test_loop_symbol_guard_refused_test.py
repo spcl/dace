@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``SameWriteSetIfElseToITECFG`` must REFUSE a guard on the iteration symbol.
 
 The pass rewrites ``if c: arr[s] = f(...)`` into straight-line ``compute_then`` /

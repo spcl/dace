@@ -339,6 +339,20 @@ def test_inline_keeps_the_order_of_copies_between_connector_nodes():
     np.testing.assert_array_equal(h, expected)
 
 
+def test_the_tasklet_of_an_ordered_copy_keeps_the_marks_of_its_memlet():
+    """A copy that may not run stays one: without ``dynamic`` its target reads as written in every run."""
+    sdfg, node = shifted_history("inline_ordered_dynamic_copies", width=1)
+    for edge in node.sdfg.start_block.edges():
+        if not edge.data.is_empty():
+            edge.data.dynamic = True
+            edge.data.wcr = "lambda a, b: a + b"
+            edge.data.wcr_nonatomic = True
+    InlineSDFG.apply_to(sdfg, nested_sdfg=node)
+    written = [e.data for e in sdfg.start_block.edges() if isinstance(e.src, nodes.Tasklet) and not e.data.is_empty()]
+    assert len(written) == 3
+    assert all(memlet.dynamic and memlet.wcr_nonatomic and memlet.wcr is not None for memlet in written), written
+
+
 def test_inline_refuses_ordered_copies_of_more_than_one_element():
     """No tasklet can carry such a copy, so its order stays inside the nested SDFG."""
     sdfg, node = shifted_history("inline_ordered_wide_copies", width=N)
@@ -368,5 +382,6 @@ if __name__ == "__main__":
     test_inline_refuses_an_ordered_library_input_read_through_a_map_entry()
     test_inline_orders_two_code_nodes_of_one_scope_with_an_empty_edge()
     test_inline_keeps_the_order_of_copies_between_connector_nodes()
+    test_the_tasklet_of_an_ordered_copy_keeps_the_marks_of_its_memlet()
     test_inline_refuses_ordered_copies_of_more_than_one_element()
     test_inline_takes_wide_copies_of_different_elements()

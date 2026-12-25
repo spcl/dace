@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // CUDA/HIP device backend of the K=1 tile-op intrinsics; same dace::tileops::tile_<op>
 // signatures as scalar.h, but every function is __device__. fp16 uses native half2 SIMD

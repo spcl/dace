@@ -1,4 +1,5 @@
 # Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """TileOp symbol operands count as used symbols (no spurious unused-mapping warnings).
 
 ``TileBinop``/``TileFma``/``TileUnop``/``TileITE`` embed ``Symbol``-kind operand

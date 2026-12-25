@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Size-1 wrap pieces stay convex after the access nodes a later piece reads are dropped.
 
 bicgstab's ``rho = dot(...)``, ``beta = rho / rho_prev * ...`` and ``alpha = rho / (r_tilde . v)`` share ``rho`` between

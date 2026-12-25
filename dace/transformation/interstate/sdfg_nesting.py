@@ -1279,8 +1279,16 @@ class InlineSDFG(transformation.SingleStateTransformation):
         """Makes each of the :meth:`ordered_copies` by an assignment tasklet, which ``_order_by_tasklet`` can order."""
         nstate = node.sdfg.node(0)
         for edge in InlineSDFG.ordered_copies(state, node):
-            read = Memlet(data=edge.src.data, subset=dc(edge.data.get_src_subset(edge, nstate)))
-            written = Memlet(data=edge.dst.data, subset=dc(edge.data.get_dst_subset(edge, nstate)), wcr=edge.data.wcr)
+            read = Memlet(
+                data=edge.src.data, subset=dc(edge.data.get_src_subset(edge, nstate)), dynamic=edge.data.dynamic
+            )
+            written = Memlet(
+                data=edge.dst.data,
+                subset=dc(edge.data.get_dst_subset(edge, nstate)),
+                wcr=edge.data.wcr,
+                wcr_nonatomic=edge.data.wcr_nonatomic,
+                dynamic=edge.data.dynamic,
+            )
             assign = nstate.add_tasklet("copy", {"__inp"}, {"__out"}, "__out = __inp")
             nstate.add_edge(edge.src, edge.src_conn, assign, "__inp", read)
             nstate.add_edge(assign, "__out", edge.dst, edge.dst_conn, written)

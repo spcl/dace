@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Placement of an SDFG's top-level transients in a caller-owned byte workspace.
 
 A caller that owns all memory (a benchmark judge, a library with its own allocator) passes one buffer of bytes,

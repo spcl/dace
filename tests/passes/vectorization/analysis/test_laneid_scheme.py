@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for the chunked lane-id naming helper used by vectorization."""
 
 from dace.transformation.passes.vectorization.utils.name_schemes import LaneIdScheme

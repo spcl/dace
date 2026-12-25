@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // What the CPU backends of the K=1 tile-op intrinsics (scalar.h, avx2.h, avx512.h, arm_neon.h, arm_sve.h) share: the
 // per-lane reference ops, which every scalar tail and fallback path calls so that a backend is bit-for-bit the scalar

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Idiom recognizers: canonicalize passes that lift a loop nest to the library node or closed form it computes.
 
 :class:`~dace.transformation.passes.canonicalize.idiom_recognition.recognize.IdiomRecognition` runs them as one pass,

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A sequential loop over a map whose dependences all lie on one diagonal becomes one map over the diagonals."""
 
 import numpy as np

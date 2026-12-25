@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The CPU library-node parallel-lowering rule in
 :func:`~dace.transformation.passes.canonicalize.libnode_parallelism.apply_cpu_library_parallelism`, both halves of it.
 

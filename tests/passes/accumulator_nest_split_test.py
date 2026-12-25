@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Several running sums over a perfect loop nest split into one nest per sum, each a ``Reduce``.
 
 cp2k trs4 sums three traces over a delinearized ``(3 * n_block_rows, block_size, block_size)`` nest inside its

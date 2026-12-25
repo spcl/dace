@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shape/value fidelity matrix for slice and index idioms through the DaCe Python frontend.
 Guards against the length-1-slice squeeze bug: e.g. A[:, 1:2] used to drop to (N,) instead of
 numpy's (N, 1). Numpy is the bit-exact oracle.

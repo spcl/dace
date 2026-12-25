@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end numerical tests for multi-gather, direct-gather-store, and
 branchy (predicated RMW) kernels on the ``VectorizeCPUMultiDim`` tile path.
 

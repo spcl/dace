@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fix the two launch shapes canonicalization cannot pick between, and record the one not taken.
 
 Canonicalization emits one map per parallel loop and says nothing about how that map is spread over

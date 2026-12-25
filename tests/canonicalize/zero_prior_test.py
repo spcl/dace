@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Zeros stored just before a lifted contraction (``zero_prior``): the einsum overwrites (``beta=0``) and the store,
 once nothing else reads it and the einsum covers it, goes.
 

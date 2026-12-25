@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests of ``UniqueNames``: after it, no binding shadows another in one Python namespace."""
 
 import ast

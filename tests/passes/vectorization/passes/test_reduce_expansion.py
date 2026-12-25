@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """RV-1b-alpha: the ``"vectorized"`` Reduce implementation + dispatcher.
 
 The vectorization pipeline lifts recognised accumulators into a

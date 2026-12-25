@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Every path through a conditional, and out of a loop, leaves a container where the code after it expects it.
 
 * A conditional without ``else`` has a path that skips the arm, so the arm restores what it moved, and the copies it

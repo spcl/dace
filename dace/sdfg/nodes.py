@@ -1914,6 +1914,17 @@ class LibraryNode(CodeNode):
     #: keeps the core unaware of the libraries that set it.
     auto_select_implementation: bool = True
 
+    #: Whether the expansions store their result without combining it with what the output holds, so that a
+    #: write-conflict resolution on an output edge would be lost. ``ExpandTransformation.apply`` then lets the node
+    #: write a scratch container and folds that into the output.
+    expansions_overwrite_outputs: bool = False
+
+    #: The input connector of the value ``beta`` scales (``_c`` of ``C = alpha * A @ B + beta * C``), named as the output
+    #: that takes the sum. An edge there gives that value, whatever memory it comes from; without one it is the value
+    #: the output holds. ``ExpandTransformation.apply`` copies it into the output where it is elsewhere, so that an
+    #: expansion may update the output in place.
+    prior_operand: str | None = None
+
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         cls.host_or_device_connectors = cls.host_or_device_connectors | frozenset(cls.coefficient_properties)

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The tile alignment proof places a strided tile access on its 16-byte word inside a thread-block map."""
 
 import sympy

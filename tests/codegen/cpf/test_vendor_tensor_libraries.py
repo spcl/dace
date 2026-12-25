@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF lowers tensor operations to their libraries on the host, named on ``Rendering.libraries``: contractions to
 TBLIS, the small products finalize inlines to LIBXSMM. Transposes take DaCe's own kernel (``dace::ttranspose``), no
 library: a C++ unit carries the header's definition, a C unit its typed C spelling. A C unit calls LIBXSMM through a

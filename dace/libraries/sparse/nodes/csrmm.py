@@ -42,7 +42,7 @@ class ExpandCSRMMPure(ExpandTransformation):
     @staticmethod
     def expansion(node, state: SDFGState, sdfg: SDFG):
         node.validate(sdfg, state)
-        reject_overlapping_output(node, state, "_c", accumulator="_cin")
+        reject_overlapping_output(node, state, "_c", "_cin")
         in_place = "_cin" in node.in_connectors and same_memory(node, state, "_cin", "_c")
         if node.beta == 1.0 and in_place:
             # Simplify computation when accumulating directly onto _c in place
@@ -238,7 +238,7 @@ class ExpandCSRMMMKL(ExpandTransformation):
             raise NotImplementedError
 
         node.validate(sdfg, state)
-        reject_overlapping_output(node, state, "_c", accumulator="_cin")
+        reject_overlapping_output(node, state, "_c", "_cin")
         arows, acols, avals, b, c = (operand(node, state, sdfg, conn) for conn in CONNECTORS)
         require_contiguous(node, arows, acols, avals)
         layout = require_layout(node, b, c)
@@ -312,7 +312,7 @@ class ExpandCSRMMGPUSparse(ExpandTransformation):
     def expansion(cls, node, state, sdfg):
         d = cls.dialect
         node.validate(sdfg, state)
-        reject_overlapping_output(node, state, "_c", accumulator="_cin")
+        reject_overlapping_output(node, state, "_c", "_cin")
 
         arows, acols, avals, b, c = (operand(node, state, sdfg, conn) for conn in CONNECTORS)
         require_contiguous(node, arows, acols, avals)

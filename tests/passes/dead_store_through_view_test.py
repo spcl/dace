@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """EliminateDeadStores keeps a zero fill that a WCR accumulates onto through a View of the filled array."""
 
 import numpy as np

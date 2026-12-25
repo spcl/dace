@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Bounds :func:`dace.symbolic.ask` proves through ``Min``, ``Max`` and the rounding heads, which sympy's
 assumption engine does not bound: a cost model reading a peeled one-trip loop as "maybe big" pins every map
 in its body sequential."""

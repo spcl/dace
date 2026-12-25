@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for :func:`lower_reduction_wcr_in_body`.
 
 The transformation resolves the reduction WCR that ``nest_state_subgraph`` duplicates onto

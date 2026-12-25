@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for ``FuseLoops`` on loops over adjacent index ranges.
 
 Two directly-consecutive, identical-bodied, unit-stride loops over adjacent ranges (``[A, B)`` then ``[B, C)``) are the

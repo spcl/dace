@@ -391,7 +391,7 @@ class ChunkAntiDependence(ppl.Pass):
             if len(me.map.params) != 1 or len(me.map.range) != 1:
                 continue
             lo, hi, step = me.map.range[0]
-            shift_offset = self._read_ahead(state, me, snap_node.data, arr)
+            shift_offset = self.find_read_ahead(state, me, snap_node.data, arr)
             if shift_offset is None:
                 continue
             shift, read_ahead = shift_offset
@@ -404,7 +404,7 @@ class ChunkAntiDependence(ppl.Pass):
             return snap_node, arr, me, lo, hi, step, offset, read_ahead, shift, copy_state, copy_edge
         return None
 
-    def _isolate_crowded_map(self, state: SDFGState, sdfg: SDFG) -> tuple[SDFGState, tuple] | None:
+    def isolate_crowded_map(self, state: SDFGState, sdfg: SDFG) -> tuple[SDFGState, tuple] | None:
         """Split a matched map and its snapshot copy away from independent computation.
 
         The rewrite clones its input state, so fission is safe only when every upstream computation belongs to the
@@ -458,7 +458,7 @@ class ChunkAntiDependence(ppl.Pass):
             for node in state.scope_children()[None]
         )
 
-    def _read_ahead(self, state: SDFGState, me: nodes.MapEntry, snap: str, arr: str):
+    def find_read_ahead(self, state: SDFGState, me: nodes.MapEntry, snap: str, arr: str):
         """``(shift, D)``: every live ``arr`` point access is ``[i + shift]``, every snapshot read ``[i + shift + D]``.
 
         ``D`` is a constant ``>= 1`` or an iterator-free expression nonnegative under the canonical symbol
@@ -551,7 +551,7 @@ class ChunkAntiDependence(ppl.Pass):
         return offset if any(str(s) in defined for s in as_basic(bound).free_symbols) else bound
 
     @staticmethod
-    def _nested_to_array(state: SDFGState, snap: str, arr: str) -> None:
+    def nested_to_array(state: SDFGState, snap: str, arr: str) -> None:
         for nested in state.nodes():
             if isinstance(nested, nodes.NestedSDFG) and snap in nested.in_connectors:
                 desc = copy.deepcopy(state.sdfg.arrays[arr])
@@ -760,7 +760,7 @@ class ChunkAntiDependence(ppl.Pass):
             external_edges=True,
         )
 
-    def _rewrite_read_behind(self, state: SDFGState, sdfg: SDFG, match: tuple) -> None:
+    def rewrite_read_behind(self, state: SDFGState, sdfg: SDFG, match: tuple) -> None:
         snap_node, arr, me, lo, hi, step, offset, read_ahead, shift, copy_state, copy_edge = match
         snap = snap_node.data
         parent = state.parent_graph
@@ -814,7 +814,7 @@ class ChunkAntiDependence(ppl.Pass):
         for e in state.edges():
             if e.data is not None and e.data.data == snap:
                 e.data.data = arr
-        self._nested_to_array(state, snap, arr)
+        self.nested_to_array(state, snap, arr)
         self.sequentialize(state, sdfg, me, arr, offset, buf, reverse=True)
 
         head_entry.map.range = subsets.Range([(lo, hi, step)])
@@ -841,7 +841,7 @@ class ChunkAntiDependence(ppl.Pass):
     def _rewrite(self, state: SDFGState, sdfg: SDFG, match: tuple) -> None:
         snap_node, arr, me, lo, hi, step, offset, read_ahead, shift, copy_state, copy_edge = match
         if not symbolic.provably_nonnegative(read_ahead, contract_facts.contract_facts(read_ahead)):
-            self._rewrite_read_behind(state, sdfg, match)
+            self.rewrite_read_behind(state, sdfg, match)
             return
         snap = snap_node.data
         parent = state.parent_graph
@@ -941,7 +941,7 @@ class ChunkAntiDependence(ppl.Pass):
         for e in state.edges():
             if e.data is not None and e.data.data == snap:
                 e.data.data = arr
-        self._nested_to_array(state, snap, arr)
+        self.nested_to_array(state, snap, arr)
         self.sequentialize(state, sdfg, me, arr, shift + read_ahead, buf)
 
         # Seam iterations: the last index of every chunk, whose read-ahead crosses into the
@@ -1039,7 +1039,7 @@ class ChunkAntiDependence(ppl.Pass):
                         state = versioned
                         match = self._match(state, sd)
                 if match is None:
-                    crowded = self._isolate_crowded_map(state, sd)
+                    crowded = self.isolate_crowded_map(state, sd)
                     if crowded is not None:
                         state, match = crowded
                 if match is None:
