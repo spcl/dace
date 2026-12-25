@@ -1392,7 +1392,100 @@ def test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type():
     assert np.array_equal(A, np.array([1.0] + [7.0] * 9))
 
 
+@dace.program
+def scale_growing_range(A: dace.float64[40]):
+    for i in range(1, 10):
+        A[0:i] = A[0:i] * 2
+
+
+@dace.program
+def scale_sliding_window(A: dace.float64[40]):
+    for i in range(10):
+        A[i : i + 5] = A[i : i + 5] * 2
+
+
+@dace.program
+def write_sliding_window(A: dace.float64[40]):
+    for i in range(10):
+        A[i : i + 5] = i
+
+
+@dace.program
+def write_tail(A: dace.float64[40]):
+    for i in range(10):
+        A[i:40] = i
+
+
+@dace.program
+def write_diagonals(A: dace.float64[40]):
+    for i in range(10):
+        A[i] = i
+        for j in range(1, 10):
+            A[i + j] = i
+
+
+@dace.program
+def write_tiles(A: dace.float64[40]):
+    for i in range(0, 40, 4):
+        A[i : i + 4] = i
+
+
+@dace.program
+def write_clamped_tiles(A: dace.float64[40]):
+    for i in range(0, 38, 4):
+        A[i : min(i + 4, 38)] = i
+
+
+@pytest.mark.parametrize(
+    "program,applications",
+    [
+        (scale_growing_range, 0),
+        (scale_sliding_window, 0),
+        (write_sliding_window, 0),
+        (write_tail, 0),
+        (write_diagonals, 0),
+        (write_tiles, 1),
+        (write_clamped_tiles, 1),
+    ],
+)
+def test_ranges_written_by_two_iterations_stay_a_loop(program, applications):
+    """Reproducer: a loop maps only if its iterations write disjoint ranges."""
+    sdfg = program.to_sdfg(simplify=True)
+    loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable == "i")
+    transformation = LoopToMap()
+    transformation.loop = loop
+    assert transformation.can_be_applied(loop.parent_graph, 0, sdfg) == bool(applications)
+    sdfg.apply_transformations(LoopToMap)
+
+    A = np.arange(40, dtype=np.float64)
+    expected = A.copy()
+    program.f(expected)
+    sdfg(A=A)
+    assert np.array_equal(A, expected)
+
+
+def test_descending_strided_loop_visits_the_same_elements():
+    @dace.program
+    def descending(A: dace.float64[11]):
+        for i in range(10, 0, -4):
+            A[i] = 1
+
+    sdfg = descending.to_sdfg(simplify=True)
+    assert sdfg.apply_transformations(LoopToMap) == 1
+    A = np.zeros(11)
+    sdfg(A=A)
+    assert list(np.flatnonzero(A)) == [2, 6, 10]
+
+
 if __name__ == "__main__":
+    test_ranges_written_by_two_iterations_stay_a_loop(scale_growing_range, 0)
+    test_ranges_written_by_two_iterations_stay_a_loop(scale_sliding_window, 0)
+    test_ranges_written_by_two_iterations_stay_a_loop(write_sliding_window, 0)
+    test_ranges_written_by_two_iterations_stay_a_loop(write_tail, 0)
+    test_ranges_written_by_two_iterations_stay_a_loop(write_diagonals, 0)
+    test_ranges_written_by_two_iterations_stay_a_loop(write_tiles, 1)
+    test_ranges_written_by_two_iterations_stay_a_loop(write_clamped_tiles, 1)
+    test_descending_strided_loop_visits_the_same_elements()
     test_transient_read_only_on_interstate_edges_of_two_loops()
     test_symbol_assigned_in_every_branch_before_its_read()
     parser = argparse.ArgumentParser()
