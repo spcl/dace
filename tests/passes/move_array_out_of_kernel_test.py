@@ -1979,6 +1979,51 @@ def test_a_copy_into_a_lifted_array_naming_only_its_source_gains_the_kernel_inde
     assert copy_edge.data.dst_subset.dims() == 2 and "i" in {str(s) for s in copy_edge.data.dst_subset.free_symbols}
 
 
+def kernel_copying_a_scratch_by_its_output(size: int, copied: int, wcr: str | None) -> dace.SDFG:
+    """``buf[:] = A[i]``, then the first ``copied`` elements of ``buf`` go to ``B[i, :]``, which alone the copy names."""
+    sdfg = dace.SDFG(f"kernel_copying_a_scratch_{size}_{copied}_{'set' if wcr is None else 'added'}")
+    sdfg.add_array("A", [ROWS], dace.float64, storage=GLOBAL)
+    sdfg.add_array("B", [ROWS, copied], dace.float64, storage=GLOBAL)
+    sdfg.add_transient("buf", [size], dace.float64, storage=REGISTER)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": f"0:{ROWS}"}, schedule=GPU_DEVICE)
+    fill_entry, fill_exit = state.add_map("fill", {"k": f"0:{size}"}, schedule=SEQUENTIAL)
+    fill, buf = state.add_tasklet("fill", {"x"}, {"y"}, "y = x + k"), state.add_access("buf")
+    read = dace.Memlet("A[i]")
+    state.add_memlet_path(state.add_read("A"), entry, fill_entry, fill, dst_conn="x", memlet=read)
+    state.add_memlet_path(fill, fill_exit, buf, src_conn="y", memlet=dace.Memlet("buf[k]"))
+    copy = dace.Memlet(f"B[i, 0:{copied}]", wcr=wcr)
+    state.add_memlet_path(buf, exit_node, state.add_write("B"), memlet=copy)
+    return sdfg
+
+
+COPIES_BY_OUTPUT = pytest.mark.parametrize("wcr", [None, "lambda a, b: a + b"], ids=["set", "added"])
+COPIED_SIZES = pytest.mark.parametrize("copied", [2 * LIMIT, LIMIT], ids=["whole", "start"])
+
+
+@COPIES_BY_OUTPUT
+@COPIED_SIZES
+def test_a_copy_out_of_a_lifted_array_naming_only_its_output_gains_the_kernel_index(copied, wcr):
+    sdfg = kernel_copying_a_scratch_by_its_output(2 * LIMIT, copied, wcr)
+    state = sdfg.start_block
+    copy_edge = next(e for e in state.edges() if isinstance(e.src, dace.nodes.AccessNode) and e.data.data == "B")
+    assert lift(sdfg) == 1
+    assert str(copy_edge.data.src_subset) == f"i, 0:{copied}"
+    sdfg.validate()
+
+
+@pytest.mark.gpu
+@COPIES_BY_OUTPUT
+def test_a_copy_out_of_a_lifted_array_naming_only_its_output_reads_its_own_slice(wcr):
+    cupy = pytest.importorskip("cupy")
+    sdfg = kernel_copying_a_scratch_by_its_output(2 * LIMIT, 2 * LIMIT, wcr)
+    a, before = np.random.default_rng(0).random(ROWS), np.ones((ROWS, 2 * LIMIT))
+    result = cupy.asarray(before)
+    sdfg(A=cupy.asarray(a), B=result)
+    expected = a[:, None] + np.arange(2 * LIMIT) + (0 if wcr is None else before)
+    np.testing.assert_allclose(cupy.asnumpy(result), expected, rtol=1e-12)
+
+
 def test_slope_sign_of_a_max_min_and_sum_takes_the_sign_their_terms_share() -> None:
     facts = symbolic.Facts([], frozenset(), frozenset(), frozenset(), frozenset())
     assert slope_sign(sympy.Max(0, N + 1), N, facts) == 1
@@ -2120,6 +2165,9 @@ if __name__ == "__main__":
     test_two_kernels_reading_one_count_name_fold_their_own_bound()
     test_an_extent_the_kernel_itself_stores_is_not_folded_before_the_launch()
     test_a_copy_into_a_lifted_array_naming_only_its_source_gains_the_kernel_index()
+    for copied in (2 * LIMIT, LIMIT):
+        for resolution in (None, "lambda a, b: a + b"):
+            test_a_copy_out_of_a_lifted_array_naming_only_its_output_gains_the_kernel_index(copied, resolution)
     test_slope_sign_of_a_max_min_and_sum_takes_the_sign_their_terms_share()
     test_an_extent_is_folded_after_the_copy_that_brings_its_counts_to_the_device()
     for size in (LIMIT, LIMIT + 4):

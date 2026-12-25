@@ -294,6 +294,21 @@ def start_of(subset: subsets.Range, other: dt.Data) -> subsets.Range | None:
     return window if len(window) == len(other.shape) else None
 
 
+def unnamed_window(memlet: Memlet, desc: dt.Array) -> subsets.Range:
+    """The elements of ``desc`` that a copy reads or writes when its ``memlet`` names only the other side: the whole
+    array if the copy has its size, else the start of it.
+
+    :raises NotImplementedError: The copy has another rank than ``desc``, and not its size.
+    """
+    whole = subsets.Range.from_array(desc)
+    if memlet.subset.num_elements() == whole.num_elements():
+        return whole
+    window = start_of(memlet.subset, desc)
+    if window is None:
+        raise NotImplementedError(f"The copy {memlet} does not say which elements of an array {desc.shape} it moves")
+    return window
+
+
 def prefix_memlet(state: SDFGState, edge: MultiConnectorEdge, name: str, prefix: Prefix) -> None:
     memlet = edge.data
     # The axes a reduction folds count the dimensions of what it reads, which now start with the kernel's
@@ -307,14 +322,15 @@ def prefix_memlet(state: SDFGState, edge: MultiConnectorEdge, name: str, prefix:
             and isinstance(edge.src, nodes.AccessNode)
             and isinstance(edge.dst, nodes.AccessNode)
         ):
-            memlet.other_subset = start_of(memlet.subset, state.sdfg.arrays[edge.dst.data])
+            other = edge.src if edge.dst.data == name else edge.dst
+            memlet.other_subset = start_of(memlet.subset, state.sdfg.arrays[other.data])
         memlet.subset = subsets.Range(prefix + memlet.subset.ndrange())
     elif isinstance(edge.dst, nodes.AccessNode) and edge.dst.data == name:
-        # A copy naming its source and no destination writes the start of the array
-        written = memlet.dst_subset or subsets.Range([(0, size - 1, 1) for size in memlet.subset.size()])
+        written = memlet.dst_subset or unnamed_window(memlet, state.sdfg.arrays[name])
         memlet.dst_subset = subsets.Range(prefix + written.ndrange())
-    elif isinstance(edge.src, nodes.AccessNode) and edge.src.data == name and memlet.src_subset is not None:
-        memlet.src_subset = subsets.Range(prefix + memlet.src_subset.ndrange())
+    elif isinstance(edge.src, nodes.AccessNode) and edge.src.data == name:
+        read = memlet.src_subset or unnamed_window(memlet, state.sdfg.arrays[name])
+        memlet.src_subset = subsets.Range(prefix + read.ndrange())
 
 
 def innermost_edges(state: SDFGState, name: str) -> list[MultiConnectorEdge]:
