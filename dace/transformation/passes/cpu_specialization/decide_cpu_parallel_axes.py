@@ -93,7 +93,7 @@ from dace.transformation.passes.canonicalize.libnode_parallelism import (
     libnode_reads_data_segment,
     serial_on_loop_reentry,
 )
-from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
+from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, give_team, topology
 from dace.transformation.passes.cpu_specialization.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.loop_specialization import version_block
 from dace.transformation.passes.minimize_access_strides import access_begins, as_basic, strided_accesses
@@ -138,14 +138,19 @@ def pinned_inner_trips(entry: nodes.MapEntry, children: dict[Any, list[nodes.Nod
     return sum(trips) if trips else 1
 
 
-def set_parallel_work_guard(state: SDFGState, entry: nodes.MapEntry, count: Any) -> None:
-    """Let a symbolic map use a team only when its runtime work reaches :data:`PARALLEL_MIN_WORK_PER_REGION`."""
+def set_parallel_work_guard(state: SDFGState, entry: nodes.MapEntry, count: Any, facts: symbolic.Facts) -> bool:
+    """Let a symbolic map use a team only when its runtime work reaches :data:`PARALLEL_MIN_WORK_PER_REGION`.
+
+    :returns: Whether it ever may (:func:`~dace.transformation.passes.cpu_specialization.machine.give_team`)."""
     min_work = libnode_parallelism.PARALLEL_MIN_WORK_PER_REGION
     can_guard = (
         symbolic.issymbolic(count)
         and {str(free) for free in sympy.sympify(count).free_symbols} <= state.sdfg.symbols.keys()
     )
-    entry.map.omp_parallel_if = f"({count}) >= {min_work}" if can_guard else None
+    if can_guard:
+        return give_team(entry.map, count, min_work, facts)
+    entry.map.omp_parallel_if = None
+    return True
 
 
 def note_sequential(state: SDFGState, entry: nodes.MapEntry, reason: str) -> None:
@@ -1242,10 +1247,13 @@ class DecideCpuParallelAxes(ppl.Pass):
                 return False, True, node
         facts = SymbolResolver().facts_at(state, node)
         reason = sequential_reason(state, node, count, facts)
+        # Loops the count cannot see pay for the fork at any trip count: no runtime work threshold
+        if reason is None and not set_parallel_work_guard(
+            state, node, None if nested_loop_work(state, node, facts) else count, facts
+        ):
+            reason = SMALL_REASON.format(count=count)
         if reason is None:
             node.map.schedule = dtypes.ScheduleType.CPU_Multicore
-            # Loops the count cannot see pay for the fork at any trip count: no runtime work threshold
-            set_parallel_work_guard(state, node, None if nested_loop_work(state, node, facts) else count)
             mark_owned_folds_nonatomic(state, node)
             # A scatter distinct along every axis (one block of QE's blocked G loop each) needs no atomic either
             if not reshaped:

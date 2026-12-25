@@ -819,7 +819,9 @@ def share_out_no_small_axis(expansion: SDFG) -> None:
         count = entry.map.range.num_elements() * pinned_inner_trips(entry, children[state])
         facts = resolver.facts_at(state, entry)
         # Loops the count cannot see pay for the fork at any trip count: a state scan's 32 blocks hold all iterations
-        set_parallel_work_guard(state, entry, None if nested_loop_work(state, entry, facts) else count)
+        if not set_parallel_work_guard(state, entry, None if nested_loop_work(state, entry, facts) else count, facts):
+            entry.map.schedule = ScheduleType.Sequential
+            continue
         share_out_past_leading_small_axes(state, entry, resolver)
 
 

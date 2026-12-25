@@ -219,7 +219,9 @@ def lower_consume(sdfg: SDFG, state: SDFGState, entry: nodes.ConsumeEntry) -> no
         # One PE per thread, like a thread per PE, so every PE polls the queue at once
         pe_map.omp_schedule = dtypes.OMPScheduleType.Static
         pe_map.omp_chunk_size = 1
-        if consume.num_pes.is_Integer:
+        if consume.num_pes == 1:
+            pe_map.schedule = dtypes.ScheduleType.Sequential
+        elif consume.num_pes.is_Integer:
             pe_map.omp_num_threads = int(consume.num_pes)
     map_entry = nodes.MapEntry(pe_map)
     map_exit = nodes.MapExit(pe_map)
