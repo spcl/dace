@@ -906,23 +906,96 @@ def nested_write_target(
 
 
 def lanes_sharing(state, node, written):
-    """The thread-block map around ``node``, nested SDFGs included, whose lanes all write the elements ``written``
-    (none of its parameters selects them), or ``None``. ``written`` is ``None`` where the memlet does not say which
-    elements it writes: no lane is then known to have its own."""
-    used = set() if written is None else {str(symbol) for symbol in written.free_symbols}
+    """The thread-block map around ``node``, nested SDFGs included, two of whose lanes may write one element of
+    ``written``, the subset that ``node`` writes, or ``None``.
+
+    :param written: ``None`` where the memlet does not say which elements it writes: no lane has its own then.
+    """
+    inner: list[tuple] = []  # (parameter, begin, end, step) of the maps between the write and the lanes, inside out
     while node is not None:
         scope = state.entry_node(node)
         while scope is not None:
-            if (
-                isinstance(scope, nodes.MapEntry)
-                and scope.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
-                and not used & set(scope.map.params)
-            ):
-                return scope
+            if isinstance(scope, nodes.MapEntry):
+                if scope.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+                    if scope.map.range.num_elements() != 1 and not lane_owned(written, scope.map, inner):
+                        return scope
+                else:
+                    inner.extend((param, *rng) for param, rng in zip(scope.map.params, scope.map.range))
             scope = state.entry_node(scope)
         sdfg = state.parent
         node, state = sdfg.parent_nsdfg_node, sdfg.parent
+        if node is not None:
+            # The names of the outer SDFG, where its lanes are
+            written = renamed_subset(written, node.symbol_mapping)
+            inner = [(param, *renamed_subset(subsets.Range([rng]), node.symbol_mapping)[0]) for param, *rng in inner]
     return None
+
+
+def renamed_subset(subset, mapping):
+    """``subset`` with the symbols of ``mapping`` replaced, ``None`` staying ``None``."""
+    if subset is None:
+        return None
+    memlet = mmlt.Memlet(data="renamed", subset=copy.deepcopy(subset))
+    memlet.replace(mapping)
+    return memlet.subset
+
+
+def lane_owned(written, lanes, inner: list[tuple]) -> bool:
+    """Whether each lane of the map ``lanes`` writes elements of its own of ``written``.
+
+    A parameter of an ``inner`` map counts for a parameter of the lanes where its values are the lane's own: they start
+    at the lane (plus what no lane changes) and either end before the next lane starts, as in a tiled map, or step by a
+    multiple of the number of lanes. A dimension that names any other inner parameter separates no lanes.
+    """
+    from dace.transformation.passes.analysis.owner_axes import owned_by_iteration  # imports this module
+
+    if written is None:
+        return False
+    lane_steps = {param: step for param, (_, _, step) in zip(lanes.params, lanes.range.ndrange())}
+    inner_params = {param for param, *_ in inner}
+    # Parameter -> (the first value, how far the others reach above it, the lane parameter or ``None`` for a stride)
+    homes: dict[str, tuple] = {}
+    for param, begin, end, step in reversed(inner):  # outermost first
+        begin, end = (symbolic.pystr_to_symbolic(symbolic.as_expr(bound)) for bound in (begin, end))
+        outer = [s for s in begin.free_symbols if str(s) in lane_steps or str(s) in inner_params]
+        if len(outer) != 1:
+            continue
+        name = str(outer[0])
+        offset = symbolic.simplify(begin - outer[0])
+        if any(str(s) in lane_steps or str(s) in inner_params for s in offset.free_symbols):
+            continue
+        if name in lane_steps:
+            first, below, lane = begin, 0, name
+        elif name in homes and homes[name][2] is not None:
+            first, below, lane = homes[name][0] + offset, homes[name][1], homes[name][2]
+        else:
+            continue
+        ends = end.args if isinstance(end, sp.Min) else (end,)
+        widths = [width for width in (symbolic.simplify(bound - begin) for bound in ends) if width.is_Integer]
+        if widths and (below + min(widths) < lane_steps[lane]) == True:
+            homes[param] = (first, below + min(widths), lane)
+        elif name in lane_steps and symbolic.equal(sp.Mod(step, lanes.range.num_elements()), 0) is True:
+            homes[param] = (first, 0, None)
+
+    dimensions = []
+    for begin, end, step in written.ndrange():
+        begin, end = (symbolic.pystr_to_symbolic(symbolic.as_expr(bound)) for bound in (begin, end))
+        named = [s for s in begin.free_symbols | end.free_symbols if str(s) in inner_params]
+        if named:
+            # One value of one parameter, moved by what no lane changes
+            rest = symbolic.simplify(begin - named[0])
+            if (
+                len(named) > 1
+                or str(named[0]) not in homes
+                or symbolic.equal(begin, end) is not True
+                or any(str(s) in lane_steps or str(s) in inner_params for s in rest.free_symbols)
+            ):
+                begin = end = sp.Integer(0)  # Every lane may write here
+            else:
+                begin = end = homes[str(named[0])][0] + rest
+        dimensions.append((begin, end, step))
+    ranges = dict(zip(lanes.params, lanes.range.ndrange()))
+    return owned_by_iteration(subsets.Range(dimensions), lanes.params, ranges, allow_slice=True)
 
 
 def is_write_conflicted(dfg, edge, datanode=None, sdfg_schedule=None):
@@ -1039,7 +1112,11 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
         else:
             # Memlet path ends here, transient. A device container is still one for all lanes of a thread block
             if sdfg.arrays[dst.data].storage in (dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared):
-                lanes = lanes_sharing(dfg, dst, path[-1].data.get_dst_subset(path[-1], dfg))
+                # What one iteration writes, in this graph's indices
+                written = nested_target if isinstance(path[0].src, nodes.NestedSDFG) else None
+                if written is None:
+                    written = path[0].data.get_dst_subset(path[0], dfg)
+                lanes = lanes_sharing(dfg, path[0].src, written)
                 if lanes is not None:
                     return lanes
             edge = None
