@@ -685,6 +685,18 @@ def fence_after(source: nodes.MapExit | nodes.Tasklet, state: SDFGState, shared:
         state.add_order(node, fence)
 
 
+def lane_combines(state: SDFGState, exit_node: nodes.MapExit) -> list[nodes.Tasklet]:
+    """The tasklets behind the lane-strided map of ``exit_node`` that add each lane's partial to an element the lanes
+    share: the writes of the map itself, one step later."""
+    partials = [edge.dst for edge in state.out_edges(exit_node) if isinstance(edge.dst, nodes.AccessNode)]
+    readers = OrderedSet(edge.dst for partial in partials for edge in state.out_edges(partial))
+    return [
+        node
+        for node in readers
+        if isinstance(node, nodes.Tasklet) and any(edge.data.wcr is not None for edge in state.out_edges(node))
+    ]
+
+
 def run_after_barrier(node: nodes.Tasklet, state: SDFGState) -> None:
     """Hold every lane at a barrier before ``node`` reads what the other lanes wrote."""
     fence = barrier(state)
@@ -878,12 +890,14 @@ class BlockTileKernels(ppl.Pass):
             for node, owner in sdfg.all_nodes_recursive()
             if isinstance(node, nodes.MapExit) and owner.entry_node(node) in shared
         ]
-        for node, owner in exits:
-            fence_after(node, owner, shared[owner.entry_node(node)])
-        # What the lanes still write into shared memory: a reduction folded into a partial of each lane is gone
+        updates = [(node, owner, owner.entry_node(node)) for node, owner in exits]
+        updates += [(node, owner, owner.entry_node(end)) for end, owner in exits for node in lane_combines(owner, end)]
+        for node, owner, entry in updates:
+            fence_after(node, owner, shared[entry])
+        # What the lanes still write into shared memory: a reduction the block folds is gone
         lanes_write = {
             (owner.sdfg, edge.data.data)
-            for node, owner in exits
+            for node, owner, _ in updates
             for edge in owner.out_edges(node)
             if not edge.data.is_empty()
         }

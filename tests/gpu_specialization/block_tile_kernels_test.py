@@ -1028,6 +1028,11 @@ def test_every_lane_is_past_a_zero_fill_before_one_adds_to_it():
             if isinstance(node, dace.nodes.Tasklet) and node.label == "lane_barrier"
         }
         assert all(barriers & nx.ancestors(state.nx, lanes) for lanes in lane_maps)
+        # What runs after the lanes added their sums finds all of them
+        adds = [node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet) and node.label == "lane_combine"]
+        assert adds
+        for add in adds:
+            assert any(getattr(n, "label", None) == "lane_barrier" for n in nx.descendants(state.nx, add))
 
 
 def test_the_sums_after_a_zero_fill_match_numpy():
