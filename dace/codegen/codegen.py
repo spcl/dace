@@ -51,6 +51,7 @@ from dace.transformation.passes.multiple_buffering import LowerMultipleBuffering
 from dace.transformation.passes.promote_constant_transients import PromoteConstantTransients
 from dace.transformation.passes.region_boundary_states import RegionBoundaryStates
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
+from dace.transformation.passes.rename_reserved_names import RenameReservedNames
 from dace.transformation.passes.returns_to_output_buffers import ReturnsToOutputBuffers
 from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
@@ -389,6 +390,8 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     # A store without contents (``np.empty`` in a loop body) informs passes only: no target gets code for it
     DropUndefinedStores().apply_pass(sdfg, {})
+    if Config.get("compiler", "backend") != "python":
+        RenameReservedNames().apply_pass(sdfg, {})
     # Convert mismatched nested SDFG arguments before the copies they introduce are inferred and expanded.
     CastNestedSDFGArguments().apply_pass(sdfg, {})
 
