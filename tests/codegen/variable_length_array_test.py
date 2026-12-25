@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Stack or heap placement of register arrays, chosen by ``StorageType.Register(force=...)``."""
 
 import contextlib
@@ -124,9 +125,23 @@ def test_a_size_given_by_an_sdfg_constant_follows_the_size_limit(value, stack):
 def test_a_symbolic_stack_array_is_a_variable_length_array():
     sdfg = register_scratch_sdfg("vla_stack", N, FORCED)
     code = sdfg.generate_code()[0].clean_code
-    assert "double tmp[Max(1, N)];" in code, code
+    assert "const size_t tmp__size = (size_t)(Max(1, N));" in code, code
     assert not HEAP_ALLOC.search(code), code
     run_scratch(sdfg, 32, N=32)
+
+
+# Reproducer: max_pooling_3d put two volumes of its padded input on each thread's stack and crashed
+@pytest.mark.parametrize("implementation", ["legacy", "experimental_readable"])
+def test_a_forced_array_above_the_limit_is_on_the_heap_at_run_time(implementation):
+    sdfg = register_scratch_sdfg(f"vla_too_large_{implementation}", N, FORCED)
+    with (
+        dace.config.set_temporary("compiler", "cpu", "implementation", value=implementation),
+        dace.config.set_temporary("compiler", "max_forced_stack_array_size", value=64),
+    ):
+        code = sdfg.generate_code()[0].clean_code
+        assert "tmp__large(tmp__size <= 8 ? nullptr : new double[tmp__size]);" in code, code
+        for size in (8, 4096):  # on the stack, then above the limit
+            run_scratch(sdfg, size, N=size)
 
 
 def test_a_zero_extent_stack_array_has_a_positive_bound():
@@ -262,7 +277,7 @@ def test_a_split_declaration_stays_off_the_heap(in_loop):
     sdfg = split_declaration_sdfg(f"vla_split_declaration_{in_loop}", in_loop, FORCED)
     code = sdfg.generate_code()[0].clean_code
     run_scratch(sdfg, 8, N=8)
-    assert ("double tmp[Max(1, K)];" in code) == in_loop, code
+    assert ("const size_t tmp__size = (size_t)(Max(1, K));" in code) == in_loop, code
     assert_no_heap(code)
 
 
@@ -274,7 +289,7 @@ def test_cpu_finalization_puts_a_loop_transient_on_the_stack():
     assert sdfg.arrays["tmp"].storage == FORCED and sdfg.arrays["tmp"].storage.force
     code = sdfg.generate_code()[0].clean_code
     run_scratch(sdfg, 8, N=8)
-    assert "double tmp[Max(1, K)];" in code, code
+    assert "const size_t tmp__size = (size_t)(Max(1, K));" in code, code
     assert_no_heap(code)
 
 
