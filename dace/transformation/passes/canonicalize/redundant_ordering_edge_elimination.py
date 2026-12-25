@@ -8,6 +8,7 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import SDFG
+from dace import data as dt
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
@@ -247,4 +248,49 @@ class RedundantOrderingEdgeElimination(ppl.Pass):
         for nested in sdfg.all_sdfgs_recursive():
             for state in nested.states():
                 count += dissolve_hubs(state) + drop_unguarded_nest_edges(state) + reduce_state(state)
+        return count or None
+
+
+def holds_only_maps_over_arrays(state: SDFGState) -> bool:
+    """Whether the top level of ``state`` is Maps and access nodes, none of them a transient scalar."""
+    scope = state.scope_dict()
+    for node in state.nodes():
+        if scope[node] is not None:
+            continue
+        if isinstance(node, nodes.AccessNode):
+            desc = state.sdfg.arrays[node.data]
+            if desc.transient and isinstance(desc, dt.Scalar):
+                return False
+        elif not isinstance(node, (nodes.MapEntry, nodes.MapExit)):
+            return False
+    return True
+
+
+@transformation.explicit_cf_compatible
+class OrderAccessesAlone(ppl.Pass):
+    """Move the edges that order whole states onto the accesses that may meet, so that they block no map fusion.
+
+    Only in a state of Maps over arrays: the passes that read a carried scalar or peel a statement expect the order of
+    the states around a Tasklet, a nest or a transient scalar.
+    """
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Memlets
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return bool(modified & (ppl.Modifies.Memlets | ppl.Modifies.Nodes | ppl.Modifies.States))
+
+    def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
+        return []
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """Move the edges in every state of Maps of ``sdfg`` and of its nested SDFGs."""
+        count = sum(
+            drop_unguarding_edges(state)
+            for nested in sdfg.all_sdfgs_recursive()
+            for state in nested.states()
+            if holds_only_maps_over_arrays(state)
+        )
         return count or None

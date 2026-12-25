@@ -8,8 +8,10 @@ import dace
 from dace import graphlib as nx
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
+from dace.transformation.interstate import StateFusionExtended
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import (
+    OrderAccessesAlone,
     RedundantOrderingEdgeElimination,
     drop_unguarding_edges,
 )
@@ -411,6 +413,50 @@ def test_a_read_stays_before_a_copy_into_a_node_that_another_writer_shares():
     sdfg.validate()
 
 
+def test_a_fused_state_of_maps_orders_the_write_that_may_meet_alone():
+    """Both Maps of the second state read ``X``, and one of them rewrites ``B``. Only that one waits for the first write
+    of ``B``: ordering the shared source would keep the other from fusing with the first state's Map."""
+    sdfg = dace.SDFG("order_the_conflicting_writer")
+    for name in ("X", "B", "C"):
+        sdfg.add_array(name, (8,), dace.float64)
+    first = sdfg.add_state("first", is_start_block=True)
+    first.add_mapped_tasklet(
+        "double",
+        {"i": "0:8"},
+        {"a": dace.Memlet("X[i]")},
+        "b = a * 2.0",
+        {"b": dace.Memlet("B[i]")},
+        external_edges=True,
+    )
+    second = sdfg.add_state_after(first, "second")
+    source = second.add_read("X")
+    for target, code in (("B", "o = a + 1.0"), ("C", "o = a * 3.0")):
+        second.add_mapped_tasklet(
+            f"write_{target}",
+            {"j": "0:8"},
+            {"a": dace.Memlet("X[j]")},
+            code,
+            {"o": dace.Memlet(f"{target}[j]")},
+            input_nodes={"X": source},
+            external_edges=True,
+        )
+    assert sdfg.apply_transformations_repeated(StateFusionExtended) == 1
+    state = sdfg.start_block
+
+    assert OrderAccessesAlone().apply_pass(sdfg, {})
+
+    first_write = next(n for n in state.data_nodes() if n.data == "B" and state.out_degree(n) > 0)
+    entries = {n.map.label: n for n in state.nodes() if isinstance(n, nodes.MapEntry)}
+    assert nx.has_path(state.nx, first_write, entries["write_B_map"])
+    assert not nx.has_path(state.nx, first_write, entries["write_C_map"])
+
+    x = np.arange(8.0)
+    b, c = np.zeros(8), np.zeros(8)
+    sdfg(X=x, B=b, C=c)
+    np.testing.assert_array_equal(b, x + 1.0)
+    np.testing.assert_array_equal(c, x * 3.0)
+
+
 if __name__ == "__main__":
     test_redundant_ordering_edge_is_removed()
     test_only_path_ordering_edge_is_kept()
@@ -429,3 +475,4 @@ if __name__ == "__main__":
     test_nested_sdfg_ordering_edges_that_guard_nothing_are_removed()
     test_a_moved_ordering_edge_skips_a_library_node_already_ordered()
     test_an_ordering_edge_before_an_access_node_that_accumulates_out_of_the_map_is_kept()
+    test_a_fused_state_of_maps_orders_the_write_that_may_meet_alone()
