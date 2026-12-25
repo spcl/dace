@@ -560,7 +560,8 @@ class Range(Subset):
         if isinstance(d, tuple):
             dres = _simplified_str(d[0])
             if d[1] is not None:
-                if d[1] - d[0] != 0:
+                # One element with a step names its end too: ``0:2`` would read back as two elements
+                if d[1] - d[0] != 0 or d[2] != 1:
                     off = 1
                     if d[2] is not None and (d[2] < 0) == True:
                         off = -1
