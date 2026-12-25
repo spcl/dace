@@ -762,8 +762,8 @@ def assigned_symbols(region: AbstractControlFlowRegion) -> OrderedSet[str]:
 
 def carried_symbol(loop: LoopRegion) -> str | None:
     """A symbol ``loop`` assigns that an iteration may read before it assigned it, so its value comes from the iteration
-    before; ``None`` if there is none. A chain ``t = x > c; flag = t or n`` in one iteration carries nothing. Of a
-    symbol assigned only inside a block of the body, any use by another assignment in there counts."""
+    before; ``None`` if there is none. A chain ``t = x > c; flag = t or n`` in one iteration carries nothing. Every
+    use of a symbol assigned only inside a block of the body counts: that block may not assign it."""
 
     def names_of(rhs: str) -> set[str]:
         return {str(symbol) for symbol in symbolic.pystr_to_symbolic(rhs).free_symbols}
@@ -773,7 +773,7 @@ def carried_symbol(loop: LoopRegion) -> str | None:
     reads: list[tuple[ControlFlowBlock, str]] = []
     for block in loop.nodes():
         used = {str(s) for s in block.free_symbols} if isinstance(block, SDFGState) else set(control_reads(block))
-        reads += [(block, name) for name in sorted(used & setters.keys()) if setters[name]]
+        reads += [(block, name) for name in sorted(used & setters.keys())]
         if not isinstance(block, SDFGState):
             for edge in block.all_interstate_edges():
                 for rhs in edge.data.assignments.values():
