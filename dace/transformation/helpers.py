@@ -258,7 +258,12 @@ def nest_sdfg_subgraph(
             for e in start_edges:
                 outright_assigned -= e.data.free_symbols
 
-        return_state = new_state = graph.add_state("nested_sdfg_parent")
+        was_start = (
+            graph.in_degree(source_node) == 0 or graph._start_block is not None
+        ) and graph.start_block is source_node
+        return_state = new_state = graph.add_state(
+            "nested_sdfg_parent", is_start_block=was_start and len(return_blocks) == 0
+        )
 
         # Nested conditional return: after the new nested SDFG, return if the inner return fired.
         ret_cond = None
@@ -293,7 +298,7 @@ def nest_sdfg_subgraph(
                     write_set.add(did_return_inner)
 
         if ret_cond is not None:
-            pre_state = graph.add_state("before_nested_sdfg_parent")
+            pre_state = graph.add_state("before_nested_sdfg_parent", is_start_block=was_start)
             for e in graph.in_edges(source_node):
                 graph.add_edge(e.src, pre_state, e.data)
             did_ret_tasklet = pre_state.add_tasklet("__did_ret_init", {}, {"out"}, "out = 0")
@@ -1001,7 +1006,11 @@ def state_fission(
 
     # The new state must be first/top even when subgraph covers the whole state; relocate rather than reuse.
     second_state = state
-    first_state = state.parent_graph.add_state_before(state, label=label)
+    parent_graph = state.parent_graph
+    was_start = (
+        parent_graph.in_degree(state) == 0 or parent_graph._start_block is not None
+    ) and parent_graph.start_block is state
+    first_state = parent_graph.add_state_before(state, label=label, is_start_block=was_start)
 
     # Map original nodes to first-state nodes: pure shared, boundary copied; preserve node order for determinism.
     first_nodes_map: dict[nodes.Node, nodes.Node] = {

@@ -1407,7 +1407,17 @@ def splice_guard_before(
     trap_sym: str,
 ) -> None:
     """Route every edge into ``anchor`` through ``check -> [trap]``, binding the count to ``trap_sym``."""
-    was_start = parent.in_degree(anchor) == 0
+    # ``check_state`` is already in ``parent`` as a detached node; if ``anchor`` has a back-edge,
+    # ``check_state`` is temporarily the sole source node so ``parent.start_block`` would return it
+    # instead of the pinned start block ``build_guard_states`` preserved.
+    if (
+        parent.start_block is check_state
+        and parent._start_block is not None
+        and 0 <= parent._start_block < parent.number_of_nodes()
+    ):
+        was_start = parent.node(parent._start_block) is anchor
+    else:
+        was_start = parent.start_block is anchor
     for e in list(parent.in_edges(anchor)):
         parent.remove_edge(e)
         parent.add_edge(e.src, check_state, e.data)
