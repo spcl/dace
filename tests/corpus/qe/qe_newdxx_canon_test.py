@@ -73,7 +73,9 @@ source = out / "qe.f90"
 source.write_text(qe._SRC.read_text())
 driver = out / "driver.f90"
 driver.write_text(qe._SDFG_DRIVER)
-builder = build_sdfg(qe._SRC.read_text(), out / "sdfg", name="newdxx_g", entry=qe._ENTRY)
+builder = build_sdfg(
+    qe._SRC.read_text(), out / "sdfg", name="newdxx_g", entry=qe._ENTRY, character_values={"flag": "c"}
+)
 plan = FlattenPlan.from_dict(builder.module.get_flatten_plan())
 sdfg = builder.build()
 sdfg.name = "newdxx_g"
@@ -102,7 +104,10 @@ def newdxx_source() -> Path:
 def canonical_newdxx() -> dace.SDFG:
     import dace_fortran  # Optional: only the dace-fortran workflow installs it
 
-    sdfg = dace_fortran.build_sdfg(newdxx_source().read_text(), entry="us_exx::newdxx_g", name="newdxx_canon")
+    # The kernel tests its character argument, whose value the frontend has to know
+    sdfg = dace_fortran.build_sdfg(
+        newdxx_source().read_text(), entry="us_exx::newdxx_g", name="newdxx_canon", character_values={"flag": "c"}
+    )
     canonicalize(sdfg)
     return sdfg
 
