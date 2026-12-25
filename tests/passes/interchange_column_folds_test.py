@@ -12,6 +12,7 @@ import dace
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
+from dace.transformation.passes.analysis.loop_analysis import carried_symbol
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.interchange_column_folds import (
     InterchangeColumnFolds,
@@ -157,6 +158,31 @@ def test_a_guard_name_is_resolved_only_from_its_single_assignment_into_the_guard
         assert ast.dump(expression) == ast.dump(ast.parse(resolved, mode="eval").body)
 
 
+def chained_loop(second: dict[str, str], third: dict[str, str]) -> tuple[ConditionalBlock, LoopRegion]:
+    """A loop ``first -> second -> guard(flag) -> body`` with the given assignments on the edges into the last two."""
+    guard, loop = guarded_loop(third, {})
+    guard.branches[0] = (CodeBlock("flag"), guard.branches[0][1])
+    first = SDFGState("first")
+    loop.add_node(first, is_start_block=True)
+    loop.add_edge(first, next(b for b in loop.nodes() if b.label == "before"), dace.InterstateEdge(assignments=second))
+    return guard, loop
+
+
+def test_a_guard_is_resolved_through_the_flags_of_its_iteration():
+    """viterbi's NaN test: the flag names another flag of the same iteration, on edges of their own."""
+    guard, loop = chained_loop({"t": "x > c"}, {"flag": "c == c and (x != x or t)"})
+    assert carried_symbol(loop) is None
+    resolved = guard_expression(guard.branches[0][0], guard, loop)
+    assert ast.unparse(resolved) == "c == c and (x != x or x > c)"
+
+
+def test_a_flag_read_before_it_is_assigned_is_carried():
+    """``flag = t`` ahead of ``t = x > c`` holds the ``t`` of the row before."""
+    guard, loop = chained_loop({"flag": "t"}, {"t": "x > c"})
+    assert carried_symbol(loop) == "t"
+    assert guard_expression(guard.branches[0][0], guard, loop) is None
+
+
 if __name__ == "__main__":
     test_a_column_fold_moves_its_rows_outside_the_map()
     test_a_row_fold_keeps_its_rows_inside_the_map()
@@ -165,3 +191,5 @@ if __name__ == "__main__":
     test_a_guard_name_is_resolved_only_from_its_single_assignment_into_the_guard({"t": "x > c"}, {}, "x > c")
     test_a_guard_name_is_resolved_only_from_its_single_assignment_into_the_guard({"t": "x > c"}, {"t": "x < c"}, None)
     test_a_guard_name_is_resolved_only_from_its_single_assignment_into_the_guard({}, {"t": "x > c"}, None)
+    test_a_guard_is_resolved_through_the_flags_of_its_iteration()
+    test_a_flag_read_before_it_is_assigned_is_carried()

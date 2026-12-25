@@ -44,7 +44,7 @@ from dace.transformation.interstate import map_loop_interchange as mli
 from dace.transformation.interstate.loop_peeling import propagate_memlets_of_states
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import upward_exposed_reads
-from dace.transformation.passes.canonicalize.guard_values import guard_source
+from dace.transformation.passes.canonicalize.guard_values import edge_value, guard_source
 
 
 def loop_states(loop: LoopRegion) -> list[SDFGState]:
@@ -104,13 +104,6 @@ def carriers(body: SDFG, init: SDFGState, loop: LoopRegion) -> list[str] | None:
     return found
 
 
-def carries_symbol(loop: LoopRegion) -> bool:
-    assigned = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
-    return any(
-        mli.free_names(rhs) & assigned for edge in loop.all_interstate_edges() for rhs in edge.data.assignments.values()
-    )
-
-
 def split_body(body: SDFG) -> tuple[SDFGState, LoopRegion] | None:
     """``(init, loop)`` of a body that is one state followed by one loop, or ``None``."""
     blocks = body.nodes()
@@ -129,28 +122,22 @@ MAX_GUARDS = ("{x} > {c}", "({x} != {x}) or ({x} > {c})", "({c} == {c}) and (({x
 
 
 class UnresolvedGuard(Exception):
-    """A name of the guard condition has no single definition on the edge into the guard."""
+    """A symbol of the guard condition does not surely hold one known value at the guard."""
 
 
 def guard_expression(condition: Any, guard: ConditionalBlock, loop: LoopRegion) -> ast.AST | None:
-    """``condition`` with its guard scalars and the names assigned on the edges into ``guard`` resolved, or ``None``
-    when a name it reads is assigned more than once in ``loop`` or off those edges (the value at the guard is then not
-    that assignment)."""
-    assigned: dict[str, list[tuple[str, bool]]] = {}
-    into = loop.in_edges(guard)
-    for edge in loop.all_interstate_edges():
-        for lhs, rhs in edge.data.assignments.items():
-            assigned.setdefault(lhs, []).append((rhs, edge in into))
+    """``condition`` over the data of an iteration: each symbol ``loop`` assigns as its :func:`edge_value` at ``guard``,
+    each guard scalar as its :func:`guard_source`. ``None`` when a symbol has no such value."""
+    assigned = loop_analysis.assigned_symbols(loop) - {loop.loop_variable}
 
     def expand(node: ast.AST, seen: frozenset[str]) -> ast.AST:
-        if isinstance(node, ast.Name) and node.id in assigned and node.id not in seen:
-            if len(assigned[node.id]) != 1 or not assigned[node.id][0][1]:
-                raise UnresolvedGuard(node.id)
-            return expand(ast.parse(assigned[node.id][0][0], mode="eval").body, seen | {node.id})
         if isinstance(node, ast.Name) and node.id not in seen:
-            source = guard_source(loop.sdfg, node.id, guard)
+            symbolic_name = node.id in assigned
+            source = edge_value(loop, node.id, guard) if symbolic_name else guard_source(loop.sdfg, node.id, guard)
             if source is not None:
                 return expand(ast.parse(source, mode="eval").body, seen | {node.id})
+            if symbolic_name:
+                raise UnresolvedGuard(node.id)
         for field, value in ast.iter_fields(node):
             if isinstance(value, list):
                 setattr(node, field, [expand(v, seen) if isinstance(v, ast.AST) else v for v in value])
@@ -346,7 +333,7 @@ def match(state: SDFGState, entry: nodes.MapEntry) -> Match | None:
     bounds = {str(s) for code in statements for s in code.get_free_symbols()} - {loop.loop_variable}
     if any(n == param or n in nsdfg.sdfg.arrays or str(nsdfg.symbol_mapping.get(n)) != n for n in bounds):
         return None
-    if carries_symbol(loop) or not walks_columns(nsdfg.sdfg, loop, param):
+    if loop_analysis.carried_symbol(loop) is not None or not walks_columns(nsdfg.sdfg, loop, param):
         return None
     carried = carriers(nsdfg.sdfg, init, loop)
     if carried is None:
