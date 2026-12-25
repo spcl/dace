@@ -288,6 +288,13 @@ def product_at_least_one(expr: sympy.Expr, extents) -> bool:
     return all(symbolic.provably_le(sympy.S.One, factor, extents) for factor in factors)
 
 
+def unit_minimum(score: sympy.Expr) -> sympy.Expr:
+    """``1`` for a ``Min`` of strides that holds ``1``, else ``score``. A stride is an integer of at least one wherever
+    its array is not empty, but no proof shows that of every extent expression (``IfExpr``), so comparing the ``Min``
+    itself could call it strictly smaller than ``1``."""
+    return sympy.S.One if isinstance(score, sympy.Min) and sympy.S.One in score.args else score
+
+
 def stride_difference_sign(a, b) -> int:
     """``-1``/``0``/``1`` as ``a`` is less than / equal to / greater than ``b``.
 
@@ -301,8 +308,8 @@ def stride_difference_sign(a, b) -> int:
     :class:`UndecidableStride`, which leaves the nest untouched -- the behaviour this pass had for
     every symbolic shape before.
     """
-    left = as_expr(pystr_to_symbolic(a) if isinstance(a, str) else a)
-    right = as_expr(pystr_to_symbolic(b) if isinstance(b, str) else b)
+    left = unit_minimum(as_expr(pystr_to_symbolic(a) if isinstance(a, str) else a))
+    right = unit_minimum(as_expr(pystr_to_symbolic(b) if isinstance(b, str) else b))
     if left == right:
         return 0
     if left.is_number and right.is_number:

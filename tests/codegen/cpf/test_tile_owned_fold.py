@@ -1,4 +1,5 @@
 # Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A fold a column tile owns needs no atomic. ICON graupel's limiter sum ``rescaled = rescaled + sx2x[iqx, j]`` ran
 an ``omp atomic update`` per element inside the column tiles: the strip-mining did not mark the tile's folds, and the
 C lowering of an accumulating copy rebuilt the memlet without its non-atomic mark."""
@@ -42,7 +43,7 @@ def test_a_tile_marks_its_own_folds_and_only_those():
     # Reproducer: icon_aes_graupel CPF C, `#pragma omp atomic update` on arr175[j5] inside the column tiles
     for first_element, owned in ((False, True), (True, False)):
         sdfg, state, entry = column_fold(first_element)
-        mark_tile_owned_folds(Statement(state, entry, []), Target(entry, "j", None))
+        mark_tile_owned_folds(Statement(state, entry, []), Target(entry, "j", None), {"total"})
         inner = [e.data for e in state.in_edges(state.exit_node(entry)) if e.data.wcr]
         assert [m.wcr_nonatomic for m in inner] == [owned]
 

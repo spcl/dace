@@ -5,6 +5,7 @@
 import itertools
 
 import pytest
+import sympy
 
 import dace
 from dace import subsets, symbolic
@@ -163,3 +164,20 @@ if __name__ == "__main__":
     for mirrored_access in ("20-i", "20-2*i", "20-i:22-i", "20-2*i:22-2*i"):
         for mirrored_range in ("0:5", "0:7:2", "0:8:3"):
             test_negative_factors_are_covered(mirrored_access, mirrored_range)
+
+
+# Reproducer: the end of a block's coarsened tiles kept a floor over a span shorter than the step, and the clipped
+# end of its columns became the array's last index beside a symbolic begin, so StageThreadBlockData found no extent
+@pytest.mark.parametrize(
+    "tile, step, expected",
+    [(6, 6, "b:Min(96, b + 6)"), (1024, 2, "b:Min(95, b + 1023) + 1")],
+)
+def test_the_clipped_tiles_of_one_block_end_where_the_block_does(tile, step, expected):
+    b = symbolic.symbol("b")
+    facts = symbolic.Facts([symbolic.Relation(symbolic.RelationKind.LE, sympy.Integer(0), b)], frozenset({"b"}))
+    rng = subsets.Range([(b, sympy.Min(95, b + tile - 1), step)])
+    memlet = dace.Memlet(f"A[c:Min(96, c + {step})]")
+
+    out = propagate_subset([memlet], dace.data.Array(dace.float64, [96]), ["c"], rng, facts)
+
+    assert str(out.subset) == expected

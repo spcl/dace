@@ -572,10 +572,11 @@ def run_block_on_lane_zero(block) -> None:
 
 def single_lane_nodes(
     state: SDFGState, kernel: nodes.MapEntry, strided: list[tuple[SDFGState, nodes.MapEntry]]
-) -> tuple[list[nodes.Tasklet], list[nodes.Tasklet], list] | None:
+) -> tuple[list[nodes.Tasklet], list[nodes.Tasklet], list[nodes.Tasklet], list] | None:
     """The tasklets that must run on lane 0 alone for the kernel body to run once per lane, with ``strided``
     split across the lanes, the other tasklets that read what the strided maps wrote, which must wait at a
-    barrier for every lane's share, and the control-flow blocks that run whole on lane 0
+    barrier for every lane's share, the tasklets that store into what the strided maps write, which every lane must
+    have left behind a barrier, and the control-flow blocks that run whole on lane 0
     (:func:`lane_zero_blocks`); ``None`` if no such split is sound."""
     private = lane_private_containers(state, kernel)
     if not strided or not all(strided_map_is_safe(s, entry, private) for s, entry in strided):
@@ -598,6 +599,7 @@ def single_lane_nodes(
     }
     single: list[nodes.Tasklet] = []
     waiting: list[nodes.Tasklet] = []
+    storing: list[nodes.Tasklet] = []
     blocks: list = []
     pending = [(state, scope.nodes())]
     while pending:
@@ -629,7 +631,18 @@ def single_lane_nodes(
                 if not edge.data.is_empty()
             ):
                 waiting.append(node)
-    return single, waiting, blocks
+            # A store of every lane into a container the lanes then share (a zero fill ahead of a reduction)
+            if (
+                isinstance(node, nodes.Tasklet)
+                and node not in single
+                and any(
+                    (current.sdfg, edge.data.data) in shared_by_lanes
+                    for edge in current.out_edges(node)
+                    if not edge.data.is_empty()
+                )
+            ):
+                storing.append(node)
+    return single, waiting, storing, blocks
 
 
 def barrier(state: SDFGState) -> nodes.Tasklet:
@@ -660,16 +673,19 @@ def run_on_lane_zero(tasklet: nodes.Tasklet, state: SDFGState) -> None:
     state.add_order(wrapper, after)
 
 
-def fence_after(exit_node: nodes.MapExit, state: SDFGState, shared: set[str]) -> None:
-    """Hold every lane at a barrier once the lane-strided map of ``exit_node`` stored its share of ``shared``: what
-    runs next, the same map in the next trip of a loop around it included, reads the other lanes' elements."""
-    written = [edge.dst for edge in state.out_edges(exit_node) if not edge.data.is_empty() and edge.data.data in shared]
+def fence_after(source: nodes.MapExit | nodes.Tasklet, state: SDFGState, shared: set[str]) -> None:
+    """Hold every lane at a barrier once ``source`` stored into ``shared``, a lane-strided map each lane its share
+    and a tasklet outside one every lane all of it: what runs next, the same map in the next trip of a loop around it
+    included, reads or adds to elements other lanes store."""
+    written = [edge.dst for edge in state.out_edges(source) if not edge.data.is_empty() and edge.data.data in shared]
     if not written:
         return
     fence = barrier(state)
+    # An ordering edge straight from ``source`` goes around the written nodes: it waits at the fence as well
+    later = OrderedSet(succ for node in [source, *written] for succ in state.successors(node))
+    for succ in later - OrderedSet(written):
+        state.add_order(fence, succ)
     for node in OrderedSet(written):
-        for succ in list(state.successors(node)):
-            state.add_order(fence, succ)
         state.add_order(node, fence)
 
 
@@ -814,7 +830,7 @@ class BlockTileKernels(ppl.Pass):
         lanes = single_lane_nodes(state, kernel, strided)
         if lanes is None:
             return False
-        single, waiting, blocks = lanes
+        single, waiting, storing, blocks = lanes
         # The lane counterpart of OpenMP collapse(n): lanes stride the flattened space of a collapsed map.
         collapsed = [(owner, flatten_collapsed_map(owner, inner)) for owner, inner in strided]
         flattened = any(after[1] is not before[1] for after, before in zip(collapsed, strided))
@@ -851,7 +867,8 @@ class BlockTileKernels(ppl.Pass):
         # Only this kernel changed, and nesting its lane-zero code below takes the memlets around it
         propagation.propagate_memlets_map_scope(state.sdfg, state, kernel)
         # WarpTiling nests the body, so each tasklet is found again by identity.
-        owners = {node: owner for node, owner in sdfg.all_nodes_recursive() if node in single or node in waiting}
+        fenced = {*single, *waiting, *storing}
+        owners = {node: owner for node, owner in sdfg.all_nodes_recursive() if node in fenced}
         for node in single:
             run_on_lane_zero(node, owners[node])
         for node in waiting:
@@ -867,6 +884,21 @@ class BlockTileKernels(ppl.Pass):
         ]
         for node, owner in exits:
             fence_after(node, owner, shared[owner.entry_node(node)])
+        # What the lanes still write into shared memory: a reduction folded into a partial of each lane is gone
+        lanes_write = {
+            (owner.sdfg, edge.data.data)
+            for node, owner in exits
+            for edge in owner.out_edges(node)
+            if not edge.data.is_empty()
+        }
+        for node in storing:
+            state_of = owners[node]
+            names = {e.data.data for e in state_of.out_edges(node) if (state_of.sdfg, e.data.data) in lanes_write}
+            if names:
+                # An earlier strided map may still read the element; a store that opens the block has none before it
+                if state_of.in_degree(node):
+                    run_after_barrier(node, state_of)
+                fence_after(node, state_of, names)
         for lane_map in state.scope_children()[kernel]:
             if isinstance(lane_map, nodes.MapEntry) and lane_map.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
                 lane_map.specialization_hint = BLOCK_TILE_HINT

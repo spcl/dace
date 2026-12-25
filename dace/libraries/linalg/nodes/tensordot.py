@@ -10,7 +10,7 @@ from ordered_set import OrderedSet
 import dace
 from dace import library, nodes, properties, symbolic
 from dace.codegen.common import sym2cpp
-from dace.libraries.blas import Gemm
+from dace.libraries.blas import Gemm, blas_helpers
 from dace.libraries.blas.blas_helpers import matrix_ready, tensor_modes
 from dace.libraries.linalg import environments
 from dace.libraries.linalg.nodes.transpose import Transpose
@@ -365,13 +365,13 @@ class ExpandGPUTensorDot(ExpandTransformation):
             {cls.vendor_lower}TensorDescriptor_t descA, descB, descC;
             {cls.check}({cls.vendor_lower}CreateTensorDescriptor(
                 {cls.handle}, &descA, modeA.size(),
-                extentA.data(), stridesA.data(), {tensor_dtype}, dace::linalg::OperandAlignment({left.connector})));
+                extentA.data(), stridesA.data(), {tensor_dtype}, {blas_helpers.operand_alignment(left.connector)}));
             {cls.check}({cls.vendor_lower}CreateTensorDescriptor(
                 {cls.handle}, &descB, modeB.size(),
-                extentB.data(), stridesB.data(), {tensor_dtype}, dace::linalg::OperandAlignment({right.connector})));
+                extentB.data(), stridesB.data(), {tensor_dtype}, {blas_helpers.operand_alignment(right.connector)}));
             {cls.check}({cls.vendor_lower}CreateTensorDescriptor(
                 {cls.handle}, &descC, modeC.size(),
-                extentC.data(), stridesC.data(), {tensor_dtype}, dace::linalg::OperandAlignment({out.connector})));
+                extentC.data(), stridesC.data(), {tensor_dtype}, {blas_helpers.operand_alignment(out.connector)}));
         """
 
         # Contraction descriptor: D = alpha * A * B + beta * C; here D == C.

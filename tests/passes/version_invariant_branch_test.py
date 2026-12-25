@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The VersionUnderConstraintPremises pass versions a loop on the condition of the one branch that stores what kept
 it a loop, when the loop leaves that condition unchanged: ``if (!cond) { parallel, without the branch } else { loop }``.
 
@@ -139,7 +140,27 @@ def test_a_loop_inside_a_versioned_loop_is_not_probed_after_it():
         assert np.allclose(b, b_ref) and np.allclose(v, v_ref), flag
 
 
+@dace.program
+def flag_stores_scratch(flag: dace.int32, j: dace.int32, a: dace.float64[N], b: dace.float64[N]):
+    v = dace.define_local([4], dace.float64)
+    for i in range(N):
+        if flag and j == 2:
+            v[1] = 0.002 * a[i]
+        b[i] = a[i]
+        if flag:
+            b[i] = v[j - 1] * a[i]
+
+
+# Reproducer: the band loop of QE vexx was versioned on okvan for a scratch buffer of the loop, which pinned the
+# ultrasoft arm as a loop with 201 parallel regions per band
+def test_a_branch_filling_a_scratch_buffer_of_the_loop_is_not_versioned():
+    sdfg = flag_stores_scratch.to_sdfg(simplify=True)
+    assert constraint_pass().apply_pass(sdfg, {}) is None
+    assert not any(isinstance(b, ConditionalBlock) and len(b.branches) == 2 for b in sdfg.nodes())
+
+
 if __name__ == "__main__":
+    test_a_branch_filling_a_scratch_buffer_of_the_loop_is_not_versioned()
     test_a_loop_storing_only_under_an_invariant_flag_is_versioned_on_it()
     test_a_loop_in_a_nested_sdfg_is_versioned_in_its_own_sdfg()
     test_a_branch_on_a_condition_the_loop_changes_is_not_versioned()

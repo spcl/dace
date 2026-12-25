@@ -475,10 +475,10 @@ class ExpandGPUTensor(ExpandTransformation):
     {cls.vendor_lower}TensorDescriptor_t descA, descC;
     {cls.check}({cls.vendor_lower}CreateTensorDescriptor(
         {cls.handle}, &descA, kNdim,
-        extentA, stridesA, {tensor_dtype}, dace::linalg::OperandAlignment(_inp_tensor)));
+        extentA, stridesA, {tensor_dtype}, {blas_helpers.operand_alignment("_inp_tensor")}));
     {cls.check}({cls.vendor_lower}CreateTensorDescriptor(
         {cls.handle}, &descC, kNdim,
-        extentC, stridesC, {tensor_dtype}, dace::linalg::OperandAlignment(_out_tensor)));
+        extentC, stridesC, {tensor_dtype}, {blas_helpers.operand_alignment("_out_tensor")}));
 
     // operation descriptor (permutation)
     {cls.vendor_lower}OperationDescriptor_t opDesc;

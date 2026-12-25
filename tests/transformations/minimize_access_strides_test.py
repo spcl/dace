@@ -1041,7 +1041,36 @@ def test_constant_strides_score_as_a_number():
     assert score_to_float(score_accesses(accesses, ["i"])["i"][0]) == float("inf")
 
 
+# Reproducer: QE cegterg's residual update lost collapse(2). ``ew[j]`` indexes j with stride 1, and the Min of that and
+# the row length of resid, an IfExpr, compared as strictly smaller than the unit stride of i
+@pytest.mark.parametrize("params", [("j", "i"), ("i", "j")])
+def test_a_unit_stride_tie_is_broken_by_the_total_stride_under_a_conditional_extent(params: tuple[str, str]):
+    sdfg = dace.SDFG("conditional_extent_" + "".join(params))
+    for symbol in ("M", "p", "n0", "nx"):
+        sdfg.add_symbol(symbol, dace.int64)
+    row = dace.symbolic.pystr_to_symbolic("IfExpr(Eq(p, 1), n0, p * nx)")
+    sdfg.add_array("ew", [dace.symbol("M")], dace.float64)
+    sdfg.add_array("resid", [dace.symbol("M"), row], dace.float64)
+    ranges = {"j": "0:M", "i": "0:IfExpr(Eq(p, 1), n0, p * nx)"}
+    sdfg.add_state().add_mapped_tasklet(
+        "update",
+        {name: ranges[name] for name in params},
+        {"e": dace.Memlet("ew[j]")},
+        "r = e",
+        {"r": dace.Memlet("resid[j, i]")},
+        external_edges=True,
+    )
+    sdfg.apply_transformations_repeated(MapExpansion)
+
+    MinimizeAccessStrides().apply_pass(sdfg, {})
+
+    (state,) = sdfg.states()
+    outer = next(n for n in state.nodes() if isinstance(n, nodes.MapEntry) and state.entry_node(n) is None)
+    assert outer.map.params == ["j"]
+
+
 if __name__ == "__main__":
+    test_a_unit_stride_tie_is_broken_by_the_total_stride_under_a_conditional_extent(("j", "i"))
     test_integer_dims_two_level_reordered()
     test_integer_dims_already_canonical_is_noop()
     test_integer_dims_three_level_reordered()
