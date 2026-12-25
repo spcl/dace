@@ -2003,7 +2003,9 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 define_var(name, DefinedType.Pointer, ctypedef)
                 return
             raw = None
-            if top_lifetime in cpu.BLOCK_LIFETIMES and not cpf_lowering.standalone_c():
+            if variable_length_array and self.calling_codegen is self and not cpf_lowering.standalone():
+                raw = cpu.sized_stack_array(nodedesc.dtype, name, bound)
+            elif top_lifetime in cpu.BLOCK_LIFETIMES and not cpf_lowering.standalone_c():
                 raw = cpu.uninitialized_stack_array(
                     nodedesc.dtype, name, bound, f"alignof({nodedesc.dtype.ctype})" if variable_length_array else "64"
                 )

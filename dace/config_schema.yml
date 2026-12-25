@@ -316,6 +316,15 @@ required:
                     heap. StorageType.Register(force=True) will force stack allocation, also
                     for symbolic sizes.
 
+            max_forced_stack_array_size:
+                type: int
+                default: 67108864
+                title: Max forced stack array size (bytes)
+                description: >
+                    A host array of StorageType.Register(force=True) with a
+                    symbolic size is on the stack up to this many bytes, and on
+                    the heap above it. The size is compared when the program runs.
+
             extra_cmake_args:
                 type: str
                 default: ''

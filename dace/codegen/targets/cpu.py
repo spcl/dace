@@ -82,6 +82,24 @@ def uninitialized_stack_array(dtype: dtypes.typeclass, name: str, bound: str, al
     )
 
 
+def sized_stack_array(dtype: dtypes.typeclass, name: str, bound: str) -> str:
+    """Declaration of a host array of symbolic size ``bound``: on the stack while it is at most
+    ``compiler.max_forced_stack_array_size`` bytes, else on the heap until its block ends. The size is only known when
+    the program runs, and one that grows with the input's volume overflows the stack of a thread.
+    """
+    ctype = dtype.ctype
+    limit = Config.get("compiler", "max_forced_stack_array_size") // dtype.bytes
+    small = f"{name}__small"
+    size = f"{name}__size <= {limit} ? {name}__size : 1"
+    declared = uninitialized_stack_array(dtype, small, size, f"alignof({ctype})") or f"{ctype} {small}[{size}];\n"
+    return (
+        f"const size_t {name}__size = (size_t)({bound});\n"
+        f"{declared}"
+        f"std::unique_ptr<{ctype}[]> {name}__large({name}__size <= {limit} ? nullptr : new {ctype}[{name}__size]);\n"
+        f"{ctype} *{name} = {name}__size <= {limit} ? {small} : {name}__large.get();\n"
+    )
+
+
 def _use_aligned_operator_new(desc: data.Data) -> bool:
     """Whether heap arrays are allocated with aligned ``operator new``.
 
@@ -695,7 +713,9 @@ class CPUCodeGen(TargetCodeGenerator):
                 define_var(name, DefinedType.Pointer, ctypedef)
                 return
             raw = None
-            if top_lifetime in BLOCK_LIFETIMES:
+            if variable_length_array and self.calling_codegen is self:
+                raw = sized_stack_array(nodedesc.dtype, name, bound)
+            elif top_lifetime in BLOCK_LIFETIMES:
                 raw = uninitialized_stack_array(
                     nodedesc.dtype, name, bound, f"alignof({nodedesc.dtype.ctype})" if variable_length_array else "64"
                 )
