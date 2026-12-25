@@ -113,14 +113,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.sdfg import memlets_in_ast
-from dace.sdfg.state import (
-    AbstractControlFlowRegion,
-    ConditionalBlock,
-    ControlFlowBlock,
-    LoopRegion,
-    SDFGState,
-    SymbolResolver,
-)
+from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic import as_basic
 from dace.symbolic_facts import is_small_extent
 from dace.transformation import transformation
@@ -143,8 +136,6 @@ from dace.transformation.passes.cpu_specialization.hoist_parallel_region import 
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import iterator_indexes
 from dace.transformation.passes.cpu_specialization.machine import MAX_TILE, MIN_TILE, topology
 from dace.transformation.passes.cpu_specialization.supply_num_threads import DTYPE as NUM_THREADS_DTYPE
-from dace.transformation.passes.loop_fission import independent_block_groups
-from dace.transformation.passes.loop_specialization import blocks_of
 
 #: Parameter name of the tile loop. One name, so the reshape can find the map it just made.
 TILE_PARAM = "__dace_tile"
@@ -1236,19 +1227,18 @@ class Cut(NamedTuple):
     folds: dict[str, str] = {}  # noqa: RUF012 -- read only
 
 
-def tileable_maps(loop: LoopRegion, sdfg: SDFG, body: list[ControlFlowBlock] | None = None) -> Cut | None:
+def tileable_maps(loop: LoopRegion, sdfg: SDFG) -> Cut | None:
     """The worksharing maps of ``loop`` and the axis they may be tiled along, or ``None`` if there is none.
 
     :param loop: the candidate loop region, shared out.
     :param sdfg: the SDFG owning ``loop``.
-    :param body: the blocks of the body to cut, all of them by default.
     :returns: the approved cut, or ``None``.
     """
     reads: dict[str, list[list[Any]]] = {}
     record_control_flow_reads(loop, {name: name for name in sdfg.arrays}, reads)
     private = loop_local_transients(sdfg, loop)
     shapes: list[Shape] = []
-    for block in loop.all_control_flow_blocks() if body is None else [b for root in body for b in blocks_of(root)]:
+    for block in loop.all_control_flow_blocks():
         if not isinstance(block, SDFGState):
             continue
         # ONE scope walk for the whole block. ``entry_node`` and ``exit_node`` each rebuild the
@@ -1276,19 +1266,6 @@ def tileable_maps(loop: LoopRegion, sdfg: SDFG, body: list[ControlFlowBlock] | N
         if cut is not None:
             return cut
     return None
-
-
-def wider_apart(loop: LoopRegion, sdfg: SDFG) -> bool:
-    """Whether some independent part of ``loop``'s body has an axis of its own to move outside the carry whole.
-
-    ICON's velocity tendencies compute over edges ``(nblks_e, nproma)`` and cells ``(nblks_c, nproma)`` in one level
-    loop. Together they share only ``nproma``, a vector's length: its tiles leave most of the team idle or cut the
-    vector into columns. Apart, the blocks share out."""
-    for part in independent_block_groups(loop) or []:
-        cut = tileable_maps(loop, sdfg, part)
-        if cut is not None and not cut.innermost:
-            return True
-    return False
 
 
 def cut_along(
@@ -1465,9 +1442,6 @@ class StripMineInterchange(HoistParallelRegion):
             self._approved = None
             return False
         targets = tileable_maps(loop, sdfg)
-        # Refused, the walk distributes the loop over its independent parts and asks again for each
-        if targets is not None and targets.innermost and wider_apart(loop, sdfg):
-            targets = None
         self._approved = (loop, targets) if targets is not None else None
         return targets is not None
 

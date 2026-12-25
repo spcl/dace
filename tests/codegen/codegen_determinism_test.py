@@ -192,7 +192,36 @@ sys.stdout.write(sdfg.generate_code()[0].clean_code)
 """
 
 
-@pytest.mark.parametrize("script", [RENAMED_ALIASES, NESTED_SUBGRAPH], ids=["renamed_aliases", "nested_subgraph"])
+#: The symbols a C++ tasklet reads become declarations in front of its code when their nested SDFG is inlined.
+CPP_TASKLET = """
+import sys
+import dace
+
+names = ['a_block', 'b_block', 'c_block', 'd_block', 'e_block', 'f_block']
+inner = dace.SDFG('inner')
+inner.add_array('out', [1], dace.int64)
+for name in names:
+    inner.add_symbol(name, dace.int64)
+state = inner.add_state()
+tasklet = state.add_tasklet('total', {}, {'o'}, 'o = ' + ' + '.join(names) + ';', language=dace.Language.CPP)
+state.add_edge(tasklet, 'o', state.add_write('out'), None, dace.Memlet('out[0]'))
+sdfg = dace.SDFG('cpp_tasklet')
+sdfg.add_symbol('N', dace.int64)
+sdfg.add_array('out', [1], dace.int64)
+state = sdfg.add_state()
+mapping = {name: f'N + {number}' for number, name in enumerate(names, 1)}
+node = state.add_nested_sdfg(inner, {}, {'out'}, mapping)
+state.add_edge(node, 'out', state.add_write('out'), None, dace.Memlet('out[0]'))
+sys.stdout.write(sdfg.generate_code()[0].clean_code)
+"""
+
+
+# Reproducer: qe_cegterg declared the sizes of its matrix products in another order from run to run (cpp_tasklet)
+@pytest.mark.parametrize(
+    "script",
+    [RENAMED_ALIASES, NESTED_SUBGRAPH, CPP_TASKLET],
+    ids=["renamed_aliases", "nested_subgraph", "cpp_tasklet"],
+)
 def test_symbols_keep_their_order_under_every_hash_seed(script: str) -> None:
     first, second = (_generate_in_subprocess(seed, script) for seed in ("0", "1"))
     assert "f_block" in first

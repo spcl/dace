@@ -436,10 +436,11 @@ def replace_properties_dict(
         elif isinstance(propclass, properties.CodeProperty):
             # Don't replace variables that appear as an input or an output
             # connector, as this should shadow the outer declaration.
-            reduced_repl = set(repl.keys())
+            # C++ code declares the replaced names in front, in this order.
+            reduced_repl = repl
             if isinstance(node, nodes.Node):
-                reduced_repl -= set(node.in_connectors.keys()) | set(node.out_connectors.keys())
-            reduced_repl = {k: repl[k] for k in reduced_repl}
+                shadowed = node.in_connectors.keys() | node.out_connectors.keys()
+                reduced_repl = {k: v for k, v in repl.items() if k not in shadowed}
             replace_in_codeblock(propval, reduced_repl, node, sdfg)
         elif isinstance(propclass, properties.DictProperty) and pname == "symbol_mapping":
             # Symbol mappings for nested SDFGs
