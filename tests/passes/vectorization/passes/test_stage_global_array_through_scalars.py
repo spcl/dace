@@ -830,6 +830,62 @@ def test_a_read_off_a_later_node_of_its_own_reads_the_staged_value(between: bool
     assert numpy.array_equal(D, 3 * final)
 
 
+def read_behind_a_write(case: str) -> dace.SDFG:
+    """``A[i] = b[i] + 1; C[i] = 2 A[i]; D[i] = 3 A[i]``, where only the tasklet of ``D`` is held behind an earlier one.
+
+    ``later_node``: it reads off an access node of its own, that nothing comes before. ``rewritten``: it reads off the
+    node ``A[i] = b[i] + 1`` writes and is held behind ``A[i] = A[i] + 5``."""
+    sdfg = dace.SDFG(f"read_behind_a_write_{case}")
+    for name in "AbCD":
+        sdfg.add_array(name, [8], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:8"})
+    write = state.add_tasklet("write", {"x"}, {"y"}, "y = x + 1")
+    first = state.add_tasklet("first", {"x"}, {"y"}, "y = x * 2")
+    second = state.add_tasklet("second", {"x"}, {"y"}, "y = x * 3")
+    bridge = last = state.add_access("A")
+    state.add_memlet_path(state.add_read("b"), entry, write, dst_conn="x", memlet=dace.Memlet("b[i]"))
+    state.add_edge(write, "y", bridge, None, dace.Memlet("A[i]"))
+    state.add_edge(bridge, None, first, "x", dace.Memlet("A[i]"))
+    if case == "later_node":
+        again = state.add_access("A")
+        state.add_nedge(entry, again, dace.Memlet())
+        state.add_edge(again, None, second, "x", dace.Memlet("A[i]"))
+        state.add_nedge(first, second, dace.Memlet())
+    else:
+        add = state.add_tasklet("add", {"x"}, {"y"}, "y = x + 5")
+        last = state.add_access("A")
+        state.add_edge(bridge, None, add, "x", dace.Memlet("A[i]"))
+        state.add_edge(add, "y", last, None, dace.Memlet("A[i]"))
+        state.add_nedge(first, add, dace.Memlet())
+        state.add_edge(bridge, None, second, "x", dace.Memlet("A[i]"))
+        state.add_nedge(last, second, dace.Memlet())
+    state.add_memlet_path(first, exit_node, state.add_write("C"), src_conn="y", memlet=dace.Memlet("C[i]"))
+    state.add_memlet_path(second, exit_node, state.add_write("D"), src_conn="y", memlet=dace.Memlet("D[i]"))
+    state.add_memlet_path(last, exit_node, state.add_write("A"), memlet=dace.Memlet("A[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("case, added", [("later_node", 1), ("rewritten", 6)])
+def test_a_tasklet_held_behind_a_write_reads_what_it_wrote(case: str, added: int):
+    """Reproducer (12-25): vectorized cloudsc_sedimentation compares ``zqxn`` in a tasklet that only an ordering edge
+    holds behind the write, and got the value from before the update."""
+    sdfg = read_behind_a_write(case)
+    staged = StageGlobalArrayThroughScalars().apply_pass(sdfg, {})
+    sdfg.validate()
+    (state,) = sdfg.states()
+    (second,) = (n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet) and n.label == "second")
+    (read,) = (e for e in state.in_edges(second) if not e.data.is_empty())
+    assert (read.src.data == "A") == (staged is None), "a staged write reaches the array at the end of the body"
+    b = numpy.arange(8, dtype=numpy.float64)
+    A, C, D = numpy.zeros(8), numpy.zeros(8), numpy.zeros(8)
+    sdfg(A=A, b=b, C=C, D=D)
+    assert numpy.array_equal(A, b + added)
+    assert numpy.array_equal(C, 2 * (b + 1))
+    assert numpy.array_equal(D, 3 * (b + added))
+
+
 def write_then(access: str) -> dace.SDFG:
     """``A[i] = b[i] + 1; C[i] = 2 A[i]`` and after that, for ``j = k`` with ``k`` a symbol, one more access of ``A``:
     ``write``: ``A[j] = 7``; ``add``: ``A[i] += 7``; ``read``: ``D[i] = 3 A[j]``; ``read_beside_write``: ``A[i + 8] = 7``
