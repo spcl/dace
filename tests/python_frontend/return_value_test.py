@@ -160,10 +160,9 @@ def _relu(x: dace.float32[M, K]):
 
 
 def _check_nested_returns(sdfg: dace.SDFG):
-    """Checks that the return values of the nested SDFGs are the containers they are returned into."""
+    """Checks that the return values of nested SDFGs, if calls are not inlined, are the containers they return into."""
     sdfg.validate()
     nested = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.NestedSDFG)]
-    assert nested
     for node in nested:
         assert not node.sdfg.arrays["__return"].transient
 

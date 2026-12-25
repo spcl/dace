@@ -1,12 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """State fusion transformation"""
 
+from collections.abc import Container, Iterable
+
 import networkx as nx
 
 from dace import data as dt
-from dace import sdfg, subsets
+from dace import subsets
 from dace.config import Config
-from dace.sdfg import nodes
+from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import SDFGState
 from dace.transformation import transformation
@@ -44,6 +46,11 @@ def read_only_data_nodes(state: SDFGState) -> set[nodes.AccessNode]:
     }
 
 
+def writers_of(state: SDFGState, group: Iterable[nodes.AccessNode]) -> list[nodes.Node]:
+    """The nodes that write to a group of access nodes."""
+    return [writer for node in group for writer in state.predecessors(node)]
+
+
 @transformation.explicit_cf_compatible
 class StateFusion(transformation.MultiStateTransformation):
     """Implements the state-fusion transformation.
@@ -53,8 +60,8 @@ class StateFusion(transformation.MultiStateTransformation):
     access hazards are created.
     """
 
-    first_state = transformation.PatternNode(sdfg.SDFGState)
-    second_state = transformation.PatternNode(sdfg.SDFGState)
+    first_state = transformation.PatternNode(SDFGState)
+    second_state = transformation.PatternNode(SDFGState)
 
     @staticmethod
     def annotates_memlets():
@@ -94,6 +101,37 @@ class StateFusion(transformation.MultiStateTransformation):
         return result
 
     @staticmethod
+    def references_conflict(sdfg: SDFG, first_state: SDFGState, second_state: SDFGState) -> bool:
+        """
+        Whether one state may write memory that the other state accesses under another name, through a reference.
+
+        :param sdfg: The SDFG that contains the states.
+        :param first_state: The first state.
+        :param second_state: The second state.
+        :return: True if the order of the states may matter.
+        """
+        references = {
+            node.data
+            for state in (first_state, second_state)
+            for node in state.data_nodes()
+            if isinstance(node.desc(sdfg), dt.Reference)
+        }
+        if not references:
+            return False
+
+        def accesses(state: SDFGState) -> tuple[set[str], set[str]]:
+            # Setting a reference does not access the memory it points to
+            edges = [e for e in state.edges() if e.dst_conn != "set" and not e.data.is_empty()]
+            reads = {e.src.data for e in edges if isinstance(e.src, nodes.AccessNode)}
+            return reads, {e.dst.data for e in edges if isinstance(e.dst, nodes.AccessNode)}
+
+        first_reads, first_writes = accesses(first_state)
+        second_reads, second_writes = accesses(second_state)
+        return sdutil.references_may_alias(
+            sdfg.arrays, first_writes, second_reads | second_writes, references
+        ) or sdutil.references_may_alias(sdfg.arrays, first_reads, second_writes, references)
+
+    @staticmethod
     def memlets_intersect(
         graph_a: SDFGState,
         group_a: list[nodes.AccessNode],
@@ -101,6 +139,7 @@ class StateFusion(transformation.MultiStateTransformation):
         graph_b: SDFGState,
         group_b: list[nodes.AccessNode],
         inputs_b: bool,
+        ordered: Container[nodes.Node] = (),
     ) -> bool:
         """
         Performs an all-pairs check for subset intersection on two
@@ -113,6 +152,7 @@ class StateFusion(transformation.MultiStateTransformation):
         :param graph_b: The graph in which the second set of nodes reside.
         :param group_b: The second set of nodes to check.
         :param inputs_b: If True, checks inputs of the second group.
+        :param ordered: Nodes in the second graph whose outgoing edges are ordered in another way, and are not checked.
         :return: True if subsets intersect or result is indeterminate.
         """
 
@@ -137,6 +177,8 @@ class StateFusion(transformation.MultiStateTransformation):
         else:
             edges_b = [e for n in group_b for e in graph_b.in_edges(n)]
             subset_b = dst_subset
+
+        edges_b = [e for e in edges_b if e.src not in ordered]
 
         # Simple all-pairs check
         for ea in edges_a:
@@ -174,20 +216,20 @@ class StateFusion(transformation.MultiStateTransformation):
         first_read: bool,
         second_read: bool,
     ) -> bool:
-        # Every first-state node needs its own path to every second-state node
-        unordered = [
-            node_a
-            for node_a in nodes_first
-            if not all(
-                self.has_path(first_state, second_state, match_nodes, sa, node_b)
-                for node_b in nodes_second
-                for sa in first_state.successors(node_a)
-            )
-        ]
-        if unordered and StateFusion.memlets_intersect(
-            first_state, unordered, first_read, second_state, nodes_second, second_read
-        ):
-            return False
+        # Every first-state node needs its own path to every second-state node. Each write to a node happens on its own,
+        # so a path to the node through another write is not sufficient
+        ends = nodes_second if second_read else writers_of(second_state, nodes_second)
+        for node_a in nodes_first:
+            successors = first_state.successors(node_a)
+            ordered = {
+                end
+                for end in ends
+                if all(self.has_path(first_state, second_state, match_nodes, sa, end) for sa in successors)
+            }
+            if StateFusion.memlets_intersect(
+                first_state, [node_a], first_read, second_state, nodes_second, second_read, ordered
+            ):
+                return False
         return True
 
     def _check_paths(
@@ -201,30 +243,16 @@ class StateFusion(transformation.MultiStateTransformation):
         first_read: bool,
         second_read: bool,
     ) -> bool:
-        fail = False
-        ordered = set()  # One ordered node must not exempt its unordered siblings
-        for match in match_nodes:
-            for node in nodes_first:
-                path_to = nx.has_path(first_state._nx, node, match)
-                if not path_to:
-                    continue
-                ordered.add(node)
-                node2 = next(n for n in second_input if n.data == match.data)
-                if not all(nx.has_path(second_state._nx, node2, n) for n in nodes_second):
-                    fail = True
-                    break
-            # We keep looking for a potential match with a path that fail to find
-            # a path to the second state to make sure we test memlet_intersections
-            # independent of the order of the access nodes in the lists
-            if fail:
-                break
-
-        # Check for intersection (if None, fusion is ok)
-        unordered = list(nodes_first) if fail else [node for node in nodes_first if node not in ordered]
-        if unordered and StateFusion.memlets_intersect(
-            first_state, unordered, first_read, second_state, nodes_second, second_read
-        ):
-            return False
+        ends = nodes_second if second_read else writers_of(second_state, nodes_second)
+        for node in nodes_first:  # One ordered node must not exempt its unordered siblings
+            # A node can lead to a match through one of its uses only, so all matches that it leads to must order an end
+            matches = [match for match in match_nodes if nx.has_path(first_state._nx, node, match)]
+            starts = [next(n for n in second_input if n.data == match.data) for match in matches]
+            ordered = {end for end in ends if starts and all(nx.has_path(second_state._nx, n, end) for n in starts)}
+            if StateFusion.memlets_intersect(
+                first_state, [node], first_read, second_state, nodes_second, second_read, ordered
+            ):
+                return False
         return True
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
@@ -296,6 +324,10 @@ class StateFusion(transformation.MultiStateTransformation):
                 for node in state.nodes():
                     if isinstance(node, (nodes.LibraryNode, nodes.NestedSDFG)) and node.has_side_effects(sdfg):
                         return False
+
+            # The checks below compare names, but references access the memory of other containers
+            if StateFusion.references_conflict(sdfg, first_state, second_state):
+                return False
 
             # If second state has other input edges, there might be issues
             # Exceptions are when none of the states contain dataflow, unless
@@ -520,6 +552,9 @@ class StateFusion(transformation.MultiStateTransformation):
         second_state: SDFGState = self.second_state
 
         graph = first_state.parent_graph
+        start_block = (
+            graph.start_block
+        )  # Unknown once the start block is removed, if several blocks have no predecessor
 
         # Remove interstate edge(s)
         edges = graph.edges_between(first_state, second_state)
@@ -533,7 +568,7 @@ class StateFusion(transformation.MultiStateTransformation):
         if first_state.is_empty():
             sdutil.change_edge_dest(graph, first_state, second_state)
             graph.remove_node(first_state)
-            if graph.start_block == first_state:
+            if start_block is first_state:
                 graph.start_block = graph.node_id(second_state)
             return
 
@@ -542,7 +577,7 @@ class StateFusion(transformation.MultiStateTransformation):
             sdutil.change_edge_src(graph, second_state, first_state)
             sdutil.change_edge_dest(graph, second_state, first_state)
             graph.remove_node(second_state)
-            if graph.start_block == second_state:
+            if start_block is second_state:
                 graph.start_block = graph.node_id(first_state)
             return
 
@@ -637,5 +672,5 @@ class StateFusion(transformation.MultiStateTransformation):
         # Redirect edges and remove second state
         sdutil.change_edge_src(graph, second_state, first_state)
         graph.remove_node(second_state)
-        if graph.start_block == second_state:
+        if start_block is second_state:
             graph.start_block = graph.node_id(first_state)

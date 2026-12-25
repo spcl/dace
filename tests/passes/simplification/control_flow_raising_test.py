@@ -281,6 +281,81 @@ def test_simplify_irreducible_loops():
     assert any(isinstance(block, UnstructuredControlFlow) for block in sdfg.all_control_flow_blocks(recursive=True))
 
 
+@pytest.mark.parametrize("simplify", [False, True])
+def test_early_return_in_nested_program(simplify: bool):
+    """
+    Inlining a program with early returns creates paths that skip the end of a branch. The blocks after the branch must
+    not become a part of it.
+    """
+
+    @dace.program
+    def nested(A: dace.float64[4], first: dace.int64, second: dace.int64):
+        if first > 0:
+            if second > 1:
+                A[0] = A[0] + 1
+                return
+            elif second > 0:
+                A[1] = A[1] + 10
+                return
+            A[2] = A[2] + 100
+        A[3] = A[3] * 2 + 1
+        if second > 2:
+            A[2] = A[2] + 3
+
+    nested.inline = False  # Keeps its own SDFG
+
+    @dace.program
+    def caller(A: dace.float64[4], first: dace.int64, second: dace.int64):
+        for _ in range(3):
+            nested(A, first, second)
+            A[0] = A[0] + A[3]
+
+    sdfg = caller.to_sdfg(simplify=False)
+    if simplify:
+        sdfg.simplify()
+    compiled = sdfg.compile()
+    for first in range(2):
+        for second in range(4):
+            result = np.arange(4, dtype=np.float64)
+            expected = result.copy()
+            compiled(A=result, first=first, second=second)
+            for _ in range(3):
+                nested.f(expected, first, second)
+                expected[0] += expected[3]
+            assert np.allclose(result, expected), (first, second)
+
+
+def test_branch_that_skips_the_merge_block():
+    sdfg = dace.SDFG("branch_that_skips_the_merge_block")
+    sdfg.add_symbol("a", dace.int64)
+    sdfg.add_symbol("b", dace.int64)
+    sdfg.add_array("A", [1], dace.int64)
+    states = {}
+    for value, name in enumerate(["guard", "inner", "exit_early", "inner_end", "merge", "end"]):
+        state = states[name] = sdfg.add_state(name, is_start_block=name == "guard")
+        tasklet = state.add_tasklet("append_digit", {"inp"}, {"out"}, f"out = inp * 10 + {value}")
+        state.add_edge(state.add_read("A"), None, tasklet, "inp", dace.Memlet("A[0]"))
+        state.add_edge(tasklet, "out", state.add_write("A"), None, dace.Memlet("A[0]"))
+    for source, destination, condition in [
+        ("guard", "inner", "a > 0"),
+        ("guard", "merge", "not (a > 0)"),
+        ("inner", "exit_early", "b > 0"),
+        ("inner", "inner_end", "not (b > 0)"),
+        ("inner_end", "merge", "1"),
+        ("merge", "end", "1"),
+        ("exit_early", "end", "1"),
+    ]:
+        sdfg.add_edge(states[source], states[destination], dace.InterstateEdge(condition))
+
+    ControlFlowRaising().apply_pass(sdfg, {})
+    sdfg.validate()
+    compiled = sdfg.compile()
+    for a, b, expected in [(0, 0, 45), (0, 1, 45), (1, 0, 1345), (1, 1, 125)]:
+        A = np.zeros((1,), np.int64)
+        compiled(A=A, a=a, b=b)
+        assert A[0] == expected
+
+
 if __name__ == "__main__":
     test_dataflow_if_check(False)
     test_dataflow_if_check(True)
@@ -294,3 +369,6 @@ if __name__ == "__main__":
     test_unstructured_control_flow_sibling_loops(False)
     test_unstructured_control_flow_sibling_loops(True)
     test_simplify_irreducible_loops()
+    test_early_return_in_nested_program(False)
+    test_early_return_in_nested_program(True)
+    test_branch_that_skips_the_merge_block()

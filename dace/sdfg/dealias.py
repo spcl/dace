@@ -388,28 +388,6 @@ def _view_strides(
     return strides
 
 
-def _as_container(desc: data.Data) -> data.Data:
-    """
-    Describes what a view covers as a container in its own right.
-
-    A connector stands for a container of the parent, and what the parent has there may well be a
-    view of something else. What follows down is what the view covers; being a view is the parent's
-    business, and a nested SDFG makes views of its own where it needs them.
-
-    :param desc: The descriptor to describe as a container.
-    :return: The same descriptor, or a copy of it that is not a view.
-    """
-    if isinstance(desc, data.ArrayView):
-        return desc.as_array()
-    if isinstance(desc, data.StructureView):
-        return desc.as_structure()
-    if isinstance(desc, data.ContainerView):
-        result = copy.deepcopy(desc)
-        result.__class__ = data.ContainerArray
-        return result
-    return desc
-
-
 def _rebase_views(
     sdfg: SDFG, name: str, old_desc: data.Data, new_desc: data.Data
 ) -> list[tuple[str, data.Data, data.Data]]:
@@ -452,6 +430,15 @@ def _rebase_views(
     return followed
 
 
+def _same_description(first: data.Data, second: data.Data) -> bool:
+    """Whether two descriptors have the same type and properties, except for debug information."""
+    return type(first) is type(second) and all(
+        value == other
+        for (prop, value), (_, other) in zip(first.properties(), second.properties())
+        if prop.attr_name != "debuginfo"
+    )
+
+
 def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: data.Data) -> None:
     """
     Restates the descriptor of every connector below that stands for one of this SDFG's containers.
@@ -464,8 +451,11 @@ def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: dat
     :param name: The name of that container.
     :param old_desc: How the container was described before.
     :param new_desc: How it is described now.
-    :note: This function operates in-place, and recurses into the whole subtree.
+    :note: This function operates in-place, and recurses into the whole subtree if the description changed.
     """
+    if _same_description(old_desc, new_desc):
+        return  # The connectors below already follow this description
+
     for view_name, old_view, new_view in _rebase_views(sdfg, name, old_desc, new_desc):
         rebase_descendants(sdfg, view_name, old_view, new_view)
 
@@ -487,7 +477,7 @@ def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: dat
                 # connector written in symbols of its own (mapped to these) would not know
                 if not inner_desc.is_equivalent(old_desc):
                     continue
-                replacement = copy.deepcopy(_as_container(new_desc))
+                replacement = copy.deepcopy(data.view_as_container(new_desc))
                 replacement.transient = False
                 # ``offset`` names the origin of the index space the memlets below are written in --
                 # the Fortran frontend uses it to keep one-based indices -- and equivalence
@@ -499,14 +489,12 @@ def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: dat
 
                 # Add any symbol the replacement uses that the nested SDFG does not have, binding
                 # it to the parent's of the same name.
-                defined_here = symbols.defined_at(state, node)
-                for sym in replacement.free_symbols:
-                    sym_name = str(sym)
-                    if sym_name not in node.sdfg.symbols:
-                        sym_type = defined_here.get(sym_name) or dtypes.typeclass(int)
-                        node.sdfg.add_symbol(sym_name, sym_type)
-                        if sym_name not in node.symbol_mapping:
-                            node.symbol_mapping[sym_name] = symbolic.pystr_to_symbolic(sym_name)
+                missing = sorted({str(sym) for sym in replacement.free_symbols} - node.sdfg.symbols.keys())
+                defined_here = symbols.defined_at(state, node) if missing else {}
+                for sym_name in missing:
+                    node.sdfg.add_symbol(sym_name, defined_here.get(sym_name) or dtypes.typeclass(int))
+                    if sym_name not in node.symbol_mapping:
+                        node.symbol_mapping[sym_name] = symbolic.pystr_to_symbolic(sym_name)
 
                 rebase_descendants(node.sdfg, connector, inner_desc, replacement)
 
@@ -556,7 +544,7 @@ def _plain_window(memlet: Memlet, outer: data.Data, inner: data.Data, parent_nod
     """
     if not isinstance(inner, data.Array) or isinstance(inner, data.View) or isinstance(outer, data.Structure):
         return False
-    outer = _as_container(outer)
+    outer = data.view_as_container(outer)
     if not isinstance(outer, data.Array) or type(inner) is not type(outer):
         return False
     subset = memlet.subset
@@ -849,7 +837,7 @@ def rebase_connector(
     outer_desc = parent_sdfg.arrays[outer_name]
     if _same_container(outer_desc, old_desc, available_symbols, node):
         return False
-    new_desc = copy.deepcopy(_as_container(outer_desc))
+    new_desc = copy.deepcopy(data.view_as_container(outer_desc))
     new_desc.transient = False
     if len(new_desc.shape) != len(old_desc.shape) - len(squeeze or []):
         # A container of a different rank is a reinterpretation, not a swap: leave it to integration
@@ -903,7 +891,7 @@ def reduce_connector(
     :note: This function operates in-place.
     """
     old_desc = nsdfg.arrays[connector]
-    new_desc = copy.deepcopy(_as_container(reduced_desc))
+    new_desc = copy.deepcopy(data.view_as_container(reduced_desc))
     new_desc.transient = False
     if isinstance(new_desc, data.Scalar):
         squeeze = list(range(len(old_desc.shape)))
@@ -1061,7 +1049,7 @@ def widen_windowed_connectors(sdfg: SDFG, symbols: SymbolResolver | None = None)
     widened: set[str] = set()
     for connector, (outer, memlet) in windows.items():
         old_desc = sdfg.arrays[connector]
-        new_desc = copy.deepcopy(_as_container(outer))
+        new_desc = copy.deepcopy(data.view_as_container(outer))
         new_desc.transient = False
         # The window and the adopted descriptor are written in the parent's symbols, which the
         # nested SDFG has to be able to name: a symbol that means something else inside -- a
@@ -1391,6 +1379,9 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
 
         # Replace the original descriptor with the view
         sdfg.arrays[inner_name] = view_desc
+        if list(view_desc.strides) != list(original_desc.strides):
+            # The nested SDFGs below that are connected to the view still have the strides of the original
+            rebase_descendants(sdfg, inner_name, original_desc, view_desc)
 
     # For each state, add access nodes and connections
     for state in sdfg.states():

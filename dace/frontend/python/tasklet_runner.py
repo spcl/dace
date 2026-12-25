@@ -7,6 +7,7 @@ statements.
 import ast
 import copy
 import inspect
+import linecache
 import textwrap
 from collections.abc import Callable
 from types import CodeType
@@ -36,7 +37,8 @@ def get_tasklet_ast(stack_depth=2, frame=None) -> ast.With:
             pysrc = fp.read()
     except (OSError, FileNotFoundError):
         try:
-            pysrc = inspect.getsource(frame)
+            # Code without a file, such as callbacks, can be registered in the line cache
+            pysrc = "".join(linecache.getlines(caller.filename)) or inspect.getsource(frame)
         except (OSError, FileNotFoundError):
             raise FileNotFoundError(
                 "Cannot recover tasklet source code. This is likely because "
@@ -179,7 +181,7 @@ class TaskletRewriter(astutils.ExtNodeTransformer):
 
                 # Replace "a << A[i]" with "a = A[i]" at the beginning
                 if not dynamic:
-                    storenode = copy.deepcopy(node.value.left)
+                    storenode = astutils.copy_tree(node.value.left)
                     storenode.ctx = ast.Store()
                     self.pre_statements.append(
                         _copy_location(ast.Assign(targets=[storenode], value=cleaned_right), node)
@@ -203,7 +205,7 @@ class TaskletRewriter(astutils.ExtNodeTransformer):
                         # lambda: "A[i] = (lambda a,b: a+b)(A[i], a)"
                         rhs = _copy_location(ast.Call(func=wcr, args=[cleaned_right, rhs], keywords=[]), rhs)
 
-                    lhs = copy.deepcopy(cleaned_right)
+                    lhs = astutils.copy_tree(cleaned_right)
                     lhs.ctx = ast.Store()
                     self.post_statements.append(_copy_location(ast.Assign(targets=[lhs], value=rhs), node))
                 elif wcr is not None:
@@ -241,7 +243,7 @@ class TaskletRewriter(astutils.ExtNodeTransformer):
             elif isinstance(target, ast.Name) and target.id in self.wcr_replacements:
                 # Replace WCR assignment
                 newtarget, wcr = copy.deepcopy(self.wcr_replacements[target.id])
-                new_old_rhs = copy.deepcopy(newtarget)
+                new_old_rhs = astutils.copy_tree(newtarget)
                 newtarget.ctx = ast.Store()
                 rhs = _copy_location(ast.Call(func=wcr, args=[new_old_rhs, rhs], keywords=[]), rhs)
                 result.append(_copy_location(ast.Assign(targets=[newtarget], value=rhs), node))

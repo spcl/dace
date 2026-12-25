@@ -175,7 +175,7 @@ class ExpandTransposeOpenBLAS(ExpandTransformation):
             alpha = "dace::blas::BlasConstants::Get().Complex128Pone()"
             cast = "(double*)"
         else:
-            raise ValueError("Unsupported type for OpenBLAS omatcopy extension: " + str(dtype))
+            return ExpandTransposePure.make_sdfg(node, state, sdfg)
         leading = _leading_dimensions(node, state, sdfg)
         if leading is None:
             return ExpandTransposePure.expansion(node, state, sdfg)

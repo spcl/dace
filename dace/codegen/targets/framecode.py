@@ -17,21 +17,21 @@ from dace.codegen import dispatcher as disp
 from dace.codegen.common import codeblock_to_cpp, sym2cpp
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator
+from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes, utils
 from dace.sdfg import scope as sdscope
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
-    BreakBlock,
     ConditionalBlock,
-    ContinueBlock,
     ControlFlowBlock,
     ControlFlowRegion,
     LoopRegion,
+    ReturnBlock,
     SymbolResolver,
 )
 from dace.sdfg.type_inference import infer_expr_type
-from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis import FindReferenceSources, loop_analysis
 
 
 def _get_or_eval_sdfg_first_arg(func, sdfg):
@@ -720,6 +720,51 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
 
         return False
 
+    def _reference_aliases(self, sources: dict[str, set[Memlet | nodes.CodeNode]]) -> dict[str, set[str]]:
+        """
+        Invert :class:`~dace.transformation.passes.analysis.FindReferenceSources`
+        into a map from each container to the references that may point at its
+        storage.
+
+        A reference set makes a reference alias the source's storage, so every
+        access to the reference is an access to the source. Allocation analysis
+        reasons over access nodes, which do not record that relationship: a
+        transient set into a reference inside a branch appears in that branch
+        only, and is therefore freed at its end -- while the reference still
+        points at it and is read after the join. Counting the reference's
+        occurrences as occurrences of the source keeps the source allocated for
+        as long as anything can reach its memory.
+
+        Chains (a reference set from another reference) are followed here to a
+        fixed point rather than through the pass's ``recursive`` property, which
+        dereferences ``.data`` on sources that may be code nodes.
+
+        :param sources: One SDFG's entry of the pass result: reference name ->
+                        the memlets (or code nodes) that set it.
+        :return: Source container name -> names of the references aliasing it.
+        """
+        direct: dict[str, set[str]] = collections.defaultdict(set)
+        for reference, reference_sources in sources.items():
+            for source in reference_sources:
+                # A reference set by a tasklet points at memory this SDFG does
+                # not own, so no container's lifetime can cover it.
+                if isinstance(source, nodes.CodeNode) or source.data is None:
+                    continue
+                direct[source.data].add(reference)
+
+        aliases = {source: set(references) for source, references in direct.items()}
+        changed = True
+        while changed:
+            changed = False
+            for source, references in aliases.items():
+                extended = set(references)
+                for reference in references:
+                    extended |= direct.get(reference, set())
+                if extended != references:
+                    aliases[source] = extended
+                    changed = True
+        return aliases
+
     def determine_allocation_lifetime(self, top_sdfg: SDFG):
         """
         Determines where (at which scope/state/SDFG) each data descriptor will be allocated/deallocated.
@@ -729,12 +774,15 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         # Gather shared transients, free symbols, and first/last appearance
         shared_transients = {}
         fsyms = {}
+        reference_aliases: dict[int, dict[str, set[str]]] = {}
+        reference_sources = FindReferenceSources().apply_pass(top_sdfg, {})
         access_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.AccessNode]]]] = {}
         code_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.Node]]]] = {}
         dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] = {}
         for sdfg in top_sdfg.all_sdfgs_recursive():
             shared_transients[sdfg.cfg_id] = sdfg.shared_transients(check_toplevel=False, include_nested_data=True)
             fsyms[sdfg.cfg_id] = self.symbols_and_constants(sdfg)
+            reference_aliases[sdfg.cfg_id] = self._reference_aliases(reference_sources.get(sdfg.cfg_id, {}))
 
             #############################################
             # Look for all states in which a scope-allocated array is used in
@@ -885,11 +933,12 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 # Does the array appear in inter-state edges or loop / conditional block conditions etc.?
                 multistate = name in control_flow_symbols[sdfg.cfg_id]
 
-                # Code nodes naming the container in their code are uses as well
-                state_uses = {
-                    state: list(state_accesses)
-                    for state, state_accesses in root_data_accesses[sdfg.cfg_id].get(name, {}).items()
-                }
+                # Code nodes naming the container in their code are uses as well, and so are accesses through a reference
+                # to it: a transient set into a reference in a branch must outlive reads of the reference after the join
+                state_uses: dict[SDFGState, list[nodes.Node]] = {}
+                for used in (name, *reference_aliases[sdfg.cfg_id].get(name, ())):
+                    for state, state_accesses in root_data_accesses[sdfg.cfg_id].get(used, {}).items():
+                        state_uses.setdefault(state, []).extend(state_accesses)
                 for state, node in code_instances[sdfg.cfg_id].get(name, []):
                     state_uses.setdefault(state, []).append(node)
                 for state, state_accesses in state_uses.items():
@@ -1003,7 +1052,10 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 and self._can_allocate(sdfg, first_state_instance, desc, sdfg)
             ):
                 changing_sizes = {str(s) for s in desc.free_symbols} - set(fsyms[sdfg.cfg_id])
-                states = dtypes.deduplicate([state for state, _ in access_instances[sdfg.cfg_id][name]])
+                used_names = (name, *reference_aliases[sdfg.cfg_id].get(name, ()))
+                states = dtypes.deduplicate(
+                    [state for used in used_names for state, _ in access_instances[sdfg.cfg_id].get(used, [])]
+                )
                 block = None
                 if is_automatic:
                     if not changing_sizes:
@@ -1038,18 +1090,12 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         else:
                             warn_adjusted_lifetime(name, desc, f"{top_storage} is allocated once per function")
                     elif level < len(around) or changing_sizes:
-                        # Allocating in a region is the same as allocating just before the next inner region. If control
-                        # flow leaves the region from there, the allocation has to be further out to be freed.
+                        # Allocating in a region is the same as allocating just before the next inner region
                         candidates = blocks_with_constant_size(states, changing_sizes)
                         if level > len(candidates):
                             level = len(candidates)
                             symbols = ", ".join(sorted(changing_sizes))
                             warn_adjusted_lifetime(name, desc, f"its size changes in the region (symbols: {symbols})")
-                        requested_level = level
-                        while 0 < level < len(candidates) and leaves_parent_region(candidates[level - 1]):
-                            level += 1
-                        if level != requested_level:
-                            warn_adjusted_lifetime(name, desc, "break or continue would skip its deallocation")
                         block = candidates[level - 1] if level > 0 else None
                         in_innermost_region = level == 0
 
@@ -1186,6 +1232,45 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             if instr is not None:
                 instr.on_deallocation_end(sdfg, scope, callsite_stream)
 
+    def deallocate_arrays_on_jump(
+        self, jump: ControlFlowBlock, function_stream: CodeIOStream, callsite_stream: CodeIOStream
+    ) -> None:
+        """
+        Dispatches deallocation of all arrays that are allocated when control flow reaches a jump, and that would be
+        deallocated in the blocks that the jump skips. Arrays that are deallocated at the end of the SDFG are not
+        included, as every jump ends up there.
+
+        :param jump: The break, continue, or return block.
+        :param function_stream: Stream to write to (global).
+        :param callsite_stream: Stream to write to (at call site).
+        """
+        sdfg = jump.sdfg
+        allocated_at: dict[str, ControlFlowBlock] = {}
+        deallocated_at: dict[str, tuple[ControlFlowBlock, SDFGState, nodes.AccessNode]] = {}
+        for block in sdfg.all_control_flow_blocks():
+            for owner, state, node, _, allocate, deallocate in self.to_allocate.get(block, ()):
+                if owner is not sdfg or isinstance(node.desc(sdfg), (data.View, data.Reference)):
+                    continue
+                if allocate:
+                    allocated_at[node.data] = block
+                if deallocate:
+                    deallocated_at[node.data] = (block, state, node)
+
+        # The code after the jump still uses the arrays
+        with self._dispatcher.declared_arrays.preserved():
+            for name, (block, state, node) in deallocated_at.items():
+                if is_allocated_at_jump(jump, allocated_at[name], block):
+                    self._dispatcher.dispatch_deallocate(
+                        sdfg,
+                        state.parent_graph,
+                        state,
+                        state.block_id,
+                        node,
+                        node.desc(sdfg),
+                        function_stream,
+                        callsite_stream,
+                    )
+
     def generate_code(
         self, sdfg: SDFG, schedule: dtypes.ScheduleType | None, cfg_id: str = ""
     ) -> tuple[str, str, set[TargetCodeGenerator], set[str]]:
@@ -1252,15 +1337,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                     if cfr.loop_variable in global_symbols:
                         interstate_symbols[cfr.loop_variable] = global_symbols[cfr.loop_variable]
                     else:
-                        l_end = loop_analysis.get_loop_end(cfr)
-                        l_start = loop_analysis.get_init_assignment(cfr)
-                        l_step = loop_analysis.get_loop_stride(cfr)
-                        sym_type = dtypes.result_type_of(
-                            infer_expr_type(l_start, global_symbols),
-                            infer_expr_type(l_step, global_symbols),
-                            infer_expr_type(l_end, global_symbols),
+                        interstate_symbols[cfr.loop_variable] = loop_analysis.get_loop_variable_type(
+                            cfr, global_symbols
                         )
-                        interstate_symbols[cfr.loop_variable] = sym_type
                 if not cfr.loop_variable in global_symbols:
                     global_symbols[cfr.loop_variable] = interstate_symbols[cfr.loop_variable]
                 # Further loop-carried symbols defined by the init statement (e.g. address cursors)
@@ -1527,15 +1606,55 @@ def blocks_with_constant_size(states: list[SDFGState], sizes: set[str]) -> list[
     return result
 
 
-def leaves_parent_region(block: ControlFlowBlock) -> bool:
-    """Whether a ``break`` or ``continue`` in a block ends an iteration of a loop around the block."""
-    if isinstance(block, LoopRegion):
-        return False
-    if isinstance(block, (BreakBlock, ContinueBlock)):
-        return True
-    if isinstance(block, ConditionalBlock):
-        return any(leaves_parent_region(branch) for _, branch in block.branches)
-    return isinstance(block, ControlFlowRegion) and any(leaves_parent_region(inner) for inner in block.nodes())
+def regions_left_by_jump(jump: ControlFlowBlock) -> list[ControlFlowRegion]:
+    """The control flow regions whose remaining blocks a break, continue, or return block skips, innermost first."""
+    regions = [jump.parent_graph]
+    while not isinstance(regions[-1], SDFG) and (
+        isinstance(jump, ReturnBlock) or not isinstance(regions[-1], LoopRegion)
+    ):
+        regions.append(regions[-1].parent_graph)
+    return regions
+
+
+def block_in_region(region: ControlFlowRegion, inner: ControlFlowBlock) -> ControlFlowBlock:
+    """The block of ``region`` that is or contains the block ``inner``."""
+    while inner.parent_graph is not region:
+        inner = inner.parent_graph
+    return inner
+
+
+def is_allocated_at_jump(jump: ControlFlowBlock, first: ControlFlowBlock, last: ControlFlowBlock) -> bool:
+    """
+    Whether a container is allocated when control flow reaches a jump that skips its deallocation.
+
+    :param jump: The break, continue, or return block.
+    :param first: The block that allocates the container on entry.
+    :param last: The block that deallocates the container on exit. In its region, it post-dominates the block that is or
+                 contains ``first``, which in turn dominates it (see :func:`paired_allocation_blocks`).
+    """
+    region = last.parent_graph
+    if not any(region is left for left in regions_left_by_jump(jump)):
+        return False  # The jump stays in the region, or is not in it
+    allocation, jump_block = block_in_region(region, first), block_in_region(region, jump)
+    while allocation is jump_block:
+        if allocation is first:
+            return True
+        region = allocation
+        allocation, jump_block = block_in_region(region, first), block_in_region(region, jump)
+
+    # Search for a path from the allocation to the jump on which the container is not deallocated
+    visited, stack = {allocation}, [allocation]
+    while stack:
+        block = stack.pop()
+        if block is jump_block:
+            return True
+        if block is last:
+            continue
+        for successor in block.parent_graph.successors(block):
+            if successor not in visited:
+                visited.add(successor)
+                stack.append(successor)
+    return False
 
 
 class DominatorTree:

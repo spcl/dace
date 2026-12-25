@@ -20,6 +20,7 @@ TensorOrTensors = str | Sequence[str]
 
 
 @op_repository.replaces("torch.autograd.backward")
+@op_repository.infers_result(lambda descriptors, *arguments, **keywords: ())
 def backward(
     pv: newast.ProgramVisitor,
     sdfg: SDFG,
@@ -112,7 +113,13 @@ def backward(
         state.add_edge(bwd_node, conn_name, write_an, None, sdfg.make_array_memlet(grad_name))
 
 
+def _infer_gradient(descriptors: dict[str, data.Data], arr: str) -> data.Data:
+    parameter = descriptors[arr]
+    return data.Array(parameter.dtype, parameter.shape, storage=parameter.storage, transient=True)
+
+
 @op_repository.replaces_attribute("ParameterArray", "grad")
+@op_repository.infers_result(_infer_gradient)
 def grad(pv: "ProgramVisitor", sdfg: SDFG, state: SDFGState, arr: str) -> str:
     """
     Returns the name of the gradient buffer of the given array.
@@ -150,6 +157,7 @@ def requires_grad_(pv: newast.ProgramVisitor, sdfg: SDFG, state: SDFGState, self
 
 @op_repository.replaces_method("Array", "backward")
 @op_repository.replaces_method("Scalar", "backward")
+@op_repository.infers_result(lambda descriptors, *arguments, **keywords: ())
 def backward_method(pv: newast.ProgramVisitor, sdfg: SDFG, state: SDFGState, self: str, grad: str | None = None):
     """
     Alias for ``torch.autograd.backward(self)``

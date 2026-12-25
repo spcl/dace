@@ -99,7 +99,7 @@ def test_return_both():
     _, (outval, outidx) = _argminmax(pv, sdfg, state, "IN", 1, "min", return_both=True)
 
     IN = np.random.rand(10, 5, 3)
-    OUT_IDX = np.zeros((10, 3), dtype=np.int32)
+    OUT_IDX = np.zeros((10, 3), dtype=np.int64)
     OUT_VAL = np.zeros((10, 3), dtype=np.float64)
 
     sdfg.arrays[outval].transient = False
@@ -107,25 +107,25 @@ def test_return_both():
 
     sdfg(**{"IN": IN.copy(), outval: OUT_VAL, outidx: OUT_IDX})
 
-    np.allclose(OUT_IDX, np.argmin(IN.copy(), axis=1))
-    np.allclose(OUT_VAL, np.min(IN.copy(), axis=1))
+    assert np.array_equal(OUT_IDX, np.argmin(IN.copy(), axis=1))
+    assert np.allclose(OUT_VAL, np.min(IN.copy(), axis=1))
 
 
 def test_argmin_result_type():
 
     @dace.program
     def test_argmin_result(A: dace.float64[10, 5, 3]):
-        return np.argmin(A, axis=1, result_type=dace.int64)
+        return np.argmin(A, axis=1, result_type=dace.int32)
 
     res = test_argmin_result(np.random.rand(10, 5, 3))
-    assert res.dtype == np.int64
+    assert res.dtype == np.int32
 
     @dace.program
     def test_argmin_result(A: dace.float64[10, 5, 3]):
         return np.argmin(A, axis=1)
 
     res = test_argmin_result(np.random.rand(10, 5, 3))
-    assert res.dtype == np.int32
+    assert res.dtype == np.int64
 
 
 @compare_numpy_output()
@@ -180,6 +180,31 @@ my_none = None
 @compare_numpy_output()
 def test_reduce_global_None(A: dace.float64[10, 5, 3]):
     return np.mean(A, axis=my_none)
+
+
+def test_reduction_into_its_own_operand():
+    """A reduction whose result is written back into the array it reduces.
+
+    The result has to be computed against the operand as it stood: reducing
+    straight into ``tmp[i]`` destroys that element's contribution (the
+    accumulator is initialized to the identity first) and races the map's own
+    reads against its accumulation, which is silently wrong rather than
+    detectably so.
+    """
+
+    @dace.program
+    def running_sum(A: dace.float64[20]):
+        tmp = np.copy(A)
+        for i in range(20):
+            tmp[i] = np.sum(tmp)
+        return tmp
+
+    A = np.ones((20,))
+    expected = np.copy(A)
+    for i in range(20):
+        expected[i] = expected.sum()
+
+    assert np.allclose(running_sum(np.copy(A)), expected)
 
 
 def test_scalar_reduction():
@@ -296,6 +321,7 @@ if __name__ == "__main__":
 
     test_mean_reduce_symbolic_shape()
 
+    test_reduction_into_its_own_operand()
     test_scalar_reduction()
     test_degenerate_reduction_explicit()
     test_degenerate_reduction_implicit()

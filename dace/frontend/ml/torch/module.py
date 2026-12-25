@@ -139,6 +139,7 @@ if TORCH_AVAILABLE and ONNX_AVAILABLE:
 
             self.function = None
             self._gradient_buffers: list[str] | None = None
+            self._parameter_tensors: dict[int, Tensor] = {}  # Tensors by ``id`` of the parameter
 
             #: hooks that are executed after onnx graph is imported to an SDFG
             self.post_onnx_hooks: OrderedDict[str, Callable[[DaceModule], None]] = collections.OrderedDict()
@@ -532,15 +533,17 @@ if TORCH_AVAILABLE and ONNX_AVAILABLE:
 
             return inputs, []
 
-        @staticmethod
-        def _tensor_from_param(param) -> Tensor:
+        def _tensor_from_param(self, param) -> Tensor:
             """
-            Extract tensor from parameter while preserving requires_grad flag.
+            Extract tensor from parameter while preserving requires_grad flag. The Python frontend identifies arrays by
+            object, so this returns the same tensor in every call, as long as the memory of the parameter is the same.
 
             :param param: PyTorch parameter.
             :return: Tensor with correct requires_grad setting.
             """
-            t = param.data
+            t = self._parameter_tensors.get(id(param))
+            if t is None or t.data_ptr() != param.data_ptr() or t.shape != param.shape:
+                t = self._parameter_tensors[id(param)] = param.data
             # Accessing .data on a Parameter resets the requires_grad flag
             t.requires_grad = param.requires_grad
             return t

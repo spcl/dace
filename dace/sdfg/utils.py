@@ -5,7 +5,7 @@ import collections
 import copy
 import time
 import warnings
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 import networkx as nx
@@ -1077,6 +1077,22 @@ def get_view_node(state: SDFGState, view: nd.AccessNode) -> nd.AccessNode:
     return memlet_path[-1].dst
 
 
+def copies_to_itself(source: str, target: str, memlet: mm.Memlet) -> bool:
+    """
+    Whether a copy between two access nodes of the same container does nothing, as it reads and writes the same elements.
+
+    Such an edge only orders accesses, for example between the last write of a container in a map and the exit of the
+    map. It must not be executed: another iteration may modify the elements between the read and the write.
+
+    :param source: The name of the container to copy from.
+    :param target: The name of the container to copy to.
+    :param memlet: The memlet of the copy.
+    """
+    if source != target or memlet.is_empty() or memlet.wcr is not None:
+        return False
+    return memlet.other_subset is None or memlet.subset is None or memlet.other_subset == memlet.subset
+
+
 def get_last_view_node(state: SDFGState, view: nd.AccessNode) -> nd.AccessNode:
     """
     Given a view access node, returns the last viewed access node
@@ -1146,6 +1162,30 @@ def get_all_view_edges(state: SDFGState, view: nd.AccessNode) -> list[gr.MultiCo
     return result
 
 
+def references_may_alias(
+    arrays: Mapping[str, dt.Data], first: Iterable[str], second: Iterable[str], references: set[str]
+) -> bool:
+    """
+    Whether two groups of accesses can use the same memory under different names, because one of the names is a
+    reference. A reference can point to any array.
+
+    :param arrays: The descriptor repository.
+    :param first: The names of the containers in the first group.
+    :param second: The names of the containers in the second group.
+    :param references: The names of all references among them.
+    :return: True if two different names may refer to the same memory.
+    """
+    if not references:
+        return False
+    return any(
+        a != b
+        and (a in references or b in references)
+        and not any(name in arrays and isinstance(arrays[name], dt.Scalar) for name in (a, b))
+        for a in first
+        for b in second
+    )
+
+
 def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdge[mm.Memlet]:
     """
     Given a view access node, returns the
@@ -1170,6 +1210,13 @@ def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdg
     # If there is one edge (in/out) that leads (via memlet path) to an access
     # node, and the other side (out/in) has a different number of edges.
     if len(in_edges) == 1 and len(out_edges) != 1:
+        # The 'views' connector marks which endpoint is the view. On the OTHER
+        # endpoint, this edge says the neighbor views `view` -- not the reverse
+        # -- so it is not a viewing edge of `view` at all. Reading it as one
+        # inverts the relation, and two views of each other then send the
+        # chain-following helpers (get_last_view_node) round forever.
+        if in_edges[0].src_conn == "views":
+            return None
         # If the edge is not leading to an access node, fail
         mpath = state.memlet_path(in_edges[0])
         if not isinstance(mpath[0].src, nd.AccessNode):
@@ -1177,6 +1224,8 @@ def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdg
 
         return in_edges[0]
     if len(out_edges) == 1 and len(in_edges) != 1:
+        if out_edges[0].dst_conn == "views":
+            return None
         # If the edge is not leading to an access node, fail
         mpath = state.memlet_path(out_edges[0])
         if not isinstance(mpath[-1].dst, nd.AccessNode):

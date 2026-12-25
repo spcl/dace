@@ -56,11 +56,12 @@ namespace dace {
     };
 
 #if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
-    /// Whether the CPU updates ``T`` atomically without a lock (``std::atomic_ref`` needs a trivially copyable type)
+    /// Whether the CPU updates ``T`` atomically without a lock (``std::atomic_ref`` needs a trivially copyable type).
+    /// Larger types can count as lock-free (``std::complex<double>``), but call libatomic, which programs do not link.
     template <typename T, bool = std::is_trivially_copyable<T>::value>
     struct _cpu_lock_free : std::false_type {};
     template <typename T>
-    struct _cpu_lock_free<T, true> : std::bool_constant<std::atomic_ref<T>::is_always_lock_free> {};
+    struct _cpu_lock_free<T, true> : std::bool_constant<(sizeof(T) <= 8) && std::atomic_ref<T>::is_always_lock_free> {};
 #endif
 
     /// An atomic update with ``wcr`` on the CPU: a compare-and-swap loop where the CPU updates ``T`` without a lock,
@@ -293,6 +294,8 @@ namespace dace {
 
     template <typename T>
     struct _wcr_fixed<ReductionType::Min, T> {
+        // Minimum and maximum keep the old value unless they can compare the new one, i.e., they ignore NaN. This is
+        // the same as ``old = max(old, value)`` in Python.
         static DACE_HDFI T reduce_atomic(T *ptr, const T &value) {
 #ifdef DACE_USE_GPU_ATOMICS
             using A = typename _gpu_atomic<T>::type;
@@ -302,7 +305,7 @@ namespace dace {
 #endif
         }
 
-        DACE_HDFI T operator()(const T &a, const T &b) const { return ::min(a, b); }
+        DACE_HDFI T operator()(const T &a, const T &b) const { return ::min(b, a); }
     };
 
     template <typename T>
@@ -316,7 +319,7 @@ namespace dace {
 #endif
         }
 
-        DACE_HDFI T operator()(const T &a, const T &b) const { return ::max(a, b); }
+        DACE_HDFI T operator()(const T &a, const T &b) const { return ::max(b, a); }
     };
 
     // Specialization for floating point types
@@ -326,7 +329,7 @@ namespace dace {
             return wcr_custom<float>::reduce_atomic(_wcr_fixed<ReductionType::Min, float>(), ptr, value);
         }
 
-        DACE_HDFI float operator()(const float &a, const float &b) const { return ::min(a, b); }
+        DACE_HDFI float operator()(const float &a, const float &b) const { return ::min(b, a); }
     };
 
     template <>
@@ -335,7 +338,7 @@ namespace dace {
             return wcr_custom<float>::reduce_atomic(_wcr_fixed<ReductionType::Max, float>(), ptr, value);
         }
 
-        DACE_HDFI float operator()(const float &a, const float &b) const { return ::max(a, b); }
+        DACE_HDFI float operator()(const float &a, const float &b) const { return ::max(b, a); }
     };
 
     template <>
@@ -344,7 +347,7 @@ namespace dace {
             return wcr_custom<double>::reduce_atomic(_wcr_fixed<ReductionType::Min, double>(), ptr, value);
         }
 
-        DACE_HDFI double operator()(const double &a, const double &b) const { return ::min(a, b); }
+        DACE_HDFI double operator()(const double &a, const double &b) const { return ::min(b, a); }
     };
 
     template <>
@@ -353,7 +356,7 @@ namespace dace {
             return wcr_custom<double>::reduce_atomic(_wcr_fixed<ReductionType::Max, double>(), ptr, value);
         }
 
-        DACE_HDFI double operator()(const double &a, const double &b) const { return ::max(a, b); }
+        DACE_HDFI double operator()(const double &a, const double &b) const { return ::max(b, a); }
     };
     // End of specialization
 

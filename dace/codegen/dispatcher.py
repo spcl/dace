@@ -5,7 +5,8 @@ flexible code generation with multiple backends by dispatching certain
 functionality to registered code generators based on user-defined predicates.
 """
 
-from collections.abc import Callable
+import contextlib
+from collections.abc import Callable, Iterator
 from enum import auto
 
 from dace import attr_enum, config, dtypes, nodes
@@ -137,6 +138,18 @@ class DefinedMemlets:
                     return
 
         raise KeyError(f"Variable {name} has not been defined")
+
+    @contextlib.contextmanager
+    def preserved(self) -> Iterator[None]:
+        """
+        Undoes all changes to the variables on exit. Use this for code that leaves the current scope early, as the
+        code generated after it still uses the variables.
+        """
+        saved = [scope.copy() for _, scope, _ in self._scopes]
+        yield
+        for (_, scope, _), saved_scope in zip(self._scopes, saved, strict=True):
+            scope.clear()
+            scope.update(saved_scope)
 
 
 #############################################################################
@@ -663,6 +676,9 @@ class TargetDispatcher:
         """Dispatches a code generator for a memory copy operation."""
         if edge.data.is_empty():
             return
+        if isinstance(src_node, nodes.AccessNode) and isinstance(dst_node, nodes.AccessNode):
+            if sdutil.copies_to_itself(src_node.data, dst_node.data, edge.data):
+                return
         state = cfg.state(state_id)
         target = self.get_copy_dispatcher(src_node, dst_node, edge, sdfg, state)
         if target is None:

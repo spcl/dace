@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
+import builtins
 import collections.abc
 import contextlib
 import math
@@ -721,7 +722,7 @@ def symtype(expr):
     else:
         raise TypeError(
             'Cannot infer symbolic type from expression "{}" with symbols [{}]'.format(
-                str(expr), ", ".join([str(s) + ": " + str(s.dtype) for s in symlist(expr)])
+                str(expr), ", ".join([str(s) + ": " + str(s.dtype) for s in symlist(expr).values()])
             )
         )
 
@@ -971,6 +972,8 @@ def sympy_to_dace(exprs, symbol_map=None):
                     try:
                         repl[atom] = symbol_map[atom.name]
                     except KeyError:
+                        if isinstance(atom, symbol):
+                            continue
                         # Symbol is not in map, create a DaCe symbol with same assumptions
                         repl[atom] = symbol(atom.name, **atom.assumptions0)
             exprs[i] = expr.subs(repl)
@@ -1005,6 +1008,7 @@ _builtin_userfunctions = {
     "py_floor",
     "int_ceil",
     "ipow",
+    "pyindex",
     "abs",
     "Abs",
     "min",
@@ -1327,6 +1331,25 @@ class ipow(sympy.Function):
     def _eval_is_positive(self):
         base, _exp = self.args
         if base.is_positive:
+            return True
+
+
+class pyindex(sympy.Function):
+    """
+    The position that the index ``x`` of a dimension with size ``y`` refers to, as in Python: ``x + y if x < 0 else x``.
+    Positions outside of the dimension are not detected, and the end of a slice (``x == y``) stays the same.
+    """
+
+    @classmethod
+    def eval(cls, x, y):
+        if x.is_Number:
+            return x + y if x.is_negative else x
+
+    def _eval_is_integer(self):
+        return True
+
+    def _eval_is_nonnegative(self):
+        if self.args[1].is_nonnegative is True:
             return True
 
 
@@ -2244,6 +2267,10 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         "RightShift": right_shift,
         "left_shift": left_shift,
         "right_shift": right_shift,
+        "pyindex": pyindex,
+        "id": sympy.Symbol("id"),
+        "diag": sympy.Symbol("diag"),
+        "jn": sympy.Symbol("jn"),
         **_SERIALIZED_OPERATOR_FUNCTIONS,
     }
     _constants = {
@@ -2589,6 +2616,18 @@ def _rewrite_typed_complex(m: re.Match) -> str:
     return f"dace.{dtype}(complex({re_val}, {sign}{m.group('im')}))"
 
 
+def _parsed_equality(relation: type[sympy.Rel], left: Any, right: Any) -> sympy.Basic:
+    """
+    Creates ``left == right`` or ``left != right`` while parsing a string. Names without a known type become integer
+    symbols, for which SymPy decides that ``x == 2.5`` is false, although ``x`` can be a floating-point container.
+    """
+    operands = sympy.Tuple(left, right)
+    if any(not number.is_Integer for number in operands.atoms(sympy.Number)):
+        untyped = [each for each in operands.free_symbols if not isinstance(each, symbol)]
+        operands = operands.xreplace({each: symbol(each.name, dtypes.float64) for each in untyped})
+    return relation(*operands)
+
+
 _PYSTR2SYM_locals = {
     "abs": sympy.Abs,
     "min": sympy.Min,
@@ -2597,7 +2636,9 @@ _PYSTR2SYM_locals = {
     "False": sympy.false,
     "GtE": sympy.Ge,
     "LtE": sympy.Le,
-    "NotEq": sympy.Ne,
+    "Eq": lambda left, right: _parsed_equality(sympy.Eq, left, right),
+    "Ne": lambda left, right: _parsed_equality(sympy.Ne, left, right),
+    "NotEq": lambda left, right: _parsed_equality(sympy.Ne, left, right),
     "floor": sympy.floor,
     "ceil": sympy.ceiling,
     "round": ROUND,
@@ -2650,6 +2691,23 @@ _PYSTR2SYM_locals = {
 # _clash1 enables all one-letter variables like N as symbols
 # _clash also allows pi, beta, zeta and other common greek letters
 _PYSTR2SYM_locals.update(_sympy_clash)
+
+
+#: Names in an expression that are neither called nor keyword arguments
+_VARIABLE_NAME = re.compile(r"(?<![\w.])[A-Za-z_]\w*\b(?!\s*(?:\(|=[^=]))")
+
+
+def _parsing_names(expr: str) -> dict[str, Any]:
+    """
+    The names that SymPy should use to parse an expression. Variables can have the same name as a function of SymPy, such
+    as ``shape``, ``field`` or ``limit``, or of Python, such as ``bin`` or ``sum``.
+    """
+    variables = {
+        name: symbol(name)
+        for name in _VARIABLE_NAME.findall(expr)
+        if name not in _PYSTR2SYM_locals and any(callable(getattr(module, name, None)) for module in (sympy, builtins))
+    }
+    return {**_PYSTR2SYM_locals, **variables} if variables else _PYSTR2SYM_locals
 
 
 def symbol_replacements(
@@ -2748,7 +2806,8 @@ def _pystr_to_symbolic_uncached(expr, symbol_map=None, simplify=None) -> sympy.B
             expr = unparse(PythonOpToSympyConverter().visit(ast.parse(expr).body[0]))
 
     # TODO: support SymExpr over-approximated expressions
-    result = sympy.sympify(expr, _PYSTR2SYM_locals, evaluate=simplify)
+    names = _parsing_names(expr) if isinstance(expr, str) else _PYSTR2SYM_locals
+    result = sympy.sympify(expr, names, evaluate=simplify)
     if isinstance(result, bool):
         # SymPy parses the literals ``True``/``False`` to Python bools; keep them as
         # SymPy booleans so they stay distinct from the integers ``1``/``0``.
@@ -2829,6 +2888,10 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
             return f"{expr.func}[{indices}]"
         if self.cpp_mode and str(expr.func) in TYPECAST_CPP:
             return f"{TYPECAST_CPP[str(expr.func)]}({self._print(expr.args[0])})"
+        if self.cpp_mode and str(expr.func) == "pyindex":
+            # Compilers can vectorize accesses with a conditional expression, as opposed to a modulo operation
+            index, size = (self._print(arg) for arg in expr.args)
+            return f"((({index}) < 0) ? (({index}) + ({size})) : ({index}))"
         if str(expr.func) == "AND":
             return f"(({self._print(expr.args[0])}) and ({self._print(expr.args[1])}))"
         if str(expr.func) == "OR":
@@ -3223,6 +3286,13 @@ def equal(a: SymbolicType, b: SymbolicType, is_length: bool = True) -> bool | No
                 return None
 
     if any(args is None for args in args):
+        return False
+
+    # Most comparisons are of the same expression or of two numbers, which do not need the solver
+    a, b = (sympy.sympify(arg) for arg in args)
+    if a == b:
+        return True
+    if a.is_Integer and b.is_Integer:
         return False
 
     facts = []

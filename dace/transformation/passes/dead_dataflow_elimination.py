@@ -1,8 +1,13 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import ast
+import functools
 from collections import defaultdict
+from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+
+import networkx as nx
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, properties
 from dace.frontend.python import astutils
@@ -92,13 +97,21 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
             descendant_reads = set().union(*(access_sets[succ][0] for succ in descendants))
             no_longer_used: set[str] = {data for data in writes if data not in descendant_reads}
 
-            # Compute dead nodes
-            dead_nodes: list[nodes.Node] = []
+            # Compute dead nodes, in the order in which they are found
+            found: dict[nodes.Node, None] = {}
+
+            # Many paths can start at the same code node, whose code does not change until all dead nodes are found
+            @functools.cache
+            def has_side_effects(node: nodes.CodeNode) -> bool:
+                return node.has_side_effects(sdfg)
 
             # Propagate deadness backwards within a state
             for node in sdutil.dfs_topological_sort(state, reverse=True):
-                if self._is_node_dead(node, sdfg, state, dead_nodes, no_longer_used, access_sets[state]):
-                    dead_nodes.append(node)
+                if self._is_node_dead(
+                    node, sdfg, state, found.keys(), no_longer_used, access_sets[state], has_side_effects
+                ):
+                    found[node] = None
+            dead_nodes = list(found)
 
             # Data that a live view writes to stays (the view writes through it). It precedes the view in the
             # backward traversal, so the view's liveness is only known now (and a view of a view revives the next).
@@ -156,6 +169,11 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
             #############################################
             # Removal
             #############################################
+            successors = {
+                node: state.successors(node)
+                for node in state.data_nodes()
+                if node not in dead_nodes and state.in_degree(node) > 0
+            }
             predecessor_nsdfgs: dict[nodes.NestedSDFG, set[str]] = defaultdict(set)
             for node in dead_nodes:
                 # Remove memlet paths and connectors pertaining to dead nodes
@@ -215,6 +233,8 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                     state.remove_node(node)
                     result[state].add(node)
 
+            self._keep_order_of_accesses(state, successors)
+
             # Prune now-dead connectors
             for node, dead_conns in predecessor_nsdfgs.items():
                 for conn in dead_conns:
@@ -237,6 +257,29 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
 
         return result or None
 
+    @staticmethod
+    def _keep_order_of_accesses(state: SDFGState, successors: dict[nodes.AccessNode, list[nodes.Node]]) -> None:
+        """
+        Adds empty memlets if a removed read was the only edge that orders a write before other accesses of the same
+        data. For example, a map can read an array that is set to zero before, for a value that is not used, and add
+        to the same array. Without the edge, the initialization would be unordered, and dead.
+
+        :param state: The state, after dead nodes were removed.
+        :param successors: The successors that written access nodes had before.
+        """
+        remaining = set(state.nodes())
+        for node, previous in successors.items():
+            if node not in remaining:
+                continue
+            for successor in dtypes.deduplicate(previous):
+                if successor not in remaining or successor in state.successors(node):
+                    continue
+                if any(
+                    isinstance(other, nodes.AccessNode) and other.data == node.data
+                    for other in nx.descendants(state.nx, successor)
+                ):
+                    state.add_nedge(node, successor, Memlet())
+
     def report(self, pass_retval: dict[SDFGState, set[str]]) -> str:
         n = sum(len(v) for v in pass_retval.values())
         return f"Eliminated {n} nodes in {len(pass_retval)} states: {pass_retval}"
@@ -246,9 +289,10 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         node: nodes.Node,
         sdfg: SDFG,
         state: SDFGState,
-        dead_nodes: set[nodes.Node],
+        dead_nodes: AbstractSet[nodes.Node],
         no_longer_used: set[str],
         access_set: tuple[set[str], set[str]],
+        has_side_effects: Callable[[nodes.CodeNode], bool],
     ) -> bool:
         # Conditions for dead node:
         # * All successors are dead
@@ -257,30 +301,30 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         # * Dead tasklets may not contain any callbacks
         # * Library nodes being dead depend on configuration (and side-effects)
 
-        # Check that all successors are dead
+        # Check that all successors are dead. An empty memlet to a scope exit only marks the end of the scope
         live_edges = [e for e in state.out_edges(node) if e.dst not in dead_nodes]
-        if live_edges:
-            # An empty memlet from data to a scope exit does not read the data, but only keeps the node in the scope
-            if not isinstance(node, nodes.AccessNode) or any(
-                not isinstance(e.dst, nodes.ExitNode) or not e.data.is_empty() for e in live_edges
-            ):
-                return False
-            # Other nodes of the same data may read it
-            if any(
+        if any(not isinstance(e.dst, nodes.ExitNode) or not e.data.is_empty() for e in live_edges):
+            return False
+        # Other nodes of the same data in the scope may read it
+        if (
+            live_edges
+            and isinstance(node, nodes.AccessNode)
+            and any(
                 other is not node and other.root_data == node.root_data and state.out_degree(other) > 0
                 for other in state.data_nodes()
-            ):
-                return False
+            )
+        ):
+            return False
 
         # Determine on a case-by-case basis
         if isinstance(node, nodes.LibraryNode):
             # Library nodes must not have any side effects to be considered dead
             if self.skip_library_nodes:
                 return False
-            return not node.has_side_effects(sdfg)
-        elif isinstance(node, nodes.Tasklet):
-            # If a tasklet has any callbacks, mark as "live" due to potential side effects
-            return not node.has_side_effects(sdfg)
+            return not has_side_effects(node)
+        elif isinstance(node, nodes.CodeNode):
+            # If a tasklet or nested SDFG has any callbacks, mark as "live" due to potential side effects
+            return not has_side_effects(node)
 
         elif isinstance(node, nodes.AccessNode):
             # Search for names that are disallowed to remove
@@ -310,7 +354,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
 
                 for l in state.memlet_tree(e).leaves():
                     # If data is connected to a side-effect tasklet/library node, cannot remove
-                    if isinstance(l.src, nodes.CodeNode) and l.src.has_side_effects(sdfg):
+                    if isinstance(l.src, nodes.CodeNode) and has_side_effects(l.src):
                         return False
 
                     # If data is connected to a tasklet through a pointer and more than 1 element is accessed,

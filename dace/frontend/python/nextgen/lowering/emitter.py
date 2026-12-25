@@ -1,0 +1,254 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""
+Schedule tree emitter, through which lowering rules add nodes. Unexpected types of nodes are a bug and raise an error.
+"""
+
+import itertools
+import warnings
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from typing import Any, NamedTuple
+
+from dace import dtypes, subsets, symbolic
+from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.nextgen.common import TreeVerificationError
+from dace.frontend.python.preprocessing import ModuloConverter
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
+from dace.sdfg import nodes
+from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.sdfg.sdfg import InterstateEdge
+
+#: Schedule tree node types the frontend is allowed to produce.
+FRONTEND_LEGAL_NODES: frozenset[type[tn.ScheduleTreeNode]] = frozenset(
+    {
+        tn.TaskletNode,
+        tn.LibraryCall,
+        tn.ReplacementCallNode,
+        tn.CopyNode,
+        tn.ViewNode,
+        tn.RefSetNode,
+        tn.AssignNode,
+        tn.DynScopeCopyNode,
+        tn.MapScope,
+        tn.ConsumeScope,
+        tn.LoopScope,
+        tn.ForScope,
+        tn.WhileScope,
+        tn.IfScope,
+        tn.ElifScope,
+        tn.ElseScope,
+        tn.BreakNode,
+        tn.ContinueNode,
+        tn.ReturnNode,
+        tn.PythonCallbackNode,
+        tn.FunctionCallScope,
+        tn.NamedRegionScope,
+        tn.SDFGCallNode,
+        tn.AllocNode,
+    }
+)
+
+
+def _convert_modulo(code: CodeBlock | None) -> CodeBlock | None:
+    """Converts Python's ``%`` operator, which differs from the C operator that SDFGs use for negative numbers."""
+    if code is None or code.language != dtypes.Language.Python or "%" not in code.as_string:
+        return code
+    return CodeBlock([ModuloConverter().visit(statement) for statement in code.code])
+
+
+def _to_sdfg_semantics(node: tn.ScheduleTreeNode) -> None:
+    """
+    Converts the code of a node to the semantics of SDFGs in place. Callbacks do not change, as they run in Python.
+    """
+    if isinstance(node, tn.TaskletNode):
+        if isinstance(node.node, nodes.Tasklet):
+            node.node.code = _convert_modulo(node.node.code)
+    elif isinstance(node, tn.AssignNode):
+        node.value = _convert_modulo(node.value)
+        node.edge.assignments = {
+            name: _convert_modulo(CodeBlock(value)).as_string if "%" in str(value) else value
+            for name, value in node.edge.assignments.items()
+        }
+    elif isinstance(node, (tn.IfScope, tn.ElifScope)):
+        node.condition = _convert_modulo(node.condition)
+    elif isinstance(node, tn.LoopScope):
+        node.loop.loop_condition = _convert_modulo(node.loop.loop_condition)
+        node.loop.init_statement = _convert_modulo(node.loop.init_statement)
+        node.loop.update_statement = _convert_modulo(node.loop.update_statement)
+    elif isinstance(node, tn.ConsumeScope):
+        node.node.consume.condition = _convert_modulo(node.node.consume.condition)
+
+
+class Checkpoint(NamedTuple):
+    """A point in the lowering of a scope."""
+
+    position: int  #: The number of nodes in the scope
+    warnings: int  #: The number of warnings
+
+
+class TreeEmitter:
+    """Appends frontend-legal nodes to the current scope of a schedule tree."""
+
+    def __init__(self, root: tn.ScheduleTreeRoot):
+        self.root = root
+        self._scope_stack: list[tn.ScheduleTreeScope] = [root]
+        #: The innermost dataflow scope in which each container was created, if any
+        self.created_in: dict[str, tn.DataflowScope] = {}
+        self.views: dict[str, Memlet] = {}  #: The part of another container that each view refers to
+        #: The original container and the order of its dimensions for each view that is a transposition
+        self.transposed_views: dict[str, tuple[str, list[int]]] = {}
+        #: Copies of parts of other containers that are views in NumPy, but that DaCe cannot represent as a view
+        self.reversed_copies: dict[str, str] = {}
+        self._outdated_copies: set[str] = set()
+        self._warnings: list[str] = []
+
+    @property
+    def current_scope(self) -> tn.ScheduleTreeScope:
+        return self._scope_stack[-1]
+
+    @property
+    def in_dataflow_scope(self) -> bool:
+        """Whether the current scope is in a map or consume scope, where interstate edges cannot be used."""
+        return any(isinstance(scope, tn.DataflowScope) for scope in self._scope_stack)
+
+    @property
+    def enclosing_map_params(self) -> list[str]:
+        """The parameters of all surrounding maps, starting with the outermost one."""
+        params: list[str] = []
+        for scope in self._scope_stack:
+            if isinstance(scope, tn.MapScope):
+                params.extend(scope.node.map.params)
+        return params
+
+    def emit(self, node: tn.ScheduleTreeNode) -> tn.ScheduleTreeNode:
+        """
+        Appends a node to the current scope.
+
+        :raises TreeVerificationError: If the frontend may not create this type of node.
+        """
+        if type(node) not in FRONTEND_LEGAL_NODES:
+            raise TreeVerificationError(
+                f"Attempted to emit non-frontend-legal node type {type(node).__name__}. "
+                "This is a frontend bug: statements must lower to semantic nodes or "
+                "explicit Python callbacks."
+            )
+        _to_sdfg_semantics(node)
+        if isinstance(node, tn.ViewNode):
+            self.views[node.target] = node.memlet
+        self.current_scope.add_child(node)
+        if self.reversed_copies:
+            self._check_reversed_copies(node)
+        return node
+
+    def add_reversed_copy(self, container: str, source: str) -> None:
+        """
+        Declares that a container has the elements of a reversed slice (``b = a[::-1]``). It is a view in NumPy, so that
+        the program is rejected if it modifies one of the containers and uses the other one later.
+        """
+        self.reversed_copies[container] = source
+        self._outdated_copies.discard(container)
+
+    def _check_reversed_copies(self, node: tn.ScheduleTreeNode) -> None:
+        read = {memlet.data for memlet in node.input_memlets(self.root)}
+        written = {memlet.data for memlet in node.output_memlets(self.root)}
+        invalid = (read & self._outdated_copies) | (written & self.reversed_copies.keys())
+        if invalid:
+            container = min(invalid)
+            raise DaceSyntaxError(
+                None,
+                None,
+                f'"{container}" is a reversed view of "{self.reversed_copies[container]}", which cannot be modified in '
+                "a DaCe program. Copy the array explicitly (a[::-1].copy()), or write to the original array",
+            )
+        self._outdated_copies |= {name for name, source in self.reversed_copies.items() if source in written}
+
+    @contextmanager
+    def scope(self, scope_node: tn.ScheduleTreeScope) -> Iterator[tn.ScheduleTreeScope]:
+        """Emits a scope node and makes it the current scope."""
+        self.emit(scope_node)
+        self._scope_stack.append(scope_node)
+        last_container = next(reversed(self.root.containers), None)
+        try:
+            yield scope_node
+        finally:
+            self._scope_stack.pop()
+            if isinstance(scope_node, tn.DataflowScope):
+                for name in itertools.takewhile(lambda name: name != last_container, reversed(self.root.containers)):
+                    self.created_in.setdefault(name, scope_node)
+
+    def emit_tasklet(
+        self, label: str, code: str, in_memlets: dict[str, Memlet], out_memlets: dict[str, Memlet]
+    ) -> tn.ScheduleTreeNode:
+        """Emits a tasklet whose connectors are the keys of the given memlets."""
+        tasklet = nodes.Tasklet(label, set(in_memlets), set(out_memlets), code)
+        return self.emit(tn.TaskletNode(node=tasklet, in_memlets=in_memlets, out_memlets=out_memlets))
+
+    def emit_mapped_tasklet(
+        self,
+        label: str,
+        ranges: Mapping[str, tuple[Any, Any, Any]],
+        code: str,
+        in_memlets: dict[str, Memlet],
+        out_memlets: dict[str, Memlet],
+        map_label: str | None = None,
+    ) -> None:
+        """
+        Emits a map that contains one tasklet.
+
+        :param label: The name of the tasklet.
+        :param ranges: The range of each map parameter.
+        :param code: The code of the tasklet.
+        :param in_memlets: The input memlets of the tasklet by connector.
+        :param out_memlets: The output memlets of the tasklet by connector.
+        :param map_label: The name of the map, which is the name of the tasklet by default.
+        """
+        map_ = nodes.Map(map_label or label, list(ranges), subsets.Range(list(ranges.values())))
+        with self.scope(tn.MapScope(node=nodes.MapEntry(map_), children=[])):
+            self.emit_tasklet(label, code, in_memlets, out_memlets)
+
+    def emit_view(self, target: str, source: str, memlet: Memlet | None = None) -> None:
+        """
+        Emits a view.
+
+        :param target: The name of the view.
+        :param source: The name of the container that it refers to.
+        :param memlet: The part of the container that it refers to, or None for all of it.
+        """
+        source_descriptor, view_descriptor = self.root.containers[source], self.root.containers[target]
+        if memlet is None:
+            memlet = Memlet.from_array(source, source_descriptor)
+        self.emit(tn.ViewNode(target, source, memlet, src_desc=source_descriptor, view_desc=view_descriptor))
+
+    def define_symbol(self, name: str, expression: str, dtype: dtypes.typeclass | None = None) -> None:
+        """
+        Assigns a symbol, which can be used in shapes and ranges, from an expression that is evaluated at this point.
+
+        :param name: The name of the symbol.
+        :param expression: The expression, which can read containers.
+        :param dtype: The type of the symbol, or None if the program already contains it.
+        """
+        if dtype is not None:
+            self.root.symbols[name] = symbolic.symbol(name, dtype)
+        edge = InterstateEdge(assignments={name: expression})
+        self.emit(tn.AssignNode(name=name, value=CodeBlock(expression), edge=edge))
+
+    def warn(self, message: str) -> None:
+        """Adds a warning about the emitted code, which is shown at the end unless the code is discarded."""
+        self._warnings.append(message)
+
+    def show_warnings(self) -> None:
+        """Shows each warning once."""
+        for message in dict.fromkeys(self._warnings):
+            warnings.warn(message)
+
+    def checkpoint(self) -> Checkpoint:
+        """Returns a mark for the current scope (see :meth:`rollback`)."""
+        return Checkpoint(len(self.current_scope.children), len(self._warnings))
+
+    def rollback(self, mark: Checkpoint) -> None:
+        """
+        Discards the nodes that were emitted into the current scope after a checkpoint, but keeps their containers.
+        """
+        del self.current_scope.children[mark.position :]
+        del self._warnings[mark.warnings :]

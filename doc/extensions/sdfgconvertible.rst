@@ -100,6 +100,15 @@ Caveats and recommendations
 * ``__sdfg__`` is called every time the parent program is parsed. If
   generating the SDFG is expensive, cache it on the object and key the cache
   on the relevant compile-time arguments.
+* If the ``frontend.parse_jobs`` configuration entry is not 1, the
+  next-generation Python frontend can call ``__sdfg__`` in a copy of the
+  process or in another thread, once per call in the program, and in order
+  for calls of the same object. If ``__sdfg__`` parses a DaCe program, it
+  is called again in the original process, which finds the SDFG of that
+  program instead of parsing it. Changes that a copy makes to Python objects
+  are lost. Set the attribute ``can_parse_in_worker`` of the class to
+  ``False`` if other parts of the program depend on them, or if ``__sdfg__``
+  uses resources that a copy cannot, such as MPI or a GPU.
 * The returned SDFG must be self-contained - any state it depends on at
   runtime must either be passed through arguments or exposed via
   ``__sdfg_closure__`` / ``closure_resolver``.

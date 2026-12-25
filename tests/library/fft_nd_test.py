@@ -108,13 +108,18 @@ def test_only_a_transform_that_skips_an_axis_or_repeats_one_sets_the_node_axes(a
 
 @pytest.mark.parametrize("axes", [(), (2,), (-3,)])
 def test_empty_or_out_of_range_axes_are_refused(axes):
+    """The replacement refuses these axes. If the call runs in Python instead, NumPy refuses all but the empty ones."""
 
     @dace.program
     def tester_empty_or_out_of_range_axes_are_refused(x: dace.complex128[4, 5]):
         return np.fft.fftn(x, axes=axes)
 
-    with pytest.raises((ValueError, NotImplementedError)):
-        tester_empty_or_out_of_range_axes_are_refused.to_sdfg(simplify=False)
+    x = np.random.rand(4, 5) + 0j
+    if axes == () and dace.Config.get_bool("frontend", "use_nextgen"):
+        assert np.allclose(tester_empty_or_out_of_range_axes_are_refused(x), np.fft.fftn(x, axes=axes))
+    else:
+        with pytest.raises((ValueError, IndexError, NotImplementedError)):
+            tester_empty_or_out_of_range_axes_are_refused(x)
 
 
 def complex_array(shape, order="C") -> np.ndarray:

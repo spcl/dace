@@ -2,20 +2,17 @@
 """Interchange conditional blocks with nested map regions."""
 
 import copy
-import itertools
 
 from dace import dtypes
 from dace import sdfg as sd
-from dace import subsets as sbs
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg import dealias
 from dace.sdfg import utils as sdutil
 from dace.sdfg.nodes import MapEntry, MapExit, NestedSDFG
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 from dace.sdfg.utils import set_nested_sdfg_parent_references
-from dace.transformation import transformation
+from dace.transformation import helpers, transformation
 
 
 @transformation.explicit_cf_compatible
@@ -36,6 +33,14 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
         if len(self.cond_block.branches) != 1:
             return False
         branch: ControlFlowRegion = self.cond_block.branches[0][1]
+
+        # Only states can be moved out of the branch, as opposed to, e.g., loops, or a break that ends a loop around it
+        if any(not isinstance(block, SDFGState) for block in branch.nodes()):
+            return False
+
+        # Assignments in the branch would be evaluated without the condition
+        if any(edge.data.assignments for edge in branch.all_interstate_edges()):
+            return False
 
         # Each state in the branch is either empty or only contains maps
         for state in branch.states():
@@ -60,7 +65,7 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
 
         # Prepend the condition computation
         cond_sym = graph.sdfg.add_symbol(f"{self.cond_block.label}_cond", dtypes.bool, find_new_name=True)
-        graph.sdfg.add_state_before(self.cond_block, assignments={cond_sym: branch_cond.as_string})
+        graph.add_state_before(self.cond_block, assignments={cond_sym: branch_cond.as_string})
         cond_syms = [cond_sym]
         branch_cond = CodeBlock(cond_sym)
 
@@ -70,128 +75,23 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
                 if not isinstance(node, MapEntry):
                     continue
 
-                body = list(state.all_nodes_between(node, state.exit_node(node)))
-                if len(body) == 1 and isinstance(body[0], NestedSDFG):
+                body = state.scope_subgraph(node, include_entry=False, include_exit=False)
+                if len(body.nodes()) == 1 and isinstance(body.nodes()[0], NestedSDFG):
                     continue
-
-                # Get inputs and outputs of the nested SDFG
-                map_exit = state.exit_node(node)
-                inputs = set()
-                outputs = set()
-                for edge in state.out_edges(node):
-                    if edge.data.data is not None:
-                        inputs.add(edge.data.data)
-                for edge in state.in_edges(map_exit):
-                    if edge.data.data is not None:
-                        outputs.add(edge.data.data)
-
-                # Create the nested SDFG and add all symbols
-                sym_mapping = {s: s for s in list(state.sdfg.symbols.keys()) + node.map.params}
-                nsdfg = state.add_nested_sdfg(
-                    sd.SDFG("map_body", parent=state),
-                    inputs=inputs,
-                    outputs=outputs,
-                    symbol_mapping=sym_mapping,
-                )
-                for sym, dt in state.sdfg.symbols.items():
-                    if sym not in nsdfg.sdfg.symbols:
-                        nsdfg.sdfg.add_symbol(sym, dt)
-                for a, desc in state.sdfg.arrays.items():
-                    if desc.transient:
-                        nsdfg.sdfg.add_datadesc(a, desc)
-
-                start_state = nsdfg.sdfg.add_state(is_start_block=True)
-                copy_mapping = {}
-                for n in body:
-                    new_n = copy.deepcopy(n)
-                    start_state.add_node(new_n)
-                    copy_mapping[n] = new_n
-
-                # A connector covers the union of the windows of its container that cross the boundary
-                windows = {}
-                for boundary_edge in itertools.chain(state.out_edges(node), state.in_edges(map_exit)):
-                    name = boundary_edge.data.data
-                    if name is None or boundary_edge.data.subset is None:
-                        continue
-                    if name in windows:
-                        windows[name] = sbs.union(windows[name], boundary_edge.data.subset)
-                    else:
-                        windows[name] = copy.deepcopy(boundary_edge.data.subset)
-
-                # Rebase crossing memlets by the connector window's origin
-                for n in body + [map_exit]:
-                    for edge in state.in_edges(n):
-                        src = None
-                        src_conn = edge.src_conn
-                        dst = None
-                        dst_conn = edge.dst_conn
-                        memlet = copy.deepcopy(edge.data)
-
-                        if edge.src in copy_mapping:
-                            src = copy_mapping[edge.src]
-                        elif edge.src is node:
-                            if edge.data.data is None:
-                                continue
-                            src = start_state.add_access(edge.data.data)
-                            src_conn = None
-                            if memlet.subset is not None and windows.get(edge.data.data) is not None:
-                                memlet.subset.offset(windows[edge.data.data], True)
-                        if edge.dst in copy_mapping:
-                            dst = copy_mapping[edge.dst]
-                        elif edge.dst is map_exit:
-                            if edge.data.data is None:
-                                continue
-                            dst = start_state.add_access(edge.data.data)
-                            dst_conn = None
-                            if memlet.subset is not None and windows.get(edge.data.data) is not None:
-                                memlet.subset.offset(windows[edge.data.data], True)
-                        start_state.add_edge(src, src_conn, dst, dst_conn, memlet)
-
-                def _connector_memlet(memlet):
-                    # An other subset of a different rank no longer refers to this edge's other end
-                    result = copy.deepcopy(memlet)
-                    desc = state.sdfg.arrays.get(result.data, None)
-                    if (
-                        result.other_subset is not None
-                        and desc is not None
-                        and result.other_subset.dims() != len(desc.shape)
-                    ):
-                        result.other_subset = None
-                    return result
-
-                def _add_connector(edges, to_nested):
-                    seen = set()
-                    for edge in edges:
-                        name = edge.data.data
-                        if name in seen:
-                            continue
-                        if name is not None:
-                            seen.add(name)
-                            if name not in nsdfg.sdfg.arrays:
-                                desc = copy.deepcopy(state.sdfg.arrays[name])
-                                desc.shape = windows[name].size()
-                                nsdfg.sdfg.add_datadesc(name, desc)
-                        memlet = _connector_memlet(edge.data)
-                        if name is not None:
-                            memlet.subset = copy.deepcopy(windows[name])
-                        if to_nested:
-                            state.add_edge(edge.src, edge.src_conn, nsdfg, name, memlet)
-                        else:
-                            state.add_edge(nsdfg, name, edge.dst, edge.dst_conn, memlet)
-
-                _add_connector(state.out_edges(node), True)
-                _add_connector(state.in_edges(state.exit_node(node)), False)
-
-                state.remove_nodes_from(body)
-                dealias.integrate_nested_sdfg(nsdfg.sdfg)
+                helpers.nest_state_subgraph(state.sdfg, state, body, name="map_body")
 
         # Wrap all states in the nested SDFGs with the conditional block
         for state in all_states:
             for node in state.nodes():
                 if not isinstance(node, MapEntry):
                     continue
-                nsdfg: NestedSDFG = list(state.all_nodes_between(node, state.exit_node(node)))[0]
-                assert isinstance(nsdfg, NestedSDFG)
+                # The body nested above, which is the only computation in the
+                # scope. Whatever else the nesting left behind is pure data
+                # movement (access nodes routing a container in and back out),
+                # which is unaffected by the condition.
+                bodies = [n for n in state.all_nodes_between(node, state.exit_node(node)) if isinstance(n, NestedSDFG)]
+                assert len(bodies) == 1
+                nsdfg: NestedSDFG = bodies[0]
                 new_cond_branch = ControlFlowRegion()
                 body = list(nsdfg.sdfg.nodes())
 

@@ -1,0 +1,163 @@
+.. _frontend-pipeline:
+
+From Python Programs to Schedule Trees
+======================================
+
+Prerequisites
+-------------
+
+- :doc:`daceprograms`
+- :ref:`python-frontend`
+- :doc:`/sdfg/schedule_tree`
+
+Scope
+-----
+
+This document describes how the Python frontend works internally, for developers who want to fix or extend it. The code
+is in :mod:`dace.frontend.python.nextgen`. If the :ref:`configuration entry <config>` ``frontend.use_nextgen`` is set
+to ``False``, the classic frontend is used instead (see :doc:`parsing` and :doc:`differences`).
+
+After :doc:`preprocessing <preprocessing>`, which both frontends share, a program goes through four stages. Each of them
+has one task and a result that can be checked:
+
+1. **Canonicalization** (``canonical``) rewrites the Python AST until only a small set of statements is left.
+2. **Semantics** (``semantics``) determines which containers and symbols the names refer to, and the types of expressions.
+3. **Lowering** (``lowering``) creates the nodes of the schedule tree, with one rule for each kind of statement.
+4. **Verification** (``verify.py``) checks the schedule tree.
+
+:func:`~dace.frontend.python.nextgen.build_schedule_tree` runs the stages. The tree is then
+:doc:`converted to an SDFG </sdfg/schedule_tree>`. Call ``program.to_schedule_tree()`` to inspect it.
+
+An example
+----------
+
+.. code-block:: python
+
+    @dace.program
+    def program(A: dace.float64[20], limits: dace.int64[2]):
+        B = np.sqrt(A) * 2
+        for i, limit in enumerate(limits):
+            if A[i] < limit:
+                A[i] = B[limit]
+        print(np.sum(B))
+
+Canonicalization splits expressions such that each statement contains at most one operation, and stores intermediate
+results in temporary names:
+
+.. code-block:: python
+
+    __anf0 = numpy.sqrt(A)
+    B = __anf0 * 2
+    for i, limit in enumerate(limits):
+        if A[i] < limit:
+            A[i] = B[limit]
+    __anf1 = numpy.sum(B)
+    print(__anf1)
+
+The schedule tree contains the maps, loops and tasklets of the program. Only the call to ``print``, which has no native
+form, runs in the Python interpreter:
+
+.. code-block:: text
+
+    map __i0 in [0:20]:
+      __anf0[__i0] = tasklet(A[__i0])
+    map __i0 in [0:20]:
+      B[__i0] = tasklet(__anf0[__i0])
+    for i = 0; (i < 2); i = (i + 1):
+      limit[0] = tasklet(limits[i])
+      if (A[i] < limit):
+        A[i] = tasklet(B[0:20], limit[0])
+    __anf1 = replacement numpy.sum(B)
+    python_callback "[detected-callback] call to Python callback "print"" {
+      print(__anf1)
+    }
+
+Canonicalization
+----------------
+
+The statements that remain are defined by the grammar in ``canonical/cpa.py``, the *Canonical Python AST*. The passes in
+``canonical/passes.py`` run once each, in the order in which ``default_passes`` returns them. For example, they inline
+lambda expressions, convert ``match`` statements to branches, and give each intermediate result a name.
+
+Canonicalization accepts every program. A statement that does not fit the grammar becomes an ``OpaqueStmt``, which
+contains the original code. Passes only know the syntax of a program, and must not make assumptions about types.
+
+Semantics
+---------
+
+``ProgramContext`` contains the containers, symbols and constants of the program, and the *binding* of each Python name:
+what the name refers to at this point. An assignment can bind a name to a new container, as in Python, so that
+``A = A * 2`` does not change the argument ``A``.
+
+``InferenceService`` infers the type, shape or compile-time value of an expression when a lowering rule asks for it.
+There is no separate pass over the program. Library functions have no type rules of their own: the frontend finds the
+result of ``numpy.sum(A)`` through the function that is registered as its :ref:`replacement <replacements>`.
+
+Lowering
+--------
+
+The modules in ``lowering/rules`` contain a function for each kind of canonical statement, with the ``@rule`` decorator:
+
+.. code-block:: python
+
+    @rule(ast.While)
+    def lower_while(statement: ast.While, state: LoweringState) -> None:
+        ...
+
+A rule adds nodes through ``state.emitter``, which only accepts the types of nodes that a frontend may create. Rules
+leave the choice of how to compute a value to three modules:
+
+- ``dispatch.py`` selects a mechanism from the types of the operands. The mechanisms in ``lowering/mechanisms`` each
+  implement one kind of computation, such as operations on each element or indexing with arrays.
+- ``normalize.py`` first computes operands that the mechanisms cannot read directly, for example ``A.T`` or ``A[mask]``.
+- ``call_dispatch.py`` handles calls. Functions of the program are inlined, and library functions use their replacement.
+
+Callbacks
+---------
+
+If a mechanism does not support an expression, it raises an ``UnsupportedFeatureError``. ``fallback.py`` then runs the
+statement in the Python interpreter, and warns about it. The nodes that were created for the statement until then are
+removed. Consequently, a missing feature makes a program slower, but does not change its result. Two rules follow:
+
+- Raise ``UnsupportedFeatureError``, with a category, for a valid program that the frontend cannot compile. Raise
+  ``DaceSyntaxError`` only if Python or NumPy would report an error as well, or if a callback would give a wrong result.
+- Keep callbacks small. Give a value of unknown type a name of its own, instead of running the statements around it in
+  the interpreter.
+
+Parsing in parallel
+-------------------
+
+A large program mostly consists of calls to other programs and to objects that create SDFGs. With
+``DACE_frontend_parse_jobs=6``, up to six of them are parsed at the same time (0 uses all cores). The result does not
+depend on this number.
+
+``parallel_calls.py`` first lowers the program once without these calls, to find their arguments. ``parse_workers.py``
+then runs the calls in workers: copies of the process (``fork``), or threads if Python has no global interpreter lock.
+Workers can start workers for the calls that they find, within the same limit. When the program is lowered, it takes the
+SDFG of a call from the results. If there is none, for example because of an error in the worker, the frontend parses the
+callee as usual, so that errors are the same as well.
+
+A copy of the process only sends its results back, so changes to other Python objects are lost. Objects that depend on
+such changes can set ``can_parse_in_worker`` (see :doc:`/extensions/sdfgconvertible`). Everything runs in one process if
+the operating system does not support copies (Windows and macOS), or if other Python threads are running.
+
+Extending the frontend
+----------------------
+
+.. list-table::
+    :header-rows: 1
+    :widths: 40 60
+
+    * - To support
+      - Change
+    * - A library function
+      - Register a :ref:`replacement <replacements>`. The frontend itself does not change.
+    * - Syntax that other Python statements can express
+      - Add a canonicalization pass, or extend one.
+    * - A new kind of statement
+      - Extend the grammar in ``canonical/cpa.py`` and add a rule in ``lowering/rules``.
+    * - A new way to compute an expression
+      - Add a mechanism in ``lowering/mechanisms`` and select it in ``dispatch.py`` or ``call_dispatch.py``.
+
+Tests are in ``tests/python_frontend/nextgen``. A test should run the program and compare its result to Python, and check
+that the schedule tree does not contain more callbacks than necessary.

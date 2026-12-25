@@ -352,7 +352,9 @@ def test_indirect_access4():
             b[i] = a[i - idx - 1] + a[i - idx - 2]
             a[i - idx] = c[i] * 2
 
-    sdfg = tester.to_sdfg(simplify=True)
+    # The transformation does not support indices that are checked for negative values
+    with dace.config.set_temporary("frontend", "runtime_negative_indices", value=False):
+        sdfg = tester.to_sdfg(simplify=True)
     check_transformation(sdfg, 1)
 
 
@@ -895,7 +897,9 @@ def test_symbolic_offset():
             b[i] = a[i - 1 + N] + a[i - 2 + N]
             a[i + N] = c[i] * 2
 
-    sdfg = tester.to_sdfg(simplify=True)
+    # The transformation does not support indices that are checked for negative values
+    with dace.config.set_temporary("frontend", "runtime_negative_indices", value=False):
+        sdfg = tester.to_sdfg(simplify=True)
     check_transformation(sdfg, 1)
 
 
@@ -929,7 +933,9 @@ def test_symbolic_k():
             b[i] = a[i - N] + a[i - N]
             a[i] = c[i] * 2
 
-    sdfg = tester.to_sdfg(simplify=True)
+    # The transformation does not support indices that are checked for negative values
+    with dace.config.set_temporary("frontend", "runtime_negative_indices", value=False):
+        sdfg = tester.to_sdfg(simplify=True)
     check_transformation(sdfg, 0, aps=False)
     check_transformation(sdfg, 1, aps=True)
 

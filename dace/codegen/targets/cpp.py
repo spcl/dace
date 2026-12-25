@@ -736,6 +736,16 @@ def write_conflicted_map_params(map, edge):
     return result
 
 
+def _leaves_scope(dfg, node):
+    """Whether the container of an access node in a scope is also written outside of the scope."""
+    return any(
+        isinstance(edge.dst, nodes.ExitNode)
+        and isinstance(dfg.memlet_path(edge)[-1].dst, nodes.AccessNode)
+        and dfg.memlet_path(edge)[-1].dst.data == node.data
+        for edge in dfg.out_edges(node)
+    )
+
+
 def is_write_conflicted(dfg, edge, datanode=None, sdfg_schedule=None):
     """
     Detects whether a write-conflict-resolving edge can be emitted without
@@ -811,6 +821,16 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
                 x, y = x.data.subset, y.data.subset
                 if subsets.intersects(x, y):
                     return dst
+
+        # The access node may be in a scope as well, for example if an iteration reads the element after updating it. All
+        # iterations of the surrounding scopes use the same memory, unless the container is local to the scope.
+        scope = dfg.entry_node(dst)
+        if scope is not None and (not sdfg.arrays[dst.data].transient or _leaves_scope(dfg, dst)):
+            while scope is not None:
+                if scope.map.schedule not in (dtypes.ScheduleType.Sequential, dtypes.ScheduleType.Snitch):
+                    if not _check_map_conflicts(scope.map, path[0]):
+                        return scope
+                scope = dfg.entry_node(scope)
 
         # If this is a nested SDFG and the access leads outside
         if not sdfg.arrays[dst.data].transient:

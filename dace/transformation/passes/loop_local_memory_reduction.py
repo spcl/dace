@@ -395,7 +395,8 @@ class LoopLocalMemoryReduction(ppl.Pass):
                 replacement = {}
                 while isinstance(pgraph, LoopRegion):
                     loop_end = loop_analysis.get_loop_end(pgraph)
-                    replacement[pgraph.loop_variable] = loop_end
+                    if loop_end is not None:
+                        replacement[pgraph.loop_variable] = loop_end
                     pgraph = pgraph.parent_graph
                 replacement.update(sdfg.constants)
 

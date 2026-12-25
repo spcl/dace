@@ -10,6 +10,7 @@ from dace import data, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.symbolic import ipow, pystr_to_symbolic, symstr
+from dace.transformation import helpers
 from dace.transformation.passes.relax_integer_powers import (
     RelaxIntegerPowers,
     SignFacts,
@@ -112,8 +113,8 @@ def test_relaxes_pow_inside_loop():
 
 
 def test_relaxes_pow_inside_map_and_nested_sdfg():
-    """An indirect access ``a[b[i]]`` inside a map lowers to a nested SDFG; a radix
-    power there must relax with the map iterator carried through the symbol map."""
+    """A radix power of an indirect access ``a[b[i]]`` in a nested SDFG inside a map must relax with the map iterator
+    carried through the symbol map."""
     R = dace.symbol("R", positive=True, integer=True)
     M = dace.symbol("M", positive=True, integer=True)
 
@@ -123,7 +124,11 @@ def test_relaxes_pow_inside_map_and_nested_sdfg():
             a[b[i] + R ** (M - i - 1) - 1] = 2.0
 
     sdfg = prog.to_sdfg(simplify=False)
-    assert any(isinstance(n, nodes.NestedSDFG) for n, _ in sdfg.all_nodes_recursive())
+    if not any(isinstance(n, nodes.NestedSDFG) for n, _ in sdfg.all_nodes_recursive()):
+        entry, state = next((n, g) for n, g in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+        body = state.scope_subgraph(entry, include_entry=False, include_exit=False)
+        nested = helpers.nest_state_subgraph(sdfg, state, body)
+        assert "i" in nested.symbol_mapping
     assert RelaxIntegerPowers().apply_pass(sdfg, {}) is not None
     assert ipow_count(sdfg) > 0
 

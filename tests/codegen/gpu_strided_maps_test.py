@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.transformation.passes import gpu_strided_maps
 
 N = dace.symbol("N")
 ENTRIES = dace.symbol("ENTRIES")
@@ -222,7 +223,7 @@ def test_strided_map_outside_gpu_raises():
     sdfg = axpy.to_sdfg(simplify=True)
     _mark_strided(sdfg, ["i"])  # A CPU map
     with pytest.raises(ValueError, match="neither a thread-block nor a device map"):
-        dace.transformation.passes.gpu_strided_maps.LowerStridedGPUMaps().apply_pass(sdfg, {})
+        gpu_strided_maps.LowerStridedGPUMaps().apply_pass(sdfg, {})
 
 
 if __name__ == "__main__":

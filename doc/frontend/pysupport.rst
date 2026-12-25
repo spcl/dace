@@ -9,6 +9,11 @@ Core Python Language Support
 This document describes in detail which features of Python are supported by the Data-Centric Python-Frontend.
 The comparison is made against the `Python Language Reference <https://docs.python.org/3/reference>`_.
 
+Statements that DaCe cannot compile run in the Python interpreter, through a *callback*, and DaCe warns about them (see
+:doc:`daceprograms`). They have the same result as in Python, but they are slower and cannot be optimized. In this
+document, such features are marked with "callback". The classic frontend (see :doc:`pipeline`) reports an error for most
+of them.
+
 2 Lexical Analysis
 ------------------
 
@@ -34,26 +39,25 @@ of the user to ensure that the variable names are compatible.
 
 2.3.1 Keywords:
 
-The following keywords are recognized (for at least a subset of their Python functionality):
+The following keywords are compiled (for at least a subset of their Python functionality):
 
 - True, False, None
-- or, and, not
-- if, elif, else
-- for, while, break, continue, in
-- def, return, lambda, with, pass
-- assert, raise (handled by the preprocessor; see 7.3 and 7.8 below)
-- class (only when used together with ``@dace.method``; see 8.7)
+- or, and, not, is, in
+- if, elif, else, match, case
+- for, while, break, continue
+- def, return, lambda, with, pass, del
+- import, from, as
+
+The following keywords use callbacks:
+
+- assert, raise (see 7.3 and 7.8 below)
+- try, except, finally
+- class
 
 The following keywords are NOT accepted in the body of a ``@dace.program``:
 
-- global, nonlocal
-- try, except, finally
-- yield
-- import, from, as
-- async, await, del
-
-The authoritative list lives in ``DISALLOWED_STMTS`` and ``_DISALLOWED_STMTS`` in
-:mod:`dace.frontend.python.newast`.
+- global and nonlocal, if the variable is assigned
+- yield, async, await
 
 2.3.2 Reserved classes of identifiers:
 
@@ -65,25 +69,20 @@ starting with double underscore (``__``) are reserved by the SDFG language.
 
 The DaCe Python-Frontend supports in general the same literals as Python.
 However, there is currently limited support for strings and char/byte arrays.
-For example, it is not possible to instantiate an (u)int8 array with a string
-or byte literal.
+Strings that are known at compile time can be concatenated and compared. Other uses of strings are callbacks.
 
 2.5 Operators
 ^^^^^^^^^^^^^
 
 The DaCe Python-Frontend supports all Python operators.
-The operators are only supported in the context of arithmetic/logical operations among
-scalar values and DaCe (NumPy-compatible) arrays. For example, it is not possible
-to concatenate 2 strings with the ``+`` operator.
+The operators are compiled for scalar values, DaCe (NumPy-compatible) arrays, and for lists, tuples and strings
+that are known at compile time.
 The ``:=`` operator (Named Expression) is parsed as an assignment statement.
 
 2.6 Delimiters
 ^^^^^^^^^^^^^^
 
-The DaCe Python-Frontend supports all Python delimiters. However, not all uses of
-those delimiters are supported. For example, we do not support lists, sets, and
-dictionaries. Therefore, the delimiters ``[, ], {, }`` cannot be used to define
-those datatypes.
+The DaCe Python-Frontend supports all Python delimiters. Sets and dictionaries, and lists that change, are callbacks.
 
 6 Expressions
 -------------
@@ -101,30 +100,34 @@ Some binary operations are handled differently, as described in the sections bel
 6.2 Atoms
 ^^^^^^^^^
 
-All Python atoms are parsed. However, their intended usage may not be supported:
-
 - Identifiers: Supported
-- Literals: Only use of numerical literals supported
-- Parethesized forms: Some uses of tuples supported
-- Displays for lists, sets and dictionaries: Unsupported
-- List displays: Supported only for (supported) method arguments that expect a list/tuple
-- Set displays: Unsupported
-- Dictionary displays: Unsupported
-- Generator expressions: Only the built-in range supported
+- Literals: Supported (see 2.4)
+- Parenthesized forms, list displays: Supported
+- Set and dictionary displays: Callback, except for tests such as ``x in {1, 2, 3}``
+- Comprehensions: Callback, unless they are unrolled at compile time
+- Generator expressions: Supported in reductions such as ``sum(A[i] for i in range(3))``, otherwise callback
 - Yield expressions: Unsupported
 
 6.3 Primaries
 ^^^^^^^^^^^^^
 
-Similarly to atoms, Python primaries are parsed. However, their intended usage may not be supported:
+- Attribute references: Supported for a subset of the DaCe and NumPy modules
+- Subscripts: Supported on DaCe/NumPy arrays, lists, and tuples
+- Slicing: Supported on DaCe/NumPy arrays, lists, and tuples. An object that a callback returns needs a type annotation
+- Calls: Supported for other DaCe programs, Python functions whose source code is available, and a subset of the
+  functions and methods from the DaCe and NumPy modules. Other calls are callbacks
 
-- Attribute references: Supported for a subset of the DaCe and Numpy modules
-- Subscripts: Supported on DaCe/Numpy arrays
-- Slicing: Supported on DaCe/Numpy arrays
-- Calls: Supported for other DaCe programs, and a subset of methods from the DaCe and NumPy modules
+Negative indices and slice bounds count from the end of the dimension, as in Python. If the frontend cannot find out
+whether an index is negative, the generated code checks it with a conditional expression (``i + N if i < 0 else i``). A
+performance warning reports the number of such indices in a program. There are three ways to avoid these checks:
 
-One caveat of subscripts with NumPy arrays is that NumPy allows negative indices to wrap around the array. In DaCe
-this is not supported.
+- State that the index is not negative, for example with ``assert i >= 0`` or in the condition of a branch
+- Use an unsigned type for the index
+- Set the ``frontend.runtime_negative_indices`` configuration entry to ``False`` if the program has no indices that may be
+  negative. Indices that are always negative, such as ``A[-1]``, still count from the end
+
+This also applies to indices in the Python code of explicit tasklets, which count from the end of the memlet, but not to
+tasklets in other languages. As opposed to Python, an index outside of the array does not raise an ``IndexError``.
 
 6.4 Await expression
 ^^^^^^^^^^^^^^^^^^^^
@@ -214,8 +217,7 @@ Partially supported, as described in the previous section. Python interactive mo
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Assignment statements with single or multiple targets are supported, both with
-and without parentheses. Statements with starred targets are not supported.
-Targets may only be identifiers, and subscriptions/slices of Numpy arrays.
+and without parentheses, including starred targets.
 
 7.2.1 Augmented assignment statements:
 
@@ -223,9 +225,7 @@ Supported with the same constraints for targets as in assignment statements.
 
 7.2.2 Annotated assignment statements:
 
-Supported. Annotations on local variables are accepted by ``visit_AnnAssign``
-(see :mod:`~dace.frontend.python.newast`); the annotation is honored when
-creating the underlying data container.
+Supported. The annotation determines the type of the underlying data container.
 
 Note that annotated assignments to *compile-time constants* in the closure are
 rejected by ``DisallowedAssignmentChecker`` during preprocessing.
@@ -233,12 +233,11 @@ rejected by ``DisallowedAssignmentChecker`` during preprocessing.
 7.3 The assert statement
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
-The Python preprocessor evaluates assertions statically against the program's
-closure (``globals`` plus any captured constants). If the condition is
-statically true, the ``assert`` is dropped; if it is statically false, the
-DaCe program fails to compile with an ``AssertionError``. ``assert``
-statements that depend on runtime values cannot be checked and are skipped
-with a warning.
+If the condition is known at compile time, the ``assert`` is removed, or the DaCe program fails to compile with an
+``AssertionError``. Otherwise, the condition is compiled and a callback raises the error (see 7.8).
+
+An assertion also states what is known about sizes and indices. After ``assert N > 7``, for example, ``A[N - 2]`` does
+not need a check for negative indices (see 6.3).
 
 7.4 The pass statement
 ^^^^^^^^^^^^^^^^^^^^^^
@@ -248,7 +247,7 @@ Supported
 7.5 The del statement
 ^^^^^^^^^^^^^^^^^^^^^
 
-Unsupported
+Supported for names
 
 7.6 The return statement
 ^^^^^^^^^^^^^^^^^^^^^^^^
@@ -263,9 +262,8 @@ Unsupported
 7.8 The raise statement
 ^^^^^^^^^^^^^^^^^^^^^^^
 
-Not supported at runtime. ``raise`` statements found in a ``@dace.program``
-are reported with a warning during preprocessing and stripped from the
-generated code; control will continue past the would-be raise site.
+Callback. The program ends at this point, and the caller receives the exception. Maps cannot be left early, so that
+other iterations of a map still run.
 
 7.9 The break statement
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -282,19 +280,17 @@ SDFG-level as the for/while statement.
 7.11 The import statement
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Unsupported inside the body of a ``@dace.program``. ``from __future__``
-imports placed at module scope are tolerated (the preprocessor strips them
-before parsing).
+Supported
 
 7.12 The global statement
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Unsupported
+Supported for reading. Programs cannot assign global variables, but they can modify global arrays
 
 7.13 The nonlocal statement
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Unsupported
+Unsupported for the variables of a DaCe program
 
 8 Compound Statements
 ---------------------
@@ -328,12 +324,13 @@ Supported
 8.3 The for statement
 ^^^^^^^^^^^^^^^^^^^^^
 
-Supported, but only with `range`, `parrange`, and `dace.map`.
+Supported with ``range``, ``parrange``, ``dace.map``, arrays, lists, tuples, generator functions, and combinations of them
+with ``enumerate``, ``zip`` and ``reversed``. Loops over other Python objects are callbacks.
 
 8.4 The try statement
 ^^^^^^^^^^^^^^^^^^^^^
 
-Unsupported
+Callback
 
 8.5 The with statement
 ^^^^^^^^^^^^^^^^^^^^^^
@@ -342,8 +339,8 @@ Unsupported
 (see :ref:`explicit-dataflow-mode`). General ``with`` statements are supported through
 the preprocessing-time :class:`~dace.frontend.python.preprocessing.ContextManagerInliner`,
 which inlines the ``__enter__`` / ``__exit__`` calls of the context manager
-at the appropriate program points. ``with`` blocks that depend on raised
-exceptions for control flow are not supported.
+at the appropriate program points. Context managers whose code is not available are callbacks. ``with`` blocks
+that depend on raised exceptions for control flow are not supported.
 
 8.6 Function definitions
 ^^^^^^^^^^^^^^^^^^^^^^^^
@@ -364,8 +361,7 @@ call site by the preprocessor (see 6.14).
 8.7 Class definitions
 ^^^^^^^^^^^^^^^^^^^^^
 
-``class`` blocks themselves cannot appear inside a ``@dace.program``
-(``ClassDef`` is in :data:`~dace.frontend.python.newast.DISALLOWED_STMTS`).
+``class`` blocks inside a ``@dace.program`` are callbacks.
 Methods of regular Python classes can however be turned into DaCe programs
 by decorating them with ``@dace.method``: the preprocessor binds ``self`` as
 part of the program's closure so that attribute accesses on ``self`` resolve

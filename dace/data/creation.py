@@ -6,6 +6,7 @@ This module contains functions for creating data descriptors from arbitrary obje
 as well as functions for creating arrays from descriptors.
 """
 
+import copy
 import ctypes
 from numbers import Number
 from typing import Any
@@ -14,7 +15,37 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from dace import dtypes, symbolic
-from dace.data.core import Array, Data, Scalar
+from dace.data.core import (
+    Array,
+    ArrayView,
+    ContainerArray,
+    ContainerView,
+    Data,
+    Scalar,
+    Structure,
+    StructureView,
+)
+
+
+def _array_like_descriptor(obj) -> Data | None:
+    """
+    Attempts to describe an ``__array__``-implementing object through
+    ``numpy.asarray``. Returns None (rather than raising) when conversion
+    fails or is a no-op, so callers can fall through to other descriptor
+    creation rules.
+    """
+    try:
+        arr = np.asarray(obj)
+    except Exception:
+        return None
+    if arr is obj or arr.ndim == 0:
+        # No-op conversion (would recurse forever) or a scalar-valued object
+        # better served by the scalar rules
+        return None
+    try:
+        return create_datadescriptor(arr, no_custom_desc=True)
+    except (TypeError, RecursionError):
+        return None
 
 
 def create_datadescriptor(obj, no_custom_desc=False):
@@ -94,6 +125,14 @@ def create_datadescriptor(obj, no_custom_desc=False):
             strides=(tuple(s // itemsize for s in interface["strides"]) if interface["strides"] else None),
             storage=storage,
         )
+    elif (
+        not isinstance(obj, (type, np.generic))
+        and hasattr(obj, "__array__")
+        and (desc := _array_like_descriptor(obj)) is not None
+    ):
+        return desc
+    elif isinstance(obj, dict):
+        return Scalar(dtypes.pyobject())
     elif isinstance(obj, (list, tuple)):
         # Lists and tuples are cast to numpy
         obj = np.array(obj)
@@ -124,6 +163,11 @@ def create_datadescriptor(obj, no_custom_desc=False):
         return Scalar(dtypes.pointer(dtypes.typeclass(None)))
     elif isinstance(obj, str) or obj is str:
         return Scalar(dtypes.string)
+    elif isinstance(obj, type):
+        try:
+            return Structure.from_class(obj)
+        except TypeError:
+            pass
     elif callable(obj):
         # Cannot determine return value/argument types from function object
         return Scalar(dtypes.callback(None))
@@ -195,6 +239,28 @@ def make_array_from_descriptor(
     return view
 
 
+def view_as_container(desc: Data) -> Data:
+    """
+    Describes what a view covers as a container in its own right.
+
+    A connector stands for a container of the parent, and what the parent has there may well be a
+    view of something else. What follows down is what the view covers; being a view is the parent's
+    business, and a nested SDFG makes views of its own where it needs them.
+
+    :param desc: The descriptor to describe as a container.
+    :return: The same descriptor, or a copy of it that is not a view.
+    """
+    if isinstance(desc, ArrayView):
+        return desc.as_array()
+    if isinstance(desc, StructureView):
+        return desc.as_structure()
+    if isinstance(desc, ContainerView):
+        result = copy.deepcopy(desc)
+        result.__class__ = ContainerArray
+        return result
+    return desc
+
+
 def make_reference_from_descriptor(
     descriptor: Array, original_array: ctypes.c_void_p, symbols: dict[str, Any] | None = None
 ) -> ArrayLike:
@@ -228,7 +294,9 @@ def make_reference_from_descriptor(
         def create_array(
             shape: tuple[int, ...], dtype: np.dtype, total_size: int, strides: tuple[int, ...]
         ) -> ArrayLike:
-            buffer = dtypes.ptrtocupy(original_array, descriptor.dtype.as_ctypes(), (total_size,))
+            # Only the buffer's ADDRESS is used below, so it is taken as raw
+            # bytes -- see the CPU branch for why the element type is avoided.
+            buffer = dtypes.ptrtocupy(original_array, np.uint8, (total_size * dtype.itemsize,))
             view = cp.ndarray(
                 shape=shape, dtype=dtype, memptr=buffer.data, strides=[s * dtype.itemsize for s in strides]
             )
@@ -239,7 +307,12 @@ def make_reference_from_descriptor(
         def create_array(
             shape: tuple[int, ...], dtype: np.dtype, total_size: int, strides: tuple[int, ...]
         ) -> ArrayLike:
-            buffer = dtypes.ptrtonumpy(original_array, descriptor.dtype.as_ctypes(), (total_size,))
+            # Take the memory as raw bytes and let the view below impose the
+            # element type. Going through the dtype's ctypes equivalent
+            # instead makes this fail for every type whose C representation
+            # NumPy cannot view, and a ctypes type need not have the same
+            # width as the DaCe type it stands in for.
+            buffer = dtypes.ptrtonumpy(original_array, ctypes.c_uint8, (total_size * dtype.itemsize,))
             view = np.ndarray(shape, dtype, buffer=buffer, strides=[s * dtype.itemsize for s in strides])
             return view
 

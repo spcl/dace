@@ -1,0 +1,947 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""
+Lowering rules for canonical assignments, declarations, and ``del``.
+
+The rules decide what a name refers to after an assignment, following Python and NumPy: Compile-time sequences emit no
+nodes, ``b = A`` binds another name to the same container, ``b = A[1:4]`` creates a view, and assignments to references
+emit :class:`RefSetNode`. Computations are delegated to :mod:`~dace.frontend.python.nextgen.lowering.dispatch`.
+
+Scalar names become scalar containers rather than symbols, so that updates in loops are correct.
+"""
+
+import ast
+import builtins
+import copy
+import dataclasses
+import numbers
+from typing import Any
+
+import numpy
+import sympy
+
+from dace import data, dtypes, symbolic
+from dace.frontend.python import astutils
+from dace.frontend.python.common import DaceSyntaxError, InvalidOperandTypes
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering import dispatch, fallback, normalize, replacement_calls
+from dace.frontend.python.nextgen.lowering.access import (
+    DataAccess,
+    indirect_index_reads,
+    lower_indirect_write,
+    nondegenerate_shape,
+    resolve_access,
+    scalar_read_expression,
+)
+from dace.frontend.python.nextgen.lowering.mechanisms import (
+    advanced_indexing,
+    conflict,
+    elementwise,
+    overlap,
+    static_values,
+)
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
+from dace.frontend.python.nextgen.semantics import structures as structure_support
+from dace.frontend.python.nextgen.semantics.context import Binding
+from dace.frontend.python.nextgen.semantics.inferred import Inferred, is_none_literal
+from dace.frontend.python.nextgen.semantics.joins import promoted_scalar_type
+from dace.memlet import Memlet
+from dace.sdfg.analysis.schedule_tree import treenodes as tn
+
+
+def _aliasing_required(statement: ast.stmt) -> bool:
+    """Whether canonicalization hoisted this binding out of an assignment target, so that it must be a view."""
+    return getattr(statement, "aliasing_required", False)
+
+
+@rule(ast.Assign)
+def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
+    statement = copy.copy(statement)  # The body of a loop may be lowered repeatedly
+    target = statement.targets[0]
+    value = statement.value
+
+    # Declared types also apply to values that inference cannot type, such as the results of callbacks
+    if isinstance(target, ast.Name):
+        apply_annotation_hint(target.id, statement, state)
+        if isinstance(value, ast.Subscript) and _lower_boolean_gather_assign(target, value, statement, state):
+            return
+        # Must precede inference, which would treat the null test as an elementwise comparison
+        if _bind_as_null_test(target.id, value, state):
+            return
+
+    if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Attribute):
+        # Writes to a view of the array (``A.flat[idx] = ...``, ``A.T[idx] = ...``)
+        original = ast.dump(astutils.as_load(target))
+        target = normalize.rewrite_attribute_subscript_base(target, state, writable=True)
+        value = statement.value = _replace_expression(value, original, astutils.as_load(target))
+
+    # Any other read with a boolean mask, e.g., in a computation, is first stored in a container with a symbolic size
+    value = statement.value = normalize.materialize_boolean_gathers(value, statement, state)
+
+    # For data-dependent targets (``hist[bin] += 1``), the graph does not show whether iterations write to the same
+    # element. ``ResolveWriteConflicts`` handles all other accumulations.
+    wcr = conflict.accumulation_wcr(statement, state)
+    if wcr is not None and _lower_indirect_accumulation(target, statement, wcr, state):
+        return
+
+    if isinstance(value, ast.Call):
+        # Symbolic functions (``ceiling(N / 32)``) are compile-time values without an implementation at runtime
+        if isinstance(target, ast.Name):
+            intrinsic = state.inference.calls.symbolic_intrinsic_value(value)
+            if intrinsic is not None:
+                state.context.bind_constant(target.id, intrinsic)
+                return
+        from dace.frontend.python.nextgen.lowering.rules import calls
+
+        statement.value = static_values.materialize_call_arguments(value, state)
+        calls.lower_call_assign(statement, state)
+        return
+
+    # Properties of descriptors (``A.shape[0]``, ``A.ndim``) are compile-time values, but would be lowered as reads
+    value = statement.value = static_values.fold_descriptor_properties(value, state)
+
+    if isinstance(target, ast.Attribute) and _reshape_in_place(target, value, statement, state):
+        return
+
+    # Sequence literals and compile-time operations on them do not emit nodes
+    try:
+        value = statement.value = normalize.promote_slice_bounds(value, state)
+        inferred = state.inference.infer(value)
+    except UnsupportedFeatureError as reason:
+        # The memlet parser does not support attributes (``b = A.flat[10:15]``), so the attribute needs its own
+        # container. This happens only after a failure, to avoid unnecessary containers.
+        rewritten = (
+            normalize.rewrite_attribute_subscript_base(value, state, writable=_aliasing_required(statement))
+            if isinstance(value, ast.Subscript)
+            else value
+        )
+        if rewritten is value and isinstance(value, ast.Subscript):
+            # The memlet parser only accepts array indices that are names, unlike ``A[ind[0, 0:3]]``
+            rewritten = normalize.materialize_array_indices(value, state)
+        if rewritten is value:
+            fallback.fallback_to_callback(statement, state, reason)
+            return
+        value = statement.value = rewritten
+        try:
+            inferred = state.inference.infer(value)
+        except UnsupportedFeatureError as retried:
+            fallback.fallback_to_callback(statement, state, retried)
+            return
+    if (
+        isinstance(target, ast.Name)
+        and _index_temporary(statement)
+        and _bind_index_symbol(target.id, value, inferred, state)
+    ):
+        return
+
+    if inferred.kind == "static":
+        if isinstance(target, ast.Name) and _reference_binding(target.id, state) is None:
+            state.context.bind_static(target.id, inferred.value)
+            return
+        # Static value written into a subset of a container
+        access = static_values.materialize(inferred.value, state)
+        value = ast.copy_location(ast.Name(id=access.container, ctx=ast.Load()), value)
+
+    if isinstance(target, ast.Name):
+        _lower_name_assign(target, value, inferred, statement, state)
+    elif isinstance(target, ast.Attribute):
+        _lower_member_assign(target, value, inferred, statement, state)
+    elif isinstance(target, ast.Subscript):
+        _lower_subscript_assign(target, value, statement, state)
+    else:
+        raise state.context.unsupported(
+            f"Unsupported assignment target: {astutils.unparse(target)}", statement, "assign-target"
+        )
+
+
+def _replace_expression(value: ast.expr, original: str, replacement: ast.expr) -> ast.expr:
+    """Replaces all expressions with the given ``ast.dump`` value."""
+
+    class _Replacer(ast.NodeTransformer):
+        def visit(self, node: ast.AST) -> ast.AST:
+            if isinstance(node, ast.Subscript) and ast.dump(node) == original:
+                return astutils.copy_tree(replacement)
+            return self.generic_visit(node)
+
+    return _Replacer().visit(astutils.copy_tree(value))
+
+
+def _bind_as_null_test(name: str, value: ast.expr, state: LoweringState) -> bool:
+    """
+    Binds ``present = bias is not None`` to a symbol, which is defined by an interstate assignment.
+
+    The test concerns the pointer (``bias != nullptr`` in generated code) and not the contents of the array, so it must
+    not become an elementwise comparison.
+
+    :return: True if the name was bound, in which case there is nothing else to lower.
+    """
+    if not isinstance(value, ast.Compare) or len(value.ops) != 1 or len(value.comparators) != 1:
+        return False
+    if not isinstance(value.ops[0], (ast.Is, ast.IsNot)):
+        return False
+    operands = [value.left, value.comparators[0]]
+    others = [operand for operand in operands if not is_none_literal(operand)]
+    if len(others) != 1 or not isinstance(others[0], ast.Name):
+        return False  # ``None is None`` and non-name operands fold in inference
+    binding = state.context.resolve(others[0].id)
+    if binding is None or binding.kind != "container":
+        return False
+    descriptor = state.context.containers.get(binding.container)
+    if not isinstance(descriptor, data.Array):
+        # Only arrays are pointers that can be null. Inference evaluates the test for other containers.
+        return False
+
+    operator = "is not" if isinstance(value.ops[0], ast.IsNot) else "is"
+    test = f"{binding.container} {operator} None"
+    symbol_name = state.context.fresh_name(f"__null_{name.lstrip('_')}_")
+    state.emitter.define_symbol(symbol_name, test, dtypes.bool_)
+    state.context.bind_symbol(name, dtypes.bool_, symbol_name=symbol_name)
+    return True
+
+
+def _index_temporary(statement: ast.stmt) -> bool:
+    """Whether canonicalization hoisted this binding out of the index of a subscript."""
+    return getattr(statement, "index_temporary", False)
+
+
+def _bind_index_symbol(name: str, value: ast.expr, inferred: Inferred, state: LoweringState) -> bool:
+    """
+    Binds a temporary from an index to a symbolic expression (``i + 1``), or to a new symbol if the value is read from
+    data (``n = bounds[0]`` for ``A[:n]``), as memlets cannot contain data names.
+
+    :return: True if the name was bound, in which case there is nothing else to lower.
+    """
+    if inferred.kind in ("symbolic", "constant") and (
+        symbolic.issymbolic(inferred.value) or isinstance(inferred.value, numbers.Integral)
+    ):
+        state.context.bind_constant(name, inferred.value)
+        return True
+    if not inferred.is_data or not isinstance(inferred.descriptor.dtype, (dtypes.typeclass,)):
+        return False
+    if not numpy.issubdtype(inferred.descriptor.dtype.type, numpy.integer):
+        return False  # The ordinary paths report the error
+    try:
+        access = resolve_access(value, state)
+    except UnsupportedFeatureError:
+        return False
+    if access is None:
+        return False
+    read = scalar_read_expression(access, state)
+    if read is None:
+        return False
+    symbol_name = state.context.fresh_name(f"__idx_{name.lstrip('_')}_")
+    state.emitter.define_symbol(symbol_name, read, access.descriptor.dtype)
+    state.context.bind_symbol(name, access.descriptor.dtype, symbol_name=symbol_name)
+    return True
+
+
+def _lower_indirect_accumulation(target: ast.expr, statement: ast.Assign, wcr: str, state: LoweringState) -> bool:
+    """
+    Lowers an accumulation into a data-dependent target (``hist[bin] += 1``) to a write of the accumulated value with
+    conflict resolution, without the read of the target.
+
+    :return: False if the target is not data-dependent, as ``ResolveWriteConflicts`` handles other accumulations.
+    """
+    accumulated = conflict.accumulated_value(statement)
+    if not isinstance(target, ast.Subscript) or accumulated is None:
+        return False
+    # ``resolve_access`` does not fail if a scalar container is used as an index, so check for indirection first
+    if indirect_index_reads(target, state):
+        return lower_indirect_write(target, accumulated, statement, state, wcr=wcr)
+    try:
+        resolve_access(target, state)
+    except UnsupportedFeatureError:
+        # Possibly an indirect access
+        return lower_indirect_write(target, accumulated, statement, state, wcr=wcr)
+    return False
+
+
+def _lower_name_assign(
+    target: ast.Name, value: ast.expr, inferred: Inferred, statement: ast.Assign, state: LoweringState
+) -> None:
+    # Assignments to references change what they point to
+    reference = _reference_binding(target.id, state)
+    if reference is not None:
+        _lower_reference_set(target.id, reference, value, inferred, statement, state)
+        return
+
+    # Attributes that contain data (``b = A.T``)
+    if isinstance(value, ast.Attribute):
+        access = replacement_calls.read_attribute(value, state)
+        if access is not None:
+            state.context.bind(target.id, access.container)
+            return
+
+    if isinstance(value, (ast.Name, ast.Attribute)):
+        source_access = resolve_access(value, state)
+        # The source reference may be set again later, so copy the pointer instead of binding the name to its container
+        if source_access is not None and isinstance(source_access.descriptor, data.Reference):
+            reference_descriptor = copy.deepcopy(source_access.descriptor)
+            container = state.context.add_container(target.id, reference_descriptor)
+            state.context.bind(target.id, container)
+            state.emitter.emit(
+                tn.RefSetNode(
+                    target=container,
+                    memlet=Memlet(data=source_access.container, subset=source_access.subset),
+                    src_desc=source_access.descriptor,
+                    ref_desc=copy.deepcopy(reference_descriptor),
+                )
+            )
+            return
+        # Structure members are part of their structure, so the name can refer to their path (``outer.inner``)
+        if source_access is not None and structure_support.supports_member_access(source_access.descriptor):
+            state.context.bind(target.id, source_access.container)
+            return
+        # Arrays are mutable, so both names must refer to the same container
+        if source_access is not None and isinstance(source_access.descriptor, data.Array):
+            state.context.bind(target.id, source_access.container)
+            return
+
+    # As in Python, ``A @ dace.StorageType.GPU_Shared`` is the same array, whose storage changes. The storage of an
+    # argument belongs to the caller, so that it is copied instead.
+    if isinstance(value, ast.BinOp) and isinstance(value.op, ast.MatMult):
+        storage = state.inference.infer(value.right).value
+        source_access = resolve_access(value.left, state) if isinstance(storage, dtypes.StorageType) else None
+        is_array = source_access is not None and type(source_access.descriptor) is data.Array
+        if is_array and source_access.descriptor.transient:
+            state.context.containers[source_access.container].storage = storage
+            state.context.bind(target.id, source_access.container)
+            return
+
+    # Slices are views, so that writes through the new name reach the original container
+    if isinstance(value, ast.Subscript):
+        try:
+            access = resolve_access(value, state)
+        except UnsupportedFeatureError:
+            # For example, an indirect index (``x[columns[j]]``), which the computation path supports
+            access = None
+        if access is not None and access.unmodeled_new_axes and access.subset.size():
+            # The shape is a guess in this case, which can be wrong in combination with new axes
+            raise state.context.unsupported(
+                "Cannot determine the exact NumPy result shape of this subscript", value, "data-dependent-subscript"
+            )
+        if access is not None and access.numpy_shape and not access.reversed_axes:
+            # A reversed traversal (``A[::-1]``) is not a view, because its subset is not reversed
+            view = replacement_calls.create_view(target.id, access, state)
+            state.context.bind(target.id, view.container)
+            return
+        reversed_source = access.container if access is not None and access.reversed_axes else None
+    else:
+        reversed_source = None
+
+    if _aliasing_required(statement):
+        # All paths below create a new container, so that the write to the original container would be lost
+        raise state.context.unsupported(
+            f'Assignment target base "{astutils.unparse(value)}" cannot bind a view', statement, "assign-target"
+        )
+
+    # Constants without a C representation (enumeration classes, types, etc.) are only used at compile time
+    if inferred.kind == "constant" and not _representable_constant(inferred.value):
+        state.context.bind_constant(target.id, inferred.value)
+        return
+
+    previous = state.context.resolve(target.id)
+    target_access = prepare_name_target(target, inferred, state, statement)
+    if (
+        previous is not None
+        and previous.kind == "container"
+        and previous.container != target_access.container
+        and any(isinstance(node, ast.Name) and node.id == target.id for node in ast.walk(value))
+    ):
+        # The value reads the previous container of the name (``x = x + 0.5`` with an integer x)
+        value = statement.value = _rename_previous(value, target.id, previous, state)
+    # Record compile-time values for use in shapes and subsets (``C[k]`` after ``k = i * N + j``). This is only correct
+    # for temporaries and names in ``foldable_scalar_names``, which are assigned once.
+    if (
+        target.id.startswith("__anf")
+        or target.id.startswith("__unpack")
+        or target.id in state.context.foldable_scalar_names
+    ):
+        value_of_temporary = _compile_time_scalar_value(inferred)
+        if value_of_temporary is not None:
+            state.context.symbolic_scalar_values[target_access.container] = value_of_temporary
+    if getattr(statement, "augmented_op", None) is None:
+        state.emitter.reversed_copies.pop(target_access.container, None)
+    dispatch.lower_computation(target_access, value, statement, state)
+    if reversed_source is not None:
+        state.emitter.add_reversed_copy(target_access.container, reversed_source)
+
+
+def _rename_previous(value: ast.expr, name: str, previous: Binding, state: LoweringState) -> ast.expr:
+    """Copies an expression in which a name that now has another meaning keeps its previous meaning."""
+    old_name = state.context.fresh_name(f"__previous_{name}")
+    state.context.bindings[old_name] = previous
+    return astutils.ASTFindReplace({name: ast.Name(old_name)}).visit(astutils.copy_tree(value))
+
+
+def _compile_time_scalar_value(inferred: Inferred) -> Any | None:
+    """Returns the symbolic expression or integer (but not boolean value) of an inference result, or None."""
+    if inferred.kind not in ("symbolic", "constant"):
+        return None
+    value = inferred.value
+    if symbolic.issymbolic(value):
+        return value
+    if isinstance(value, numbers.Integral) and not isinstance(value, (bool, numpy.bool_)):
+        return value
+    return None
+
+
+def _lower_boolean_gather_assign(
+    target: ast.Name, value: ast.Subscript, statement: ast.Assign, state: LoweringState
+) -> bool:
+    """
+    Lowers ``B = A[mask]`` with a boolean mask. Other uses of masks are lowered in :func:`lower_assign`.
+
+    This must run before inference, which cannot determine the type of ``B`` until the number of elements is computed.
+
+    :return: False if the value has another form.
+    """
+    if not isinstance(value.value, (ast.Name, ast.Attribute)):
+        return False
+    try:
+        base = resolve_access(value.value, state)
+        if base is None:
+            return False
+        expr = state.inference.accesses.parse_access(value)
+        if not expr.arrdims or not advanced_indexing.has_boolean_index(expr, state.context):
+            return False
+        mask_container = advanced_indexing.resolve_single_boolean_mask(
+            value, expr, base.container, state.context, state.inference
+        )
+        access = advanced_indexing.emit_boolean_gather(
+            target.id, base.container, base.descriptor, mask_container, statement, state, base_subset=expr.subset
+        )
+        state.context.bind(target.id, access.container)
+        return True
+    except UnsupportedFeatureError as reason:
+        fallback.fallback_to_callback(statement, state, reason)
+        return True
+
+
+def _lower_member_assign(
+    target: ast.Attribute, value: ast.expr, inferred: Inferred, statement: ast.Assign, state: LoweringState
+) -> None:
+    """
+    Lowers an assignment to a structure member (``structure.member = ...``). If the member is a
+    :class:`~dace.data.Reference`, the assignment changes what it points to. Otherwise, the value is written into it.
+    """
+    label = astutils.unparse(target)
+    access = resolve_access(target, state)
+    if access is not None:
+        if not isinstance(access.descriptor, data.Reference):
+            dispatch.lower_computation(access, value, statement, state)
+            return
+        _lower_reference_set(label, (access.container, access.descriptor), value, inferred, statement, state)
+        return
+
+    _reject_new_object_field(target, label, statement, state)
+    raise state.context.unsupported(f'Assignment to unsupported attribute "{label}"', statement, "structure-member")
+
+
+def _reshape_in_place(target: ast.Attribute, value: ast.expr, statement: ast.stmt, state: LoweringState) -> bool:
+    """
+    Lowers ``A.shape = value``. As shapes of containers cannot change, ``A`` receives a new value instead, as in
+    ``A = A.reshape(value)``.
+
+    :return: False if the target has another form.
+    :raises DaceSyntaxError: If other names or the caller refer to the same array, whose shape would change as well.
+    """
+    if target.attr != "shape" or not isinstance(target.value, ast.Name):
+        return False
+    name, context = target.value.id, state.context
+    binding = context.resolve(name)
+    if binding is None or binding.kind != "container":
+        return False
+    if not isinstance(context.containers[binding.container], data.Array):
+        return False
+    if context.is_visible_to_caller(name) or context.is_shared_array(name):
+        raise DaceSyntaxError(
+            None,
+            statement,
+            f'Cannot change the shape of "{name}", since the caller or another name refers to the same array. '
+            f'Use "{name} = {name}.reshape(...)" instead, which only affects "{name}".',
+        )
+    reshape = ast.Call(
+        func=ast.Constant(value=numpy.reshape), args=[ast.Name(id=name, ctx=ast.Load()), value], keywords=[]
+    )
+    assignment = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=reshape)
+    ast.copy_location(assignment, statement)
+    lower_assign(ast.fix_missing_locations(assignment), state)
+    return True
+
+
+def _reject_new_object_field(target: ast.Attribute, label: str, statement: ast.stmt, state: LoweringState) -> None:
+    """
+    Raises an error for assignments that create a new attribute on a Python object (``self.new_field = B``), as the
+    caller would not see it. Other attributes that cannot be lowered are reported by the caller of this function.
+
+    :raises DaceSyntaxError: If the object does not have the attribute.
+    """
+    base = target.value
+    if not isinstance(base, ast.Name):
+        return
+    if state.context.resolve(base.id) is not None:
+        return  # The name refers to something in the program
+    obj = state.context.globals.get(base.id)
+    if obj is None or hasattr(obj, target.attr):
+        return
+    raise DaceSyntaxError(
+        None,
+        statement,
+        f'Cannot create the new field "{label}" on object "{base.id}" from inside a dace program: '
+        f'an object\'s fields are captured when the program is parsed, so "{target.attr}" has no '
+        f"storage and the assignment would not be visible to the caller. Initialize the field "
+        f"before calling (e.g. in __init__).",
+    )
+
+
+def _reject_unbound_target(target: ast.expr, statement: ast.stmt, state: LoweringState) -> None:
+    """
+    Raises an error for an indexed assignment to an undefined name (``A[...] = B``). Names of other values, such as
+    compile-time lists, are valid but unsupported here.
+
+    :raises DaceSyntaxError: If the name of the base is undefined.
+    """
+    base = target
+    while isinstance(base, (ast.Subscript, ast.Attribute)):
+        base = base.value
+    if not isinstance(base, ast.Name):
+        return
+    name = base.id
+    context = state.context
+    if (
+        context.resolve(name) is not None
+        or name in context.symbols
+        or name in context.constants
+        or name in context.globals
+        or hasattr(builtins, name)
+    ):
+        return
+    raise DaceSyntaxError(
+        None,
+        statement,
+        f'Assignment to "{astutils.unparse(target)}", but "{name}" is not defined anywhere in the '
+        "program. Assign it before indexing into it, or pass it in as an argument.",
+    )
+
+
+def _lower_subscript_assign(
+    target: ast.Subscript, value: ast.expr, statement: ast.Assign, state: LoweringState
+) -> None:
+    if _lower_advanced_index_write(target, value, statement, state):
+        return
+    # ``resolve_access`` treats a scalar container in an index as a symbol, so check for indirection first
+    if indirect_index_reads(target, state) and lower_indirect_write(target, value, statement, state):
+        return
+    try:
+        target_access = resolve_access(target, state)
+    except UnsupportedFeatureError as reason:
+        # Possibly an indirect access. As in NumPy, any one of several writes to the same element may remain.
+        if lower_indirect_write(target, value, statement, state):
+            return
+        fallback.fallback_to_callback(statement, state, reason)
+        return
+    if target_access is None:
+        _reject_unbound_target(target, statement, state)
+        raise state.context.unsupported(
+            f'Assignment to unknown container "{astutils.unparse(target)}"', statement, "undefined-name"
+        )
+    if _updates_in_place(statement) and target_access.numpy_shape:
+        _check_type_of_update(target_access.descriptor, state.inference.infer(value), statement)
+    if isinstance(target_access.descriptor.dtype, dtypes.pyobject):
+        # The interpreter has to write into an opaque Python object, as only the interpreter knows what it refers to
+        raise state.context.unsupported(
+            f'Assignment into an opaque Python object "{astutils.unparse(target)}"', statement, "pyobject-propagation"
+        )
+
+    # Subset-to-subset copy
+    if isinstance(value, ast.Attribute):
+        value = normalize.materialize_attribute_reads(value, state)
+    if isinstance(value, (ast.Name, ast.Subscript)):
+        try:
+            source_access = resolve_access(value, state)
+        except UnsupportedFeatureError:
+            # For example, a data-dependent index (``hist[bin]``), which the computation path supports
+            source_access = None
+        if (
+            source_access is not None
+            and not source_access.is_scalar_access
+            and not target_access.is_scalar_access
+            and source_access.descriptor.dtype == target_access.descriptor.dtype
+            and nondegenerate_shape(source_access.subset) == nondegenerate_shape(target_access.subset)
+        ):
+            if overlap.may_overlap(source_access, target_access, state):
+                source_access = overlap.copy_to_temporary(source_access, state)
+            elementwise.emit_copy(target_access, source_access, statement, state)
+            return
+
+    dispatch.lower_computation(target_access, value, statement, state)
+
+
+def _lower_advanced_index_write(
+    target: ast.Subscript, value: ast.expr, statement: ast.Assign, state: LoweringState
+) -> bool:
+    """
+    Lowers a write through NumPy advanced indexing (``A[indices] = B``). Accumulations always use conflict resolution,
+    because an index array may contain the same element twice (``A[[0, 0]] += 1``).
+
+    :return: False if the target does not use an array as an index.
+    """
+    if not isinstance(target.value, (ast.Name, ast.Attribute)):
+        return False
+    try:
+        base = resolve_access(target.value, state)
+        if base is None or isinstance(base.descriptor.dtype, dtypes.pyobject):
+            return False
+        # The parser only recognizes index arrays that are names, unlike in ``A[2:4, ind[1], 3]``
+        target = normalize.materialize_array_indices(target, state)
+        expr = state.inference.accesses.parse_access(target)
+    except UnsupportedFeatureError:
+        # Not an advanced index, but the caller may support the target, e.g., as an indirect access
+        return False
+    if not expr.arrdims:
+        return False
+    try:
+        # An accumulation has the form ``t = t op v`` here. The functions below apply the operator to ``v`` themselves.
+        operator = getattr(statement, "augmented_op", None)
+        symbol = conflict.WCR_OPERATORS.get(type(operator)) if operator is not None else None
+        accumulated = value
+        if symbol is not None and isinstance(value, ast.BinOp):
+            accumulated = value.left if getattr(statement, "accumulator_side", "left") == "right" else value.right
+
+        # In ``A[i1] = A[i2]``, the map iterates over the target, so the value has to be read into a container first
+        accumulated = normalize.materialize_advanced_index_reads(accumulated, statement, state)
+
+        if advanced_indexing.has_boolean_index(expr, state.context):
+            # Every element is written at most once, so this does not need conflict resolution
+            advanced_indexing.emit_masked_write(
+                target, expr, base.container, base.descriptor, accumulated, statement, state
+            )
+            return True
+        access = advanced_indexing.analyze(target, base, state)
+        wcr = f"lambda x, y: x {symbol} y" if symbol is not None else None
+        advanced_indexing.emit_scatter(access, accumulated, statement, state, wcr=wcr)
+        return True
+    except UnsupportedFeatureError as reason:
+        fallback.fallback_to_callback(statement, state, reason)
+        return True
+
+
+@rule(ast.AnnAssign)
+def lower_declaration(statement: ast.AnnAssign, state: LoweringState) -> None:
+    """Registers the type of a declaration (``x: T`` without a value), which the first assignment to the name uses."""
+    apply_annotation_hint(statement.target.id, statement, state)
+
+
+@rule(ast.Delete)
+def lower_delete(statement: ast.Delete, state: LoweringState) -> None:
+    """Forgets a name. Its container is not released, as other names can refer to it."""
+    state.context.bindings.pop(statement.targets[0].id, None)
+
+
+def _reference_binding(name: str, state: LoweringState) -> tuple[str, data.Data] | None:
+    """Returns the container and descriptor of a name that is bound to a reference, or None."""
+    binding = state.context.resolve(name)
+    if binding is None or binding.kind != "container":
+        return None
+    descriptor = state.context.containers[binding.container]
+    if isinstance(descriptor, data.Reference):
+        return binding.container, descriptor
+    return None
+
+
+def _lower_reference_set(
+    label: str,
+    reference: tuple[str, data.Data],
+    value: ast.expr,
+    inferred: Inferred,
+    statement: ast.Assign,
+    state: LoweringState,
+) -> None:
+    """
+    Emits a :class:`RefSetNode` that makes a reference point to a value. Computed values are stored in a new container.
+
+    :param label: The name of the reference in the program, for error messages and names.
+    :param reference: The container and descriptor of the reference.
+    """
+    container, reference_descriptor = reference
+    hint = f"__{label.replace('.', '_')}_value"
+
+    access = None
+    if isinstance(value, (ast.Name, ast.Attribute, ast.Subscript)):
+        access = resolve_access(value, state)
+    if access is None:
+        if inferred.kind == "static":
+            access = static_values.materialize(inferred.value, state, name_hint=hint)
+        elif inferred.is_data:
+            descriptor = _result_descriptor(inferred, state, statement)
+            if not isinstance(descriptor, data.Array):
+                raise state.context.unsupported(
+                    f'Cannot set reference "{label}" to a scalar value', statement, "reference-set"
+                )
+            value_container = state.context.add_container(hint, descriptor)
+            value_access = DataAccess.whole(value_container, descriptor)
+            dispatch.lower_computation(value_access, value, statement, state)
+            access = value_access
+        else:
+            raise state.context.unsupported(
+                f'Cannot set reference "{label}" to non-data value "{astutils.unparse(value)}"',
+                statement,
+                "reference-set",
+            )
+
+    if access.is_scalar_access:
+        raise state.context.unsupported(
+            f'Cannot set reference "{label}" to a scalar element', statement, "reference-set"
+        )
+    if list(nondegenerate_shape(access.subset)) != [s for s in reference_descriptor.shape if s != 1]:
+        raise state.context.unsupported(
+            f'Reference "{label}" of shape {tuple(reference_descriptor.shape)} cannot be set '
+            f"to source of shape {tuple(nondegenerate_shape(access.subset))}",
+            statement,
+            "reference-set",
+        )
+
+    state.emitter.emit(
+        tn.RefSetNode(
+            target=container,
+            memlet=Memlet(data=access.container, subset=access.subset),
+            src_desc=access.descriptor,
+            ref_desc=copy.deepcopy(reference_descriptor),
+        )
+    )
+
+
+def apply_annotation_hint(target_name: str, statement: ast.stmt, state: LoweringState) -> None:
+    """
+    Registers the target of an annotated assignment with its declared type, if the name does not refer to a container.
+    """
+    descriptor = annotation_descriptor(getattr(statement, "annotation", None), state)
+    if descriptor is None:
+        return
+    binding = state.context.resolve(target_name)
+    if binding is not None and binding.kind == "container":
+        return
+    if isinstance(statement, ast.Assign):
+        _warn_about_conversion(target_name, descriptor, statement, state)
+    container = state.context.add_container(target_name, descriptor)
+    state.context.bind(target_name, container, declared=True)
+
+
+def _warn_about_conversion(name: str, declared: data.Data, statement: ast.Assign, state: LoweringState) -> None:
+    """Warns if a type hint, which Python ignores, changes the value of a variable (``x: int = 2.5``)."""
+    try:
+        dtype = state.inference.dtype_of(state.inference.infer(statement.value))
+    except UnsupportedFeatureError:  # The type is only known to the interpreter
+        return
+    kinds = "biufc"  # From booleans to complex numbers
+    if not isinstance(dtype, dtypes.typeclass) or not isinstance(declared.dtype, dtypes.typeclass):
+        return
+    given, target = (numpy.dtype(each.type).kind if each.type is not None else "" for each in (dtype, declared.dtype))
+    if given in ("f", "c") and target in kinds and kinds.index(target) < kinds.index(given):
+        state.emitter.warn(
+            f'{state.context.filename}:{statement.lineno}: The type hint of "{name}" converts a value of type {dtype} '
+            f"to {declared.dtype}. Python ignores the type hint."
+        )
+
+
+def annotation_descriptor(annotation: ast.expr | None, state: LoweringState) -> data.Data | None:
+    """Returns the data descriptor that a type annotation declares, or None if it does not declare one."""
+    if annotation is None:
+        return None
+    if isinstance(annotation, ast.Constant):
+        value = annotation.value
+    else:
+        try:
+            value = astutils.evalnode(annotation, _annotation_environment(state))
+        except Exception:
+            return None
+    try:
+        descriptor = data.create_datadescriptor(value)
+    except Exception:
+        return None
+    if not isinstance(descriptor, data.Data) or descriptor.dtype is None or descriptor.dtype.type is None:
+        return None
+    if isinstance(descriptor.dtype, dtypes.pyobject):
+        return None
+    descriptor = copy.deepcopy(descriptor)
+    descriptor.transient = True
+    return descriptor
+
+
+def _annotation_environment(state: LoweringState) -> dict:
+    """Returns the environment for type annotations, which can use arguments (``ArrayReference(A.dtype, A.shape)``)."""
+    environment = dict(state.context.globals)
+    for name, binding in state.context.bindings.items():
+        if binding.kind == "container" and binding.container in state.context.containers:
+            environment[name] = state.context.containers[binding.container]
+    return environment
+
+
+def prepare_name_target(
+    target: ast.Name, inferred: Inferred, state: LoweringState, statement: ast.Assign
+) -> DataAccess:
+    """Returns the container to write for an assignment to a name: the current one if it is compatible, or a new one."""
+    binding = state.context.resolve(target.id)
+    result_descriptor = _result_descriptor(inferred, state, statement)
+
+    # A declared type takes precedence over the types of assigned values: ``total: float32 = 0`` is not an integer
+    if binding is not None and binding.kind == "container" and binding.declared:
+        declared = state.context.containers[binding.container]
+        if _writable_as(declared, result_descriptor):
+            return DataAccess.whole(binding.container, declared)
+
+    if binding is not None and binding.kind == "container":
+        existing = state.context.containers[binding.container]
+        if _compatible(existing, result_descriptor) and not _is_shared_array(target.id, statement, state):
+            if binding.literal and inferred.kind != "constant":
+                state.context.bindings[target.id] = dataclasses.replace(binding, literal=False)
+            return DataAccess.whole(binding.container, existing)
+        if isinstance(existing, data.Scalar) and isinstance(result_descriptor, data.Scalar):
+            literals = [binding.literal, _is_literal(inferred)]
+            if binding.loop_carried:
+                if existing.dtype == promoted_scalar_type([existing, result_descriptor], literals):
+                    return DataAccess.whole(binding.container, existing)
+        elif inferred.kind in ("constant", "symbolic") and _writable_as(existing, result_descriptor):
+            # A compile-time scalar fills the existing container (``b = dace.ndarray(...)``, ``b = 0``), which also lets
+            # the branches of an ``if`` statement agree on a container
+            return DataAccess.whole(binding.container, existing)
+
+    if binding is not None and binding.kind == "container" and _updates_in_place(statement):
+        existing = state.context.containers[binding.container]
+        if isinstance(existing, data.Array):
+            if inferred.is_pyobject:
+                raise state.context.unsupported(
+                    f'the type of "{state.context.describe_expression(statement.value)}" is not known',
+                    statement,
+                    "pyobject-propagation",
+                )
+            _check_type_of_update(existing, inferred, statement)
+        if isinstance(existing, data.Array) and _writable_as(existing, result_descriptor):
+            # Python defines ``B **= A`` as an update in place that keeps the type of ``B``. The name also cannot refer
+            # to a new container, as the statement still reads the previous one.
+            return DataAccess.whole(binding.container, existing)
+
+    container_name = state.context.add_container(target.id, result_descriptor)
+    state.context.bind(target.id, container_name)
+    state.context.bindings[target.id].literal = _is_literal(inferred)
+    return DataAccess.whole(container_name, result_descriptor)
+
+
+def _updates_in_place(statement: ast.Assign) -> bool:
+    """Whether an assignment to a name was an augmented assignment, as opposed to ``x = x + 1``."""
+    return getattr(statement, "augmented_op", None) is not None and not hasattr(statement, "accumulator_side")
+
+
+def _check_type_of_update(existing: data.Data, inferred: Inferred, statement: ast.Assign) -> None:
+    """
+    Checks that an array can contain the result of an augmented assignment, which does not change its type in NumPy.
+
+    :raises InvalidOperandTypes: If it cannot, for example in ``indices += 0.5``.
+    """
+    if inferred.descriptor is None or not isinstance(inferred.descriptor.dtype, dtypes.typeclass):
+        return
+    result, target = inferred.descriptor.dtype, existing.dtype
+    if not all(issubclass(each.type, numpy.generic) for each in (result, target)):
+        return
+    if not numpy.can_cast(result.type, target.type, casting="same_kind"):
+        raise InvalidOperandTypes(
+            f'Cannot store the result of "{astutils.unparse(statement.value)}" ({result}) in an array of type {target}. '
+            "Use an array of another type, or convert the result."
+        )
+
+
+def _is_shared_array(name: str, statement: ast.Assign, state: LoweringState) -> bool:
+    """
+    Whether an array is visible outside of the program, or another name refers to it, so that assigning a new value to a
+    name must not overwrite it.
+    """
+    return not _updates_in_place(statement) and state.context.is_shared_array(name)
+
+
+def _is_literal(inferred: Inferred) -> bool:
+    """Whether a value is the value of a Python literal, as opposed to an instance of a NumPy type."""
+    return inferred.kind == "constant" and type(inferred.value) in (bool, int, float, complex)
+
+
+def _result_descriptor(inferred: Inferred, state: LoweringState, statement: ast.Assign) -> data.Data:
+    if inferred.kind == "static":
+        return state.inference.sequence_descriptor(inferred.value)
+    if inferred.is_data:
+        descriptor = inferred.descriptor
+        if isinstance(descriptor, data.Stream):
+            # Streams keep their full descriptor (buffer size etc.)
+            return copy.deepcopy(descriptor)
+        if not isinstance(descriptor, (data.Array, data.Scalar)):
+            # The descriptor of a process grid, structure, etc. determines which methods the name has
+            # (``pgrid.Bcast(A)``)
+            return copy.deepcopy(descriptor)
+        if isinstance(descriptor, data.Array):
+            # Creates new storage rather than a view, but keeps the layout, as strides may be given explicitly
+            return data.Array(
+                descriptor.dtype,
+                list(descriptor.shape),
+                strides=list(descriptor.strides),
+                storage=descriptor.storage,
+                lifetime=descriptor.lifetime,
+            )
+        return data.Scalar(descriptor.dtype, storage=descriptor.storage, lifetime=descriptor.lifetime)
+    dtype = state.inference.dtype_of(inferred)
+    if dtype is None:
+        if inferred.kind == "symbolic":
+            is_boolean = isinstance(inferred.value, (bool, sympy.logic.boolalg.Boolean))
+            dtype = dtypes.bool if is_boolean else dtypes.int64
+        else:
+            try:
+                dtype = dtypes.typeclass(type(inferred.value))
+            except (KeyError, TypeError):
+                # Types without a C representation, such as enumeration classes
+                raise UnsupportedFeatureError(
+                    f"Cannot represent constant of type {type(inferred.value).__name__} in a container",
+                    node=statement,
+                    category="type-inference",
+                )
+    return data.Scalar(dtype)
+
+
+def _representable_constant(value) -> bool:
+    """Whether the type of a constant value has a C representation."""
+    if value is None:
+        return False
+    try:
+        dtypes.typeclass(type(value))
+        return True
+    except (KeyError, TypeError):
+        return False
+
+
+def _writable_as(declared: data.Data, new: data.Data) -> bool:
+    """Whether a value fits into a declared container if its type is converted. Scalars can fill any shape."""
+    if isinstance(declared, (data.View, data.Reference, data.Stream)) or isinstance(new, data.Stream):
+        return False
+    if isinstance(new, data.Scalar) or not new.shape:
+        return True
+    return tuple(declared.shape) == tuple(new.shape)
+
+
+def _compatible(existing: data.Data, new: data.Data) -> bool:
+    """
+    Whether a value can replace the contents of a container without a conversion.
+
+    This includes views, because an update of a view (``y = a[0:10]; y += 1``) has to change the original container.
+    """
+    if existing.dtype != new.dtype:
+        return False
+    if isinstance(existing, data.Scalar) and isinstance(new, data.Scalar):
+        return True
+    if isinstance(existing, data.Array) and isinstance(new, data.Array):
+        return tuple(existing.shape) == tuple(new.shape)
+    # A scalar and an array with one element can hold the same values. A new container would require a callback in
+    # loops.
+    if isinstance(existing, (data.Scalar, data.Array)) and isinstance(new, (data.Scalar, data.Array)):
+        return _element_count(existing) == 1 and _element_count(new) == 1
+    return False
+
+
+def _element_count(descriptor: data.Data) -> Any:
+    """Returns the number of elements of a scalar or array."""
+    return data._prod(descriptor.shape) if isinstance(descriptor, data.Array) else 1

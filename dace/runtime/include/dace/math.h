@@ -488,6 +488,11 @@ static DACE_CONSTEXPR DACE_HDFI std::complex<T> round(const std::complex<T> &a) 
     return std::complex<T>(round(a.real()), round(a.imag()));
 }
 
+template <typename T>
+static DACE_CONSTEXPR DACE_HDFI std::complex<T> rint(const std::complex<T> &a) {
+    return std::complex<T>(rint(a.real()), rint(a.imag()));
+}
+
 // Returns an indication of the sign of a number
 // For non-complex numbers: -1 if x < 0, 0 if x == 0, 1 if x > 1
 // For complex numbers: sign(x.real) + 0j if x.real !=0, else sign(x.imag) + 0j
@@ -700,9 +705,19 @@ namespace dace {
 #endif
         // ``a ** b`` by multiplication. A scalar seeds at ``T(1)``, so ``ipow(a, 0) == 1``. A vector type has no
         // scalar constructor and seeds at ``a``, so it needs ``b >= 1`` (codegen emits a literal 1 for exponent 0).
+        // Integers use repeated squaring in unsigned arithmetic, in which overflows wrap around as in NumPy.
         template <typename T>
         DACE_HDFI T ipow(const T a, const unsigned int b) {
-            if constexpr (std::is_constructible<T, int>::value) {
+            if constexpr (std::is_integral<T>::value) {
+                unsigned long long result = 1;
+                unsigned long long factor = static_cast<unsigned long long>(a);
+                for (unsigned int i = b; i > 0; i >>= 1) {
+                    if (i & 1)
+                        result *= factor;
+                    factor *= factor;
+                }
+                return static_cast<T>(result);
+            } else if constexpr (std::is_constructible<T, int>::value) {
                 T result = T(1);
                 for (unsigned int i = 0; i < b; ++i)
                     result *= a;

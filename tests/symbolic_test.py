@@ -60,3 +60,9 @@ def test_memlet_propagation_with_ternary_map_range() -> None:
         external_edges=True,
     )
     sdfg.validate()
+
+
+def test_variable_with_the_name_of_a_sympy_function() -> None:
+    for name in ("shape", "field", "limit", "test", "div", "bin", "sum"):
+        assert symbolic.pystr_to_symbolic(f"{name} * 2 + 1") == symbolic.symbol(name) * 2 + 1
+    assert symbolic.pystr_to_symbolic("ceiling(limit / 2)").free_symbols == {symbolic.symbol("limit")}

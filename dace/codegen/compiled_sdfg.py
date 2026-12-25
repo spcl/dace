@@ -1,7 +1,9 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains functionality to load, use, and invoke compiled SDFG libraries."""
 
+import builtins
 import ctypes
+import dis
 import os
 import pathlib
 import pickle
@@ -12,7 +14,7 @@ import sys
 import tempfile
 import warnings
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -21,6 +23,9 @@ from dace import dtypes, hooks, symbolic
 from dace.codegen import exceptions as cgx
 from dace.config import Config
 from dace.sdfg import nodes
+
+if TYPE_CHECKING:  # Avoid import loop
+    from dace.sdfg import SDFG
 
 
 class ReloadableDLL:
@@ -189,6 +194,41 @@ class ReloadableDLL:
         raise RuntimeError(f"Can not copy ReloadableDLL({self._library_filename})")
 
 
+def _rebuild_callbacks(sdfg: "SDFG", arguments: dict[str, Any]) -> dict[str, Callable]:
+    """
+    Creates the callbacks of an SDFG that was loaded from a file. The file contains their source code, but not the
+    functions in ``SDFG.callback_objects``.
+
+    A callback usually calls a function of the user, which the file cannot contain either. It uses the function with the
+    same name in the arguments, so programs must also pass the functions in their closure as arguments. If a name is not
+    defined, the callback is left out, since an exception for an undefined name would only occur while the program runs.
+
+    The source code is not executed: ``build_synthesized_callback`` only accepts a single function definition.
+
+    :param sdfg: The SDFG.
+    :param arguments: The arguments of the call.
+    :return: The callbacks by name.
+    """
+    from dace.frontend.python.common import interpreter_callable  # Avoid import loops
+    from dace.sdfg.analysis.schedule_tree.treenodes import build_synthesized_callback
+
+    # The functions in a closure can have another signature, for programs that pass each argument separately
+    functions = {name: interpreter_callable(value) for name, value in arguments.items() if callable(value)}
+    result = {}
+    for name, source in sdfg.callback_sources.items():
+        environment = {**sdfg.constants, **arguments, **functions}
+        try:
+            callback = build_synthesized_callback(source, name, environment)
+        except Exception:
+            callback = None
+        if callback is None:
+            continue
+        names = {each.argval for each in dis.get_instructions(callback) if each.opname == "LOAD_GLOBAL"}
+        if all(each in environment or hasattr(builtins, each) for each in names):
+            result[name] = callback
+    return result
+
+
 class CompiledSDFG:
     """
     A compiled SDFG object that can be called through Python.
@@ -254,6 +294,7 @@ class CompiledSDFG:
         self._retarray_is_pyobject: list[bool] = []
         self._return_arrays: list[np.ndarray] = []
         self._callback_retval_references: list[Any] = []  # Avoids garbage-collecting callback return values
+        self._callback_errors: list[BaseException] = []  # Raised by callbacks during the current call
         self._argument_to_pyobject: dict[Any, Any] = {}  # Maps ctypes arguments back to original Python objects
 
         # If there are return values, the following is set to ``True`` only if it is a single value. Note that
@@ -276,6 +317,7 @@ class CompiledSDFG:
         self._typedict = self._sdfg.arglist()
         self._sig = self._sdfg.signature_arglist(with_types=False, arglist=self._typedict)
         self._free_symbols = self._sdfg.free_symbols
+        self._symbol_arguments = self._free_symbols.intersection(self._sig)
         self._constants = self._sdfg.constants
         self.argnames = argnames
 
@@ -603,7 +645,10 @@ with open(r"{temp_path}", "wb") as f:
 
         :note: This is an advanced interface.
         :note: In previous versions this function also called ``convert_return_values()``.
+        :note: If a Python callback raises an exception, no more callbacks are called and the exception is raised when
+               the program returns. The contents of its outputs are undefined in that case.
         """
+        self._callback_errors.clear()
         try:
             # Call initializer function if necessary, then SDFG
             if self._initialized is False:
@@ -613,6 +658,7 @@ with open(r"{temp_path}", "wb") as f:
             with hooks.invoke_compiled_sdfg_call_hooks(self, callargs):
                 if self.do_not_execute is False:
                     self._cfunc(self._libhandle, *callargs)
+                    self._own_returned_objects()
 
             # Optionally get errors from call. Read what this SDFG's generated code recorded rather than
             # the GPU runtime's last-error slot, which is per-host-thread and shared process-wide.
@@ -622,11 +668,22 @@ with open(r"{temp_path}", "wb") as f:
                     raise RuntimeError(
                         f'An error was detected when calling "{self._sdfg.name}": {self._get_error_text(lasterror)}'
                     )
-            return
         except (RuntimeError, TypeError, UnboundLocalError, KeyError, cgx.DuplicateDLLError, ReferenceError):
             self._lib.unload()
             self._initialized = False
             raise
+        if self._callback_errors:
+            raise self._callback_errors[0]
+
+    def _own_returned_objects(self) -> None:
+        """
+        Adds a reference to each returned Python object. The program stores pointers to the objects in the return
+        arrays, which release their elements when they are deleted.
+        """
+        for array, is_object in zip(self._return_arrays, self._retarray_is_pyobject):
+            if is_object:
+                for element in array.flat:
+                    ctypes.pythonapi.Py_IncRef(ctypes.py_object(element))
 
     def __del__(self):
         if self._initialized is True:
@@ -667,6 +724,10 @@ with open(r"{temp_path}", "wb") as f:
                 )
             kwargs.update(positional_arguments)
 
+        missing_symbols = self._symbol_arguments - kwargs.keys()
+        if missing_symbols:
+            kwargs.update(self._infer_symbols(missing_symbols, kwargs))
+
         # NOTE: This might invalidate the elements associated to the return values of
         #   all argument vectors that were created before.
         self._initialize_return_values(kwargs)
@@ -677,18 +738,25 @@ with open(r"{temp_path}", "wb") as f:
 
         sig = self._sig
         typedict = self._typedict
-        if len(kwargs) > 0:
+        # Callbacks the SDFG carries itself (synthesized by a frontend rather
+        # than taken from the caller's closure) default the corresponding
+        # argument; an explicitly passed value still wins. Read per call, so
+        # assigning them after compilation still takes effect.
+        callbacks = self._sdfg.callback_objects
+        if self._sdfg.callback_sources.keys() - callbacks.keys() - kwargs.keys():
+            callbacks = {**_rebuild_callbacks(self._sdfg, kwargs), **callbacks}
+        if len(kwargs) > 0 or callbacks:
             # Construct mapping from arguments to signature
             arglist = []
             argtypes = []
             argnames = []
             for a in sig:
                 try:
-                    arglist.append(kwargs[a])
+                    arglist.append(kwargs[a] if a in kwargs else callbacks[a])
                     argtypes.append(typedict[a])
                     argnames.append(a)
                 except KeyError:
-                    raise KeyError(f'Missing program argument "{a}"')
+                    raise KeyError(self._missing_argument_message(a))
 
         else:
             if len(sig) > 0:
@@ -710,6 +778,7 @@ with open(r"{temp_path}", "wb") as f:
                 symbols=kwargs,
                 callback_retval_references=self._callback_retval_references,
                 argument_to_pyobject=self._argument_to_pyobject,
+                callback_errors=self._callback_errors,
             )
             for aval, atype, aname in zip(arglist, argtypes, argnames)
         )
@@ -724,6 +793,38 @@ with open(r"{temp_path}", "wb") as f:
         initargs = tuple(carg for carg, aname in callparams if aname in symbols)
 
         return (newargs, initargs)
+
+    def _infer_symbols(self, names: set[str], arguments: dict[str, Any]) -> dict[str, int]:
+        """
+        Infers symbols that the caller did not supply from the shapes and strides of the given arrays.
+
+        :param names: The names of the symbols.
+        :param arguments: The given arguments.
+        :return: The values of the symbols that can be inferred.
+        """
+        # Avoid import loop
+        from dace.frontend.python.parser import infer_symbols_from_datadescriptor
+
+        try:
+            inferred = infer_symbols_from_datadescriptor(self._sdfg, arguments)
+        except ValueError:  # Unknown or ambiguous. The symbol is reported as missing if the program uses it
+            return {}
+        return {name: int(value) for name, value in inferred.items() if name in names and value.is_Integer}
+
+    def _missing_argument_message(self, name: str) -> str:
+        """The error text for an argument the caller did not supply, naming the
+        Python-callback case, whose argument is a callable rather than data and
+        is normally filled in from the SDFG itself."""
+        descriptor = self._typedict.get(name)
+        if isinstance(getattr(descriptor, "dtype", descriptor), dtypes.callback):
+            return (
+                f'Missing program argument "{name}": it is a callback, so its value is a callable. '
+                'Frontends record the callables they synthesize in "SDFG.callback_objects", which is filled '
+                "in here automatically -- but those are runtime objects and do not survive serialization, "
+                "so an SDFG loaded from a file needs them passed explicitly or restored into "
+                '"SDFG.callback_objects".'
+            )
+        return f'Missing program argument "{name}"'
 
     def convert_return_values(self) -> Any | tuple[Any, ...]:
         """

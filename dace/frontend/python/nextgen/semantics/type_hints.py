@@ -1,0 +1,51 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""
+Types of values that only the Python interpreter knows, as far as type hints define them.
+"""
+
+import copy
+import typing
+from collections.abc import Callable, Iterable
+from typing import Any
+
+from dace import data, dtypes
+
+
+def return_hint(function: Callable[..., Any]) -> Any | None:
+    """The type hint of the result of a function, or None."""
+    try:
+        return typing.get_type_hints(function).get("return")
+    except (AttributeError, NameError, SyntaxError, TypeError):
+        # Not a function, or the hints refer to names that are not defined
+        return None
+
+
+def item_hint(hint: Any) -> Any | None:
+    """
+    The type hint of the items that iterating over an object yields, or None.
+
+    :param hint: The type of the object: a class, or a type hint such as ``Iterator[int]``.
+    """
+    origin, arguments = typing.get_origin(hint), typing.get_args(hint)
+    if isinstance(origin, type) and issubclass(origin, Iterable) and arguments:
+        is_uniform = origin is not tuple or arguments[1:] == (...,)
+        return arguments[0] if is_uniform else None
+    if not isinstance(hint, type):
+        return None
+    if not issubclass(hint, Iterable):  # Objects can also be iterated by position
+        return return_hint(getattr(hint, "__getitem__", None))
+    iterator = return_hint(hint.__iter__)
+    return return_hint(getattr(hint, "__next__", None)) or (item_hint(iterator) if iterator is not hint else None)
+
+
+def hint_descriptor(hint: Any) -> data.Data | None:
+    """The data descriptor of a value with a type hint, or None if generated code cannot use the value."""
+    if hint is None:
+        return None
+    try:
+        descriptor = data.create_datadescriptor(hint)
+    except Exception:  # Any object may be a type hint
+        return None
+    if descriptor.dtype is None or isinstance(descriptor.dtype, (dtypes.pyobject, dtypes.callback)):
+        return None
+    return copy.deepcopy(descriptor)

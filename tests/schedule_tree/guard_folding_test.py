@@ -364,7 +364,8 @@ def test_split_not_applied_when_loop_variable_read_after() -> None:
         out[0] = i
 
     stree = _tree(prog.to_sdfg())
-    assert _split(stree) == 0
+    # The new frontend stores the value to read in another variable, which each of the split loops can assign
+    assert _split(stree) == (1 if dace.Config.get_bool("frontend", "use_nextgen") else 0)
 
 
 def test_split_not_applied_with_break() -> None:

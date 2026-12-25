@@ -122,6 +122,26 @@ def _make_iterators(ndrange):
     return params, map_range
 
 
+def _edge_at_connector(edges: list[MultiConnectorEdge], connector: str, incoming: bool) -> MultiConnectorEdge:
+    """
+    Finds the first edge at a connector of a node. This is a simple loop because scopes can have thousands of edges.
+
+    :param edges: The incoming or outgoing edges of the node.
+    :param connector: The name of the connector.
+    :param incoming: Whether the edges enter the node.
+    :raises StopIteration: If there is no such edge.
+    """
+    if incoming:
+        for edge in edges:
+            if edge._dst_conn == connector:
+                return edge
+    else:
+        for edge in edges:
+            if edge._src_conn == connector:
+                return edge
+    raise StopIteration
+
+
 class BlockGraphView:
     """
     Read-only view interface of an SDFG control flow block, containing methods for memlet tracking, traversal, subgraph
@@ -450,7 +470,7 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
                 if curedge.src_conn is None:
                     raise ValueError(f"Source connector cannot be None for {curedge.src}")
                 assert curedge.src_conn.startswith("OUT_")
-                next_edge = next(e for e in state.in_edges(curedge.src) if e.dst_conn == "IN_" + curedge.src_conn[4:])
+                next_edge = _edge_at_connector(state.in_edges(curedge.src), "IN_" + curedge.src_conn[4:], incoming=True)
                 result.insert(0, next_edge)
                 curedge = next_edge
                 if curedge in visited:
@@ -467,7 +487,9 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
                     raise ValueError(f"Destination connector cannot be None for {curedge.dst}")
                 if not curedge.dst_conn.startswith("IN_"):  # Map variable
                     break
-                next_edge = next(e for e in state.out_edges(curedge.dst) if e.src_conn == "OUT_" + curedge.dst_conn[3:])
+                next_edge = _edge_at_connector(
+                    state.out_edges(curedge.dst), "OUT_" + curedge.dst_conn[3:], incoming=False
+                )
                 result.append(next_edge)
                 curedge = next_edge
                 if curedge in visited:
@@ -3125,8 +3147,12 @@ class AbstractControlFlowRegion(
             to_connect: set[ControlFlowBlock] = set()
             ends_context: set[ControlFlowBlock] = set()
             block_to_state_map: dict[ControlFlowBlock, SDFGState] = dict()
+            # A region's own label may be free-form user text (a NamedRegion is
+            # labeled by whatever the program passed to ``dace.named``), but the
+            # names built from it here are validated as identifiers.
+            prefix = dtypes.sanitize_name(self.label, fallback="region")
             for node in self.nodes():
-                node.label = self.label + "_" + node.label
+                node.label = prefix + "_" + node.label
                 if isinstance(node, ReturnBlock) and lower_returns and isinstance(parent, dace.SDFG):
                     # If a return block is being inlined into an SDFG, convert it into a regular state. Otherwise it
                     # remains as-is.
@@ -3159,7 +3185,7 @@ class AbstractControlFlowRegion(
 
             end_state = None
             if len(to_connect) > 0:
-                end_state = parent.add_state(self.label + "_end")
+                end_state = parent.add_state(prefix + "_end")
                 # Redirect all edges exiting the region to instead exit the end state.
                 for a_edge in parent.out_edges(self):
                     parent.add_edge(end_state, a_edge.dst, a_edge.data)
@@ -4251,12 +4277,7 @@ class LoopRegion(ControlFlowRegion):
             self._new_symbols_value = {}
             # As the key, the inferred type only depends on the data containers named in the header
             alltypes = collections.ChainMap({n: arrays[n].dtype for n in names if n in arrays}, symbols)
-            l_end = loop_analysis.get_loop_end(self)
-            l_start = loop_analysis.get_init_assignment(self)
-            l_step = loop_analysis.get_loop_stride(self)
-            inferred_type = dtypes.result_type_of(
-                infer_expr_type(l_start, alltypes), infer_expr_type(l_step, alltypes), infer_expr_type(l_end, alltypes)
-            )
+            inferred_type = loop_analysis.get_loop_variable_type(self, alltypes)
             init_rhs = loop_analysis.get_init_assignment(self)
             if self.loop_variable not in symbolic.free_symbols_and_functions(init_rhs):
                 self._new_symbols_value = {self.loop_variable: inferred_type}

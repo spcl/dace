@@ -6,6 +6,7 @@ import pytest
 
 import dace
 from dace.sdfg.state import LoopRegion
+from dace.transformation import helpers
 from dace.transformation.passes import PredicateToIntegerArray
 
 N = dace.symbol("N")
@@ -167,8 +168,12 @@ def test_data_use_not_retyped() -> None:
 
 
 def test_mask_across_nested_sdfg_not_retyped() -> None:
-    """Unsimplified, each tasklet sits in a nested SDFG, whose own copy of the array would need retyping too."""
+    """If the tasklets are in nested SDFGs, their own copy of the array would need retyping too."""
     sdfg = masked_select.to_sdfg(simplify=False)
+    if not any(isinstance(node, dace.nodes.NestedSDFG) for node, _ in sdfg.all_nodes_recursive()):
+        for state in sdfg.states():
+            for entry in [node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry)]:
+                helpers.nest_state_subgraph(sdfg, state, state.scope_subgraph(entry))
     assert PredicateToIntegerArray().apply_pass(sdfg, {}) is None
 
 

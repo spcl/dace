@@ -150,7 +150,20 @@ def test_chained_assignment():
     assert _test_py2cpp("a, b = f()", "auto [a, b] = f();")
 
 
+def test_large_integers():
+    """Python integers do not overflow, so that values that need more than 32 bits have a 64-bit type in C++."""
+    for expression, expected in (
+        ("3000000000 * a", "(3000000000LL * a)"),
+        ("2000000000 + 2000000000", "4000000000LL"),
+        ("a - 65536 * 65536", "(a - 4294967296LL)"),
+        ("-2147483648 - 1", "-2147483649LL"),
+        ("2 * 3 + a", "((2 * 3) + a)"),
+    ):
+        assert cppunparse.pyexpr2cpp(expression).strip("()") == expected.strip("()")
+
+
 if __name__ == "__main__":
     test()
     test_annotated_definition()
     test_chained_assignment()
+    test_large_integers()

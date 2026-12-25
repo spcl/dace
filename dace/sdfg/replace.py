@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Optional
 import sympy as sp
 
 import dace
-from dace import data, dtypes, properties, symbolic
+from dace import data, dtypes, properties, symbolic, utils
 from dace.codegen import cppunparse
 from dace.frontend.python.astutils import ASTFindReplace
 from dace.memlet import Memlet
@@ -67,6 +67,69 @@ def _replsym(symlist, symrepl):
     return symlist
 
 
+def rename_shadowing_parameters(state: "dace.SDFGState", entry: nodes.EntryNode, names: set[str]):
+    """
+    Renames the parameters of a scope that have one of the given names, so that an expression with these names keeps
+    its meaning when it moves into the scope.
+
+    :param state: The state with the scope.
+    :param entry: The entry node of the scope.
+    :param names: The names of symbols that are defined outside of the scope.
+    """
+    parameters = [parameter for parameter in entry.map.params if parameter in names]
+    if not parameters:
+        return
+    taken = names | state.sdfg.arrays.keys() | state.sdfg.symbols.keys() | state.sdfg.constants_prop.keys()
+    for node in state.nodes():
+        if isinstance(node, nodes.EntryNode):
+            taken |= {*node.map.params, *node.in_connectors}
+    renamed = {}
+    for parameter in parameters:
+        renamed[parameter] = utils.find_new_name(parameter, taken)
+        taken.add(renamed[parameter])
+    scope_range = deepcopy(entry.map.range)
+    replace_dict(state.scope_subgraph(entry), renamed)
+    if isinstance(entry, nodes.MapEntry):
+        entry.map.range = scope_range  # Evaluated outside of the scope
+
+
+def _symbols_in_scope(state: "dace.SDFGState", entry: nodes.EntryNode) -> set[str]:
+    """Returns the names that the contents and the range of a scope refer to."""
+    scope = state.scope_subgraph(entry)
+    contents = [node for node in scope.nodes() if not isinstance(node, nodes.AccessNode)]
+    return set().union(*(node.free_symbols for node in contents), *(edge.data.free_symbols for edge in scope.edges()))
+
+
+def avoid_capture(state: "dace.SDFGState", node: nodes.Node, edges: list, subset: Optional["dace.subsets.Subset"]):
+    """
+    Renames parameters of scopes that shadow symbols of a subset, before the subset is composed into the memlet trees
+    of edges. For example, ``view = A[i]`` can only replace ``view[j]`` within a map over ``i`` if that ``i`` has
+    another name.
+
+    :param state: The state with the edges.
+    :param node: The node at which the subset is valid, which all edges start from or lead to.
+    :param edges: The edges whose memlet trees will change.
+    :param subset: The subset that will be composed into the memlets.
+    """
+    names = set() if subset is None else set(map(str, subset.free_symbols))
+    if not names:
+        return
+    entries = {}
+    for edge in edges:
+        for tree_edge in state.memlet_tree(edge):
+            if isinstance(tree_edge.src, nodes.EntryNode):
+                entries[tree_edge.src] = None
+            if isinstance(tree_edge.dst, nodes.ExitNode):
+                entries[state.entry_node(tree_edge.dst)] = None
+    # The parameters of the scopes around the node are the ones that the subset refers to
+    parent = state.entry_node(node)
+    while parent is not None:
+        entries.pop(parent, None)
+        parent = state.entry_node(parent)
+    for entry in entries:
+        rename_shadowing_parameters(state, entry, names)
+
+
 def replace_dict(
     subgraph: "StateSubgraphView",
     repl: dict[str, str],
@@ -87,8 +150,22 @@ def replace_dict(
             for symname, new_name in repl.items()
         }
 
-    # Replace AccessNode with tasklet with constant value
     sdfg = subgraph.sdfg
+
+    # Parameters of scopes must not capture the symbols of the new values. In a part of a state, for example the scope
+    # of a map that a transformation moved nodes to, the new values may be the parameters.
+    new_names = None
+    for node in subgraph.nodes() if isinstance(subgraph, dace.SDFGState) else ():
+        if not isinstance(node, nodes.EntryNode):
+            continue
+        if new_names is None:
+            new_names = {_symbol_name(key): symbolic.substitutable_names(value) for key, value in symrepl.items()}
+        shadowed = set().union(*(names for key, names in new_names.items() if key not in node.map.params))
+        if not shadowed.isdisjoint(node.map.params):
+            if _symbols_in_scope(subgraph, node) & new_names.keys():
+                rename_shadowing_parameters(subgraph, node, shadowed)
+
+    # Replace AccessNode with tasklet with constant value
     if isinstance(subgraph, dace.SDFGState):
         state = subgraph
         for node in subgraph.nodes():

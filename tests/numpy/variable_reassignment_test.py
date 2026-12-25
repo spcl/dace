@@ -8,7 +8,7 @@ import dace
 def reassign(a: dace.float64[1]):
     s = 0.0
     s = 1.0
-    a = s
+    a[:] = s
 
 
 def test():

@@ -8,6 +8,7 @@ import dace
 from dace.frontend.python import astutils
 from dace.frontend.python.common import SDFGConvertible
 from dace.frontend.python.preprocessing import DaceSyntaxError, LoopUnroller
+from dace.sdfg.state import LoopRegion
 
 
 def test_native_unroll():
@@ -73,6 +74,7 @@ def test_dace_unroll_break():
         unrolled = lu.visit(src_ast)
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_dace_unroll_generator():
     """
     Tests that dace does not unroll arbitrary generators by default, but does
@@ -85,14 +87,18 @@ def test_dace_unroll_generator():
 
     a = np.zeros([1])
 
-    with pytest.raises(DaceSyntaxError):
+    # Without an explicit dace.unroll, the generator is not unrolled, but
+    # becomes a loop of the program.
+    @dace.program
+    def with_loop(A: dace.float64[1]):
+        for val in mygenerator():
+            A += val
 
-        @dace.program
-        def tounroll_fail(A: dace.float64[1]):
-            for val in mygenerator():
-                A += val
+    assert any(isinstance(region, LoopRegion) for region in with_loop.to_sdfg().all_control_flow_regions())
+    with_loop(a)
+    assert a[0] == 30
 
-        tounroll_fail(a)
+    a = np.zeros([1])
 
     @dace.program
     def tounroll(A: dace.float64[1]):
@@ -156,8 +162,9 @@ def test_auto_unroll_dictionary_method():
     assert a[0] == 6
 
 
-# Raise error if ndarray is the generator and dace.unroll was not specified
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_ndarray_generator():
+    """Iterating an ndarray without dace.unroll creates a loop."""
 
     @dace.program
     def tounroll(A: dace.float64[1], values: dace.float64[5]):
@@ -166,9 +173,9 @@ def test_ndarray_generator():
 
     a = np.zeros([1])
     v = np.random.rand(5)
-    with pytest.raises(DaceSyntaxError):
-        tounroll(a, v)
-        assert a[0] == np.sum(v)
+    assert any(isinstance(region, LoopRegion) for region in tounroll.to_sdfg().all_control_flow_regions())
+    tounroll(a, v)
+    assert np.isclose(a[0], np.sum(v))
 
 
 def test_tuple_elements_enumerate():
@@ -412,6 +419,20 @@ def test_nounroll():
         assert np.allclose(A, ref)
 
 
+def test_unroll_name_of_keyword():
+    """The name of an argument is not a use of a variable with the same name."""
+
+    @dace.program
+    def program(A: dace.float64[4, 5], result: dace.float64[2]):
+        for axis in dace.unroll(range(2)):
+            result[axis] = np.sum(np.max(A, axis=axis))
+
+    A = np.random.rand(4, 5)
+    result = np.zeros(2)
+    program(A, result)
+    assert np.allclose(result, [A.max(axis=0).sum(), A.max(axis=1).sum()])
+
+
 if __name__ == "__main__":
     test_native_unroll()
     test_dace_unroll()
@@ -433,3 +454,4 @@ if __name__ == "__main__":
     test_arrays_values()
     test_objects()
     test_nounroll()
+    test_unroll_name_of_keyword()

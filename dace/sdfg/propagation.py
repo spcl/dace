@@ -9,6 +9,7 @@ import functools
 import itertools
 import warnings
 from collections import deque
+from collections.abc import Set as AbstractSet
 from typing import TYPE_CHECKING, Optional
 
 import sympy
@@ -17,6 +18,7 @@ from sympy.concrete.summations import Sum
 
 from dace import data, dtypes, registry, subsets, symbolic
 from dace.config import Config
+from dace.frontend import operations
 from dace.memlet import Memlet
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
@@ -96,8 +98,38 @@ class SeparableMemlet(MemletPattern):
 
             result[i] = smpattern.propagate(array, dexprs, exact_range)
 
+            # Approximate bounds (e.g., of the last tile) can exceed the container, unlike the actual accesses
+            is_approximate = any(
+                isinstance(each, symbolic.SymExpr)
+                for expr in expressions
+                for each in (expr[i] if isinstance(expr[i], tuple) else (expr[i],))
+            )
+            if is_approximate:
+                last_index = array.shape[i] - 1 - array.offset[i]
+                if (result[i][1] > last_index) == True:
+                    result[i] = (result[i][0], last_index, *result[i][2:])
+
         # TODO(later): Not necessarily Range (general integer sets)
         return subsets.Range(result)
+
+
+@functools.lru_cache(maxsize=16384)
+def _match_affine(
+    expression: sympy.Expr, parameter: sympy.Symbol, parameters: tuple[sympy.Symbol, ...]
+) -> tuple[sympy.Expr, sympy.Expr] | None:
+    """
+    Finds ``a`` and ``b`` such that an expression is ``a * parameter + b``. The results are cached, as propagation
+    analyzes the same indices for each scope around an access.
+
+    :param expression: The expression.
+    :param parameter: The parameter.
+    :param parameters: All parameters, which ``a`` and ``b`` must not contain.
+    :return: A tuple of ``a`` and ``b``, or None if the expression has another form.
+    """
+    a = sympy.Wild("a", exclude=parameters)
+    b = sympy.Wild("b", exclude=parameters)
+    matches = expression.match(a * parameter + b)
+    return None if matches is None else (matches[a], matches[b])
 
 
 @registry.autoregister
@@ -110,10 +142,6 @@ class AffineSMemlet(SeparableMemletPattern):
 
         params = variable_context[-1]
         defined_vars = variable_context[-2]
-        # Create wildcards for multiplication and addition
-        a = sympy.Wild("a", exclude=params)
-        b = sympy.Wild("b", exclude=params)
-
         self.param = None
         self.paramind = None
         self.mult = None
@@ -149,14 +177,13 @@ class AffineSMemlet(SeparableMemletPattern):
                 for indp, p in enumerate(params):
                     if p not in subexpr.free_symbols:
                         continue
-                    matches = subexpr.match(a * p + b)
+                    matches = _match_affine(subexpr, p, tuple(params))
                     if param is None and matches is None:
                         continue
                     elif param is not None and matches is not None:
                         return False  # Only one parameter may match
                     elif matches is not None:
-                        multiplier = matches[a]
-                        addition = matches[b]
+                        multiplier, addition = matches
                         param = p
                         pind = indp
 
@@ -1029,6 +1056,12 @@ def _collect_state_border_memlet_candidates(state: "SDFGState", border_memlets) 
     memlets are left unpropagated so that the caller can later apply the
     appropriate control-flow semantics.
 
+    A viewing edge (the ``views`` connector) whose memlet describes the *other*
+    end of the aliasing -- the view's source rather than the view itself -- is
+    skipped. It carries no data movement of its own, and counting it would put
+    two containers under one connector, where a rank difference between them
+    makes the subsequent union fail.
+
     :param state: The state whose access-node edges should be inspected.
     :param border_memlets: A candidate memlet mapping, typically created with
                            ``_make_border_memlets(..., as_lists=True)``, which
@@ -1151,6 +1184,20 @@ def _append_border_memlet_candidates(border_memlets, propagated_memlets) -> None
                 border_memlets[direction][connector].append(memlet)
 
 
+def _merge_conflict_resolution(result: Memlet, incoming: Memlet) -> None:
+    """
+    Sets the conflict resolution of a merged border memlet, and warns if the memlets have different ones. Additions and
+    subtractions can be applied in any order, so they are compatible.
+    """
+    if incoming.wcr is None:
+        return
+    if result.wcr is not None and result.wcr != incoming.wcr:
+        kinds = {operations.detect_reduction_type(memlet.wcr, openmp=True) for memlet in (result, incoming)}
+        if not kinds <= {dtypes.ReductionType.Sum, dtypes.ReductionType.Sub}:
+            warnings.warn("Memlet appears with more than one type of write-conflict resolution.")
+    result.wcr = incoming.wcr
+
+
 def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data) -> Memlet:
     """
     Merge two border memlets using union aggregation semantics.
@@ -1174,10 +1221,7 @@ def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data) -
 
     result = copy.deepcopy(existing)
 
-    if incoming.wcr is not None:
-        if result.wcr is not None and result.wcr != incoming.wcr:
-            warnings.warn("Memlet appears with more than one type of write-conflict resolution.")
-        result.wcr = incoming.wcr
+    _merge_conflict_resolution(result, incoming)
 
     if result.dynamic and result.volume == 0:
         pass
@@ -1224,10 +1268,7 @@ def _merge_border_memlet_upper_bound(existing: Memlet, incoming: Memlet, array: 
 
     result = copy.deepcopy(existing)
 
-    if incoming.wcr is not None:
-        if result.wcr is not None and result.wcr != incoming.wcr:
-            warnings.warn("Memlet appears with more than one type of write-conflict resolution.")
-        result.wcr = incoming.wcr
+    _merge_conflict_resolution(result, incoming)
 
     if result.dynamic and result.volume == 0:
         pass
@@ -1551,10 +1592,15 @@ def reset_state_annotations(sdfg: "SDFG"):
         state.ranges = {}
 
 
-def propagate_memlets_sdfg(sdfg: "SDFG", symbols: Optional["SymbolResolver"] = None):
+def propagate_memlets_sdfg(
+    sdfg: "SDFG",
+    symbols: Optional["SymbolResolver"] = None,
+    propagated: AbstractSet[nodes.NestedSDFG] = frozenset(),
+):
     """Propagates memlets throughout an entire given SDFG.
 
     :param symbols: The ``SymbolResolver`` of the ongoing propagation, one is made if not given.
+    :param propagated: Nested SDFGs whose memlets are already propagated, so that only the memlets around them change.
     :note: This is an in-place operation on the SDFG.
     """
     # Reset previous annotations first
@@ -1565,17 +1611,23 @@ def propagate_memlets_sdfg(sdfg: "SDFG", symbols: Optional["SymbolResolver"] = N
 
         symbols = SymbolResolver()
     for state in sdfg.states():
-        propagate_memlets_state(sdfg, state, symbols)
+        propagate_memlets_state(sdfg, state, symbols, propagated)
 
     propagate_states(sdfg)
 
 
-def propagate_memlets_state(sdfg: "SDFG", state: "SDFGState", symbols: Optional["SymbolResolver"] = None):
+def propagate_memlets_state(
+    sdfg: "SDFG",
+    state: "SDFGState",
+    symbols: Optional["SymbolResolver"] = None,
+    propagated: AbstractSet[nodes.NestedSDFG] = frozenset(),
+):
     """Propagates memlets throughout one SDFG state.
 
     :param sdfg: The SDFG in which the state is situated.
     :param state: The state to propagate in.
     :param symbols: The ``SymbolResolver`` of the ongoing propagation, one is made if not given.
+    :param propagated: See :func:`propagate_memlets_sdfg`.
     :note: This is an in-place operation on the SDFG state.
     """
     # Algorithm:
@@ -1610,7 +1662,8 @@ def propagate_memlets_state(sdfg: "SDFG", state: "SDFGState", symbols: Optional[
     for node in state.nodes():
         if isinstance(node, nodes.NestedSDFG):
             # Propagate memlets inside the nested SDFG.
-            propagate_memlets_sdfg(node.sdfg, symbols)
+            if node not in propagated:
+                propagate_memlets_sdfg(node.sdfg, symbols, propagated)
 
             # Propagate memlets out of the nested SDFG.
             propagate_memlets_nested_sdfg(sdfg, state, node, symbols)

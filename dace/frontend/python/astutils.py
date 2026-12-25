@@ -151,6 +151,11 @@ def is_constant(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant)
 
 
+#: Operators whose operands can be exchanged without changing the result, including for floating point numbers. Note that
+#: ``+`` on Python sequences does not commute.
+COMMUTATIVE_OPERATORS = (ast.Add, ast.Mult, ast.BitOr, ast.BitXor, ast.BitAnd)
+
+
 def evalnode(node: ast.AST, gvars: dict[str, Any]) -> Any:
     """
     Tries to evaluate an AST node given only global variables.
@@ -181,6 +186,26 @@ def evalnode(node: ast.AST, gvars: dict[str, Any]) -> Any:
         return eval(compile(ast.Expression(node), "<string>", mode="eval"), gvars)
     except:  # Anything can happen here
         raise SyntaxError
+
+
+def symbolic_ast(value: Any) -> ast.expr:
+    """
+    Converts a symbolic expression to an expression that Python can evaluate. DaCe prints integer division and modulo as
+    functions, such as ``py_floor(a, b)`` for ``a // b``, and ``pyindex(i, n)`` for ``i + n if i < 0 else i``.
+    """
+
+    class Operators(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Call) -> ast.expr:
+            self.generic_visit(node)
+            if rname(node.func) == "pyindex":
+                index, size = node.args
+                test = ast.Compare(left=index, ops=[ast.Lt()], comparators=[ast.Constant(value=0)])
+                wrapped = ast.BinOp(left=copy_tree(index), op=ast.Add(), right=size)
+                return ast.IfExp(test=test, body=wrapped, orelse=copy_tree(index))
+            operator = {"py_floor": ast.FloorDiv, "Mod": ast.Mod}.get(rname(node.func))
+            return node if operator is None else ast.BinOp(left=node.args[0], op=operator(), right=node.args[1])
+
+    return Operators().visit(ast.parse(symbolic.symstr(value), mode="eval").body)
 
 
 def rname(node):
@@ -317,6 +342,17 @@ class ExtUnparser(astunparse.Unparser):
         else:
             self.dispatch(slc)
         self.write("]")
+
+    def _unparse_statement(self, t):
+        for line in ast.unparse(t).splitlines():
+            self.fill(line)
+
+    def _unparse_expression(self, t):
+        self.write(ast.unparse(t))
+
+    # Syntax that was added after the last version of astunparse
+    _Match = _TryStar = _TypeAlias = _unparse_statement
+    _TemplateStr = _Interpolation = _unparse_expression
 
 
 def unparse(node):
@@ -609,6 +645,15 @@ def subscript_indices(node: ast.Subscript) -> list[ast.expr]:
     return list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
 
 
+def as_load(expression: ast.AST) -> ast.AST:
+    """Returns a copy of an expression, such as an assignment target, that reads it."""
+    result = copy_tree(expression)
+    for node in ast.walk(result):
+        if isinstance(getattr(node, "ctx", None), ast.expr_context):
+            node.ctx = ast.Load()
+    return result
+
+
 def copy_tree(node: ast.AST) -> ast.AST:
     """
     Copies an entire AST without copying the non-AST parts (e.g., constant values).
@@ -617,44 +662,32 @@ def copy_tree(node: ast.AST) -> ast.AST:
     :param node: The tree to copy.
     :return: The copied tree.
     """
+    if isinstance(node, list):
+        return [copy_tree(n) for n in node]
+    if not isinstance(node, ast.AST):
+        import warnings
 
-    class Copier(ast.NodeTransformer):
-        def visit_Constant(self, node):
-            # Ignore value
-            return ast.copy_location(ast.Constant(value=node.value, kind=node.kind), node)
+        warnings.warn(f"copy_tree expected an AST node or list of AST nodes, got {type(node).__name__}", stacklevel=2)
+        return copy.deepcopy(node)
+    return _copy_node(node)
 
-        def visit(self, node):
-            if node.__class__.__name__ in {"Num", "Constant"}:
-                method = "visit_" + node.__class__.__name__
-                visitor = getattr(self, method, self.generic_visit)
-                return visitor(node)
-            newnode = copy.copy(node)
-            return self.generic_visit(newnode)
 
-        def generic_visit(self, node):
-            for field, old_value in ast.iter_fields(node):
-                if isinstance(old_value, list):
-                    new_values = []
-                    for value in old_value:
-                        if isinstance(value, ast.AST):
-                            value = self.visit(value)
-                            if value is None:
-                                continue
-                            elif not isinstance(value, ast.AST):
-                                new_values.extend(value)
-                                continue
-                        new_values.append(value)
-                    # Copy list instead of modifying it in-place
-                    setattr(node, field, new_values)
-                elif isinstance(old_value, ast.AST):
-                    new_node = self.visit(old_value)
-                    if new_node is None:
-                        delattr(node, field)
-                    else:
-                        setattr(node, field, new_node)
-            return node
-
-    return Copier().visit(node)
+def _copy_node(node: ast.AST) -> ast.AST:
+    """
+    Copies a node and all nodes in its attributes. This includes attributes that are not fields: the frontends add some
+    themselves (``oldnode``), and the canonical statements of the new frontend hide their contents from ``ast.walk``.
+    """
+    result = type(node).__new__(type(node))
+    if isinstance(node, ast.Constant):  # The value can be any Python object
+        result.__dict__.update(node.__dict__)
+        return result
+    for name, value in node.__dict__.items():
+        if isinstance(value, ast.AST):
+            value = _copy_node(value)
+        elif isinstance(value, list) and (name in node._fields or any(isinstance(item, ast.AST) for item in value)):
+            value = [_copy_node(item) if isinstance(item, ast.AST) else item for item in value]
+        result.__dict__[name] = value
+    return result
 
 
 class ExtNodeTransformer(ast.NodeTransformer):
@@ -751,6 +784,8 @@ class ASTFindReplace(ast.NodeTransformer):
             if isinstance(val, ast.AST):
                 # Copied, so that replacing several uses of a name does not share nodes between them
                 new_node = ast.copy_location(copy_tree(val), node)
+                if "ctx" in new_node._fields:
+                    new_node.ctx = node.ctx
             else:
                 # Symbolic expressions as Python (``str`` writes some operators, such as shifts, as function calls)
                 text = symbolic.symstr(val) if isinstance(val, sympy.Basic) else str(val)
@@ -760,20 +795,9 @@ class ASTFindReplace(ast.NodeTransformer):
 
         return self.generic_visit(node)
 
-    def visit_keyword(self, node: ast.keyword):
-        if node.arg in self.trigger_names:
-            raise NameFound(node.arg)
-        if node.arg in self.repldict:
-            val = self.repldict[node.arg]
-            if isinstance(val, ast.AST):
-                val = unparse(val)
-            node.arg = val
-            self.replace_count += 1
-        return self.generic_visit(node)
-
 
 class ReplaceNodes(ast.NodeTransformer):
-    """Replaces specific AST nodes, rather than every node that looks the same, with expressions.
+    """Replaces specific AST nodes, rather than every node that looks the same, with expressions. The result is a copy.
 
     :param replacements: The expression for each node to replace, by the ``id`` of the node. It may contain children of
                          the node it replaces (in which replacement continues), but not the node itself.
@@ -784,9 +808,13 @@ class ReplaceNodes(ast.NodeTransformer):
 
     def visit(self, node: ast.AST):
         replacement = self.replacements.get(id(node))
-        if replacement is None:
-            return super().visit(node)
-        return ast.copy_location(self.generic_visit(replacement), node)
+        result = copy.copy(node if replacement is None else replacement)
+        for field, value in ast.iter_fields(result):
+            if isinstance(value, ast.AST):
+                setattr(result, field, self.visit(value))
+            elif isinstance(value, list):
+                setattr(result, field, [self.visit(each) if isinstance(each, ast.AST) else each for each in value])
+        return result if replacement is None else ast.copy_location(result, node)
 
 
 class ReplaceScalarReads(ast.NodeTransformer):
@@ -1021,3 +1049,15 @@ def parse_function_arguments(node: ast.Call, argnames: list[str]) -> dict[str, a
     for kw in node.keywords:
         result[kw.arg] = kw.value
     return result
+
+
+class LambdaSource(str):
+    """Lambda source for existing replacements, with the preprocessed AST for graph consumers."""
+
+    def __new__(cls, node: ast.Lambda):
+        obj = super().__new__(cls, unparse(node))
+        obj.node = node
+        return obj
+
+    def __reduce__(self):
+        return type(self), (self.node,)

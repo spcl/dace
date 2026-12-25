@@ -367,6 +367,25 @@ def plan_hops(plan: LiftPlan, inner: dt.Array, kernel_sdfg: SDFG) -> bool:
     return True
 
 
+def is_viewed(sdfg: SDFG, name: str) -> bool:
+    """Whether a view in ``sdfg`` or the SDFGs nested in it refers to the array ``name``. The strides of a view follow
+    from those of the array, so they only stay valid in the ``contiguous`` layout."""
+    for state in sdfg.states():
+        for node in state.nodes():
+            edges = [(e.dst_conn, e.src, e) for e in state.in_edges(node)]
+            edges += [(e.src_conn, e.dst, e) for e in state.out_edges(node)]
+            for connector, other, edge in edges:
+                if isinstance(node, nodes.NestedSDFG):
+                    if connector is not None and edge.data.data == name and is_viewed(node.sdfg, connector):
+                        return True
+                elif isinstance(node, nodes.AccessNode) and isinstance(sdfg.arrays[node.data], dt.View):
+                    if isinstance(other, nodes.AccessNode) and other.data == name:
+                        return True
+                    if isinstance(other, (nodes.EntryNode, nodes.ExitNode)) and edge.data.data == name:
+                        return True
+    return False
+
+
 def assign_strides(plan: LiftPlan, own: dt.Array, coalesced: bool) -> None:
     """Give the outermost lifted array packed strides; every nest's descriptor, a view of its trailing dimensions,
     takes the trailing strides."""
@@ -577,7 +596,8 @@ class MoveArrayOutOfKernel(ppl.Pass):
         default="coalesced",
         choices=["coalesced", "contiguous"],
         desc="Order of a moved array: ``coalesced`` puts the kernel iterations fastest, so neighboring GPU threads "
-        "access neighboring elements; ``contiguous`` keeps the slice of one iteration consecutive.",
+        "access neighboring elements; ``contiguous`` keeps the slice of one iteration consecutive, and is always used "
+        "for arrays with views.",
     )
     raise_on_unsupported = properties.Property(
         dtype=bool,
@@ -597,7 +617,7 @@ class MoveArrayOutOfKernel(ppl.Pass):
         try:
             if len(kernels) > 1:
                 raise NotImplementedError(f"Transient '{name}' is shared by the kernels {[k for k, _ in kernels]}")
-            return plan_lift(name, owner, kernels[0], self.layout == "coalesced")
+            return plan_lift(name, owner, kernels[0], self.layout == "coalesced" and not is_viewed(owner, name))
         except NotImplementedError as ex:
             if self.raise_on_unsupported:
                 raise

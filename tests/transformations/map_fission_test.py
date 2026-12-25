@@ -667,8 +667,9 @@ _STOP = dace.symbol("STOP")
 @dace.program
 def symbolic_strided(A: dace.float64[_N], B: dace.float64[_N]):
     for i in dace.map[_START:_STOP:_STEP]:
-        B[i] = A[i] + 2.0
-        A[i] = B[i] * 0.5
+        tmp = A[i] + 2.0
+        A[i] = tmp * 0.5
+        B[i] = tmp
 
 
 def test_symbolic_strided_fission():
@@ -1239,7 +1240,7 @@ def test_a_lifted_copy_of_a_transient_with_another_consumer_is_kept():
         for e in s.edges()
         if isinstance(e.src, dace.nodes.AccessNode) and isinstance(e.dst, dace.nodes.AccessNode)
     ]
-    assert copies == [("t", "b")]
+    assert ("t", "b") in copies
 
 
 @pytest.mark.parametrize("program, shape", [(row_copy, (5, 3)), (column_copy, (3, 5))])

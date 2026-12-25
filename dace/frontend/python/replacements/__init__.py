@@ -17,4 +17,5 @@ from .mpi import *
 from .operators import *
 from .pymath import *
 from .reduction import *
+from .streams import *
 from .ufunc import *

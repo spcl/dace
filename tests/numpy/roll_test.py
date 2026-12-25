@@ -105,15 +105,20 @@ def test_roll_over_two_axes_chains_two_nodes():
     assert all(n.direction is ShiftDirection.NUMPY for n in nodes)
 
 
-def test_an_axis_less_roll_over_a_matrix_is_refused():
-    """numpy FLATTENS here, which is a reshape only when the operand is contiguous."""
+def test_an_axis_less_roll_over_a_matrix():
+    """numpy FLATTENS here, which the replacement does not support: the call is refused, or runs in Python."""
 
     @dace.program
-    def prog_an_axis_less_roll_over_a_matrix_is_refused(a: dace.float64[4, 6], out: dace.float64[4, 6]):
+    def prog_an_axis_less_roll_over_a_matrix(a: dace.float64[4, 6], out: dace.float64[4, 6]):
         out[:] = np.roll(a, 2)
 
-    with pytest.raises(Exception, match="flattens"):
-        prog_an_axis_less_roll_over_a_matrix_is_refused.to_sdfg()
+    a, out = np.random.rand(4, 6), np.zeros((4, 6))
+    if dace.Config.get_bool("frontend", "use_nextgen"):
+        prog_an_axis_less_roll_over_a_matrix(a, out)
+        assert np.array_equal(out, np.roll(a, 2))
+    else:
+        with pytest.raises(Exception, match="flattens"):
+            prog_an_axis_less_roll_over_a_matrix(a, out)
 
 
 def test_mismatched_shift_and_axis_counts_are_refused():
@@ -122,8 +127,8 @@ def test_mismatched_shift_and_axis_counts_are_refused():
     def prog_mismatched_shift_and_axis_counts_are_refused(a: dace.float64[4, 6], out: dace.float64[4, 6]):
         out[:] = np.roll(a, (1, 2, 3), axis=(0, 1))
 
-    with pytest.raises(Exception, match="must agree"):
-        prog_mismatched_shift_and_axis_counts_are_refused.to_sdfg()
+    with pytest.raises(Exception, match="must agree|shape mismatch"):
+        prog_mismatched_shift_and_axis_counts_are_refused(np.ones((4, 6)), np.zeros((4, 6)))
 
 
 def test_roll_of_a_strided_view_keeps_the_view_strides():
@@ -181,7 +186,7 @@ if __name__ == "__main__":
     test_roll_int32_keeps_its_dtype()
     test_roll_lowers_to_a_cshift_in_the_numpy_direction()
     test_roll_over_two_axes_chains_two_nodes()
-    test_an_axis_less_roll_over_a_matrix_is_refused()
+    test_an_axis_less_roll_over_a_matrix()
     test_mismatched_shift_and_axis_counts_are_refused()
     test_roll_of_a_strided_view_keeps_the_view_strides()
     test_roll_of_a_strided_view_computes_the_right_values()

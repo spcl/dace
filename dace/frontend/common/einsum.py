@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Classes to handle Einstein-notation sums (einsum) as a library node."""
 
-from itertools import chain
+from itertools import chain, combinations
 from string import ascii_letters
 
 import numpy as np
@@ -38,19 +38,10 @@ class EinsumParser:
 
         inputs = inputs.split(",")
 
-        # No output given, assumed all "free" subscripts in inputs
+        # Without an output, the subscripts that appear once are the output, so that ``ii`` is the trace of a matrix
         if len(inout) == 1:
-            # Find intersection and union of all inputs for the non-outputs
-            # and free inputs
-            nonfree = set()
-            free = set()
-            for i, inp in enumerate(inputs):
-                for var in set(inp):
-                    if all(var not in set(s) for s in inputs[i + 1 :]) and var not in nonfree:
-                        free.add(var)
-                    else:
-                        nonfree.add(var)
-            output = "".join(sorted(free))
+            subscripts = "".join(inputs)
+            output = "".join(sorted(var for var in subscripts if subscripts.count(var) == 1))
 
         self.inputs = inputs
         self.output = output
@@ -89,6 +80,10 @@ class EinsumParser:
             return False
         for val in self.fields().values():
             if not _is_sequential(val):
+                return False
+        # The dimensions that two tensors share become one dimension, so they need the same order (unlike in ``ij,ji``)
+        for first, second in combinations((*self.inputs, self.output), 2):
+            if [var for var in first if var in second] != [var for var in second if var in first]:
                 return False
         return True
 
@@ -251,7 +246,7 @@ def _create_einsum_internal(
         # noinspection PyTypeChecker
         _, path_info = oe.contract_path(einsum_string, *_build_einsum_views(einsum_string, chardict))
 
-        input_nodes = nodes or {arr: state.add_read(arr) for arr in arrays}
+        input_nodes = nodes or {arr: state.add_read(arr) for arr in dict.fromkeys(arrays)}
         result_node = None
 
         # Follow path and create a chain of operation SDFG states
@@ -277,14 +272,15 @@ def _create_einsum_internal(
         return arrays[0], result_node
         # END of einsum optimization
 
-    input_nodes = nodes or {arr: state.add_read(arr) for arr in arrays}
+    input_nodes = nodes or {arr: state.add_read(arr) for arr in dict.fromkeys(arrays)}
 
     # Get output shape from chardict, or [1] for a scalar output
     output_shape = [chardict[k] for k in einsum.output] or [1]
     output_index = ",".join(o for o in einsum.output) or "0"
 
     if output is None:
-        dtype = dtype or sdfg.arrays[arrays[0]].dtype
+        input_types = [sdfg.arrays[array].dtype for array in arrays]
+        dtype = dtype or dtypes.result_type_of(input_types[0], *input_types)
         if output_name is None:
             output, odesc = sdfg.add_temp_transient(output_shape, dtype)
         else:
@@ -329,7 +325,7 @@ def _create_einsum_internal(
 
         # Add state before this one to initialize the output value
         if to_init:
-            init_state = sdfg.add_state_before(state)
+            init_state = state.parent_graph.add_state_before(state)
             if symbolic.equal_valued(0, beta):
                 inputs = {}
                 inputs_scalar = set()
@@ -363,8 +359,9 @@ def _create_einsum_internal(
         state.add_mapped_tasklet(
             "einsum",
             {k: f"0:{v}" for k, v in chardict.items()},
-            {f"inp_{arr}": Memlet.simple(arr, ",".join(inp)) for inp, arr in zip(einsum.inputs, arrays)},
-            "out_{} = {}{}".format(output, alphacode, " * ".join(f"inp_{arr}" for arr in arrays)),
+            # The same array can be an input more than once, with other subscripts
+            {f"inp{i}": Memlet.simple(arr, ",".join(inp)) for i, (inp, arr) in enumerate(zip(einsum.inputs, arrays))},
+            f"out_{output} = {alphacode}" + " * ".join(f"inp{i}" for i in range(len(arrays))),
             {f"out_{output}": Memlet.simple(output, output_index, wcr_str=wcr)},
             input_nodes=input_nodes,
             output_nodes={output: c},

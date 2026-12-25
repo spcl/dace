@@ -254,6 +254,31 @@ def test_gpu_local_storage_of_a_nested_sdfg_row():
     sdfg.validate()
 
 
+def test_gpu_local_storage_with_ordering_edge():
+    """A map may have edges without data, which only order it after other nodes."""
+    sdfg = dace.SDFG("gpu_local_storage_ordering")
+    sdfg.add_array("A", [10], dace.float64)
+    sdfg.add_array("B", [10], dace.float64)
+    state = sdfg.add_state()
+    _, entry, _ = state.add_mapped_tasklet(
+        "m",
+        {"i": "0:10"},
+        {"inp": dace.Memlet("A[i]")},
+        "out = inp",
+        {"out": dace.Memlet("B[i]", wcr="lambda a, b: a + b")},
+        external_edges=True,
+    )
+    before = state.add_access("B")
+    tasklet = state.add_tasklet("init", {}, {"out"}, "out = 1")
+    state.add_edge(tasklet, "out", before, None, dace.Memlet("B[0]"))
+    state.add_nedge(before, entry, dace.Memlet())
+
+    assert sdfg.apply_transformations(GPUTransformLocalStorage) == 1
+    sdfg.validate()
+    assert [edge.data.is_empty() for edge in state.out_edges(before)] == [True]  # Not copied to the GPU
+    assert {"gpu_A", "gpu_B"} <= sdfg.arrays.keys()
+
+
 def test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output():
     sdfg = dace.SDFG("gpu_output_read_by_a_condition")
     sdfg.add_array("flag", [4], dace.int32, transient=True)
@@ -278,4 +303,5 @@ if __name__ == "__main__":
         for transient in [False, True]:
             test_free_tasklet(transient, scalar)
     test_gpu_local_storage_of_a_nested_sdfg_row()
+    test_gpu_local_storage_with_ordering_edge()
     test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output()

@@ -1,0 +1,127 @@
+.. _frontend-differences:
+
+Differences between the Python Frontends
+========================================
+
+DaCe programs have the results that Python and NumPy give them. The default Python frontend follows this rule. The
+classic frontend, which is used if the :ref:`configuration entry <config>` ``frontend.use_nextgen`` is ``False``, does
+not in the cases on this page. If the results of a program change when you move from the classic frontend to the default
+one, look for the reason here.
+
+Each of the cases is a program in ``tests/python_frontend/nextgen/classic_differences_test.py``. Run this file to print
+what both frontends do with the programs.
+
+
+Programs with other results
+---------------------------
+
+The classic frontend compiles the following programs without an error or a warning, but the results are wrong.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 33 33
+
+   * - Program
+     - Python and default frontend
+     - Classic frontend
+   * - ``total = 0``, followed by ``total = total + a[i] / 4``
+     - ``total`` becomes a floating-point number
+     - ``total`` remains an integer, and the fraction is lost
+   * - A variable or return value has another type in each branch
+     - The type contains both values
+     - The first type is used
+   * - ``return i`` after ``for i in range(4)``
+     - 3, the last value of the loop
+     - 4, the first value that ends the loop. After an empty loop, the variable has changed as well.
+   * - ``i = i + 2`` in ``for i in range(3)``
+     - The next iteration continues with the next value of the range
+     - The loop skips iterations
+   * - ``n = 1`` in ``for i in range(n)``
+     - The range does not change
+     - The loop ends early
+   * - ``range(3, -1, step)``, where the sign of ``step`` is not known
+     - The loop runs in both directions
+     - The loop is empty if ``step`` is negative
+   * - ``b[i]``, where ``i`` is negative when the program runs
+     - The index is relative to the end of the array
+     - Reads or writes memory outside of the array
+   * - ``t = m.T``, followed by a write to ``t`` or ``m``
+     - Both change, because ``t`` is a view
+     - Only one of them changes
+   * - ``a = a + 1`` for an argument ``a``
+     - ``a`` is a new array, and the argument keeps its values
+     - The argument changes
+   * - ``x = x + 1`` in a function that is called with the number ``x``
+     - The variable of the caller keeps its value
+     - The variable of the caller changes
+   * - ``n[0] or 5``, ``n[0] and n[2]``
+     - One of the operands
+     - ``True`` or ``False``
+   * - ``max(x, y)`` and ``min(x, y)``, where ``y`` is NaN
+     - ``x``
+     - NaN
+   * - ``a == 0.7``, where ``a`` is an array of 32-bit floating-point numbers
+     - Compares with the 32-bit number, as in NumPy
+     - Compares with the 64-bit number, which is never equal
+   * - ``np.invert(a > 2)``
+     - The logical negation
+     - The bitwise negation of 0 and 1, which is always true
+   * - ``indices += 0.5`` for an array of integers
+     - An error, as in NumPy
+     - The fractions are lost
+   * - ``match`` statements
+     - Run the case that matches
+     - The result is the same for every value
+   * - ``assert`` statements
+     - Raise an error
+     - Are ignored
+   * - An exception in a Python function that the program calls
+     - Ends the program with this exception
+     - Is printed, and the program continues
+
+
+Updates in maps
+---------------
+
+In the classic frontend, only augmented assignments (``a[0] += b[i]``) are atomic in a map. Other forms of the same
+update, such as ``a[0] = a[0] + b[i]``, ``a[0] = max(a[0], b[i])``, or ``if b[i] > a[0]: a[0] = b[i]``, compile without a
+warning, but lose updates if several iterations run at the same time. The default frontend makes them atomic, and warns
+about updates for which this is not possible (see :ref:`updates-in-maps`). The programs are in
+``tests/python_frontend/nextgen/accumulation_wcr_test.py``.
+
+
+Programs that only the default frontend supports
+------------------------------------------------
+
+The classic frontend reports an error for the following features:
+
+- Chained comparisons: ``0 < a[0] < a[1]``
+- Comparisons of strings: ``mode == "add"``
+- Generator expressions: ``sum(a[i] for i in range(4))``
+- Formatted strings that contain values of the program: ``f"{a[0]:.2f}"``
+- Slices with a negative step: ``a[::-1]``, ``m[:, 2:0:-1]``
+- Tuples and ``slice`` objects as indices: ``position = (1, 2); m[position]``
+- Index arrays with new dimensions: ``m[rows[:, None], columns]``
+- Loops that use their own variable in the range: ``for i in range(i, i + 3)``
+- Updates of an array with a part of itself: ``m -= m[0]``, ``a[:] = a[::-1]``
+- ``np.dot`` of a matrix and a vector
+- Writes of arrays to the elements that a mask selects: ``a[mask] = a[mask] ** 2``
+- Variables with a different shape in each iteration of a loop: ``a = a[1:]``
+- Assignments to the shape of an array: ``a.shape = (4, 3)``
+- Python objects as arguments without a type hint, which callbacks can use
+
+If the default frontend cannot compile a statement, the Python interpreter runs it (see :doc:`daceprograms`).
+
+
+What still differs from Python
+------------------------------
+
+- The size of a returned array must be known before the program runs, so that ``return b[b > 0]`` is an error. Assign the
+  selected elements to a part of an array instead, and return their number.
+- A result that is a number is returned as an array with one element.
+- Indices in tasklets that are written in C++ are not changed: ``v[-1]`` is the element before the memory that ``v``
+  points to. In Python tasklets, negative indices have the same meaning as elsewhere.
+- Integers have a fixed size, so that large values overflow as they do in NumPy.
+- ``np.maximum(x, y)`` and ``np.minimum(x, y)`` return ``y`` if one of the values is NaN, which avoids another
+  comparison for each element. In NumPy, they return NaN. Updates of a minimum or maximum in a map ignore NaN.
+- :ref:`npsupport_types` lists the differences in the types of results.

@@ -69,7 +69,8 @@ def test_the_synchronization_fences_the_callback_rather_than_preceding_it():
     it sit on a created stream, so there is no null-stream copy here to anchor on.
     """
     code = callback_code()
-    callback = re.search(r"scale_on_its_own_stream\([A-Za-z_]\w*\);", code)
+    # The name of the callback depends on the frontend
+    callback = re.search(r"(scale_on_its_own_stream|__nextgen_callback_\w+)\([A-Za-z_]\w*\);", code)
     assert callback, "the callback tasklet was not emitted, so this test is anchored on nothing"
     sync = re.search(r"StreamSynchronize\(nullptr\)", code)
     assert sync, "no default-stream synchronization was emitted"

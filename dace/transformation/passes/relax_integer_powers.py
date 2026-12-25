@@ -10,66 +10,20 @@ enclosing iterator ranges (``K - i - 1`` with ``for i in range(K)``).
 """
 
 import ast
-from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
 import sympy
 
-from dace import SDFG, data, dtypes, subsets, symbolic
+from dace import SDFG, data, subsets, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg.analysis.intervals import Bounds, Ranges, SignFacts, proven_nonnegative
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
-from dace.symbolic import equalize_symbol, ipow
+from dace.symbolic import ipow
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
-
-#: Inclusive ``(low, high)`` of an iterator.
-Bounds = tuple[symbolic.SymbolicType, symbolic.SymbolicType]
-#: The live iteration ranges, by iterator name.
-Ranges = dict[str, Bounds]
-
-
-@dataclass(frozen=True, slots=True)
-class SignFacts:
-    """Names an SDFG declares positive, non-negative or integer, kept by name so that a same-named symbol that lost
-    its assumptions is still covered."""
-
-    positive: frozenset = frozenset()
-    nonnegative: frozenset = frozenset()
-    integer: frozenset = frozenset()
-
-    @staticmethod
-    def of_sdfg(sdfg: SDFG) -> "SignFacts":
-        # The assumptions live on the symbol objects in the descriptors; ``sdfg.free_symbols`` only has names.
-        syms = set()
-        for desc in sdfg.arrays.values():
-            if isinstance(desc, data.Array):
-                syms |= desc.free_symbols
-        # An unsigned dtype is a sign fact sympy's assumptions do not carry
-        unsigned = frozenset(
-            name
-            for name, dtype in sdfg.symbols.items()
-            if type(dtype) is dtypes.typeclass and dtype.as_numpy_dtype().kind == "u"
-        )
-        nonnegative = frozenset(s.name for s in syms if s.is_nonnegative and not s.is_positive)
-        return SignFacts(
-            positive=frozenset(s.name for s in syms if s.is_positive),
-            nonnegative=nonnegative | unsigned,
-            integer=frozenset(s.name for s in syms if s.is_integer) | unsigned,
-        )
-
-    def assumptions(self, symbols: Iterable[sympy.Symbol]) -> list[sympy.logic.boolalg.Boolean]:
-        facts = []
-        for sym in symbols:
-            if sym.is_integer or sym.name in self.integer:
-                facts.append(sympy.Q.integer(sym))
-            if sym.name in self.positive:
-                facts.append(sympy.Q.positive(sym))
-            elif sym.name in self.nonnegative:
-                facts.append(sympy.Q.nonnegative(sym))
-        return facts
 
 
 def ordered_range(
@@ -93,22 +47,6 @@ def loop_range(loop: LoopRegion) -> Bounds | None:
     if start is None or end is None:
         return None
     return ordered_range(start, end, loop_analysis.get_loop_stride(loop))
-
-
-def proven_nonnegative(exp: sympy.Expr, ranges: Ranges, facts: SignFacts) -> bool:
-    """Whether ``exp`` is ``>= 0`` at the minimizing corner of the iterator ranges it is affine in."""
-    corners = {}
-    for sym in exp.free_symbols:
-        if sym.name not in ranges:
-            continue
-        coeff = sympy.diff(exp, sym)
-        if not coeff.is_number:
-            return False  # non-affine in an iterator: no simple corner minimum
-        low, high = ranges[sym.name]
-        corners[sym] = high if coeff.is_negative else low
-    residual = equalize_symbol(exp.subs(corners) if corners else exp)
-    with sympy.assuming(*facts.assumptions(residual.free_symbols)):
-        return sympy.ask(sympy.Q.nonnegative(residual)) is True
 
 
 def relaxed_exponent(exp: sympy.Expr, ranges: Ranges, facts: SignFacts) -> sympy.Expr | None:

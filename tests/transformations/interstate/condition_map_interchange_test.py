@@ -255,15 +255,59 @@ def test_condition_map_interchange_scalar_index():
 def test_condition_map_interchange_symbol_dependency2():
 
     @dace.program
-    def tester(A: dace.float32[10], i_sym: dace.int32):
-        if i_sym < 10:
+    def tester(A: dace.float32[10], count: dace.int32[1]):
+        if count[0] < 10:
             for i in dace.map[0:10]:
                 A[i] = A[i] + 10
-                i_sym += 1
-        if i_sym < 10:
+                count[0] += 1
+        if count[0] < 10:
             A[0] = A[0] + 10
 
     _test_for_unchanged_behavior(tester, 1)
+
+
+def test_condition_map_interchange_conditional_assignment():
+    """Values that are assigned in a branch without a map have to keep their condition."""
+    sdfg = dace.SDFG("conditional_assignment")
+    sdfg.add_array("A", [1], dace.int64)
+    sdfg.add_symbol("i", dace.int64)
+    sdfg.add_symbol("j", dace.int64)
+    sdfg.add_symbol("k", dace.int64)
+    start = sdfg.add_state("start", is_start_block=True)
+    block = dace.sdfg.state.ConditionalBlock("block")
+    sdfg.add_node(block)
+    sdfg.add_edge(start, block, dace.InterstateEdge(assignments={"k": "0"}))
+    branch = dace.sdfg.state.ControlFlowRegion("branch", sdfg)
+    first = branch.add_state("first", is_start_block=True)
+    branch.add_state_after(first, "second", assignments={"k": "j"})
+    block.add_branch(dace.properties.CodeBlock("i > 0"), branch)
+    end = sdfg.add_state_after(block, "end")
+    tasklet = end.add_tasklet("write", {}, {"out"}, "out = k")
+    end.add_edge(tasklet, "out", end.add_write("A"), None, dace.Memlet("A[0]"))
+
+    assert sdfg.apply_transformations_repeated(ConditionMapInterchange) == 0
+    A = np.ones(1, dtype=np.int64)
+    sdfg(A=A, i=0, j=5)
+    assert A[0] == 0
+
+
+def test_condition_map_interchange_break():
+    """The branch ends the loop around it, which is lost if only the states of the branch are moved."""
+
+    @dace.program
+    def program(A: dace.float64[4]):
+        i = 0
+        while i < 4:
+            if A[i] > 2:
+                break
+            A[i] = 10
+            i += 1
+
+    sdfg = program.to_sdfg(simplify=False)
+    assert sdfg.apply_transformations_repeated(ConditionMapInterchange) == 0
+    A = np.array([1.0, 2.0, 3.0, 1.0])
+    sdfg(A=A)
+    assert A.tolist() == [10, 10, 3, 1]
 
 
 if __name__ == "__main__":
@@ -286,3 +330,5 @@ if __name__ == "__main__":
     test_condition_map_interchange_symbol_dependency()
     test_condition_map_interchange_scalar_index()
     test_condition_map_interchange_symbol_dependency2()
+    test_condition_map_interchange_conditional_assignment()
+    test_condition_map_interchange_break()

@@ -25,9 +25,11 @@ from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils, nested_call, preprocessing, replacements
 from dace.frontend.python.astutils import ExtNodeTransformer, ExtNodeVisitor, rname
 from dace.frontend.python.common import (
+    ListLiteral,
     SDFGClosure,
     SDFGConvertible,
     StringLiteral,
+    TupleLiteral,
     inverse_dict_lookup,
 )
 from dace.frontend.python.memlet_parser import DaceSyntaxError, MemletExpr, ParseMemlet, inner_eval_ast, parse_memlet
@@ -186,12 +188,32 @@ def _add_transient_data(pv: "ProgramVisitor", sdfg: SDFG, sample_data: data.Data
     """Adds to the sdfg transient data of the same dtype, shape and other
     parameters as sample_data."""
     func = AddTransientMethods.get(type(sample_data))
+    if func is None and isinstance(sample_data, data.View):
+        # Only the base View class is registered, so concrete view descriptors
+        # (ArrayView, ContainerView, StructureView) find no exact-type entry.
+        # They allocate like the base class: a compact transient of the view's
+        # own shape, which is what copying out of a view (``A.flatten()``)
+        # needs.
+        func = AddTransientMethods.get(data.View)
     if func is None:
         raise NotImplementedError
     if dtype is None:
         return func(pv, sdfg, sample_data, sample_data.dtype)
     else:
         return func(pv, sdfg, sample_data, dtype)
+
+
+def _is_whole_container_slice(slice_node: ast.expr) -> bool:
+    """
+    Whether a subscript index covers its container entirely: ``A[:]`` (which
+    takes every element of an array of any rank) or an all-bare-slice tuple
+    such as ``A[:, :]``.
+    """
+    elements = slice_node.elts if isinstance(slice_node, ast.Tuple) else [slice_node]
+    return all(
+        isinstance(element, ast.Slice) and element.lower is None and element.upper is None and element.step is None
+        for element in elements
+    )
 
 
 def _is_equivalent(first: data.Data, second: data.Data):
@@ -202,18 +224,6 @@ def _is_equivalent(first: data.Data, second: data.Data):
         ):
             return False
     return True
-
-
-class _LambdaSource(str):
-    """Lambda source for existing replacements, with the preprocessed AST for graph consumers."""
-
-    def __new__(cls, node: ast.Lambda):
-        obj = super().__new__(cls, astutils.unparse(node))
-        obj.node = node
-        return obj
-
-    def __reduce__(self):
-        return type(self), (self.node,)
 
 
 def parse_dace_program(
@@ -240,6 +250,8 @@ def parse_dace_program(
                         If False, never prints progress.
     :return: A 2-tuple of SDFG and its reduced (used) closure.
     """
+    preprocessed_ast.preprocessed_ast = preprocessing.ModuloConverter().visit(preprocessed_ast.preprocessed_ast)
+
     # Progress bar handling (pre-parse)
     teardown_progress = False
     if progress is None and not Config.get_bool("progress"):
@@ -1375,8 +1387,19 @@ class ProgramVisitor(ExtNodeVisitor):
         # return the name of the left-hand side of the assignment.
         if len(self.current_ast_stack) > 1 and isinstance(self.current_ast_stack[-2], ast.Assign):
             target = self.current_ast_stack[-2].targets[0]
-            if isinstance(target, ast.Tuple) and len(target.elts) > output_index:
-                candidate = self._get_name_from_node(target.elts[output_index])
+            candidate = None
+            if isinstance(target, (ast.Tuple, ast.List)):
+                flat_targets = []
+                pending_targets = list(target.elts)
+                while pending_targets:
+                    current_target = pending_targets.pop(0)
+                    if isinstance(current_target, (ast.Tuple, ast.List)):
+                        pending_targets = list(current_target.elts) + pending_targets
+                    else:
+                        flat_targets.append(current_target)
+
+                if len(flat_targets) > output_index:
+                    candidate = self._get_name_from_node(flat_targets[output_index])
             elif isinstance(target, (ast.Name, ast.Subscript, ast.Attribute)):
                 candidate = self._get_name_from_node(target)
 
@@ -1466,6 +1489,37 @@ class ProgramVisitor(ExtNodeVisitor):
             except:
                 pass
             return "expr"
+
+    def get_assignment_destination(self) -> str | None:
+        """
+        The existing container that the expression currently being parsed is
+        assigned into IN FULL (``out[:] = stream.pop()``), or None when its
+        result needs a container of its own.
+
+        Unlike :meth:`get_target_name`, which names a container to CREATE,
+        this reports one to write: a replacement that can produce its result
+        directly in the destination uses it to skip the intermediate buffer
+        and the copy out of it. Only the whole-container subscript form
+        qualifies -- a bare name is a rebinding rather than a write, and a
+        partial subscript is not the same write at all.
+
+        THIS METHOD IS ONLY VALID WHEN CALLED DURING PARSING.
+        """
+        if len(self.current_ast_stack) < 2:
+            return None
+        assignment = self.current_ast_stack[-2]
+        # The expression must be the whole right-hand side: a nested call
+        # (``out[:] = f(s.pop())``) produces a value for its caller, not for
+        # the assignment.
+        if not isinstance(assignment, ast.Assign) or self.current_ast_stack[-1] is not assignment.value:
+            return None
+        if len(assignment.targets) != 1 or not isinstance(assignment.targets[0], ast.Subscript):
+            return None
+        target = assignment.targets[0]
+        if not _is_whole_container_slice(target.slice) or not isinstance(target.value, ast.Name):
+            return None
+        name = {**self.variables, **self.scope_vars}.get(target.value.id)
+        return name if name in self.sdfg.arrays else None
 
     def add_temp_transient(self, *args, output_index=None, **kwargs) -> tuple[str, data.Data]:
         """
@@ -3559,7 +3613,8 @@ class ProgramVisitor(ExtNodeVisitor):
         # Get targets (elts) and results
         elts = None
         results = None
-        if isinstance(node_target, (ast.Tuple, ast.List)):
+        unpack_target = isinstance(node_target, (ast.Tuple, ast.List))
+        if unpack_target:
             elts = list(node_target.elts)
         else:
             elts = [node_target]
@@ -3575,11 +3630,27 @@ class ProgramVisitor(ExtNodeVisitor):
                     tuple_found = True
                     break
 
+        assignment_output_index = 0
+
+        def _collect_assignment_results(value: ast.AST) -> list[tuple[str, str]]:
+            nonlocal assignment_output_index
+            if isinstance(value, (ast.Tuple, ast.List)):
+                unpacked = []
+                for element in value.elts:
+                    unpacked.extend(_collect_assignment_results(element))
+                return unpacked
+
+            old_output_index = self.default_output_index
+            self.default_output_index = assignment_output_index
+            assignment_output_index += 1
+            try:
+                return self._gettype(value)
+            finally:
+                self.default_output_index = old_output_index
+
         results = []
-        if isinstance(node.value, (ast.Tuple, ast.List)):
-            for i, n in enumerate(node.value.elts):
-                self.default_output_index = i
-                results.extend(self._gettype(n))
+        if unpack_target and isinstance(node.value, (ast.Tuple, ast.List)):
+            results.extend(_collect_assignment_results(node.value))
             self.default_output_index = 0
         else:
             rval = self._gettype(node.value)
@@ -4126,7 +4197,7 @@ class ProgramVisitor(ExtNodeVisitor):
         """
         from dace.frontend.python.parser import DaceProgram  # parser imports newast
 
-        if isinstance(callback, _LambdaSource):
+        if isinstance(callback, astutils.LambdaSource):
             callback = astutils.lambda_to_function(callback.node, "lambda_callback")
         captures = {}
         if isinstance(callback, ast.FunctionDef):
@@ -5402,7 +5473,7 @@ class ProgramVisitor(ExtNodeVisitor):
 
     def visit_Lambda(self, node: ast.Lambda):
         # Return a string representation of the function
-        return _LambdaSource(node)
+        return astutils.LambdaSource(node)
 
     def visit_TypeAlias(self, node: TypeAlias):
         raise NotImplementedError("Type aliases are not supported in DaCe")
@@ -5411,6 +5482,11 @@ class ProgramVisitor(ExtNodeVisitor):
 
     def _gettype(self, opnode: ast.AST) -> list[tuple[str, str]]:
         """Returns an operand and its type as a 2-tuple of strings."""
+        if isinstance(opnode, ast.List):
+            return [(ListLiteral(tuple(self.visit(opnode))), ListLiteral)]
+        if isinstance(opnode, ast.Tuple):
+            return [(TupleLiteral(tuple(self.visit(opnode))), TupleLiteral)]
+
         if isinstance(opnode, ast.AST):
             operands = self.visit(opnode)
         else:
@@ -5454,6 +5530,7 @@ class ProgramVisitor(ExtNodeVisitor):
         if len(op1_parsed) > 1:
             raise DaceSyntaxError(self, op1, "Operand cannot be a tuple")
         operand1, op1type = op1_parsed[0]
+
         if op2 is not None:
             op2_parsed = self._gettype(op2)
             if len(op2_parsed) > 1:

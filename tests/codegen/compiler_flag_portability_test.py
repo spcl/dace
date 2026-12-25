@@ -8,8 +8,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
+import dace
 from dace.codegen import compiler_family
 from dace.config import Config, set_temporary
 
@@ -128,6 +130,39 @@ def test_hand_written_args_are_left_alone(monkeypatch):
     monkeypatch.setattr(compiler_family, "detect", lambda _executable: "nvhpc")
     with set_temporary("compiler", "cpu", "args", value="-fPIC -my-own-flag"):
         assert compiler_family.cpu_args() == "-fPIC -my-own-flag"
+
+
+@pytest.mark.parametrize("configured", [None, "-O3 -my-own-flag"])
+def test_required_flags_depend_on_the_family(monkeypatch, configured):
+    """GCC needs a flag for correct parallel loops, also with custom arguments. Other compilers may reject it."""
+    if configured is None:
+        configured = Config.get_default("compiler", "cpu", "args")
+    with set_temporary("compiler", "cpu", "args", value=configured):
+        monkeypatch.setattr(compiler_family, "detect", lambda _executable: "gnu")
+        assert compiler_family.cpu_args() == f"-fno-predictive-commoning {configured}"
+        monkeypatch.setattr(compiler_family, "detect", lambda _executable: "clang")
+        assert compiler_family.cpu_args() == configured
+
+
+@pytest.mark.parametrize("threads", [2, 4])
+def test_parallel_writes_at_a_constant_distance(threads):
+    """Each iteration writes two rows of an array, and no other iteration writes them (see ``REQUIRED_ARGS``)."""
+    sdfg = dace.SDFG(f"writes_at_constant_distance_{threads}")
+    sdfg.add_array("a", [2, 3, 4], dace.int64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", dict(i="0:3", j="0:4"))
+    entry.map.omp_num_threads = threads
+    tasklet = state.add_tasklet("indices", {}, {"__row", "__column"}, "__row = i; __column = j")
+    write = state.add_write("a")
+    state.add_edge(entry, None, tasklet, None, dace.Memlet())
+    state.add_memlet_path(tasklet, exit_node, write, src_conn="__row", memlet=dace.Memlet("a[0, i, j]"))
+    state.add_memlet_path(tasklet, exit_node, write, src_conn="__column", memlet=dace.Memlet("a[1, i, j]"))
+    program = sdfg.compile()
+    expected = np.indices((3, 4))
+    for _ in range(200):
+        a = np.full((2, 3, 4), -1, dtype=np.int64)
+        program(a=a)
+        assert np.array_equal(a, expected)
 
 
 def test_nvhpc_default_avoids_the_switches_nvcpp_rejects():

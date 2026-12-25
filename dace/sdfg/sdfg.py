@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import collections
+import contextlib
 import copy
 import ctypes
 import functools
@@ -12,8 +13,9 @@ import random
 import re
 import shutil
 import sys
+import threading
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from hashlib import md5, sha256
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, AnyStr, BinaryIO, Optional, Union
@@ -576,6 +578,28 @@ class InterstateEdge:
         return ret
 
 
+@contextlib.contextmanager
+def _complete_file(filename: str) -> Iterator[str]:
+    """
+    Provides the name of a temporary file that replaces a file at the end, such that other processes never read a file
+    that is not complete.
+    """
+    filename = os.path.realpath(filename)
+    if os.path.exists(filename) and not os.path.isfile(filename):  # For example, a pipe
+        yield filename
+        return
+    temporary = f"{filename}.{os.getpid()}_{threading.get_ident()}.tmp"
+    try:
+        yield temporary
+        if os.path.exists(filename):
+            shutil.copymode(filename, temporary)
+        os.replace(temporary, filename)
+    except BaseException:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+        raise
+
+
 class _UsedNames:
     """Membership view over the names an SDFG already uses.
 
@@ -671,6 +695,15 @@ class SDFG(ControlFlowRegion):
         "(for when the same callback is used with a different signature)",
     )
 
+    callback_sources = DictProperty(
+        str,
+        str,
+        desc="Python source of each callback a frontend SYNTHESIZED (rather than "
+        "detected in the calling program), keyed by callback symbol name. Unlike the "
+        'live objects in "callback_objects" this is serializable, so an SDFG read back '
+        "from a file can rebuild the callables it needs",
+    )
+
     using_explicit_control_flow = Property(
         dtype=bool, default=False, category="(Debug)", desc="Whether the SDFG contains explicit control flow constructs"
     )
@@ -726,6 +759,8 @@ class SDFG(ControlFlowRegion):
         self.orig_sdfg = None
         self.transformation_hist = []
         self.callback_mapping = {}
+        self.callback_sources = {}
+        self._callback_objects: dict[str, Any] = {}
         # Counter to make it easy to create temp transients
         self._temp_transients = 0
 
@@ -755,9 +790,14 @@ class SDFG(ControlFlowRegion):
                 "_cfg_list",
                 "_transformation_hist",
                 "guid",
+                "_callback_objects",
             ):
                 continue
             setattr(result, k, copy.deepcopy(v, memo))
+        # Callbacks are live Python objects (functions, bound methods, modules):
+        # they are shared with the copy, not duplicated -- some are not even
+        # deep-copyable, and a copied SDFG calls the same Python code.
+        result._callback_objects = dict(self._callback_objects)
         # Copy edges and nodes
         result._edges = copy.deepcopy(self._edges, memo)
         result._nodes = copy.deepcopy(self._nodes, memo)
@@ -788,6 +828,34 @@ class SDFG(ControlFlowRegion):
         :note: ``sdfg_id`` is deprecated, please use ``cfg_id`` instead.
         """
         return self.cfg_id
+
+    @property
+    def callback_objects(self) -> dict[str, Any]:
+        """
+        Live Python objects implementing this SDFG's callbacks, keyed by
+        callback symbol name (the same names as in ``callback_mapping``).
+
+        Each entry is the default value of the corresponding call argument, so
+        an SDFG whose callbacks were *synthesized* by a frontend -- rather than
+        detected in the calling program's closure, where the caller supplies
+        them -- is directly callable. An argument passed explicitly at call time
+        still takes precedence.
+
+        :note: These are runtime objects and deliberately not a serialized
+               property. An SDFG read back from a file has none; its
+               synthesized callbacks are rebuilt from :attr:`callback_sources`
+               at call time (see
+               :meth:`~dace.frontend.python.parser.DaceProgram._create_sdfg_args`),
+               where the calling program's closure is available to supply the
+               live objects those sources reference.
+        """
+        if not hasattr(self, "_callback_objects"):  # An SDFG restored without running __init__
+            self._callback_objects: dict[str, Any] = {}
+        return self._callback_objects
+
+    @callback_objects.setter
+    def callback_objects(self, value: dict[str, Any]) -> None:
+        self._callback_objects = dict(value)
 
     def compute_debuginfo_files(self) -> list[str]:
         """
@@ -1954,13 +2022,13 @@ class SDFG(ControlFlowRegion):
             pass
 
         if use_pickle:
-            with fileopen(filename, "wb") as fp:
+            with _complete_file(filename) as target, fileopen(target, "wb") as fp:
                 symbolic.SympyAwarePickler(fp).dump(self)
             if hash is True:
                 return self.hash_sdfg()
         else:
             hash = True if hash is None else hash
-            with fileopen(filename, "w") as fp:
+            with _complete_file(filename) as target, fileopen(target, "w") as fp:
                 json_output = self.to_json(hash=hash, include_transformation_history=include_transformation_history)
                 if exception:
                     json_output["error"] = exception.to_json()
@@ -2360,10 +2428,13 @@ class SDFG(ControlFlowRegion):
 
     def add_temp_transient_like(self, desc: dt.Array | dt.Scalar, dtype=None, debuginfo=None, name=None):
         """Convenience function to add a transient array with a temporary name to the data
-        descriptor store."""
+        descriptor store. If the given descriptor is a view, the new array has the shape of the view, but not the
+        strides, which describe the viewed container."""
         debuginfo = debuginfo or desc.debuginfo
         dtype = dtype or desc.dtype
-        newdesc = desc.clone()
+        newdesc = dt.view_as_container(desc.clone())
+        if isinstance(desc, dt.ArrayView):
+            newdesc.set_shape(desc.shape)
         newdesc.dtype = dtype
         newdesc.transient = True
         newdesc.debuginfo = debuginfo

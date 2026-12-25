@@ -367,7 +367,44 @@ def test_more_than_a_map_4():
     assert count == 0
 
 
+def test_two_loops_with_the_same_variable_and_label():
+    """Moving a loop keeps the variable of the other loop, and does not repeat the names of states."""
+    sdfg = dace.SDFG("two_loops")
+    sdfg.add_array("A", [6, 5], dace.float64)
+    sdfg.add_symbol("i", dace.int64)
+    sdfg.add_symbol("other", dace.int64)
+    for index in range(2):
+        loop = LoopRegion(f"loop_{index}", "i < 6", "i", "i = 1", "i = i + 1")
+        sdfg.add_node(loop, is_start_block=index == 0, ensure_unique_name=True)
+        body = loop.add_state("body", is_start_block=True)
+        body.add_mapped_tasklet(
+            "add",
+            {"j": "0:5"},
+            {"a": dace.Memlet("A[i - 1, j]")},
+            "b = a + 1",
+            {"b": dace.Memlet("A[i, j]")},
+            external_edges=True,
+        )
+        if index == 1:
+            sdfg.add_edge(sdfg.source_nodes()[0], loop, dace.InterstateEdge())
+    array = np.random.rand(6, 5)
+    expected = array.copy()
+    for _ in range(2):
+        for i in range(1, 6):
+            expected[i] = expected[i - 1] + 1
+
+    assert sdfg.apply_transformations(MoveLoopIntoMap) == 1
+    assert "i" in sdfg.symbols
+    assert sdfg.apply_transformations(MoveLoopIntoMap) == 1
+    assert len({block.label for block in sdfg.nodes()}) == 2
+    nested = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.NestedSDFG)]
+    assert len(nested) == 2 and all(set(node.symbol_mapping) == {"j"} for node in nested)
+    sdfg(A=array)
+    assert np.allclose(array, expected)
+
+
 if __name__ == "__main__":
+    test_two_loops_with_the_same_variable_and_label()
     test_forward_loops_semantic_eq()
     test_backward_loops_semantic_eq()
     test_multiple_edges()

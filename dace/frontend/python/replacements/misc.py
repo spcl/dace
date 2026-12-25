@@ -9,7 +9,7 @@ from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils
 from dace.frontend.python.common import StringLiteral
 from dace.frontend.python.replacements.utils import ProgramVisitor
-from dace import Memlet, SDFG, SDFGState, dtypes, symbolic
+from dace import Memlet, SDFG, SDFGState, data, dtypes, symbolic
 from dace.frontend.python.common import DaceSyntaxError
 
 import ast
@@ -185,7 +185,11 @@ def elementwise(
     restype = sdfg.arrays[in_array].dtype
 
     if out_array is None:
-        out_array, outarr = pv.add_temp_transient(inparr.shape, restype, inparr.storage)
+        if isinstance(inparr, data.Scalar):
+            name = pv.get_target_name()
+            out_array, outarr = sdfg.add_scalar(name, restype, inparr.storage, transient=True, find_new_name=True)
+        else:
+            out_array, outarr = pv.add_temp_transient(inparr.shape, restype, inparr.storage)
     else:
         outarr = sdfg.arrays[out_array]
 

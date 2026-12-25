@@ -10,6 +10,7 @@ import pytest
 
 import dace
 import dace as dp
+from dace.transformation.helpers import nest_state_subgraph
 from dace.transformation.passes.lower_consume import LowerConsumeScopes
 
 
@@ -133,9 +134,23 @@ def test_fibonacci_recursion_using_consume_program():
 
 
 def test_consume_body_nested_sdfg_reads_popped_element():
-    """Without simplification the consume body is a nested SDFG that reads the element as a stream. After
-    lowering, it reads the popped element, so its descriptor must change from a stream to a scalar."""
-    sdfg = fib_program.to_sdfg(simplify=False)
+    """A consume body can be a nested SDFG that reads the element as a stream. After lowering, it reads the popped
+    element, so its descriptor must change from a stream to a scalar."""
+
+    @dace.program
+    def pop_and_add(iv: dace.int32[1], res: dace.float32[1]):
+        S = dace.define_stream(dace.int32, 0)
+        S.push(iv[0])
+
+        @dace.consume(S, 4)
+        def scope(elem, p):
+            val >> res(-1, lambda a, b: a + b)
+            val = elem
+
+    sdfg = pop_and_add.to_sdfg(simplify=False)
+    if dace.Config.get_bool("frontend", "use_nextgen"):  # Does not create the nested SDFG
+        entry, state = next((n, p) for n, p in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.ConsumeEntry))
+        nest_state_subgraph(sdfg, state, state.scope_subgraph(entry, include_entry=False, include_exit=False))
     body = next(
         n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG) and "S" in n.in_connectors
     )
@@ -153,7 +168,7 @@ def test_consume_body_nested_sdfg_reads_popped_element():
     input = np.array([10], np.int32)
     output = np.zeros([1], np.float32)
     sdfg(iv=input, res=output)
-    assert output[0] == fibonacci(10)
+    assert output[0] == 10
 
 
 @dace.program
@@ -222,8 +237,7 @@ _OVERFLOWING_QUEUE = textwrap.dedent("""
             S.append(x)
 
     sdfg = overflowing.to_sdfg(simplify=True)
-    for desc in sdfg.arrays.values():
-        desc.storage = dace.StorageType.GPU_Global
+    sdfg.arrays["S"].storage = dace.StorageType.GPU_Global
     for state in sdfg.states():
         for node, scope in state.scope_dict().items():
             if scope is None and isinstance(node, dace.nodes.MapEntry):

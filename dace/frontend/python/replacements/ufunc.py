@@ -6,7 +6,6 @@ Contains replacements for NumPy ufuncs.
 import dace  # noqa
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils
-from dace.frontend.python.nested_call import NestedCall
 from dace.frontend.python.replacements.utils import (
     ProgramVisitor,
     Shape,
@@ -22,7 +21,6 @@ from dace.sdfg import dealias
 
 import ast
 import copy
-import functools
 import itertools
 from numbers import Integral, Number
 from typing import Any
@@ -74,7 +72,7 @@ ufuncs = dict(
     ),
     logaddexp=dict(
         name="_numpy_logaddexp_",
-        operator=None,
+        operator="LogAddExp",
         inputs=["__in1", "__in2"],
         outputs=["__out"],
         code="__out = log( exp(__in1) + exp(__in2) )",
@@ -83,11 +81,11 @@ ufuncs = dict(
     ),
     logaddexp2=dict(
         name="_numpy_logaddexp2_",
-        operator=None,
+        operator="LogAddExp",
         inputs=["__in1", "__in2"],
         outputs=["__out"],
         code="__out = log2( exp2(__in1) + exp2(__in2) )",
-        reduce="lambda a, b: log( exp2(a) + exp2(b) )",
+        reduce="lambda a, b: log2( exp2(a) + exp2(b) )",
         initial=np.logaddexp2.identity,
     ),
     true_divide=dict(
@@ -171,9 +169,13 @@ ufuncs = dict(
         reduce="lambda a, b: CMod(a, b)",
         initial=np.fmod.identity,
     ),
+    # ``FloorDiv``, not ``Div``: divmod's outputs are the floor quotient and the
+    # remainder, so they carry the operand type (NumPy gives uint32 for two
+    # uint32 arrays). Under true-division typing both came back float64, which
+    # disagreed with what the frontend's own NumPy-oracle inference declared.
     divmod=dict(
         name="_numpy_divmod_",
-        operator="Div",
+        operator="FloorDiv",
         inputs=["__in1", "__in2"],
         outputs=["__out1", "__out2"],
         code="py_divmod(__in1, __in2, __out1, __out2)",
@@ -212,7 +214,7 @@ ufuncs = dict(
         operator="Rint",
         inputs=["__in1"],
         outputs=["__out"],
-        code="__out = round(__in1)",
+        code="__out = rint(__in1)",
         reduce=None,
         initial=np.rint.identity,
     ),
@@ -1715,6 +1717,21 @@ def _validate_axis_kword(
     return axis, intermediate_shape, expected_out_shape
 
 
+def reduction_type(ufunc_name: str, dtype: dtypes.typeclass) -> dtypes.typeclass:
+    """
+    The type of the result of reducing or accumulating values with a NumPy ufunc.
+
+    :param ufunc_name: The name of the ufunc.
+    :param dtype: The type of the values.
+    :return: The type of the result. As in NumPy, sums and products of integers are 64-bit integers.
+    """
+    if ufunc_name in ("logical_and", "logical_or", "logical_xor"):
+        return dtypes.bool_
+    if ufunc_name in ("add", "multiply") and not np.issubdtype(dtype.type, np.inexact) and dtype.bytes < 8:
+        return dtypes.uint64 if np.issubdtype(dtype.type, np.unsignedinteger) else dtypes.int64
+    return dtype
+
+
 @oprepo.replaces_ufunc("reduce")
 def implement_ufunc_reduce(
     visitor: ProgramVisitor,
@@ -1804,11 +1821,10 @@ def implement_ufunc_reduce(
     else:
         out_shape = expected_out_shape
 
-    # No casting needed
     arg = inputs[0]
     if isinstance(arg, str):
         datadesc = sdfg.arrays[arg]
-        result_type = datadesc.dtype
+        result_type = reduction_type(ufunc_name, datadesc.dtype)
     elif isinstance(arg, (Number, np.bool_)):
         result_type = dtypes.dtype_to_typeclass(type(arg))
     elif isinstance(arg, sp.Basic):
@@ -1837,7 +1853,7 @@ def implement_ufunc_reduce(
         # then the first element of the reduction is used. However, it seems
         # that when 'initial' is None and the ufunc has 'identity', then
         # ufunc.identity is the default.
-        initial = kwargs["initial"] or initial
+        initial = initial if kwargs["initial"] is None else kwargs["initial"]
         if initial is None:
             if isinstance(inputs[0], str) and inputs[0] in sdfg.arrays.keys():
                 inpdata = sdfg.arrays[inputs[0]]
@@ -1946,7 +1962,6 @@ def implement_ufunc_accumulate(
         visitor, ast_node, sdfg, ufunc_name, num_inputs, num_outputs, num_args, args, kwargs
     )
 
-    # No casting needed
     arg = inputs[0]
     if isinstance(arg, str) and arg in sdfg.arrays.keys():
         datadesc = sdfg.arrays[arg]
@@ -1955,7 +1970,7 @@ def implement_ufunc_accumulate(
                 visitor, ast_node, "Cannot accumulate on a dace.data.Scalar or dace.data.Stream."
             )
         out_shape = datadesc.shape
-        result_type = datadesc.dtype
+        result_type = reduction_type(ufunc_name, datadesc.dtype)
     else:
         raise mem_parser.DaceSyntaxError(visitor, ast_node, "Can accumulate only on a dace.data.Array.")
 
@@ -1993,14 +2008,15 @@ def implement_ufunc_accumulate(
     inpconn = nested_sdfg._find_new_name(arg)
     outconn = nested_sdfg._find_new_name(outputs[0])
     shape = [datadesc.shape[axis]]
-    strides = [datadesc.strides[axis]]
-    nested_sdfg.add_array(inpconn, shape, result_type, strides=strides)
-    nested_sdfg.add_array(outconn, shape, result_type, strides=strides)
+    out_desc = sdfg.arrays[outputs[0]]
+    nested_sdfg.add_array(inpconn, shape, datadesc.dtype, strides=[datadesc.strides[axis]])
+    nested_sdfg.add_array(outconn, shape, out_desc.dtype, strides=[out_desc.strides[axis]])
 
     init_state = nested_sdfg.add_state(label="init")
-    r = init_state.add_read(inpconn)
-    w = init_state.add_write(outconn)
-    init_state.add_nedge(r, w, Memlet("{a}[{i}] -> [{oi}]".format(a=inpconn, i="0", oi="0")))
+    # A copy cannot change the type
+    t = init_state.add_tasklet(state.label + "_init", {"__in"}, {"__out"}, "__out = __in")
+    init_state.add_edge(init_state.add_read(inpconn), None, t, "__in", Memlet(f"{inpconn}[0]"))
+    init_state.add_edge(t, "__out", init_state.add_write(outconn), None, Memlet(f"{outconn}[0]"))
 
     body_state = nested_sdfg.add_state(label="body")
     r1 = body_state.add_read(inpconn)
@@ -2015,8 +2031,8 @@ def implement_ufunc_accumulate(
 
     loop_idx = f"__i{axis}"
     loop_idx_m1 = f"__i{axis} - 1"
-    body_state.add_edge(r1, None, t, "__in1", Memlet(f"{inpconn}[{loop_idx}]"))
-    body_state.add_edge(r2, None, t, "__in2", Memlet(f"{outconn}[{loop_idx_m1}]"))
+    body_state.add_edge(r2, None, t, "__in1", Memlet(f"{outconn}[{loop_idx_m1}]"))
+    body_state.add_edge(r1, None, t, "__in2", Memlet(f"{inpconn}[{loop_idx}]"))
     body_state.add_edge(t, "__out", w, None, Memlet(f"{outconn}[{loop_idx}]"))
 
     init_expr = str(1)
@@ -2174,47 +2190,38 @@ def implement_ufunc_outer(
 @oprepo.replaces_method("Array", "sum")
 @oprepo.replaces_method("Scalar", "sum")
 @oprepo.replaces_method("View", "sum")
-def _ndarray_sum(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, kwargs: dict[str, Any] = None) -> str:
-    kwargs = kwargs or dict(axis=None)
-    return implement_ufunc_reduce(pv, None, sdfg, state, "add", [arr], kwargs)[0]
+def _ndarray_sum(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, axis=None, **kwargs) -> str:
+    return implement_ufunc_reduce(pv, None, sdfg, state, "add", [arr], dict(axis=axis, **kwargs))[0]
 
 
 @oprepo.replaces_method("Array", "mean")
 @oprepo.replaces_method("Scalar", "mean")
 @oprepo.replaces_method("View", "mean")
-def _ndarray_mean(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, kwargs: dict[str, Any] = None) -> str:
-    from dace.frontend.python.replacements.misc import elementwise  # Avoid import loop
+def _ndarray_mean(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, axis=None, **kwargs) -> str:
+    from dace.frontend.python.replacements.reduction import mean  # reduction imports the ufunc table
 
-    nest = NestedCall(pv, sdfg, state)
-    kwargs = kwargs or dict(axis=None)
-    sumarr = implement_ufunc_reduce(pv, None, sdfg, nest.add_state(), "add", [arr], kwargs)[0]
-    desc = sdfg.arrays[arr]
-    sz = functools.reduce(lambda x, y: x * y, desc.shape)
-    return nest, elementwise(pv, sdfg, nest.add_state(), f"lambda x: x / {sz}", sumarr)
+    return mean(pv, sdfg, state, arr, axis=axis, **kwargs)
 
 
 @oprepo.replaces_method("Array", "prod")
 @oprepo.replaces_method("Scalar", "prod")
 @oprepo.replaces_method("View", "prod")
-def _ndarray_prod(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, kwargs: dict[str, Any] = None) -> str:
-    kwargs = kwargs or dict(axis=None)
-    return implement_ufunc_reduce(pv, None, sdfg, state, "multiply", [arr], kwargs)[0]
+def _ndarray_prod(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, axis=None, **kwargs) -> str:
+    return implement_ufunc_reduce(pv, None, sdfg, state, "multiply", [arr], dict(axis=axis, **kwargs))[0]
 
 
 @oprepo.replaces_method("Array", "all")
 @oprepo.replaces_method("Scalar", "all")
 @oprepo.replaces_method("View", "all")
-def _ndarray_all(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, kwargs: dict[str, Any] = None) -> str:
-    kwargs = kwargs or dict(axis=None)
-    return implement_ufunc_reduce(pv, None, sdfg, state, "logical_and", [arr], kwargs)[0]
+def _ndarray_all(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, axis=None, **kwargs) -> str:
+    return implement_ufunc_reduce(pv, None, sdfg, state, "logical_and", [arr], dict(axis=axis, **kwargs))[0]
 
 
 @oprepo.replaces_method("Array", "any")
 @oprepo.replaces_method("Scalar", "any")
 @oprepo.replaces_method("View", "any")
-def _ndarray_any(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, kwargs: dict[str, Any] = None) -> str:
-    kwargs = kwargs or dict(axis=None)
-    return implement_ufunc_reduce(pv, None, sdfg, state, "logical_or", [arr], kwargs)[0]
+def _ndarray_any(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, axis=None, **kwargs) -> str:
+    return implement_ufunc_reduce(pv, None, sdfg, state, "logical_or", [arr], dict(axis=axis, **kwargs))[0]
 
 
 @oprepo.replaces("numpy.clip")

@@ -10,6 +10,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.analysis import cfg
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.sdfg.validation import InvalidSDFGNodeError
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -60,6 +61,23 @@ class ArrayElimination(ppl.Pass):
         # Get access nodes and modify set as pass continues
         access_sets: dict[str, set[SDFGState]] = pipeline_results[ap.FindAccessStates.__name__][sdfg.cfg_id]
 
+        # Accesses through references are not part of the access sets
+        referenced: set[str] = {
+            state.memlet_path(edge)[0].src.data
+            for state in sdfg.states()
+            for node in state.data_nodes()
+            for edge in state.in_edges_by_connector(node, "set")
+            if isinstance(state.memlet_path(edge)[0].src, nodes.AccessNode)
+        }
+
+        # Conditions of loops and branches read data without an access node that could be replaced
+        read_in_conditions: set[str] = {
+            memlet.data
+            for region in sdfg.all_control_flow_regions()
+            if isinstance(region, (LoopRegion, ConditionalBlock))
+            for memlet in region.get_meta_read_memlets(include_scalars=True)
+        }
+
         # Traverse SDFG backwards
         try:
             state_order = list(cfg.blockorder_topological_sort(sdfg, recursive=True, ignore_nonstate_blocks=True))
@@ -85,7 +103,9 @@ class ArrayElimination(ppl.Pass):
             removed_nodes |= self.remove_redundant_views(sdfg, state, access_nodes)
 
             # Remove redundant copies and views
-            removed_nodes |= self.remove_redundant_copies(sdfg, state, removable_data, access_nodes)
+            removed_nodes |= self.remove_redundant_copies(
+                sdfg, state, removable_data - referenced - read_in_conditions, access_nodes, referenced
+            )
 
             # Update access set if all nodes were removed
             for aname, anodes in access_nodes.items():
@@ -216,10 +236,21 @@ class ArrayElimination(ppl.Pass):
         return removed_nodes
 
     def remove_redundant_copies(
-        self, sdfg: SDFG, state: SDFGState, removable_data: set[str], access_nodes: dict[str, list[nodes.AccessNode]]
+        self,
+        sdfg: SDFG,
+        state: SDFGState,
+        removable_data: set[str],
+        access_nodes: dict[str, list[nodes.AccessNode]],
+        referenced: set[str],
     ):
         """
         Removes access nodes that represent redundant copies and/or views.
+
+        :param sdfg: The SDFG to modify.
+        :param state: The state to modify.
+        :param removable_data: Names of data containers that are not used after the state.
+        :param access_nodes: The access nodes of each data container in the state.
+        :param referenced: Names of data containers that references may modify. Copies from and to them are kept.
         """
         removed_nodes: set[nodes.AccessNode] = set()
         state_id = state.block_id
@@ -249,7 +280,7 @@ class ArrayElimination(ppl.Pass):
 
                     if state.out_degree(anode) == 1:
                         succ = state.successors(anode)[0]
-                        if isinstance(succ, nodes.AccessNode):
+                        if isinstance(succ, nodes.AccessNode) and succ.data not in referenced:
                             for xform in xforms_first:
                                 # Quick path to setup match
                                 candidate = {type(xform).in_array: anode, type(xform).out_array: succ}
@@ -271,7 +302,7 @@ class ArrayElimination(ppl.Pass):
 
                     if state.in_degree(anode) == 1:
                         pred = state.predecessors(anode)[0]
-                        if isinstance(pred, nodes.AccessNode):
+                        if isinstance(pred, nodes.AccessNode) and pred.data not in referenced:
                             for xform in xforms_second:
                                 # Quick path to setup match
                                 candidate = {type(xform).in_array: pred, type(xform).out_array: anode}

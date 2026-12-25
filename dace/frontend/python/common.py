@@ -32,6 +32,71 @@ class DaceSyntaxError(Exception):
             return self.message + f"\n  encountered in line {line}{col_suffix}"
 
 
+class InvalidProgram(Exception):
+    """
+    Marker base for failures no other lowering path could avoid: the program is
+    invalid outright (``numpy.fabs`` of a complex array, which NumPy rejects
+    too), or its result cannot be materialized at all (``numpy.split`` into a
+    symbolic number of parts, whose containers a compiled program's caller
+    could not allocate).
+
+    Distinct from a replacement declining a *form* it does not implement, where
+    falling back to another path -- a Python callback -- is the right answer.
+    Falling back here only moves the failure to run time, across the C callback
+    boundary where an exception cannot propagate and the program carries on
+    with an unwritten result.
+    """
+
+
+class InvalidOperandTypes(InvalidProgram, TypeError):
+    """
+    The operand types of an operation are invalid, and no other spelling of the
+    call could make them valid -- NumPy rejects the same call (``np.fabs`` of a
+    complex array, ``&`` between floats).
+    """
+
+
+class InvalidArgumentValues(InvalidProgram, ValueError):
+    """
+    The argument VALUES of a call rule it out, whatever the operand types --
+    a ``numpy.split`` whose sections do not divide the array evenly, or whose
+    count is not a compile-time number so the result tuple has no size.
+    """
+
+
+def closure_constant_descriptor(value: Any) -> data.Data | None:
+    """
+    The descriptor a closure constant is registered under, or None when the
+    value cannot be described at all.
+
+    A scalar value :attr:`SDFG.constants` could not materialize under the
+    descriptor gets an opaque one instead. ``create_datadescriptor`` answers
+    what a value DENOTES as a type specification, which for anything that is
+    one -- ``a_type = dace.int8`` passed through a parametrized test's closure
+    and used only in annotations -- is not what it holds: the pair then makes
+    ``SDFG.constants`` cast the typeclass object itself to int8. ``None`` fails
+    the same way, through a ``void`` descriptor whose type is not callable.
+    Such names are compile-time objects, so they belong with the others that
+    have no dataflow representation and never reach generated code. Their
+    values stay available to the frontend either way -- the descriptor decides
+    only what is code-generatable.
+
+    :param value: The closure constant's value.
+    """
+    try:
+        descriptor = data.create_datadescriptor(value)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(descriptor, data.Scalar):
+        from dace import dtypes
+
+        try:
+            descriptor.dtype.type(value)
+        except Exception:
+            return data.Scalar(dtypes.pyobject())
+    return descriptor
+
+
 def inverse_dict_lookup(dict: dict[str, Any], value: Any):
     """Finds the first key in a dictionary with the input value."""
     for k, v in dict.items():
@@ -59,10 +124,28 @@ class StringLiteral:
         return self.value > str(other)
 
 
+@dataclass(frozen=True)
+class ListLiteral:
+    """A list literal found in a parsed DaCe program."""
+
+    value: tuple[Any, ...]
+
+
+@dataclass(frozen=True)
+class TupleLiteral:
+    """A tuple literal found in a parsed DaCe program."""
+
+    value: tuple[Any, ...]
+
+
 class SDFGConvertible:
     """
     A mixin that defines the interface to annotate SDFG-convertible objects.
     """
+
+    #: Whether :meth:`__sdfg__` can run in another process (see the ``frontend.parse_jobs`` configuration entry). Changes
+    #: that it makes to Python objects are then lost, so set this to False if other parts of the program depend on them.
+    can_parse_in_worker: bool = True
 
     def __sdfg__(self, *args, **kwargs) -> SDFG:
         """
@@ -153,8 +236,15 @@ class SDFGClosure:
     # Specializations of function operands in the call tree, in traversal order.
     function_args: list[Any]
 
+    # The called SDFG-convertible objects and their closures, by the `id` of the object
+    callee_closures: dict[int, tuple[SDFGConvertible, "SDFGClosure"]]
+
     # Trace of called functions (as their `id`) until this point
     callstack: list[int]
+
+    # Whether another chain of callers could lead to another closure, because a nested function was not parsed due to
+    # recursion or the maximum depth of the chain
+    depends_on_callers: bool
 
     def __init__(self):
         self.closure_constants = {}
@@ -162,9 +252,11 @@ class SDFGClosure:
         self.closure_sdfgs = collections.OrderedDict()
         self.callbacks = collections.OrderedDict()
         self.nested_closures = []
+        self.callee_closures = {}
         self.array_mapping = {}
         self.callstack = []
         self.function_args = []
+        self.depends_on_callers = False
 
     def specialization(self):
         """Constants and callees folded into a function argument, including its nested calls."""
@@ -217,3 +309,46 @@ class SDFGClosure:
                 new_name = utils.find_new_name(cbname, self.callbacks.keys())
                 self.callbacks[new_name] = (cbname, cb, True)
                 self.array_mapping[id(cb)] = new_name
+
+
+def closure_array_identities(closure: SDFGClosure) -> dict[str, int]:
+    """
+    The identity (``id()``) of the array object behind each closure-array
+    reference name, inverting the closure's own ``array_mapping``.
+
+    Neither of the names a closure array carries identifies it: the qualified
+    name and the mangled reference name are both relative to the program that
+    resolved them, so ``self.q`` (and its ``__g_self_q``) names a different
+    array in every object it is resolved against. Consumers that merge closures
+    from several programs need the object itself to tell references apart.
+
+    :param closure: The resolved closure.
+    :return: Mapping from closure-array reference name to object identity.
+             Names whose object preprocessing did not record are absent.
+    """
+    names = set(closure.closure_arrays.keys())
+    return {name: identity for identity, name in closure.array_mapping.items() if name in names}
+
+
+def interpreter_callable(function: Any) -> Any:
+    """
+    The callable to bind for a preprocessing-detected callback.
+
+    Preprocessing hands frontends a *flattened* wrapper: keyword arguments and
+    Python literal structures are unpacked into a flat positional list, because
+    the stable frontend marshals callback arguments one at a time across the C
+    ABI. The nextgen frontend does not -- it outlines the original call SOURCE
+    and runs it in the interpreter, keywords and all -- so the flattened
+    wrapper, whose signature is ``(*all_args)``, rejects exactly the calls it is
+    handed (``cb_func() got an unexpected keyword argument 'd'``). Worse, that
+    ``TypeError`` is raised inside the callback, where it cannot cross back.
+
+    ``__dace_unflattened__`` is the same function without the argument
+    repacking, with async wrapping preserved (that is about awaiting the
+    result, not about argument shape). It is absent for callbacks that needed
+    no flattening, where the wrapper already IS the original.
+
+    :param function: The callable preprocessing recorded for the callback.
+    :return: The callable to invoke from interpreter-executed source.
+    """
+    return getattr(function, "__dace_unflattened__", function)

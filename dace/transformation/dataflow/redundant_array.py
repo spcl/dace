@@ -12,6 +12,7 @@ from dace import data, dtypes, subsets, symbolic
 from dace import memlet as mm
 from dace.sdfg import SDFG, SDFGState, dealias, graph, nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.replace import avoid_capture
 from dace.transformation import helpers
 from dace.transformation import transformation as pm
 
@@ -330,6 +331,14 @@ class RedundantArray(pm.SingleStateTransformation):
         # Fail in the case of A -> V(A) or V(A) -> A
         is_array_to_view = isinstance(in_desc, data.View) ^ isinstance(out_desc, data.View)
         if true_in_array is true_out_array and is_array_to_view:
+            return False
+        # The memlets of a view of another view can only refer to that view if it is a slice
+        if (
+            true_in_array is true_out_array
+            and isinstance(in_desc, data.View)
+            and sdutil.map_view_to_array(in_desc, out_desc, b_subset) is None
+            and not _is_viewed_through(graph, sdfg, in_array, out_array)
+        ):
             return False
 
         if not permissive:
@@ -651,6 +660,7 @@ class RedundantArray(pm.SingleStateTransformation):
         # 1. Get edge e1 and extract subsets for arrays A and B
         e1 = graph.edges_between(in_array, out_array)[0]
         a1_subset, b_subset = _validate_subsets(e1, sdfg.arrays)
+        avoid_capture(graph, in_array, graph.in_edges(in_array), b_subset)
 
         # View connected to a view: simple case
         if isinstance(in_desc, data.View) and isinstance(out_desc, data.View):
@@ -895,6 +905,13 @@ class RedundantSecondArray(pm.SingleStateTransformation):
         is_array_to_view = isinstance(in_desc, data.View) ^ isinstance(out_desc, data.View)
         if true_in_array is true_out_array and is_array_to_view:
             return False
+        # The memlets of a view of another view can only refer to that view if it is a slice
+        if (
+            true_in_array is true_out_array
+            and isinstance(out_desc, data.View)
+            and sdutil.map_view_to_array(out_desc, in_desc, a_subset) is None
+        ):
+            return False
 
         if not permissive:
             # Make sure the memlet covers the removed array
@@ -1092,6 +1109,7 @@ class RedundantSecondArray(pm.SingleStateTransformation):
         # 1. Get edge e1 and extract subsets for arrays A and B
         e1 = graph.edges_between(in_array, out_array)[0]
         a_subset, b1_subset = _validate_subsets(e1, sdfg.arrays)
+        avoid_capture(graph, out_array, graph.out_edges(out_array), a_subset)
 
         # Find extraneous A or B subset dimensions
         a_dims_to_pop = []
@@ -1257,19 +1275,25 @@ class RedundantSecondArray(pm.SingleStateTransformation):
             graph.remove_node(in_array)
 
 
-def _connector_describes_view(connector_desc: data.Data, view_desc: data.Data, viewed_desc: data.Data) -> bool:
+def _connector_describes_view(
+    node: nodes.NestedSDFG, connector: str, view_desc: data.Data, viewed_desc: data.Data
+) -> bool:
     """
     Checks whether a nested SDFG connector describes a view but not the container behind it.
 
     Removing the view moves the connector onto the viewed container without moving the memlets
     inside, which are written in the view's coordinates.
 
-    :param connector_desc: The descriptor of the connector inside the nested SDFG.
+    :param node: The nested SDFG node.
+    :param connector: The name of the connector.
     :param view_desc: The descriptor of the view.
     :param viewed_desc: The descriptor of the container it views.
     :return: True if removing the view would leave the connector describing the wrong container.
     """
-    return connector_desc.is_equivalent(view_desc) and not connector_desc.is_equivalent(viewed_desc)
+    connector_desc = node.sdfg.arrays[connector]  # Written in the symbols of the nested SDFG
+    return connector_desc.is_equivalent(
+        view_desc, symbol_mapping=node.symbol_mapping
+    ) and not connector_desc.is_equivalent(viewed_desc, symbol_mapping=node.symbol_mapping)
 
 
 def _view_carries_a_connector(
@@ -1296,7 +1320,7 @@ def _view_carries_a_connector(
             connector = leaf.src_conn if from_source else leaf.dst_conn
             if not isinstance(node, nodes.NestedSDFG) or connector not in node.sdfg.arrays:
                 continue
-            if _connector_describes_view(node.sdfg.arrays[connector], view_desc, viewed_desc):
+            if _connector_describes_view(node, connector, view_desc, viewed_desc):
                 return True
     return False
 
@@ -1462,6 +1486,7 @@ class UnsqueezeViewRemove(pm.SingleStateTransformation):
         asqdims_mirror = [i for i in range(aedge.data.subset.dims()) if i not in asqdims]
 
         # Modify data and subset on all outgoing edges
+        avoid_capture(state, in_array, [vedge], aedge.data.subset)
         for e in state.memlet_tree(vedge):
             e.data.data = out_array.data
             # Offset subset, then unsqueeze
@@ -1480,6 +1505,40 @@ class UnsqueezeViewRemove(pm.SingleStateTransformation):
             sdfg.remove_data(in_array.data)
         except ValueError:  # Already in use (e.g., with Views)
             pass
+
+
+def _view_side_subset(explicit: subsets.Subset | None, view: data.View) -> subsets.Subset:
+    """
+    The view's own side of a view edge.
+
+    A view edge may be written one-sided: it names the VIEWED array and the
+    window the view covers (``A[2:8]``), leaving the view's side implicit. The
+    implicit side is the view's whole extent — exactly what the two-sided form
+    spells out as ``B[0:6] -> A[2:8]``.
+
+    :param explicit: The view side of the memlet, if the edge carries one.
+    :param view: The view's descriptor.
+    :return: The view's side of the edge, explicit or derived.
+    """
+    if explicit is not None:
+        return explicit
+    return subsets.Range.from_array(view)
+
+
+def _is_viewed_through(state: SDFGState, sdfg: SDFG, view: nodes.AccessNode, other: nodes.AccessNode) -> bool:
+    """
+    Whether a view only exists for another view of all its elements (``array -> view -> other``). The other view can
+    then refer to the array directly, even if it has another shape.
+    """
+    if state.in_degree(view) != 1 or state.out_degree(view) != 1:
+        return False
+    edge, other_edge = state.in_edges(view)[0], state.out_edges(view)[0]
+    if not isinstance(edge.src, nodes.AccessNode) or sdutil.get_view_edge(state, view) is not edge:
+        return False
+    whole = subsets.Range.from_array(view.desc(sdfg))
+    viewed_subsets = [edge.data.get_dst_subset(edge, state), other_edge.data.get_src_subset(other_edge, state)]
+    is_whole = all(subset is None or subset == whole for subset in viewed_subsets)
+    return is_whole and sdutil.get_view_edge(state, other) is other_edge
 
 
 def _is_slice(adesc: data.Array, vdesc: data.View) -> bool:
@@ -1504,7 +1563,9 @@ def _is_slice(adesc: data.Array, vdesc: data.View) -> bool:
     except ValueError:  # list.index throws ValueError if a stride is not found
         return False
 
-    return True
+    # A slice keeps the order of the dimensions, unlike a transposition
+    dimensions = _sliced_dims(adesc, vdesc)
+    return all(first < second for first, second in zip(dimensions, dimensions[1:]))
 
 
 def _sliced_dims(adesc: data.Array, vdesc: data.View) -> list[int]:
@@ -1561,7 +1622,7 @@ class RedundantReadSlice(pm.SingleStateTransformation):
         # Get edge e1 and extract subsets for the Array and View
         e = graph.edges_between(in_array, out_array)[0]
         a_subset = e.data.get_src_subset(e, graph)
-        v_subset = e.data.get_dst_subset(e, graph)
+        v_subset = _view_side_subset(e.data.get_dst_subset(e, graph), out_desc)
 
         # Make sure the memlet covers the removed View.
         # NOTE: Since we assume that the View is a slice of the Array, the
@@ -1590,7 +1651,7 @@ class RedundantReadSlice(pm.SingleStateTransformation):
                             ndesc = sink_node.sdfg.arrays[sink_conn]
                             if ndesc.strides != out_desc.strides or ndesc.dtype != out_desc.dtype:
                                 return False
-                            if _connector_describes_view(ndesc, out_desc, in_desc):
+                            if _connector_describes_view(sink_node, sink_conn, out_desc, in_desc):
                                 return False
 
         return True
@@ -1607,7 +1668,8 @@ class RedundantReadSlice(pm.SingleStateTransformation):
         e1 = graph.edges_between(in_array, out_array)[0]
         # a_subset, v1_subset = _validate_subsets(e1, sdfg.arrays)
         a_subset = e1.data.get_src_subset(e1, graph)
-        v1_subset = e1.data.get_dst_subset(e1, graph)
+        v1_subset = _view_side_subset(e1.data.get_dst_subset(e1, graph), out_desc)
+        avoid_capture(graph, out_array, graph.out_edges(out_array), a_subset)
 
         # Split the dimensions of A to sliced and non-viewed
         sliced_dims = _sliced_dims(in_desc, out_desc)
@@ -1714,7 +1776,7 @@ class RedundantWriteSlice(pm.SingleStateTransformation):
 
         # Get edge e1 and extract subsets for the Array and View
         e = graph.edges_between(in_array, out_array)[0]
-        v_subset = e.data.get_src_subset(e, graph)
+        v_subset = _view_side_subset(e.data.get_src_subset(e, graph), in_desc)
         a_subset = e.data.get_dst_subset(e, graph)
 
         # Make sure the memlet covers the removed View.
@@ -1744,7 +1806,7 @@ class RedundantWriteSlice(pm.SingleStateTransformation):
                             ndesc = source_node.sdfg.arrays[source_conn]
                             if ndesc.strides != in_desc.strides or ndesc.dtype != in_desc.dtype:
                                 return False
-                            if _connector_describes_view(ndesc, in_desc, out_desc):
+                            if _connector_describes_view(source_node, source_conn, in_desc, out_desc):
                                 return False
 
         return True
@@ -1759,8 +1821,9 @@ class RedundantWriteSlice(pm.SingleStateTransformation):
 
         # Get edge e1 and extract subsets for the Array and View
         e1 = graph.edges_between(in_array, out_array)[0]
-        v1_subset = e1.data.get_src_subset(e1, graph)
+        v1_subset = _view_side_subset(e1.data.get_src_subset(e1, graph), in_desc)
         a_subset = e1.data.get_dst_subset(e1, graph)
+        avoid_capture(graph, in_array, graph.in_edges(in_array), a_subset)
 
         # Split the dimensions of A to sliced and non-viewed
         sliced_dims = _sliced_dims(out_desc, in_desc)
@@ -1873,6 +1936,15 @@ class RemoveSliceView(pm.SingleStateTransformation):
             subset = view_edge.data.get_dst_subset(view_edge, state)
             is_src = False
 
+        # Without the view, a copy through a scope would connect the entry of the scope to its exit
+        if any(
+            isinstance(view_edge.src, nodes.EntryNode) and isinstance(e.dst, nodes.ExitNode)
+            if is_src
+            else isinstance(e.src, nodes.EntryNode) and isinstance(view_edge.dst, nodes.ExitNode)
+            for e in non_view_edges
+        ):
+            return False
+
         if subset is None:
             # `subset = None` means the entire viewed data container is used
             subset = subsets.Range.from_array(viewed.desc(sdfg))
@@ -1894,7 +1966,7 @@ class RemoveSliceView(pm.SingleStateTransformation):
                             ndesc = sink_node.sdfg.arrays[sink_conn]
                             if ndesc.strides != desc.strides or ndesc.dtype != desc.dtype:
                                 return False
-                            if _connector_describes_view(ndesc, desc, viewed.desc(sdfg)):
+                            if _connector_describes_view(sink_node, sink_conn, desc, viewed.desc(sdfg)):
                                 return False
 
         ########################################################
@@ -1937,6 +2009,7 @@ class RemoveSliceView(pm.SingleStateTransformation):
             subset = subsets.Range.from_array(viewed.desc(sdfg))
 
         mapping, unsqueezed, squeezed = sdutil.map_view_to_array(desc, viewed.desc(sdfg), subset)
+        avoid_capture(state, self.view, non_view_edges, subset)
 
         # Update edges
         for edge in non_view_edges:
@@ -1957,6 +2030,9 @@ class RemoveSliceView(pm.SingleStateTransformation):
 
                 elif e.data.other_subset is not None:
                     e.data.other_subset = sdutil.compose_view_subset(mapping, subset, e.data.other_subset)
+                elif is_src and isinstance(e.src, nodes.ExitNode):
+                    # Outside of the scope of the view, the memlet describes the union over all iterations
+                    continue
                 elif subset is not None:
                     # Fill in the subset from the original memlet
                     e.data.other_subset = copy.deepcopy(subset)

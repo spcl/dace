@@ -49,7 +49,11 @@ def test_inline_reshape_views_work():
             arrays += 1
 
     assert arrays == 4
-    assert views == 3
+    # The new frontend creates the views of the arguments of each call separately
+    assert views == (5 if dace.Config.get_bool("frontend", "use_nextgen") else 3)
+
+    a, b = np.random.rand(9), np.random.rand(9)
+    assert np.allclose(np.ravel(sdfg(A=a, B=b)), a + 2 * b)
 
 
 def _dml_disambiguate_direction_dependent_views(sdfg: dace.SDFG):

@@ -9,9 +9,9 @@ from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils, parser
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nested_call import NestedCall
-from dace.frontend.python.replacements.ufunc import _binary_ufunc_reduction, implement_ufunc_reduce
-from dace.frontend.python.replacements.utils import ProgramVisitor, normalize_axes
-from dace import dtypes, nodes, subsets, symbolic, Memlet, SDFG, SDFGState
+from dace.frontend.python.replacements.ufunc import _binary_ufunc_reduction, implement_ufunc_reduce, reduction_type
+from dace.frontend.python.replacements.utils import ProgramVisitor, complex_to_scalar, normalize_axes
+from dace import data, dtypes, nodes, subsets, symbolic, Memlet, SDFG, SDFGState
 
 import ast
 import copy
@@ -89,10 +89,12 @@ def reduce(
     out_array=None,
     axis=None,
     identity=None,
+    result_type: dtypes.typeclass = None,
 ):
     redfunction = _reduction_expression(pv, redfunction)
     if out_array is None:
         inarr = in_array
+        result_type = result_type or sdfg.arrays[inarr].dtype
         # Convert axes to tuple
         if axis is not None and not isinstance(axis, (tuple, list)):
             axis = (axis,)
@@ -119,10 +121,10 @@ def reduce(
         if len(output_shape) == 1 and output_shape[0] == 1:
             outarr = pv.get_target_name()
             outarr, arr = sdfg.add_scalar(
-                outarr, sdfg.arrays[inarr].dtype, sdfg.arrays[inarr].storage, transient=True, find_new_name=True
+                outarr, result_type, sdfg.arrays[inarr].storage, transient=True, find_new_name=True
             )
         else:
-            outarr, arr = pv.add_temp_transient(output_shape, sdfg.arrays[inarr].dtype, sdfg.arrays[inarr].storage)
+            outarr, arr = pv.add_temp_transient(output_shape, result_type, sdfg.arrays[inarr].storage)
         output_memlet = Memlet.from_array(outarr, arr)
     else:
         inarr = in_array
@@ -154,34 +156,57 @@ def reduce(
         return []
 
 
+def _reduce_with_ufunc(
+    pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, ufunc_name: str, a: str, axis: Any, initial: Any = None
+) -> str:
+    """Reduces an array as ``ufunc.reduce`` does, and keeps the reduced dimensions with size 1."""
+    options = dict(axis=axis, keepdims=True)
+    if initial is not None:
+        options["initial"] = initial
+    return implement_ufunc_reduce(pv, None, sdfg, state, ufunc_name, [a], options)[0]
+
+
 @oprepo.replaces("numpy.sum")
-def _sum(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
-    return reduce(pv, sdfg, state, "lambda x, y: x + y", a, axis=axis, identity=0)
+def _sum(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, keepdims=False):
+    if keepdims:
+        return _reduce_with_ufunc(pv, sdfg, state, "add", a, axis)
+    result_type = reduction_type("add", sdfg.arrays[a].dtype)
+    return reduce(pv, sdfg, state, "lambda x, y: x + y", a, axis=axis, identity=0, result_type=result_type)
 
 
 @oprepo.replaces("sum")
 def _sum_array(pv: "ProgramVisitor", sdfg: SDFG, state: SDFGState, a: str):
-    # sum(numpy_array) is equivalent to np.sum(numpy_array, axis=0)
-    return reduce(pv, sdfg, state, "lambda x, y: x + y", a, axis=0, identity=0)
+    # sum(numpy_array) is equivalent to np.sum(numpy_array, axis=0),
+    # but adding Python's 0 only changes the type of boolean values
+    dtype = sdfg.arrays[a].dtype
+    result_type = reduction_type("add", dtype) if dtype in (dtypes.bool, dtypes.bool_) else dtype
+    return reduce(pv, sdfg, state, "lambda x, y: x + y", a, axis=0, identity=0, result_type=result_type)
 
 
 @oprepo.replaces("numpy.any")
-def _any(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
-    return reduce(pv, sdfg, state, "lambda x, y: x or y", a, axis=axis, identity=0)
+def _any(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, keepdims=False):
+    if keepdims:
+        return _reduce_with_ufunc(pv, sdfg, state, "logical_or", a, axis)
+    result_type = reduction_type("logical_or", sdfg.arrays[a].dtype)
+    return reduce(pv, sdfg, state, "lambda x, y: x or y", a, axis=axis, identity=0, result_type=result_type)
 
 
 @oprepo.replaces("numpy.all")
-def _all(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
-    return reduce(pv, sdfg, state, "lambda x, y: x and y", a, axis=axis, identity=1)
+def _all(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, keepdims=False):
+    if keepdims:
+        return _reduce_with_ufunc(pv, sdfg, state, "logical_and", a, axis)
+    result_type = reduction_type("logical_and", sdfg.arrays[a].dtype)
+    return reduce(pv, sdfg, state, "lambda x, y: x and y", a, axis=axis, identity=1, result_type=result_type)
 
 
 @oprepo.replaces("numpy.mean")
-def _mean(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
+def mean(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, **kwargs):
     from dace.frontend.python.replacements.misc import elementwise  # Avoid import loop
 
     nest = NestedCall(pv, sdfg, state)
 
-    sum = nest(_sum)(a, axis=axis)
+    dtype = sdfg.arrays[a].dtype
+    sum = implement_ufunc_reduce(pv, None, sdfg, nest.add_state(), "add", [a], dict(axis=axis, **kwargs))[0]
 
     if axis is None:
         div_amount = functools.reduce(lambda x, y: x * y, (d for d in sdfg.arrays[a].shape))
@@ -192,19 +217,75 @@ def _mean(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
     else:
         div_amount = sdfg.arrays[a].shape[axis]
 
-    return nest, nest(elementwise)(f"lambda x: x / ({div_amount})", sum)
+    if dtype.is_complex():  # C++ cannot divide complex numbers by integers
+        divisor = f"dace.{complex_to_scalar(dtype).to_string()}({div_amount})"
+        return nest, nest(elementwise)(f"lambda x: x / {divisor}", sum)
+    if np.issubdtype(dtype.type, np.inexact):
+        return nest, nest(elementwise)(f"lambda x: x / ({div_amount})", sum)
+    result, _ = sdfg.add_temp_transient_like(sdfg.arrays[sum], dtype=dtypes.float64, name=pv.get_target_name())
+    return nest, nest(elementwise)(f"lambda x: dace.float64(x) / ({div_amount})", sum, result)
+
+
+@oprepo.replaces("numpy.var")
+@oprepo.replaces_method("Array", "var")
+@oprepo.replaces_method("View", "var")
+def _var(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, ddof=0, keepdims=False):
+    """The mean of the squared distances to the mean. With ``ddof``, the sum is divided by ``n - ddof`` instead."""
+    from dace.frontend.python.replacements.misc import elementwise  # Avoid import loop
+
+    descriptor = sdfg.arrays[a]
+    nest = NestedCall(pv, sdfg, state)
+    average = nest(mean)(a, axis=axis, keepdims=True)
+
+    dimensions = len(descriptor.shape)
+    axes = (
+        range(dimensions) if axis is None else normalize_axes(axis if isinstance(axis, tuple) else (axis,), dimensions)
+    )
+    result_type = complex_to_scalar(sdfg.arrays[average].dtype)
+    squares, _ = pv.add_temp_transient(descriptor.shape, result_type, descriptor.storage)
+    indices = [f"__i{i}" for i in range(dimensions)]
+    average_indices = ["0" if i in axes else index for i, index in enumerate(indices)]
+    if isinstance(sdfg.arrays[average], data.Scalar):
+        average_indices = ["0"]
+    distance = "abs(__value - __mean)" if descriptor.dtype.is_complex() else "(__value - __mean)"
+    nest.add_state("squared_distances").add_mapped_tasklet(
+        "squared_distance",
+        {index: f"0:{symbolic.symstr(size)}" for index, size in zip(indices, descriptor.shape)},
+        {"__value": Memlet(f"{a}[{', '.join(indices)}]"), "__mean": Memlet(f"{average}[{', '.join(average_indices)}]")},
+        f"__out = {distance} * {distance}",
+        {"__out": Memlet(f"{squares}[{', '.join(indices)}]")},
+        external_edges=True,
+    )
+    total = nest(_sum)(squares, axis=axis, keepdims=keepdims)
+    count = data._prod([descriptor.shape[i] for i in axes])
+    return nest, nest(elementwise)(f"lambda x: x / ({symbolic.symstr(count)} - {ddof})", total)
+
+
+@oprepo.replaces("numpy.std")
+@oprepo.replaces_method("Array", "std")
+@oprepo.replaces_method("View", "std")
+def _std(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, ddof=0, keepdims=False):
+    from dace.frontend.python.replacements.misc import elementwise  # Avoid import loop
+
+    nest = NestedCall(pv, sdfg, state)
+    variance = nest(_var)(a, axis=axis, ddof=ddof, keepdims=keepdims)
+    return nest, nest(elementwise)("lambda x: sqrt(x)", variance)
 
 
 @oprepo.replaces("numpy.max")
 @oprepo.replaces("numpy.amax")
-def _max(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, initial=None):
+def _max(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, initial=None, keepdims=False):
+    if keepdims:
+        return _reduce_with_ufunc(pv, sdfg, state, "maximum", a, axis, initial)
     initial = initial if initial is not None else dtypes.min_value(sdfg.arrays[a].dtype)
     return reduce(pv, sdfg, state, "lambda x, y: max(x, y)", a, axis=axis, identity=initial)
 
 
 @oprepo.replaces("numpy.min")
 @oprepo.replaces("numpy.amin")
-def _min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, initial=None):
+def _min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, initial=None, keepdims=False):
+    if keepdims:
+        return _reduce_with_ufunc(pv, sdfg, state, "minimum", a, axis, initial)
     initial = initial if initial is not None else dtypes.max_value(sdfg.arrays[a].dtype)
     return reduce(pv, sdfg, state, "lambda x, y: min(x, y)", a, axis=axis, identity=initial)
 
@@ -212,17 +293,15 @@ def _min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, in
 @oprepo.replaces_method("Array", "max")
 @oprepo.replaces_method("Scalar", "max")
 @oprepo.replaces_method("View", "max")
-def _ndarray_max(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, kwargs: dict[str, Any] = None) -> str:
-    kwargs = kwargs or dict(axis=None)
-    return implement_ufunc_reduce(pv, None, sdfg, state, "maximum", [arr], kwargs)[0]
+def _ndarray_max(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, axis=None, **kwargs) -> str:
+    return implement_ufunc_reduce(pv, None, sdfg, state, "maximum", [arr], dict(axis=axis, **kwargs))[0]
 
 
 @oprepo.replaces_method("Array", "min")
 @oprepo.replaces_method("Scalar", "min")
 @oprepo.replaces_method("View", "min")
-def _ndarray_min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, kwargs: dict[str, Any] = None) -> str:
-    kwargs = kwargs or dict(axis=None)
-    return implement_ufunc_reduce(pv, None, sdfg, state, "minimum", [arr], kwargs)[0]
+def _ndarray_min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, axis=None, **kwargs) -> str:
+    return implement_ufunc_reduce(pv, None, sdfg, state, "minimum", [arr], dict(axis=axis, **kwargs))[0]
 
 
 def _minmax2(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, b: str, ismin=True):
@@ -275,10 +354,17 @@ def _minmax2(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, b: str, i
     return c
 
 
-# NOTE: We support only the version of Python max that takes scalar arguments.
-# For iterable arguments one must use the equivalent NumPy methods.
+def _reduce_vector(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, reduction: Callable) -> str:
+    """Implements Python's ``min`` and ``max`` of a single argument, which must be a sequence of numbers."""
+    if not isinstance(a, str) or a not in sdfg.arrays or len(sdfg.arrays[a].shape) != 1:
+        raise TypeError("The minimum or maximum of a single argument is only supported for one-dimensional arrays")
+    return reduction(pv, sdfg, state, a)
+
+
 @oprepo.replaces("max")
 def _pymax(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str | Number | symbolic.symbol, *args):
+    if not args:
+        return _reduce_vector(pv, sdfg, state, a, _max)
     left_arg = a
     current_state = state
     for i, b in enumerate(args):
@@ -290,10 +376,10 @@ def _pymax(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str | Number | s
     return left_arg
 
 
-# NOTE: We support only the version of Python min that takes scalar arguments.
-# For iterable arguments one must use the equivalent NumPy methods.
 @oprepo.replaces("min")
 def _pymin(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str | Number | symbolic.symbol, *args):
+    if not args:
+        return _reduce_vector(pv, sdfg, state, a, _min)
     left_arg = a
     current_state = state
     for i, b in enumerate(args):
@@ -307,14 +393,14 @@ def _pymin(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str | Number | s
 
 @oprepo.replaces("numpy.argmax")
 def _argmax(
-    pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis: int | None = None, result_type=dtypes.int32
+    pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis: int | None = None, result_type=dtypes.int64
 ):
     return _argminmax(pv, sdfg, state, a, axis, func="max", result_type=result_type)
 
 
 @oprepo.replaces("numpy.argmin")
 def _argmin(
-    pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis: int | None = None, result_type=dtypes.int32
+    pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis: int | None = None, result_type=dtypes.int64
 ):
     return _argminmax(pv, sdfg, state, a, axis, func="min", result_type=result_type)
 
@@ -326,7 +412,7 @@ def _argminmax(
     a: str,
     axis: int | None,
     func: str,
-    result_type: dtypes.typeclass = dtypes.int32,
+    result_type: dtypes.typeclass = dtypes.int64,
     return_both: bool = False,
 ):
     from dace.frontend.python.replacements.array_manipulation import flat  # Avoid import loop
@@ -359,10 +445,6 @@ def _argminmax(
     # HACK: since identity cannot be specified for structs, we have to init the output array
     reduced_structs, reduced_struct_arr = pv.add_temp_transient(reduced_shape, val_and_idx)
 
-    code = "__init = _val_and_idx(val={}, idx=-1)".format(
-        dtypes.min_value(a_arr.dtype) if func == "max" else dtypes.max_value(a_arr.dtype)
-    )
-
     reduced_expr = ",".join("__i%d" % i for i in range(len(a_arr.shape)) if i != axis)
     reduced_maprange = {"__i%d" % i: f"0:{n}" for i, n in enumerate(a_arr.shape) if i != axis}
     if not reduced_expr:
@@ -371,8 +453,8 @@ def _argminmax(
     nest.add_state().add_mapped_tasklet(
         name=f"_arg{func}_convert_",
         map_ranges=reduced_maprange,
-        inputs={},
-        code=code,
+        inputs={"__in": Memlet.simple(a, ",".join("0" if i == axis else f"__i{i}" for i in range(len(a_arr.shape))))},
+        code="__init = _val_and_idx(val=__in, idx=0)",
         outputs={"__init": Memlet.simple(reduced_structs, reduced_expr)},
         external_edges=True,
     )
@@ -386,8 +468,10 @@ def _argminmax(
             "__out": Memlet.simple(
                 reduced_structs,
                 reduced_expr,
+                # The first of several equal values, independently of the order in which a parallel map finds them
                 wcr_str=(
-                    "lambda x, y:_val_and_idx(val={}(x.val, y.val), idx=(y.idx if x.val {} y.val else x.idx))"
+                    "lambda x, y: _val_and_idx(val={}(x.val, y.val), idx=(y.idx if x.val {} y.val or "
+                    "(x.val == y.val and y.idx < x.idx) else x.idx))"
                 ).format(func, "<" if func == "max" else ">"),
             )
         },
@@ -414,9 +498,19 @@ def _argminmax(
 
     else:
         # map to result_type
-        out, outarr = pv.add_temp_transient(sdfg.arrays[reduced_structs].shape, result_type)
+        if len(a_arr.shape) == 1:
+            out, _ = sdfg.add_scalar(pv.get_target_name(), result_type, transient=True, find_new_name=True)
+        else:
+            out, _ = pv.add_temp_transient(reduced_shape, result_type)
         nest(elementwise)("lambda x: x.idx", reduced_structs, out_array=out)
         return nest, out
+
+
+def _store_result(nest: NestedCall, result: str, out: str) -> str:
+    """Copies the result of a function to the array in its ``out`` argument, which can have another type."""
+    from dace.frontend.python.replacements.misc import elementwise  # Avoid import loop
+
+    return nest(elementwise)("lambda x: x", result, out_array=out)
 
 
 @oprepo.replaces_method("Array", "argmax")
@@ -424,14 +518,9 @@ def _argminmax(
 @oprepo.replaces_method("View", "argmax")
 def _ndarray_argmax(
     pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, axis: int = None, out: str = None
-) -> str:
+) -> tuple[NestedCall, str]:
     nest, newarr = _argmax(pv, sdfg, state, arr, axis)
-    if out:
-        r = state.add_read(newarr)
-        w = state.add_write(out)
-        state.add_nedge(r, w, Memlet.from_array(newarr, sdfg.arrays[newarr]))
-        newarr = out
-    return newarr
+    return nest, newarr if out is None else _store_result(nest, newarr, out)
 
 
 @oprepo.replaces_method("Array", "argmin")
@@ -439,11 +528,6 @@ def _ndarray_argmax(
 @oprepo.replaces_method("View", "argmin")
 def _ndarray_argmin(
     pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, axis: int = None, out: str = None
-) -> str:
+) -> tuple[NestedCall, str]:
     nest, newarr = _argmin(pv, sdfg, state, arr, axis)
-    if out:
-        r = state.add_read(newarr)
-        w = state.add_write(out)
-        state.add_nedge(r, w, Memlet.from_array(newarr, sdfg.arrays[newarr]))
-        newarr = out
-    return newarr
+    return nest, newarr if out is None else _store_result(nest, newarr, out)

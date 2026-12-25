@@ -1,20 +1,27 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
+import itertools
 import warnings
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from enum import Enum, auto
 from types import TracebackType
 from typing import Final
 
+import sympy
+
 from dace import data, dtypes, subsets, symbolic, utils
 from dace.memlet import Memlet
 from dace.sdfg import memlet_utils as mmu
 from dace.sdfg import nodes, propagation
+from dace.sdfg import utils as sdutil
+from dace.sdfg.analysis.schedule_tree import frontend_nodes
 from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import names_read, names_written
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.sdfg import SDFG, ControlFlowRegion, InterstateEdge
 from dace.sdfg.state import (
     BreakBlock,
@@ -27,6 +34,8 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
+from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.write_conflict_resolution import ResolveWriteConflicts
 
 
 class StateBoundaryBehavior(Enum):
@@ -92,7 +101,7 @@ class _NestedSDFGScope(tn.ControlFlowScope):
         return result + super().as_string(indent)
 
 
-class _StreeToSDFG(tn.ScheduleNodeVisitor):
+class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
     def __init__(
         self,
         *,
@@ -120,9 +129,6 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         self._current_state = start_state
         """Current SDFGState in the SDFG that we are building."""
 
-        self._known_data_outside_nestedSDFG: set[str] | None = None
-        """In case we are inside a nested SDFG, this list previously accessed data (arrays and scalars) outside the nestedSDFG."""
-
         self._interstate_symbols: list[tn.AssignNode] = []
         """Interstate symbol assignments. Will be assigned with the next state transition."""
 
@@ -138,6 +144,12 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         self._consume_streams: dict[int, str] = {}
         """Mapping of id(ConsumeEntry) -> name of the stream it consumes."""
 
+        self._label_numbers = itertools.count()
+        """Numbers that make the labels of states and regions unique. The labels are the same in every run."""
+
+        self._sdfg_calls: list[nodes.NestedSDFG] = []
+        """Nested SDFGs of explicit SDFG calls, which are integrated into their parents after the conversion."""
+
         # state management
         self._state_stack: list[SDFGState] = []
 
@@ -146,6 +158,9 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         self._dataflow_stack: list[
             tuple[nodes.EntryNode, dict[str, tuple[nodes.AccessNode, Memlet]]] | tuple[SDFG, dict[str, set[str]]]
         ] = []
+
+        self._flat_scope_writes: list[dict[str, list[nodes.AccessNode]]] = []
+        """The access nodes that write each container in every dataflow scope that is being converted, in order."""
 
         self._max_nested_sdfg = max_nested_sdfg
 
@@ -218,7 +233,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         assert before_state is not None
         cf_region = before_state.parent_graph
 
-        region = UnstructuredControlFlow(f"gblock_{id(node)}", sdfg=sdfg)
+        region = UnstructuredControlFlow(f"gblock_{next(self._label_numbers)}", sdfg=sdfg)
         cf_region.add_node(region, ensure_unique_name=True)
         _insert_and_split_assignments(before_state, region, assignments=self._pending_interstate_assignments())
 
@@ -338,7 +353,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             raise ValueError("Exit gotos inside dataflow scopes or nested SDFGs are not supported.")
 
         # Jumping to the end of the SDFG that is being built is equivalent to returning from it
-        self._insert_exit_block(ReturnBlock(f"return_{id(node)}"))
+        self._insert_exit_block(ReturnBlock(f"return_{next(self._label_numbers)}"))
 
     def visit_AssignNode(self, node: tn.AssignNode, sdfg: SDFG) -> None:
         # We just collect them here. They'll be added when state boundaries are added,
@@ -366,10 +381,6 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                             sdfg.arrays[memlet.data].transient = False
 
                         assert memlet.data not in to_connect["inputs"]
-                        to_connect["inputs"].add(memlet.data)
-
-                    # Add in_connector in case of read after write of "outside" data
-                    if memlet.data in self._known_data_outside_nestedSDFG:
                         to_connect["inputs"].add(memlet.data)
                 return
 
@@ -413,7 +424,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
 
         cf_region.add_node(loop_region, ensure_unique_name=True, reset_cfg_list=False)
         prefix = self._loop_state_name_prefix(node)
-        loop_state = loop_region.add_state(f"{prefix}_loop_state_{id(node)}", is_start_block=True)
+        loop_state = loop_region.add_state(f"{prefix}_loop_state_{next(self._label_numbers)}", is_start_block=True)
 
         _insert_and_split_assignments(current_state, loop_region)
 
@@ -453,16 +464,12 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                     assert memlet.data not in to_connect["inputs"]
                     to_connect["inputs"].add(memlet.data)
 
-                # Add in_connector in case of read after write in case of "outside data"
-                if memlet.data in self._known_data_outside_nestedSDFG:
-                    to_connect["inputs"].add(memlet.data)
-
     def visit_IfScope(self, node: tn.IfScope, sdfg: SDFG) -> None:
         before_state = self._current_state
         assert before_state is not None
         cf_region = before_state.parent_graph
 
-        conditional_block = ConditionalBlock(f"if_scope_{id(node)}")
+        conditional_block = ConditionalBlock(f"if_scope_{next(self._label_numbers)}")
         cf_region.add_node(conditional_block, reset_cfg_list=False)
         _insert_and_split_assignments(
             before_state,
@@ -518,20 +525,30 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
 
     def visit_NamedRegionScope(self, node: tn.NamedRegionScope, sdfg: SDFG) -> None:
         # A labeled grouping becomes a named region, such that the label survives for profiling and transformation
-        # targeting. It constrains nothing, so the body is converted into it unchanged.
+        # targeting.
+        self._convert_grouping_region(NamedRegion(node.label), node, "named_region", sdfg)
+
+    def _convert_grouping_region(self, region: NamedRegion, node: tn.ControlFlowScope, prefix: str, sdfg: SDFG) -> None:
+        """
+        Converts the children of a scope into a region that groups them without constraining their execution.
+
+        :param region: The new region.
+        :param node: The scope to convert.
+        :param prefix: The label prefix of the states in and after the region.
+        :param sdfg: The SDFG that is currently being built.
+        """
         current_state = self._current_state
         assert current_state is not None
         cf_region = current_state.parent_graph
 
-        named_region = NamedRegion(node.label)
-        cf_region.add_node(named_region, ensure_unique_name=True)
-        _insert_and_split_assignments(current_state, named_region, assignments=self._pending_interstate_assignments())
+        cf_region.add_node(region, ensure_unique_name=True)
+        _insert_and_split_assignments(current_state, region, assignments=self._pending_interstate_assignments())
 
-        self._current_state = named_region.add_state(f"named_region_state_{id(node)}", is_start_block=True)
+        self._current_state = region.add_state(f"{prefix}_state_{next(self._label_numbers)}", is_start_block=True)
         self.visit(node.children, sdfg=sdfg)
-        self._flush_pending_assignments(f"named_region_end_{id(node)}")
+        self._flush_pending_assignments(f"{prefix}_end_{next(self._label_numbers)}")
 
-        self._current_state = _insert_and_split_assignments(named_region, label=f"named_region_after_{id(node)}")
+        self._current_state = _insert_and_split_assignments(region, label=f"{prefix}_after_{next(self._label_numbers)}")
 
     def visit_StateIfScope(self, node: tn.StateIfScope, sdfg: SDFG) -> None:
         # Outside of general blocks, a state transition condition is a regular conditional (e.g., around a goto)
@@ -550,10 +567,10 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         self._current_state = _insert_and_split_assignments(block, label=f"after_{block.label}")
 
     def visit_BreakNode(self, node: tn.BreakNode, sdfg: SDFG) -> None:
-        self._insert_exit_block(BreakBlock(f"break_{id(node)}"))
+        self._insert_exit_block(BreakBlock(f"break_{next(self._label_numbers)}"))
 
     def visit_ContinueNode(self, node: tn.ContinueNode, sdfg: SDFG) -> None:
-        self._insert_exit_block(ContinueBlock(f"continue_{id(node)}"))
+        self._insert_exit_block(ContinueBlock(f"continue_{next(self._label_numbers)}"))
 
     def visit_ElifScope(self, node: tn.ElifScope, sdfg: SDFG) -> None:
         # get ConditionalBlock and merge state from stack
@@ -605,12 +622,6 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         """
         dataflow_stack_size = len(self._dataflow_stack)
         state_stack_size = len(self._state_stack)
-        outer_known_data = self._known_data_outside_nestedSDFG
-
-        self._known_data_outside_nestedSDFG = set()
-        for access_dict in self._ctx.access_cache.values():
-            for name in access_dict:
-                self._known_data_outside_nestedSDFG.add(name)
 
         # prepare inner SDFG
         inner_sdfg = SDFG("nested_sdfg", parent=self._current_state)
@@ -635,7 +646,15 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         assert len(self._state_stack) == state_stack_size
         _, connectors = self._dataflow_stack.pop()
         assert len(self._dataflow_stack) == dataflow_stack_size
-        connectors = {direction: names - local_containers.keys() for direction, names in connectors.items()}
+
+        # The first access of a container that is read may be a write, which does not run every time or only writes other
+        # elements. The value from outside is then still necessary. The inner SDFG shows whether a container is really
+        # read, as nodes that call replacements consider all of their arguments as inputs (e.g., to append to a stream).
+        views = {name: Memlet(data=view.source) for name, view in self._views.items()}
+        read = {tn.resolve_views(memlet, views).data for memlet in node.input_memlets(self._ctx.root)}
+        connectors["inputs"] |= read & inner_sdfg.read_and_write_sets()[0]
+        # Sorted, so that the connectors have the same order in every run
+        connectors = {direction: sorted(names - local_containers.keys()) for direction, names in connectors.items()}
 
         # insert nested SDFG
         nsdfg = self._current_state.add_nested_sdfg(
@@ -647,9 +666,6 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             self._connect_nested_sdfg_in_map(nsdfg, inner_sdfg)
         else:
             self._connect_nested_sdfg(nsdfg, inner_sdfg, sdfg)
-
-        # Restore current nested SDFG
-        self._known_data_outside_nestedSDFG = outer_known_data
         return nsdfg
 
     def _connect_nested_sdfg_in_map(self, nsdfg: nodes.NestedSDFG, inner_sdfg: SDFG) -> None:
@@ -855,6 +871,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
 
         self._dataflow_stack.append((map_entry, dict()))
         self._local_containers.append(self._allocations.pop(id(node), {}))
+        self._flat_scope_writes.append({})
 
         # visit children inside the map
         type_of_children = [type(child) for child in node.children]
@@ -878,6 +895,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         access_cache = self._ctx.access_cache[cache_key]
 
         # dataflow stack management
+        scope_writes = self._flat_scope_writes.pop()
         _, to_connect = self._dataflow_stack.pop()
         self._local_containers.pop()
         assert len(self._dataflow_stack) == dataflow_stack_size
@@ -899,10 +917,6 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                     dst_conn=connector,
                     memlet=Memlet.from_array(memlet_data, sdfg.arrays[memlet_data]),
                 )
-                if isinstance(outer_map_entry, SDFG) and memlet_data in self._known_data_outside_nestedSDFG:
-                    # in case of read after write of memory that comes from an "outside" SDFG,
-                    # make sure that we register the read in the nested SDFG.
-                    outer_to_connect["inputs"].add(memlet_data)
                 continue
 
             if isinstance(outer_map_entry, nodes.EntryNode) and memlet_data in self._local_containers[-1]:
@@ -947,9 +961,6 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
 
                         outer_to_connect["inputs"].add(memlet_data)
 
-                    # Add in_connector in case of read after write of "outside data"
-                    if memlet_data in self._known_data_outside_nestedSDFG:
-                        outer_to_connect["inputs"].add(memlet_data)
                 else:
                     assert outer_map_entry is None
 
@@ -964,7 +975,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                     memlet=Memlet.from_array(memlet_data, sdfg.arrays[memlet_data]),
                 )
 
-        if isinstance(outer_map_entry, nodes.EntryNode) and self._current_state.out_degree(outer_map_entry) < 1:
+        if isinstance(outer_map_entry, nodes.EntryNode) and self._current_state.in_degree(map_entry) == 0:
             self._current_state.add_nedge(outer_map_entry, map_entry, Memlet())
 
         # scope exit
@@ -977,9 +988,9 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             access_node, memlet = to_connect[name]
             # Special case: connect tasklets without outputs via an empty Memlet to the MapExit node.
             if isinstance(memlet, Memlet) and memlet.is_empty():
-                # Nodes with successors already run before the exit
-                if self._current_state.out_degree(access_node) == 0:
-                    self._current_state.add_nedge(access_node, map_exit, memlet)
+                if isinstance(access_node, nodes.AccessNode) and self._current_state.out_degree(access_node) > 0:
+                    continue  # Local containers that are read within the scope reach its exit through their readers
+                self._current_state.add_nedge(access_node, map_exit, memlet)
                 continue
 
             in_connector_name = f"{PREFIX_PASSTHROUGH_IN}{name}"
@@ -987,28 +998,47 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             new_in_connector = map_exit.add_in_connector(in_connector_name)
             new_out_connector = map_exit.add_out_connector(out_connector_name)
             assert new_in_connector == new_out_connector
+            out_connector_names = [out_connector_name]
 
             # connect "inside the map"
             if isinstance(access_node, nodes.NestedSDFG):
                 self._current_state.add_edge(access_node, name, map_exit, in_connector_name, memlet)
             else:
                 assert isinstance(access_node, nodes.AccessNode)
-                if self._current_state.out_degree(access_node) == 0 and self._current_state.in_degree(access_node) == 1:
+                remaining_writes = self._remaining_writes(scope_writes.get(name, []), access_node)
+                edges = self._current_state.in_edges(access_node)
+                if edges and self._current_state.out_degree(access_node) == 0:
                     # this access_node is not used for anything else.
-                    # let's remove it and add a direct connection instead
-                    edges = [edge for edge in self._current_state.edges() if edge.dst == access_node]
-                    assert len(edges) == 1
-                    self._current_state.add_memlet_path(
-                        edges[0].src,
-                        map_exit,
-                        src_conn=edges[0].src_conn,
-                        dst_conn=in_connector_name,
-                        memlet=edges[0].data,
-                    )
-                    self._current_state.remove_node(access_node)  # edge is remove automatically
+                    # let's remove it and add direct connections from its writers instead
+                    for edge in edges:
+                        if edge is not edges[0]:
+                            suffix = map_exit.next_connector(name)
+                            in_connector_name = f"{PREFIX_PASSTHROUGH_IN}{suffix}"
+                            out_connector_names.append(f"{PREFIX_PASSTHROUGH_OUT}{suffix}")
+                            map_exit.add_in_connector(in_connector_name)
+                            map_exit.add_out_connector(out_connector_names[-1])
+                        if isinstance(edge.src, nodes.EntryNode):
+                            self._stage_scope_copy(edge, access_node, map_exit, in_connector_name, sdfg)
+                        else:
+                            self._current_state.add_memlet_path(
+                                edge.src,
+                                map_exit,
+                                src_conn=edge.src_conn,
+                                dst_conn=in_connector_name,
+                                memlet=edge.data,
+                            )
+                    self._current_state.remove_node(access_node)  # edges are removed automatically
                 else:
                     self._current_state.add_memlet_path(
                         access_node, map_exit, dst_conn=in_connector_name, memlet=memlet
+                    )
+                for writer, subset in remaining_writes:
+                    suffix = map_exit.next_connector(name)
+                    out_connector_names.append(f"{PREFIX_PASSTHROUGH_OUT}{suffix}")
+                    map_exit.add_in_connector(f"{PREFIX_PASSTHROUGH_IN}{suffix}")
+                    map_exit.add_out_connector(out_connector_names[-1])
+                    self._current_state.add_edge(
+                        writer, None, map_exit, f"{PREFIX_PASSTHROUGH_IN}{suffix}", Memlet(data=name, subset=subset)
                     )
 
             if isinstance(outer_map_entry, SDFG):
@@ -1043,15 +1073,18 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             else:
                 _sdfg = self._parent_sdfg_with_array(name, sdfg)
                 data_descriptor = _sdfg.arrays[name]
-            self._current_state.add_memlet_path(
-                map_exit, access_node, src_conn=out_connector_name, memlet=Memlet.from_array(name, data_descriptor)
-            )
+            for out_connector_name in out_connector_names:
+                self._current_state.add_memlet_path(
+                    map_exit, access_node, src_conn=out_connector_name, memlet=Memlet.from_array(name, data_descriptor)
+                )
 
-            if isinstance(outer_map_entry, nodes.EntryNode) and name in self._local_containers[-1]:
-                # The value does not leave the outer scope
-                outer_to_connect[f"local_{id(access_node)}"] = (access_node, Memlet())
-            elif isinstance(outer_map_entry, nodes.EntryNode):
-                outer_to_connect[name] = (access_node, Memlet.from_array(name, data_descriptor))
+            if isinstance(outer_map_entry, nodes.EntryNode):
+                self._record_scope_write(access_node)
+                if name in self._local_containers[-1]:
+                    # The value does not leave the outer scope
+                    outer_to_connect[f"local_{id(access_node)}"] = (access_node, Memlet())
+                else:
+                    outer_to_connect[name] = (access_node, Memlet.from_array(name, data_descriptor))
             else:
                 assert isinstance(outer_map_entry, SDFG) or outer_map_entry is None
 
@@ -1062,6 +1095,77 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         if effectful:
             self._add_barrier()
 
+    def _record_scope_write(self, access_node: nodes.AccessNode) -> None:
+        """Records that an access node writes its container in the current dataflow scope."""
+        writers = self._flat_scope_writes[-1].setdefault(access_node.data, [])
+        if access_node not in writers:
+            writers.append(access_node)
+
+    def _remaining_writes(
+        self, writers: list[nodes.AccessNode], latest: nodes.AccessNode
+    ) -> list[tuple[nodes.AccessNode, subsets.Subset]]:
+        """
+        Finds the writes of a scope to a container that are visible after the scope, in addition to the latest one.
+
+        If a scope reads a container between two writes (``x[0] += a; x[1] += b``), there are several access nodes. An
+        earlier one must also be connected to the exit of the scope, unless later writes overwrite the same elements.
+
+        :param writers: The access nodes that write the container in the scope, in order.
+        :param latest: The last access node, whose last write is always connected to the exit of the scope.
+        :return: Pairs of access node and written subset.
+        """
+        state = self._current_state
+        remaining: list[tuple[nodes.AccessNode, subsets.Subset]] = []
+        later: list[subsets.Subset] = []
+        for writer in reversed(writers):
+            for index, edge in enumerate(reversed(state.in_edges(writer))):
+                if edge.data.is_empty():
+                    continue
+                subset = edge.data.get_dst_subset(edge, state)
+                if subset is None:
+                    subset = subsets.Range.from_array(self._ctx.root.containers[writer.data])
+                connected = writer is latest and (index == 0 or state.out_degree(writer) == 0)
+                if not connected and not any(other.covers(subset) for other in later):
+                    remaining.append((writer, copy.deepcopy(subset)))
+                # The memlets of nested scopes are not propagated yet, and may contain more than what is written
+                if not edge.data.dynamic and not isinstance(edge.src, (nodes.ExitNode, nodes.NestedSDFG)):
+                    later.append(subset)
+        return remaining[::-1]
+
+    def _stage_scope_copy(
+        self,
+        edge: MultiConnectorEdge[Memlet],
+        target: nodes.AccessNode,
+        scope_exit: nodes.ExitNode,
+        connector: str,
+        sdfg: SDFG,
+    ) -> None:
+        """
+        Connects a copy whose source and target are both outside of the current dataflow scope through a transient,
+        as the entry and exit nodes of a scope cannot be connected to each other.
+
+        :param edge: The edge from the entry node to the access node of the target within the scope.
+        :param target: The access node of the target within the scope, which is replaced.
+        :param scope_exit: The exit node of the scope.
+        :param connector: The input connector of the target on ``scope_exit``.
+        :param sdfg: The SDFG that is currently being built.
+        """
+        source = edge.src_conn.removeprefix(PREFIX_PASSTHROUGH_OUT)
+        read_subset, write_subset = edge.data.subset, edge.data.other_subset
+        if edge.data.data != source:
+            read_subset, write_subset = write_subset, read_subset
+        if write_subset is None:
+            write_subset = subsets.Range.from_array(self._ctx.root.containers[target.data])
+        name, staged = sdfg.add_transient(
+            f"staged_{target.data}", read_subset.size(), self._ctx.root.containers[source].dtype, find_new_name=True
+        )
+        staged_subset = subsets.Range.from_array(staged)
+        access = self._current_state.add_access(name)
+        read = Memlet(data=source, subset=copy.deepcopy(read_subset), other_subset=copy.deepcopy(staged_subset))
+        write = Memlet(data=target.data, subset=copy.deepcopy(write_subset), other_subset=staged_subset)
+        self._current_state.add_edge(edge.src, edge.src_conn, access, None, read)
+        self._current_state.add_edge(access, None, scope_exit, connector, write)
+
     def _local_access_cache(self) -> dict[str, nodes.AccessNode]:
         """Returns the access node cache of the current state and tree scope."""
         cache_key = (self._current_state, id(self._ctx.current_scope))
@@ -1069,7 +1173,27 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             self._ctx.access_cache[cache_key] = {}
         return self._ctx.access_cache[cache_key]
 
-    def _read_source(self, name: str, sdfg: SDFG) -> tuple[nodes.Node, str | None]:
+    def _is_written_in_scope(self, name: str, subset: subsets.Subset | None) -> bool:
+        """
+        Returns whether the current dataflow scope may have written elements of a container before.
+
+        :param name: The name of a container that the scope writes.
+        :param subset: The elements, or None if they are not known.
+        """
+        state = self._current_state
+        if subset is None or id(self._local_access_cache()[name]) in self._frozen_access_nodes:
+            return True
+        return any(
+            subsets.intersects(subset, edge.data.get_dst_subset(edge, state)) is not False
+            or edge.data.get_dst_subset(edge, state) is None
+            for writer in self._flat_scope_writes[-1].get(name, [])
+            for edge in state.in_edges(writer)
+            if not edge.data.is_empty()
+        )
+
+    def _read_source(
+        self, name: str, sdfg: SDFG, subset: subsets.Subset | None = None
+    ) -> tuple[nodes.Node, str | None]:
         """
         Returns the node and output connector that provide the data container ``name`` for reading in the current
         state and dataflow scope. Creates access nodes, map pass-through connectors, and nested SDFG inputs as
@@ -1077,6 +1201,8 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
 
         :param name: The name of the data container to read.
         :param sdfg: The SDFG that is currently being built.
+        :param subset: The elements that are read, or None if they are not known. Elements that a dataflow scope did not
+                       write come from outside of the scope, as they do not depend on its other writes.
         :return: A tuple of the source node and its output connector.
         """
         cache = self._local_access_cache()
@@ -1087,7 +1213,11 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             return self._add_view_access(name, sdfg, is_write=False), None
 
         # connect to local access node if possible
-        if name in cache:
+        if name in cache and (
+            not isinstance(scope_node, nodes.EntryNode)
+            or name in self._local_containers[-1]
+            or self._is_written_in_scope(name, subset)
+        ):
             return cache[name], None
 
         if isinstance(scope_node, nodes.ConsumeEntry) and self._consume_streams.get(id(scope_node)) == name:
@@ -1121,10 +1251,6 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                 if parent_sdfg.arrays[name].transient:
                     sdfg.arrays[name].transient = False
 
-                to_connect["inputs"].add(name)
-
-            # Add in_connector in case of read after (partial) write of "outside data"
-            if name in self._known_data_outside_nestedSDFG:
                 to_connect["inputs"].add(name)
         else:
             assert scope_node is None
@@ -1168,12 +1294,13 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         access_node = cache[name]
         self._current_state.add_memlet_path(src, access_node, src_conn=src_conn, memlet=memlet)
 
-        if isinstance(scope_node, nodes.EntryNode) and name in self._local_containers[-1]:
-            # The value does not leave the scope
-            to_connect[f"local_{id(access_node)}"] = (access_node, Memlet())
-            return
-
         if isinstance(scope_node, nodes.EntryNode):
+            self._record_scope_write(access_node)
+            if name in self._local_containers[-1]:
+                # The value does not leave the scope
+                to_connect[f"local_{id(access_node)}"] = (access_node, Memlet())
+                return
+
             # copy the memlet since we already used it in the memlet path above
             if memlet.data == name:
                 to_connect[name] = (access_node, copy.deepcopy(memlet))
@@ -1224,7 +1351,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         if is_write:
             self._connect_output(view_access, "views", view.source, copy.deepcopy(view.memlet), sdfg)
         else:
-            source, source_conn = self._read_source(view.source, sdfg)
+            source, source_conn = self._read_source(view.source, sdfg, view.memlet.subset)
             self._current_state.add_edge(source, source_conn, view_access, "views", copy.deepcopy(view.memlet))
         return view_access
 
@@ -1255,7 +1382,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         outputs = out_memlets.items() if isinstance(out_memlets, dict) else [(None, memlet) for memlet in out_memlets]
 
         for name, memlet in inputs:
-            source, source_conn = self._read_source(memlet.data, sdfg)
+            source, source_conn = self._read_source(memlet.data, sdfg, memlet.subset)
             self._current_state.add_edge(source, source_conn, code_node, name, memlet)
 
         # Add empty memlet if this code node is a source node
@@ -1381,15 +1508,20 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             preceding = in_scope & before
             following = in_scope - before
 
+            # In the order of the state, so that the edges have the same order in every run
             sinks = [
                 n
-                for n in preceding
-                if not isinstance(n, nodes.EntryNode) and not any(e.dst in preceding for e in state.out_edges(n))
+                for n in state.nodes()
+                if n in preceding
+                and not isinstance(n, nodes.EntryNode)
+                and not any(e.dst in preceding for e in state.out_edges(n))
             ]
             sources = [
                 n
-                for n in following
-                if not isinstance(n, nodes.ExitNode) and not any(e.src in following for e in state.in_edges(n))
+                for n in state.nodes()
+                if n in following
+                and not isinstance(n, nodes.ExitNode)
+                and not any(e.src in following for e in state.in_edges(n))
             ]
             for sink in sinks:
                 for source in sources:
@@ -1446,9 +1578,19 @@ def from_schedule_tree(
     result.arg_names = copy.deepcopy(stree.arg_names)
     for key, container in stree.containers.items():
         result._arrays[key] = copy.deepcopy(container)
-    result.constants_prop = copy.deepcopy(stree.constants)
+    result.constants_prop = copy.deepcopy(frontend_nodes.serializable_constants(stree))
     result.callback_mapping = copy.deepcopy(stree.callback_mapping)
-    result.symbols = copy.deepcopy(stree.symbols)
+    result.callback_objects = stree.materialize_callbacks()  # Live Python objects, which are shared with the tree
+    result.callback_sources = dict(stree.callback_sources)
+    result.callback_sources |= {
+        node.outlined_function_name: node.outlined_function_code
+        for node in stree.preorder_traversal()
+        if isinstance(node, tn.PythonCallbackNode)
+    }
+    result.symbols = {
+        name: symbol.dtype if isinstance(symbol, symbolic.symbol) else copy.deepcopy(symbol)
+        for name, symbol in stree.symbols.items()
+    }
     for code, tree_code in (
         (result.global_code, stree.global_code),
         (result.init_code, stree.init_code),
@@ -1466,6 +1608,9 @@ def from_schedule_tree(
     # Restructure or nest the targets of forward gotos, such that they can be lowered to return blocks
     _lower_forward_gotos(stree)
 
+    # Views only exist within states, code between states reads the viewed containers
+    stpasses.inline_views_in_control_flow(stree)
+
     zeroed = set(stree.zero_initialized)
 
     # Insert artificial state boundaries after WAW, before label, etc.
@@ -1479,6 +1624,8 @@ def from_schedule_tree(
     )
     converter.visit(stree, sdfg=result)
     converter.connect_barriers()
+    frontend_nodes.disconnect_exit_blocks(result)
+    frontend_nodes.lift_callback_symbols(result)
     result.reset_cfg_list()  # Regions are added without updating the list each time (quadratic in their number)
 
     # Containers that only nested SDFGs allocate do not exist in the top-level SDFG
@@ -1488,11 +1635,21 @@ def from_schedule_tree(
 
     # Memlet directions (src/dst subsets) are determined when edges are added. Scope pass-through edges are
     # connected later than the edges inside the scope, so re-initialize them before propagation.
-    for nested_sdfg in result.all_sdfgs_recursive():
+    calls = set(converter._sdfg_calls)
+    created = list(_created_sdfgs(result, calls))
+    for nested_sdfg in created:
         for state in nested_sdfg.states():
             for edge in state.edges():
                 edge.data.try_initialize(nested_sdfg, state, edge)
-    propagation.propagate_memlets_sdfg(result)
+    for call in converter._sdfg_calls:
+        call.integrate_into_parent()
+
+    _declare_symbol_types(result)
+
+    # Whether writes conflict is a property of the finished dataflow, and is decided on the subsets of one iteration
+    ResolveWriteConflicts().resolve(created)
+    propagated = {call for call in calls if any(state.executions != 0 for state in call.sdfg.states())}
+    propagation.propagate_memlets_sdfg(result, propagated=propagated)
 
     # Zero-initialized containers: code generation zeroes an array where it allocates it, at one of its access nodes
     if zeroed:
@@ -1501,6 +1658,83 @@ def from_schedule_tree(
                 node.setzero = True
 
     return result
+
+
+def _created_sdfgs(sdfg: SDFG, calls: AbstractSet[nodes.NestedSDFG]) -> Iterable[SDFG]:
+    """
+    The SDFGs that the conversion created. Those of explicit SDFG calls are complete already: programs that call each
+    other would otherwise process the innermost ones again at every level.
+
+    :param sdfg: The SDFG, which is the first result.
+    :param calls: The explicit SDFG calls.
+    """
+    yield sdfg
+    for state in sdfg.states():
+        for node in state.nodes():
+            if isinstance(node, nodes.NestedSDFG) and node not in calls:
+                yield from _created_sdfgs(node.sdfg, calls)
+
+
+def _declare_symbol_types(sdfg: SDFG, assigned_by_parent: AbstractSet[str] = frozenset()) -> None:
+    """
+    Gives each symbol in memlets, map ranges, shapes, and symbol mappings one type: the one that the SDFG declares.
+
+    Symbols compare by name and type, and those in expressions that were created from strings have the default type.
+    Without this, transformations consider ``0:N`` and the shape ``N`` to be different. Symbols that the SDFG assigns,
+    such as loop variables, have the default type, because transformations look for them with it.
+
+    :param sdfg: The SDFG, which is modified in-place, including its nested SDFGs.
+    :param assigned_by_parent: Symbols that have the same name in the parent SDFG, which assigns them. Connectors of
+                               nested SDFGs describe the containers of the parent, so these symbols have the same type.
+    """
+    maps = [node.map for state in sdfg.states() for node in state.nodes() if isinstance(node, nodes.MapEntry)]
+    assigned = {*assigned_by_parent, *(parameter for each in maps for parameter in each.params)}
+    assigned.update(name for edge in sdfg.all_interstate_edges() for name in edge.data.assignments)
+    for region in sdfg.all_control_flow_regions():
+        if isinstance(region, LoopRegion):
+            assigned.add(region.loop_variable)
+            for statement in (region.init_statement, region.update_statement):
+                assigned.update(loop_analysis.get_assignments(statement))
+    types = {name: dtype for name, dtype in sdfg.symbols.items() if not isinstance(dtype, dtypes.callback)}
+    types.update(dict.fromkeys(assigned, symbolic.DEFAULT_SYMBOL_TYPE))
+
+    def retyped(expression: symbolic.SymbolicType) -> symbolic.SymbolicType:
+        """Returns an expression whose symbols have the chosen types."""
+        if not isinstance(expression, sympy.Basic):
+            return expression
+        replacements = {}
+        for symbol in expression.free_symbols:
+            if isinstance(symbol, symbolic.symbol) and symbol.dtype != types.get(symbol.name, symbol.dtype):
+                assumptions = {name: value for name, value in symbol.assumptions0.items() if name != "commutative"}
+                replacements[symbol] = symbolic.symbol(symbol.name, types[symbol.name], **assumptions)
+        return expression.xreplace(replacements) if replacements else expression
+
+    def retype_subset(subset: subsets.Subset | None) -> None:
+        """Changes the types of the symbols in a subset."""
+        if isinstance(subset, subsets.SubsetUnion):
+            for part in subset.subset_list:
+                retype_subset(part)
+        elif isinstance(subset, subsets.Range):
+            subset.ranges = [tuple(retyped(bound) for bound in dimension) for dimension in subset.ranges]
+            subset.tile_sizes = [retyped(size) for size in subset.tile_sizes]
+
+    for each in maps:
+        retype_subset(each.range)
+    for state in sdfg.states():
+        for edge in state.edges():
+            retype_subset(edge.data.subset)
+            retype_subset(edge.data.other_subset)
+        for node in state.nodes():
+            if isinstance(node, nodes.NestedSDFG):
+                mapping = {name: retyped(value) for name, value in node.symbol_mapping.items()}
+                node.symbol_mapping = mapping
+                _declare_symbol_types(node.sdfg, {name for name in assigned if str(mapping.get(name)) == name})
+    for descriptor in sdfg.arrays.values():
+        descriptor.shape = tuple(retyped(size) for size in descriptor.shape)
+        if isinstance(descriptor, data.Array):
+            descriptor.strides = tuple(retyped(stride) for stride in descriptor.strides)
+            descriptor.offset = tuple(retyped(offset) for offset in descriptor.offset)
+            descriptor.total_size = retyped(descriptor.total_size)
 
 
 def _has_concurrent_iterations(scope: tn.ScheduleTreeScope) -> bool:
@@ -1923,6 +2157,15 @@ def _insert_state_boundaries_to_tree(
 
     stree = SymbolAssignmentBoundaryInserter().visit(stree)
 
+    # Replacement calls are expanded to states, so the dataflow scopes around them must become nested SDFGs
+    class ReplacementCallBoundaryInserter(tn.ScheduleNodeTransformer):
+        def visit_ReplacementCallNode(self, node: tn.ReplacementCallNode):
+            return [tn.StateBoundaryNode(True), node]
+
+        visit_PythonCallbackNode = visit_ReplacementCallNode
+
+    stree = ReplacementCallBoundaryInserter().visit(stree)
+
     # Hack: "backprop-insert" state boundaries from nested SDFGs
     class NestedSDFGStateBoundaryInserter(tn.ScheduleNodeTransformer):
         def visit_MapScope(self, scope: tn.DataflowScope):
@@ -1949,24 +2192,6 @@ def _insert_state_boundaries_to_tree(
     return stree
 
 
-def _view_source_memlets(memlets: Sequence[Memlet], views: dict[str, Memlet]) -> list[Memlet]:
-    """
-    Replaces memlets on views with memlets on the containers they view.
-
-    :param memlets: The memlets to resolve.
-    :param views: A mapping from view names to a memlet on the viewed container, covering the entire view.
-    :return: The resolved memlets.
-    """
-    result = []
-    for memlet in memlets:
-        visited = set()
-        while memlet.data in views and memlet.data not in visited:
-            visited.add(memlet.data)
-            memlet = views[memlet.data]
-        result.append(memlet)
-    return result
-
-
 def _unordered_access(
     accesses: mmu.MemletDict[list[tn.ScheduleTreeNode]], memlet: Memlet, ordered_before: set[int]
 ) -> bool:
@@ -1980,6 +2205,12 @@ def _unordered_access(
     :return: True if an access to ``memlet`` exists that is not ordered before the node.
     """
     return memlet in accesses and any(id(a) not in ordered_before for a in accesses[memlet])
+
+
+def _references(memlets: Sequence[Memlet], containers: Mapping[str, data.Data]) -> set[str]:
+    """Returns the names of the references among the containers of the given memlets."""
+    names = {memlet.data for memlet in memlets}
+    return {name for name in names if name in containers and isinstance(containers[name], data.Reference)}
 
 
 def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, views: dict[str, Memlet] | None = None):
@@ -1997,6 +2228,10 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
     parents: dict[int, set[int]] = defaultdict(set)
     boundaries_to_insert: list[int] = []
     views = dict(views) if views is not None else {}
+    root = scope.get_root()
+    containers = root.containers
+    references: set[str] = set()  # References that the current state accesses
+    dynamic_inputs: list[Memlet] = []  # Reads of the entry node of the next dataflow scope
 
     for i, n in enumerate(scope.children):
         # Views do not move data, but define an alias for subsequent nodes
@@ -2004,10 +2239,17 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
             views[n.target] = Memlet(data=n.source, subset=copy.deepcopy(n.memlet.subset))
             continue
 
+        # Dynamic scope inputs (e.g., map ranges) are read by the entry node of the next dataflow scope, i.e., before
+        # anything that the scope writes
+        if isinstance(n, tn.DynScopeCopyNode):
+            dynamic_inputs.append(n.memlet)
+            continue
+
         if isinstance(n, (tn.StateBoundaryNode, tn.ControlFlowScope)):  # Clear state
             reads.clear()
             writes.clear()
             parents.clear()
+            references.clear()
             if isinstance(n, tn.ControlFlowScope):  # Insert memory boundaries recursively
                 _insert_memory_dependency_state_boundaries(n, views)
             continue
@@ -2019,17 +2261,29 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
 
             # Views defined inside the scope may depend on its parameters, assume the entire source is accessed
             scope_views = dict(views)
-            containers = scope.get_root().containers
             for child in n.preorder_traversal():
                 if type(child) is tn.ViewNode and child.source in containers:
                     scope_views[child.target] = Memlet.from_array(child.source, containers[child.source])
 
-        inputs = _view_source_memlets(n.input_memlets(), scope_views)
-        outputs = _view_source_memlets(n.output_memlets(), scope_views)
+        def accesses(memlets: Iterable[Memlet]) -> list[Memlet]:
+            resolved = [tn.resolve_views(memlet, scope_views) for memlet in memlets]
+            return [tn.whole_container(memlet, root) if memlet.subset is None else memlet for memlet in resolved]
 
-        # Nodes that write this node's inputs (transitively) are ordered before it in the state
+        inputs = accesses(n.input_memlets())
+        if isinstance(n, tn.DataflowScope):
+            inputs += accesses(dynamic_inputs)
+        outputs = accesses(n.output_memlets())
+
+        # Nodes that write this node's inputs (transitively) are ordered before it in the state. In a dataflow scope, a
+        # read may be connected to a write in the scope instead if they may access the same elements.
+        connected_inputs = inputs
+        if isinstance(n, tn.DataflowScope):
+            output_names = {memlet.data for memlet in outputs}
+            if any(inp.data in output_names and inp in writes for inp in inputs):
+                connected_inputs = accesses(n.input_memlets(hide_possibly_written=True)) + accesses(dynamic_inputs)
+            dynamic_inputs.clear()
         node_parents: set[int] = set()
-        for inp in inputs:
+        for inp in connected_inputs:
             if inp in writes:
                 for parent in writes[inp]:
                     node_parents.add(id(parent))
@@ -2044,6 +2298,16 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
             hazard = any(
                 _unordered_access(writes, o, node_parents) or _unordered_access(reads, o, node_parents) for o in outputs
             )
+            # References access the memory of containers with other names
+            references |= _references(inputs + outputs, containers)
+            if references and not isinstance(n, tn.RefSetNode):
+                input_names, output_names = {m.data for m in inputs}, {m.data for m in outputs}
+                hazard = (
+                    hazard
+                    or sdutil.references_may_alias(containers, output_names, reads.containers(), references)
+                    or sdutil.references_may_alias(containers, output_names, writes.containers(), references)
+                    or sdutil.references_may_alias(containers, input_names, writes.containers(), references)
+                )
 
         if hazard:
             # Insert a state boundary before this node, which then starts a new state
@@ -2052,6 +2316,7 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
             writes.clear()
             parents.clear()
             node_parents.clear()
+            references = _references(inputs + outputs, containers)
 
         # Register the accesses of this node, also when it starts a new state: later nodes in that state must be
         # ordered with respect to them

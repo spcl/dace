@@ -10,12 +10,17 @@ from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.replacements.utils import ProgramVisitor, complex_to_scalar, simple_call
 
 
+def _floating_point(dtype: dtypes.typeclass) -> dtypes.typeclass:
+    """The type of the result of a mathematical function, which is not an integer if the argument is one."""
+    return dtype if dtype in dtypes.FLOAT_TYPES or dtype.is_complex() else dtypes.float64
+
+
 @oprepo.replaces("exp")
 @oprepo.replaces("dace.exp")
 @oprepo.replaces("numpy.exp")
 @oprepo.replaces("math.exp")
 def _exp(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: str):
-    return simple_call(pv, sdfg, state, input, "exp")
+    return simple_call(pv, sdfg, state, input, "exp", restype=_floating_point)
 
 
 @oprepo.replaces("sin")
@@ -23,7 +28,7 @@ def _exp(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: str):
 @oprepo.replaces("numpy.sin")
 @oprepo.replaces("math.sin")
 def _sin(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: str):
-    return simple_call(pv, sdfg, state, input, "sin")
+    return simple_call(pv, sdfg, state, input, "sin", restype=_floating_point)
 
 
 @oprepo.replaces("cos")
@@ -31,14 +36,14 @@ def _sin(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: str):
 @oprepo.replaces("numpy.cos")
 @oprepo.replaces("math.cos")
 def _cos(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: str):
-    return simple_call(pv, sdfg, state, input, "cos")
+    return simple_call(pv, sdfg, state, input, "cos", restype=_floating_point)
 
 
 @oprepo.replaces("tanh")
 @oprepo.replaces("dace.tanh")
 @oprepo.replaces("math.tanh")
 def _tanh(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: str):
-    return simple_call(pv, sdfg, state, input, "tanh")
+    return simple_call(pv, sdfg, state, input, "tanh", restype=_floating_point)
 
 
 @oprepo.replaces("sqrt")
@@ -46,7 +51,7 @@ def _tanh(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: str):
 @oprepo.replaces("numpy.sqrt")
 @oprepo.replaces("math.sqrt")
 def _sqrt(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: str):
-    return simple_call(pv, sdfg, state, input, "sqrt")
+    return simple_call(pv, sdfg, state, input, "sqrt", restype=_floating_point)
 
 
 @oprepo.replaces("log")
@@ -54,14 +59,14 @@ def _sqrt(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: str):
 @oprepo.replaces("numpy.log")
 @oprepo.replaces("math.log")
 def _log(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: str):
-    return simple_call(pv, sdfg, state, input, "log")
+    return simple_call(pv, sdfg, state, input, "log", restype=_floating_point)
 
 
 @oprepo.replaces("log10")
 @oprepo.replaces("dace.log10")
 @oprepo.replaces("math.log10")
 def _log10(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: str):
-    return simple_call(pv, sdfg, state, input, "log10")
+    return simple_call(pv, sdfg, state, input, "log10", restype=_floating_point)
 
 
 @oprepo.replaces("math.floor")
@@ -125,9 +130,11 @@ def _ndarray_conj(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str) ->
 
 @oprepo.replaces("abs")
 def _abs(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: str | Number | symbolic.symbol):
-    return simple_call(pv, sdfg, state, input, "abs")
+    magnitude_types = {dtypes.complex64: dtypes.float32, dtypes.complex128: dtypes.float64}
+    return simple_call(pv, sdfg, state, input, "abs", lambda dtype: magnitude_types.get(dtype, dtype))
 
 
 @oprepo.replaces("round")
 def _round(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: str | Number | symbolic.symbol):
-    return simple_call(pv, sdfg, state, input, "round", dtypes.typeclass(int))
+    # Python rounds halves to the nearest even number, as ``rint`` does, as opposed to ``round`` in C++
+    return simple_call(pv, sdfg, state, input, "round", dtypes.typeclass(int), "rint({})")

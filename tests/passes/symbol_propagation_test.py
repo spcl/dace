@@ -660,23 +660,37 @@ def test_resolve_renders_operator_functions():
     assert {str(s) for s in dace.symbolic.pystr_to_symbolic(out).free_symbols} == {"b"}
 
 
-if __name__ == "__main__":
-    test_resolve_renders_operator_functions()
-    test_loop_carried_symbol()
-    test_nested_loop_carried_symbol()
-    test_loop_condition_symbol_reassigned_in_body_not_folded()
-    test_nested_symbol()
-    test_multiple_sources()
-    test_multiple_edge_assignments()
-    test_deeply_nested_sdfg()
-    test_scalars()
-    test_a_data_bound_symbol_does_not_reach_a_nested_state(SymbolPropagation)
-    test_a_data_bound_symbol_does_not_reach_a_nested_state(ConstantPropagation)
-    test_cloudsc_kidia_kfdia_promote_then_propagate()
-    test_carried_index_symbol_not_propagated_stale()
-    test_dead_iedge_assignment_eliminated_after_substitution()
-    test_dead_iedge_chain_unravels_to_fixed_point()
-    test_dead_iedge_preserved_when_lhs_still_used()
+@pytest.mark.parametrize("propagation", (SymbolPropagation, ConstantPropagation))
+def test_loop_changes_symbol_in_value(propagation):
+    """
+    With ``k = j + n``, a loop that changes ``j`` does not change ``k``, so that ``j + n`` must not replace ``k`` in the
+    header of the loop, in its body, or after it.
+    """
+    sdfg = dace.SDFG(f"loop_changes_symbol_{propagation.__name__}")
+    sdfg.add_array("a", [20], dace.int64)
+    for name in ("n", "j", "k"):
+        sdfg.add_symbol(name, dace.int64)
+    middle = sdfg.add_state(is_start_block=True)
+    outer = LoopRegion("outer", "i < k", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(outer)
+    after = sdfg.add_state()
+    sdfg.add_edge(middle, outer, dace.InterstateEdge(assignments={"k": "j + n"}))
+    sdfg.add_edge(outer, after, dace.InterstateEdge())
+
+    inner = LoopRegion("inner", "j < 8", "j", "j = 5", "j = j + 1")
+    outer.add_node(inner, is_start_block=True)
+    body = inner.add_state(is_start_block=True)
+    for state, index in ((body, "k + i"), (after, "k")):
+        tasklet = state.add_tasklet("write", {}, {"out"}, f"out = {index} + 1")
+        state.add_edge(tasklet, "out", state.add_write("a"), None, dace.Memlet(f"a[{index}]"))
+    sdfg.validate()
+
+    expected = np.zeros(20, dtype=np.int64)
+    expected[3:6] = [4, 5, 6]
+    result = np.zeros_like(expected)
+    propagation().apply_pass(sdfg, {})
+    sdfg(a=result, n=1, j=2)
+    assert np.array_equal(result, expected)
 
 
 def test_a_loop_varying_binding_does_not_reach_descriptor_shapes():
@@ -780,3 +794,23 @@ def test_nested_sdfg_mapping_keeps_matching_the_connected_shape():
 
     assert [str(c.symbol_mapping["m"]) for c in calls] == ["m", "m"]
     sdfg.validate()
+
+
+if __name__ == "__main__":
+    test_resolve_renders_operator_functions()
+    test_loop_carried_symbol()
+    test_nested_loop_carried_symbol()
+    test_loop_condition_symbol_reassigned_in_body_not_folded()
+    test_nested_symbol()
+    test_multiple_sources()
+    test_multiple_edge_assignments()
+    test_deeply_nested_sdfg()
+    test_scalars()
+    test_a_data_bound_symbol_does_not_reach_a_nested_state(SymbolPropagation)
+    test_a_data_bound_symbol_does_not_reach_a_nested_state(ConstantPropagation)
+    test_cloudsc_kidia_kfdia_promote_then_propagate()
+    test_carried_index_symbol_not_propagated_stale()
+    test_dead_iedge_assignment_eliminated_after_substitution()
+    test_dead_iedge_chain_unravels_to_fixed_point()
+    test_loop_changes_symbol_in_value(SymbolPropagation)
+    test_loop_changes_symbol_in_value(ConstantPropagation)

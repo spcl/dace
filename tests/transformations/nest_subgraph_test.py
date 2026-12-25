@@ -517,6 +517,49 @@ def test_inlining_keeps_the_declared_type_of_a_loop_variable():
     np.testing.assert_array_equal(data, np.arange(10.0))
 
 
+@pytest.mark.parametrize("view_in_map", (False, True))
+def test_nest_view_used_elsewhere(view_in_map):
+    """
+    A nested SDFG receives containers. A view inside of the subgraph stays a view of the container that is passed, also
+    if the name of the view is used in other states.
+    """
+    sdfg = dace.SDFG("nest_view_used_elsewhere")
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_array("B", [4, 5], dace.float64)
+    sdfg.add_view("matrix", [4, 5], dace.float64)
+
+    first = sdfg.add_state()
+    first_view = first.add_access("matrix")
+    first.add_edge(first_view, "views", first.add_write("A"), None, dace.Memlet("A[0:20] -> [0:4, 0:5]"))
+    tasklet = first.add_tasklet("initialize", {}, {"out"}, "out = 7")
+    first.add_edge(tasklet, "out", first_view, None, dace.Memlet("matrix[1, 2]"))
+
+    state = sdfg.add_state_after(first)
+    entry, exit_node = state.add_map("compute", dict(i="0:4", j="0:5"))
+    tasklet = state.add_tasklet("add", {"inp"}, {"out"}, "out = inp + 1")
+    view = state.add_access("matrix")
+    if view_in_map:
+        state.add_memlet_path(
+            state.add_read("A"), entry, view, dst_conn="views", memlet=dace.Memlet("A[0:20] -> [0:4, 0:5]")
+        )
+        state.add_edge(view, None, tasklet, "inp", dace.Memlet("matrix[i, j]"))
+    else:
+        state.add_edge(state.add_read("A"), None, view, "views", dace.Memlet("A[0:20] -> [0:4, 0:5]"))
+        state.add_memlet_path(view, entry, tasklet, dst_conn="inp", memlet=dace.Memlet("matrix[i, j]"))
+    state.add_memlet_path(tasklet, exit_node, state.add_write("B"), src_conn="out", memlet=dace.Memlet("B[i, j]"))
+    sdfg.validate()
+
+    nested = nest_state_subgraph(sdfg, state, state.scope_subgraph(entry, include_entry=False, include_exit=False))
+    assert not any(isinstance(nested.sdfg.arrays[name], dace.data.View) for name in nested.in_connectors)
+    sdfg.validate()
+
+    A, B = np.arange(20, dtype=np.float64), np.zeros((4, 5))
+    sdfg(A=A, B=B)
+    expected = np.arange(20, dtype=np.float64).reshape(4, 5)
+    expected[1, 2] = 7
+    assert np.array_equal(B, expected + 1)
+
+
 if __name__ == "__main__":
     test_nest_oneelementmap()
     test_internal_outarray()
@@ -539,3 +582,5 @@ if __name__ == "__main__":
     test_a_symbol_the_subgraph_assigns_keeps_its_declared_type()
     test_inlining_the_nest_back_keeps_the_declared_type()
     test_inlining_keeps_the_declared_type_of_a_loop_variable()
+    test_nest_view_used_elsewhere(False)
+    test_nest_view_used_elsewhere(True)

@@ -13,12 +13,12 @@ from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
 from dace.libraries.blas import environments
 from dace.libraries.blas.blas_helpers import (
-    blas_prefix,
     check_access,
     dtype_to_cudadatatype,
     matrix_view,
     packed_unit_extent,
     reject_overlapping_output,
+    share_blas_type,
     stepped_strides,
     to_blastype,
     to_cublas_computetype,
@@ -40,6 +40,13 @@ def _is_complex(dtype):
         return dtype in [np.complex64, np.complex128]
 
 
+def _as_typeclass(dtype) -> dtypes.typeclass:
+    # Callers pass either a typeclass (as taken off a data descriptor) or a numpy scalar type.
+    if isinstance(dtype, dtypes.typeclass):
+        return dtype
+    return dace.dtype_to_typeclass(dtype)
+
+
 def _cast_to_dtype_str(value, dtype: dace.dtypes.typeclass) -> str:
     if _is_complex(dtype) and _is_complex(type(value)):
         raise ValueError("Cannot use complex beta with non-complex array")
@@ -47,9 +54,9 @@ def _cast_to_dtype_str(value, dtype: dace.dtypes.typeclass) -> str:
     if _is_complex(dtype):
         cast_value = complex(value)
 
-        return f"dace.{dace.dtype_to_typeclass(dtype).to_string()}({cast_value.real}, {cast_value.imag})"
+        return f"dace.{_as_typeclass(dtype).to_string()}({cast_value.real}, {cast_value.imag})"
     else:
-        return f"dace.{dace.dtype_to_typeclass(dtype).to_string()}({value})"
+        return f"dace.{_as_typeclass(dtype).to_string()}({value})"
 
 
 def _operand_window(edge, desc, shape, strides):
@@ -86,9 +93,9 @@ class ExpandGemmPure(ExpandTransformation):
         edge_b, outer_array_b, shape_b, strides_b = _matrix_operand(bdata)
         edge_c, outer_array_c, _, strides_c = _matrix_operand(cdata)
 
-        dtype_a = outer_array_a.dtype.type
-        dtype_b = outer_array_b.dtype.type
-        dtype_c = dace.dtype_to_typeclass(np.result_type(dtype_a, dtype_b).type)
+        dtype_a = outer_array_a.dtype
+        dtype_b = outer_array_b.dtype
+        dtype_c = cdata[1].dtype
 
         if node.transA:
             trans_shape_a = list(reversed(shape_a))
@@ -208,7 +215,7 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
         (_, adesc, _, _, _, _), (_, bdesc, _, _, _, _), cdata = _get_matmul_operands(node, state, sdfg)
         # BLAS has no such type, or writes along one unit stride and a dense copy would have to read back C for beta
         _, _, cshape, cstrides = _matrix_operand(cdata)
-        if blas_prefix(adesc.dtype.base_type) is None or 1 not in packed_unit_extent(cshape, cstrides)[-2:]:
+        if not share_blas_type(adesc, bdesc, cdata[1]) or 1 not in packed_unit_extent(cshape, cstrides)[-2:]:
             return ExpandGemmPure.make_sdfg(node, state, sdfg)
         dtype = adesc.dtype.base_type
         func = to_blastype(dtype.type).lower() + "gemm"
@@ -288,6 +295,8 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
                     cdesc: dt.Array = sdfg.arrays[cnode.data]
         if not adesc or not bdesc or not cdesc:
             raise ValueError("Unsupported input/output arrays")
+        if not share_blas_type(adesc, bdesc, cdesc, allow_half=True):
+            return ExpandGemmPure.make_sdfg(node, state, sdfg)
 
         # If buffers are not on the GPU, copy them
         needs_copy = any(

@@ -1602,6 +1602,66 @@ def test_assign_nodes_avoid_duplicate_boundaries() -> None:
     assert [type(child) for child in stree.children] == [tn.AssignNode, tn.StateBoundaryNode, tn.TaskletNode]
 
 
+def test_create_view_read():
+    import numpy as np
+
+    source_desc = data.Array(dace.float64, [20])
+    view_desc = data.ArrayView(dace.float64, [4], transient=True)
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={
+            "A": source_desc,
+            "b": view_desc,
+            "B": data.Array(dace.float64, [4]),
+        },
+        children=[
+            tn.ViewNode(
+                target="b", source="A", memlet=dace.Memlet("A[1:5]"), src_desc=source_desc, view_desc=view_desc
+            ),
+            tn.TaskletNode(
+                nodes.Tasklet("bla", {"inp"}, {"out"}, "out = inp + 1"),
+                {"inp": dace.Memlet("b[0]")},
+                {"out": dace.Memlet("B[0]")},
+            ),
+        ],
+    )
+
+    sdfg = stree.as_sdfg()
+    A = np.random.rand(20)
+    B = np.zeros(4)
+    sdfg(A=A, B=B)
+    assert B[0] == A[1] + 1
+
+
+def test_create_refset():
+    import numpy as np
+
+    source_desc = data.Array(dace.float64, [20])
+    ref_desc = data.Reference.view(data.Array(dace.float64, [4]))
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={
+            "A": source_desc,
+            "ref": ref_desc,
+            "B": data.Array(dace.float64, [4]),
+        },
+        children=[
+            tn.RefSetNode(target="ref", memlet=dace.Memlet("A[1:5]"), src_desc=source_desc, ref_desc=ref_desc),
+            tn.TaskletNode(
+                nodes.Tasklet("bla", {"inp"}, {"out"}, "out = inp + 1"),
+                {"inp": dace.Memlet("ref[0]")},
+                {"out": dace.Memlet("B[0]")},
+            ),
+        ],
+    )
+
+    sdfg = stree.as_sdfg()
+    A = np.random.rand(20)
+    B = np.zeros(4)
+    sdfg(A=A, B=B)
+    assert B[0] == A[1] + 1
+
+
 def test_multiple_copy_nodes() -> None:
     stree = tn.ScheduleTreeRoot(
         name="tester",
@@ -2181,6 +2241,122 @@ def test_from_schedule_tree_in_place(in_place: bool) -> None:
         assert all(a is b for a, b in zip(stree.children, children))
 
 
+def test_sibling_maps_without_inputs():
+    """Every map without inputs is connected to the map around it, not only the first one."""
+
+    def write(name: str) -> tn.MapScope:
+        tasklet = tn.TaskletNode(nodes.Tasklet(name, {}, {"out"}, "out = 1"), {}, {"out": dace.Memlet(f"{name}[i, j]")})
+        entry = nodes.MapEntry(nodes.Map(name, ["j"], sbs.Range([(0, 9, 1)])))
+        return tn.MapScope(node=entry, children=[tasklet])
+
+    outer = nodes.MapEntry(nodes.Map("outer", ["i"], sbs.Range([(0, 9, 1)])))
+    stree = tn.ScheduleTreeRoot(
+        name="sibling_maps",
+        containers={name: data.Array(dace.float64, [10, 10]) for name in ("A", "B")},
+        children=[tn.MapScope(node=outer, children=[write("A"), write("B")])],
+    )
+    sdfg = stree.as_sdfg()
+    A, B = np.zeros((10, 10)), np.zeros((10, 10))
+    sdfg(A=A, B=B)
+    assert np.all(A == 1) and np.all(B == 1)
+
+
+def test_copy_through_map():
+    """A copy between two containers outside of a map does not connect the entry of the map to its exit."""
+    copy_node = tn.CopyNode(target="B", memlet=dace.Memlet(data="A", subset="4:9", other_subset="5*i:5*i + 5"))
+    entry = nodes.MapEntry(nodes.Map("copy", ["i"], sbs.Range([(0, 1, 1)])))
+    stree = tn.ScheduleTreeRoot(
+        name="copy_through_map",
+        containers={name: data.Array(dace.float64, [10]) for name in ("A", "B")},
+        children=[tn.MapScope(node=entry, children=[copy_node])],
+    )
+    sdfg = stree.as_sdfg()
+    A, B = np.random.rand(10), np.zeros(10)
+    sdfg(A=A, B=B)
+    assert np.array_equal(B, np.concatenate([A[4:9], A[4:9]]))
+
+
+def _assignment(target: str, code: str, inputs: dict[str, dace.Memlet] | None = None) -> tn.TaskletNode:
+    """A tasklet that writes the element ``target``."""
+    inputs = inputs or {}
+    return tn.TaskletNode(
+        nodes.Tasklet("assign", set(inputs), {"out"}, f"out = {code}"), inputs, {"out": dace.Memlet(target)}
+    )
+
+
+def _map(param: str, size: int | str, children: list[tn.ScheduleTreeNode]) -> tn.MapScope:
+    entry = nodes.MapEntry(nodes.Map(f"map_{param}", [param], sbs.Range.from_string(f"0:{size}")))
+    return tn.MapScope(node=entry, children=children)
+
+
+def test_view_in_condition():
+    """Conditions are evaluated between states, where views are not bound, and read the viewed container."""
+    A = data.Array(dace.int64, [4, 4])
+    row, last = (data.ArrayView(dace.int64, [size], transient=True) for size in (4, 2))
+    stree = tn.ScheduleTreeRoot(
+        name="view_in_condition",
+        containers={"A": A, "row": row, "last": last, "B": data.Array(dace.int64, [1])},
+        children=[
+            tn.ViewNode(target="row", source="A", memlet=dace.Memlet("A[1, 0:4]"), src_desc=A, view_desc=row),
+            tn.ViewNode(target="last", source="row", memlet=dace.Memlet("row[2:4]"), src_desc=row, view_desc=last),
+            tn.IfScope(condition=CodeBlock("last[1] > 5"), children=[_assignment("B[0]", "1")]),
+            tn.ElseScope(children=[_assignment("B[0]", "2")]),
+        ],
+    )
+    sdfg = stree.as_sdfg()
+    for value, expected in ((9, 1), (3, 2)):
+        A, B = np.zeros((4, 4), dtype=np.int64), np.zeros(1, dtype=np.int64)
+        A[1, 3] = value
+        sdfg(A=A, B=B)
+        assert B[0] == expected
+
+
+def test_multiple_writes_to_container_in_map():
+    """Every write of a map body leaves the map on its own, instead of as a copy of the container onto itself."""
+    N = dace.symbol("N")
+    stree = tn.ScheduleTreeRoot(
+        name="multiple_writes",
+        containers={"A": data.Array(dace.int64, [N, 3])},
+        symbols={"N": dace.int64},
+        children=[_map("i", "N", [_assignment(f"A[i, {j}]", f"i + {j}") for j in range(3)])],
+    )
+    sdfg = stree.as_sdfg()
+    exits = [(state, node) for node, state in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapExit)]
+    assert all(isinstance(e.src, nodes.Tasklet) for state, node in exits for e in state.in_edges(node))
+    A = np.zeros((50, 3), dtype=np.int64)
+    sdfg(A=A, N=50)
+    assert np.array_equal(A, np.arange(50)[:, None] + np.arange(3))
+
+
+def test_buffer_written_by_inner_map_is_local_to_iteration():
+    """A transient that every iteration of a parallel map allocates and an inner map fills is not shared."""
+    stree = tn.ScheduleTreeRoot(
+        name="iteration_buffer",
+        containers={
+            "A": data.Array(dace.int64, [50, 8]),
+            "buffer": data.Array(dace.int64, [8], transient=True),
+        },
+        children=[
+            _map(
+                "i",
+                50,
+                [
+                    tn.AllocNode(target="buffer"),
+                    _map("j", 8, [_assignment("buffer[j]", "i * j")]),
+                    _map("j", 8, [_assignment("A[i, j]", "inp + 1", {"inp": dace.Memlet("buffer[j]")})]),
+                ],
+            )
+        ],
+    )
+    sdfg = stree.as_sdfg(simplify=False)
+    exits = [(state, node) for node, state in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapExit)]
+    outer = [(state, node) for state, node in exits if node.map.params == ["i"]]
+    assert all(e.data.data != "buffer" for state, node in outer for e in state.out_edges(node))
+    A = np.zeros((50, 8), dtype=np.int64)
+    sdfg(A=A)
+    assert np.array_equal(A, np.arange(50)[:, None] * np.arange(8) + 1)
+
+
 if __name__ == "__main__":
     test_state_boundaries_none()
     test_state_boundaries_waw()
@@ -2229,6 +2405,8 @@ if __name__ == "__main__":
     test_map_with_state_boundary_inside()
     test_map_calculate_temporary_in_two_loops()
     test_edge_assignment_read_after_write()
+    test_create_view_read()
+    test_create_refset()
     test_assign_nodes_force_state_transition()
     test_assign_nodes_multiple_force_one_transition()
     test_assign_nodes_avoid_duplicate_boundaries()
@@ -2261,3 +2439,8 @@ if __name__ == "__main__":
         test_trailing_assignment_in_body(scope)
     test_from_schedule_tree_in_place(False)
     test_from_schedule_tree_in_place(True)
+    test_sibling_maps_without_inputs()
+    test_copy_through_map()
+    test_view_in_condition()
+    test_multiple_writes_to_container_in_map()
+    test_buffer_written_by_inner_map_is_local_to_iteration()

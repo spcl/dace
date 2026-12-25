@@ -514,7 +514,8 @@ class AccessSets(ppl.Pass):
 @transformation.explicit_cf_compatible
 class FindAccessStates(ppl.Pass):
     """
-    For each data descriptor, creates a set of states in which access nodes of that data are used.
+    For each data descriptor, creates a set of states in which access nodes of that data are used, or in which control
+    flow (interstate edges, and the conditions of loops and branches) reads it.
     """
 
     CATEGORY: str = "Analysis"
@@ -544,6 +545,12 @@ class FindAccessStates(ppl.Pass):
                 fsyms = sorted(e.data.free_symbols & anames)
                 for access in fsyms:
                     result[access].update((e.src, e.dst))
+
+            # Conditions of loops and branches belong to all states of the region
+            for region in sdfg.all_control_flow_regions():
+                if isinstance(region, (LoopRegion, ConditionalBlock)):
+                    for memlet in region.get_meta_read_memlets(include_scalars=True):
+                        result[memlet.data].update(region.states())
 
             top_result[sdfg.cfg_id] = result
         return top_result
@@ -1159,12 +1166,27 @@ class FindReferenceSources(ppl.Pass):
                                     else:
                                         result[name].add(e.data)
 
-            # Recursively add dependencies of reference dependencies
+            # Recursively add dependencies of reference dependencies, to a
+            # fixed point: a reference set from a reference set from an array
+            # has to reach the array, however long the chain. Sets only grow
+            # and the number of references is finite, so this terminates.
             if self.recursive:
-                for v in result.values():
-                    for src in list(v):
-                        if not isinstance(v, nd.CodeNode) and src.data in result:
-                            v.update(result[src.data])
+                changed = True
+                while changed:
+                    changed = False
+                    for name in list(result.keys()):
+                        sources = result[name]
+                        extended = OrderedSet(sources)
+                        for src in sources:
+                            # Only a memlet names a container to follow; a
+                            # reference set by a tasklet points at memory no
+                            # descriptor describes, and has no ``data``.
+                            if isinstance(src, nd.CodeNode):
+                                continue
+                            extended.update(result.get(src.data, ()))
+                        if len(extended) != len(sources):
+                            result[name] = extended
+                            changed = True
 
             top_result[sdfg.cfg_id] = result
         return top_result

@@ -1,0 +1,121 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""
+Conversion of compile-time Python sequences (see :mod:`~dace.frontend.python.nextgen.semantics.values`) to containers,
+and of expressions with compile-time values to these values.
+"""
+
+import ast
+
+import numpy
+
+from dace import data, dtypes
+from dace.frontend.python import astutils
+from dace.frontend.python.nextgen.lowering.access import DataAccess
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
+from dace.frontend.python.nextgen.semantics import values
+from dace.frontend.python.nextgen.semantics.values import StaticSequence
+
+#: Functions that convert their first argument to an array
+_ARRAY_FUNCTIONS = {
+    f"numpy.{name}"
+    for name in ("array", "asarray", "ascontiguousarray", "sum", "prod", "mean", "min", "max", "argmin", "argmax")
+}
+
+
+def materialize(sequence: StaticSequence, state: LoweringState, name_hint: str = "__constant") -> DataAccess:
+    """
+    Stores a sequence in a new container, which is a constant if all elements are known at compile time.
+
+    :param name_hint: The preferred name of the container.
+    :return: An access to the whole container.
+    :raises UnsupportedFeatureError: If the elements do not form an array.
+    """
+    if state.inference.has_runtime_elements(sequence):
+        descriptor = state.inference.sequence_descriptor(sequence)
+        name = state.context.add_container(name_hint, descriptor)
+        state.context.bind(name, name)
+        for i, element in enumerate(sequence.elements):
+            target = ast.Subscript(ast.Name(name, ast.Load()), ast.Constant(i), ast.Store())
+            assignment = ast.Assign(targets=[target], value=astutils.copy_tree(element))
+            lower_statement(ast.fix_missing_locations(ast.copy_location(assignment, element)), state)
+        return DataAccess.whole(name, descriptor)
+    array = numpy.array(state.inference.sequence_constants(sequence))
+    descriptor = data.Array(dtypes.dtype_to_typeclass(array.dtype.type), list(array.shape))
+    container_name = state.context.add_constant_container(name_hint, descriptor, array)
+    # Makes the container available as a name, so that expressions can refer to it
+    state.context.bind(container_name, container_name)
+    return DataAccess.whole(container_name, descriptor)
+
+
+def materialize_call_arguments(call: ast.Call, state: LoweringState) -> ast.Call:
+    """Stores lists of run-time values (``numpy.array([a[0], a[1]])``) in arrays if a function treats them as such."""
+    qualname, _ = state.inference.calls.resolve_callee(call.func)
+    if qualname not in _ARRAY_FUNCTIONS or not call.args or not isinstance(call.args[0], ast.Name):
+        return call
+    sequence = state.context.static_value_of(call.args[0].id)
+    if sequence is None or not state.inference.has_runtime_elements(sequence):
+        return call
+    result = astutils.copy_tree(call)
+    result.args[0].id = materialize(sequence, state, name_hint="__list").container
+    return result
+
+
+def fold_static_subscripts(value: ast.expr, state: LoweringState) -> ast.expr:
+    """
+    Replaces subscripts of compile-time sequences by their elements (``sizes[1]`` becomes ``20.0``).
+
+    :raises UnsupportedFeatureError: If an index is not known at compile time.
+    """
+
+    class _Folder(ast.NodeTransformer):
+        def visit_Subscript(self, subscript_node: ast.Subscript) -> ast.AST:
+            if isinstance(subscript_node.ctx, ast.Load) and isinstance(subscript_node.value, ast.Name):
+                sequence = state.context.static_value_of(subscript_node.value.id)
+                if sequence is not None:
+                    folded = values.fold_subscript(sequence, subscript_node, state.inference.constant_int)
+                    if isinstance(folded, ast.expr):
+                        return ast.copy_location(astutils.copy_tree(folded), subscript_node)
+                    # Slices of sequences are converted to a container later
+                    return subscript_node
+            return self.generic_visit(subscript_node)
+
+    return ast.fix_missing_locations(_Folder().visit(astutils.copy_tree(value)))
+
+
+def fold_descriptor_properties(value: ast.expr, state: LoweringState) -> ast.expr:
+    """
+    Replaces properties of descriptors by their values: ``A.shape[0]`` becomes ``N``, and ``A.ndim`` becomes ``2``.
+
+    Lowering would otherwise treat ``A.shape`` as a read of ``A``. Attributes that contain data (``A.T``) and
+    ``A.dtype``, which is not a number, do not change.
+    """
+
+    class _Folder(ast.NodeTransformer):
+        def visit_Attribute(self, attribute_node: ast.Attribute) -> ast.AST:
+            return state.inference.compile_time_expression(attribute_node) or self.generic_visit(attribute_node)
+
+        def visit_Subscript(self, subscript_node: ast.Subscript) -> ast.AST:
+            if isinstance(subscript_node.value, ast.Attribute):
+                replacement = state.inference.compile_time_expression(subscript_node)
+                if replacement is not None:
+                    return replacement
+            return self.generic_visit(subscript_node)
+
+    if not any(isinstance(node, ast.Attribute) for node in ast.walk(value)):
+        return value
+    return _Folder().visit(astutils.copy_tree(value))
+
+
+def materialize_operands(value: ast.expr, state: LoweringState) -> ast.expr:
+    """Replaces the names of compile-time sequences in an expression by containers with their elements."""
+
+    class _Materializer(ast.NodeTransformer):
+        def visit_Name(self, name_node: ast.Name) -> ast.Name:
+            if isinstance(name_node.ctx, ast.Load):
+                sequence = state.context.static_value_of(name_node.id)
+                if sequence is not None:
+                    access = materialize(sequence, state, name_hint=f"__const_{name_node.id}")
+                    return ast.copy_location(ast.Name(id=access.container, ctx=ast.Load()), name_node)
+            return name_node
+
+    return ast.fix_missing_locations(_Materializer().visit(astutils.copy_tree(value)))

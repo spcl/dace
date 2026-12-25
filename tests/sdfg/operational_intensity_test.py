@@ -58,7 +58,7 @@ def if_else(x: dace.int64[100], sum: dace.int64[1]):
 
 
 @dace.program
-def unaligned_for_loop(x: dace.float32[100], sum: dace.int64[1]):
+def unaligned_for_loop(x: dace.float32[100], sum: dace.float32[1]):
     for i in range(17, 53):
         sum += x[i]
     # 36 = 144byte array elemets accessed 1 = 4byte scalar accessed 36 ops -> 64byte line size=> 3 lines + 1 line scalar => op in = 9/64

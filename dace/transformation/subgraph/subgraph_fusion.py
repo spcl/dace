@@ -179,6 +179,9 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                 if in_edge.src in map_exits:
                     for iedge in graph.in_edges(in_edge.src):
                         if iedge.dst_conn[2:] == in_edge.src_conn[3:]:
+                            # A write of unknown elements in the subset (e.g., ``A[index[i]]``) does not cover it
+                            if (iedge.data.volume < iedge.data.subset.num_elements()) == True:
+                                return False
                             subset_to_add = dcpy(
                                 iedge.data.subset if iedge.data.data == node.data else iedge.data.other_subset
                             )

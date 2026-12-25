@@ -34,7 +34,9 @@ You can use :func:`~dace.frontend.python.interface.program` either as a decorato
 
 
 The Python frontend will then try to parse the entire function, including internal function calls, so you only need to
-annotate the top-level function. What it can parse is converted to our :ref:`data-centric intermediate representation <sdfg>`,
+annotate the top-level function. The SDFG contains a function call region for each internal call, which simplification
+inlines. Set the :ref:`configuration entry <config>` ``frontend.function_call_regions`` to ``False`` to create nested
+SDFGs instead. What it can parse is converted to our :ref:`data-centric intermediate representation <sdfg>`,
 and what it cannot parse will be encapsulated (best-effort) as callbacks to the Python interpreter. Callbacks are useful
 because they allow programs to use the full power of the Python ecosystem. For example, if you wish to read a file,
 compute something expensive and plot the result during computation, you can!
@@ -56,7 +58,22 @@ compute something expensive and plot the result during computation, you can!
         ...
 
 
-A warning is issued for any such unintended callback, just in case you wanted to compile that function too.
+A warning is issued for any such unintended callback, just in case you wanted to compile that function too. It contains
+the code that runs in Python, the reason, and what you can do to compile it. The following
+:ref:`configuration entries <config>` control callbacks:
+
+* ``frontend.force_callbacks``: A list of functions that run in Python even though DaCe can compile them, for example
+  ``numpy.linalg.inv,numpy.fft.*``. The entry ``undecorated`` selects all functions that DaCe would otherwise parse
+  automatically. This is useful to find out which function causes a problem.
+* ``frontend.typed_callbacks_only``: Raises an error if the return type of a callback is not known.
+* ``frontend.dont_fuse_callbacks``: Keeps every callback separate from the surrounding computations.
+* ``frontend.conservative_callbacks``: Assumes that every callback may read and write all arguments and global arrays,
+  and all arrays that any callback received or returned. By default, a callback only accesses the arrays that it uses.
+  Enable this if your functions keep references to arrays and access them in later calls. Note that the program can
+  reuse the memory of a local array when its variable is assigned again.
+
+A function that does not modify its arguments can be marked with ``@dace.readonly``, which allows more optimizations
+around the callback.
 
 If you are using classes, methods need to use the ``@dace.method`` decorator (due to how Python function binding works).
 Fields and globals work directly in the Python frontend:
@@ -312,8 +329,14 @@ This is useful for two reasons:
     * Telling the DaCe framework to not try to create a data container for an input argument, but to treat it
       as part of the closure of the function
 
-In Just-In-Time (JIT) compilation, compile-time argument annotation does not matter, as all types and values are resolved
-during compilation. However, in AOT mode it is necessary.
+In AOT mode, the annotation is necessary. In Just-In-Time (JIT) compilation, the types of numbers and arrays are taken
+from the arguments. Other Python objects without an annotation can change between calls, so their contents are not part of
+the compiled program: only callbacks to the Python interpreter can use them, and a warning is issued
+when the program is parsed. Annotate the parameter with
+
+    * ``dace.compiletime`` to compile the statements that use the object. The program is compiled again if the value of
+      an attribute that it uses changes.
+    * ``dace.pyobject()`` if callbacks are intended, which hides the warning.
 
 An example use of :class:`~dace.dtypes.compiletime` for the second aforementioned reason is carrying over a state object,
 a pattern that is common in scientific computing applications:
@@ -420,6 +443,41 @@ and a write-conflicted memlet:
 
                 # One output, at index "i,j", write-conflict resolution is summation
                 c >> C(1, lambda a, b: a + b)[i, j]
+
+.. _updates-in-maps:
+
+Updates in Maps
+~~~~~~~~~~~~~~~
+
+The iterations of a map can run at the same time. If several of them update the same element, the update must be atomic.
+The frontend turns the following forms into a write-conflict resolution, where ``T`` is an element or a slice of an
+array, such as ``total[0]`` or ``histogram[bins[i]]``:
+
+- Augmented assignments: ``T += x``, also with ``-``, ``*``, ``/``, ``//``, ``**``, ``<<``, ``>>``, ``|``, ``^``, and
+  ``&``. The operator ``%`` is not included, because its result depends on the order of the iterations.
+- The same updates in other words: ``T = T + x``, ``T = x + T``, or ``T = x + y * z + T - w``. The element can be at any
+  position in a sum, a product, or a chain of ``|``, ``^``, or ``&``.
+- Minimum and maximum: ``T = max(T, x)``, ``T = min(x, T, y)``, ``T = np.maximum(T, x)``, as a branch
+  ``if x > T: T = x``, or as an expression ``T = x if x > T else T``.
+
+The iterations apply the updates in any order, so sums of floating-point numbers can have other rounding errors than in
+Python.
+
+.. code-block:: python
+
+    @dace.program
+    def statistics(values: dace.float64[N], bins: dace.int64[N], sums: dace.float64[K], largest: dace.float64[K]):
+        for i in dace.map[0:N]:
+            sums[bins[i]] += values[i]
+            if values[i] > largest[bins[i]]:
+                largest[bins[i]] = values[i]
+
+All other updates cannot be expressed as a write-conflict resolution, for example ``T = T * x + y``, or a branch that
+also stores the index of the maximum. They cause a warning ("Possible write conflict"), and the result of the program
+depends on which iterations run at the same time. Use a ``for`` loop over a ``range`` instead, or one of the functions
+in the next section. There is no warning if an iteration only reads an element that another one writes, as in
+``a[i] = a[i + 1]``.
+
 
 Atomic Updates
 ~~~~~~~~~~~~~~

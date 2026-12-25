@@ -1,11 +1,13 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
 """Various tests for dead code elimination passes."""
 
+import networkx as nx
 import numpy as np
 import pytest
 
 import dace
 from dace.properties import CodeBlock
+from dace.sdfg import nodes
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.sdfg.validation import InvalidSDFGNodeError
 from dace.transformation.pass_pipeline import Pipeline
@@ -626,6 +628,41 @@ def test_dde_keeps_data_written_through_live_view():
     assert written in state.nodes() and view_out in state.nodes()
 
 
+def test_dde_keeps_initialization_of_accumulation():
+    """A map reads an array for a value that is not used, and adds to the array. The initialization must remain."""
+    sdfg = dace.SDFG("initialization_of_accumulation")
+    sdfg.add_array("values", [10], dace.float64)
+    sdfg.add_array("result", [1], dace.float64)
+    sdfg.add_transient("total", [1], dace.float64)
+    sdfg.add_transient("unused", [1], dace.float64)
+    state = sdfg.add_state()
+    initialize = state.add_tasklet("initialize", {}, {"out"}, "out = 0")
+    initialized, accumulated = state.add_access("total"), state.add_access("total")
+    state.add_edge(initialize, "out", initialized, None, dace.Memlet("total[0]"))
+    entry, exit = state.add_map("accumulate", {"i": "0:10"})
+    read = state.add_tasklet("read", {"inp"}, {"out"}, "out = inp")
+    state.add_memlet_path(initialized, entry, read, dst_conn="inp", memlet=dace.Memlet("total[0]"))
+    state.add_edge(read, "out", state.add_access("unused"), None, dace.Memlet("unused[0]"))
+    add = state.add_tasklet("add", {"inp"}, {"out"}, "out = inp")
+    state.add_memlet_path(state.add_read("values"), entry, add, dst_conn="inp", memlet=dace.Memlet("values[i]"))
+    state.add_memlet_path(
+        add, exit, accumulated, src_conn="out", memlet=dace.Memlet("total[0]", wcr="lambda a, b: a + b")
+    )
+    state.add_nedge(accumulated, state.add_write("result"), dace.Memlet("total[0]"))
+    sdfg.validate()
+
+    for _ in range(2):
+        Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+        sdfg.validate()
+    assert not any(isinstance(node, nodes.Tasklet) and node.label == "read" for node in state.nodes())
+    assert any(isinstance(node, nodes.Tasklet) and node.label == "initialize" for node in state.nodes())
+    assert nx.has_path(state.nx, initialized, accumulated)
+
+    values, result = np.arange(10.0), np.zeros(1)
+    sdfg(values=values, result=result)
+    assert result[0] == np.sum(values)
+
+
 @pytest.mark.parametrize("is_read", (False, True))
 def test_dde_local_in_scope(is_read):
     """An empty memlet to the scope exit does not keep data alive, unless another node reads the data."""
@@ -690,3 +727,4 @@ if __name__ == "__main__":
     test_prune_single_branch_conditional_block()
     test_dde_loop_condition()
     test_dde_keeps_data_written_through_live_view()
+    test_dde_keeps_initialization_of_accumulation()

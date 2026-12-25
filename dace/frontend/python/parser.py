@@ -16,13 +16,16 @@ import sympy
 from dace import data, dtypes, hooks, symbolic
 from dace.config import Config
 from dace.data import Data, create_datadescriptor
-from dace.frontend.python import cached_program, newast, preprocessing
+from dace.frontend.python import astutils, cached_program, newast, parse_session, preprocessing
 from dace.frontend.python import common as pycommon
 from dace.sdfg import SDFG
 from dace.sdfg import utils as sdutils
+from dace.sdfg.copying import StoredSDFG
+from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 
 if TYPE_CHECKING:
     from dace.codegen.compiled_sdfg import CompiledSDFG
+    from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 try:
     import mpi4py
@@ -45,6 +48,26 @@ def _get_argnames(f) -> list[str]:
 def _is_empty(val: Any) -> bool:
     """Helper function to deal with inspect._empty."""
     return val is inspect._empty
+
+
+def _is_compiletime_callable(val: Any) -> bool:
+    """
+    Whether an argument given for a parameter without a type hint is a Python
+    function that has to be resolved when the program is parsed, rather than
+    passed to it as data.
+
+    A plain function has no data descriptor worth the name --
+    :func:`~dace.data.create_datadescriptor` can only give it
+    ``callback(None)``, a callback whose return type is unknown -- and a
+    compiled program cannot consume a Python function as a value anyway.
+    Treating it as compile-time is what lets the frontend expand it: inline a
+    lambda, detect a callback, or lower a ``@dace.program`` callee.
+
+    Restricted to plain functions and bound methods. Callable *objects* are
+    left alone: they can carry a ``__descriptor__`` or ``__sdfg__``, and a
+    program may well mean to take one as data.
+    """
+    return inspect.isfunction(val) or inspect.ismethod(val)
 
 
 def _get_cell_contents_or_none(cell):
@@ -185,13 +208,18 @@ class DaceProgram(pycommon.SDFGConvertible):
         method: bool = False,
         use_explicit_cf: bool = True,
         ignore_type_hints: bool = False,
+        inline: bool = True,
     ):
+
+        signature_source = (
+            f.__func__ if method and inspect.ismethod(f) and getattr(f, "__self__", None) is not None else f
+        )
 
         self.f = f
         self.dec_args = args
         self.dec_kwargs = kwargs
         self.resolve_functions = constant_functions
-        self.argnames = _get_argnames(f)
+        self.argnames = _get_argnames(signature_source)
         if method:
             self.objname = self.argnames[0]
             self.argnames = self.argnames[1:]
@@ -200,6 +228,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         self.autoopt = auto_optimize
         self.device = device
         self._methodobj: Any = None  #: Object whose method this program is
+        self._object_arguments: set[str] = set()  #: Arguments with a warning that only callbacks can use them
         self.validate: bool = True  #: Whether to validate on code generation
         self.recreate_sdfg = recreate_sdfg
         self.regenerate_code = regenerate_code
@@ -208,8 +237,17 @@ class DaceProgram(pycommon.SDFGConvertible):
         self.distributed_compilation = distributed_compilation
         self.ignore_type_hints = ignore_type_hints
 
+        #: Whether a call to this program from another ``@dace.program`` may be
+        #: inlined into the caller. ``inline=False`` keeps the call a real
+        #: NestedSDFG, which is what transformations and analyses that operate
+        #: on nesting (``InlineMultistateSDFG``, ``RefineNestedAccess``, memlet
+        #: propagation through a nested SDFG) need in order to have something to
+        #: work on. It also makes the callee's declared argument shapes binding
+        #: rather than advisory, since the arguments cross a real boundary.
+        self.inline = inline
+
         self.global_vars = _get_locals_and_globals(f)
-        self.signature = inspect.signature(f)
+        self.signature = inspect.signature(signature_source)
         self.default_args = {
             pname: pval.default for pname, pval in self.signature.parameters.items() if not _is_empty(pval.default)
         }
@@ -258,6 +296,13 @@ class DaceProgram(pycommon.SDFGConvertible):
             else:
                 setattr(result, k, copy.deepcopy(v, memo))
         return result
+
+    def _reject_async_program(self) -> None:
+        if inspect.iscoroutinefunction(self.f) or inspect.isasyncgenfunction(self.f):
+            raise SyntaxError(
+                "Async @dace.program functions are unsupported. "
+                "Use a synchronous @dace.program and call async helpers as callbacks."
+            )
 
     def auto_optimize(self, sdfg: SDFG, symbols: dict[str, int] = None) -> SDFG:
         """Invoke automatic optimization heuristics on internal program."""
@@ -318,8 +363,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             )
 
             if self._cache.has(cachekey):
-                entry = self._cache.get(cachekey)
-                return entry.sdfg
+                return self._cache.get(cachekey).sdfg
 
         sdfg = self._parse(args, kwargs, simplify=simplify, save=save, validate=validate)
 
@@ -331,6 +375,27 @@ class DaceProgram(pycommon.SDFGConvertible):
             self._cache.add(cachekey, sdfg, None)
 
         return sdfg
+
+    def to_schedule_tree(self, *args, debug: bool = False, **kwargs) -> "tn.ScheduleTreeRoot":
+        """
+        Creates a schedule tree directly from the DaCe Python frontend.
+
+        :param args: JIT argument examples.
+        :param kwargs: JIT keyword argument examples.
+        :param debug: If True, runs extra verification between frontend passes.
+        :return: A schedule-tree root object.
+        """
+        self._reject_async_program()
+        self.global_vars = _get_locals_and_globals(self.f)
+
+        if self.methodobj is not None:
+            self.global_vars[self.objname] = self.methodobj
+
+        with parse_session.parse_session():
+            parsed_ast, closure, argtypes, removed_args, _, _ = self._preprocess_program(
+                args, kwargs, next_frontend=True
+            )
+            return self._schedule_tree_from_closure(parsed_ast, closure, argtypes, removed_args, debug=debug)
 
     def __sdfg__(self, *args, **kwargs) -> SDFG:
         return self._parse(args, kwargs, simplify=None, save=False, validate=False)
@@ -395,8 +460,13 @@ class DaceProgram(pycommon.SDFGConvertible):
             return {k: eval(v, self.global_vars) if isinstance(v, str) else v for k, v in reevaluate.items()}
 
     def closure_resolver(self, constant_args, given_args, parent_closure=None):
-        _, closure = self._preprocess(constant_args, given_args, parent_closure)
-        return closure
+        def resolve() -> "pycommon.SDFGClosure":
+            return self._preprocess(constant_args, given_args, parent_closure)[1]
+
+        session = parse_session.current_session()
+        if session is None or parent_closure is None:
+            return resolve()
+        return session.resolve_closure(self, constant_args, given_args, parent_closure, resolve)
 
     def _preprocess(self, constant_args, given_args, parent_closure=None):
         # Parse allowed global variables
@@ -438,6 +508,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             resolve_functions=self.resolve_functions,
             parent_closure=parent_closure,
             default_args=given_default_args.keys(),
+            **(preprocessing.next_frontend_options() if Config.get_bool("frontend", "use_nextgen") else {}),
         )
 
     def _set_closure(self, closure, removed_args):
@@ -453,6 +524,10 @@ class DaceProgram(pycommon.SDFGConvertible):
         if self.resolver is not None and self.resolver.function_args:
             closure = self.closure_resolver(constants, specified)
             self._set_closure(closure, self.default_args.keys() - specified)
+
+    def current_global_vars(self) -> dict[str, Any]:
+        """Returns the names that the function can use now, which may be defined after the program itself."""
+        return {**self.global_vars, **_get_locals_and_globals(self.f)}
 
     @staticmethod
     def _as_callback(value):
@@ -473,22 +548,46 @@ class DaceProgram(pycommon.SDFGConvertible):
         return eval(arg, self.global_vars, extra_constants)
 
     def _create_sdfg_args(self, sdfg: SDFG, args: tuple[Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+        annotated_argtypes, _, _, _ = self._get_type_annotations(args, kwargs)
+
         # Start with default arguments, then add other arguments
         result = {**self.default_args}
-        # Reconstruct keyword arguments
-        result.update({aname: arg for aname, arg in zip(self.argnames, args) if aname not in self.constant_args})
+        # Reconstruct keyword arguments. Variable-length arguments (``*args``) are already part of ``kwargs``.
+        for aname, arg in zip(self.argnames, args):
+            parameter = self.signature.parameters.get(aname)
+            if parameter is not None and parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+                break
+            if aname not in self.constant_args:
+                result[aname] = arg
         result.update(kwargs)
 
         # Add closure arguments to the call
         result.update(self.__sdfg_closure__())
 
-        # Update closure with respect to callback mapping
-        result.update({k: result[v] for k, v in sdfg.callback_mapping.items()})
+        # Update closure with respect to callback mapping. A callback whose
+        # original is not in the closure is one the frontend synthesized rather
+        # than detected in the program's globals; it carries its own callable in
+        # ``sdfg.callback_objects``, which the compiled SDFG fills in.
+        result.update({k: result[v] for k, v in sdfg.callback_mapping.items() if v in result})
+
+        def _try_create_datadescriptor(key: str, val: Any) -> data.Data:
+            """
+            Creates a data descriptor from the given argument, or uses the type annotation of the argument if that is
+            not possible, for example if the argument is any Python object.
+            """
+            try:
+                return create_datadescriptor(val)
+            except TypeError:
+                if key in annotated_argtypes:
+                    return annotated_argtypes[key]
+                if Config.get_bool("frontend", "use_nextgen"):
+                    return data.Scalar(dtypes.pyobject())
+                raise
 
         # Update arguments with symbols in data shapes
         result.update(
             infer_symbols_from_datadescriptor(
-                sdfg, {k: create_datadescriptor(v) for k, v in result.items() if k not in self.constant_args}
+                sdfg, {k: _try_create_datadescriptor(k, v) for k, v in result.items() if k not in self.constant_args}
             )
         )
         return result
@@ -609,6 +708,8 @@ class DaceProgram(pycommon.SDFGConvertible):
         :return: The generated SDFG object.
         """
 
+        self._reject_async_program()
+
         # Obtain DaCe program as SDFG
         sdfg, cached = self._generate_pdp(args, kwargs, simplify=simplify)
 
@@ -677,6 +778,34 @@ class DaceProgram(pycommon.SDFGConvertible):
             )
         return non_none_args[0], len(non_none_args) < len(hint_args)
 
+    def _describe_argument(self, name: str, value: Any) -> Data:
+        """
+        Creates a data descriptor for an argument. If its type is unknown to DaCe, the argument becomes a Python object
+        that only callbacks can use, with a warning.
+
+        :param name: The name of the parameter.
+        :param value: The argument, or the type hint of the parameter.
+        :return: The data descriptor.
+        """
+        try:
+            descriptor = create_datadescriptor(value)
+            is_declared = isinstance(value, (Data, dtypes.typeclass))
+            if is_declared or descriptor is None or not isinstance(descriptor.dtype, dtypes.pyobject):
+                return descriptor
+        except TypeError:
+            if not Config.get_bool("frontend", "use_nextgen"):
+                raise
+        if name not in self._object_arguments:
+            self._object_arguments.add(name)
+            type_name = value.__name__ if isinstance(value, type) else type(value).__name__
+            warnings.warn(
+                f'Performance warning: Argument "{name}" of "{self.name}" is a Python object of type "{type_name}", '
+                "which DaCe cannot compile. Every statement that uses it will run in the Python interpreter.\n"
+                "To compile these statements, use the type hint ``dace.compiletime`` if the object does not change, or "
+                "a type that DaCe supports. To hide this warning, use the type hint ``dace.pyobject()``."
+            )
+        return data.Scalar(dtypes.pyobject())
+
     def _get_type_annotations(
         self, given_args: tuple[Any], given_kwargs: dict[str, Any]
     ) -> tuple[ArgTypes, dict[str, Any], dict[str, Any], set[str]]:
@@ -725,14 +854,14 @@ class DaceProgram(pycommon.SDFGConvertible):
                         f'arguments (invalid argument name: "{aname}").'
                     )
 
-                types.update({f"__arg{j}": create_datadescriptor(varg) for j, varg in enumerate(vargs)})
+                types.update({f"__arg{j}": self._describe_argument(aname, varg) for j, varg in enumerate(vargs)})
                 arg_mapping.update({f"__arg{j}": varg for j, varg in enumerate(vargs)})
                 gvar_mapping[aname] = tuple(ast.Name(id=f"__arg{j}") for j in range(len(vargs)))
                 specified_args.update(set(gvar_mapping[aname]))
                 # Shift arg_ind to the end
                 arg_ind = len(given_args)
             elif sig_arg.kind is sig_arg.VAR_KEYWORD:
-                vargs = {k: create_datadescriptor(v) for k, v in given_kwargs.items() if k not in types}
+                vargs = {k: self._describe_argument(k, v) for k, v in given_kwargs.items() if k not in types}
                 # If an annotation is given but the argument list is empty, fail
                 if not _is_empty(ann) and len(vargs) == 0:
                     raise SyntaxError(
@@ -839,12 +968,15 @@ class DaceProgram(pycommon.SDFGConvertible):
                     elif curarg is None:
                         curarg = given_kwargs[aname]
 
+                if _is_compiletime_callable(curarg):
+                    is_constant = True
+
                 if is_constant:
                     gvar_mapping[aname] = curarg
                     continue  # Skip argument
 
                 # Set type
-                types[aname] = create_datadescriptor(curarg)
+                types[aname] = self._describe_argument(aname, curarg)
                 if is_optional is True and isinstance(types[aname], data.Array):
                     types[aname].optional = True
 
@@ -961,22 +1093,28 @@ class DaceProgram(pycommon.SDFGConvertible):
         _, key = self._load_sdfg(None, *args, **kwargs)
         return key
 
-    def _generate_pdp(
-        self, args: tuple[Any], kwargs: dict[str, Any], simplify: bool | None = None
-    ) -> tuple[SDFG, bool]:
-        """Generates the parsed AST representation of a DaCe program.
+    def _preprocess_program(
+        self,
+        args: tuple[Any],
+        kwargs: dict[str, Any],
+        next_frontend: bool,
+    ) -> tuple[preprocessing.PreprocessedAST, "pycommon.SDFGClosure", ArgTypes, set[str], dict[str, Any], set[str]]:
+        """
+        Runs the shared Python preprocessing stage on this program.
+
+        Both frontends consume the same preprocessed AST and closure, so this
+        step runs exactly once per parse, before a backend is chosen.
 
         :param args: The given arguments to the program.
         :param kwargs: The given keyword arguments to the program.
-        :param simplify: Whether to apply simplification pass when parsing
-                       nested dace programs.
-        :return: A 2-tuple of (parsed SDFG object, was the SDFG retrieved
-                 from cache).
+        :param next_frontend: Whether to preprocess the program for the next-generation frontend.
+        :return: A 6-tuple of (preprocessed AST, closure, argument types, names
+                 of the arguments removed from the signature, extra global
+                 variables, names of the specified arguments).
         """
-        dace_func = self.f
-
         # If exist, obtain type annotations (for compilation)
         argtypes, _, gvars, specified = self._get_type_annotations(args, kwargs)
+        constants = dict(gvars)
 
         # Move "self" from an argument into the closure
         if self.methodobj is not None:
@@ -1024,17 +1162,134 @@ class DaceProgram(pycommon.SDFGConvertible):
         for argtype in argtypes.values():
             global_vars.update({v.name: v for v in argtype.free_symbols})
 
-        # Parse AST to create the SDFG
+        # Preprocess the Python AST (shared by both frontends)
         parsed_ast, closure = preprocessing.preprocess_dace_program(
-            dace_func,
+            self.f,
             argtypes,
             global_vars,
             modules,
             resolve_functions=self.resolve_functions,
             default_args=unspecified_default_args.keys(),
+            **(preprocessing.next_frontend_options() if next_frontend else {}),
         )
 
+        session = parse_session.current_session()
+        if session is not None:
+            session.share_callbacks(self, constants, specified, closure)
+
+        # The closures of nested programs are shared by all their callers, which can modify the descriptors
+        for name, (qualname, descriptor, evaluate, nested) in closure.closure_arrays.items():
+            if nested and next_frontend:
+                closure.closure_arrays[name] = (qualname, copy.deepcopy(descriptor), evaluate, nested)
+
         self._set_closure(closure, removed_args)
+
+        return parsed_ast, closure, argtypes, removed_args, gvars, specified
+
+    def _schedule_tree_from_closure(
+        self,
+        parsed_ast: preprocessing.PreprocessedAST,
+        closure: "pycommon.SDFGClosure",
+        argtypes: ArgTypes,
+        removed_args: set[str],
+        debug: bool = False,
+    ) -> "tn.ScheduleTreeRoot":
+        """
+        Lowers an already-preprocessed program to a verified schedule tree.
+
+        :param parsed_ast: The preprocessed program AST.
+        :param closure: The resolved program closure.
+        :param argtypes: Mapping from argument names to data descriptors.
+        :param removed_args: Names of arguments that were folded into globals.
+        :param debug: If True, runs extra verification between frontend passes.
+        :return: A verified schedule-tree root.
+        """
+        # Deferred import: the nextgen package pulls in the lowering rule
+        # modules, which import this module back.
+        from dace.frontend.python import nextgen
+
+        constants: dict[str, tuple[Data, Any]] = {}
+        for name, value in closure.closure_constants.items():
+            if name in removed_args:
+                continue
+            descriptor = pycommon.closure_constant_descriptor(value)
+            if descriptor is not None:
+                constants[name] = (descriptor, value)
+
+        identities = pycommon.closure_array_identities(closure)
+        closure_arrays = {
+            name: (qualname, desc, identities.get(name))
+            for name, (qualname, desc, _, _) in closure.closure_arrays.items()
+            if name not in removed_args
+        }
+
+        callback_mapping = {name: original for name, (original, _, _) in closure.callbacks.items()}
+        callbacks = {name: function for name, (_, function, _) in closure.callbacks.items()}
+
+        return nextgen.build_schedule_tree(
+            self.name,
+            parsed_ast,
+            argtypes,
+            constants=constants,
+            callback_mapping=callback_mapping,
+            callbacks=callbacks,
+            arg_names=[name for name in self.argnames if name in argtypes],
+            closure_arrays=closure_arrays,
+            closure=closure,
+            debug=debug,
+        )
+
+    def _generate_pdp(
+        self, args: tuple[Any], kwargs: dict[str, Any], simplify: bool | None = None
+    ) -> tuple[SDFG, bool]:
+        """
+        Generates the SDFG of a DaCe program, or copies it if the program that is being parsed already called this
+        program with the same argument types and closure. See :meth:`_generate_new_pdp`.
+        """
+        if not Config.get_bool("frontend", "use_nextgen"):
+            return self._generate_new_pdp(args, kwargs, simplify)
+        session = parse_session.current_session()
+        if session is None:
+            with parse_session.parse_session():
+                return self._generate_new_pdp(args, kwargs, simplify)
+
+        sdfgs = session.programs.setdefault(self, {})
+        if sdfgs:  # The closure is only known after parsing the program once
+            existing = sdfgs.get(self._parsed_key(args, kwargs))
+            if existing is not None:
+                return existing.load(), False
+        if session.received:
+            received = session.received.pop((id(self), parse_session.arguments_key(args, kwargs)), None)
+            if received is not None:
+                self._preprocess_program(args, kwargs, next_frontend=True)  # Sets the closure of this program
+                sdfgs[self._parsed_key(args, kwargs)] = received
+                return received.load(), False
+        with parse_session.record_parsed_program(self, args, kwargs) as recorded:
+            sdfg, cached = self._generate_new_pdp(args, kwargs, simplify)
+            if not cached:
+                stored = StoredSDFG(sdfg)  # The caller can modify the result
+                sdfgs[self._parsed_key(args, kwargs)] = stored
+                recorded.append(stored)
+        return sdfg, cached
+
+    def _parsed_key(self, args: tuple[Any], kwargs: dict[str, Any]) -> cached_program.ProgramCacheKey:
+        """The key of a parsed program, which contains the current types and values of its closure."""
+        argtypes, _, constants, specified = self._get_type_annotations(args, kwargs)
+        return self._cache.make_key(argtypes, specified, self.closure_array_keys, self.closure_constant_keys, constants)
+
+    def _generate_new_pdp(self, args: tuple[Any], kwargs: dict[str, Any], simplify: bool | None) -> tuple[SDFG, bool]:
+        """Generates the parsed AST representation of a DaCe program.
+
+        :param args: The given arguments to the program.
+        :param kwargs: The given keyword arguments to the program.
+        :param simplify: Whether to apply simplification pass when parsing
+                       nested dace programs.
+        :return: A 2-tuple of (parsed SDFG object, was the SDFG retrieved
+                 from cache).
+        """
+        parsed_ast, closure, argtypes, removed_args, gvars, specified = self._preprocess_program(
+            args, kwargs, next_frontend=Config.get_bool("frontend", "use_nextgen")
+        )
 
         # If recreate flag is False, check and load from cache
         if not self.recreate_sdfg:
@@ -1051,34 +1306,41 @@ class DaceProgram(pycommon.SDFGConvertible):
         # If parsed SDFG is already cached, use it
         cachekey = self._cache.make_key(argtypes, specified, self.closure_array_keys, self.closure_constant_keys, gvars)
         if self._cache.has(cachekey):
-            sdfg = self._cache.get(cachekey).sdfg
-
             # We might be in a parsing context (parsing a nested SDFG), do not reuse existing reference
-            sdfg = copy.deepcopy(sdfg)
+            return copy.deepcopy(self._cache.get(cachekey).sdfg), True
 
-            cached = True
-        else:
-            cached = False
-
-            try:
+        # Parsing modifies the program, so its source code is only available before
+        verbose = Config.get_bool("frontend", "verbose_errors")
+        source = astutils.unparse(parsed_ast.preprocessed_ast) if verbose else None
+        try:
+            if Config.get_bool("frontend", "use_nextgen"):
+                # The next-generation frontend lowers to a schedule tree, which is
+                # then converted back to an SDFG. Simplification and validation are
+                # left to the caller (``_parse``), which applies them either way.
+                stree = self._schedule_tree_from_closure(parsed_ast, closure, argtypes, removed_args)
+                sdfg = stree.as_sdfg(validate=False, simplify=False)
+                # The tree contains all global symbols that the function could use, and the parameters of its maps
+                used = RemoveUnusedSymbols().used_symbols(sdfg)
+                used.update(*(edge.data.assignments for edge in sdfg.all_interstate_edges()))
+                for symbol in sdfg.symbols.keys() - used:
+                    sdfg.remove_symbol(symbol)
+            else:
                 sdfg = newast.parse_dace_program(
                     self.name, parsed_ast, argtypes, self.dec_kwargs, closure, simplify=simplify
                 )
-            except Exception:
-                if Config.get_bool("frontend", "verbose_errors"):
-                    from dace.frontend.python import astutils
+        except Exception:
+            if verbose:
+                print("VERBOSE: Failed to parse the following program:")
+                print(source)
+            raise
 
-                    print("VERBOSE: Failed to parse the following program:")
-                    print(astutils.unparse(parsed_ast.preprocessed_ast))
-                raise
+        # Set SDFG argument names, filtering out constants
+        sdfg.arg_names = [a for a in self.argnames if a in argtypes]
 
-            # Set SDFG argument names, filtering out constants
-            sdfg.arg_names = [a for a in self.argnames if a in argtypes]
+        # TODO: Add to parsed SDFG cache
 
-            # TODO: Add to parsed SDFG cache
+        # Set regenerate and recompile flags
+        sdfg.regenerate_code = self.regenerate_code
+        sdfg._recompile = self.recompile
 
-            # Set regenerate and recompile flags
-            sdfg.regenerate_code = self.regenerate_code
-            sdfg._recompile = self.recompile
-
-        return sdfg, cached
+        return sdfg, False

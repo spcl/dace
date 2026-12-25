@@ -824,6 +824,33 @@ required:
                     Raise all errors out of nested function parsing contexts
                     instead of trying to create a callback implicitly.
 
+            raise_statements:
+                type: str
+                title: Schedule-tree raise handling
+                default: support
+                description: >
+                    Controls how the new Python frontend handles ``raise``
+                    statements, and ``assert`` statements that cannot be
+                    checked during compilation. ``support`` raises the
+                    exception in a Python callback and leaves the program.
+                    ``ignore_all`` skips these statements.
+
+            runtime_negative_indices:
+                type: bool
+                title: Runtime negative-index wrapping
+                default: true
+                description: >
+                    If enabled, indices and slice bounds that may be negative at run
+                    time count from the end of the dimension, as in Python. This
+                    includes indices that are given as arguments or read from
+                    arrays. Indices that are never negative according to the
+                    ranges of the surrounding loops and maps, the conditions of
+                    branches and assertions, and the sizes of the arrays are not
+                    changed. The others are checked by a conditional expression,
+                    and a performance warning reports their number. If disabled,
+                    only indices that are always negative count from the end.
+                    Only applies to the new Python frontend.
+
             verbose_errors:
                 type: bool
                 title: Show preprocessed AST on parsing errors
@@ -841,6 +868,43 @@ required:
                     folding) on the input code. Set to zero to disable preprocessing
                     optimizations, set to -1 to run until the code has not changed.
 
+            use_nextgen:
+                type: bool
+                title: Use the next-generation Python frontend
+                default: true
+                description: >
+                    If True, ``@dace.program`` functions are lowered by the
+                    next-generation frontend, which builds a verified schedule
+                    tree and converts it into an SDFG. If False, the classic
+                    AST-to-SDFG frontend is used instead.
+
+            parse_jobs:
+                type: int
+                title: Number of parallel parsing jobs
+                default: 1
+                description: >
+                    The largest number of nested programs that are parsed at the
+                    same time, like ``make -j``. 1 parses everything in the
+                    current process, and 0 uses all available cores. Programs
+                    are parsed in copies of the current process, or in threads
+                    if Python has no global interpreter lock. Has no effect if
+                    copies are not supported (Windows and macOS) or if the
+                    program already uses other Python threads. Only used by the
+                    next-generation frontend.
+
+            boolean_index_strategy:
+                type: str
+                title: Size of the containers of boolean selections
+                default: view
+                description: >
+                    The number of elements in ``B = A[mask]`` is only known at
+                    run time. With ``view``, the program reads ``mask`` once and
+                    copies the elements to a container of the size of ``A``;
+                    ``B`` is a view of its first elements. With ``exact``, the
+                    program first counts the elements and then copies them to a
+                    container of this size, which uses less memory but reads
+                    ``mask`` twice.
+
             dont_fuse_callbacks:
                 type: bool
                 title: Do not fuse callbacks
@@ -848,6 +912,40 @@ required:
                 description: >
                     Stricter mode of operation where callbacks into Python don't participate
                     in state fusion transformations.
+
+            force_callbacks:
+                type: str
+                title: Functions that always run in Python
+                default: ""
+                description: >
+                    Comma-separated list of functions that the new Python frontend runs in the Python interpreter, even
+                    if they could be compiled. Useful to find out which function causes a problem. Each entry is
+                    a name, either qualified (``numpy.linalg.inv``, ``module.function``, ``numpy.ndarray.sum`` for
+                    methods of arrays) or as the program calls it, and may contain wildcards (``numpy.fft.*``). The entry
+                    ``undecorated`` selects every function that is neither a DaCe program nor has a replacement, i.e.,
+                    the functions that are parsed automatically.
+
+            function_call_regions:
+                type: bool
+                title: Represent nested calls as control flow regions
+                default: true
+                description: >
+                    Determines how the new Python frontend represents calls to other DaCe programs. If True, the body of
+                    the called program becomes a function call region in the SDFG of the caller, and uses the containers
+                    of the caller directly. If False, each call becomes a nested SDFG with its own containers.
+                    Simplification inlines both forms. Programs that were created with ``inline=False`` always become
+                    nested SDFGs.
+
+            conservative_callbacks:
+                type: bool
+                title: Callbacks may access all visible arrays
+                default: false
+                description: >
+                    If enabled, the new Python frontend assumes that every callback into Python may read and write all
+                    arguments and global arrays of the program, and all arrays that are passed to or returned by any
+                    callback, instead of only the arrays that the callback uses. Enable this if a function keeps
+                    a reference to an array and accesses it in a later call. This prevents optimizations around
+                    callbacks. Functions that are marked with ``dace.readonly`` are assumed to only read the arrays.
 
             typed_callbacks_only:
                 type: bool

@@ -71,6 +71,9 @@ class AttributedCallDetector(ast.NodeVisitor):
         if isinstance(node.func, ast.Attribute):
             # Special case: calling attributed functions on constants (e.g., dace.int64(2))
             if len(node.args) == 1 and astutils.is_constant(node.args[0]) and astutils.rname(node.func.value) == "dace":
+                dtype = getattr(dtypes, node.func.attr, None)
+                # C++ cannot mix complex types, so that the type is not lost as in other constants
+                self.detected |= isinstance(dtype, dtypes.typeclass) and dtype.is_complex()
                 return self.generic_visit(node)
             # Special case: widening a signed integer name (e.g., dace.int64(i) for an int32 symbol i). Only one
             # widening cast is allowed, so that the remaining operands already carry the wider type.
@@ -274,9 +277,16 @@ def find_promotable_scalars(sdfg: sd.SDFG, transients_only: bool = True, integer
                             continue
                         newcode = translate_cpp_tasklet_to_python(cstr)
                         try:
-                            ast.parse(str(newcode))
+                            tree = ast.parse(str(newcode))
                         except SyntaxError:
                             # if we cannot parse the expression to pythonize it, we cannot promote the candidate
+                            candidates.remove(candidate)
+                            continue
+                        # Names that only exist in C++ (macros, global variables) are not symbols
+                        functions = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+                        names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and id(n) not in functions}
+                        known = edge.src.in_connectors.keys() | sdfg.symbols.keys() | sdfg.constants_prop.keys()
+                        if names - known - {"true", "false"}:
                             candidates.remove(candidate)
                             continue
                     else:  # Other languages are currently unsupported
@@ -487,6 +497,7 @@ def _handle_connectors(
         orig_edge = orig_edges[orig]
         memlet = mm.Memlet(data=orig_edge.data.data, subset=subset, wcr=orig_edge.data.wcr)
         memlet.dynamic = orig_edge.data.dynamic
+        memlet.wcr_nonatomic = orig_edge.data.wcr_nonatomic
         if in_edges:
             state.add_edge(orig_edge.src, orig_edge.src_conn, orig_edge.dst, cname, memlet)
         else:
@@ -687,7 +698,7 @@ def remove_scalar_reads(sdfg: sd.SDFG, array_names: dict[str, str]):
                             dst.sdfg.replace_dict({e.dst_conn: tmp_symname}, replace_keys=False)
                         dst.remove_in_connector(e.dst_conn)
                         dst.sdfg.symbols[tmp_symname] = sdfg.arrays[node.data].dtype
-                        dst.symbol_mapping[tmp_symname] = symname
+                        dst.symbol_mapping[tmp_symname] = symbolic.pystr_to_symbolic(symname)
                     elif isinstance(dst, nodes.EntryNode) and e.dst_conn and not e.dst_conn.startswith("IN_"):
                         # Dynamic scope input, replace in node
                         replace_properties_dict(dst, {e.dst_conn: symname})

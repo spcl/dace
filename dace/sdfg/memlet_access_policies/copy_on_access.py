@@ -2,7 +2,7 @@
 """The default memlet access policy."""
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import dace.serialize
 from dace.sdfg.memlet_access_policy import MemletAccessPolicy
@@ -17,3 +17,6 @@ class CopyOnAccess(MemletAccessPolicy):
     access-node-to-access-node copies). Lowering is a no-op."""
 
     is_default: ClassVar[bool] = True
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "CopyOnAccess":
+        return self  # There is nothing to change

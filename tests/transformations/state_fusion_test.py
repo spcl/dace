@@ -1,9 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import networkx as nx
 import numpy as np
+import pytest
 
 import dace
-from dace.transformation.interstate import StateFusion
+from dace.transformation.interstate import StateFusion, StateFusionExtended
 
 
 # Inter-state condition tests
@@ -389,7 +390,7 @@ def test_inout_second_state_2():
 
     @dace.program
     def func(A: dace.float64[128, 128], B: dace.float64[128, 128]):
-        B << A
+        B[:] = A
         for i, j in dace.map[0:128, 0:128]:
             with dace.tasklet:
                 ai << A[i, j]
@@ -675,6 +676,73 @@ def test_a_read_through_an_output_node_orders_a_later_overwrite():
     assert B[0] == 7 and list(A) == [1, 5]
 
 
+def _two_writes_to_one_node(unordered_element: int = 2) -> dace.SDFG:
+    """The first state reads ``A`` twice, and the second state writes two elements of ``A`` in one access node."""
+    sdfg = dace.SDFG("two_writes_to_one_node")
+    sdfg.add_array("A", [20], dace.float64)
+    for name in ("s", "t"):
+        sdfg.add_array(name, [1], dace.float64)
+
+    first = sdfg.add_state()
+    source = first.add_read("A")
+    for name, element in (("s", 0), ("t", 2)):
+        tasklet = first.add_tasklet(f"read_{name}", {"a"}, {"b"}, "b = a + 1")
+        first.add_edge(source, None, tasklet, "a", dace.Memlet(f"A[{element}]"))
+        first.add_edge(tasklet, "b", first.add_write(name), None, dace.Memlet(f"{name}[0]"))
+
+    second = sdfg.add_state_after(first)
+    s, t, target = second.add_read("s"), second.add_read("t"), second.add_write("A")
+    both = second.add_tasklet("both", {"a", "b"}, {"c"}, "c = a + b")
+    second.add_edge(s, None, both, "a", dace.Memlet("s[0]"))
+    second.add_edge(t, None, both, "b", dace.Memlet("t[0]"))
+    second.add_edge(both, "c", target, None, dace.Memlet("A[1]"))
+    # This write does not depend on "t", whose computation reads the same element
+    one = second.add_tasklet("one", {"a"}, {"b"}, "b = a * 2")
+    second.add_edge(s, None, one, "a", dace.Memlet("s[0]"))
+    second.add_edge(one, "b", target, None, dace.Memlet(f"A[{unordered_element}]"))
+    return sdfg
+
+
+@pytest.mark.parametrize("fusion", (StateFusion, StateFusionExtended))
+def test_each_write_to_a_node_is_ordered(fusion):
+    """A path to an access node through one of its writes does not order the other writes."""
+    sdfg = _two_writes_to_one_node()
+    sdfg.apply_transformations_repeated(fusion)
+    for state in sdfg.states():
+        labels = {node.label: node for node in state.nodes()}
+        if "read_t" in labels and "one" in labels:
+            assert nx.has_path(state.nx, labels["read_t"], labels["one"])
+
+
+@pytest.mark.parametrize("fusion", (StateFusion, StateFusionExtended))
+def test_unordered_write_to_another_element_is_fused(fusion):
+    """A write that is not ordered only matters if it overlaps, also if other writes to the node do."""
+    sdfg = _two_writes_to_one_node(unordered_element=5)
+    assert sdfg.apply_transformations_repeated(fusion) == 1
+    assert sdfg.number_of_nodes() == 1
+
+
+def test_fuse_empty_start_block_with_unreachable_block():
+    """The start block is known although another block has no predecessor either."""
+    for empty in ("first", "second"):
+        sdfg = dace.SDFG(f"fuse_empty_{empty}")
+        sdfg.add_array("A", [1], dace.float64)
+        first = sdfg.add_state("first", is_start_block=True)
+        second = sdfg.add_state_after(first, "second")
+        unreachable = sdfg.add_state("unreachable")
+        sdfg.add_edge(unreachable, sdfg.add_state_after(second, "last"), dace.InterstateEdge())
+        written = second if empty == "first" else first
+        written.add_edge(
+            written.add_tasklet("write", {}, {"out"}, "out = 1"),
+            "out",
+            written.add_write("A"),
+            None,
+            dace.Memlet("A[0]"),
+        )
+        StateFusion.apply_to(sdfg, first_state=first, second_state=second)
+        assert sdfg.start_block is written
+
+
 if __name__ == "__main__":
     test_fuse_assignments()
     test_fuse_assignments_2()
@@ -702,3 +770,7 @@ if __name__ == "__main__":
     test_side_effects_are_not_fused()
     test_atomics_and_pushes_declare_side_effects()
     test_a_read_through_an_output_node_orders_a_later_overwrite()
+    test_each_write_to_a_node_is_ordered(StateFusion)
+    test_each_write_to_a_node_is_ordered(StateFusionExtended)
+    test_unordered_write_to_another_element_is_fused(StateFusion)
+    test_unordered_write_to_another_element_is_fused(StateFusionExtended)

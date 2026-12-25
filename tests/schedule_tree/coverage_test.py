@@ -28,7 +28,13 @@ from dace.sdfg.state import (
 )
 
 #: Node types that are only used as base classes and never appear in a schedule tree
-ABSTRACT_NODE_TYPES = {tn.ScheduleTreeNode, tn.ScheduleTreeScope, tn.ControlFlowScope, tn.DataflowScope}
+ABSTRACT_NODE_TYPES = {
+    tn.ScheduleTreeNode,
+    tn.ContainerAccessNode,
+    tn.ScheduleTreeScope,
+    tn.ControlFlowScope,
+    tn.DataflowScope,
+}
 
 
 def _write_tasklet(state: dace.SDFGState, value: str, memlet: str) -> None:
@@ -277,6 +283,52 @@ def _state_boundary() -> tn.ScheduleTreeRoot:
     )
 
 
+def _program(name: str, arrays: list[str], children: list[tn.ScheduleTreeNode], **kwargs) -> tn.ScheduleTreeRoot:
+    """
+    Creates a schedule tree with the given children and one-dimensional containers.
+    """
+    containers = {array: data.Array(dace.float64, [10]) for array in arrays}
+    return tn.ScheduleTreeRoot(name=name, containers=containers, children=children, **kwargs)
+
+
+def _function_call() -> tn.ScheduleTreeRoot:
+    write = tn.TaskletNode(nodes.Tasklet("write", {}, {"out"}, "out = 1"), {}, {"out": dace.Memlet("A[0]")})
+    call = tn.FrontendFunctionCall("callee", {"argument": "A"})
+    return _program("function_call", ["A"], [tn.FunctionCallScope(children=[write], call=call)])
+
+
+def _return() -> tn.ScheduleTreeRoot:
+    write = tn.TaskletNode(nodes.Tasklet("write", {}, {"out"}, "out = 1"), {}, {"out": dace.Memlet("A[0]")})
+    condition = tn.IfScope(children=[tn.ReturnNode()], condition=CodeBlock("N > 0"))
+    return _program("early_return", ["A"], [condition, write], symbols={"N": dace.symbol("N")})
+
+
+def _python_callback() -> tn.ScheduleTreeRoot:
+    callback = tn.PythonCallbackNode(
+        code=CodeBlock("B[:] = A"),
+        reason="test",
+        names={"A": "A", "B": "B"},
+        inputs=["A", "B"],
+        outlined_function_name="call_back",
+    )
+    return _program("python_callback", ["A", "B"], [callback])
+
+
+def _replacement_call() -> tn.ScheduleTreeRoot:
+    call = tn.ReplacementCallNode(
+        qualname="numpy.flip", target="B", arguments=["A"], keyword_arguments={}, data_arguments={"A"}
+    )
+    return _program("replacement_call", ["A", "B"], [call])
+
+
+def _sdfg_call() -> tn.ScheduleTreeRoot:
+    callee = dace.SDFG("callee")
+    callee.add_array("argument", [dace.symbol("size")], dace.float64)
+    _write_tasklet(callee.add_state(), "1", "argument[size - 1]")
+    call = tn.SDFGCallNode(sdfg=callee, call=tn.FrontendFunctionCall("callee", {"argument": "A"}))
+    return _program("sdfg_call", ["A"], [call])
+
+
 def _alloc() -> tn.ScheduleTreeRoot:
     stree = _map_sdfg().as_schedule_tree()
     stree.containers["local"] = dace.data.Array(dace.float64, [2], transient=True)
@@ -313,6 +365,11 @@ FACTORIES: dict[type[tn.ScheduleTreeNode], Callable[[], tn.ScheduleTreeRoot]] = 
     tn.RefSetNode: _reference_set,
     tn.StateBoundaryNode: _state_boundary,
     tn.NamedRegionScope: _named_region,
+    tn.FunctionCallScope: _function_call,
+    tn.ReturnNode: _return,
+    tn.PythonCallbackNode: _python_callback,
+    tn.ReplacementCallNode: _replacement_call,
+    tn.SDFGCallNode: _sdfg_call,
 }
 
 

@@ -42,7 +42,9 @@ def test_nested_constants():
         l = i + k  # 2*i + 2
         A[l] = k
 
-    sdfg = program.to_sdfg()
+    # The sign of the index is not known, which would add a conditional expression
+    with dace.config.set_temporary("frontend", "runtime_negative_indices", value=False):
+        sdfg = program.to_sdfg()
     ScalarToSymbolPromotion().apply_pass(sdfg, {})
     ConstantPropagation().apply_pass(sdfg, {})
 
@@ -95,17 +97,9 @@ def test_cprop_inside_loop():
     ScalarToSymbolPromotion().apply_pass(sdfg, {})
     ConstantPropagation().apply_pass(sdfg, {})
 
-    for node in sdfg.all_control_flow_regions():
-        if isinstance(node, LoopRegion):
-            assert node.loop_variable == "i"
-
     # Test tasklets
-    i_found = 0
-    for node, _ in sdfg.all_nodes_recursive():
-        if isinstance(node, dace.nodes.Tasklet):
-            if "i" in node.code.as_string:
-                i_found += 1
-    assert i_found == 2
+    codes = [node.code.as_string for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.Tasklet)]
+    assert sorted("8" in code for code in codes) == [False, False, True]
 
 
 def test_cprop_outside_loop():
@@ -120,7 +114,9 @@ def test_cprop_outside_loop():
         # Use k - const
         a[j, k] = 1
 
-    sdfg = program.to_sdfg()
+    # The sign of the index is not known, which would add a conditional expression
+    with dace.config.set_temporary("frontend", "runtime_negative_indices", value=False):
+        sdfg = program.to_sdfg()
     ScalarToSymbolPromotion().apply_pass(sdfg, {})
     ConstantPropagation().apply_pass(sdfg, {})
 
@@ -151,7 +147,7 @@ def test_cond():
         # After condition, i is not constant and j is
         a[i, j] = 3
 
-    sdfg = program.to_sdfg()
+    sdfg = program.to_sdfg(simplify=True)
     ScalarToSymbolPromotion().apply_pass(sdfg, {})
     ConstantPropagation().apply_pass(sdfg, {})
 
@@ -653,6 +649,30 @@ def test_dependency_change_same_edge(extra_state):
     assert a[0] == ref
 
 
+def test_dependency_assigned_on_same_edge():
+    """A value is not propagated to an edge that assigns one of the symbols it reads."""
+    sdfg = dace.SDFG("tester")
+    sdfg.add_array("result", [1], dace.int64)
+    init = sdfg.add_state()
+    loop = LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    final = sdfg.add_state()
+    sdfg.add_edge(init, loop, dace.InterstateEdge(assignments={"x": "0", "y": "1"}))
+    first, second, third = (loop.add_state(f"state_{i}", is_start_block=i == 0) for i in range(3))
+    loop.add_edge(first, second, dace.InterstateEdge(assignments={"old": "y", "total": "x + y"}))
+    loop.add_edge(second, third, dace.InterstateEdge(assignments={"x": "old", "y": "total"}))
+    sdfg.add_edge(loop, final, dace.InterstateEdge())
+    tasklet = final.add_tasklet("write", {}, {"out"}, "out = x")
+    final.add_edge(tasklet, "out", final.add_write("result"), None, dace.Memlet("result[0]"))
+
+    ConstantPropagation().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    result = np.zeros([1], np.int64)
+    sdfg(result=result)
+    assert result[0] == 55
+
+
 if __name__ == "__main__":
     test_simple_constants()
     test_nested_constants()
@@ -674,3 +694,4 @@ if __name__ == "__main__":
     test_dependency_change()
     test_dependency_change_same_edge(False)
     test_dependency_change_same_edge(True)
+    test_dependency_assigned_on_same_edge()

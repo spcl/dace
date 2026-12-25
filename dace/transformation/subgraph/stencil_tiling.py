@@ -97,6 +97,8 @@ class StencilTiling(transformation.SubgraphTransformation):
 
         # look at inner memlets at map exit
         for e in graph.in_edges(map_exit):
+            if e.data.is_empty():
+                continue
             if outer_range:
                 # get subset
                 min_element = [m.subs(map_min) for m in e.data.subset.min_element()]
@@ -355,6 +357,8 @@ class StencilTiling(transformation.SubgraphTransformation):
 
             # first find out variable mapping
             for e in itertools.chain(graph.out_edges(map_entry), graph.in_edges(graph.exit_node(map_entry))):
+                if e.data.is_empty():
+                    continue
                 mapping = []
                 for dim in e.data.subset.ndrange():
                     syms = set()

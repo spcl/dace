@@ -21,6 +21,7 @@ from tests.corpus.cloudsc.generate_data_for_cloudsc import (
     IEEE_CPU_ARGS,
     build_cloudsc_sdfg,
     generate_cloudsc_inputs,
+    run_cloudsc_in_python,
 )
 
 #: Wall-clock budget for one ``simplify()`` of CloudSC.
@@ -119,8 +120,11 @@ def test_simplify_preserves_cloudsc_numerics_in_parallel():
         and name not in CLOUDSC_INT_RANGES
     ]
     assert outputs, "no output arrays to compare"
+    python_run = run_cloudsc_in_python(inputs)
     for name in outputs:
         assert np.all(np.isfinite(ref_run[name])), f"{name} is not finite"
+        expected, result = python_run[name].ravel(order="K"), ref_run[name].ravel(order="K")
+        assert np.allclose(result, expected, rtol=1e-10, atol=0), f"{name} differs from Python"
         if name not in UNWRITTEN_OUTPUTS:
             assert np.any(ref_run[name] != 0.0), f"{name} is still at its zero initialisation"
 

@@ -4,6 +4,7 @@ Contains definitions of new data containers (arrays, locals, streams) as per DaC
 array creation functions for NumPy that reuse the same functionality.
 """
 
+from collections.abc import Mapping
 from copy import deepcopy as dcpy
 from numbers import Integral
 from typing import Any
@@ -14,7 +15,231 @@ import sympy
 from dace import SDFG, Memlet, SDFGState, data, dtypes, symbolic
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.common import DaceSyntaxError, StringLiteral
-from dace.frontend.python.replacements.utils import ProgramVisitor, Shape, Size
+from dace.frontend.python.replacements.utils import ProgramVisitor, Shape, Size, sym_type
+
+
+def infer_array_creation_descriptor(
+    obj: Any,
+    *,
+    dtype: dtypes.typeclass = None,
+    copy: bool = True,
+    order: StringLiteral = StringLiteral("K"),
+    subok: bool = False,
+    ndmin: int = 0,
+    like: Any = None,
+) -> data.Data | None:
+    if like is not None:
+        return None
+
+    if dtype is not None and not isinstance(dtype, dtypes.typeclass):
+        try:
+            dtype = dtypes.typeclass(dtype)
+        except TypeError:
+            return None
+
+    if isinstance(obj, data.Data):
+        descriptor = dcpy(obj)
+        if dtype is not None:
+            descriptor.dtype = dtype
+
+        shape = list(getattr(descriptor, "shape", ()))
+        if isinstance(descriptor, data.Scalar):
+            if ndmin <= 0:
+                descriptor.transient = True
+                return descriptor
+            return data.Array(descriptor.dtype, [1] * ndmin, transient=True)
+
+        if len(shape) < ndmin and hasattr(descriptor, "set_shape"):
+            descriptor.set_shape([1] * (ndmin - len(shape)) + shape)
+        descriptor.transient = True
+        return descriptor
+
+    try:
+        if dtype is None:
+            arr = np.array(obj, copy=copy, order=str(order), subok=subok, ndmin=ndmin)
+        else:
+            arr = np.array(obj, dtype.as_numpy_dtype(), copy=copy, order=str(order), subok=subok, ndmin=ndmin)
+    except Exception:
+        return None
+
+    try:
+        descriptor = data.create_datadescriptor(arr)
+    except TypeError:
+        scalar_dtype = dtypes.typeclass(np.asarray(arr).dtype.type)
+        if getattr(arr, "shape", tuple()) == tuple():
+            descriptor = data.Scalar(scalar_dtype, transient=True)
+        else:
+            return None
+    descriptor.transient = True
+    return descriptor
+
+
+def _dynamic_literal_scalar_dtype(
+    obj: Any, arrays: Mapping[str, data.Data], symbols: Mapping[str, Any]
+) -> dtypes.typeclass | None:
+    if isinstance(obj, np.generic):
+        return dtypes.typeclass(obj.dtype.type)
+    if isinstance(obj, bool):
+        return dtypes.bool
+    if isinstance(obj, (int, float, complex)):
+        return dtypes.typeclass(type(obj))
+    if symbolic.issymbolic(obj):
+        return sym_type(obj)
+    if isinstance(obj, str):
+        if obj in arrays:
+            desc = arrays[obj]
+            if isinstance(desc, data.Scalar):
+                return desc.dtype
+            if isinstance(desc, data.Array) and tuple(desc.shape) == (1,):
+                return desc.dtype
+            return None
+        if obj in symbols:
+            return symbols[obj]
+        try:
+            parsed = symbolic.pystr_to_symbolic(obj)
+        except Exception:
+            return None
+        if symbolic.issymbolic(parsed):
+            return sym_type(parsed)
+    return None
+
+
+def _infer_dynamic_literal_shape_dtype(
+    obj: Any, arrays: Mapping[str, data.Data], symbols: Mapping[str, Any]
+) -> tuple[tuple[int, ...], dtypes.typeclass] | None:
+    if isinstance(obj, (list, tuple)):
+        child_shapes: list[tuple[int, ...]] = []
+        child_dtype: dtypes.typeclass | None = None
+        for element in obj:
+            shape_dtype = _infer_dynamic_literal_shape_dtype(element, arrays, symbols)
+            if shape_dtype is None:
+                return None
+            element_shape, element_dtype = shape_dtype
+            child_shapes.append(element_shape)
+            child_dtype = element_dtype if child_dtype is None else dtypes.result_type_of(child_dtype, element_dtype)
+
+        if not child_shapes:
+            return ((0,), dtypes.float64)
+
+        first_shape = child_shapes[0]
+        if any(shape != first_shape for shape in child_shapes[1:]):
+            return None
+        return ((len(obj),) + first_shape, child_dtype)
+
+    dtype = _dynamic_literal_scalar_dtype(obj, arrays, symbols)
+    if dtype is None:
+        return None
+    return (tuple(), dtype)
+
+
+def infer_dynamic_literal_descriptor(
+    obj: Any,
+    arrays: Mapping[str, data.Data],
+    symbols: Mapping[str, Any] | None = None,
+    *,
+    dtype: dtypes.typeclass = None,
+    ndmin: int = 0,
+) -> data.Array | None:
+    """
+    The descriptor of an array literal whose ELEMENTS are runtime values
+    (``numpy.array([A[0], B[i]])``), whose shape and dtype therefore come from
+    the elements' own descriptors rather than from evaluating the literal.
+
+    :param arrays: Data descriptors by container name. Data operands reach
+        both the replacement (from an SDFG) and the descriptor-inference hook
+        (from the caller's input descriptors) as container NAMES, so this is
+        the only lookup either needs.
+    :param symbols: Symbol types by name, when available.
+    """
+    if dtype is not None and not isinstance(dtype, dtypes.typeclass):
+        # The caller may pass a NumPy type (``numpy.array(..., dtype=np.float64)``)
+        try:
+            dtype = dtypes.typeclass(dtype)
+        except TypeError:
+            return None
+    shape_dtype = _infer_dynamic_literal_shape_dtype(obj, arrays, symbols or {})
+    if shape_dtype is None:
+        return None
+
+    shape, inferred_dtype = shape_dtype
+    result_dtype = dtype or inferred_dtype
+    if result_dtype is None:
+        return None
+
+    out_shape = list(shape)
+    if len(out_shape) < ndmin:
+        out_shape = [1] * (ndmin - len(out_shape)) + out_shape
+    return data.Array(result_dtype, out_shape, transient=True)
+
+
+def populate_dynamic_literal_array(state: SDFGState, sdfg: SDFG, outname: str, obj: Any) -> None:
+    outdesc = sdfg.arrays[outname]
+    constant_array = _entire_constant_literal_array(obj, outdesc)
+    if constant_array is not None:
+        const_name = sdfg.find_new_constant(f"{outname}_literal")
+        sdfg.add_constant(const_name, constant_array)
+        sdfg.arrays[const_name] = sdfg.constants_prop[const_name][0]
+        sdfg.arrays[const_name].transient = True
+        read = state.add_read(const_name)
+        write = state.add_write(outname)
+        subset = ", ".join(f"0:{dim}" for dim in constant_array.shape)
+        state.add_edge(read, None, write, None, Memlet.simple(const_name, subset, other_subset_str=subset))
+        return
+
+    write = state.add_write(outname)
+    counter = 0
+
+    def emit(value: Any, index: tuple[int, ...]) -> None:
+        nonlocal counter
+        if isinstance(value, (list, tuple)):
+            for child_idx, child in enumerate(value):
+                emit(child, index + (child_idx,))
+            return
+
+        tasklet_name = f"{outname}_literal_{counter}"
+        counter += 1
+        subset = ", ".join(str(i) for i in index)
+        if isinstance(value, str) and value in sdfg.arrays:
+            desc = sdfg.arrays[value]
+            read = state.add_read(value)
+            tasklet = state.add_tasklet(tasklet_name, {"__inp"}, {"__out"}, "__out = __inp")
+            state.add_edge(read, None, tasklet, "__inp", Memlet.from_array(value, desc))
+            state.add_edge(tasklet, "__out", write, None, Memlet.simple(outname, subset))
+            return
+
+        tasklet = state.add_tasklet(tasklet_name, set(), {"__out"}, f"__out = {_literal_code(value)}")
+        state.add_edge(tasklet, "__out", write, None, Memlet.simple(outname, subset))
+
+    emit(obj, tuple())
+
+
+def _entire_constant_literal_array(obj: Any, outdesc: data.Array) -> np.ndarray | None:
+    if not _is_entire_literal_constant(obj):
+        return None
+    npdtype = outdesc.dtype.as_numpy_dtype()
+    result = np.array(obj, dtype=npdtype)
+    if tuple(result.shape) != tuple(outdesc.shape):
+        try:
+            result = result.reshape(tuple(outdesc.shape))
+        except ValueError:
+            return None
+    return result
+
+
+def _is_entire_literal_constant(obj: Any) -> bool:
+    if isinstance(obj, (list, tuple)):
+        return all(_is_entire_literal_constant(v) for v in obj)
+    return isinstance(obj, (np.generic, bool, int, float, complex))
+
+
+def _literal_code(value: Any) -> str:
+    if isinstance(value, np.generic):
+        return repr(value.item())
+    if isinstance(value, str):
+        return value
+    if symbolic.issymbolic(value):
+        return symbolic.symstr(value)
+    return repr(value)
 
 
 def promote_size_scalars_in_shape(pv: ProgramVisitor, sdfg: SDFG, shape: Shape) -> Shape:
@@ -124,6 +349,7 @@ def _define_streamarray(
     return name
 
 
+@oprepo.replaces("numpy.asarray")
 @oprepo.replaces("numpy.array")
 @oprepo.replaces("dace.array")
 def _define_literal_ex(
@@ -153,13 +379,22 @@ def _define_literal_ex(
         desc = dcpy(sdfg.arrays[obj])
         if dtype is not None:
             desc.dtype = dtype
+        dynamic_literal = False
     else:  # From literal / constant
-        if dtype is None:
-            arr = np.array(obj, copy=copy, order=str(order), subok=subok, ndmin=ndmin)
+        desc = infer_array_creation_descriptor(
+            obj, dtype=dtype, copy=copy, order=order, subok=subok, ndmin=ndmin, like=like
+        )
+        dynamic_literal = desc is None
+        if dynamic_literal:
+            desc = infer_dynamic_literal_descriptor(obj, sdfg.arrays, sdfg.symbols, dtype=dtype, ndmin=ndmin)
+            if desc is None:
+                raise DaceSyntaxError(pv, None, "Could not infer numpy.array descriptor from literal input")
         else:
-            npdtype = dtype.as_numpy_dtype()
-            arr = np.array(obj, npdtype, copy=copy, order=str(order), subok=subok, ndmin=ndmin)
-        desc = data.create_datadescriptor(arr)
+            if dtype is None:
+                arr = np.array(obj, copy=copy, order=str(order), subok=subok, ndmin=ndmin)
+            else:
+                npdtype = dtype.as_numpy_dtype()
+                arr = np.array(obj, npdtype, copy=copy, order=str(order), subok=subok, ndmin=ndmin)
 
     # Set extra properties
     desc.transient = True
@@ -176,6 +411,8 @@ def _define_literal_ex(
         rnode = state.add_read(obj)
         wnode = state.add_write(name)
         state.add_nedge(rnode, wnode, Memlet.from_array(name, desc))
+    elif dynamic_literal:
+        populate_dynamic_literal_array(state, sdfg, name, obj)
     else:
         # Make constant
         sdfg.add_constant(name, arr, desc)
@@ -184,7 +421,9 @@ def _define_literal_ex(
 
 
 @oprepo.replaces("numpy.empty")
-def _numpy_empty(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, shape: Shape, dtype: dtypes.typeclass):
+def _numpy_empty(
+    pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, shape: Shape, dtype: dtypes.typeclass = dtypes.float64
+):
     """Creates an unitialized array of the specificied shape and dtype."""
     return _define_local(pv, sdfg, state, shape, dtype)
 

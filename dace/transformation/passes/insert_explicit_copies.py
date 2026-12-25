@@ -166,7 +166,7 @@ class InsertExplicitCopies(ppl.Pass):
                 continue
 
             # WCR edges aren't copies.
-            if memlet.wcr is not None:
+            if memlet.wcr is not None or sdutils.copies_to_itself(src_node.data, dst_node.data, memlet):
                 continue
 
             # A reference-set edge assigns a POINTER; rewriting it would drop the ``set`` connector.
@@ -301,6 +301,8 @@ class InsertExplicitCopies(ppl.Pass):
             return False
 
         outer_memlet = edge.data
+        if sdutils.copies_to_itself(inner_node.data, outer.data, outer_memlet):
+            return False  # The same elements, passed through the scope
         # May be dst-relative (subset in ``other_subset``); resolve via ``get_src/dst_subset``.
         if stage_in:
             outer_subset = outer_memlet.get_src_subset(edge, state) or outer_memlet.subset

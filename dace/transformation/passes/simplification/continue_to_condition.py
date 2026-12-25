@@ -66,7 +66,7 @@ class ContinueToCondition(ppl.Pass):
         pg: ConditionalBlock = cb.parent_graph.parent_graph
         outer_cfg = pg.parent_graph
         if len(outer_cfg.successors(pg)) == 0:
-            outer_cfg.add_state_after(pg)  # Replacement
+            outer_cfg.add_state_before(pg, is_start_block=outer_cfg.start_block is pg)  # Keeps the edges to the block
             outer_cfg.remove_node(pg)
             return
 

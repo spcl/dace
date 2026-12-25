@@ -3,11 +3,14 @@
 Various analyses concerning LopoRegions, and utility functions to get information about LoopRegions for other passes.
 """
 
+from collections.abc import Mapping
+
 import sympy
 
-from dace import symbolic
+from dace import dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.type_inference import infer_expr_type
 
 
 def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
@@ -36,6 +39,19 @@ def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
         if match:
             end = match[a]
     return end
+
+
+def get_loop_variable_type(loop: LoopRegion, symbols: Mapping[str, dtypes.typeclass]) -> dtypes.typeclass | None:
+    """
+    Infers the type of the variable of a loop from its range.
+
+    :param symbols: The types of the names that the loop uses.
+    :return: The type, or None if the loop has no range.
+    """
+    # The parts of the range are None if the loop has a more complex form
+    bounds = [get_init_assignment(loop), get_loop_stride(loop), get_loop_end(loop)]
+    types = [infer_expr_type(bound, symbols) for bound in bounds if bound is not None]
+    return dtypes.result_type_of(types[0], *types) if types else None
 
 
 def get_assignments(statement) -> dict[str, str]:

@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 ONNX Model Importer for DaCe.
 
@@ -48,6 +48,7 @@ Note:
 
 import collections
 import copy
+import os
 import tempfile
 from collections import OrderedDict
 from itertools import chain, repeat
@@ -72,7 +73,8 @@ try:
 except ImportError as e:
     raise ImportError("ONNX library is required. Install with: pip install dace[ml]") from e
 
-# ONNXRuntime for symbolic shape inference
+# ONNXRuntime for symbolic shape inference. It sends usage data to Microsoft unless this is set before it is loaded
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
 try:
     from onnxruntime.tools.symbolic_shape_infer import SymbolicShapeInference
 

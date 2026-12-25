@@ -4,7 +4,7 @@ Contains replacements for filtering functions. This module includes functions fr
 NumPy's Indexing Routines and Sorting, Searching, and Counting Functions.
 """
 
-from dace import SDFG, Memlet, SDFGState, data, dtypes, nodes, subsets
+from dace import SDFG, Memlet, SDFGState, data, nodes, subsets
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.replacements.utils import ProgramVisitor, broadcast_together
 
@@ -58,7 +58,7 @@ def _array_array_where(
     left_operand_node: nodes.AccessNode | None = None,
     right_operand_node: nodes.AccessNode | None = None,
 ):
-    from dace.frontend.python.replacements.operators import result_type
+    from dace.frontend.python.replacements import operators  # Avoid import loop
 
     if left_operand is None or right_operand is None:
         raise ValueError("numpy.where is only supported for the case where x and y are given")
@@ -73,13 +73,10 @@ def _array_array_where(
     except KeyError:
         right_arr = None
 
-    left_type = left_arr.dtype if left_arr else dtypes.dtype_to_typeclass(type(left_operand))
-    right_type = right_arr.dtype if right_arr else dtypes.dtype_to_typeclass(type(right_operand))
-
     # Implicit Python coversion implemented as casting
-    arguments = [cond_arr, left_arr or left_type, right_arr or right_type]
+    arguments = [cond_arr, left_arr or left_operand, right_arr or right_operand]
     tasklet_args = ["__incond", "__in1" if left_arr else left_operand, "__in2" if right_arr else right_operand]
-    result_type, casting = result_type(arguments[1:])
+    result_type, casting = operators.result_type(arguments[1:])
     left_cast = casting[0]
     right_cast = casting[1]
 
