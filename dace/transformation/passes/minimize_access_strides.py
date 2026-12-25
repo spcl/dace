@@ -312,6 +312,11 @@ def stride_difference_sign(a, b) -> int:
     right = unit_minimum(as_expr(pystr_to_symbolic(b) if isinstance(b, str) else b))
     if left == right:
         return 0
+    # A parameter without a home walks a stride the scores do not tell: only the unit stride is known to be no larger
+    if NO_HOME_SCORE in (left, right):
+        if sympy.S.One in (left, right):
+            return -1 if left == sympy.S.One else 1
+        raise UndecidableStride(f"{a} vs {b}")
     if left.is_number and right.is_number:
         return -1 if left < right else 1
     left, right = cancel_common_positive_factors(left, right)
