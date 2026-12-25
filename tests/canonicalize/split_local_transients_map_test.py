@@ -220,6 +220,54 @@ def test_a_scratch_a_nested_body_reads_before_it_writes_is_kept():
     assert SplitLocalTransients().apply_pass(sdfg, {}) is None
 
 
+def view_in_each_branch_sdfg() -> dace.SDFG:
+    """``if flag: B[i] = 2 * A[i] + 1 else: B[i] = 3 * A[i] + 1``, each branch a map that writes the scratch ``t`` and
+    reads it through a view ``w`` of the view ``v``."""
+    sdfg = dace.SDFG("viewed_shared_scratch")
+    sdfg.add_symbol("flag", dace.int64)
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    sdfg.add_transient("t", [2, 2], dace.float64)
+    sdfg.add_view("v", [4], dace.float64)
+    sdfg.add_view("w", [4], dace.float64)
+    init = sdfg.add_state("init", is_start_block=True)
+    for k, (cond, factor) in enumerate((("flag != 0", 2.0), ("flag == 0", 3.0))):
+        st = sdfg.add_state(f"branch{k}")
+        sdfg.add_edge(init, st, dace.InterstateEdge(cond))
+        me, mx = st.add_map(f"m{k}", {"i": f"0:{N}"}, schedule=dtypes.ScheduleType.CPU_Multicore)
+        t, v, w = (st.add_access(name) for name in "tvw")
+        fill = st.add_tasklet(
+            f"fill{k}", {"x"}, {"y"}, "\n".join(f"y[{e // 2}, {e % 2}] = {factor} * x" for e in range(4))
+        )
+        read = st.add_tasklet(f"read{k}", {"y"}, {"z"}, "z = y + 1.0")
+        st.add_memlet_path(st.add_read("A"), me, fill, dst_conn="x", memlet=dace.Memlet("A[i]"))
+        st.add_edge(fill, "y", t, None, dace.Memlet("t[0:2, 0:2]"))
+        st.add_edge(t, None, v, "views", dace.Memlet("t[0:2, 0:2]"))
+        st.add_edge(v, None, w, "views", dace.Memlet("v[0:4]"))
+        st.add_edge(w, None, read, "y", dace.Memlet("w[3]"))
+        st.add_memlet_path(read, mx, st.add_write("B"), src_conn="z", memlet=dace.Memlet("B[i]"))
+    return sdfg
+
+
+# Reproducer: conv2d_sub_sub_mish on one thread. The scope that folds into the target itself got its own scratch, but
+# kept the view names of the other scope, and its matrix product read that scope's scratch, which nothing had filled
+def test_the_views_of_a_split_scratch_are_split_with_it():
+    sdfg = view_in_each_branch_sdfg()
+    sdfg.validate()
+    assert SplitLocalTransients().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    first, second = (
+        {node.data for node in state.data_nodes()} - {"A", "B"} for state in sdfg.states() if state.label != "init"
+    )
+    assert len(first) == len(second) == 3
+    assert not first & second
+    A = np.random.default_rng(3).random(N)
+    for flag, factor in ((1, 2.0), (0, 3.0)):
+        B = np.zeros(N)
+        sdfg(A=A, B=B, flag=flag)
+        np.testing.assert_allclose(B, factor * A + 1.0)
+
+
 if __name__ == "__main__":
     test_shared_scratch_is_split_per_map_and_allocated_inside_it()
     test_a_scratch_read_before_its_write_in_a_scope_is_kept()

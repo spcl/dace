@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for :func:`classify_tile_access`.
 
 One test per per-dim kind, one per whole-subset composition rule, one
@@ -107,6 +108,16 @@ def test_per_dim_gather_nested_subscript():
     assert ta.per_dim_kind == (PerDimKind.GATHER, PerDimKind.STRUCTURED_1)
     assert ta.dim_strides == (None, 1)
     assert ta.kind == TileAccessKind.GATHER
+
+
+@pytest.mark.parametrize(
+    "index", ["Piecewise((lo, threads > 1), (0, True)) + i", "Piecewise((idx[i], threads > 1), (0, True))"]
+)
+def test_an_index_with_a_condition_in_it_is_classified(index: str):
+    """Reproducer (a scatter lowered before it is vectorized, ``lo if threads > 1 else 0``): the comparison is an argument of
+    the index that is no arithmetic expression, and the classifier raised ``TypeError`` on it."""
+    access = classify_tile_access(_R((index, index)), iter_vars=("i",))
+    assert access.per_dim_kind == (PerDimKind.GATHER if "idx" in index else PerDimKind.STRUCTURED_1,)
 
 
 def test_per_dim_gather_resolves_index_access_node():

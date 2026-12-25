@@ -1,10 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ForwardValues``: a shifted copy read in later states is read from its source at the shifted index, and
 the copy goes; a write to the source between the copy and a read keeps it."""
 
 import copy as copy_module
 
 import numpy as np
+import pytest
 
 import dace
 from dace.libraries.blas.nodes.gemm import Gemm
@@ -109,6 +111,21 @@ def test_a_reader_naming_its_destination_reads_at_the_offset():
     A, C = np.arange(1.0, 7.0), np.zeros(3)
     sdfg(A=A, C=C)
     assert np.array_equal(C, A[2:5])
+
+
+def test_a_reader_naming_only_where_it_writes_reads_from_the_start_of_the_copy():
+    sdfg = dace.SDFG("forward_offset_implicit_source_elsewhere")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("C", [5], dace.float64)
+    sdfg.add_transient("B", [3], dace.float64)
+    first = sdfg.add_state("copy", is_start_block=True)
+    second = sdfg.add_state_after(first, "read")
+    first.add_nedge(first.add_read("A"), first.add_write("B"), dace.Memlet("A[2:5] -> [0:3]"))
+    second.add_nedge(second.add_read("B"), second.add_write("C"), dace.Memlet("C[2:5]"))
+    ForwardValues().apply_pass(sdfg, {})
+    A, C = np.arange(1.0, 9.0), np.zeros(5)
+    sdfg(A=A, C=C)
+    assert np.array_equal(C, [0, 0, *A[2:5]])
 
 
 def test_a_flat_view_of_the_copy_keeps_the_copy():
@@ -315,12 +332,40 @@ def test_a_symbol_rebound_after_its_copy_keeps_the_copy():
     assert np.allclose(c[:5], a[:5, :3] @ b)
 
 
+# Reproducer: conv2d_relu_hswish, every tap of the kernel read the first window of the input (441 of 576 values wrong)
+@pytest.mark.parametrize("named", ["window", "copy"])
+@pytest.mark.parametrize("states", [1, 2])
+def test_a_window_of_a_copy_is_read_from_the_source_whichever_container_its_memlet_names(named: str, states: int):
+    sdfg = dace.SDFG(f"forward_window_named_{named}_{states}")
+    sdfg.add_array("source", [10], dace.float64)
+    sdfg.add_transient("copy", [10], dace.float64)
+    sdfg.add_array("window", [4], dace.float64)
+    state = sdfg.add_state()
+    whole = state.add_access("copy")
+    state.add_nedge(state.add_read("source"), whole, dace.Memlet("source[0:10] -> [0:10]"))
+    if states == 2:
+        state = sdfg.add_state_after(state)
+        whole = state.add_read("copy")
+    memlet = "window[0:4] -> [3:7]" if named == "window" else "copy[3:7] -> [0:4]"
+    state.add_nedge(whole, state.add_write("window"), dace.Memlet(memlet))
+    sdfg.validate()
+
+    assert ForwardValues().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    assert "copy" not in sdfg.arrays
+    source, window = np.random.default_rng(20261224).random(10), np.zeros(4)
+    sdfg(source=source, window=window)
+    np.testing.assert_array_equal(window, source[3:7])
+
+
 if __name__ == "__main__":
     test_a_shifted_copy_read_in_a_later_state_reads_its_source()
     test_a_write_to_the_source_between_keeps_the_copy()
     test_a_device_to_host_transfer_is_not_forwarded()
     test_rebound_offset_symbol_keeps_the_copy()
     test_a_reader_naming_its_destination_reads_at_the_offset()
+    test_a_reader_naming_only_where_it_writes_reads_from_the_start_of_the_copy()
     test_a_flat_view_of_the_copy_keeps_the_copy()
     test_a_shifted_copy_read_in_a_later_loop_reads_its_source()
     test_a_loop_writing_the_source_keeps_the_copy()
@@ -328,3 +373,8 @@ if __name__ == "__main__":
     test_an_offset_symbol_rebound_inside_a_branch_keeps_the_copy()
     test_a_copy_into_a_buffer_sized_by_a_symbol_copy_feeds_the_gemm_from_its_source()
     test_a_symbol_rebound_after_its_copy_keeps_the_copy()
+    for container in ("window", "copy"):
+        for number_of_states in (1, 2):
+            test_a_window_of_a_copy_is_read_from_the_source_whichever_container_its_memlet_names(
+                container, number_of_states
+            )

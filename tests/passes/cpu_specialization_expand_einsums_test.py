@@ -21,9 +21,11 @@ def test_a_contraction_without_a_library_form_folds_into_a_copy_per_thread():
     canonicalize(sdfg, target="cpu")
     finalize_for_target(sdfg, "cpu", validate=True)
     code = "".join(obj.clean_code for obj in sdfg.generate_code())
-    atomics = [line for line in code.splitlines() if "atomic" in line and "private_commit" not in line]
-    # The one besides the commits: a thread whose elements outnumber its iterations takes no copy
-    assert len(atomics) == 1, atomics
+    # Without the commits, and the flag by which a thread says that it has a copy
+    updates = [line for line in code.splitlines() if "atomic" in line and "private_commit" not in line]
+    updates = [line for line in updates if "omp atomic write" not in line]
+    # The one left: a thread whose elements outnumber its iterations takes no copy
+    assert len(updates) == 1 and "reduce_atomic" in updates[0], updates
     rng = np.random.default_rng(2)
     for n, k in ((20, 3), (4, 700)):
         a, b, out = rng.random((n, n, k)), rng.random((n, n, k)), np.full(k, np.nan)

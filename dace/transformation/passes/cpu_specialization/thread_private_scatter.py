@@ -16,17 +16,23 @@ map keeps its iteration distribution.
 
 import copy
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
 from dace.frontend import operations
+from dace.libraries.standard.nodes.state_scan import declare_thread_count
 from dace.libraries.tileops.nodes.tile_scatter import TileScatter
 from dace.sdfg import nodes
-from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.construction_utils import copy_state_contents
+from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.state import SDFGState
+from dace.transformation.helpers import nest_state_subgraph
 from dace.transformation.interstate.move_loop_into_map import wrap_code_node_in_unit_map
 from dace.transformation.passes.analysis import block_private_scatter as bps
 from dace.transformation.passes.analysis.scatter_privatization import same_layout
 from dace.transformation.passes.analysis.scatter_reductions import data_dependent_scatter_wcr_edge
 from dace.transformation.passes.gpu_specialization.scatter_reduce_lowering import element_subset, written_tree
+from dace.transformation.passes.loop_specialization import version_block
 
 #: The schedules of the parallel CPU map of a scatter body.
 CPU_PARALLEL = (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.Default)
@@ -138,6 +144,77 @@ def retype_nested(node: nodes.NestedSDFG, conn: str, private, desc, rows: tuple[
                 retype_nested(edge.src, edge.src_conn, private, desc, rows)
             if isinstance(edge.dst, nodes.NestedSDFG) and edge.dst_conn is not None:
                 retype_nested(edge.dst, edge.dst_conn, private, desc, rows)
+
+
+def atomic_updates(state: SDFGState, name: str) -> list[tuple[SDFGState, MultiConnectorEdge[Memlet]]]:
+    """The edges that fold into the array ``name`` of ``state`` with an atomic, at any depth, each with its state."""
+    found = []
+    for edge in state.edges():
+        if edge.data.data != name or isinstance(edge.src, nodes.ExitNode):
+            continue
+        if isinstance(edge.src, nodes.NestedSDFG):
+            for inner in edge.src.sdfg.states():
+                found += atomic_updates(inner, edge.src_conn)
+        elif edge.data.wcr is not None and not edge.data.wcr_nonatomic:
+            found.append((state, edge))
+    return found
+
+
+def splits_by_team(edge: MultiConnectorEdge[Memlet]) -> bool:
+    """Whether :func:`split_updates_by_team` can give the update ``edge`` a plain form: one a code node makes, or a copy of
+    one element. A tile scatter reads a mask that has to stay in its state."""
+    if isinstance(edge.src, nodes.AccessNode):
+        return edge.data.subset.num_elements() == 1
+    return isinstance(edge.src, nodes.CodeNode) and not isinstance(edge.src, TileScatter)
+
+
+def split_updates_by_team(state: SDFGState, name: str) -> None:
+    """Give each atomic update of the array ``name`` in ``state``, at any depth, that can have one (:func:`splits_by_team`)
+    a plain form too, which runs where the program has one thread. The test is around the update alone, inside its loop,
+    so a team runs the loop it ran before (pic_sort_migrate, one thread: 0.29 ms with row search, copy and atomics,
+    0.09 ms with this)."""
+    updates = OrderedSet()
+    for owner, edge in atomic_updates(state, name):
+        if splits_by_team(edge):
+            updates.add((owner, name_update(owner, edge) if isinstance(edge.src, nodes.AccessNode) else edge.src))
+    for owner, update in updates:
+        version_update(owner, update)
+
+
+def one_thread_needs_no_copy(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) -> bool:
+    """Whether a program of one thread can fold into ``targets`` itself, without a copy or an atomic, in the map ``entry``
+    of ``state``: every update has a plain form (:func:`splits_by_team`). A team of a size the map fixes can have more
+    threads than the program."""
+    updates = [edge for target in targets for _, edge in atomic_updates(state, target)]
+    return not entry.map.omp_num_threads and all(splits_by_team(edge) for edge in updates)
+
+
+def name_update(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> nodes.Tasklet:
+    """Make the copy of one element that ``edge`` folds a tasklet of its own; returns it."""
+    source = edge.src.data
+    read = edge.data.get_src_subset(edge, state) or subsets.Range.from_array(state.sdfg.arrays[source])
+    write = copy.deepcopy(edge.data)
+    write.subset, write.other_subset = copy.deepcopy(edge.data.get_dst_subset(edge, state)), None
+    update = state.add_tasklet(f"{source}_update", {"__inp"}, {"__out"}, "__out = __inp")
+    state.add_edge(edge.src, edge.src_conn, update, "__inp", Memlet(data=source, subset=read))
+    state.add_edge(update, "__out", edge.dst, edge.dst_conn, write)
+    state.remove_edge(edge)
+    return update
+
+
+def version_update(state: SDFGState, update: nodes.CodeNode) -> None:
+    """Nest the node ``update``, which folds into its outputs, as ``if (one thread) update else update with atomics``."""
+    nested = nest_state_subgraph(state.sdfg, state, SubgraphView(state, [update]), name=f"{update.label}_update")
+    inner = nested.sdfg
+    declare_thread_count(inner)
+    atomic = inner.start_block
+    alone = SDFGState(f"{atomic.label}_alone", inner)
+    copy_state_contents(atomic, alone)
+    for edge in alone.edges():
+        mark_alone(edge)
+    version_block(
+        atomic, "team", (f"{symbolic.NUM_THREADS_SYMBOL} == 1", alone, "one_thread"), (None, atomic, "atomic_update")
+    )
 
 
 def add_copy(

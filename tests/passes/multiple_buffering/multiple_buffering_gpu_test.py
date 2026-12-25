@@ -94,7 +94,7 @@ def test_shared_tiles_code_structure():
     main = main[: main.index("for (t = ", 1)]  # up to the epilogue
     assert (
         main.index("__syncthreads()")
-        < main.index("GlobalToShared")
+        < main.index("BlockCollective3D")
         < main.index(f"buf[(j + ({TILE} * py_mod((t / {TILE}), 3)))]")
     )
     # Plain copies stay synchronous

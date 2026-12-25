@@ -636,25 +636,41 @@ def test_a_column_a_tile_owns_takes_no_copy_per_thread():
     np.testing.assert_allclose(tmp, expected, rtol=1e-12)
 
 
-@pytest.mark.parametrize("second, owned", [("j", {"tmp"}), ("j + 1", set())])
-def test_two_folds_of_one_column_own_it_only_at_one_position(second, owned):
+@pytest.mark.parametrize(
+    "inner, first, second, owned",
+    [
+        ({}, "j", "j", {"tmp"}),
+        ({}, "j", "j + 1", set()),
+        ({"k": "0:N"}, "k, j", "k, j", {"tmp"}),
+        ({"k": "0:N"}, "k, j", "k + 1, j + 1", set()),
+    ],
+)
+def test_two_folds_of_one_column_own_it_only_at_one_position(inner, first, second, owned):
     """Tiles of ``j`` own ``tmp`` only while its two folds name one element per ``j``: ``tmp[j]`` and ``tmp[j + 1]``
-    put neighbouring tiles' threads on one element. A structural check: no program found reaches this through
+    put neighbouring tiles' threads on one element, and so do ``tmp[k, j]`` and ``tmp[k + 1, j + 1]`` under a map over
+    ``k``. A structural check: no program found reaches this through
     :func:`~dace.transformation.passes.cpu_specialization.strip_mine_interchange.tile_local`."""
     sdfg = dace.SDFG("smi_two_folds")
-    sdfg.add_array("tmp", [N + 1], dace.float64)
+    sdfg.add_array("tmp", [N + 1] * (len(inner) + 1), dace.float64)
     state = sdfg.add_state()
     entry, exit_node = state.add_map("cols", {"j": "0:N"}, schedule=dtypes.ScheduleType.CPU_Multicore)
-    for index in ("j", second):
+    entries, exits = [entry], [exit_node]
+    if inner:
+        inner_entry, inner_exit = state.add_map("levels", inner, schedule=dtypes.ScheduleType.Sequential)
+        state.add_nedge(entry, inner_entry, dace.Memlet())
+        entries.append(inner_entry)
+        exits.insert(0, inner_exit)
+    for index in (first, second):
         task = state.add_tasklet("f", {}, {"r"}, "r = 1.0")
-        state.add_nedge(entry, task, dace.Memlet())
+        state.add_nedge(entries[-1], task, dace.Memlet())
         state.add_memlet_path(
             task,
-            exit_node,
+            *exits,
             state.add_write("tmp"),
             src_conn="r",
             memlet=dace.Memlet(f"tmp[{index}]", wcr="lambda p, q: p + q"),
         )
+    sdfg.validate()
     statement = smi.Statement(state, entry, [smi.Target(entry, "j", None)])
     assert smi.column_owned_folds(smi.Cut([statement], N, True, 8)) == owned
 

@@ -258,7 +258,12 @@ def nest_sdfg_subgraph(
             for e in start_edges:
                 outright_assigned -= e.data.free_symbols
 
-        return_state = new_state = graph.add_state("nested_sdfg_parent")
+        was_start = (
+            graph.in_degree(source_node) == 0 or graph._start_block is not None
+        ) and graph.start_block is source_node
+        return_state = new_state = graph.add_state(
+            "nested_sdfg_parent", is_start_block=was_start and len(return_blocks) == 0
+        )
 
         # Nested conditional return: after the new nested SDFG, return if the inner return fired.
         ret_cond = None
@@ -293,7 +298,7 @@ def nest_sdfg_subgraph(
                     write_set.add(did_return_inner)
 
         if ret_cond is not None:
-            pre_state = graph.add_state("before_nested_sdfg_parent")
+            pre_state = graph.add_state("before_nested_sdfg_parent", is_start_block=was_start)
             for e in graph.in_edges(source_node):
                 graph.add_edge(e.src, pre_state, e.data)
             did_ret_tasklet = pre_state.add_tasklet("__did_ret_init", {}, {"out"}, "out = 0")
@@ -1001,7 +1006,11 @@ def state_fission(
 
     # The new state must be first/top even when subgraph covers the whole state; relocate rather than reuse.
     second_state = state
-    first_state = state.parent_graph.add_state_before(state, label=label)
+    parent_graph = state.parent_graph
+    was_start = (
+        parent_graph.in_degree(state) == 0 or parent_graph._start_block is not None
+    ) and parent_graph.start_block is state
+    first_state = parent_graph.add_state_before(state, label=label, is_start_block=was_start)
 
     # Map original nodes to first-state nodes: pure shared, boundary copied; preserve node order for determinism.
     first_nodes_map: dict[nodes.Node, nodes.Node] = {
@@ -1322,6 +1331,29 @@ def _get_internal_subset(
     return internal_memlet.subset, False
 
 
+def window_as_counted(window: Memlet, inner: data.Data, outer: data.Data) -> Memlet:
+    """``window`` of the container ``outer`` that a connector described by ``inner`` reads, with the steps its inside
+    does not count in removed: where ``inner`` keeps the stride of ``outer``, ``x[2 * i]`` over ``A[0:N:2]`` carries the
+    step already, and ``x[i]`` is element ``i`` of ``A`` from the start of the window on."""
+    ranges = list(window.subset.ndrange())
+    if all((step == 1) == True for _, _, step in ranges):
+        return window
+    if not isinstance(inner, data.Array) or not isinstance(outer, data.Array):
+        return window
+    kept = list(range(len(ranges)))
+    if len(inner.shape) != len(kept):
+        kept = [d for d, extent in enumerate(window.subset.size()) if extent != 1]
+    if len(inner.shape) != len(kept):
+        return window
+    for dim, stride in zip(kept, inner.strides):
+        begin, end, step = ranges[dim]
+        if (step == 1) != True and symbolic.equal(stride, outer.strides[dim]) is True:
+            ranges[dim] = (begin, end, 1)
+    result = copy.deepcopy(window)
+    result.subset = subsets.Range(ranges)
+    return result
+
+
 def unsqueeze_memlet(
     internal_memlet: Memlet,
     external_memlet: Memlet,
@@ -1333,7 +1365,8 @@ def unsqueeze_memlet(
 ) -> Memlet | list[int]:
     """Unsqueezes and offsets a memlet, as per the semantics of nested SDFGs.
     Generally, this function is the inverse of the array narrowing rules found in languages such as Python
-    (specifically in frameworks such as NumPy or PyTorch) and FORTRAN.
+    (specifically in frameworks such as NumPy or PyTorch) and FORTRAN. Element ``k`` of a window ``A[b:e:s]`` is
+    ``A[b + k * s]``; a window whose inside counts in elements of ``A`` goes through :func:`window_as_counted` first.
 
     :param internal_memlet: The internal memlet (inside nested SDFG) before modification.
     :param external_memlet: The external memlet before modification.
@@ -1399,6 +1432,14 @@ def unsqueeze_memlet(
         internal_offset = [internal_offset[idx] for idx in range(len(internal_offset)) if idx in remaining]
 
     external_subset = external_memlet.subset.offset_new(external_offset, False)
+    if any((step == 1) != True for _, _, step in external_subset.ndrange()):
+        # A single element keeps its own step: there is nothing to stride over
+        result.subset = subsets.Range(
+            [
+                (begin * outer, end * outer, step if begin == end else step * outer)
+                for (begin, end, step), (_, _, outer) in zip(result.subset.ndrange(), external_subset.ndrange())
+            ]
+        )
     result.subset.offset(external_subset, False)
     result.subset.offset(external_offset, True)
 

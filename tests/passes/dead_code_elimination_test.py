@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Various tests for dead code elimination passes."""
 
 import typing
@@ -1364,6 +1365,44 @@ def test_dde_keeps_data_written_through_live_view():
     Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
     sdfg.validate()
     assert written in state.nodes() and view_out in state.nodes()
+
+
+def test_dde_keeps_a_fill_that_a_fold_starts_from_when_a_later_write_shares_its_node():
+    """A ``Reduce`` without identity starts from its output. Its zero fill and the later result landed on one sink
+    node, the fold wrote another one, and the fill was removed: every call added onto the last one's result."""
+    sdfg = dace.SDFG("fill_then_fold")
+    sdfg.add_array("data", [4], dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_transient("total", [1], dace.float64)
+    state = sdfg.add_state()
+
+    fill = state.add_tasklet("fill", {}, {"o"}, "o = 0.0")
+    result = state.add_write("total")
+    state.add_edge(fill, "o", result, None, dace.Memlet("total[0]"))
+    fold = state.add_reduce("lambda a, b: a + b", None, None)
+    state.add_nedge(fill, fold, dace.Memlet())
+    folded = state.add_access("total")
+    state.add_edge(state.add_read("data"), None, fold, "_in", dace.Memlet("data[0:4]"))
+    state.add_edge(fold, "_out", folded, None, dace.Memlet("total[0]"))
+    mean = state.add_tasklet("mean", {"i"}, {"o"}, "o = i / 4")
+    state.add_edge(folded, None, mean, "i", dace.Memlet("total[0]"))
+    state.add_edge(mean, "o", result, None, dace.Memlet("total[0]"))
+    export = state.add_tasklet("export", {"i"}, {"o"}, "o = i")
+    state.add_edge(folded, None, export, "i", dace.Memlet("total[0]"))
+    state.add_edge(export, "o", state.add_write("out"), None, dace.Memlet("out[0]"))
+    # The sum leaves before the mean overwrites it
+    state.add_nedge(export, mean, dace.Memlet())
+    sdfg.validate()
+
+    Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+
+    assert fill in state.nodes()
+    program = sdfg.compile()
+    values = np.arange(4.0)
+    out = np.zeros(1)
+    for _ in range(2):
+        program(data=values, out=out)
+        assert out[0] == values.sum()
 
 
 if __name__ == "__main__":

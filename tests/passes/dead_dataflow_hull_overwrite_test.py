@@ -1,8 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A map writing a grid's boundary ring through four tasklets has the whole grid as its propagated hull, yet it
 overwrites only the ring: a corner written before it is still read (bdf_newton_krylov's Neumann Laplacian)."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace.sdfg import nodes, propagation
@@ -88,8 +90,48 @@ def test_a_corner_the_ring_map_leaves_is_kept():
     assert np.all(out[0, 1:-1] == 1.0) and np.all(out[1:-1, -1] == 1.0)
 
 
+@pytest.mark.parametrize("write", ("reduction", "dynamic", "partial", "full"))
+def test_a_write_through_a_view_in_a_map_hides_an_earlier_write_only_if_it_fills_the_view(write):
+    """Reproducer: the fill of ``A`` was removed, although the map only adds to it (or writes parts of it)."""
+    sdfg = dace.SDFG(f"view_in_map_after_fill_{write}")
+    sdfg.add_array("A", [8], dace.float64, transient=True)
+    sdfg.add_array("result", [8], dace.float64)
+    sdfg.add_view("V", [2], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    filled = state.add_mapped_tasklet(
+        "fill", {"i": "0:8"}, {}, "out = 5", {"out": dace.Memlet("A[i]")}, external_edges=True
+    )[2]
+    first = next(edge.dst for edge in state.out_edges(filled))
+    entry, exit_node = state.add_map("outer", {"i": "0:4"})
+    inner_entry, inner_exit = state.add_map("inner", {"j": "0:1" if write == "partial" else "0:2"})
+    tasklet = state.add_tasklet("tasklet", {}, {"out"}, "if i > 1: out = 1" if write == "dynamic" else "out = 1")
+    view = state.add_access("V")
+    state.add_nedge(first, entry, dace.Memlet())
+    state.add_nedge(entry, inner_entry, dace.Memlet())
+    state.add_nedge(inner_entry, tasklet, dace.Memlet())
+    wcr = "lambda a, b: a + b" if write == "reduction" else None
+    memlet = dace.Memlet("V[j]", wcr=wcr, dynamic=write == "dynamic")
+    state.add_memlet_path(tasklet, inner_exit, view, src_conn="out", memlet=memlet)
+    updated = state.add_access("A")
+    state.add_memlet_path(view, exit_node, updated, src_conn="views", memlet=dace.Memlet("A[2*i:2*i + 2]"))
+    state.add_nedge(updated, state.add_write("result"), dace.Memlet("A[0:8]"))
+    expected = {"reduction": [6] * 8, "dynamic": [5] * 4 + [1] * 4, "partial": [1, 5] * 4, "full": [1] * 8}[write]
+
+    ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+
+    result = np.zeros(8)
+    sdfg(result=result)
+    assert result.tolist() == expected
+    kept = any(
+        isinstance(node, dace.nodes.Tasklet) and node.label == "fill" for node, parent in sdfg.all_nodes_recursive()
+    )
+    assert kept == (write != "full")
+
+
 if __name__ == "__main__":
     test_a_ring_map_does_not_write_the_whole_array()
     test_a_map_of_one_full_write_writes_the_whole_array()
     test_a_diagonal_map_does_not_write_the_whole_array()
     test_a_corner_the_ring_map_leaves_is_kept()
+    for kind in ("reduction", "dynamic", "partial", "full"):
+        test_a_write_through_a_view_in_a_map_hides_an_earlier_write_only_if_it_fills_the_view(kind)

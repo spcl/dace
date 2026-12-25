@@ -739,3 +739,52 @@ def test_a_sequential_block_map_around_small_maps_only_is_the_kernel():
     OffloadToAccelerator().apply_pass(sdfg, {})
     sdfg.validate()
     assert map_schedules(sdfg)["blocks"] == dace.ScheduleType.GPU_Device
+
+
+def host_map_with_a_buffer_between_kernels() -> dace.SDFG:
+    """ICON velocity tendencies after canonicalization: a map over the three edges of a cell, kept on the host, fills a
+    gather buffer in one map and reads it in the next one."""
+    sdfg = dace.SDFG("host_map_buffer_between_kernels")
+    sdfg.add_array("A", [3, NPROMA], dace.float64)
+    sdfg.add_array("B", [3, NPROMA], dace.float64)
+    sdfg.add_transient("gathered", [NPROMA], dace.float64)
+    state = sdfg.add_state()
+    edges, edges_exit = state.add_map("edges", {"n": "0:3"}, schedule=dace.ScheduleType.Sequential)
+    gather, gather_exit = state.add_map("gather", {"i": "0:NPROMA"})
+    scale, scale_exit = state.add_map("scale", {"i": "0:NPROMA"})
+    first = state.add_tasklet("first", {"a"}, {"g"}, "g = a + n")
+    second = state.add_tasklet("second", {"g"}, {"b"}, "b = 2 * g")
+    buffer = state.add_access("gathered")
+    state.add_memlet_path(
+        state.add_read("A"), edges, gather, first, dst_conn="a", memlet=dace.Memlet("A[n, NPROMA - 1 - i]")
+    )
+    state.add_memlet_path(first, gather_exit, buffer, src_conn="g", memlet=dace.Memlet("gathered[i]"))
+    state.add_memlet_path(buffer, scale, second, dst_conn="g", memlet=dace.Memlet("gathered[i]"))
+    state.add_memlet_path(
+        second, scale_exit, edges_exit, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[n, i]")
+    )
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_buffer_between_two_kernels_of_a_host_map_stays_on_the_device():
+    """Reproducer (12-24): the offload took the buffer's access node in the host map for a host access and raised
+    "GPU->CPU inside a map" on ICON velocity tendencies."""
+    sdfg = host_map_with_a_buffer_between_kernels()
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+    schedules = map_schedules(sdfg)
+    assert schedules.pop("edges") == dace.ScheduleType.Sequential
+    assert set(schedules.values()) == {dace.ScheduleType.GPU_Device}
+    buffers = [desc for unused, name, desc in sdfg.arrays_recursive() if name.startswith("gathered")]
+    assert [desc.storage for desc in buffers] == [dace.StorageType.GPU_Global], "no copy of the buffer on the host"
+
+
+@pytest.mark.gpu
+def test_a_buffer_between_two_kernels_of_a_host_map_holds_what_the_first_one_wrote():
+    values = np.random.default_rng(20261224).random((3, 1000))
+    got = np.zeros((3, 1000))
+    sdfg = host_map_with_a_buffer_between_kernels()
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg(A=values, B=got, NPROMA=1000)
+    np.testing.assert_array_equal(got, 2 * (values[:, ::-1] + np.arange(3)[:, None]))

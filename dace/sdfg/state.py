@@ -4260,7 +4260,16 @@ class AbstractControlFlowRegion(
         :param assignments: Assignments to perform upon transition.
         :return: A new SDFGState object.
         """
-        new_state = self.add_state(label, is_start_block=is_start_block, is_start_state=is_start_state)
+        was_pinned_start = (
+            self._start_block is not None
+            and 0 <= self._start_block < self.number_of_nodes()
+            and self.node(self._start_block) is state
+        )
+        start_block = is_start_block
+        if is_start_state is not None:
+            warnings.warn("is_start_state is deprecated, use is_start_block instead", DeprecationWarning)
+            start_block = is_start_state
+        new_state = self.add_state(label, is_start_block=bool(start_block) or was_pinned_start)
         # Reconnect
         for e in self.in_edges(state):
             self.remove_edge(e)

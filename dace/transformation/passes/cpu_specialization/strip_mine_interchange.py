@@ -106,11 +106,12 @@ from typing import Any, NamedTuple
 import sympy
 from ordered_set import OrderedSet
 
-from dace import SDFG, data, dtypes, properties, subsets, symbolic
+from dace import SDFG, Memlet, data, dtypes, properties, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.sdfg import memlets_in_ast
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic import as_basic
@@ -119,8 +120,9 @@ from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.owner_axes import (
     injective_scatter_params,
-    one_writer_folds,
+    one_position,
     owned_by_iteration,
+    windows_meet,
 )
 from dace.transformation.passes.analysis.scatter_reductions import PRIVATIZABLE_OPS
 from dace.transformation.passes.cpu_specialization.hoist_parallel_region import (
@@ -1579,33 +1581,59 @@ def injectively_owned_folds(cut: Cut) -> set[str]:
 
 
 def column_owned_folds(cut: Cut) -> set[str]:
-    """The containers of ``cut`` whose folds all name one position along their target's cut parameter, or touch disjoint
-    elements (:func:`~dace.transformation.passes.analysis.owner_axes.one_writer_folds`): :func:`tile_local` holds the
-    accesses to the cut axis, so each element is then one tile's."""
-    position = symbolic.symbol("__owner")
-    folds: list[tuple[str, subsets.Subset | None]] = []
+    """The containers of ``cut`` every fold of which names its target's cut parameter, and no two folds of which, over
+    all the targets, meet across positions of that parameter (:func:`~dace.transformation.passes.analysis.owner_axes.
+    writes_meet`, ``a[j]`` beside ``a[j + 1]``): :func:`tile_local` holds all accesses of such a fold to one position
+    of that axis, so each element is one tile's."""
+    owned: set[str] = set()
+    shared: set[str] = set()
+    # One name for the cut parameters of all the targets, to compare their writes
+    position = symbolic.symbol("__tile_position")
+    written: dict[str, list[tuple[subsets.Subset, subsets.Subset]]] = {}  # (of one iteration, of the whole map)
     for statement in cut.statements:
         for target in statement.targets:
             state = target_state(statement, target)
+            outer = {}
+            if target.nested is not None:
+                outer = {e.src_conn: e.data for e in statement.state.out_edges(target.nested)}
             for edge in state.scope_subgraph(target.owner).edges():
                 if edge.data.wcr is None or isinstance(edge.src, (nodes.MapEntry, nodes.MapExit)):
                     continue
                 name = state.memlet_path(edge)[-1].dst.data
-                subset = copy.deepcopy(edge.data.get_dst_subset(edge, state))
-                if subset is not None:
-                    subset.replace({symbolic.symbol(target.param): position})
                 if target.nested is not None:
-                    outer = [e.data for e in statement.state.out_edges(target.nested) if e.src_conn == name]
-                    if not outer:
+                    if name not in outer:
                         continue
-                    name = outer[0].data
+                    name = outer[name].data
+                subset = edge.data.get_dst_subset(edge, state)
+                (owned if owned_by_iteration(subset, [target.param]) else shared).add(name)
+            # The edges into the map's exit carry what the maps inside it sweep
+            for edge in state.in_edges(state.exit_node(target.owner)):
+                if edge.data.wcr is None:
+                    continue
+                name = state.memlet_path(edge)[-1].dst.data
+                if target.nested is not None and name not in outer:
+                    continue
+                subset = copy.deepcopy(edge.data.get_dst_subset(edge, state))
+                if subset is None:
+                    shared.add(outer[name].data if target.nested is not None else name)
+                    continue
+                window = propagate_memlet(state, Memlet(data=name, subset=subset), target.owner, False).subset
+                subset.replace({symbolic.symbol(target.param): position})
+                if target.nested is not None:
                     # Inner indices count from the start of the memlet around the nested SDFG
-                    if subset is not None and len(subset) == len(outer[0].subset):
-                        subset.offset(outer[0].subset, negative=False)
-                    else:
-                        subset = None
-                folds.append((name, subset))
-    return one_writer_folds(folds, [str(position)])
+                    around = outer[name]
+                    name = around.data
+                    if len(subset) != len(around.subset):
+                        shared.add(name)
+                        continue
+                    subset.offset(around.subset, negative=False)
+                    window.offset(around.subset, negative=False)
+                written.setdefault(name, []).append((subset, window))
+    facts = SymbolResolver().facts_at(cut.statements[0].state, cut.statements[0].entry)
+    for name, writes in written.items():
+        if not one_position([w for w, _ in writes], {str(position)}) and windows_meet([w for _, w in writes], facts):
+            shared.add(name)
+    return owned - shared
 
 
 def mark_stores_nonatomic(sdfg: SDFG, names: set[str], states: list[SDFGState]) -> None:

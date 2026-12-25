@@ -65,39 +65,20 @@ class SeparableMemlet(MemletPattern):
         data_dims = len(expressions[0])
         self.patterns_per_dim = [None] * data_dims
 
-        overapprox_range = subsets.Range(
-            [
-                (
-                    rb.approx if isinstance(rb, symbolic.SymExpr) else rb,
-                    re.approx if isinstance(re, symbolic.SymExpr) else re,
-                    rs.approx if isinstance(rs, symbolic.SymExpr) else rs,
-                )
-                for rb, re, rs in node_range
-            ]
-        )
+        node_range = exact_range(node_range)
 
         for dim in range(data_dims):
             dexprs = []
             for expr in expressions:
                 expr_dim = expr[dim]
-                if isinstance(expr_dim, symbolic.SymExpr):
-                    dexprs.append(expr_dim.approx)
-                elif isinstance(expr_dim, tuple):
-                    dexprs.append(
-                        (
-                            expr_dim[0].approx if isinstance(expr_dim[0], symbolic.SymExpr) else expr_dim[0],
-                            expr_dim[1].approx if isinstance(expr_dim[1], symbolic.SymExpr) else expr_dim[1],
-                            expr_dim[2].approx if isinstance(expr_dim[2], symbolic.SymExpr) else expr_dim[2],
-                        )
-                    )
+                if isinstance(expr_dim, tuple):
+                    dexprs.append(tuple(exact_part(bound) for bound in expr_dim[:3]))
                 else:
-                    dexprs.append(expr_dim)
+                    dexprs.append(exact_part(expr_dim))
 
             for pattern_class in SeparableMemletPattern.extensions().keys():
                 smpattern = pattern_class()
-                if smpattern.can_be_applied(
-                    dexprs, variable_context, overapprox_range, orig_edges, dim, data_dims, facts
-                ):
+                if smpattern.can_be_applied(dexprs, variable_context, node_range, orig_edges, dim, data_dims, facts):
                     self.patterns_per_dim[dim] = smpattern
                     break
 
@@ -106,36 +87,18 @@ class SeparableMemlet(MemletPattern):
     def propagate(self, array, expressions, node_range, facts: symbolic.Facts):
         result = [(None, None, None)] * len(self.patterns_per_dim)
 
-        overapprox_range = subsets.Range(
-            [
-                (
-                    rb.approx if isinstance(rb, symbolic.SymExpr) else rb,
-                    re.approx if isinstance(re, symbolic.SymExpr) else re,
-                    rs.approx if isinstance(rs, symbolic.SymExpr) else rs,
-                )
-                for rb, re, rs in node_range
-            ]
-        )
+        node_range = exact_range(node_range)
 
         for i, smpattern in enumerate(self.patterns_per_dim):
             dexprs = []
             for expr in expressions:
                 expr_i = expr[i]
-                if isinstance(expr_i, symbolic.SymExpr):
-                    dexprs.append(expr_i.approx)
-                elif isinstance(expr_i, tuple):
-                    dexprs.append(
-                        (
-                            expr_i[0].approx if isinstance(expr_i[0], symbolic.SymExpr) else expr_i[0],
-                            expr_i[1].approx if isinstance(expr_i[1], symbolic.SymExpr) else expr_i[1],
-                            expr_i[2].approx if isinstance(expr_i[2], symbolic.SymExpr) else expr_i[2],
-                            expr.tile_sizes[i],
-                        )
-                    )
+                if isinstance(expr_i, tuple):
+                    dexprs.append((*(exact_part(bound) for bound in expr_i[:3]), expr.tile_sizes[i]))
                 else:
-                    dexprs.append(expr_i)
+                    dexprs.append(exact_part(expr_i))
 
-            result[i] = smpattern.propagate(array, dexprs, overapprox_range, facts)
+            result[i] = smpattern.propagate(array, dexprs, node_range, facts)
 
         # TODO(later): Not necessarily Range (general integer sets)
         return subsets.Range(result)
@@ -2181,6 +2144,7 @@ def propagate_subset(
                 else:
                     tmp_subset_rng.append(s)
             tmp_subset = subsets.Range(tmp_subset_rng)
+        tmp_subset = tighten_clipped_tiles(subset, tmp_subset, params, rng, facts)
 
         # Union edges as necessary
         if new_subset is None:
@@ -2205,6 +2169,9 @@ def propagate_subset(
     # Propagate volume:
     # Number of accesses in the propagated memlet is the sum of the internal
     # number of accesses times the size of the map range set (unbounded dynamic)
+    # ``Range.size`` counts the over-approximation of a ``SymExpr`` bound, a full tile: the exact count of a clipped tile
+    # names the tile's parameter, which nothing outside of its map can read. The memlet is not dynamic for that: a pass
+    # takes a dynamic one for an access that may not happen.
     new_memlet.volume = simplify(
         sum(m.volume for m in memlets) * functools.reduce(lambda a, b: a * b, rng.size(), 1), facts
     )
@@ -2222,8 +2189,71 @@ def propagate_subset(
 def _freesyms(expr) -> set:
     """
     Helper function that either returns free symbols for sympy expressions
-    or an empty set if constant.
+    (both parts of a ``SymExpr``) or an empty set if constant.
     """
+    if isinstance(expr, symbolic.SymExpr):
+        return _freesyms(expr.expr) | _freesyms(expr.approx)
     if isinstance(expr, sympy.Basic):
         return expr.free_symbols
     return set()
+
+
+def exact_part(expr: symbolic.SymbolicType | symbolic.SymExpr) -> symbolic.SymbolicType:
+    """The exact part of a ``SymExpr``, any other expression as it is. The over-approximation may exceed the array:
+    the full tile ``i + T - 1`` of the clipped end ``Min(N - 1, i + T - 1)``."""
+    return expr.expr if isinstance(expr, symbolic.SymExpr) else expr
+
+
+def exact_range(rng: subsets.Range) -> subsets.Range:
+    """``rng`` with every bound its exact part."""
+    dims = zip(rng.ranges, rng.tile_sizes)
+    return subsets.Range([(*(exact_part(bound) for bound in dim), exact_part(tile)) for dim, tile in dims])
+
+
+def clipped_tile_end(
+    end: symbolic.SymbolicType, params: list[str], rng: subsets.Range, facts: symbolic.Facts
+) -> sympy.Expr | None:
+    """The last element all tiles ending at ``end`` reach together, or None if ``end`` is no clipped tile end.
+
+    A clipped tile ends at ``Min(p + k, last) + offset`` for a map parameter ``p``, with nothing else depending on a
+    parameter. The last ``p`` is above ``map end - step``, so where ``k + offset >= step - 1`` and ``last + offset`` is
+    the end of the map, the last tile is clipped exactly there: ``A[i:min(i+T, N)]`` over ``0:N:T`` is ``A[0:N]``.
+    """
+    end = symbolic.pystr_to_symbolic(exact_part(end))
+    clamps = end.atoms(sympy.Min)
+    if len(clamps) != 1:
+        return None
+    clamp = clamps.pop()
+    offset = sympy.expand(end - clamp)
+    names = {str(p): dim for p, dim in zip(params, rng.ranges)}
+
+    def varying(expr: sympy.Expr) -> list[str]:
+        return [str(s) for s in _freesyms(expr) if str(s) in names]
+
+    if len(clamp.args) != 2 or varying(offset):
+        return None
+    for moving, last in (clamp.args, clamp.args[::-1]):
+        if len(varying(moving)) != 1 or varying(last):
+            continue
+        name = varying(moving)[0]
+        param = next(s for s in moving.free_symbols if str(s) == name)
+        reach = sympy.expand(moving - param + offset)
+        _, map_end, step = (symbolic.pystr_to_symbolic(exact_part(bound)) for bound in names[name])
+        if varying(reach) or not symbolic.provably_nonnegative(reach - step + 1, facts):
+            continue
+        if simplify(last + offset - map_end, facts) == 0:
+            return sympy.expand(last + offset)
+    return None
+
+
+def tighten_clipped_tiles(
+    accessed: subsets.Subset, propagated: subsets.Subset, params: list[str], rng: subsets.Subset, facts: symbolic.Facts
+) -> subsets.Subset:
+    """``propagated`` with the end of every dimension of ``accessed`` that is a clipped tile at its exact value."""
+    if not all(isinstance(subset, subsets.Range) for subset in (accessed, propagated, rng)):
+        return propagated
+    ends = [clipped_tile_end(end, params, rng, facts) for _, end, _ in accessed.ranges]
+    if all(end is None for end in ends):
+        return propagated
+    dims = zip(propagated.ranges, propagated.tile_sizes, ends)
+    return subsets.Range([(b, e if end is None else end, s, tile) for (b, e, s), tile, end in dims])

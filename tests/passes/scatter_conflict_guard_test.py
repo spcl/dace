@@ -625,6 +625,131 @@ def test_duplicate_idx_aborts_the_process():
     )
 
 
+def test_build_guard_states_preserves_start_block_during_domain_derivation():
+    """``build_guard_states`` must not make the enclosing region's ``start_block`` ambiguous while
+    deriving the scatter domain (reproduces ``top_k_top_p_sampling``'s loop-scoped indirect scatter
+    with a guarded transient scalar in the same outer loop)."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    batch_size = dace.symbol("batch_size", dtype=dace.int64, positive=True)
+    vocab_size = dace.symbol("vocab_size", dtype=dace.int64, positive=True)
+
+    @dace.program
+    def outer_loop_guarded_scatter(
+        logits: dace.float64[batch_size, vocab_size],
+        perm: dace.int64[batch_size, vocab_size],
+        out: dace.float64[batch_size, vocab_size],
+    ):
+        keys = np.empty((vocab_size,), dtype=np.float64)
+        order = np.empty((vocab_size,), dtype=np.int64)
+        filtered = np.empty((vocab_size,), dtype=np.float64)
+        for b in range(batch_size):
+            for v in range(vocab_size):
+                keys[v] = logits[b, v]
+                order[v] = perm[b, v]
+            # Swap two entries so ``order`` is rebuilt in-loop rather than a verbatim row copy of ``perm``.
+            tmp = order[0]
+            order[0] = order[1]
+            order[1] = tmp
+            threshold = keys[0]
+            for v in range(vocab_size):
+                if keys[v] < threshold:
+                    keys[v] = -1.0
+            for v in range(vocab_size):
+                filtered[order[v]] = keys[v]
+            for v in range(vocab_size):
+                out[b, v] = filtered[v]
+
+    sdfg = outer_loop_guarded_scatter.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True)
+
+    rng = np.random.default_rng(0)
+    b_n, v_n = 3, 16
+    logits = rng.standard_normal((b_n, v_n))
+    perm = np.stack([rng.permutation(v_n).astype(np.int64) for _ in range(b_n)])
+    out = np.zeros_like(logits)
+    sdfg(logits=logits, perm=perm, out=out, batch_size=b_n, vocab_size=v_n)
+
+    ref = np.zeros_like(logits)
+    for b in range(b_n):
+        row = logits[b].copy()
+        row[row < row[0]] = -1.0
+        idx = perm[b].copy()
+        idx[0], idx[1] = idx[1], idx[0]
+        for v in range(v_n):
+            ref[b, idx[v]] = row[v]
+    np.testing.assert_allclose(out, ref, rtol=1e-12, atol=1e-12)
+
+
+def test_build_guard_states_keeps_region_start_block_valid_before_splice():
+    """``build_guard_states`` keeps ``region.start_block`` valid before splicing, and
+    ``splice_guard_before`` updates it even when ``anchor`` has a back-edge."""
+    from dace.transformation.passes.parallelization.contracts.guarded_scatter import splice_guard_before
+    from dace.transformation.passes.scatter_conflict_guard import build_guard_states
+
+    # Acyclic CFG with implicit start_block: adding detached check_state must not make start_block ambiguous.
+    acyclic = dace.SDFG("guard_start_block_acyclic")
+    acyclic.add_array("idx", [8], dace.int64)
+    a_start = acyclic.add_state("entry")
+    acyclic.add_state_after(a_start, "body")
+    a_check, a_trap, a_count, a_sym = build_guard_states(acyclic, "idx", emit_trap=False, derive_domain=False)
+    assert acyclic.start_block is a_start
+    splice_guard_before(acyclic, a_start, a_check, a_trap, a_count, a_sym)
+    assert acyclic.start_block is a_check
+
+    # Cyclic CFG with pinned start_block (in_degree > 0): splice_guard_before must still move start_block to check.
+    cyclic = dace.SDFG("guard_start_block_cyclic")
+    cyclic.add_array("idx", [8], dace.int64)
+    c_start = cyclic.add_state("entry", is_start_block=True)
+    c_body = cyclic.add_state("body")
+    cyclic.add_edge(c_start, c_body, dace.InterstateEdge())
+    cyclic.add_edge(c_body, c_start, dace.InterstateEdge("0"))
+    c_check, c_trap, c_count, c_sym = build_guard_states(cyclic, "idx", emit_trap=False, derive_domain=False)
+    splice_guard_before(cyclic, c_start, c_check, c_trap, c_count, c_sym)
+    assert cyclic.start_block is c_check
+
+
+def test_add_state_before_transfers_pinned_start_block():
+    """``add_state_before`` moves a pinned ``_start_block`` from ``state`` to the prepended state."""
+    # Case 1: cyclic CFG where ``start`` has a back-edge and is pinned.
+    sdfg = dace.SDFG("pinned_cycle_start")
+    start = sdfg.add_state("start", is_start_block=True)
+    body = sdfg.add_state("body")
+    sdfg.add_edge(start, body, dace.InterstateEdge())
+    sdfg.add_edge(body, start, dace.InterstateEdge("0"))
+    pre = sdfg.add_state_before(start, "pre")
+    assert sdfg.start_block is pre
+
+    # Case 2: linear CFG with pinned start followed by a detached state (no stale pin left on ``start``).
+    sdfg2 = dace.SDFG("pinned_linear_start")
+    s0 = sdfg2.add_state("s0", is_start_block=True)
+    s1 = sdfg2.add_state_after(s0, "s1")
+    del s1
+    pre2 = sdfg2.add_state_before(s0, "pre")
+    sdfg2.add_state("detached")
+    assert sdfg2.start_block is pre2
+
+
+def test_insert_row_injective_guard_derives_domain_before_mutating_cfg(monkeypatch):
+    """``insert_row_injective_guard`` derives the scatter domain while ``sdfg``'s original CFG is still intact."""
+    from dace.transformation.passes import scatter_conflict_guard as scg
+
+    sdfg = dace.SDFG("row_guard_intact_cfg")
+    sdfg.add_array("rows", [4, 8], dace.int64)
+    entry = sdfg.add_state("entry", is_start_block=True)
+    seen: list[object] = []
+
+    def spy_domain(graph, idx_name):
+        seen.append((graph.start_block, idx_name, graph.number_of_nodes()))
+        return None
+
+    monkeypatch.setattr(scg, "scatter_index_domain", spy_domain)
+    sym = scg.insert_row_injective_guard(sdfg, "rows")
+    assert sym.startswith("__row_guard_dups_")
+    assert seen == [(entry, "rows", 1)]
+    assert sdfg.start_block.label == "_row_guard_init_rows"
+
+
 if __name__ == "__main__":
     test_s4113_permutation_runs_cleanly()
     test_s491_permutation_runs_cleanly()

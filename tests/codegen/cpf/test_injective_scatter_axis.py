@@ -20,6 +20,7 @@ NTYP = dace.symbol("NTYP", dtype=dace.int64, positive=True)
 NH = dace.symbol("NH", dtype=dace.int64, positive=True)
 
 FACTS = {"nl": [P.INJECTIVE]}
+TWO_TABLES = {"nl": [P.INJECTIVE], "ml": [P.INJECTIVE]}
 
 
 def g_outer(rhoc: dace.float64[NNR], aux: dace.float64[NAT, NGMS], nl: dace.int64[NGMS]):
@@ -34,6 +35,13 @@ def blocked(rhoc: dace.float64[NNR], aux: dace.float64[NAT, NGMS], nl: dace.int6
         for na in range(NAT):
             for ig in range(iblock * blocksize, min(NGMS, (iblock + 1) * blocksize)):
                 rhoc[nl[ig]] = rhoc[nl[ig]] + aux[na, ig]
+
+
+def two_tables(rhoc: dace.float64[NNR], aux: dace.float64[NAT, NGMS], nl: dace.int64[NGMS], ml: dace.int64[NGMS]):
+    for ig in range(NGMS):
+        for na in range(NAT):
+            rhoc[nl[ig]] = rhoc[nl[ig]] + aux[na, ig]
+            rhoc[ml[ig]] = rhoc[ml[ig]] + 2 * aux[na, ig]
 
 
 def shifted(rhoc: dace.float64[NNR], aux: dace.float64[NAT, NGMS], nl: dace.int64[NGMS]):
@@ -92,9 +100,9 @@ def species_flagged(
                         rhoc[nl[ig]] = rhoc[nl[ig]] + aux[na, ig]
 
 
-def lowered(function, name: str) -> tuple[dace.SDFG, str]:
+def lowered(function, name: str, premises: dict = FACTS) -> tuple[dace.SDFG, str]:
     """The CPU CPF of ``function`` with ``nl`` injective."""
-    sdfg = dace.program(premises=FACTS)(function).to_sdfg(simplify=True)
+    sdfg = dace.program(premises=premises)(function).to_sdfg(simplify=True)
     sdfg.name = name
     canonicalize(sdfg, validate=True, validate_all=False, target="cpu")
     finalize_for_target(sdfg, "cpu", validate=True)
@@ -253,6 +261,15 @@ def test_an_index_that_moves_with_the_reduced_axis_stays_a_reduction():
     assert "rhoc_thread_private" in code and "rhoc_range_private" in code, code
 
 
+# Reproducer: each table is distinct, so ``ig`` was shared out without atomics, but ``nl[3]`` and ``ml[7]`` may be the
+# same element: 30 of 30 runs with 8 threads lost updates.
+def test_scatters_through_two_injective_tables_stay_atomic():
+    sdfg, unused_code = lowered(two_tables, "cpf_injective_scatter_two_tables", TWO_TABLES)
+    code = "".join(obj.clean_code for obj in sdfg.generate_code())
+    assert "omp parallel" in code
+    assert "atomic" in code or "private" in code, code
+
+
 if __name__ == "__main__":
     test_an_injective_scatter_shares_out_the_axis_that_loads_the_index()
     test_an_injective_scatter_over_disjoint_blocks_shares_out_the_block_axis()
@@ -261,3 +278,4 @@ if __name__ == "__main__":
     test_an_injective_scatter_after_a_producer_loop_keeps_the_index_axis_outermost()
     test_a_flag_guarded_species_scatter_renders_and_matches()
     test_an_index_that_moves_with_the_reduced_axis_stays_a_reduction()
+    test_scatters_through_two_injective_tables_stay_atomic()

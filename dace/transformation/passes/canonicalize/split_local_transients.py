@@ -20,7 +20,7 @@ from dace import SDFG, InterstateEdge, data, dtypes, subsets
 from dace import graphlib as nx
 from dace.memlet import Memlet
 from dace.sdfg import nodes
-from dace.sdfg.graph import Edge, MultiConnectorEdge
+from dace.sdfg.graph import Edge, MultiConnectorEdge, SubgraphView
 from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -30,7 +30,7 @@ from dace.sdfg.state import (
     SDFGState,
     is_read,
 )
-from dace.sdfg.utils import data_in_edges
+from dace.sdfg.utils import data_in_edges, get_view_node
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.zero_prior import store_nest
@@ -38,14 +38,37 @@ from dace.transformation.passes.privatize_transients import read_before_write, s
 from dace.transformation.transformation import explicit_cf_compatible
 
 
-def rename_in_state(state: SDFGState, old: str, new: str) -> None:
-    """Rename every access of ``old`` in ``state`` to ``new``."""
-    for node in state.data_nodes():
-        if node.data == old:
+def rename_in_state(part: SDFGState | SubgraphView, old: str, new: str) -> None:
+    """Rename every access of ``old`` in ``part``, a state or a piece of one, to ``new``."""
+    for node in part.nodes():
+        if isinstance(node, nodes.AccessNode) and node.data == old:
             node.data = new
-    for edge in state.edges():
+    for edge in part.edges():
         if edge.data.data == old:
             edge.data.data = new
+
+
+def rename_with_views(sdfg: SDFG, parts: list[tuple[SDFGState, SDFGState | SubgraphView]], old: str, new: str) -> None:
+    """Rename ``old`` to ``new`` in ``parts``, the pieces of states that one owner spans, and give the owner's views of
+    it, and views of those, a name of their own where another owner uses the name too: code generation sets a view name
+    to one container."""
+    for unused_state, part in parts:
+        rename_in_state(part, old, new)
+    accesses = [(state, node) for state, part in parts for node in part.nodes() if isinstance(node, nodes.AccessNode)]
+    views: OrderedSet[str] = OrderedSet()
+    for state, node in accesses:
+        if isinstance(sdfg.arrays[node.data], data.View):
+            viewed = get_view_node(state, node)
+            if viewed is not None and viewed.data == new:
+                views.add(node.data)
+    if not views:
+        return
+    mine = {id(node) for unused_state, node in accesses}
+    shared = {node.data for state in sdfg.states() for node in state.data_nodes() if id(node) not in mine}
+    for view in views:
+        if view in shared:
+            fresh = sdfg.add_datadesc(view, copy.deepcopy(sdfg.arrays[view]), find_new_name=True)
+            rename_with_views(sdfg, parts, view, fresh)
 
 
 def enclosing_branch(block: ControlFlowBlock) -> tuple[ConditionalBlock, int] | None:
@@ -243,10 +266,9 @@ class SplitLocalTransients(ppl.Pass):
         for suffix, block in blocks.items():
             new_name = sdfg.add_datadesc(f"{name}_{suffix}", copy.deepcopy(desc), find_new_name=True)
             if isinstance(block, SDFGState):
-                rename_in_state(block, name, new_name)
+                rename_with_views(sdfg, [(block, block)], name, new_name)
             elif isinstance(block, AbstractControlFlowRegion):
-                for state in block.states():
-                    rename_in_state(state, name, new_name)
+                rename_with_views(sdfg, [(state, state) for state in block.states()], name, new_name)
             else:
                 raise TypeError(f"Cannot rename {name} in {type(block).__name__} block {block.label}")
         sdfg.remove_data(name, validate=False)
@@ -287,8 +309,7 @@ class SplitLocalTransients(ppl.Pass):
             used = [o for o in owners if any(home is o for home in homes.values())]
             for loop in used[1:]:
                 fresh = sdfg.add_datadesc(name, desc.clone(), find_new_name=True)
-                for state in (s for s, home in homes.items() if home is loop):
-                    rename_in_state(state, name, fresh)
+                rename_with_views(sdfg, [(s, s) for s, home in homes.items() if home is loop], name, fresh)
                 split += 1
         return split
 
@@ -378,12 +399,10 @@ def split_map_scopes(sdfg: SDFG) -> int:
         if name in named or not all(written_before_read(st, grp) for (st, top), grp in scopes.items()):
             continue
         desc = sdfg.arrays[name]
-        for (state, top), grp in list(scopes.items())[1:]:
+        for state, top in list(scopes)[1:]:
             fresh = sdfg.add_datadesc(name, copy.deepcopy(desc), find_new_name=True)
-            for node in grp:
-                node.data = fresh
-            for edge in state.scope_subgraph(top, include_entry=True, include_exit=True).edges():
-                if edge.data.data == name:
-                    edge.data.data = fresh
+            rename_with_views(
+                sdfg, [(state, state.scope_subgraph(top, include_entry=True, include_exit=True))], name, fresh
+            )
             count += 1
     return count

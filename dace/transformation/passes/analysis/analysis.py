@@ -1682,16 +1682,18 @@ def writes_whole_array(state: SDFGState, edge: Edge[Memlet], desc: dt.Data) -> b
         src = tree_edge.src
         if isinstance(src, nd.LibraryNode) and src.folds_onto_output():
             return False
-    # A write through a view carries the view's full range, whatever reached the view itself.
-    if isinstance(edge.src, nd.AccessNode) and isinstance(edge.src.desc(state), dt.View):
-        view = edge.src.desc(state)
-        into_view = data_in_edges(state, edge.src)
-        if not into_view or not all(writes_whole_array(state, e, view) for e in into_view):
-            return False
+        # A write through a view, also one in a map, carries the view's full range, whatever reached the view itself.
+        if isinstance(src, nd.AccessNode) and isinstance(src.desc(state), dt.View):
+            into_view = data_in_edges(state, src)
+            if not into_view or not all(writes_whole_array(state, e, src.desc(state)) for e in into_view):
+                return False
     # A map exit's subset is the hull of every write joining it (a ring of boundary writes spans the whole grid):
     # one write, propagated alone through its maps, must cover the extent, and its volume must fill that subset
     # (``aa[i, i]`` over a map is ``aa[0:N, 0:N]`` with volume N).
     if isinstance(edge.src, nd.ExitNode):
+        # An edge from outside into the body, as the state of a callback, leaves the exit without an entry
+        if state.entry_node(edge.src) is None:
+            return False
         alone = [propagated_alone(state, leaf) for leaf in state.memlet_tree(edge).leaves() if not leaf.data.is_empty()]
         return any(
             symbolic.provably_equal(memlet.volume, memlet.subset.num_elements())

@@ -226,7 +226,9 @@ def test_a_scatter_into_a_symbolic_array_holds_whole_or_row_copies_per_thread():
     # the rows h_lo..h_hi a pre-pass finds
     assert "((8 * M) <= 1048576)" in code, code
     assert "sizeof(double) * (size_t)(M)" in code, code
-    assert "cpf_min_int64(*h_lo" in code and "cpf_max_int64(*h_hi" in code, code
+    assert re.search(r"cpf_min_int64\((\*h_lo|h_lo\[0\])", code) and re.search(
+        r"cpf_max_int64\((\*h_hi|h_hi\[0\])", code
+    ), code
 
 
 def test_a_fork_note_simplifies_its_trip_counts_and_bounds_a_moving_one():

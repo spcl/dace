@@ -3,9 +3,11 @@
 """``a[j] += ...`` beside ``a[j + 1] += ...``: each fold is distinct per iteration of ``j``, and two threads still meet."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import mark_segment_folds_nonatomic
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.gpu_specialization.owner_axes_to_threads import owner_axes
 
@@ -99,3 +101,27 @@ def test_a_kernel_with_shifted_folds_has_no_owner_axis():
 def test_a_kernel_folding_twice_into_one_element_keeps_its_owner_axis():
     found = owner_axes(*fold_kernel(0))
     assert found is not None and found[0] == {"j"}
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_folds_of_a_nested_body_drop_their_atomics_only_at_one_position(offset):
+    """A nested body of a map over ``j`` folding into ``a[j]`` and ``a[j + offset]``: each is injective in ``j``."""
+    sdfg = dace.SDFG(f"nested_folds_{offset}")
+    sdfg.add_array("a", [N + 1], dace.float64)
+    state = sdfg.add_state()
+    inner = dace.SDFG("body")
+    inner.add_array("o", [N + 1], dace.float64)
+    inner_state = inner.add_state()
+    for index in ("j", f"j + {offset}"):
+        task = inner_state.add_tasklet("f", {}, {"r"}, "r = 1.0")
+        memlet = dace.Memlet(f"o[{index}]", wcr="lambda s, t: s + t")
+        inner_state.add_edge(task, "r", inner_state.add_write("o"), None, memlet)
+    entry, exit_node = state.add_map("cols", {"j": "0:N"}, schedule=dace.ScheduleType.CPU_Multicore)
+    body = state.add_nested_sdfg(inner, {}, {"o"}, symbol_mapping={"j": "j", "N": "N"})
+    state.add_nedge(entry, body, dace.Memlet())
+    memlet = dace.Memlet("a[0:N + 1]", wcr="lambda s, t: s + t")
+    state.add_memlet_path(body, exit_node, state.add_write("a"), src_conn="o", memlet=memlet)
+    sdfg.validate()
+    mark_segment_folds_nonatomic(state, entry)
+    marks = [e.data.wcr_nonatomic for e in inner_state.edges()]
+    assert marks == [offset == 0] * 2, marks

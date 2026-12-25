@@ -71,6 +71,24 @@ def writes_and_reduces(state: SDFGState, inner_map: nodes.MapEntry) -> bool:
     return any(e.data.wcr is None and e.data.data in reduced for e in edges)
 
 
+def reduces_into_shared(state: SDFGState, inner_map: nodes.MapEntry, lanes: nodes.MapEntry) -> bool:
+    """Whether ``inner_map`` reduces into memory the lanes of ``lanes`` share: a lane that ran all of it would add
+    every term once per lane."""
+    for edge in state.out_edges(state.exit_node(inner_map)):
+        if edge.data.wcr is None:
+            continue
+        dst = state.memlet_path(edge)[-1].dst
+        private = (
+            isinstance(dst, nodes.AccessNode)
+            and xfh.contained_in(state, dst, lanes)
+            and dst.desc(state.sdfg).transient
+            and dst.desc(state.sdfg).storage not in (dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared)
+        )
+        if not private:
+            return True
+    return False
+
+
 @properties.make_properties
 class WarpTiling(xf.SingleStateTransformation):
     """
@@ -134,16 +152,15 @@ class WarpTiling(xf.SingleStateTransformation):
         maps_to_stride = xfh.get_internal_scopes(graph, new_me, immediate=True)
         for nstate, nmap in maps_to_stride:
             assert isinstance(nmap, nodes.MapEntry)
-            # Skip sequential maps
-            if nmap.map.schedule == dtypes.ScheduleType.Sequential:
+            # A sequential map and one shorter than a warp run whole in every lane, unless that repeats a reduction
+            whole = nmap.map.schedule == dtypes.ScheduleType.Sequential or (
+                (nmap.map.range.size()[-1] < self.warp_size) == True
+            )
+            if whole and not reduces_into_shared(nstate, nmap, new_me):
                 continue
 
             nsdfg = nstate.parent
             nsdfg_node = nsdfg.parent_nsdfg_node
-
-            # Map cannot be partitioned across a warp
-            if (nmap.map.range.size()[-1] < self.warp_size) == True:
-                continue
 
             bind_lane_symbol(nsdfg, sdfg)
             # Lane ``__tid`` starts ``__tid`` steps in. Shifting the start, not the end, keeps an unsigned

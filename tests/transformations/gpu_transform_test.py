@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for the GPU to-device transformation."""
 
 import numpy as np
@@ -6,6 +7,7 @@ import pytest
 
 import dace
 from dace.transformation.dataflow import GPUTransformLocalStorage
+from dace.transformation.interstate import GPUTransformSDFG
 
 
 @pytest.mark.gpu
@@ -166,6 +168,74 @@ def test_write_subset_dynamic():
     assert np.array_equal(ref, val)
 
 
+def sdfg_with_view_in_map(write: str) -> dace.SDFG:
+    """Every iteration of a map writes two elements of ``A`` through a view."""
+    sdfg = dace.SDFG(f"view_in_map_{write}")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_view("V", [2], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("outer", dict(i="0:4"))
+    inner_entry, inner_exit = state.add_map("inner", dict(j="0:1" if write == "partial" else "0:2"))
+    tasklet = state.add_tasklet("tasklet", {}, {"out"}, "if i > 1: out = 1" if write == "dynamic" else "out = 1")
+    view = state.add_access("V")
+    state.add_nedge(entry, inner_entry, dace.Memlet())
+    state.add_nedge(inner_entry, tasklet, dace.Memlet())
+    wcr = "lambda a, b: a + b" if write == "reduction" else None
+    memlet = dace.Memlet("V[j]", wcr=wcr, dynamic=write == "dynamic")
+    state.add_memlet_path(tasklet, inner_exit, view, src_conn="out", memlet=memlet)
+    state.add_memlet_path(view, exit_node, state.add_write("A"), src_conn="views", memlet=dace.Memlet("A[2*i:2*i + 2]"))
+    return sdfg
+
+
+def copied_to_gpu(sdfg: dace.SDFG) -> set[str]:
+    """The names of the arrays that are copied to the GPU."""
+    return {
+        edge.src.data
+        for state in sdfg.states()
+        for edge in state.edges()
+        if isinstance(edge.src, dace.nodes.AccessNode)
+        and isinstance(edge.dst, dace.nodes.AccessNode)
+        and not edge.src.desc(sdfg).transient
+        and edge.dst.desc(sdfg).storage == dace.StorageType.GPU_Global
+    }
+
+
+@pytest.mark.parametrize("write", ("reduction", "dynamic", "partial", "full"))
+def test_write_through_view(write):
+    """An array is only not copied to the GPU if the map overwrites all of its elements, also through a view."""
+    sdfg = sdfg_with_view_in_map(write)
+    assert sdfg.apply_transformations(GPUTransformSDFG) == 1
+    assert copied_to_gpu(sdfg) == (set() if write == "full" else {"A"})
+
+
+def test_copy_view_to_output():
+    """A view of an input is not a view of the output that it is copied to."""
+    sdfg = dace.SDFG("copy_view_to_output")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("B", [2, 2], dace.float64)
+    sdfg.add_view("V", [2, 2], dace.float64)
+    state = sdfg.add_state()
+    view = state.add_access("V")
+    state.add_edge(state.add_read("A"), None, view, "views", dace.Memlet("A[0:4]"))
+    state.add_nedge(view, state.add_write("B"), dace.Memlet("V[0:2, 0:2] -> [0:2, 0:2]"))
+    sdfg.apply_transformations(GPUTransformSDFG)
+    # Nothing to run on the GPU: the copy stays on the host, and reads A
+    assert not copied_to_gpu(sdfg)
+    source, target = np.arange(8, dtype=np.float64), np.zeros((2, 2))
+    sdfg(A=source, B=target)
+    assert np.array_equal(target, source[:4].reshape(2, 2))
+
+
+@pytest.mark.gpu
+def test_reduction_through_view():
+    sdfg = sdfg_with_view_in_map("reduction")
+    sdfg.name = "reduction_through_view"
+    assert sdfg.apply_transformations(GPUTransformSDFG) == 1
+    result = np.arange(8, dtype=np.float64)
+    sdfg(A=result)
+    assert np.array_equal(result, np.arange(8) + 1)
+
+
 @pytest.mark.parametrize(["transient", "scalar"], [[False, False], [False, True], [True, False], [True, True]])
 def test_free_tasklet(transient, scalar):
     sdfg = dace.SDFG("assign")
@@ -291,6 +361,10 @@ if __name__ == "__main__":
     test_an_indirect_write_keeps_its_copy_in()
     test_write_subset_dynamic()
     test_free_tasklet_connectorless_dependency_edge()
+    for kind in ("reduction", "dynamic", "partial", "full"):
+        test_write_through_view(kind)
+    test_copy_view_to_output()
+    test_reduction_through_view()
     for scalar in [False, True]:
         for transient in [False, True]:
             test_free_tasklet(transient, scalar)

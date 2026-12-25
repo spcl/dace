@@ -286,6 +286,25 @@ def test_warp_reductions_through_two_connectors_add_both_sums():
     np.testing.assert_allclose(y.get(), initial + A.sum(1) + B.sum(1), rtol=1e-12)
 
 
+@pytest.mark.gpu
+def test_warp_reduction_over_fewer_terms_than_lanes_counts_each_once():
+    """A map shorter than a warp still splits its sums: the lanes past its end add the identity."""
+    import cupy as cp
+
+    sdfg, rows = warp_two_connectors("lambda a, b: a + b")
+    [cols] = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry) and n.label == "cols"]
+    cols.map.range = dace.subsets.Range([(0, 7, 1)])
+    cols.map.schedule = dace.ScheduleType.Default
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+
+    m, n = 37, 8
+    rng = np.random.default_rng(0)
+    A, B, initial = rng.random((m, n)), rng.random((m, n)), rng.random(m)
+    y = cp.asarray(initial)
+    sdfg(A=cp.asarray(A), B=cp.asarray(B), y=y, M=m, N=n)
+    np.testing.assert_allclose(y.get(), initial + A.sum(1) + B.sum(1), rtol=1e-12)
+
+
 def test_warp_tiling_skips_an_ordering_edge_into_a_tasklet():
     """An inner map exit ordered before a tasklet by an empty edge (bout_arakawa's GPU kernel) is lane-strided."""
     sdfg = dace.SDFG("warp_ordering_edge_into_tasklet")
@@ -317,4 +336,5 @@ if __name__ == "__main__":
     test_warp_reduction_through_a_shared_connector_adds_every_sum()
     test_a_plain_write_beside_a_reduction_gets_no_lanes()
     test_warp_reductions_through_two_connectors_add_both_sums()
+    test_warp_reduction_over_fewer_terms_than_lanes_counts_each_once()
     test_warp_tiling_skips_an_ordering_edge_into_a_tasklet()
