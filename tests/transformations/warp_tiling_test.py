@@ -308,6 +308,83 @@ def test_warp_reduction_from_a_nested_body_adds_every_product_once(depth):
     np.testing.assert_allclose(y.get(), b + A @ x, rtol=1e-12)
 
 
+def warp_two_consumers_in_a_nested_body(outer_tmp: str | None) -> tuple[dace.SDFG, dace.nodes.MapEntry]:
+    """Every kernel iteration is a nested SDFG whose two maps read its transient row ``tmp``. The kernel's SDFG has no
+    ``tmp`` (``outer_tmp`` None) or an unrelated one of another type and shape."""
+    sdfg = dace.SDFG("warp_two_consumers_in_a_nested_body")
+    body = dace.SDFG("body")
+    for name in ("A", "out1", "out2"):
+        for owner in (sdfg, body):
+            owner.add_array(name, ["M", "N"], dace.float64, storage=dace.StorageType.GPU_Global)
+    body.add_transient("tmp", ["N"], dace.float64, storage=dace.StorageType.GPU_Global)
+    inner = body.add_state()
+    tmp = inner.add_access("tmp")
+    inner.add_mapped_tasklet(
+        "fill",
+        dict(j="0:N"),
+        {"a": dace.Memlet("A[i, j]")},
+        "out = 2 * a",
+        {"out": dace.Memlet("tmp[j]")},
+        input_nodes={"A": inner.add_read("A")},
+        output_nodes={"tmp": tmp},
+        external_edges=True,
+    )
+    for k, name in enumerate(("out1", "out2"), 1):
+        inner.add_mapped_tasklet(
+            f"use{k}",
+            {f"j{k}": "0:N"},
+            {"t": dace.Memlet(f"tmp[j{k}]")},
+            f"out = t + {k}",
+            {"out": dace.Memlet(f"{name}[i, j{k}]")},
+            input_nodes={"tmp": tmp},
+            output_nodes={name: inner.add_write(name)},
+            external_edges=True,
+        )
+    if outer_tmp is not None:
+        sdfg.add_scalar("tmp", dace.int32, transient=True)
+    state = sdfg.add_state()
+    rows, rows_exit = state.add_map("rows", dict(i="0:M"), schedule=dace.ScheduleType.GPU_Device)
+    nest = state.add_nested_sdfg(body, {"A"}, {"out1", "out2"}, {s: s for s in ("M", "N", "i")})
+    whole = {name: dace.Memlet.from_array(name, sdfg.arrays[name]) for name in ("A", "out1", "out2")}
+    state.add_memlet_path(state.add_read("A"), rows, nest, dst_conn="A", memlet=whole["A"])
+    for name in ("out1", "out2"):
+        state.add_memlet_path(nest, rows_exit, state.add_write(name), src_conn=name, memlet=whole[name])
+    sdfg.validate()
+    return sdfg, rows
+
+
+@pytest.mark.parametrize("outer_tmp", [None, "int32 scalar"])
+def test_warp_replica_buffer_has_the_descriptor_of_the_nested_one(outer_tmp):
+    """The buffer of a replicated map is a copy of the one in the map's own SDFG, not of an outer namesake."""
+    # Reproducer: replicate_maps read the outer SDFG's arrays for a buffer of a nested one
+    sdfg, rows = warp_two_consumers_in_a_nested_body(outer_tmp)
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+    sdfg.validate()
+    (body,) = (
+        node.sdfg
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.NestedSDFG) and node.label == "body"
+    )
+    buffers = [desc for desc in body.arrays.values() if desc.transient]
+    assert len(buffers) == 2
+    assert all(desc.is_equivalent(body.arrays["tmp"]) for desc in buffers)
+
+
+@pytest.mark.gpu
+def test_warp_replicated_map_feeds_both_consumers():
+    """Each consumer reads the row its own copy of the producer wrote."""
+    import cupy as cp
+
+    sdfg, rows = warp_two_consumers_in_a_nested_body(None)
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+    m, n = 7, 300
+    A = np.random.default_rng(0).random((m, n))
+    out1, out2 = cp.zeros((m, n)), cp.zeros((m, n))
+    sdfg(A=cp.asarray(A), out1=out1, out2=out2, M=m, N=n)
+    np.testing.assert_allclose(out1.get(), 2 * A + 1, rtol=1e-12)
+    np.testing.assert_allclose(out2.get(), 2 * A + 2, rtol=1e-12)
+
+
 def warp_two_sums_through_one_connector() -> tuple[dace.SDFG, dace.nodes.MapEntry]:
     """``y[i] += A[i, :] @ x + B[i, :] @ x`` with both tasklets folding through one exit connector of the inner map."""
     sdfg = dace.SDFG("warp_two_sums_through_one_connector")
