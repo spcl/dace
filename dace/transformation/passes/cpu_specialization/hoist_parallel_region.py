@@ -168,7 +168,8 @@ SHARED_LIFETIMES = (
 )
 
 
-#: Iterations of work per thread of a hoisted team: the team takes one thread per this many.
+#: Iterations of work per thread of a hoisted team: the team takes one thread per this many. A team that a loop opens
+#: again between other parallel maps takes all threads above this many, else one (:func:`reopened_among_others`).
 PARALLEL_MIN_WORK_PER_THREAD = 1024
 
 
@@ -1132,8 +1133,27 @@ def outline(loop: LoopRegion, sdfg: SDFG, keep_outside: set[str]) -> None:
                 join_team(entry, node.sdfg.nodes()[0])
                 lift_team_shared(node, block, nsdfg, state)
     team, _ = wrap_code_node_in_unit_map(state, nsdfg, dtypes.ScheduleType.CPU_Persistent, "_team")
-    if work is not None:
+    if work is not None and reopened_among_others(state, nsdfg):
+        team.map.omp_parallel_if = f"({symbolic.symstr(work)}) > {PARALLEL_MIN_WORK_PER_THREAD}"
+    elif work is not None:
         team.map.omp_team_work = work / sympy.Integer(PARALLEL_MIN_WORK_PER_THREAD)
+
+
+def reopened_among_others(state: SDFGState, nsdfg: nodes.NestedSDFG) -> bool:
+    """Whether a loop around the team of ``nsdfg`` in ``state`` runs other parallel maps too. libgomp keeps its threads
+    between two regions of one size, and through a region of one thread. A smaller team ends the threads it leaves out,
+    and the next region of all threads starts them again, on every trip."""
+    around = enclosing_loops(state, across_nested=True)
+    if not around:
+        return False
+    inside = {id(node) for node, unused_parent in nsdfg.sdfg.all_nodes_recursive()}
+    return any(
+        isinstance(node, nodes.MapEntry)
+        and node.map.schedule in (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent)
+        and node.map is not state.entry_node(nsdfg).map
+        and id(node) not in inside
+        for node, unused_parent in around[-1].all_nodes_recursive()
+    )
 
 
 def distribute_over_components(loop: LoopRegion) -> list[LoopRegion] | None:
