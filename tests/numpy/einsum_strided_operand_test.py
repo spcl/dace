@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``np.einsum`` over a strided view: the GEMM lowering must read the view's own strides, not dense ones.
 
 A packed column-major operand is contiguous too (``Data.is_packed_fortran_strides``). It is not copied; the GEMM
@@ -7,6 +8,7 @@ copied, same as a strided slice.
 """
 
 import numpy as np
+import pytest
 
 import dace
 from dace.frontend.common.einsum import create_einsum_sdfg
@@ -124,6 +126,21 @@ def test_a_blas_gemm_copies_an_operand_simplify_turned_back_into_a_view():
     assert np.allclose(out, np.einsum("nchw,oc->nohw", x[:, :, 1:7, 2:9], w[:, :, 1, 2]))
 
 
+@pytest.mark.parametrize("step", [1, 2])
+def test_a_matrix_times_vector_keeps_its_layout_beside_a_dimension_of_one_element(step: int):
+    """Reproducer (12-25): the GEMM reads ``x[0, j, k]`` as a matrix over ``(k, j)``. Integrated into its parent, the
+    nested SDFG lost those strides, as ``x`` without its first dimension is a matrix too, over ``(j, k)``."""
+
+    @dace.program
+    def contraction(x: dace.float64[1, 8, 10], y: dace.float64[10], out: dace.float64[1, 8 // step]):
+        out[:] = np.einsum("ijk,k->ij", x[:, ::step, ::step], y[::step])
+
+    rng = np.random.default_rng(0)
+    x, y, out = rng.random((1, 8, 10)), rng.random(10), np.zeros((1, 8 // step))
+    contraction(x, y, out)
+    assert np.allclose(out, np.einsum("ijk,k->ij", x[:, ::step, ::step], y[::step]))
+
+
 if __name__ == "__main__":
     test_einsum_tap_of_weight_view()
     test_einsum_strided_matrix_operand()
@@ -131,3 +148,5 @@ if __name__ == "__main__":
     test_einsum_column_major_output()
     test_einsum_column_major_batch_is_copied()
     test_a_blas_gemm_copies_an_operand_simplify_turned_back_into_a_view()
+    for slice_step in (1, 2):
+        test_a_matrix_times_vector_keeps_its_layout_beside_a_dimension_of_one_element(slice_step)

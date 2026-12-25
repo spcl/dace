@@ -1538,9 +1538,17 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
                 # parent per element of the view, so the step multiplies the stride -- without it
                 # a view of ``A[..., 1:N-1:2]`` reads consecutive elements instead of every other.
                 steps = [r[2] for r in parent_memlet.subset.ranges]
-                view_desc.strides = [
-                    parent_desc.strides[i] * steps[i] for i in range(len(parent_desc.shape)) if i not in unsqueezed_dims
-                ]
+                kept = [i for i in range(len(parent_desc.shape)) if i not in unsqueezed_dims]
+                # A connector with strides of its own keeps them: the GEMM of ``ijk,k->ij`` reads ``x[0, j, k]`` as a
+                # matrix over ``(k, j)``
+                if (
+                    not isinstance(view_desc, data.Array)
+                    or view_desc.is_packed_c_strides()
+                    or all(
+                        symbolic.equal(own, parent_desc.strides[i]) is True for own, i in zip(view_desc.strides, kept)
+                    )
+                ):
+                    view_desc.strides = [parent_desc.strides[i] * steps[i] for i in kept]
             except (ValueError, NotImplementedError):
                 # If unsqueezing fails, we keep the original view descriptor
                 pass
