@@ -12,6 +12,8 @@ import math
 from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import NamedTuple
 
+import sympy
+
 from dace import data, dtypes, symbolic
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import (
@@ -70,6 +72,13 @@ class ParallelWork:
         for name, loop in other.unknown.items():
             if name not in self.unknown or self.unknown[name].iteration.total < loop.iteration.total:
                 self.unknown[name] = loop
+
+    def on_one_thread(self) -> "ParallelWork":
+        """The same work, none of it in parallel."""
+        unknown = {
+            name: Uncounted(loop.reason, False, loop.iteration.on_one_thread()) for name, loop in self.unknown.items()
+        }
+        return ParallelWork(self.total, unknown=unknown)
 
     def sequential_loops(self) -> dict[str, "ParallelWork"]:
         """One iteration of every loop of unknown length that runs one iteration after the other, nested ones too."""
@@ -320,6 +329,11 @@ class Walk:
         return work
 
     def map(self, state: SDFGState, entry: nodes.MapEntry, values: dict[str, int], inside: bool) -> ParallelWork:
+        if not inside and has_one_thread(entry.map):
+            return self.iterations(state, entry, values, True).on_one_thread()
+        return self.iterations(state, entry, values, inside)
+
+    def iterations(self, state: SDFGState, entry: nodes.MapEntry, values: dict[str, int], inside: bool) -> ParallelWork:
         parallel = entry.map.schedule != dtypes.ScheduleType.Sequential
         body = {name: number for name, number in values.items() if name not in entry.map.params}
         for edge in state.in_edges(entry):
@@ -389,3 +403,11 @@ class Walk:
 def free_names(parsed: object) -> set[str]:
     """The names of the free symbols of a parsed expression; a plain number has none."""
     return {str(symbol) for symbol in getattr(parsed, "free_symbols", ())}
+
+
+def has_one_thread(shared: nodes.Map) -> bool:
+    """Whether the team of a parallel map has one thread at any size: ``if(false)`` or ``num_threads(1)``."""
+    condition = shared.omp_parallel_if
+    return shared.omp_num_threads == 1 or (
+        condition is not None and symbolic.pystr_to_symbolic(condition) == sympy.false
+    )
