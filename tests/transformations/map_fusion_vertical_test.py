@@ -4979,3 +4979,41 @@ if __name__ == "__main__":
     test_a_write_in_a_loop_that_always_runs_defines_the_intermediate()
     test_exclusive_fusion_purges_removed_intermediate_data_facts()
     test_inout_split_finds_a_connector_named_otherwise_than_the_intermediate()
+
+
+def read_through_outer_entry() -> SDFG:
+    """Per row: ``T = A + 1``, then ``T = 10 * T + T'``, where ``T'`` reads ``T`` through the entry of the row map and
+    runs after the write because its map also reads the written node."""
+    sdfg = SDFG("read_through_outer_entry")
+    for name in ("A", "T"):
+        sdfg.add_array(name, [4, 5], dace.float64)
+    state = sdfg.add_state()
+    row_entry, row_exit = state.add_map("rows", {"i": "0:4"})
+    write_entry, write_exit = state.add_map("write", {"j": "0:5"})
+    read_entry, read_exit = state.add_map("read", {"j": "0:5"})
+    add = state.add_tasklet("add", {"a"}, {"o"}, "o = a + 1.0")
+    combine = state.add_tasklet("combine", {"new", "old"}, {"o"}, "o = 10.0 * new + old")
+    between, after = state.add_access("T"), state.add_access("T")
+
+    state.add_memlet_path(state.add_read("A"), row_entry, write_entry, add, memlet=dace.Memlet("A[i, j]"), dst_conn="a")
+    state.add_memlet_path(add, write_exit, between, memlet=dace.Memlet("T[i, j]"), src_conn="o")
+    state.add_memlet_path(between, read_entry, combine, memlet=dace.Memlet("T[i, j]"), dst_conn="new")
+    state.add_memlet_path(
+        state.add_read("T"), row_entry, read_entry, combine, memlet=dace.Memlet("T[i, j]"), dst_conn="old"
+    )
+    state.add_memlet_path(combine, read_exit, after, memlet=dace.Memlet("T[i, j]"), src_conn="o")
+    state.add_memlet_path(after, row_exit, state.add_write("T"), memlet=dace.Memlet("T[i, j]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_read_through_the_enclosing_scope_is_not_overtaken_by_the_fusion():
+    """Reproducer (cloudsc_sedimentation on the GPU): fused, the read of ``T`` through the outer entry ran ahead of
+    the write it had followed, and saw the old value."""
+    sdfg = read_through_outer_entry()
+    assert sdfg.apply_transformations_repeated(MapFusionVertical, options={"relaxed_dataflow": True}) == 0
+
+    A = np.random.default_rng(0).random((4, 5))
+    T = np.zeros((4, 5))
+    sdfg(A=A, T=T)
+    np.testing.assert_allclose(T, 11.0 * (A + 1.0))
