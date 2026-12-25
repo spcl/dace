@@ -6,14 +6,21 @@ Each distinct array subset gets its own scalar; write subsets drain out through
 enclosing map exits and read-only subsets source in through map entries, with
 empty-dependency edges enforcing all-writes-before-all-reads. Only all-tasklet
 map bodies are eligible.
+
+A staged write reaches the array only at the end of the body. An access node of its own that reads the element
+after the write, held behind it by ordering edges alone, therefore reads the scalar as well. Where the scalar
+cannot serve an access that is ordered with the write, the container stays in memory in that body.
 """
 
 import copy
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import dace
-from dace import SDFG, dtypes, subsets
+from dace import SDFG, dtypes, subsets, symbolic
+from dace import graphlib as nx
 from dace.memlet import Memlet
+from dace.sdfg.facts_analysis import SymbolResolver
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -204,11 +211,75 @@ class StageGlobalArrayThroughScalars(ppl.Pass):
                     return True
         return False
 
+    @classmethod
+    def later_reads(
+        cls,
+        state: "dace.SDFGState",
+        bridge: dace.nodes.AccessNode,
+        producers: list[MultiConnectorEdge[Memlet]],
+        consumers: list[MultiConnectorEdge[Memlet]],
+        in_body: Callable[[dace.nodes.Node], bool],
+    ) -> list[tuple[dace.nodes.AccessNode, str]] | None:
+        """The access nodes of the body that nothing writes and that read behind ``bridge`` what ``producers`` write,
+        each with its element. They have to read the staged scalar.
+
+        None if the array has to hold the value before the end of the body, because another access it is ordered with
+        cannot take the scalar: a read or a write that may touch the element without naming the same one, a later
+        write that adds to it, or a read behind two writes without an order."""
+        name = bridge.data
+        facts = SymbolResolver().facts_at(state)
+
+        def meet(a: subsets.Subset | None, b: subsets.Subset | None) -> bool:
+            return a is None or b is None or subsets.intersects(a, b, facts) is not symbolic.Truth.FALSE
+
+        def elements(edges: Iterable[MultiConnectorEdge[Memlet]]) -> dict[str, subsets.Subset | None]:
+            found = (cls._array_side_subset(e, name) for e in edges if not e.data.is_empty())
+            return {cls._subset_key(subset): subset for subset in found}
+
+        written = elements(producers)
+
+        def meets_written(subset: subsets.Subset | None) -> bool:
+            return any(meet(subset, own) for own in written.values())
+
+        same = [n for n in state.data_nodes() if n is not bridge and n.data == name and in_body(n)]
+        stores = {n: [e for e in state.in_edges(n) if not e.data.is_empty()] for n in same}
+        before, after = nx.ancestors(state.nx, bridge), nx.descendants(state.nx, bridge)
+
+        # What the bridge reads without writing it comes from the array: no write of the body may be under way
+        for key, subset in elements(consumers).items():
+            earlier = [own for n in same if n in before for own in elements(stores[n]).values()]
+            if key not in written and (meets_written(subset) or any(meet(subset, own) for own in earlier)):
+                return None
+
+        found: list[tuple[dace.nodes.AccessNode, str]] = []
+        for node in same:
+            if node not in after:
+                continue
+            for store in stores[node]:
+                subset = cls._array_side_subset(store, name)
+                if meets_written(subset) and (cls._subset_key(subset) not in written or store.data.wcr is not None):
+                    return None
+            own_writes = elements(stores[node])
+            reads = {k: r for k, r in elements(state.out_edges(node)).items() if k not in own_writes}
+            if not any(meets_written(read) for read in reads.values()):
+                continue
+            if stores[node] or len(reads) != 1 or not reads.keys() <= written.keys():
+                return None
+            ((key, read),) = reads.items()
+            above = nx.ancestors(state.nx, node)
+            others = [n for n in same if n in above and any(meet(w, read) for w in elements(stores[n]).values())]
+            if any(n in after for n in others):
+                continue  # It reads what a later write stored
+            if any(n not in before for n in others):
+                return None
+            found.append((node, key))
+        return found
+
     # Collection
     def _collect_occurrences(
         self, state: "dace.SDFGState"
-    ) -> list[tuple[dace.nodes.AccessNode, list[MultiConnectorEdge[Memlet]], list[MultiConnectorEdge[Memlet]]]]:
-        # Enumerate every stageable bridge in ``state``.
+    ) -> list[tuple[dace.nodes.AccessNode, list, list, list[tuple[dace.nodes.AccessNode, str]]]]:
+        # Enumerate every stageable bridge in ``state`` with its producers, its consumers and its later reads.
         sdfg = state.sdfg
         eligible = self._eligible_map_bodies(state)
         body_owner: dict[dace.nodes.Node, dace.nodes.MapEntry] = {}
@@ -220,7 +291,8 @@ class StageGlobalArrayThroughScalars(ppl.Pass):
         # tasklet / access node IS "in body" -- accept all of them.
         nsdfg_internal = self._is_nsdfg_inside_map_body(sdfg)
 
-        occurrences: list[tuple[dace.nodes.AccessNode, list, list]] = []
+        in_memory: set[tuple[str, dace.nodes.MapEntry | None]] = set()
+        occurrences: list[tuple[dace.nodes.AccessNode, list, list, list[tuple[dace.nodes.AccessNode, str]]]] = []
         for node in state.data_nodes():
             desc = sdfg.arrays.get(node.data)
             if desc is None or desc.transient:
@@ -276,8 +348,15 @@ class StageGlobalArrayThroughScalars(ppl.Pass):
                 continue
             if any(not self._is_single_element(self._array_side_subset(e, node.data)) for e in producers + consumers):
                 continue
-            occurrences.append((node, producers, consumers))
-        return occurrences
+            later = self.later_reads(
+                state, node, producers, consumers, lambda n, owner=owning_entry: body_owner.get(n) is owner
+            )
+            if later is None:
+                in_memory.add((node.data, owning_entry))
+                continue
+            occurrences.append((node, producers, consumers, later))
+        # One write that has to reach the array at once leaves the container alone in the whole body
+        return [found for found in occurrences if (found[0].data, body_owner.get(found[0])) not in in_memory]
 
     # Rewrite
     def _apply_multi(
@@ -287,6 +366,7 @@ class StageGlobalArrayThroughScalars(ppl.Pass):
         bridge: dace.nodes.AccessNode,
         producers: list[MultiConnectorEdge[Memlet]],
         consumers: list[MultiConnectorEdge[Memlet]],
+        later: list[tuple[dace.nodes.AccessNode, str]],
     ) -> bool:
         # Replace the bridge with one scalar per distinct subset plus dep edges.
         array_name = bridge.data
@@ -359,6 +439,19 @@ class StageGlobalArrayThroughScalars(ppl.Pass):
                 written = e.data.get_dst_subset(e, state)
                 state.remove_edge(e)
                 state.add_edge(sn, None, e.dst, e.dst_conn, Memlet(data=sn.data, subset="0", other_subset=written))
+
+        # A later read keeps its own node and with it its place in the order, now of the scalar
+        for node, k in later:
+            again = state.add_access(scalar_nodes[k].data)
+            for e in state.in_edges(node):
+                state.add_nedge(e.src, again, Memlet())
+            state.add_nedge(scalar_nodes[k], again, Memlet())
+            for e in state.out_edges(node):
+                read = Memlet()
+                if not e.data.is_empty():
+                    read = Memlet(data=again.data, subset="0", other_subset=e.data.get_dst_subset(e, state))
+                state.add_edge(again, None, e.dst, e.dst_conn, read)
+            state.remove_node(node)
 
         for x in exits:
             self._purge_bridge_scope_edges(state, bridge, x, array_name, direction="drain")
@@ -541,10 +634,10 @@ class StageGlobalArrayThroughScalars(ppl.Pass):
         # Stage every eligible bridge in ``sdfg`` and recurse into NSDFGs.
         count = 0
         for state in sdfg.states():
-            for bridge, producers, consumers in self._collect_occurrences(state):
+            for bridge, producers, consumers, later in self._collect_occurrences(state):
                 if bridge not in state.nodes():
                     continue
-                if self._apply_multi(sdfg, state, bridge, producers, consumers):
+                if self._apply_multi(sdfg, state, bridge, producers, consumers, later):
                     count += 1
             for node in state.nodes():
                 if isinstance(node, dace.nodes.NestedSDFG):
