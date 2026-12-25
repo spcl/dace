@@ -907,8 +907,9 @@ def nested_write_target(
 
 def lanes_sharing(state, node, written):
     """The thread-block map around ``node``, nested SDFGs included, whose lanes all write the elements ``written``
-    (none of its parameters selects them), or ``None``."""
-    used = {str(symbol) for symbol in written.free_symbols}
+    (none of its parameters selects them), or ``None``. ``written`` is ``None`` where the memlet does not say which
+    elements it writes: no lane is then known to have its own."""
+    used = set() if written is None else {str(symbol) for symbol in written.free_symbols}
     while node is not None:
         scope = state.entry_node(node)
         while scope is not None:
