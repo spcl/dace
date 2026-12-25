@@ -1698,18 +1698,29 @@ class DaceFunction(sympy.Function):
 def as_integers(expr: sympy.Expr) -> sympy.Expr:
     """``expr`` over integer symbols of the same names, for operands that are integers by definition. A ``Dummy`` (a
     proof's slack) stays distinct from every other one: two slacks share a name, not a value."""
-    return expr.xreplace(
-        {
-            s: sympy.Dummy(s.name, integer=True) if isinstance(s, sympy.Dummy) else sympy.Symbol(s.name, integer=True)
-            for s in expr.free_symbols
-            if isinstance(s, sympy.Symbol)
-        }
-    )
+    replacements = {
+        s: sympy.Dummy(s.name, integer=True) if isinstance(s, sympy.Dummy) else sympy.Symbol(s.name, integer=True)
+        for s in expr.free_symbols
+        if isinstance(s, sympy.Symbol) and s.is_integer is not True
+    }
+    return expr.xreplace(replacements) if replacements else expr
 
 
 def integral_quotient(quotient: sympy.Expr) -> bool:
     """Whether a quotient of integer division operands is an integer: the operands are integers by definition."""
-    return as_integers(quotient).is_integer is True
+    if quotient.is_integer is True:
+        return True
+    expr = as_integers(quotient)
+    if isinstance(expr, sympy.Mul):
+        # SymPy's ``Mul._eval_is_integer`` only proves ``True`` with no denominator or a single even integer
+        # denominator; a symbolic or odd integer denominator falls through to parity/sign queries across every
+        # factor just to return ``False`` or ``None``.
+        for arg in expr.args:
+            if isinstance(arg, sympy.Pow) and arg.exp.is_negative and arg.base.is_Integer is not True:
+                return False
+            if isinstance(arg, sympy.Rational) and not arg.is_Integer and arg.q % 2 != 0:
+                return False
+    return expr.is_integer is True
 
 
 def ceiling_div(numerator: sympy.Expr, step: sympy.Expr) -> sympy.Expr:
@@ -1724,28 +1735,239 @@ def ceiling_div(numerator: sympy.Expr, step: sympy.Expr) -> sympy.Expr:
     return folded.xreplace({s: names[s.name] for s in folded.free_symbols if isinstance(s, sympy.Symbol)})
 
 
+def top_level_symbols(expr: sympy.Basic) -> set[sympy.Symbol]:
+    """Symbols appearing in the polynomial skeleton (Add/Mul/Pow) of ``expr``, not solely inside Function calls."""
+    found: set[sympy.Symbol] = set()
+    stack = [expr]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, sympy.Symbol):
+            found.add(node)
+        elif isinstance(node, (sympy.Add, sympy.Mul)):
+            stack.extend(node.args)
+        elif isinstance(node, sympy.Pow):
+            stack.append(node.base)
+            if not node.exp.is_Number:
+                stack.append(node.exp)
+    return found
+
+
 def split_divisible_terms(x, y) -> tuple[sympy.Basic, sympy.Basic] | None:
     """
     Split ``x`` as ``quotient * y + remainder`` when every divisible term can be extracted, else ``None``.
 
     Per-term splitting reaches symbolic divisors that SymPy does not cancel over an Add.
     """
-    whole = sympy.cancel(x / y)
-    if integral_quotient(whole):
-        return whole, sympy.S.Zero
-    quotient, remainder = sympy.S.Zero, sympy.S.Zero
-    for term in sympy.Add.make_args(x):
-        candidate = term / y
-        if integral_quotient(candidate):
-            quotient += candidate
-        else:
-            remainder += term
-    return None if quotient.is_zero else (quotient, remainder)
+    if x == y:
+        return sympy.S.One, sympy.S.Zero
+    if x.is_zero:
+        return sympy.S.Zero, sympy.S.Zero
+    y_syms = y.free_symbols
+    if y_syms and not (y_syms <= x.free_symbols):
+        return None
+    if isinstance(x, sympy.Add):
+        quotient, remainder = sympy.S.Zero, sympy.S.Zero
+        for term in x.args:
+            if y_syms and not (y_syms <= term.free_symbols):
+                remainder += term
+                continue
+            candidate = term / y
+            if integral_quotient(candidate):
+                quotient += candidate
+            else:
+                remainder += term
+        if remainder.is_zero:
+            return quotient, sympy.S.Zero
+        if not y_syms or (
+            y_syms <= remainder.free_symbols and (y.atoms(sympy.Function) or y_syms <= top_level_symbols(remainder))
+        ):
+            whole = sympy.cancel(remainder / y)
+            if integral_quotient(whole):
+                return quotient + whole, sympy.S.Zero
+        return None if quotient.is_zero else (quotient, remainder)
+    direct = x / y
+    if integral_quotient(direct):
+        return direct, sympy.S.Zero
+    if not y_syms or y.atoms(sympy.Function) or y_syms <= top_level_symbols(x):
+        whole = sympy.cancel(direct)
+        if integral_quotient(whole):
+            return whole, sympy.S.Zero
+    return None
+
+
+def term_sign(expr: sympy.Basic) -> int | None:
+    """Fast sound sign classification: ``2`` (>0), ``1`` (>=0), ``0`` (0), ``-1`` (<=0), ``-2`` (<0), or ``None``.
+
+    Avoids SymPy's ``Add._eval_is_extended_{positive,negative,nonnegative,nonpositive}`` / ``_monotonic_sign`` fallback
+    on multi-variable mixed-sign sums of slacks inside :meth:`py_floor.eval`."""
+    if expr.is_Number:
+        if expr.is_zero:
+            return 0
+        return 2 if expr.is_positive else -2
+    if isinstance(expr, sympy.Symbol):
+        if expr.is_positive is True:
+            return 2
+        if expr.is_nonnegative is True:
+            return 1
+        if expr.is_negative is True:
+            return -2
+        if expr.is_nonpositive is True:
+            return -1
+        return None
+    if isinstance(expr, sympy.Pow):
+        base_s = term_sign(expr.base)
+        if isinstance(expr.exp, sympy.Integer):
+            if expr.exp.is_even:
+                if base_s in (2, -2):
+                    return 2
+                if expr.exp > 0 and expr.base.is_real is True:
+                    return 1
+            elif base_s is not None:
+                return base_s
+        if base_s == 2 and expr.exp.is_real is True:
+            return 2
+        return None
+    if isinstance(expr, sympy.Mul):
+        sign = 2
+        for arg in expr.args:
+            arg_s = term_sign(arg)
+            if arg_s is None:
+                return None
+            if arg_s == 0:
+                return 0
+            if arg_s < 0:
+                sign = -sign
+                arg_s = -arg_s
+            if arg_s == 1:
+                sign = 1 if sign > 0 else -1
+        return sign
+    if isinstance(expr, sympy.Add):
+        saw_pos = saw_neg = saw_nonneg = saw_nonpos = False
+        for term in expr.args:
+            s = term_sign(term)
+            if s is None:
+                return None
+            if s == 2:
+                saw_pos = True
+            elif s == 1:
+                saw_nonneg = True
+            elif s == -2:
+                saw_neg = True
+            elif s == -1:
+                saw_nonpos = True
+        if not saw_neg and not saw_nonpos:
+            return 2 if saw_pos else 1 if saw_nonneg else 0
+        if not saw_pos and not saw_nonneg:
+            return -2 if saw_neg else -1 if saw_nonpos else 0
+        return None
+    if isinstance(expr, IntegerDivision):
+        if term_sign(expr.args[0]) in (0, 1, 2) and term_sign(expr.args[1]) == 2:
+            return 1
+        return None
+    if isinstance(expr, (ipow, sympy.Abs)):
+        if expr.is_positive is True:
+            return 2
+        if expr.is_nonnegative is True:
+            return 1
+        return None
+    return None
+
+
+def fast_nonnegative(expr: sympy.Basic) -> bool:
+    """Whether ``expr`` is provably nonnegative, without triggering SymPy's ``_monotonic_sign`` on multi-var sums."""
+    sign = term_sign(expr)
+    if sign is not None:
+        return sign >= 0
+    if isinstance(expr, sympy.Mul):
+        coeff, rest = expr.as_coeff_Mul()
+        if coeff != 1:
+            if coeff.is_positive:
+                return fast_nonnegative(rest)
+            if coeff.is_negative:
+                return fast_nonpositive(rest)
+        if any(
+            isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and term_sign(arg) is None for arg in expr.args
+        ):
+            return False
+    if isinstance(expr, sympy.Add) and len(expr.free_symbols) >= 2:
+        const, rest = expr.as_coeff_Add()
+        if const.is_zero or term_sign(rest) not in (0, 1, 2):
+            return False
+    return expr.is_nonnegative is True
+
+
+def fast_nonpositive(expr: sympy.Basic) -> bool:
+    """Whether ``expr`` is provably nonpositive, without triggering SymPy's ``_monotonic_sign`` on multi-var sums."""
+    sign = term_sign(expr)
+    if sign is not None:
+        return sign <= 0
+    if isinstance(expr, sympy.Mul):
+        coeff, rest = expr.as_coeff_Mul()
+        if coeff != 1:
+            if coeff.is_positive:
+                return fast_nonpositive(rest)
+            if coeff.is_negative:
+                return fast_nonnegative(rest)
+        if any(
+            isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and term_sign(arg) is None for arg in expr.args
+        ):
+            return False
+    if isinstance(expr, sympy.Add) and len(expr.free_symbols) >= 2:
+        const, rest = expr.as_coeff_Add()
+        if const.is_zero or term_sign(rest) not in (0, -1, -2):
+            return False
+    return expr.is_nonpositive is True
+
+
+def fast_positive(expr: sympy.Basic) -> bool:
+    """Whether ``expr`` is provably positive, without triggering SymPy's ``_monotonic_sign`` on multi-var sums."""
+    sign = term_sign(expr)
+    if sign is not None:
+        return sign == 2
+    if isinstance(expr, sympy.Mul):
+        coeff, rest = expr.as_coeff_Mul()
+        if coeff != 1:
+            if coeff.is_positive:
+                return fast_positive(rest)
+            if coeff.is_negative:
+                return fast_negative(rest)
+        if any(
+            isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and term_sign(arg) is None for arg in expr.args
+        ):
+            return False
+    if isinstance(expr, sympy.Add) and len(expr.free_symbols) >= 2:
+        const, rest = expr.as_coeff_Add()
+        if const.is_zero or term_sign(rest) not in (0, 1, 2):
+            return False
+    return expr.is_positive is True
+
+
+def fast_negative(expr: sympy.Basic) -> bool:
+    """Whether ``expr`` is provably negative, without triggering SymPy's ``_monotonic_sign`` on multi-var sums."""
+    sign = term_sign(expr)
+    if sign is not None:
+        return sign == -2
+    if isinstance(expr, sympy.Mul):
+        coeff, rest = expr.as_coeff_Mul()
+        if coeff != 1:
+            if coeff.is_positive:
+                return fast_negative(rest)
+            if coeff.is_negative:
+                return fast_positive(rest)
+        if any(
+            isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and term_sign(arg) is None for arg in expr.args
+        ):
+            return False
+    if isinstance(expr, sympy.Add) and len(expr.free_symbols) >= 2:
+        const, rest = expr.as_coeff_Add()
+        if const.is_zero or term_sign(rest) not in (0, -1, -2):
+            return False
+    return expr.is_negative is True
 
 
 def rounds_like_flooring(x, y, remainder) -> bool:
     """Whether C's truncating ``/`` computes the floor for both divisions of the split (nonnegative over positive)."""
-    return bool(y.is_positive and x.is_nonnegative and remainder.is_nonnegative)
+    return bool(fast_positive(y) and fast_nonnegative(x) and fast_nonnegative(remainder))
 
 
 #: The integer division heads: an integer, nonnegative over a nonnegative dividend and a positive divisor. SymPy looks up
@@ -1755,7 +1977,9 @@ IntegerDivision = type(
     (DaceFunction,),
     {
         "_eval_is_integer": lambda self: True,
-        "_eval_is_nonnegative": lambda self: True if self.args[0].is_nonnegative and self.args[1].is_positive else None,
+        "_eval_is_nonnegative": lambda self: (
+            True if fast_positive(self.args[1]) and fast_nonnegative(self.args[0]) else None
+        ),
     },
 )
 
@@ -1777,7 +2001,7 @@ class py_floor(IntegerDivision):
             if integral_quotient(quotient):
                 return quotient
         # C's ``/`` floors where the dividend is nonnegative over a positive divisor, or both are nonpositive
-        if (x.is_nonnegative and y.is_positive) or (x.is_nonpositive and y.is_negative):
+        if (fast_positive(y) and fast_nonnegative(x)) or (fast_negative(y) and fast_nonpositive(x)):
             return int_floor(x, y)
         # A divisor that may be zero divides nothing: folding ``py_floor(i, i)`` to 1 asserts
         # ``i != 0``, which no assumption established, and it costs the expression its only symbol.
@@ -3886,7 +4110,7 @@ def simplify_under(expr: SymbolicType, facts: Facts) -> SymbolicType:
         # sympy's relational simplify differentiates its sides, and a side holding a comparison inside a function
         # (CloudSC's ``IfExpr(OR(ztp1[...] >= rtt, ...), 1.0, f)``) fails there: such an expression stays as written
         try:
-            under = sympy.simplify(under)
+            under = simplify_under_expr(under)
         except (AttributeError, TypeError, ValueError):
             pass
     result = under.xreplace(facts.slacks)
@@ -3901,6 +4125,54 @@ def simplify_under(expr: SymbolicType, facts: Facts) -> SymbolicType:
             if isinstance(s, sympy.Symbol)
         }
     )
+
+
+def is_integer_product_factor(node: sympy.Basic) -> bool:
+    """Whether ``node`` is an integer-arithmetic expression without denominators or combining functions (so a product
+    of factors with distinct unique symbols cannot cancel across factors)."""
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (sympy.Integer, sympy.Symbol)):
+            continue
+        if isinstance(cur, (sympy.Add, sympy.Mul)):
+            stack.extend(cur.args)
+        elif isinstance(cur, sympy.Pow):
+            if not (isinstance(cur.exp, sympy.Integer) and cur.exp > 0):
+                return False
+            stack.append(cur.base)
+        elif isinstance(cur, (IntegerDivision, CMod, py_mod, sympy.Min, sympy.Max, sympy.floor, sympy.ceiling)):
+            stack.extend(cur.args)
+        else:
+            return False
+    return True
+
+
+def simplify_under_expr(under: sympy.Expr) -> sympy.Expr:
+    """Simplify ``under`` for :func:`simplify_under`, factoring independent integer product dimensions (such as 5-D
+    array volumes containing integer divisions or extrema) per factor instead of letting ``sympy.simplify`` expand the
+    full multivariate product."""
+    if type(under) is sympy.Mul and len(under.args) >= 2 and all(is_integer_product_factor(a) for a in under.args):
+        non_int = [a for a in under.args if not isinstance(a, sympy.Integer)]
+        if len(non_int) >= 2 and any(a.atoms(sympy.Function) for a in non_int):
+            counts: dict[sympy.Symbol, int] = {}
+            factor_syms = [a.free_symbols for a in non_int]
+            for syms in factor_syms:
+                for sym in syms:
+                    counts[sym] = counts.get(sym, 0) + 1
+            if all(any(counts[sym] == 1 for sym in syms) for syms in factor_syms):
+                simplified = []
+                for factor in under.args:
+                    if (
+                        isinstance(factor, (sympy.Integer, sympy.Symbol))
+                        or _is_primitive_linear_form(factor)
+                        or _is_product_simplify_fixed_point(factor)
+                    ):
+                        simplified.append(factor)
+                    else:
+                        simplified.append(sympy.simplify(factor))
+                return sympy.Mul(*simplified)
+    return sympy.simplify(under)
 
 
 # Not cached itself: ``simplify_under`` is, and records the orders a cached proof relied on in each caller's facts, which
