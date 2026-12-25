@@ -560,6 +560,39 @@ x += 3
     assert count_depth_code(code14) == 4, "Depth should be 4"
 
 
+@pytest.mark.parametrize("reduce", [False, True])
+@pytest.mark.parametrize("size", [1, 4])
+def test_nested_sdfg_output_reduction_work(reduce: bool, size: int):
+    """Count the parent's reduction of a value produced by a nested SDFG."""
+    child = dace.SDFG("multiply_nested")
+    child.add_array("x", [size], dace.float64)
+    child.add_array("y", [size], dace.float64)
+    body = child.add_state()
+    body.add_mapped_tasklet(
+        "multiply",
+        {"i": f"0:{size}"},
+        {"v": dace.Memlet("x[i]")},
+        "p = 2 * v",
+        {"p": dace.Memlet("y[i]")},
+        external_edges=True,
+    )
+
+    parent = dace.SDFG("nested_output")
+    parent.add_array("x", [size], dace.float64)
+    parent.add_array("out", [size], dace.float64)
+    state = parent.add_state()
+    nested = state.add_nested_sdfg(child, inputs={"x"}, outputs={"y"})
+    state.add_edge(state.add_read("x"), None, nested, "x", dace.Memlet(f"x[0:{size}]"))
+    output = dace.Memlet(f"out[0:{size}]", wcr="lambda a, b: a + b" if reduce else None)
+    state.add_edge(nested, "y", state.add_write("out"), None, output)
+    parent.validate()
+
+    results = {}
+    analyze_sdfg(parent, results, get_tasklet_work_depth, [], False)
+    expected = 2 if reduce else 1
+    assert results[get_uuid(parent)] == (size * expected, expected)
+
+
 if __name__ == "__main__":
     test_map_write_conflict_work(False)
     test_map_write_conflict_work(True)
@@ -576,3 +609,6 @@ if __name__ == "__main__":
         test_assumption_system_contradictions(assumptions)
 
     test_depth_counter_vs_work_counter()
+    for size in (1, 4):
+        test_nested_sdfg_output_reduction_work(False, size)
+        test_nested_sdfg_output_reduction_work(True, size)
