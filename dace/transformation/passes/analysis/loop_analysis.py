@@ -28,7 +28,7 @@ from dace.sdfg.state import (
     SDFGState,
     is_written,
 )
-from dace.sdfg.type_inference import true_integer_divisions
+from dace.sdfg.type_inference import has_division, true_integer_divisions
 
 if TYPE_CHECKING:
     from dace.properties import CodeBlock
@@ -231,16 +231,16 @@ def fixed_iteration_space(loop: LoopRegion) -> bool:
     return loop_header_names(loop).isdisjoint(written := written_names(loop)) and loop.loop_variable not in written
 
 
-def integer_loop_condition(loop: LoopRegion) -> str:
-    """The condition of ``loop`` as text, with a bound such as ``n / 2`` on two integers rounded to the last integer
-    the loop variable reaches."""
+def integer_loop_condition(loop: LoopRegion) -> str | None:
+    """The condition of ``loop`` as text, with a bound such as ``n / 2 + 1`` on integers rounded to the last integer the
+    loop variable reaches. ``None`` if the condition has a quotient without an exact integer form (``n / 3 + 0.5``)."""
     text = loop.loop_condition.as_string
     if "/" not in text:
         return text
     sdfg = loop.sdfg
     types = {loop.loop_variable: dtypes.int64, **sdfg.symbols, **{name: d.dtype for name, d in sdfg.arrays.items()}}
-    condition = ast.parse(text.strip(), mode="eval").body
-    return astutils.unparse(true_integer_divisions(condition, types))
+    condition = true_integer_divisions(ast.parse(text.strip(), mode="eval").body, types)
+    return None if has_division(condition) else astutils.unparse(condition)
 
 
 def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
@@ -249,9 +249,12 @@ def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
     """
     if loop.loop_variable is None or loop.loop_variable == "":
         return None
+    text = integer_loop_condition(loop)
+    if text is None:
+        return None
     end: symbolic.SymbolicType | None = None
     a = sympy.Wild("a")
-    condition = symbolic.pystr_to_symbolic(integer_loop_condition(loop))
+    condition = symbolic.pystr_to_symbolic(text)
     itersym = symbolic.pystr_to_symbolic(loop.loop_variable)
     match = condition.match(itersym < a)
     if match:
@@ -773,35 +776,40 @@ def assigned_symbols(region: AbstractControlFlowRegion) -> OrderedSet[str]:
     return names
 
 
-def carried_symbol(loop: LoopRegion) -> str | None:
-    """A symbol ``loop`` assigns that an iteration may read before it assigned it, so its value comes from the iteration
-    before; ``None`` if there is none. A chain ``t = x > c; flag = t or n`` in one iteration carries nothing. Every
-    use of a symbol assigned only inside a block of the body counts: that block may not assign it."""
+def exposed_symbols(block: ControlFlowBlock, names: set[str]) -> set[str]:
+    """Those of ``names`` that a run of ``block`` may read before an interstate edge inside ``block`` assigned them: in
+    a state (memlets, tasklets, symbol mappings of nested SDFGs), a loop header, a branch condition, or on an edge."""
+    if isinstance(block, SDFGState):
+        return names & {str(s) for s in block.free_symbols}
+    exposed = names & control_reads(block, nested=False, edges=False)
+    if isinstance(block, ConditionalBlock):
+        return exposed.union(*(exposed_symbols(branch, names) for _, branch in block.branches))
+    if isinstance(block, AbstractControlFlowRegion):
+        exposed |= exposed_in_graph(block, names)
+    return exposed
 
-    def names_of(rhs: str) -> set[str]:
-        return {str(symbol) for symbol in symbolic.pystr_to_symbolic(rhs).free_symbols}
 
-    own_edges = loop.edges()
-    setters = {name: [e for e in own_edges if name in e.data.assignments] for name in interstate_assigned(loop)}
-    reads: list[tuple[ControlFlowBlock, str]] = []
-    for block in loop.nodes():
-        used = {str(s) for s in block.free_symbols} if isinstance(block, SDFGState) else set(control_reads(block))
-        reads += [(block, name) for name in sorted(used & setters.keys())]
-        if not isinstance(block, SDFGState):
-            for edge in block.all_interstate_edges():
-                for rhs in edge.data.assignments.values():
-                    reads += [(block, name) for name in sorted(names_of(rhs) & setters.keys())]
-    for edge in own_edges:
-        used = set().union(*map(names_of, edge.data.assignments.values()), edge.data.condition.get_free_symbols())
-        reads += [(edge.src, name) for name in sorted(used & setters.keys())]
-    for block, name in reads:
+def exposed_in_graph(region: AbstractControlFlowRegion, names: set[str]) -> set[str]:
+    """:func:`exposed_symbols` of the blocks and edges of ``region``, without the header of a loop."""
+    reads = [(block, exposed_symbols(block, names)) for block in region.nodes()]
+    reads += [(edge.src, names & {str(s) for s in edge.data.read_symbols()}) for edge in region.edges()]
+    exposed: set[str] = set()
+    for name in set().union(*(used for _, used in reads)):
 
         def without_setting(start: ControlFlowBlock, name: str = name) -> list[ControlFlowBlock]:
-            return [edge.dst for edge in loop.out_edges(start) if edge not in setters[name]]
+            return [edge.dst for edge in region.out_edges(start) if name not in edge.data.assignments]
 
-        if block in reachable(loop.start_block, without_setting):
-            return name
-    return None
+        unset = reachable(region.start_block, without_setting)
+        if any(name in used and block in unset for block, used in reads):
+            exposed.add(name)
+    return exposed
+
+
+def carried_symbol(loop: LoopRegion) -> str | None:
+    """A symbol ``loop`` assigns that an iteration may read before it assigned it, so its value comes from the iteration
+    before; ``None`` if there is none. A chain ``t = x > c; flag = t or n`` in one iteration carries nothing. A symbol
+    that only a block of the body assigns is not assigned after that block, which may not have run the assignment."""
+    return min(exposed_in_graph(loop, interstate_assigned(loop)), default=None)
 
 
 def interstate_assigned(region: AbstractControlFlowRegion) -> set[str]:
