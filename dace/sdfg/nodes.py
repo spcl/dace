@@ -12,7 +12,7 @@ import pydoc
 import warnings
 from collections.abc import Iterable, KeysView
 from copy import deepcopy as dcpy
-from typing import Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 import sympy as sp
 
@@ -132,6 +132,11 @@ class Node:
         "ignored everywhere else. Never a directive: nothing in the "
         "pipeline dispatches on it. None when nothing was recorded.",
     )
+
+    if TYPE_CHECKING:
+        # Type-only: every concrete node class defines a ``label``; the base does not.
+        @property
+        def label(self) -> str: ...
 
     def __init__(self, in_connectors=None, out_connectors=None):
         # Convert connectors to typed connectors with autodetect type. A plain set is sorted: its iteration order

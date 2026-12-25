@@ -7,7 +7,7 @@ import itertools
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 import networkx as nx
 from ordered_set import OrderedSet
@@ -853,6 +853,10 @@ class OrderedMultiDiGraph(OrderedDiGraph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
         """Whether ``edge``, this exact object, is an edge of the graph; O(1)."""
         return edge in self._edges
 
+    if TYPE_CHECKING:
+        # Type-only: the runtime edges are MultiEdge objects; no override, so no extra call per query.
+        def edges(self) -> list[MultiEdge[EdgeT]]: ...
+
     def in_edges(self, node) -> list[MultiEdge[EdgeT]]:
         return super().in_edges(node)
 
@@ -908,6 +912,14 @@ class OrderedMultiDiConnectorGraph(OrderedMultiDiGraph[NodeT, EdgeT], Generic[No
             e.reverse()
         for n, (in_edges, out_edges) in self._nodes.items():
             self._nodes[n] = (out_edges, in_edges)
+
+    if TYPE_CHECKING:
+        # Type-only: the runtime edges are MultiConnectorEdge objects; no override, so no extra call per query.
+        # fmt: off
+        def edges(self) -> list[MultiConnectorEdge[EdgeT]]: ...
+        def all_edges(self, *nodes: NodeT) -> Iterable[MultiConnectorEdge[EdgeT]]: ...
+        def edge_bfs(self, node: NodeT | Sequence[NodeT], reverse: bool = False) -> Iterable[MultiConnectorEdge[EdgeT]]: ...
+        # fmt: on
 
     def in_edges(self, node) -> list[MultiConnectorEdge[EdgeT]]:
         return super().in_edges(node)
