@@ -2887,7 +2887,8 @@ def works_without(loop: LoopRegion, branch: ConditionalBlock) -> bool:
 def invariant_case(loop: LoopRegion, context: ContractContext) -> tuple[int, str] | None:
     """``(position, condition)`` of the one-branch conditional storing what kept ``loop`` a loop. ``None`` where the
     version without that branch gains nothing: a reduction maps the loop with the branch in it, or no other work is
-    left in the loop."""
+    left in the loop. ``None`` too for a scratch buffer of the loop: it passes no value on, so the proof of its privacy
+    lifts the loop with the branch in it, and a version now would pin the loop before the form allows that proof."""
     # Cheap structural filter first: a loop without a one-branch conditional is never a candidate
     if not any(
         isinstance(block, ConditionalBlock) and len(block.branches) == 1 for block in loop.all_control_flow_blocks()
@@ -2898,6 +2899,10 @@ def invariant_case(loop: LoopRegion, context: ContractContext) -> tuple[int, str
         return None
     found = invariant_branch_storing(loop, refusal.container)
     if found is None:
+        return None
+    lift_context = context.session.bind(loop_to_map.LoopLift(), loop.sdfg).lift_context
+    unused, scratch = loop_to_map.split_loop_containers(loop.sdfg, OrderedSet(loop.states()), lift_context)
+    if refusal.container in scratch:
         return None
     contract = frozenset({refusal.container})
     if not context.session.verdict(loop, contract, contract).accepted:
