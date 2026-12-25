@@ -451,7 +451,7 @@ def _precise_write_subset(origin: MultiConnectorEdge[Memlet]) -> subsets.Subset 
     return origin.data.subset
 
 
-def _slot_indexed_by_every_param(map_entry: MapEntry, subset: subsets.Subset) -> bool:
+def slot_indexed_by_every_param(map_entry: MapEntry, subset: subsets.Subset) -> bool:
     """Every map param names a bare index of the one-element write subset (one slot per iteration)."""
     indices = {str(lb) for lb, _, _ in as_range(subset).ranges}
     return all(param in indices for param in map_entry.map.params)
@@ -499,7 +499,7 @@ def _is_lifted_reduction_wcr(sdfg: SDFG, state: SDFGState, edge: MultiConnectorE
     # A lift nested in a top-level map leaves its folded value on the OUTER map's exit: ``Reduce -wcr->
     # MapExit -> AN``, one slot per iteration, so each lane resolves its own accumulator. Match that
     # boundary by shape (a Reduce feeding the exit, every param a bare slot index), never an origin mark.
-    return isinstance(origin.src, Reduce) and _slot_indexed_by_every_param(map_entry, subset)
+    return isinstance(origin.src, Reduce) and slot_indexed_by_every_param(map_entry, subset)
 
 
 def boundary_carries_same_wcr(sd: SDFG, edge: MultiConnectorEdge[Memlet]) -> bool:

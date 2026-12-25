@@ -585,9 +585,7 @@ def unlowerable_tasklet_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> 
                 )
                 continue
             tasklet.code = unguarded_code(tasklet, guarded, {})
-        lowers = not converter._unclassified_by_any_detector(owner, tasklet) or converter._composite_shape(
-            owner, tasklet
-        )
+        lowers = not converter.unclassified_by_any_detector(owner, tasklet) or converter.composite_shape(owner, tasklet)
         tasklet.code = code
         if not lowers:
             yield (
@@ -2275,7 +2273,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             return None
         return detect_const_assign(tasklet)
 
-    def _unclassified_by_any_detector(self, inner_state: SDFGState, tasklet: Tasklet) -> bool:
+    def unclassified_by_any_detector(self, inner_state: SDFGState, tasklet: Tasklet) -> bool:
         # True if no tile-op detector matches ``tasklet``; mirrors ``_convert_one`` dispatch.
         if self._detect_conditional_write(tasklet) is not None:
             return False
@@ -2311,7 +2309,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             return False
         return True
 
-    def _composite_shape(self, inner_state: SDFGState, tasklet: Tasklet) -> dict | None:
+    def composite_shape(self, inner_state: SDFGState, tasklet: Tasklet) -> dict | None:
         # Describe a pure-arithmetic straight-line tasklet, else None. One AST parse.
         # Multi-output is allowed only as an order-respecting output DAG: every
         # out-connector assigned exactly once, and an out-connector read only after
@@ -2398,7 +2396,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             edges = per_conn.get(name, [])
             if len(edges) != 1:
                 return None
-        if not self._unclassified_by_any_detector(inner_state, tasklet):
+        if not self.unclassified_by_any_detector(inner_state, tasklet):
             return None
         return {
             "body": body,
@@ -2410,12 +2408,12 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             "read_later": set(out_refs),
         }
 
-    def _decompose_state_composites(self, inner_state: SDFGState) -> int:
+    def decompose_state_composites(self, inner_state: SDFGState) -> int:
         # Replace every decomposable composite of one state by single-op tasklets sharing
         # identical subexpressions through one tile temp. All-or-nothing per state.
         cands: list[tuple[Tasklet, dict]] = []
         for node in [n for n in inner_state.nodes() if isinstance(n, Tasklet)]:
-            shape = self._composite_shape(inner_state, node)
+            shape = self.composite_shape(inner_state, node)
             if shape is not None:
                 cands.append((node, shape))
         if not cands:
@@ -2471,17 +2469,17 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             if len(flat) < 2:
                 return 0
             chains.append(flat)
-        plan = self._plan_shared_emission(inner_state, cands, chains)
+        plan = self.plan_shared_emission(inner_state, cands, chains)
         if plan is None:
             return 0
         for spec in plan["tasklets"]:
             probe = Tasklet("verify_decomp", dict.fromkeys(spec["inputs"]), {spec["output"]: None}, spec["code"])
-            if not self._classifies_single_op(probe):
+            if not self.classifies_single_op(probe):
                 return 0
-        self._apply_shared_plan(inner_state, cands, plan)
+        self.apply_shared_plan(inner_state, cands, plan)
         return len(cands)
 
-    def _classifies_single_op(self, tasklet: Tasklet) -> bool:
+    def classifies_single_op(self, tasklet: Tasklet) -> bool:
         # Stateless detector check for a planned single-op statement; pair/augassign detectors need graph edges.
         return (
             self._detect_conditional_write(tasklet) is not None
@@ -2499,7 +2497,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             or self._detect_binop(tasklet) is not None
         )
 
-    def _plan_shared_emission(
+    def plan_shared_emission(
         self, inner_state: SDFGState, cands: list[tuple[Tasklet, dict]], chains: list[list[str]]
     ) -> dict | None:
         # Canonical temp per SSA statement so identical computations share a temp; finals stay per-output.
@@ -2602,12 +2600,12 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             for token in sorted(set(re.findall(r"@@(.*?)@@", spec["rhs"])), key=len, reverse=True):
                 code = code.replace(f"@@{token}@@", token)
             spec["code"] = f"{spec['output']} = {code}"
-        dtypes = self._shared_temp_dtypes(inner_state, cands, specs)
+        dtypes = self.shared_temp_dtypes(inner_state, cands, specs)
         if dtypes is None:
             return None
         return {"tasklets": specs, "dtypes": dtypes}
 
-    def _shared_temp_dtypes(
+    def shared_temp_dtypes(
         self, inner_state: SDFGState, cands: list[tuple[Tasklet, dict]], specs: list[dict]
     ) -> dict | None:
         # Dtype per canonical temp via the rigorous SSA inference; symbols fall back as SplitTasklets does.
@@ -2632,7 +2630,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             return None
         return inferred
 
-    def _apply_shared_plan(self, inner_state: SDFGState, cands: list[tuple[Tasklet, dict]], plan: dict) -> None:
+    def apply_shared_plan(self, inner_state: SDFGState, cands: list[tuple[Tasklet, dict]], plan: dict) -> None:
         # Materialize the verified plan: shared tile temps, single-op tasklets, rewired edges.
         widths = tuple(int(w) for w in self.body_widths)
         subset = ", ".join(f"0:{w}" for w in widths)
@@ -2710,9 +2708,9 @@ class ConvertTaskletsToTileOps(ppl.Pass):
                     seen_pairs.add((id(final), id(dst)))
                     inner_state.add_order(final, dst)
 
-    def _decompose_shared_composites(self, inner_sdfg: SDFG) -> int:
+    def decompose_shared_composites(self, inner_sdfg: SDFG) -> int:
         # Decompose the decomposable composites of every body state.
-        return sum(self._decompose_state_composites(inner_state) for inner_state in inner_sdfg.states())
+        return sum(self.decompose_state_composites(inner_state) for inner_state in inner_sdfg.states())
 
     def _convert_inner(self, inner_sdfg: SDFG, iter_vars: tuple[str, ...]) -> int:
         # Walk every state of ``inner_sdfg`` and convert recognised tasklets.
@@ -2744,7 +2742,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             params = map_entry.map.params
             iter_vars = tuple(params[len(params) - len(self.body_widths) :])
             try:
-                self._decompose_shared_composites(nsdfg_node.sdfg)
+                self.decompose_shared_composites(nsdfg_node.sdfg)
                 total += self._convert_inner(nsdfg_node.sdfg, iter_vars)
             except VectorizeUnsupported as unsupported:
                 # A body shape no tile op expresses leaves this map scalar, not the whole kernel.

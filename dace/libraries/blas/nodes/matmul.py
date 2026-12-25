@@ -26,7 +26,7 @@ def _matrix_subset_size(subset):
     return matrix_view(subset)[0]
 
 
-def _collapsed_matrix(node, connector, size, strides):
+def collapsed_operand(node, connector, size, strides):
     """The matrix a ``Gemm`` reads an N-D operand as, from the split its node declares for ``connector``, else ``None``."""
     from dace.libraries.blas.nodes.gemm import Gemm  # Avoid import loop
 
@@ -106,7 +106,7 @@ def _get_matmul_operands(node, state, sdfg, name_lhs="_a", name_rhs="_b", name_o
             outer_array = sdfg.data(dace.sdfg.find_input_arraynode(state, edge).data)
             strides = stepped_strides(outer_array, edge.data.subset)
             squeezed_strides = [s for i, s in enumerate(strides) if i in squeezed_dims] or [1]
-            collapsed = _collapsed_matrix(node, edge.dst_conn, size, strides)
+            collapsed = collapsed_operand(node, edge.dst_conn, size, strides)
             if collapsed:
                 squeezed_size, squeezed_strides = collapsed
             res = edge, outer_array, size, strides, squeezed_size, squeezed_strides
@@ -122,7 +122,7 @@ def _get_matmul_operands(node, state, sdfg, name_lhs="_a", name_rhs="_b", name_o
             outer_array = sdfg.data(dace.sdfg.find_output_arraynode(state, edge).data)
             strides = stepped_strides(outer_array, edge.data.subset)
             squeezed_strides = [s for i, s in enumerate(strides) if i in squeezed_dims] or [1]
-            collapsed = _collapsed_matrix(node, name_out, size, strides)
+            collapsed = collapsed_operand(node, name_out, size, strides)
             if collapsed:
                 squeezed_size, squeezed_strides = collapsed
             res_out = edge, outer_array, size, strides, squeezed_size, squeezed_strides
