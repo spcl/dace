@@ -901,6 +901,7 @@ class ExpandTransformation(PatternTransformation):
 
     def apply(self, state, sdfg, *args, **kwargs):
         node = state.node(self.subgraph[type(self)._match_node])
+        before, after = list(state.predecessors(node)), list(state.successors(node))
         if isinstance(node, nd.LibraryNode):
             if node.expansions_overwrite_outputs:
                 fold_outputs_through_scratch(state, sdfg, node)
@@ -962,6 +963,8 @@ class ExpandTransformation(PatternTransformation):
         sdutil.change_edge_dest(state, node, expansion)
         sdutil.change_edge_src(state, node, expansion)
         state.remove_node(node)
+        # Copies of operands and results that were put around the node keep its order
+        sdutil.order_inserted_nodes(state, expansion, before, after)
 
         # Fix nested schedules and aliasing
         if isinstance(expansion, nd.NestedSDFG):

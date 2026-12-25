@@ -6,7 +6,6 @@ from numbers import Real
 from typing import Any, NamedTuple
 
 import numpy as np
-from ordered_set import OrderedSet
 
 import dace
 from dace import Memlet, data, dtypes, subsets, symbolic
@@ -731,8 +730,6 @@ def place_prior_operand(node: nodes.LibraryNode, state: "dace.SDFGState", in_out
         same_memory(node, state, connector, connector) and walked_strides(sdfg, edge) == walked_strides(sdfg, write)
     ):
         return
-    # The copy overwrites what the output holds, which every other input may still have to be computed from
-    before = [e.src for e in state.in_edges(node) if e is not edge and not isinstance(e.src, nodes.EntryNode)]
     if base_container(state, edge, True) == base_container(state, write, False) and (
         subsets.intersects(edge.data.subset, write.data.subset, sdfg.facts()) is not symbolic.Truth.FALSE
         or edge.data.data != write.data.data
@@ -752,10 +749,9 @@ def place_prior_operand(node: nodes.LibraryNode, state: "dace.SDFGState", in_out
         _, held = add_copy(state, edge, name, subsets.Range.from_array(scratch))
         state.remove_edge(edge)
         edge = state.add_edge(held, None, node, connector, Memlet.from_array(name, scratch))
-    entry, copied = add_copy(state, edge, write.data.data, write.data.subset)
-    for source in OrderedSet(before):
-        if source is not edge.src:
-            state.add_nedge(source, entry, Memlet())
+    # The copy overwrites what the output holds, which the other inputs may still have to be computed from:
+    # ``ExpandTransformation.apply`` orders it behind them
+    _, copied = add_copy(state, edge, write.data.data, write.data.subset)
     state.remove_edge(edge)
     state.add_edge(copied, None, node, connector, Memlet(data=write.data.data, subset=dc(write.data.subset)))
 
