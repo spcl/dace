@@ -1145,6 +1145,7 @@ def test_scalar_recurrence_in_an_inner_loop_is_not_worth_a_team():
     assert_declined(sdfg, "a repair inside an inner loop with no worksharing map costs a barrier per trip")
 
 
+@pytest.mark.filterwarnings("error:.*Use of uninitialized transient")
 def test_loop_local_transient_crossing_two_map_scopes_stays_outside_the_nest():
     """A scope-lifetime transient would move INTO the outlined nest, one copy per thread -- condition (T).
 
@@ -1167,9 +1168,7 @@ def test_loop_local_transient_crossing_two_map_scopes_stays_outside_the_nest():
     (nest,) = [n for n in sdfg.all_nodes_recursive() if isinstance(n[0], nd.NestedSDFG)]
     assert "t" not in nest[0].sdfg.arrays or not nest[0].sdfg.arrays["t"].transient
     a = np.zeros(6)
-    # Intentional notice: the outlined nest trips the conservative check; the oracle proves defined.
-    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "t" in state "nested_sdfg_parent"'):
-        sdfg(a=a, N=6)
+    sdfg(a=a, N=6)
     assert np.allclose(a, 2.0)
 
 
@@ -1367,6 +1366,7 @@ def scratch_in_the_body_sdfg(name):
     return sdfg
 
 
+@pytest.mark.filterwarnings("error:.*Use of uninitialized transient")
 def test_strip_mine_keeps_a_column_scratch_outside_the_tiles():
     """A map-local array a tile touches only at its own columns is allocated once, outside the tile loop; one at
     a fixed position is each tile's own. Outlined, the column scratch was a WHOLE-extent copy per tile call
@@ -1378,10 +1378,7 @@ def test_strip_mine_keeps_a_column_scratch_outside_the_tiles():
     assert nest.sdfg.arrays["s"].transient, "a scratch at a fixed position stays private to the tile"
     a = np.random.default_rng(3).random((37, 37))
     ref = sweep_reference(a, lambda prev, row: 2.0 * prev + 1.0)
-    # Intentional notice: the nest's validation pass trips the conservative uninitialized check the oracle proved
-    # defined.
-    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "t" in state "nested_sdfg_parent"'):
-        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
+    matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def nested_scratch_sdfg(name):
@@ -1636,6 +1633,7 @@ def test_strip_mine_takes_a_row_fill_loop_as_one_map():
         matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
+@pytest.mark.filterwarnings("error:.*Use of uninitialized transient")
 def test_strip_mine_refuses_a_neighbour_read_between_two_maps():
     """``t[i]`` written by one map and ``t[i + 1]`` read by the next: the read crosses a tile edge within
     one trip, which only the barrier between the two ``omp for`` orders. The team hoist takes it."""
@@ -1652,9 +1650,7 @@ def test_strip_mine_refuses_a_neighbour_read_between_two_maps():
     assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
     a = np.random.default_rng(12).random((37, 37))
     ref = sweep_reference(a, lambda prev, cur: np.concatenate([prev[1:], cur[-1:]]))
-    # Intentional notice: the tiled nest trips the conservative check; the oracle proves defined.
-    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "t" in state "nested_sdfg_parent"'):
-        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
+    matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def test_strip_mine_refuses_maps_of_different_extents():

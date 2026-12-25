@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from dace.properties import CodeBlock
     from dace.sdfg import SDFG
     from dace.sdfg import graph as gr
-    from dace.sdfg.nodes import ConsumeEntry
+    from dace.sdfg.nodes import AccessNode, ConsumeEntry
     from dace.sdfg.state import ControlFlowRegion, SDFGState
 
 ###########################################
@@ -756,6 +756,22 @@ def edge_into_exit_from_outside(state: "SDFGState") -> "gr.MultiConnectorEdge[Me
     return None
 
 
+def stored_before_read(state: "SDFGState", node: "AccessNode") -> bool:
+    """Whether every read of ``node`` is in a nested SDFG that first stores, in the same run, each element it reads.
+    What another scope or another run stores does not count."""
+    from dace.sdfg.nodes import NestedSDFG
+    from dace.transformation.passes.scalar_fission import AccessIndex, CarriedDefinition, DefiniteWrites
+
+    reads = [edge for edge in state.out_edges(node) if not edge.data.is_empty()]  # the others only order
+    for leaf in (leaf for edge in reads for leaf in state.memlet_tree(edge).leaves()):
+        body, name = leaf.dst, leaf.dst_conn
+        if not isinstance(body, NestedSDFG) or body.sdfg is None or name not in body.out_connectors:
+            return False
+        if CarriedDefinition(DefiniteWrites(name, body.sdfg.facts()), AccessIndex(body.sdfg)).exposed(body.sdfg):
+            return False
+    return True
+
+
 def _consume_condition_scope_symbols(sdfg: "SDFG", state: "SDFGState", entry: "ConsumeEntry") -> set[str]:
     """Find stop-condition symbols originating in this or an enclosing dataflow scope."""
     from dace.sdfg import nodes as nd
@@ -909,6 +925,7 @@ def validate_state(
                 if loop_state.in_degree(loop_node) > 0:
                     loop_written_transients.add(loop_node.data)
 
+    read_uninitialized: list[nd.AccessNode] = []
     for nid, node in enumerate(state.nodes()):
         # Reference check
         if id(node) in references:
@@ -1038,7 +1055,7 @@ def validate_state(
                     and node.data not in loop_written_transients
                 ):
                     if node.setzero == False:
-                        warnings.warn(f'WARNING: Use of uninitialized transient "{node.data}" in state "{state.label}"')
+                        read_uninitialized.append(node)
 
                 # Register initialized transients
                 if arr.transient and state.in_degree(node) > 0:
@@ -1566,6 +1583,11 @@ def validate_state(
                 if e.dst_conn == "set":
                     continue
                 raise error
+
+    # Only now: looking into the bodies that read them needs a valid state
+    for node in read_uninitialized:
+        if not stored_before_read(state, node):
+            warnings.warn(f'WARNING: Use of uninitialized transient "{node.data}" in state "{state.label}"')
 
     if Config.get_bool("experimental.check_race_conditions"):
         from dace.sdfg.state import SymbolResolver
