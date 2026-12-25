@@ -231,6 +231,83 @@ def test_warp_reduction_leaving_the_kernel_counts_the_global_once():
     np.testing.assert_allclose(y.get(), initial + A @ x, rtol=1e-12)
 
 
+def warp_matvec_nested_body(depth: int) -> tuple[dace.SDFG, dace.nodes.MapEntry]:
+    """``warp_matvec_leaves`` with the product ``depth`` nested SDFGs deep, each connector the whole of ``y``."""
+    sdfg = dace.SDFG("warp_matvec_nested_body")
+    body = dace.SDFG("body")
+    for name, shape in (("A", ["M", "N"]), ("x", ["N"]), ("y", ["M"])):
+        sdfg.add_array(name, shape, dace.float64, storage=dace.StorageType.GPU_Global)
+        body.add_array(name, shape, dace.float64, storage=dace.StorageType.GPU_Global)
+    inner = body.add_state()
+    mult = inner.add_tasklet("mult", {"a", "v"}, {"out"}, "out = a * v")
+    inner.add_edge(inner.add_read("A"), None, mult, "a", dace.Memlet("A[i, j]"))
+    inner.add_edge(inner.add_read("x"), None, mult, "v", dace.Memlet("x[j]"))
+    inner.add_edge(mult, "out", inner.add_write("y"), None, dace.Memlet("y[i]", wcr="lambda a, b: a + b"))
+    symbols = {s: s for s in ("M", "N", "i", "j")}
+    for _ in range(depth - 1):
+        outer = dace.SDFG("body")
+        for name, desc in body.arrays.items():
+            outer.add_datadesc(name, desc.clone())
+        middle = outer.add_state()
+        body.name = "innermost"
+        node = middle.add_nested_sdfg(body, {"A", "x"}, {"y"}, symbols)
+        for name in ("A", "x"):
+            middle.add_edge(middle.add_read(name), None, node, name, dace.Memlet.from_array(name, outer.arrays[name]))
+        into_y = dace.Memlet("y[i]", wcr="lambda a, b: a + b")
+        middle.add_edge(node, "y", middle.add_write("y"), None, into_y)
+        body = outer
+    state = sdfg.add_state()
+    rows, rows_exit = state.add_map("rows", dict(i="0:M"), schedule=dace.ScheduleType.GPU_Device)
+    cols, cols_exit = state.add_map("cols", dict(j="0:N"))
+    nest = state.add_nested_sdfg(body, {"A", "x"}, {"y"}, symbols)
+    for name in ("A", "x"):
+        state.add_memlet_path(
+            state.add_read(name),
+            rows,
+            cols,
+            nest,
+            dst_conn=name,
+            memlet=dace.Memlet.from_array(name, sdfg.arrays[name]),
+        )
+    into_y = dace.Memlet("y[i]", wcr="lambda a, b: a + b")
+    state.add_memlet_path(nest, cols_exit, rows_exit, state.add_write("y"), src_conn="y", memlet=into_y)
+    sdfg.validate()
+    return sdfg, rows
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_warp_reduction_restates_the_nested_connector_as_the_partial(depth):
+    """The lanes' partial replaces the accumulator on the whole memlet tree, the nested SDFG's connector included."""
+    # Reproducer: qe_regterg, "Connector describes Array (nvec, nkb), not the container" in BlockTileKernels
+    sdfg, rows = warp_matvec_nested_body(depth)
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+    sdfg.validate()
+    dace.sdfg.propagation.propagate_memlets_sdfg(sdfg)
+    connectors = [
+        (node.sdfg.arrays["y"], parent.sdfg.arrays[parent.out_edges(node)[0].data.data])
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.NestedSDFG) and node.label in ("body", "innermost")
+    ]
+    assert len(connectors) == depth
+    assert all(isinstance(inside, dace.data.Scalar) and isinstance(out, dace.data.Scalar) for inside, out in connectors)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("depth", [1, 2])
+def test_warp_reduction_from_a_nested_body_adds_every_product_once(depth):
+    """The nested body folds into the lane partial, which is then added to ``y[i]``."""
+    import cupy as cp
+
+    sdfg, rows = warp_matvec_nested_body(depth)
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+    m, n = 37, 300
+    rng = np.random.default_rng(0)
+    A, x, b = rng.random((m, n)), rng.random(n), rng.random(m)
+    y = cp.asarray(b)
+    sdfg(A=cp.asarray(A), x=cp.asarray(x), y=y, M=m, N=n)
+    np.testing.assert_allclose(y.get(), b + A @ x, rtol=1e-12)
+
+
 def warp_two_sums_through_one_connector() -> tuple[dace.SDFG, dace.nodes.MapEntry]:
     """``y[i] += A[i, :] @ x + B[i, :] @ x`` with both tasklets folding through one exit connector of the inner map."""
     sdfg = dace.SDFG("warp_two_sums_through_one_connector")
