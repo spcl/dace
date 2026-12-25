@@ -264,7 +264,8 @@ def move_epilogue_after(state: SDFGState, target: Target) -> None:
     epilogue = {n for written in host_writes for n in state.bfs_nodes(written)}
     if epilogue:
         kernels = [n for n in state.nodes() if n not in epilogue]
-        xfh.state_fission(SubgraphView(state, kernels), label=f"{state.label}_kernels")
+        # A device container that only the copy back reads belongs to the epilogue alone
+        xfh.state_fission(SubgraphView(state, kernels), label=f"{state.label}_kernels", allow_isolated_nodes=False)
 
 
 @properties.make_properties
