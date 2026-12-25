@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 import sympy
+from ordered_set import OrderedSet
 
 from dace import data, dtypes, symbolic, utils
 from dace.properties import CodeBlock, make_properties
@@ -490,13 +491,14 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
             outer_symbols, outer_assignments, node_names = names.outer()
             names.discard(nsdfg_state)
 
-        inner_assignments = set()
+        # Ordered: the assignments of the inlined edges, and so the generated code, follow the renaming below
+        inner_assignments: OrderedSet[str] = OrderedSet()
         for e in nsdfg.all_interstate_edges():
             inner_assignments |= e.data.assignments.keys()
         edge_assigned = set(inner_assignments)
-        loop_variables = {
+        loop_variables = OrderedSet(
             b.loop_variable for b in nsdfg.all_control_flow_blocks() if isinstance(b, LoopRegion) and b.loop_variable
-        }
+        )
         inner_assignments |= loop_variables
         # The non-identity symbol_mapping keys are lowered below to interstate-edge assignments
         # (``inner_K = outer_expr``) planted on the edge entering the inlined SDFG, i.e. they become
@@ -504,7 +506,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         # key collides with a symbol used elsewhere in the outer SDFG (e.g. a callback of the same name used
         # by a sibling branch), it is disambiguated to a fresh name instead of hijacking the outer symbol
         # and dropping it from the compiled signature (which left an uninitialized callback pointer -> crash).
-        inner_assignments |= set(non_identity_mapping.keys())
+        inner_assignments |= non_identity_mapping.keys()
 
         # Loop variables are not declared symbols
         allnames = set(outer_symbols.keys()) | set(sdfg.arrays.keys()) | outer_assignments
