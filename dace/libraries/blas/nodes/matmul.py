@@ -68,6 +68,19 @@ def one_matrix(operand) -> bool:
     return all(symbolic.equal_valued(1, extent) for extent in operand[2][:-2])
 
 
+def matrices_last(a, b, c) -> bool:
+    """Whether the last two dimensions of every operand :func:`_get_matmul_operands` returned are its matrix, as in
+    ``numpy.matmul``. Not so for a slice such as ``w[:, :, y, x]``, whose memlet has the indices as last dimensions."""
+    if min(len(a[2]), len(b[2])) < 2 or len(c[2]) != max(len(a[2]), len(b[2])):
+        return False
+    (a_rows, a_columns), (b_rows, b_columns), wanted = a[2][-2:], b[2][-2:], c[2][-2:]
+    return any(
+        all(map(symbolic.provably_equal, (rows, inner, columns), (wanted[0], other_inner, wanted[1])))
+        for rows, inner in ((a_rows, a_columns), (a_columns, a_rows))
+        for other_inner, columns in ((b_rows, b_columns), (b_columns, b_rows))
+    )
+
+
 def is_gemm_shape(a, b, c) -> bool:
     """Whether the operands :func:`_get_matmul_operands` returned make a matrix-matrix product, which
     ``SpecializeMatMul`` lowers to a ``Gemm``."""
@@ -76,7 +89,7 @@ def is_gemm_shape(a, b, c) -> bool:
         return len(size_c) == 2
     # One matrix ``B`` for all of ``A``, whose batch, if it has one, counts its rows: ``(NQ, 1, K) @ (K, N)``
     rows_only = one_matrix(b) and (one_matrix(a) or symbolic.equal_valued(1, a[2][-2]))
-    return len(size_a) == len(size_b) == len(size_c) == 2 and rows_only
+    return len(size_a) == len(size_b) == len(size_c) == 2 and (rows_only or not matrices_last(a, b, c))
 
 
 def _get_matmul_operands(node, state, sdfg, name_lhs="_a", name_rhs="_b", name_out="_c"):
@@ -327,8 +340,7 @@ def specialization(a, b, c) -> str | None:
         return "batched"
     # Without its unit dimensions a stack of vectors looks like a matrix, ``(I, J, K) @ (K, 1)``, and a column times a row
     # like two vectors, ``(1, M, 1) @ (1, N)``
-    matrices = min(len(a[2]), len(b[2])) >= 2
-    if matrices and (squeezed or not (one_matrix(a) and one_matrix(b))):
+    if (squeezed or not (one_matrix(a) and one_matrix(b))) and matrices_last(a, b, c):
         return "batched"
     if rank_a == 2 and rank_b == 1:
         return "gemv"

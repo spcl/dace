@@ -164,6 +164,36 @@ def test_a_batch_keeps_its_matrices_when_one_of_their_dimensions_is_a_unit(left_
     assert np.allclose(c, expected)
 
 
+@pytest.mark.parametrize(
+    "right_shape, right, out_shape, out",
+    [
+        ((3, 5, 2, 2), "0:3, 0:5, 1, 0", (4, 5), "0:4, 0:5"),
+        ((3, 5, 2, 2), "0:3, 0:5, 1, 0", (4, 5, 1, 1), "0:4, 0:5, 0, 0"),
+        ((3, 2, 2), "0:3, 1, 0", (4,), "0:4"),
+        ((3, 2, 2), "0:3, 1, 0", (4, 1), "0:4, 0"),
+    ],
+)
+@pytest.mark.parametrize("impl", ["pure", VENDOR_BLAS[0]])
+def test_the_indices_after_a_slice_are_no_matrix(right_shape, right, out_shape, out, impl):
+    """Reproducer (12-25): ``np.einsum("nchw,co->nohw", x, w[:, :, y, x])`` of ``conv_transpose2d_min_sum_gelu_add``.
+    The memlet of ``w`` is ``[0:C, 0:O, y, x]``, which was read as a batch of one by one matrices and raised."""
+    rng = np.random.default_rng(0)
+    a, b, c = rng.random((4, 3)), rng.random(right_shape), np.zeros(out_shape)
+    sdfg = dace.SDFG(f"slice_with_indices_{len(right_shape)}_{len(out_shape)}")
+    state = sdfg.add_state()
+    for name, array in (("A", a), ("B", b), ("C", c)):
+        sdfg.add_array(name, list(array.shape), dace.float64)
+    node = MatMul("matmul")
+    state.add_node(node)
+    state.add_edge(state.add_read("A"), None, node, "_a", mm.Memlet("A[0:4, 0:3]"))
+    state.add_edge(state.add_read("B"), None, node, "_b", mm.Memlet(f"B[{right}]"))
+    state.add_edge(node, "_c", state.add_write("C"), None, mm.Memlet(f"C[{out}]"))
+    with change_default(blas, impl):
+        sdfg.expand_library_nodes()
+    sdfg(A=a, B=b, C=c)
+    assert np.allclose(np.squeeze(c), a @ b[..., 1, 0])
+
+
 @pytest.mark.parametrize("impl", ["pure", VENDOR_BLAS[0]])
 def test_a_product_of_two_one_element_matrices(impl):
     """Reproducer (12-25): ``Dot`` asked for the stride of the dimension longer than one, which does not exist."""
