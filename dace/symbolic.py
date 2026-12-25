@@ -1031,7 +1031,7 @@ def provably_equal(a: Any, b: Any) -> bool:
     return a == b or bool(simplify(a - b) == 0)
 
 
-def evaluate(expr: sympy.Basic | int | float, symbols: dict[symbol | str, int | float]) -> int | float | numpy.number:
+def evaluate(expr: SymbolicType | int | float, symbols: dict[symbol | str, int | float]) -> int | float | numpy.number:
     """
     Evaluates an expression to a constant based on a mapping from symbols
     to values.
