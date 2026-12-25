@@ -825,8 +825,11 @@ def consolidate_edges_scope(state: SDFGState, scope_node: nd.EntryNode | nd.Exit
 
         def get_outer_data(e: MultiConnectorEdge[dace.Memlet]):
             mpath = state.memlet_path(e)
-            assert isinstance(mpath[-1].dst, nd.AccessNode)
-            return mpath[-1].dst.data
+            dst = mpath[-1].dst
+            assert isinstance(dst, nd.AccessNode)
+            # An access node with readers keeps its own write edge, which orders the readers after the write
+            is_read = any(not oe.data.is_empty() for oe in state.out_edges(dst))
+            return (dst.data, dst if is_read else None)
 
         def get_outer_subset(e: MultiConnectorEdge[dace.Memlet]):
             return e.data.get_dst_subset(e, state)
@@ -2514,10 +2517,17 @@ def set_nested_sdfg_parent_references(sdfg: SDFG):
     point_nested_sdfgs_at_their_parents(sdfg)
 
 
-def point_nested_sdfgs_at_their_parents(sdfg: SDFG):
-    for state in sdfg.states():
+def point_nested_sdfgs_at_their_parents(region: ControlFlowRegion):
+    """
+    Sets the parent_sdfg attribute for all NestedSDFGs in an SDFG (or only one of its control flow regions, e.g., after
+    copying it), recursively.
+
+    :param region: The SDFG or region. A region must already belong to its SDFG.
+    """
+    sdfg = region if isinstance(region, SDFG) else region.sdfg
+    for state in region.states():
         for node in state.nodes():
-            if isinstance(node, NestedSDFG):
+            if isinstance(node, NestedSDFG) and node.sdfg is not None:
                 node.sdfg.parent_sdfg = sdfg
                 point_nested_sdfgs_at_their_parents(node.sdfg)
 

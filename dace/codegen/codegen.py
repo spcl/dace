@@ -12,6 +12,8 @@ from dace.config import Config
 from dace.sdfg import SDFG, infer_types
 from dace.sdfg.state import SDFGState
 from dace.transformation.pass_pipeline import FixedPointPipeline
+from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
+from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
 from dace.transformation.passes.lower_consume import LowerConsumeScopes
 from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
 from dace.transformation.passes.lower_nested_gpu_device_maps import LowerNestedGPUDeviceMaps
@@ -178,7 +180,12 @@ def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
 
 
 def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
+    """Lower ``sdfg`` in place and generate its code. Lowering first runs ``CastNestedSDFGArguments``, so a
+    nested SDFG argument of another dtype gets a converting copy in the caller's SDFG."""
     from dace.codegen.target import TargetCodeGenerator  # Avoid import loop
+
+    # Convert mismatched nested SDFG arguments before the copies they introduce are inferred and expanded.
+    CastNestedSDFGArguments().apply_pass(sdfg, {})
 
     # Before compiling, validate SDFG correctness
     if validate:
@@ -240,6 +247,9 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         # them to decide pointer vs. value. Storage defaults above already hold.
         infer_types.infer_connector_types(sdfg)
 
+    # Maps that stride over the thread block or the grid become loops in thread-block maps or in persistent kernels,
+    # which LowerPersistentGPUMaps sizes
+    LowerStridedGPUMaps().apply_pass(sdfg, {})
     # GPU device maps nested in a kernel become guarded parts of it
     LowerNestedGPUDeviceMaps().apply_pass(sdfg, {})
     # Persistent kernels get their occupancy-sized grid and grid-stride loops; after the nested lowering, which leaves
