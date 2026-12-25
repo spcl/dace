@@ -60,6 +60,7 @@ from dace.config import Config
 from dace.libraries.standard.helper import is_reentered_cpu_transfer
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
+from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
@@ -701,13 +702,24 @@ def mark_segment_folds_nonatomic(state: SDFGState, entry: nodes.MapEntry) -> Non
                     if isinstance(edge.src, (nodes.MapExit, nodes.NestedSDFG)):
                         continue
                     proven[name] = proven.get(name, True) and fold_owned(inner, inner_state, edge, params)
-                    written.setdefault(name, []).append(edge.data.subset)
+                    written.setdefault(name, []).append(in_names_of(body.sdfg, inner, edge.data.subset))
         for name, edges in folds.items():
             if proven.get(name, False) and (
                 len({str(subset) for subset in written[name]}) == 1 or one_position(written[name], params)
             ):
                 for edge in edges:
                     edge.data.wcr_nonatomic = True
+
+
+def in_names_of(outer: SDFG, sdfg: SDFG, subset: subsets.Subset) -> subsets.Subset:
+    """``subset`` of ``sdfg``, nested in ``outer``, in the names of ``outer``. A symbol that no mapping passes in gets
+    a name of its SDFG: two bodies may both call a symbol of their own ``k``."""
+    while sdfg is not outer:
+        mapping = sdfg.parent_nsdfg_node.symbol_mapping
+        memlet = Memlet(data="renamed", subset=copy.deepcopy(subset))
+        memlet.replace({str(s): mapping.get(str(s), f"{s}__{sdfg.cfg_id}") for s in subset.free_symbols})
+        subset, sdfg = memlet.subset, sdfg.parent_sdfg
+    return subset
 
 
 def fold_owned(sdfg: SDFG, state: SDFGState, edge, params: set[str]) -> bool:
