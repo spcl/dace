@@ -16,7 +16,7 @@ import sympy
 import dace
 import dace.library
 import dace.serialize
-from dace import dtypes, subsets
+from dace import dtypes, subsets, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.codegen.prettycode import CodeIOStream
 from dace.frontend.operations import detect_reduction_type
@@ -79,6 +79,58 @@ def route_gpu_reduce_result_to_host_output(
         copy_state.add_read("_out_gpu"),
         copy_state.add_write("_out"),
         dace.Memlet.from_array("_out", nsdfg.arrays["_out"]),
+    )
+
+
+def folded_output_strides(out_shape, subset: subsets.Range, strides) -> list | None:
+    """The strides of ``out_shape`` in the memory ``subset`` of an array with ``strides`` selects: each extent of
+    ``out_shape`` is the product of consecutive output extents. ``None`` where no strides can express that."""
+    dims = [(size, stride * step) for size, stride, (_, _, step) in zip(subset.size(), strides, subset) if size != 1]
+    folded = []
+    for extent in out_shape:
+        covered, stride = 1, None
+        while dims and symbolic.equal(covered, extent) is not True:
+            size, next_stride = dims.pop(0)
+            if stride is not None and symbolic.equal(stride, next_stride * size) is not True:
+                return None
+            covered, stride = covered * size, next_stride
+        if symbolic.equal(covered, extent) is not True:
+            return None
+        folded.append(1 if stride is None else stride)
+    return None if dims else folded
+
+
+def scatter_reduce_result(
+    nsdfg: SDFG, last_state: SDFGState, dtype, subset: subsets.Range, strides, storage: dtypes.StorageType
+) -> None:
+    """Make ``_out``, a device array the reduction wrote, a contiguous scratch that one kernel then stores in the
+    real output region: the extents of ``subset`` at ``strides``, which the scratch's shape cannot express."""
+    nsdfg.replace("_out", "_out_folded")
+    scratch = nsdfg.arrays["_out_folded"]
+    scratch.transient = True
+    scratch.storage = dtypes.StorageType.GPU_Global
+
+    kept = [(size, stride * step) for size, stride, (_, _, step) in zip(subset.size(), strides, subset) if size != 1]
+    nsdfg.add_array("_out", [size for size, _ in kept], dtype, strides=[s for _, s in kept], storage=storage)
+    params = free_parameters([f"__c{i}" for i in range(len(kept))], nsdfg.arrays.values())
+    # The output element's position in each extent of the scratch, the last output parameter running fastest
+    indices, position = [], len(kept)
+    for extent in reversed(scratch.shape):
+        index, covered = [], 1
+        while position and symbolic.equal(covered, extent) is not True:
+            position -= 1
+            index.append(f"{params[position]}*({covered})")
+            covered *= kept[position][0]
+        indices.append(" + ".join(reversed(index)) or "0")
+    copy_state = nsdfg.add_state_after(last_state)
+    copy_state.add_mapped_tasklet(
+        "reduce_scatter",
+        {param: subsets.Range([(0, size - 1, 1)]) for param, (size, _) in zip(params, kept)},
+        {"__in": dace.Memlet(f"_out_folded[{', '.join(reversed(indices))}]")},
+        "__out = __in",
+        {"__out": dace.Memlet(f"_out[{', '.join(params)}]")},
+        external_edges=True,
+        schedule=dtypes.ScheduleType.GPU_Device,
     )
 
 
@@ -1888,24 +1940,29 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
         # reverse.
         output_on_device = out_storage in GPU_REDUCE_DEVICE_WRITABLE_STORAGE
 
-        # ``_out``'s declared strides must match the memory it is written into. The planner derives
-        # ``out_strides`` from the INPUT array, which is only a valid layout for the reconciled host
-        # scratch. When ``_out`` IS the real device output, use descriptor-stride × memlet-step products
-        # for the written (squeezed) region. The nested SDFG is handed the output pointer, so it must
-        # index the selected region rather than assume contiguous output elements.
-        out_strides = schedule.out_strides
-        osqdim = dcpy(outedge.data.subset).squeeze()
-        physical_out_strides = None
-        if len(osqdim) == len(schedule.out_shape):
-            physical_out_strides = [raw_output_data.strides[i] * outedge.data.subset[i][2] for i in osqdim]
-        if output_on_device and physical_out_strides is not None:
-            out_strides = physical_out_strides
+        # ``_out``'s declared strides are those of the memory it is written into, the output's own: the planner folds
+        # axes that are adjacent in the INPUT, and the output (a window of a larger array) need not be laid out so.
+        # Where no strides express the folded shape there, the reduction writes a contiguous scratch.
+        physical_out_strides = folded_output_strides(
+            schedule.out_shape, outedge.data.subset, raw_output_data.strides
+        )
+        scattered = physical_out_strides is None
+        if scattered and not output_on_device:
+            raise NotImplementedError(
+                f"Reduce {node.label}: the GPUAuto expansion cannot lay its result out in the host output"
+            )
+        written_on_device = output_on_device and not scattered
+        out_strides = physical_out_strides
+        if scattered:
+            out_strides = [
+                functools.reduce(operator.mul, schedule.out_shape[i + 1 :], 1) for i in range(len(schedule.out_shape))
+            ]
         nsdfg.add_array(
             "_out",
             schedule.out_shape,
             raw_output_data.dtype,
             strides=out_strides,
-            storage=(out_storage if output_on_device else dtypes.StorageType.GPU_Global),
+            storage=(out_storage if written_on_device else dtypes.StorageType.GPU_Global),
         )
 
         nstate = nsdfg.add_state()
@@ -2411,12 +2468,11 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
         # (host) output via a device->host copy so a device kernel never writes host memory.
         if not output_on_device:
             route_gpu_reduce_result_to_host_output(
-                nsdfg,
-                nstate,
-                raw_output_data.dtype,
-                schedule.out_shape,
-                physical_out_strides if physical_out_strides is not None else schedule.out_strides,
-                out_storage,
+                nsdfg, nstate, raw_output_data.dtype, schedule.out_shape, physical_out_strides, out_storage
+            )
+        elif scattered:
+            scatter_reduce_result(
+                nsdfg, nstate, raw_output_data.dtype, outedge.data.subset, raw_output_data.strides, out_storage
             )
 
         # Rename outer connectors and add to node
