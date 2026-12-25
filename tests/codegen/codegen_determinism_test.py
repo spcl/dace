@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """generate_code must emit the same source for the same SDFG, run to run.
 
 Six independently-named struct dtypes with no dependency on each other expose the bug: framecode's
@@ -77,16 +78,14 @@ _SUBPROCESS_SCRIPT = textwrap.dedent("""
 _SUBPROCESS_SAMPLES = 5
 
 
-def _generate_in_subprocess(hashseed) -> str:
+def _generate_in_subprocess(hashseed, script=_SUBPROCESS_SCRIPT) -> str:
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = ""
     if hashseed is None:
         env.pop("PYTHONHASHSEED", None)
     else:
         env["PYTHONHASHSEED"] = hashseed
-    result = subprocess.run(
-        [sys.executable, "-c", _SUBPROCESS_SCRIPT], env=env, capture_output=True, text=True, timeout=120
-    )
+    result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
     return result.stdout
 
@@ -114,6 +113,45 @@ def test_generate_code_deterministic_across_processes_pythonhashseed_0():
 
 def test_generate_code_deterministic_across_processes_pythonhashseed_unset():
     _assert_stable_across_processes(None)
+
+
+#: Two nested SDFGs that assign the same symbols: inlining the second one renames all of them.
+INLINED_ASSIGNMENTS = textwrap.dedent("""
+    import sys
+    import dace
+
+    names = ['a_block', 'b_block', 'c_block', 'd_block', 'e_block', 'f_block']
+    sdfg = dace.SDFG('inlined_assignments')
+    sdfg.add_array('index', [len(names)], dace.int64)
+    sdfg.add_array('out', [2], dace.int64)
+    before = None
+    for position in range(2):
+        inner = dace.SDFG(f'reader_{position}')
+        inner.add_array('index', [len(names)], dace.int64)
+        inner.add_array('out', [2], dace.int64)
+        for name in names:
+            inner.add_symbol(name, dace.int64)
+        first, second = inner.add_state('first', is_start_block=True), inner.add_state('second')
+        values = {name: f'index[{number}]' for number, name in enumerate(names)}
+        inner.add_edge(first, second, dace.InterstateEdge(assignments=values))
+        tasklet = second.add_tasklet('total', {}, {'o'}, 'o = ' + ' + '.join(names))
+        second.add_edge(tasklet, 'o', second.add_write('out'), None, dace.Memlet(f'out[{position}]'))
+        state = sdfg.add_state(f'outer_{position}', is_start_block=before is None)
+        node = state.add_nested_sdfg(inner, {'index'}, {'out'})
+        state.add_edge(state.add_read('index'), None, node, 'index', dace.Memlet(f'index[0:{len(names)}]'))
+        state.add_edge(node, 'out', state.add_write('out'), None, dace.Memlet('out[0:2]'))
+        if before is not None:
+            sdfg.add_edge(before, state, dace.InterstateEdge())
+        before = state
+    sys.stdout.write(sdfg.generate_code()[0].clean_code)
+    """)
+
+
+# Reproducer: dbcsr read its block indices in another order from run to run
+def test_inlined_assignments_keep_their_order_under_every_hash_seed() -> None:
+    first, second = (_generate_in_subprocess(seed, INLINED_ASSIGNMENTS) for seed in ("0", "1"))
+    assert first.count("= index[") == 12, "both nested SDFGs are inlined"
+    assert first == second
 
 
 if __name__ == "__main__":
