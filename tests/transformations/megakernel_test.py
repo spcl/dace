@@ -24,7 +24,7 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.megakernel import MegaKernelOptimization
 from dace.transformation.passes.megakernel.discovery import GPU, find_chains, linear_chain
-from dace.transformation.passes.megakernel.gather_kernels import hoist_host_scalar_states
+from dace.transformation.passes.megakernel.gather_kernels import GatherKernelStates, hoist_host_scalar_states
 from dace.transformation.passes.megakernel.grid_sync import InsertGridSyncs, is_grid_sync
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "npbench" / "polybench"))
@@ -576,6 +576,54 @@ def add_kernel_from(
         external_edges=True,
     )
     entry.map.gpu_block_size = [256, 1, 1]
+
+
+def kernel_beside_a_copy_back() -> dace.SDFG:
+    """One state with the kernel ``A = A * 0.5`` and the copy of ``device_total``, which the kernel does not touch, to
+    the host argument ``total``."""
+    sdfg = gpu_sdfg("megakernel_copy_back")
+    sdfg.add_array("device_total", [1], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("total", [1], dace.float64)
+    state = sdfg.add_state("copy_total_to_host", is_start_block=True)
+    state.add_nedge(state.add_read("device_total"), state.add_write("total"), dace.Memlet("device_total[0]"))
+    unused, entry, unused_exit = state.add_mapped_tasklet(
+        "halve",
+        {"i": "0:N"},
+        {"a": dace.Memlet("A[i]")},
+        "b = a * 0.5",
+        {"b": dace.Memlet("A[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    entry.map.gpu_block_size = [256, 1, 1]
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_copy_back_beside_a_kernel_leaves_no_isolated_node():
+    """Reproducer (12-25): 'Isolated node (at state copy_total_to_host_kernels, node total)'. The container of a copy
+    back that no kernel of the state touches stayed in the state of the kernels as well, without an edge."""
+    sdfg = kernel_beside_a_copy_back()
+    GatherKernelStates().apply_pass(sdfg, {})
+    sdfg.validate()
+    (copy_back,) = (s for s in sdfg.states() if any(n.data == "total" for n in s.data_nodes()))
+    (kernels,) = (s for s in sdfg.states() if any(n.data == "A" for n in s.data_nodes()))
+    assert copy_back is not kernels
+    assert {n.data for n in copy_back.data_nodes()} == {"device_total", "total"}
+
+
+@pytest.mark.gpu
+def test_a_copy_back_beside_a_kernel_gives_both_values():
+    import cupy
+
+    sdfg = kernel_beside_a_copy_back()
+    GatherKernelStates().apply_pass(sdfg, {})
+    arrays = {name: cupy.arange(1000.0) for name in "ABC"}
+    total = np.zeros(1)
+    with new_gpu_codegen():
+        sdfg(N=1000, device_total=cupy.full(1, 3.0), total=total, **arrays)
+    np.testing.assert_array_equal(cupy.asnumpy(arrays["A"]), np.arange(1000.0) * 0.5)
+    assert total[0] == 3.0
 
 
 def kernels_split_by_a_reassigned_bound() -> dace.SDFG:
