@@ -380,5 +380,49 @@ def test_a_guarded_store_without_its_old_value_is_refused_before_the_graph_chang
     assert "'guarded'" in reason and refused.label == "m"
 
 
+def guarded_store_after_a_store_to_the_exit() -> dace.SDFG:
+    """``low = v[i] <= 0.5; v[i] = x[i]; if low: v[i] = 1; out[i] = 2 v[i]``, the body of one map. The first store of
+    ``v[i]`` goes straight to the exit, and empty memlets order it after the read and before the guarded store. The
+    nodes are added last one first, so that a node without an order runs early."""
+    sdfg = dace.SDFG("guarded_store_after_a_store_to_the_exit")
+    for name in ("x", "v", "out"):
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_scalar("low", dace.bool_, transient=True)
+    state = sdfg.add_state()
+    written, last, low = state.add_write("v"), state.add_access("v"), state.add_access("low")
+    double = state.add_tasklet("double", {"a"}, {"r"}, "r = 2.0 * a")
+    guarded = state.add_tasklet("guarded", {"c"}, {"r"}, "if c:\n    r = 1.0")
+    store = state.add_tasklet("store", {"a"}, {"r"}, "r = a + 0.0")
+    test = state.add_tasklet("test", {"a"}, {"r"}, "r = a <= 0.5")
+    entry, exit_ = state.add_map("m", dict(i="0:N"))
+    state.add_memlet_path(state.add_read("x"), entry, store, dst_conn="a", memlet=dace.Memlet("x[i]"))
+    state.add_memlet_path(state.add_read("v"), entry, test, dst_conn="a", memlet=dace.Memlet("v[i]"))
+    state.add_edge(guarded, "r", last, None, dace.Memlet("v[i]", dynamic=True))
+    state.add_edge(low, None, guarded, "c", dace.Memlet("low[0]"))
+    state.add_nedge(store, guarded, dace.Memlet())
+    state.add_nedge(low, store, dace.Memlet())
+    state.add_edge(test, "r", low, None, dace.Memlet("low[0]"))
+    state.add_edge(last, None, double, "a", dace.Memlet("v[i]"))
+    state.add_memlet_path(last, exit_, written, memlet=dace.Memlet("v[i]"))
+    state.add_memlet_path(store, exit_, written, src_conn="r", memlet=dace.Memlet("v[i]"))
+    state.add_memlet_path(double, exit_, state.add_write("out"), src_conn="r", memlet=dace.Memlet("out[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_guarded_store_after_a_store_to_the_exit_keeps_what_that_one_wrote():
+    """The blend took ``v[i]`` as it came into the map for the old value, and stored it over ``x[i]``."""
+    sdfg = guarded_store_after_a_store_to_the_exit()
+    ((reason, refused),) = unlowerable_tasklet_violations(sdfg, (8,))
+    assert "'guarded'" in reason and refused.label == "m"
+    VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), target_isa=HOST_ISA, validate=True)).apply_pass(sdfg, {})
+    rng = np.random.default_rng(0)
+    x, v, out = rng.random(37) + 5.0, rng.random(37), np.zeros(37)
+    expected = np.where(v <= 0.5, 1.0, x)
+    sdfg(x=x, v=v, out=out, N=37)
+    np.testing.assert_array_equal(v, expected)
+    np.testing.assert_array_equal(out, 2.0 * expected)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))
