@@ -9,6 +9,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes, utils
 from dace.sdfg.analysis import cfg
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.node_order import orders_a_removal_loses
 from dace.transformation import helpers
 from dace.transformation import transformation as pm
 
@@ -233,27 +234,29 @@ class PruneConnectors(pm.SingleStateTransformation):
         """Keep the order that pruned paths gave with empty memlets.
 
         A container that passes through a scope unwritten still orders what comes after the scope behind its earlier
-        writer: ``fill -> m -> map -> m -> fold``. Without the edges ``fill`` and ``fold`` may run in either order.
+        writer: ``fill -> m -> map -> m -> fold``. Without the edges ``fill`` and ``fold`` may run in either order. An
+        input nothing reads orders the scope as well: what comes before its node may read what the scope writes.
 
         :param state: The state holding the nested SDFG.
         :param entering: The first edges of the pruned input paths.
         :param leaving: The last edges of the pruned output paths.
         """
-        needed: set[str] = set()
         for edge in leaving:
             node = edge.dst
             if node in state.nodes() and edge.src in state.nodes() and state.out_degree(node) > 0:
-                needed.add(node.data)
                 if not state.edges_between(edge.src, node):
                     state.add_nedge(edge.src, node, Memlet())
         for edge in entering:
             node, scope = edge.src, edge.dst
             if node not in state.nodes() or state.in_degree(node) == 0 or state.edges_between(node, scope):
                 continue
-            end = state.exit_node(scope) if isinstance(scope, nodes.EntryNode) else scope
-            # A write of the container that stays has to follow the earlier one as well
-            if node.data in needed or any(e.data.data == node.data for e in state.out_edges(end)):
-                state.add_nedge(node, scope, Memlet())
+            pruned = state.add_tasklet("pruned_path", {}, {}, "")
+            state.add_order(node, pruned)
+            state.add_order(pruned, scope)
+            lost = orders_a_removal_loses(state, {pruned}, [(node, scope)])
+            state.detach_node(pruned)
+            if lost:
+                state.add_order(node, scope)
 
     @staticmethod
     def _settle_unwritten_node(

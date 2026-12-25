@@ -5,8 +5,10 @@ import copy
 import os
 
 import numpy as np
+import pytest
 
 import dace
+from dace import graphlib as nx
 from dace.sdfg.state import StateSubgraphView
 from dace.transformation.dataflow import PruneConnectors
 from dace.transformation.helpers import nest_state_subgraph
@@ -796,6 +798,38 @@ def test_prune_connectors_keeps_an_input_whose_access_node_only_orders():
     assert sdfg.apply_transformations_repeated(PruneConnectors) == 0
     assert "s" in node.in_connectors
     sdfg.validate()
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_an_unused_input_keeps_the_scope_behind_what_reads_its_output(conflict: bool):
+    """Reproducer (12-25): ``m[0] = k[0]``, then a map with ``m`` as an input its body does not read writes ``k``. Only
+    ``m`` holds the write of ``k`` behind the read. Without a common container (the read is of ``r``) no edge stays."""
+    sdfg = dace.SDFG(f"unused_input_order_{conflict}")
+    for name in "kmr":
+        sdfg.add_array(name, [4], dace.float64)
+    read = "k" if conflict else "r"
+    state = sdfg.add_state()
+    copy = state.add_tasklet("copy", {"a"}, {"b"}, "b = a")
+    state.add_edge(state.add_read(read), None, copy, "a", dace.Memlet(f"{read}[0]"))
+    middle = state.add_access("m")
+    state.add_edge(copy, "b", middle, None, dace.Memlet("m[0]"))
+    inner = dace.SDFG("inner")
+    for name in "km":
+        inner.add_array(name, [4], dace.float64)
+    body = inner.add_state()
+    five = body.add_tasklet("five", {}, {"o"}, "o = 5")
+    body.add_edge(five, "o", body.add_write("k"), None, dace.Memlet("k[j]"))
+    inner.add_symbol("j", dace.int64)
+    entry, exit_node = state.add_map("fill", {"j": "0:4"})
+    nested = state.add_nested_sdfg(inner, {"m"}, {"k"}, {"j": "j"})
+    state.add_memlet_path(middle, entry, nested, dst_conn="m", memlet=dace.Memlet("m[0:4]"))
+    state.add_memlet_path(nested, exit_node, state.add_write("k"), src_conn="k", memlet=dace.Memlet("k[0:4]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(PruneConnectors) == 1
+    sdfg.validate()
+    assert not nested.in_connectors
+    assert nx.has_path(state.nx, copy, entry) == conflict
 
 
 def test_a_nested_sdfg_whose_only_input_goes_stays_in_its_scope():
