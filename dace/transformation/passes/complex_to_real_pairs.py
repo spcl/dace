@@ -42,6 +42,7 @@ from dace.libraries.tileops.ops import TYPECLASS_BY_NAME
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
+from dace.sdfg.utils import drop_operand
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.helpers import names_in
@@ -672,7 +673,7 @@ def lower_product(state: SDFGState, node: nodes.LibraryNode, names: OrderedSet) 
         python_expansions.read_output(state, node, out, "_c")
     cin = next((e for e in state.in_edges(node) if e.dst_conn == "_c"), None)
     if cin is not None and beta == 0:
-        state.remove_memlet_path(cin)
+        drop_operand(state, node, "_c")
         cin = None
     desc = sdfg.arrays[out.data.data]
     shape = [size for size in out.data.subset.size()[:-1] if size != 1]

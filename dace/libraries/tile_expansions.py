@@ -348,8 +348,6 @@ def build_gemm(node: Gemm, state: SDFGState, sdfg: SDFG) -> SDFG:
     if has_c_in:
         if in_edges["_c"].data.data != edge_c.data.data or in_edges["_c"].data.subset != edge_c.data.subset:
             refuse(node, "beta scales an array other than the output")
-        if is_zero(node.beta):
-            refuse(node, "a beta of zero with a wired _c input runs as CuPy")
     if node.transA:
         dim_m, dim_k_a = sizes_a[1], sizes_a[0]
     else:
@@ -737,8 +735,6 @@ def build_gemv(node: Gemv, state: SDFGState, sdfg: SDFG) -> SDFG:
     has_y_in = "_y" in in_edges
     if has_y_in and (in_edges["_y"].data.data != edge_y.data.data or in_edges["_y"].data.subset != edge_y.data.subset):
         refuse(node, "beta scales an array other than the output")
-    if has_y_in and is_zero(node.beta):
-        refuse(node, "a beta of zero with a wired _y input runs as CuPy")
     if node.transA:
         dim_m, dim_k = sizes_a[1], sizes_a[0]
     else:

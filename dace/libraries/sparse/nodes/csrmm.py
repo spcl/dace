@@ -30,7 +30,7 @@ from dace.libraries.sparse.staging import (
 )
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import free_parameters
-from dace.sdfg.utils import data_in_edges
+from dace.sdfg.utils import data_in_edges, drop_operand
 from dace.symbolic import symstr
 from dace.transformation.transformation import ExpandTransformation
 
@@ -46,13 +46,7 @@ class ExpandCSRMMPure(ExpandTransformation):
         in_place = "_cin" in node.in_connectors and same_memory(node, state, "_cin", "_c")
         if node.beta == 1.0 and in_place:
             # Simplify computation when accumulating directly onto _c in place
-            for edge in state.in_edges_by_connector(node, "_cin"):
-                state.remove_edge(edge)
-
-                if state.in_degree(edge.src) == 0 and state.out_degree(edge.src) == 0:
-                    state.remove_node(edge.src)
-
-            node.remove_in_connector("_cin")
+            drop_operand(state, node, "_cin")
 
         nsdfg = connector_sdfg(node, state, sdfg)
         nstate = nsdfg.add_state("state", is_start_block=True)

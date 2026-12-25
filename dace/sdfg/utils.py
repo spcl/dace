@@ -3390,6 +3390,17 @@ def in_edge_with_name(node: nd.Node, state: SDFGState, name: str) -> MultiConnec
     return cands[0]
 
 
+def drop_operand(state: SDFGState, node: nd.Node, connector: str) -> None:
+    """Removes the input ``connector`` of ``node``, which does not read it, and keeps the order it gave: a write of the
+    operand still comes before ``node`` (or before the scope around it)."""
+    path = state.memlet_path(in_edge_with_name(node, state, connector))
+    source, first = path[0].src, path[0].dst
+    state.remove_memlet_path(path[-1])
+    # A read that nothing writes before it orders nothing
+    if source in state.nodes() and state.in_degree(source) and not state.edges_between(source, first):
+        state.add_order(source, first)
+
+
 def order_inserted_nodes(state: SDFGState, node: nd.Node, before: Sequence[nd.Node], after: Sequence[nd.Node]) -> None:
     """Gives what was put between ``node`` and its former neighbors the order ``node`` has: a copy ahead of ``node`` waits
     for all of ``before``, and all of ``after`` waits for one behind it.
