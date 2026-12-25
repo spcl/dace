@@ -397,12 +397,7 @@ def reuse_transients(stree: tn.ScheduleTreeScope, trust_reads: bool = False) -> 
             or desc.total_size == 1
         ):
             continue
-        if desc.lifetime not in (
-            dtypes.AllocationLifetime.Scope,
-            dtypes.AllocationLifetime.SDFG,
-            dtypes.AllocationLifetime.State,
-            dtypes.AllocationLifetime.Persistent,
-        ):
+        if desc.lifetime in (dtypes.AllocationLifetime.Global, dtypes.AllocationLifetime.External):
             continue
         segments, exposed = liveness.segments(name_uses)
         if exposed or not segments:
@@ -506,10 +501,10 @@ def move_small_transients_to_stack(
         desc = containers[name]
         desc.storage = dtypes.StorageType.Register
         if exposed:  # Allocated (and zeroed) once, at the start of the program
-            desc.lifetime = dtypes.AllocationLifetime.SDFG
+            desc.lifetime = dtypes.AllocationLifetime.Region(levels_up=-1)
             root.zero_initialized.add(name)
         else:
-            desc.lifetime = dtypes.AllocationLifetime.Scope
+            desc.lifetime = dtypes.AllocationLifetime.Automatic
         total += size
         moved += 1
     return moved

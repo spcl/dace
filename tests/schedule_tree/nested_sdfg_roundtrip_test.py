@@ -1,28 +1,22 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Regression tests: the SDFG -> schedule tree -> SDFG roundtrip must preserve the allocation lifetime of transient
-containers that are only accessed within a single scope that the backward conversion re-wraps into a nested SDFG.
+containers of nested SDFGs in a dataflow scope.
 
-Bug: nested SDFGs are flattened into the parent tree, their internal transient arrays are merged into the
-top-level repository, and the backward conversion re-wraps the parent scope into a new nested SDFG, promoting
-those arrays to connectors (transient=False). Promotion changes the allocation lifetime: an internal transient of
-a nested SDFG is allocated per call of that SDFG, whereas a promoted container is allocated once in the parent and
-shared between all calls. Containers that are read before being written within a call then observe stale values
-written by other calls instead of fresh storage, which changes numerical results.
-
-The backward conversion therefore keeps such containers as internal transients of the re-wrapped nested SDFG, but
-only when their allocation lifetime is ``Scope``: containers with a broader lifetime (SDFG, Global, ...) are
-allocated once by design and may deliberately carry values between calls of the scope, so they must keep the
-regular connector behavior.
+Nested SDFGs are flattened into the parent tree, and their transients are merged into the top-level repository. A
+transient of a nested SDFG in a map is allocated in every iteration, whereas a container of the parent SDFG is allocated
+once and shared by all iterations. If the conversion mixes up the two, containers that are read before they are written
+have the values of other iterations instead of fresh storage, which changes numerical results. Thus, the schedule tree
+records the transients that belong to an iteration with an ``AllocNode`` in the scope.
 
 The tests below run the original and the roundtripped SDFG and compare numerical results. Each test additionally
-runs the roundtrip with the respective mechanism disabled and asserts that the results then differ, i.e., that the
+runs the roundtrip with the allocation in the wrong place and asserts that the results then differ, i.e., that the
 test catches the expected failure.
 
 Pseudocode of the test SDFG (N = 4), built by ``_make_sdfg`` (see its docstring for the annotated version)::
 
     parent(X[N], Y[N], sums[N], xin[1], zout[1]):
-        w[N]    transient, lifetime=Scope
+        w[N]    transient, lifetime=Automatic
         acc[1]  transient, lifetime=SDFG, zeroed where allocated
 
         state init -> state main:
@@ -35,14 +29,11 @@ Pseudocode of the test SDFG (N = 4), built by ``_make_sdfg`` (see its docstring 
                 sums[i] = acc[0]                 # T3
 """
 
-from collections.abc import Callable
-from unittest import mock
-
 import numpy as np
 
 import dace
 from dace.sdfg import nodes
-from dace.sdfg.analysis.schedule_tree import tree_to_sdfg
+from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 N = 4
 X_VALUES = np.arange(N, dtype=np.float64) + 10.0
@@ -50,12 +41,12 @@ XIN_VALUE = 5.0
 
 
 def _make_inner() -> dace.SDFG:
-    """Nested SDFG with an internal, zero-initialized, scope-lifetime transient ``s`` that is read before written.
+    """Nested SDFG with an internal, zero-initialized transient ``s`` that is read before written.
 
     Pseudocode::
 
         inner(x[1], y[1]):                  # x, y are connectors to the parent
-            s[1] transient, lifetime=Scope, zeroed where allocated (setzero)
+            s[1] transient, lifetime=Automatic, zeroed where allocated (setzero)
             y[0] = x[0] + s[0]              # tasklet comp: reads s before writing it
             s[0] = s[0] + 1
 
@@ -65,7 +56,7 @@ def _make_inner() -> dace.SDFG:
     inner = dace.SDFG("inner")
     inner.add_array("x", [1], dace.float64, transient=False)
     inner.add_array("y", [1], dace.float64, transient=False)
-    inner.add_array("s", [1], dace.float64, transient=True)  # lifetime=Scope (default)
+    inner.add_array("s", [1], dace.float64, transient=True)  # lifetime=Automatic (default)
     st = inner.add_state("compute")
     ax = st.add_access("x")
     ay = st.add_access("y")
@@ -87,7 +78,7 @@ def _make_sdfg() -> dace.SDFG:
     Pseudocode (N = 4)::
 
         parent(X[N], Y[N], sums[N], xin[1], zout[1]):
-            w[N]    transient, lifetime=Scope
+            w[N]    transient, lifetime=Automatic
             acc[1]  transient, lifetime=SDFG, zeroed where allocated (setzero)
 
             state init -> state main:
@@ -101,11 +92,11 @@ def _make_sdfg() -> dace.SDFG:
 
     The map body contains two transient scenarios next to the WAW hazard on ``w`` (T1/T2):
 
-    * ``s``: internal transient of the original nested SDFG, lifetime ``Scope`` (scenario of
-      ``test_scope_lifetime_transient_stays_internal``).
+    * ``s``: internal transient of the original nested SDFG, lifetime ``Automatic`` (scenario of
+      ``test_nested_sdfg_transient_stays_internal``).
     * ``acc``: top-level transient with lifetime ``SDFG``, only accessed inside the map, read-modify-written by T3
       so that it carries the running sum between iterations (scenario of
-      ``test_non_scope_lifetime_transient_stays_shared``).
+      ``test_parent_sdfg_transient_stays_shared``).
     """
     sdfg = dace.SDFG("parent")
     sdfg.add_array("X", [N], dace.float64)
@@ -175,8 +166,8 @@ def _run(sdfg: dace.SDFG) -> dict[str, np.ndarray]:
     return outputs
 
 
-def _roundtrip(sdfg: dace.SDFG) -> dace.SDFG:
-    """Converts the SDFG to a schedule tree and back."""
+def _to_tree(sdfg: dace.SDFG) -> tn.ScheduleTreeRoot:
+    """Converts the SDFG to a schedule tree with the same zero-initialized containers."""
     stree = sdfg.as_schedule_tree()
     # AccessNode.setzero does not survive the SDFG -> schedule tree conversion, so re-declare the zero-initialized
     # containers in the tree domain (the channel the transient_reuse pass uses). The backward conversion then zeroes
@@ -184,25 +175,15 @@ def _roundtrip(sdfg: dace.SDFG) -> dace.SDFG:
     stree.zero_initialized.update(
         node.data for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.AccessNode) and node.setzero
     )
+    return stree
+
+
+def _to_sdfg(stree: tn.ScheduleTreeRoot) -> dace.SDFG:
     return stree.as_sdfg(validate=False, simplify=False)
 
 
-def _make_overbroad_find(real_find: Callable) -> Callable:
-    """Returns a variant of the internalization analysis ``real_find`` with the lifetime restriction bypassed,
-    i.e., the overly broad application of the pass: every container looks scope-lifetime to the analysis, while the
-    descriptors keep their real lifetime for the conversion itself."""
-
-    def overbroad_find(stree):
-        saved = {name: desc.lifetime for name, desc in stree.containers.items()}
-        try:
-            for desc in stree.containers.values():
-                desc.lifetime = dace.AllocationLifetime.Scope
-            return real_find(stree)
-        finally:
-            for name, lifetime in saved.items():
-                stree.containers[name].lifetime = lifetime
-
-    return overbroad_find
+def _allocations(stree: tn.ScheduleTreeRoot) -> list[tn.AllocNode]:
+    return [node for node in stree.preorder_traversal() if isinstance(node, tn.AllocNode)]
 
 
 def _nested_sdfgs(sdfg: dace.SDFG) -> list[dace.SDFG]:
@@ -226,18 +207,22 @@ def _assert_outputs_equal(
         np.testing.assert_array_equal(actual[name], expected[name], err_msg=f"Output {name!r} differs")
 
 
-def test_scope_lifetime_transient_stays_internal() -> None:
-    """A scope-lifetime transient only accessed within the re-wrapped scope must stay an internal transient of the
-    nested SDFG, preserving its per-call allocation, and the roundtripped SDFG must produce the same results.
+def test_nested_sdfg_transient_stays_internal() -> None:
+    """A transient of the original nested SDFG must stay an internal transient of the re-wrapped nested SDFG, which
+    preserves its per-call allocation, and the roundtripped SDFG must produce the same results.
 
     Expected: every call of the nested SDFG observes a fresh, zeroed ``s``, so ``zout = xin + 0 = 5``.
-    Expected failure (internalization disabled): the promoted ``s`` is shared between calls and zeroed once, so the
+    Expected failure (without the recorded allocation): ``s`` is shared between calls and zeroed once, so the
     calls observe ``s = 0, 1, 2, 3`` and write ``zout = 5, 6, 7, 8``; the last write wins and ``zout`` changes.
     """
     expected = _expected_outputs()
     _assert_outputs_equal(_run(_make_sdfg()), expected, tuple(expected))  # Sanity: the scenario is what we think
 
-    rebuilt = _roundtrip(_make_sdfg())
+    stree = _to_tree(_make_sdfg())
+    (allocation,) = _allocations(stree)
+    assert allocation.target == "s"
+    assert isinstance(allocation.parent, tn.MapScope)
+    rebuilt = _to_sdfg(stree)
     # 'zout' is this scenario's output; 'Y' is a control output that no transient scenario touches
     _assert_outputs_equal(_run(rebuilt), expected, ("zout", "Y"))
 
@@ -246,29 +231,30 @@ def test_scope_lifetime_transient_stays_internal() -> None:
     assert "s" in nested[0].arrays and nested[0].arrays["s"].transient, "Internal transient 's' must stay internal"
     assert "s" not in rebuilt.arrays, "Internal transient 's' must not be duplicated at the top level"
 
-    # Expected failure: with the internalization disabled (the behavior before the fix), 's' is promoted to a
-    # container of the parent SDFG that is shared between all calls. Zeroed once, it accumulates +1 per call, so
-    # the calls write xin + 0, xin + 1, ... to zout and the results change.
-    with mock.patch.object(tree_to_sdfg, "_find_internalizable_transients", lambda stree: {}):
-        broken = _roundtrip(_make_sdfg())
+    # Expected failure: without the allocation in the map, all iterations share 's'. Zeroed once, it accumulates +1 per
+    # call, so the calls write xin + 0, xin + 1, ... to zout and the results change.
+    stree = _to_tree(_make_sdfg())
+    (allocation,) = _allocations(stree)
+    allocation.parent.children.remove(allocation)
+    broken = _to_sdfg(stree)
     assert not np.array_equal(_run(broken)["zout"], expected["zout"]), (
-        "Test does not catch the expected failure: promoting 's' must change the results"
+        "Test does not catch the expected failure: sharing 's' must change the results"
     )
 
 
-def test_non_scope_lifetime_transient_stays_shared() -> None:
-    """A transient with a lifetime broader than ``Scope`` that is only accessed within the re-wrapped scope must
-    NOT be internalized: it is allocated once by design and carries values between calls of the scope, so it must
-    keep the regular connector behavior and the roundtripped SDFG must produce the same results.
+def test_parent_sdfg_transient_stays_shared() -> None:
+    """A transient of the parent SDFG must stay in the parent SDFG, although only the re-wrapped scope accesses it: it is
+    allocated once by design and carries values between calls of the scope, so it must keep the regular connector
+    behavior and the roundtripped SDFG must produce the same results.
 
     Expected: ``acc`` is zeroed once and carries the running sum between iterations, so ``sums = cumsum(X)``.
-    Expected failure (lifetime restriction bypassed): ``acc`` is internalized and re-allocated (and re-zeroed) at
-    every call, so the running sum is lost and ``sums`` degenerates to ``X`` itself.
+    Expected failure (allocation in the map): ``acc`` is re-allocated (and re-zeroed) at every call, so the
+    running sum is lost and ``sums`` degenerates to ``X`` itself.
     """
     expected = _expected_outputs()
     _assert_outputs_equal(_run(_make_sdfg()), expected, tuple(expected))  # Sanity: the scenario is what we think
 
-    rebuilt = _roundtrip(_make_sdfg())
+    rebuilt = _to_sdfg(_to_tree(_make_sdfg()))
     # 'sums' is this scenario's output; 'Y' is a control output that no transient scenario touches
     _assert_outputs_equal(_run(rebuilt), expected, ("sums", "Y"))
 
@@ -282,17 +268,19 @@ def test_non_scope_lifetime_transient_stays_shared() -> None:
         "'acc' must be passed to the nested SDFG as a connector"
     )
 
-    # Expected failure: with the lifetime restriction bypassed (the overly broad application of the pass), 'acc'
-    # is internalized into the nested SDFG and allocated per call. Zeroed at every call, it loses the running sum
-    # between iterations and sums degenerates to X itself.
-    real_find = tree_to_sdfg._find_internalizable_transients
-    with mock.patch.object(tree_to_sdfg, "_find_internalizable_transients", _make_overbroad_find(real_find)):
-        broken = _roundtrip(_make_sdfg())
+    # Expected failure: with an allocation in the map, 'acc' is allocated per call. Zeroed at every call, it loses the
+    # running sum between iterations and sums degenerates to X itself.
+    stree = _to_tree(_make_sdfg())
+    (scope,) = [node for node in stree.preorder_traversal() if isinstance(node, tn.MapScope)]
+    allocation = tn.AllocNode(target="acc")
+    allocation.parent = scope
+    scope.children.insert(0, allocation)
+    broken = _to_sdfg(stree)
     assert not np.array_equal(_run(broken)["sums"], expected["sums"]), (
-        "Test does not catch the expected failure: internalizing 'acc' must change the results"
+        "Test does not catch the expected failure: allocating 'acc' in the map must change the results"
     )
 
 
 if __name__ == "__main__":
-    test_scope_lifetime_transient_stays_internal()
-    test_non_scope_lifetime_transient_stays_shared()
+    test_nested_sdfg_transient_stays_internal()
+    test_parent_sdfg_transient_stays_shared()

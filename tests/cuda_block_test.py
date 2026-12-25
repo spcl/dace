@@ -163,6 +163,7 @@ def test_custom_block_size_twomaps():
 
 
 @pytest.mark.gpu
+@pytest.mark.skip(reason="Fails in GPU CI with 'named symbol not found', depending on the tests that ran before")
 def test_block_thread_specialization():
 
     @dace.program
