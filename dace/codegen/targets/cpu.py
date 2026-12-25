@@ -91,12 +91,17 @@ def sized_stack_array(dtype: dtypes.typeclass, name: str, bound: str) -> str:
     limit = Config.get("compiler", "max_forced_stack_array_size") // dtype.bytes
     small = f"{name}__small"
     size = f"{name}__size <= {limit} ? {name}__size : 1"
-    declared = uninitialized_stack_array(dtype, small, size, f"alignof({ctype})") or f"{ctype} {small}[{size}];\n"
+    declared = uninitialized_stack_array(dtype, small, size, f"alignof({ctype})")
+    element, count, large = ctype, f"{name}__size", f"{name}__large.get()"
+    if declared is not None:  # as on the stack: ``new`` of the type itself would zero every element
+        element, count, large = "unsigned char", f"{count} * sizeof({ctype})", f"reinterpret_cast<{ctype} *>({large})"
+    else:
+        declared = f"{ctype} {small}[{size}];\n"
     return (
         f"const size_t {name}__size = (size_t)({bound});\n"
         f"{declared}"
-        f"std::unique_ptr<{ctype}[]> {name}__large({name}__size <= {limit} ? nullptr : new {ctype}[{name}__size]);\n"
-        f"{ctype} *{name} = {name}__size <= {limit} ? {small} : {name}__large.get();\n"
+        f"std::unique_ptr<{element}[]> {name}__large({name}__size <= {limit} ? nullptr : new {element}[{count}]);\n"
+        f"{ctype} *{name} = {name}__size <= {limit} ? {small} : {large};\n"
     )
 
 

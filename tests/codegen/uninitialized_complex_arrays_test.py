@@ -65,6 +65,16 @@ def test_a_complex_scratch_array_is_not_zeroed(implementation, storage, symbolic
     np.testing.assert_array_equal(b, a + 1)
 
 
+def test_a_complex_scratch_array_above_the_stack_limit_keeps_its_values():
+    sdfg = shift_through_scratch(dace.StorageType.Register(force=True), N)
+    sdfg.name = "complex_scratch_above_the_limit"
+    a = np.arange(4096) * (1 + 2j)
+    b = np.zeros(4096, np.complex128)
+    with set_temporary("compiler", "max_forced_stack_array_size", value=64):
+        sdfg(a=a, b=b, N=4096)
+    np.testing.assert_array_equal(b, a + 1)
+
+
 @pytest.mark.parametrize("implementation", ["legacy", "experimental_readable"])
 @pytest.mark.parametrize("symbolic_size", [False, True])
 def test_setzero_still_zeroes_a_complex_stack_array(implementation, symbolic_size):
@@ -115,3 +125,4 @@ if __name__ == "__main__":
         test_setzero_still_zeroes_a_complex_stack_array(implementation, False)
         test_setzero_still_zeroes_a_complex_stack_array(implementation, True)
     test_a_complex_heap_array_keeps_what_the_allocator_left()
+    test_a_complex_scratch_array_above_the_stack_limit_keeps_its_values()
