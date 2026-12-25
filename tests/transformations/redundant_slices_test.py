@@ -243,6 +243,42 @@ def test_write_through_two_transposed_views():
     assert A[0, 3] == 5 and np.count_nonzero(A) == 1
 
 
+def test_view_of_nested_sdfg_with_symbolic_sizes():
+    """
+    A view without the last dimension of an array is needed if a nested SDFG uses it, also if the nested SDFG gives its
+    sizes by symbols.
+    """
+    nested = dace.SDFG("nested")
+    for symbol in ("index", "rows", "columns"):
+        nested.add_symbol(symbol, dace.int64)
+    nested.add_array("matrix", ("rows", "columns"), dace.float64, strides=(5, 1))
+    state = nested.add_state()
+    tasklet = state.add_tasklet("double", {"inp"}, {"out"}, "out = inp * 2")
+    state.add_edge(state.add_read("matrix"), None, tasklet, "inp", dace.Memlet("matrix[index, 2]"))
+    state.add_edge(tasklet, "out", state.add_write("matrix"), None, dace.Memlet("matrix[index, 2]"))
+
+    sdfg = dace.SDFG("view_of_nested_sdfg_with_symbolic_sizes")
+    sdfg.add_array("A", (4, 5, 1), dace.float64)
+    sdfg.add_view("matrix", (4, 5), dace.float64)
+    state = sdfg.add_state()
+    read, write = state.add_access("matrix"), state.add_access("matrix")
+    state.add_edge(state.add_read("A"), None, read, "views", dace.Memlet("A[0:4, 0:5, 0]"))
+    state.add_edge(write, "views", state.add_write("A"), None, dace.Memlet("A[0:4, 0:5, 0]"))
+    node = state.add_nested_sdfg(nested, {"matrix"}, {"matrix"}, {"index": "index", "rows": "4", "columns": "5"})
+    entry, exit_ = state.add_map("rows", {"index": "0:4"})
+    state.add_memlet_path(read, entry, node, dst_conn="matrix", memlet=dace.Memlet("matrix[0:4, 0:5]"))
+    state.add_memlet_path(node, exit_, write, src_conn="matrix", memlet=dace.Memlet("matrix[0:4, 0:5]"))
+    sdfg.validate()
+
+    sdfg.simplify()
+    sdfg.validate()
+    A = np.arange(20, dtype=np.float64).reshape(4, 5, 1).copy()
+    expected = A.copy()
+    expected[:, 2] *= 2
+    sdfg(A=A)
+    assert np.allclose(A, expected)
+
+
 if __name__ == "__main__":
     test_copy_of_transposed_view()
     test_write_through_two_transposed_views()
@@ -256,3 +292,4 @@ if __name__ == "__main__":
     test_view_slice_detect_complex(True)
     test_view_slice_detect_nonslice()
     test_strided_slice_of_a_slice_keeps_its_step()
+    test_view_of_nested_sdfg_with_symbolic_sizes()
