@@ -40,7 +40,7 @@ def parameter_to_transient(dace_module: "dace.frontend.ml.torch", parameter_path
     if array_name not in dace_module.sdfg.arrays:
         raise ValueError(f"Could not find parameter {array_name} in sdfg.")
 
-    if dace_module.sdfg.arrays[array_name].storage is dtypes.StorageType.GPU_Global:
+    if dace_module.sdfg.arrays[array_name].storage == dtypes.StorageType.GPU_Global:
         dace_module.sdfg.arrays[array_name].transient = True
         dace_module.sdfg.arrays[array_name].lifetime = dtypes.AllocationLifetime.Persistent
         gpu_array_name = array_name
@@ -53,7 +53,7 @@ def parameter_to_transient(dace_module: "dace.frontend.ml.torch", parameter_path
         _, _, dst_node, _, _ = state.out_edges(cand)[0]
         if (
             not isinstance(dst_node, nodes.AccessNode)
-            or dace_module.sdfg.arrays[dst_node.data].storage is not dtypes.StorageType.GPU_Global
+            or dace_module.sdfg.arrays[dst_node.data].storage != dtypes.StorageType.GPU_Global
         ):
             raise ValueError(
                 f"parameter_to_transient only works for arrays that are copied to GPU_Global arrays,"

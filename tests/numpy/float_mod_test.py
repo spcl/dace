@@ -43,7 +43,7 @@ def test_float_mod_matches_python_on_gpu(program, dtype):
     sdfg.apply_gpu_transformations()
     for node, parent in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device:
-            node.map.gpu_block_size = (32, 1, 1)
+            node.map.schedule = node.map.schedule.replace(block_size=(32, 1, 1))
     a, b, out = np.array(A, dtype=dtype), np.array(B, dtype=dtype), np.zeros(N, dtype=dtype)
     sdfg(a=a, b=b, out=out)
     expected = np.array([float(x) % float(y) for x, y in zip(a, b)], dtype=dtype)

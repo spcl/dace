@@ -132,6 +132,13 @@ def test_fibonacci_recursion_using_consume_program():
     assert diff <= 1e-5
 
 
+def test_default_consume_runs_one_pe_per_thread():
+    """A consume scheduled by default resolves to a CPU schedule before lowering, so its processing elements get one
+    OpenMP thread each, statically assigned."""
+    code = fib_program.to_sdfg().generate_code()[0].clean_code
+    assert "#pragma omp parallel for schedule(static, 1) num_threads(4)" in code
+
+
 def test_consume_body_nested_sdfg_reads_popped_element():
     """Without simplification the consume body is a nested SDFG that reads the element as a stream. After
     lowering, it reads the popped element, so its descriptor must change from a stream to a scalar."""
@@ -248,6 +255,7 @@ def test_full_gpu_queue_fails():
 if __name__ == "__main__":
     test_fibonacci_recursion_using_consume()
     test_fibonacci_recursion_using_consume_program()
+    test_default_consume_runs_one_pe_per_thread()
     test_consume_body_nested_sdfg_reads_popped_element()
     test_fibonacci_recursion_using_consume_loop()
     test_consume_loop_of_elements()

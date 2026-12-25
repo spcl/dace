@@ -220,7 +220,14 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         FixedPointPipeline([ControlFlowRaising()]).apply_pass(sdfg, {})
 
     # Consume scopes become maps over their processing elements, so they follow map code generation on
-    # every target. Before type inference (the lowering adds tasklets) and before explicit copies.
+    # every target. Before type inference (the lowering adds tasklets) and before explicit copies. A consume
+    # scheduled by default gets its schedule first, so that a CPU one is lowered with the OpenMP attributes of a PE
+    # per thread; the lowered scope is then left to the inference below like any other.
+    if any(
+        isinstance(node, dace.nodes.ConsumeEntry) and node.schedule == dtypes.ScheduleType.Default
+        for node, _ in sdfg.all_nodes_recursive()
+    ):
+        infer_types.set_default_schedule_and_storage_types(sdfg, None)
     LowerConsumeScopes().apply_pass(sdfg, {})
 
     # Before generating the code, run type inference on the SDFG connectors

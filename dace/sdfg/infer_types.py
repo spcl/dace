@@ -33,7 +33,7 @@ def infer_out_connector_type(sdfg: SDFG, state: SDFGState, node: nodes.CodeNode,
         and (not e.data.dynamic or (e.data.dynamic and e.data.wcr is not None))
     )
     if e.data.data is not None:
-        allocated_as_scalar = sdfg.arrays[e.data.data].storage is not dtypes.StorageType.GPU_Global
+        allocated_as_scalar = sdfg.arrays[e.data.data].storage != dtypes.StorageType.GPU_Global
     else:
         allocated_as_scalar = True
 
@@ -68,7 +68,7 @@ def infer_in_connector_type(sdfg: SDFG, state: SDFGState, node: nodes.Node, cnam
     e = next(state.in_edges_by_connector(node, cname))
     scalar = bool(e.data.subset) and e.data.subset.num_elements() == 1
     if e.data.data is not None:
-        allocated_as_scalar = sdfg.arrays[e.data.data].storage is not dtypes.StorageType.GPU_Global
+        allocated_as_scalar = sdfg.arrays[e.data.data].storage != dtypes.StorageType.GPU_Global
     else:
         allocated_as_scalar = True
 
@@ -370,7 +370,7 @@ def _set_default_schedule_in_scope(
             from dace.transformation.helpers import gpu_map_has_explicit_dyn_threadblocks  # Avoid import loops
 
             if gpu_map_has_explicit_dyn_threadblocks(state, parent_node):
-                child_schedule = dtypes.ScheduleType.GPU_ThreadBlock_Dynamic
+                child_schedule = dtypes.ScheduleType.GPU_ThreadBlock(dynamic=True)
 
     # Set child schedule type in scope
     for node in child_nodes[parent_node]:
@@ -405,8 +405,7 @@ def _set_default_storage_in_scope(
     # Special case for GPU maps without explicit thread-block assignment
     if (
         dtypes.ScheduleType.GPU_Device in parent_schedules
-        and dtypes.ScheduleType.GPU_ThreadBlock not in parent_schedules
-        and dtypes.ScheduleType.GPU_ThreadBlock_Dynamic not in parent_schedules
+        and dtypes.ScheduleType.GPU_ThreadBlock not in parent_schedules  # Static or dynamic
     ):
         from dace.transformation.helpers import gpu_map_has_explicit_threadblocks  # Avoid import loops
 

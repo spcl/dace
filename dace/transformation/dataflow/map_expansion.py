@@ -70,7 +70,8 @@ class MapExpansion(pm.SingleStateTransformation):
         else:
             raise TypeError(f"Does not know how to handle type {type(self.expansion_limit).__name__}")
 
-        inner_schedule = self.inner_schedule or current_map.schedule
+        # The inner maps take the kind of schedule only: the attributes configure the original (outermost) map
+        inner_schedule = self.inner_schedule or dtypes.ScheduleType[current_map.schedule.name]
         if full_expand:
             new_maps = [
                 nodes.Map(
@@ -137,7 +138,9 @@ class MapExpansion(pm.SingleStateTransformation):
         current_map.range = new_maps[0].range
         # ``collapse`` counts the loops the schedule fuses, and the reused map has fewer of them
         # now; leaving it stale emits ``collapse(2)`` on a one-dimensional loop.
-        current_map.collapse = min(current_map.collapse, len(current_map.params))
+        schedule = current_map.schedule
+        if schedule == dtypes.ScheduleType.CPU_Multicore and schedule.collapse > len(current_map.params):
+            current_map.schedule = schedule.replace(collapse=len(current_map.params))
         new_maps.pop(0)
 
         # Create new map entries and exits

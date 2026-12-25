@@ -51,7 +51,7 @@ def _make_sdfg(
         # If you change this value, for example to `(32, 1, 1)`, to prove something,
         #  make sure to also modify the bounds below, because you have to make some
         #  changes there as well.
-        me.map.gpu_block_size = (1, 1, 1)
+        me.map.schedule = me.map.schedule.replace(block_size=(1, 1, 1))
 
     sdfg.validate()
     return sdfg, me

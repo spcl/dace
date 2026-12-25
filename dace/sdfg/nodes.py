@@ -5,6 +5,7 @@ dataflow multigraph representation."""
 import ast
 import contextlib
 import contextvars
+import dataclasses
 import itertools
 import pydoc
 import warnings
@@ -1236,6 +1237,85 @@ class MapExit(ExitNode):
         return str(self.map)
 
 
+@dataclasses.dataclass(frozen=True)
+class _DeprecatedScheduleAttribute:
+    """A former map property that is now an attribute of some schedules."""
+
+    #: The attribute name, by the name of each schedule that has it.
+    attributes: dict[str, str]
+    #: The value the former property read as on any other schedule.
+    default: Any
+
+
+#: The former map properties, by name, that are now schedule attributes. They remain on maps (and their entry and exit
+#: nodes) as deprecated aliases (see ``_deprecated_schedule_alias``).
+_DEPRECATED_SCHEDULE_ATTRIBUTES: dict[str, _DeprecatedScheduleAttribute] = {
+    "omp_num_threads": _DeprecatedScheduleAttribute(
+        {"CPU_Multicore": "num_threads", "CPU_Persistent": "num_threads"}, 0
+    ),
+    "omp_schedule": _DeprecatedScheduleAttribute({"CPU_Multicore": "schedule"}, dtypes.OMPScheduleType.Default),
+    "omp_chunk_size": _DeprecatedScheduleAttribute({"CPU_Multicore": "chunk_size"}, 0),
+    "collapse": _DeprecatedScheduleAttribute({"CPU_Multicore": "collapse"}, 1),
+    "gpu_block_size": _DeprecatedScheduleAttribute({"GPU_Device": "block_size", "GPU_Persistent": "block_size"}, None),
+    "gpu_launch_bounds": _DeprecatedScheduleAttribute(
+        {"GPU_Device": "launch_bounds", "GPU_Persistent": "launch_bounds"}, "0"
+    ),
+    "gpu_min_warps_per_eu": _DeprecatedScheduleAttribute(
+        {"GPU_Device": "min_warps_per_eu", "GPU_Persistent": "min_warps_per_eu"}, 0
+    ),
+    "gpu_maxnreg": _DeprecatedScheduleAttribute({"GPU_Device": "maxnreg", "GPU_Persistent": "maxnreg"}, 0),
+    "gpu_grid_strided": _DeprecatedScheduleAttribute(
+        {"GPU_Device": "grid_strided", "GPU_ThreadBlock": "strided"}, False
+    ),
+    "allow_chiplet_threadblock_distribution": _DeprecatedScheduleAttribute(
+        {"GPU_Device": "chiplet_distribution"}, True
+    ),
+    "gpu_force_syncthreads": _DeprecatedScheduleAttribute({"GPU_ThreadBlock": "force_syncthreads"}, False),
+}
+
+
+def _deprecated_schedule_alias(name: str, attribute: _DeprecatedScheduleAttribute) -> property:
+    """A deprecated alias for the former map property ``name``, which reads and replaces the attribute of the schedule.
+    Setting it on a schedule without that attribute raises, since a later change of the schedule would lose it."""
+    spelling = " or ".join(f"``ScheduleType.{kind}({field}=...)``" for kind, field in attribute.attributes.items())
+
+    def getter(self):
+        warnings.warn(
+            f"``{name}`` is deprecated; read the attribute of the schedule instead ({spelling})",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        field = attribute.attributes.get(self.schedule.name)
+        if field is None:
+            return attribute.default
+        return self.schedule.attributes()[field]
+
+    def setter(self, value):
+        warnings.warn(
+            f"``{name}`` is deprecated; set the schedule with the attribute instead ({spelling})",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        field = attribute.attributes.get(self.schedule.name)
+        if field is None:
+            raise ValueError(
+                f'Cannot set ``{name}`` on map "{self.label}", whose schedule {self.schedule.name} has no such '
+                f"attribute. Set the schedule with the attribute instead: {spelling}."
+            )
+        self.schedule = self.schedule.replace(**{field: value})
+
+    return property(getter, setter, doc=f"Deprecated: {spelling}.")
+
+
+def _set_map_schedule(map: "Map", schedule: dtypes.ScheduleType) -> None:
+    """Sets the schedule of ``map``. A bare template of the kind the map already has keeps the attributes set on it
+    (as when they were map properties): ``map.schedule = ScheduleType.GPU_Device`` keeps the block size of a kernel.
+    Any other value, including an instance with default attributes, replaces the schedule."""
+    if not isinstance(schedule, dtypes.ScheduleType):
+        raise TypeError(f'Invalid type "{type(schedule).__name__}" for property schedule: expected ScheduleType')
+    map._schedule = schedule.assigned_over(map.__dict__.get("_schedule"))
+
+
 @make_properties
 class Map:
     """A Map is a two-node representation of parametric graphs, containing
@@ -1245,6 +1325,8 @@ class Map:
     Maps contain a `schedule` property, which specifies how the scope
     should be scheduled (execution order). Code generators can use the
     schedule property to generate appropriate code, e.g., GPU kernels.
+    The attributes of a schedule (e.g., the OpenMP schedule of ``CPU_Multicore`` or the block size of
+    ``GPU_Device``) configure that hardware mapping and do not change the semantics of the map.
     """
 
     # List of (editable) properties
@@ -1252,7 +1334,11 @@ class Map:
     params = ListProperty(element_type=str, category="Semantics", desc="Mapped parameters")
     range = RangeProperty(category="Semantics", desc="Ranges of map parameters", default=sbs.Range([]))
     schedule = EnumProperty(
-        dtype=dtypes.ScheduleType, category="Scheduling", desc="Map schedule", default=dtypes.ScheduleType.Default
+        dtype=dtypes.ScheduleType,
+        category="Scheduling",
+        desc="Map schedule, along with the attributes of its hardware mapping",
+        default=dtypes.ScheduleType.Default,
+        setter=_set_map_schedule,
     )
     unroll = Property(dtype=bool, category="Scheduling", desc="Map unrolling")
     unroll_factor = Property(
@@ -1261,9 +1347,6 @@ class Map:
         default=0,
         category="Scheduling",
         desc="How much iterations should be unrolled. To prevent unrolling, set this value to 1.",
-    )
-    collapse = Property(
-        dtype=int, default=1, category="Scheduling", desc="How many dimensions to collapse into the parallel range"
     )
     debuginfo = DebugInfoProperty(allow_none=True, category="Frontend")
     is_collapsed = Property(
@@ -1275,91 +1358,6 @@ class Map:
         category="Instrumentation",
         desc="Measure execution statistics with given method",
         default=dtypes.InstrumentationType.No_Instrumentation,
-    )
-
-    omp_num_threads = Property(
-        dtype=int,
-        default=0,
-        category="Scheduling",
-        desc="Number of OpenMP threads executing the Map",
-        serialize_if=lambda m: m.schedule in dtypes.CPU_SCHEDULES,
-    )
-    omp_schedule = EnumProperty(
-        dtype=dtypes.OMPScheduleType,
-        default=dtypes.OMPScheduleType.Default,
-        category="Scheduling",
-        desc="OpenMP schedule {static, dynamic, guided}",
-        serialize_if=lambda m: m.schedule in dtypes.CPU_SCHEDULES,
-    )
-    omp_chunk_size = Property(
-        dtype=int,
-        default=0,
-        category="Scheduling",
-        desc="OpenMP schedule chunk size",
-        serialize_if=lambda m: m.schedule in dtypes.CPU_SCHEDULES,
-    )
-
-    gpu_block_size = ListProperty(
-        element_type=int,
-        default=None,
-        allow_none=True,
-        category="Scheduling",
-        desc="GPU kernel block size",
-        serialize_if=lambda m: m.schedule in dtypes.GPU_SCHEDULES,
-    )
-
-    gpu_launch_bounds = Property(
-        dtype=str,
-        default="0",
-        category="Code Generation",
-        desc="GPU kernel launch bounds. A value of -1 disables the statement, 0 (default) "
-        "enables the statement if block size is not symbolic, and any other value "
-        "(including tuples) sets it explicitly.",
-        serialize_if=lambda m: m.schedule in dtypes.GPU_SCHEDULES,
-    )
-
-    gpu_min_warps_per_eu = Property(
-        dtype=int,
-        default=0,
-        category="Code Generation",
-        desc="Minimum number of warps per execution unit for GPU kernel",
-        serialize_if=lambda m: m.schedule in dtypes.GPU_SCHEDULES,
-    )
-
-    gpu_maxnreg = Property(
-        dtype=int,
-        default=0,
-        category="Code Generation",
-        desc="Maximum number of registers per thread for GPU kernel",
-        serialize_if=lambda m: m.schedule in dtypes.GPU_SCHEDULES,
-    )
-
-    gpu_force_syncthreads = Property(
-        dtype=bool, category="Scheduling", desc="Force a call to the __syncthreads for the map", default=False
-    )
-
-    gpu_grid_strided = Property(
-        dtype=bool,
-        default=False,
-        category="Scheduling",
-        desc="Run the map in strides of the thread block (GPU_ThreadBlock: each thread loops over the iterations "
-        "``thread, thread + block size, ...``), or of the grid (GPU_Device: as many blocks as fit on the device at "
-        "once loop over the iterations), so that its range is independent of the block or grid size (it may be "
-        "larger, or depend on data). Lowered before code generation (see ``LowerStridedGPUMaps``), into a "
-        "GPU_Persistent map for a device map, which this property then sizes by occupancy.",
-        serialize_if=lambda m: (
-            m.schedule
-            in (dtypes.ScheduleType.GPU_Device, dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_Persistent)
-        ),
-    )
-
-    allow_chiplet_threadblock_distribution = Property(
-        dtype=bool,
-        default=True,
-        category="Scheduling",
-        desc="Allow the thread-blocks of this kernel to be distributed over the chiplets of the GPU "
-        "(see the `compiler.cuda.chiplet_number` configuration entry)",
-        serialize_if=lambda m: m.schedule in (dtypes.ScheduleType.GPU_Device, dtypes.ScheduleType.GPU_ThreadBlock),
     )
 
     def __init__(
@@ -1379,7 +1377,8 @@ class Map:
         self.label = label
         self.schedule = schedule
         self.unroll = unroll
-        self.collapse = collapse
+        if collapse != 1:
+            self.collapse = collapse  # Deprecated: an attribute of ``ScheduleType.CPU_Multicore``
         self.params = params
         self.range = ndrange
         self.debuginfo = debuginfo
@@ -1437,6 +1436,12 @@ class Map:
 
 # Indirect Map properties to MapEntry and MapExit
 MapEntry = indirect_properties(Map, lambda obj: obj.map)(MapEntry)
+
+for _name, _attribute in _DEPRECATED_SCHEDULE_ATTRIBUTES.items():
+    _alias = _deprecated_schedule_alias(_name, _attribute)
+    for _cls in (Map, MapEntry, MapExit):
+        setattr(_cls, _name, _alias)
+del _name, _attribute, _alias, _cls
 
 # ------------------------------------------------------------------------------
 

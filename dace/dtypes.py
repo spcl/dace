@@ -51,7 +51,19 @@ class StorageType(ExtensibleAttributeEnum):
     CPU_Pinned = auto()  #: Host memory that can be DMA-accessed from accelerators
     CPU_Heap = auto()  #: Host memory allocated on heap
     CPU_ThreadLocal = auto()  #: Thread-local host memory
-    GPU_Global = auto()  #: GPU global memory
+
+    @dataclass(frozen=True)
+    class GPU_Global:
+        """
+        GPU global memory.
+
+        ``StorageType.GPU_Global`` is a template that compares equal to every instance, so it can be used as before;
+        instantiate it to choose how the memory is allocated, e.g., ``StorageType.GPU_Global(pool=True)``.
+        """
+
+        #: Allocate transient data asynchronously from the memory pool of the device, and release it to the pool as soon
+        #: as it is no longer used, instead of keeping it allocated for its whole lifetime.
+        pool: bool = False
 
     @dataclass(frozen=True)
     class GPU_Shared:
@@ -81,6 +93,31 @@ class OMPScheduleType(Enum):
     Guided = auto()  #: Guided schedule
 
 
+@dataclass(frozen=True)
+class GPUKernelAttributes:
+    """
+    The attributes of a GPU kernel launch, which every kernel schedule (``GPU_Device`` and ``GPU_Persistent``) has.
+    Use :func:`kernel_attributes` to carry them from one kernel schedule to another.
+    """
+
+    #: Thread-block size ``(x, y, z)``. If None, the size of the thread-block maps of the kernel, or else the
+    #: ``compiler.cuda.default_block_size`` configuration entry.
+    block_size: tuple[int, ...] | None = None
+    #: Launch bounds of the kernel: -1 disables the statement, 0 enables it if the block size is not symbolic, and any
+    #: other value (including tuples) sets it explicitly.
+    launch_bounds: str = "0"
+    #: Minimum number of warps per execution unit, given in the launch bounds (0 to omit).
+    min_warps_per_eu: int = 0
+    #: Maximum number of registers per thread (0 for no limit). Replaces the launch bounds if set.
+    maxnreg: int = 0
+
+    def __post_init__(self):
+        # A frozen dataclass sets its fields through ``object.__setattr__``. JSON stores a tuple as a list.
+        if self.block_size is not None:
+            object.__setattr__(self, "block_size", tuple(int(size) for size in self.block_size))
+        object.__setattr__(self, "launch_bounds", str(self.launch_bounds))
+
+
 @undefined_safe_enum
 class ScheduleType(ExtensibleAttributeEnum):
     """Available map schedule types in the SDFG."""
@@ -88,14 +125,109 @@ class ScheduleType(ExtensibleAttributeEnum):
     Default = auto()  #: Scope-default parallel schedule
     Sequential = auto()  #: Sequential code (single-thread)
     MPI = auto()  #: MPI processes
-    CPU_Multicore = auto()  #: OpenMP parallel for loop
-    CPU_Persistent = auto()  #: OpenMP parallel region
+
+    @dataclass(frozen=True)
+    class CPU_Multicore:
+        """
+        OpenMP parallel for loop.
+
+        ``ScheduleType.CPU_Multicore`` is a template that compares equal to every instance, so it can be used as
+        before; instantiate it to configure the loop, e.g., ``ScheduleType.CPU_Multicore(num_threads=4)``. Inside a
+        ``CPU_Persistent`` region, the loop is shared among the threads of that region, and only ``collapse`` applies.
+        """
+
+        #: Number of OpenMP threads executing the map, or 0 for the OpenMP default.
+        num_threads: int = 0
+        #: OpenMP schedule of the iterations (``static``, ``dynamic`` or ``guided``).
+        schedule: OMPScheduleType = OMPScheduleType.Default
+        #: OpenMP schedule chunk size, or 0 for the OpenMP default.
+        chunk_size: int = 0
+        #: Number of (outermost) map dimensions to collapse into the parallel range.
+        collapse: int = 1
+        #: Give each thread its own copy of the array pointers and symbols that the map uses (the arrays themselves
+        #: remain shared). Otherwise, threads read them through the shared variables. A compiler then has to assume that
+        #: some stores in the map change them, e.g., all stores to 8-bit types, which prevents vectorization.
+        firstprivate: bool = True
+
+    @dataclass(frozen=True)
+    class CPU_Persistent:
+        """
+        OpenMP parallel region.
+
+        ``ScheduleType.CPU_Persistent`` is a template that compares equal to every instance, so it can be used as
+        before; instantiate it to configure the region, e.g., ``ScheduleType.CPU_Persistent(num_threads=4)``.
+        """
+
+        #: Number of OpenMP threads executing the region, or 0 for the OpenMP default.
+        num_threads: int = 0
+
     SVE_Map = auto()  #: Arm SVE
 
-    GPU_Device = auto()  #: Kernel
-    GPU_ThreadBlock = auto()  #: Thread-block code
-    GPU_ThreadBlock_Dynamic = auto()  #: Allows rescheduling work within a block
-    GPU_Persistent = auto()
+    @dataclass(frozen=True)
+    class GPU_Device(GPUKernelAttributes):
+        """
+        GPU kernel, whose grid spans the iterations of the map.
+
+        ``ScheduleType.GPU_Device`` is a template that compares equal to every instance, so it can be used as before;
+        instantiate it to configure the kernel, e.g., ``ScheduleType.GPU_Device(block_size=(128, 1, 1))``.
+        """
+
+        #: Run the map in strides of the grid: as many thread blocks as fit on the device at once loop over the
+        #: iterations, so that the range is independent of the grid size (it may be larger, or depend on data). Lowered
+        #: before code generation into a ``GPU_Persistent`` map (see ``LowerStridedGPUMaps``).
+        grid_strided: bool = False
+        #: Allow the thread blocks of this kernel to be distributed over the chiplets of the GPU (see the
+        #: ``compiler.cuda.chiplet_number`` configuration entry).
+        chiplet_distribution: bool = True
+
+    @dataclass(frozen=True)
+    class GPU_ThreadBlock:
+        """
+        Thread-block code.
+
+        ``ScheduleType.GPU_ThreadBlock`` is a template that compares equal to every instance, so it can be used as
+        before; instantiate it to configure the map, e.g., ``ScheduleType.GPU_ThreadBlock(strided=True)``. Since the
+        template also equals a dynamic map, use :func:`is_static_thread_block` and :func:`is_dynamic_thread_block` to
+        tell the two apart.
+        """
+
+        #: Run the map in strides of the thread block: each thread loops over the iterations ``thread, thread + block
+        #: size, ...``, so that the range is independent of the block size (it may be larger, or depend on data).
+        #: Lowered before code generation (see ``LowerStridedGPUMaps``).
+        strided: bool = False
+        #: Schedule the iterations dynamically, load-balanced among the threads of the block (e.g., for a varying amount
+        #: of work per iteration, as in graph traversal and sparse computation). One-dimensional maps only.
+        dynamic: bool = False
+        #: Thread-block size ``(x, y, z)`` of a kernel whose thread-block maps are all dynamic, unless the kernel
+        #: schedule gives one.
+        dynamic_block_size: tuple[int, ...] = (128, 1, 1)
+        #: Redistribute the combined work of the threads of a warp equally across the warp (fine-grained), rather than
+        #: each warp working only on its own iterations (which may be imbalanced). Dynamic maps only.
+        fine_grained: bool = True
+        #: Synchronize the threads of the block (``__syncthreads()``) after the map.
+        force_syncthreads: bool = False
+
+        def __post_init__(self):
+            # A frozen dataclass sets its fields through ``object.__setattr__``. JSON stores a tuple as a list.
+            object.__setattr__(self, "dynamic_block_size", tuple(int(size) for size in self.dynamic_block_size))
+            if self.strided and self.dynamic:
+                raise ValueError("A thread-block map cannot be both strided and dynamic")
+
+    @dataclass(frozen=True)
+    class GPU_Persistent(GPUKernelAttributes):
+        """
+        Persistent GPU kernel, whose grid is sized by the device rather than by the map, and which may synchronize it.
+
+        ``ScheduleType.GPU_Persistent`` is a template that compares equal to every instance, so it can be used as
+        before; instantiate it to configure the kernel, e.g., ``ScheduleType.GPU_Persistent(blocks_per_sm=4)``.
+        """
+
+        #: Fraction of the multiprocessors (SMs) of the device that the grid uses, ``0 < sm_fraction <= 1``. Rounded
+        #: up to a whole number of multiprocessors.
+        sm_fraction: float = 1.0
+        #: Thread blocks per multiprocessor used. If None, as many as fit at once (by the occupancy of the kernel). It
+        #: is up to the user to check that a given number of thread blocks fits, which a grid barrier requires.
+        blocks_per_sm: int | None = 2
 
     Snitch = auto()
     Snitch_Multicore = auto()
@@ -106,18 +238,50 @@ class ScheduleType(ExtensibleAttributeEnum):
     GPU_Warp = auto()
 
 
+ScheduleType.deprecate_member(
+    "GPU_ThreadBlock_Dynamic",
+    lambda: ScheduleType.GPU_ThreadBlock(dynamic=True),
+    "ScheduleType.GPU_ThreadBlock(dynamic=True)",
+)
+
 GPU_KERNEL_SCHEDULES = [
     ScheduleType.GPU_Device,
     ScheduleType.GPU_Persistent,
 ]
 
+
+def kernel_attributes(schedule: ScheduleType) -> dict[str, Any]:
+    """
+    The kernel launch attributes (:class:`GPUKernelAttributes`) of a GPU kernel schedule, by name, to carry them over
+    to another kernel schedule, e.g., ``ScheduleType.GPU_Persistent(**kernel_attributes(device_schedule))``.
+
+    :param schedule: A kernel schedule (one of ``GPU_KERNEL_SCHEDULES``).
+    :return: A new dictionary of the attributes that every kernel schedule has.
+    :raises ValueError: If ``schedule`` is not a GPU kernel schedule.
+    """
+    if schedule not in GPU_KERNEL_SCHEDULES:
+        raise ValueError(f"{schedule} is not a GPU kernel schedule")
+    names = GPUKernelAttributes.__dataclass_fields__.keys()
+    return {name: value for name, value in schedule.attributes().items() if name in names}
+
+
 # Coarsest first
 GPU_THREAD_SCHEDULES = [
     ScheduleType.GPU_ThreadBlockCluster,
     ScheduleType.GPU_ThreadBlock,
-    ScheduleType.GPU_ThreadBlock_Dynamic,
     ScheduleType.GPU_Warp,
 ]
+
+
+def is_dynamic_thread_block(schedule: ScheduleType | None) -> bool:
+    """Whether ``schedule`` is a dynamically scheduled thread-block map (``GPU_ThreadBlock(dynamic=True)``)."""
+    return schedule == ScheduleType.GPU_ThreadBlock and schedule.dynamic
+
+
+def is_static_thread_block(schedule: ScheduleType | None) -> bool:
+    """Whether ``schedule`` is a thread-block map that is not dynamically scheduled, whose iterations map to threads."""
+    return schedule == ScheduleType.GPU_ThreadBlock and not schedule.dynamic
+
 
 GPU_SCHEDULES_WITHOUT_CODEGEN = [
     ScheduleType.GPU_Chiplet,
@@ -235,7 +399,6 @@ SCOPEDEFAULT_STORAGE = {
     ScheduleType.GPU_Chiplet: StorageType.GPU_Global,
     ScheduleType.GPU_ThreadBlockCluster: StorageType.GPU_Shared,
     ScheduleType.GPU_ThreadBlock: StorageType.Register,
-    ScheduleType.GPU_ThreadBlock_Dynamic: StorageType.Register,
     ScheduleType.GPU_Warp: StorageType.Register,
     ScheduleType.SVE_Map: StorageType.CPU_Heap,
     ScheduleType.Snitch: StorageType.Snitch_TCDM,
@@ -252,7 +415,6 @@ SCOPEDEFAULT_SCHEDULE = {
     ScheduleType.GPU_Persistent: ScheduleType.GPU_Device,
     ScheduleType.GPU_Device: ScheduleType.GPU_ThreadBlock,
     ScheduleType.GPU_ThreadBlock: ScheduleType.Sequential,
-    ScheduleType.GPU_ThreadBlock_Dynamic: ScheduleType.Sequential,
     ScheduleType.GPU_Chiplet: ScheduleType.GPU_ThreadBlock,
     ScheduleType.GPU_ThreadBlockCluster: ScheduleType.GPU_ThreadBlock,
     ScheduleType.GPU_Warp: ScheduleType.Sequential,
@@ -1677,7 +1839,7 @@ def can_allocate(storage: StorageType, schedule: ScheduleType):
         ]
 
     # GPU-global memory
-    if storage is StorageType.GPU_Global:
+    if storage == StorageType.GPU_Global:
         return schedule in [
             ScheduleType.CPU_Multicore,
             ScheduleType.CPU_Persistent,
@@ -1690,7 +1852,6 @@ def can_allocate(storage: StorageType, schedule: ScheduleType):
         return schedule in GPU_KERNEL_SCHEDULES + [
             ScheduleType.GPU_ThreadBlockCluster,
             ScheduleType.GPU_ThreadBlock,
-            ScheduleType.GPU_ThreadBlock_Dynamic,
         ]
 
     # The rest (Registers) can be allocated everywhere
