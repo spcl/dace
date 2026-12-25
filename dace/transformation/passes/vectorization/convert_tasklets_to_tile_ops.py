@@ -45,7 +45,11 @@ from dace.transformation import transformation
 from dace.transformation.passes import split_tasklets as split_tasklets_mod
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.relax_integer_powers import exponent_relaxes_to_ipow
-from dace.transformation.passes.vectorization.normalize_masked_write_tasklets import NormalizeMaskedWriteTasklets
+from dace.transformation.passes.vectorization.normalize_masked_write_tasklets import (
+    guarded_assignment,
+    unblendable_write,
+    unguarded_code,
+)
 from dace.transformation.passes.vectorization.utils.broadcast import is_scalar_or_len1_source, splat_scalar_to_tile
 from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
 from dace.transformation.passes.vectorization.utils.map_predicates import (
@@ -556,7 +560,6 @@ def unlowerable_tasklet_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> 
     """Innermost-map tasklets that read per-lane data and that neither a tile-op detector nor the composite split
     recognizes (``_o = erf(_a)``): left scalar beside tile operands, they would run for lane 0 alone."""
     converter = ConvertTaskletsToTileOps(widths)
-    masked_writes = NormalizeMaskedWriteTasklets()
     for owner, tasklet, entry, iter_vars in tile_body_tasklets(sdfg, widths):
         reads = [edge for edge in owner.in_edges(tasklet) if not edge.data.is_empty()]
         if tasklet.language != dace.dtypes.Language.Python or not reads:
@@ -569,7 +572,19 @@ def unlowerable_tasklet_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> 
             continue
         # Judged as the masked write ``_o = IT(c, v)`` a bare ``if c: _o = v`` becomes once the map is split
         code = tasklet.code
-        masked_writes._normalize(tasklet)
+        guarded = guarded_assignment(tasklet)
+        if guarded is not None:
+            unblendable = unblendable_write(owner, tasklet)
+            if unblendable:
+                yield (
+                    (
+                        f"{owner.sdfg.name}.{owner.label}: tasklet {tasklet.label!r} writes {unblendable} under a guard "
+                        f"and the body reads it after, while no edge carries its value from before"
+                    ),
+                    entry.map,
+                )
+                continue
+            tasklet.code = unguarded_code(tasklet, guarded, {})
         lowers = not converter._unclassified_by_any_detector(owner, tasklet) or converter._composite_shape(
             owner, tasklet
         )

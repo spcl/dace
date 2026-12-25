@@ -1,26 +1,125 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Normalize a masked-write bare-if tasklet to the ``IT`` function form.
 
 The frontend lowers ``A[mask] = value`` to a bare ``if __in_cond: __out = value``,
 which no op detector matches. Rewrite to ``__out = IT(__in_cond, value)``: a
 write-only ternary lowered to a masked ``TileScatter``. ``IT`` is first-class
 (``cppunparse`` renders it as a guarded statement), so scalar tails lower too.
+
+An element the body reads after the guarded write has no store to mask. Its write becomes the blend
+``__out = ITE(__in_cond, value, <old value>)`` instead, which writes every lane.
 """
 
 import ast
+import copy
 from typing import Any
+
+import networkx as nx
 
 import dace
 from dace.codegen.cppunparse import CONDITIONAL_WRITE_FUNC
 from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import nodes as nd
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.nodes import CodeBlock
 
 # The name is owned by the unparser that gives it meaning, so the producer here and the C++
 # lowering can never drift apart.
 from dace.sdfg.tasklet_utils import single_assignment
 from dace.transformation import pass_pipeline as ppl
+from dace.utils import find_new_name
+
+
+def guarded_assignment(tasklet: nd.Tasklet) -> ast.If | None:
+    """The body of ``tasklet`` if it is one bare ``if`` of plain assignments that writes an output, else None."""
+    if tasklet.code.language != dace.dtypes.Language.Python:
+        return None
+    try:
+        body = ast.parse(tasklet.code.as_string).body
+    except (SyntaxError, ValueError):
+        return None
+    if len(body) != 1 or not isinstance(body[0], ast.If) or body[0].orelse:
+        return None
+    targets = [s.targets[0] for s in body[0].body if isinstance(s, ast.Assign) and len(s.targets) == 1]
+    names = [target.id for target in targets if isinstance(target, ast.Name)]
+    if len(names) != len(body[0].body) or not set(names) & set(tasklet.out_connectors):
+        return None
+    return body[0]
+
+
+def unguarded_code(tasklet: nd.Tasklet, guarded: ast.If, olds: dict[str, str]) -> CodeBlock:
+    """``guarded`` without its ``if``: an output becomes ``out = IT(cond, value)``, or ``out = ITE(cond, value, old)``
+    if ``olds`` names the connector with its old value."""
+    condition = ast.unparse(guarded.test)
+    lines: list[str] = []
+    for statement in guarded.body:
+        target, value = statement.targets[0].id, ast.unparse(statement.value)
+        if target in olds:
+            value = f"ITE({condition}, {value}, {olds[target]})"
+        elif target in tasklet.out_connectors:
+            # ``cond`` (e.g. ``__in_cond``) stays a live input via the call
+            value = f"{CONDITIONAL_WRITE_FUNC}({condition}, {value})"
+        # An intermediate local is computed unconditionally, defined for every lane
+        lines.append(f"{target} = {value}")
+    return CodeBlock("\n".join(lines), language=dace.dtypes.Language.Python)
+
+
+def read_later(state: SDFGState, write: MultiConnectorEdge) -> bool:
+    """Whether the scope of ``write`` reads the access node it writes."""
+    return isinstance(write.dst, nd.AccessNode) and any(
+        not edge.data.is_empty() for edge in state.out_edges(write.dst) if not isinstance(edge.dst, nd.MapExit)
+    )
+
+
+def old_value(state: SDFGState, write: MultiConnectorEdge) -> MultiConnectorEdge | None:
+    """An edge that carries the value the element of ``write`` has before it, None if the scope has no such edge.
+
+    It is a write of the same element into the last access node before ``write``, or without an earlier write in the
+    scope, a read of the element out of the scope's entry."""
+    scope = state.scope_dict()
+    entry = scope[write.src]
+    element = str(write.data.get_dst_subset(write, state))
+    before = nx.ancestors(state.nx, write.src)
+    written = [
+        node
+        for node in state.nodes()
+        if isinstance(node, nd.AccessNode)
+        and node.data == write.dst.data
+        and node is not write.dst
+        and scope[node] is entry
+        and any(not edge.data.is_empty() for edge in state.in_edges(node))
+    ]
+    earlier = [node for node in written if node in before]
+    if any(node not in before and not nx.has_path(state.nx, write.dst, node) for node in written):
+        return None  # A write without an order to this one
+    if earlier:
+        last = [node for node in earlier if not any(nx.has_path(state.nx, node, o) for o in earlier if o is not node)]
+        stores = [edge for edge in state.in_edges(last[0]) if not edge.data.is_empty()]
+        if len(last) != 1 or len(stores) != 1 or stores[0].data.wcr is not None:
+            return None
+        if str(stores[0].data.get_dst_subset(stores[0], state)) != element:
+            return None
+        # A guarded write carries the value on every lane once it is a blend itself
+        blends = isinstance(stores[0].src, nd.Tasklet) and guarded_assignment(stores[0].src) is not None
+        if stores[0].data.dynamic and not (blends and old_value(state, stores[0]) is not None):
+            return None
+        return stores[0]
+    if entry is None:
+        return None
+    reads = [e for e in state.out_edges(entry) if e.data.data == write.dst.data and str(e.data.subset) == element]
+    return reads[0] if reads else None
+
+
+def unblendable_write(state: SDFGState, tasklet: nd.Tasklet) -> str | None:
+    """The container of a guarded write of ``tasklet`` that is read later while no edge carries its old value."""
+    if guarded_assignment(tasklet) is None:
+        return None
+    for write in state.out_edges(tasklet):
+        if not write.data.is_empty() and read_later(state, write) and old_value(state, write) is None:
+            return write.dst.data
+    return None
 
 
 class NormalizeMaskedWriteTasklets(ppl.Pass):
@@ -40,12 +139,13 @@ class NormalizeMaskedWriteTasklets(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         count = 0
         for state in sdfg.states():
-            for tasklet in list(state.nodes()):
+            # The last write first: its blend reads the write before it, which then has to be a blend as well
+            for tasklet in reversed(list(nx.topological_sort(state.nx))):
                 if not isinstance(tasklet, nd.Tasklet):
                     continue
                 if tasklet.code.language != dace.dtypes.Language.Python:
                     continue
-                if self._normalize(tasklet) or self._demote_self_blend(state, tasklet):
+                if self._normalize(state, tasklet) or self._demote_self_blend(state, tasklet):
                     self._mark_conditional_writes_dynamic(state, tasklet)
                     count += 1
         for nested in sdfg.all_sdfgs_recursive():
@@ -169,35 +269,28 @@ class NormalizeMaskedWriteTasklets(ppl.Pass):
             return None
         return out_conn, else_arm.id, ast.unparse(cond), ast.unparse(value)
 
-    def _normalize(self, tasklet: nd.Tasklet) -> bool:
+    def _normalize(self, state: SDFGState, tasklet: nd.Tasklet) -> bool:
         # Rewrite one masked-write bare-if tasklet's body in place.
-        try:
-            body = ast.parse(tasklet.code.as_string).body
-        except (SyntaxError, ValueError):
+        guarded = guarded_assignment(tasklet)
+        if guarded is None:
             return False
-        # Exactly one bare ``if`` with no else, whose body is straight-line assignments.
-        if len(body) != 1 or not isinstance(body[0], ast.If) or body[0].orelse:
-            return False
-        ifnode = body[0]
-        if not all(
-            isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
-            for s in ifnode.body
-        ):
-            return False
-        out_conns = set(tasklet.out_connectors)
-        if not any(s.targets[0].id in out_conns for s in ifnode.body):
-            return False
-
-        cond_src = ast.unparse(ifnode.test)
-        new_lines: list[str] = []
-        for s in ifnode.body:
-            lhs = s.targets[0].id
-            rhs = ast.unparse(s.value)
-            if lhs in out_conns:
-                # First-class conditional write ``out = IT(cond, value)`` (see module docstring).
-                # ``cond`` (e.g. ``__in_cond``) stays a live input via the call.
-                new_lines.append("%s = %s(%s, %s)" % (lhs, CONDITIONAL_WRITE_FUNC, cond_src, rhs))
-            else:  # intermediate local: compute unconditionally (defined for every lane)
-                new_lines.append("%s = %s" % (lhs, rhs))
-        tasklet.code = CodeBlock("\n".join(new_lines), language=dace.dtypes.Language.Python)
+        olds: dict[str, str] = {}
+        for write in state.out_edges(tasklet):
+            if write.data.is_empty() or not read_later(state, write):
+                continue
+            old = old_value(state, write)
+            if old is None:
+                continue
+            connector = find_new_name(
+                f"{write.src_conn}_old", tasklet.in_connectors.keys() | tasklet.out_connectors.keys()
+            )
+            tasklet.add_in_connector(connector)
+            memlet = dace.Memlet(data=write.dst.data, subset=copy.deepcopy(write.data.get_dst_subset(write, state)))
+            if isinstance(old.src, nd.EntryNode):
+                state.add_edge(old.src, old.src_conn, tasklet, connector, memlet)
+            else:
+                state.add_edge(old.dst, None, tasklet, connector, memlet)
+            olds[write.src_conn] = connector
+            write.data.dynamic = False
+        tasklet.code = unguarded_code(tasklet, guarded, olds)
         return True
