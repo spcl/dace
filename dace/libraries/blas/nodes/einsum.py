@@ -311,7 +311,8 @@ class SpecializeEinsum(xf.ExpandTransformation):
             state.add_node(dot)
             state.add_edge(state.add_read(x_conn), None, dot, "_x", Memlet.from_array(x_conn, sdfg.arrays[x_conn]))
             state.add_edge(state.add_read(y_conn), None, dot, "_y", Memlet.from_array(y_conn, sdfg.arrays[y_conn]))
-            state.add_edge(dot, "_result", state.add_write("__dot_res"), None, Memlet("__dot_res[0]"))
+            result = state.add_access("__dot_res")
+            state.add_edge(dot, "_result", result, None, Memlet("__dot_res[0]"))
 
             alpha, beta = coeffs["alpha"], coeffs["beta"]
             # ``symbolic.equal_valued`` (not ``beta == 0``): a ``sympy.Float(0.0)`` -- what the
@@ -338,7 +339,7 @@ class SpecializeEinsum(xf.ExpandTransformation):
                 code,
                 {"__o": Memlet(f"{output}[0]")},
                 schedule=dtypes.ScheduleType.GPU_Device if on_device else dtypes.ScheduleType.Sequential,
-                input_nodes={"__dot_res": state.add_read("__dot_res")},
+                input_nodes={"__dot_res": result},
                 external_edges=True,
             )
             return sdfg
