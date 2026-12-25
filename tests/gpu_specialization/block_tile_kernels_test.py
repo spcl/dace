@@ -13,6 +13,7 @@ from ordered_set import OrderedSet
 
 import dace
 from dace import dtypes
+from dace import graphlib as nx
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
@@ -994,3 +995,48 @@ if __name__ == "__main__":
     test_a_small_constant_map_stays_sequential_and_unrolled()
     test_a_map_a_loop_in_the_kernel_reenters_ends_each_trip_at_a_barrier()
     test_a_map_narrower_than_a_block_matches_numpy()
+
+
+@dace.program
+def pulls(x: dace.float64[N, 2], m: dace.float64[N, 1], acc: dace.float64[N, 2]):
+    dx = x[:, 0:1].T - x[:, 0:1]
+    dy = x[:, 1:2].T - x[:, 1:2]
+    inv = 1.0 / (dx * dx + dy * dy + 1.0)
+    acc[:] = np.hstack(((dx * inv) @ m, (dy * inv) @ m))
+
+
+# Reproducer: nbody lost forces, a lane zeroed ``acc`` after another had added its term
+def test_every_lane_is_past_a_zero_fill_before_one_adds_to_it():
+    sdfg = canonical_gpu(pulls)
+    assert maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
+    fills = [
+        (node, state)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.Tasklet) and node.label.endswith("_init")
+    ]
+    assert fills
+    for fill, state in fills:
+        lane_maps = [
+            node
+            for node in state.nodes()
+            if isinstance(node, dace.nodes.MapEntry) and "__tid" in {str(s) for s in node.map.range.free_symbols}
+        ]
+        assert lane_maps
+        barriers = {
+            node
+            for node in nx.descendants(state.nx, fill)
+            if isinstance(node, dace.nodes.Tasklet) and node.label == "lane_barrier"
+        }
+        assert all(barriers & nx.ancestors(state.nx, lanes) for lanes in lane_maps)
+
+
+def test_the_sums_after_a_zero_fill_match_numpy():
+    cupy = pytest.importorskip("cupy")
+    sdfg = canonical_gpu(pulls)
+    n = 3000
+    x, m = np.random.default_rng(0).random((n, 2)), np.ones((n, 1))
+    acc = cupy.zeros((n, 2))
+    sdfg(x=cupy.asarray(x), m=cupy.asarray(m), acc=acc, N=n)
+    difference = x[None, :, :] - x[:, None, :]
+    inverse = 1.0 / ((difference**2).sum(axis=2, keepdims=True) + 1.0)
+    np.testing.assert_allclose(cupy.asnumpy(acc), (difference * inverse).sum(axis=1), rtol=1e-9)
