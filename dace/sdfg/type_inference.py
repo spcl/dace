@@ -11,7 +11,7 @@ This module is inspired by astunparse: https://github.com/simonpercivall/astunpa
 import ast
 import copy
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 
 import numpy as np
 import sympy
@@ -170,17 +170,13 @@ def is_integer_expression(node: ast.expr, types: dict[str, dtypes.typeclass]) ->
     return isinstance(dtype, dtypes.typeclass) and np.issubdtype(dtype.type, np.integer)
 
 
-#: ``(w, a, b)`` for the value ``w + a / b`` on integers; ``w`` is ``None`` for zero.
-IntegerParts = tuple[ast.expr | None, ast.expr, ast.expr]
-
-
 class TrueIntegerDivision(ast.NodeTransformer):
     """Spells a condition's ``a / b`` on two integers as Python's true division, where C truncates.
 
     The passes read a condition as a symbolic expression, in which ``/`` is exact. An integer that is compared with a
-    quotient is compared with its floor or ceiling, so that the bound of a loop stays an integer (``i < n / 2 + 1`` is
-    ``i < 1 + int_ceil(n, 2)``). Any other quotient is computed in double precision. The index of an array element
-    divides as C does.
+    quotient is compared with its floor or ceiling, so that the bound of a loop stays an integer (``i < n / 2`` is
+    ``i < int_ceil(n, 2)``). Any other quotient is computed in double precision. The index of an array element divides
+    as C does.
     """
 
     #: For ``x <op> quotient`` with an integer ``x``: whether the quotient rounds up.
@@ -199,83 +195,12 @@ class TrueIntegerDivision(ast.NodeTransformer):
         )
 
     def rounded(self, node: ast.expr, up: bool) -> ast.expr:
-        """The ceiling (``up``) or floor of ``node``, as an integer: in integer arithmetic if ``node`` is made of
-        integers, else from its value in double precision."""
-        parts = (None, node.left, node.right) if self.divides_integers(node) else self.integer_parts(node)
-        if parts is None:
-            return call_expression("int64", call_expression("ceil" if up else "floor", self.visit(node)))
-        whole, over, divisor = parts
-        quotient = call_expression("int_ceil", over, divisor) if up else binary(over, ast.FloorDiv(), divisor)
-        return quotient if whole is None else binary(whole, ast.Add(), quotient)
-
-    def integer_parts(self, node: ast.expr) -> IntegerParts | None:
-        """``(w, a, b)`` with ``node`` equal to ``w + a / b`` for integers ``w`` (``None`` for zero), ``a``, and ``b``.
-        ``None`` if ``node`` has other operators than the four arithmetic ones, or a value that is no signed integer
-        (an unsigned ``n / 2 - 1`` would wrap around)."""
-        if not has_division(node):
-            signed = is_integer_expression(node, self.types) and not any(
-                isinstance(self.types.get(name.id), dtypes.typeclass)
-                and np.issubdtype(self.types[name.id].type, np.unsignedinteger)
-                for name in ast.walk(node)
-                if isinstance(name, ast.Name)
-            )
-            return (node, integer(0), integer(1)) if signed else None
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-            parts = self.integer_parts(node.operand)
-            return None if parts is None else self.scaled(parts, integer(-1))
-        if not isinstance(node, ast.BinOp):
-            return None
-        left, right = self.integer_parts(node.left), self.integer_parts(node.right)
-        if left is None or right is None:
-            return None
-        if isinstance(node.op, (ast.Add, ast.Sub)):
-            if isinstance(node.op, ast.Sub):
-                right = self.scaled(right, integer(-1))
-            return self.added(left, right)
-        if isinstance(node.op, ast.Mult):
-            if has_division(node.left) and has_division(node.right):
-                return None
-            return self.scaled(left, node.right) if has_division(node.left) else self.scaled(right, node.left)
-        if isinstance(node.op, ast.Div) and not has_division(node.right):
-            whole, over, divisor = left
-            if is_literal(over, 0):
-                return None, node.left, node.right
-            if whole is not None:
-                over = binary(self.product(whole, divisor), ast.Add(), over)
-            return None, over, self.product(divisor, node.right)
-        return None
-
-    def scaled(self, parts: IntegerParts, factor: ast.expr) -> IntegerParts:
-        """``parts`` of :meth:`integer_parts` times an integer."""
-        whole, over, divisor = parts
-        return (
-            None if whole is None else self.product(whole, factor),
-            over if is_literal(over, 0) else self.product(over, factor),
-            divisor,
-        )
-
-    def added(self, left: IntegerParts, right: IntegerParts) -> IntegerParts:
-        """The sum of two ``parts`` of :meth:`integer_parts`."""
-        wholes = [whole for whole in (left[0], right[0]) if whole is not None]
-        whole = binary(wholes[0], ast.Add(), wholes[1]) if len(wholes) == 2 else wholes[0] if wholes else None
-        (over, divisor), (other_over, other_divisor) = left[1:], right[1:]
-        if is_literal(over, 0):
-            return whole, other_over, other_divisor
-        if is_literal(other_over, 0):
-            return whole, over, divisor
-        if ast.dump(divisor) == ast.dump(other_divisor):
-            return whole, binary(over, ast.Add(), other_over), divisor
-        over = binary(self.product(over, other_divisor), ast.Add(), self.product(other_over, divisor))
-        return whole, over, self.product(divisor, other_divisor)
-
-    def product(self, left: ast.expr, right: ast.expr) -> ast.expr:
-        """``left * right``, in 64 bits: the bound itself fits its type, a product of its parts may not."""
-        if is_literal(left, 1):
-            return right
-        if is_literal(right, 1):
-            return left
-        wide = infer_expr_type(dace.frontend.python.astutils.unparse(binary(left, ast.Mult(), right)), self.types)
-        return binary(left if wide.bytes == 8 else call_expression("int64", left), ast.Mult(), right)
+        """The ceiling (``up``) or floor of ``node``, as an integer."""
+        if self.divides_integers(node):
+            if up:
+                return call_expression("int_ceil", node.left, node.right)
+            return ast.BinOp(left=node.left, op=ast.FloorDiv(), right=node.right)
+        return call_expression("int64", call_expression("ceil" if up else "floor", self.visit(node)))
 
     def visit_Compare(self, node: ast.Compare) -> ast.expr:
         if len(node.ops) == 1 and type(node.ops[0]) in self.ROUNDS_UP:
@@ -283,10 +208,10 @@ class TrueIntegerDivision(ast.NodeTransformer):
             left_is_integer, right_is_integer = (
                 not has_division(side) and is_integer_expression(side, self.types) for side in (left, right)
             )
-            if left_is_integer and any(map(self.divides_integers, outside_subscripts(right))):
+            if left_is_integer and any(map(self.divides_integers, ast.walk(right))):
                 node.comparators[0] = self.rounded(right, self.ROUNDS_UP[op])
                 return node
-            if right_is_integer and any(map(self.divides_integers, outside_subscripts(left))):
+            if right_is_integer and any(map(self.divides_integers, ast.walk(left))):
                 node.left = self.rounded(left, self.ROUNDS_UP[self.MIRRORED[op]])
                 return node
         return self.generic_visit(node)
@@ -301,30 +226,9 @@ class TrueIntegerDivision(ast.NodeTransformer):
         return self.generic_visit(node)
 
 
-def binary(left: ast.expr, op: ast.operator, right: ast.expr) -> ast.BinOp:
-    return ast.BinOp(left=left, op=op, right=right)
-
-
-def integer(value: int) -> ast.expr:
-    constant = ast.Constant(value=abs(value))
-    return ast.UnaryOp(op=ast.USub(), operand=constant) if value < 0 else constant
-
-
-def is_literal(node: ast.expr, value: int) -> bool:
-    return isinstance(node, ast.Constant) and node.value == value
-
-
-def outside_subscripts(node: ast.AST) -> Iterator[ast.AST]:
-    """``node`` and the nodes below it, without the parts of an array element: its index divides as C does."""
-    yield node
-    if not isinstance(node, ast.Subscript):
-        for child in ast.iter_child_nodes(node):
-            yield from outside_subscripts(child)
-
-
 def has_division(node: ast.AST) -> bool:
-    """Whether ``node`` contains a ``/`` outside of the index of an array element."""
-    return any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div) for n in outside_subscripts(node))
+    """Whether ``node`` contains a ``/``."""
+    return any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div) for n in ast.walk(node))
 
 
 def call_expression(function: str, *arguments: ast.expr) -> ast.Call:

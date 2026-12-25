@@ -28,7 +28,7 @@ from dace.sdfg.state import (
     SDFGState,
     is_written,
 )
-from dace.sdfg.type_inference import has_division, true_integer_divisions
+from dace.sdfg.type_inference import true_integer_divisions
 
 if TYPE_CHECKING:
     from dace.properties import CodeBlock
@@ -231,16 +231,16 @@ def fixed_iteration_space(loop: LoopRegion) -> bool:
     return loop_header_names(loop).isdisjoint(written := written_names(loop)) and loop.loop_variable not in written
 
 
-def integer_loop_condition(loop: LoopRegion) -> str | None:
-    """The condition of ``loop`` as text, with a bound such as ``n / 2 + 1`` on integers rounded to the last integer the
-    loop variable reaches. ``None`` if the condition has a quotient without an exact integer form (``n / 3 + 0.5``)."""
+def integer_loop_condition(loop: LoopRegion) -> str:
+    """The condition of ``loop`` as text, with a bound such as ``n / 2`` on two integers rounded to the last integer
+    the loop variable reaches."""
     text = loop.loop_condition.as_string
     if "/" not in text:
         return text
     sdfg = loop.sdfg
     types = {loop.loop_variable: dtypes.int64, **sdfg.symbols, **{name: d.dtype for name, d in sdfg.arrays.items()}}
-    condition = true_integer_divisions(ast.parse(text.strip(), mode="eval").body, types)
-    return None if has_division(condition) else astutils.unparse(condition)
+    condition = ast.parse(text.strip(), mode="eval").body
+    return astutils.unparse(true_integer_divisions(condition, types))
 
 
 def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
@@ -249,12 +249,9 @@ def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
     """
     if loop.loop_variable is None or loop.loop_variable == "":
         return None
-    text = integer_loop_condition(loop)
-    if text is None:
-        return None
     end: symbolic.SymbolicType | None = None
     a = sympy.Wild("a")
-    condition = symbolic.pystr_to_symbolic(text)
+    condition = symbolic.pystr_to_symbolic(integer_loop_condition(loop))
     itersym = symbolic.pystr_to_symbolic(loop.loop_variable)
     match = condition.match(itersym < a)
     if match:
