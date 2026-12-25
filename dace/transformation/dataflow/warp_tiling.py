@@ -63,6 +63,51 @@ def owns_element(kernel: nodes.MapEntry, memlet: Memlet) -> bool:
     return subset.num_elements() == 1 and all(param in indices for param in kernel.map.params)
 
 
+def accumulate_per_lane(state: SDFGState, inner_map: nodes.MapEntry, out_edge: gr.MultiConnectorEdge[Memlet]) -> None:
+    """Give each lane a private partial per element that the tasklets of ``inner_map`` reduce into behind ``out_edge``,
+    and combine it into that element once, when the lane's share is done. The combine keeps the conflict resolution,
+    so this changes how often lanes meet on an element, never whether it is resolved. An element that varies along
+    ``inner_map`` keeps its per-iteration reduction."""
+    sdfg = state.sdfg
+    inner_exit = state.exit_node(inner_map)
+    connector = out_edge.src_conn[len("OUT_") :]
+    writes = state.in_edges_by_connector(inner_exit, f"IN_{connector}")
+    elements: dict[str, list[gr.MultiConnectorEdge[Memlet]]] = {}
+    for edge in writes:
+        subset = edge.data.subset
+        if not isinstance(edge.src, nodes.Tasklet) or edge.data.wcr is None or edge.data.dynamic:
+            return
+        if subset.num_elements() != 1 or {str(s) for s in subset.free_symbols} & set(inner_map.map.params):
+            return
+        elements.setdefault(str(subset), []).append(edge)
+
+    desc = sdfg.arrays[out_edge.data.data]
+    redtype = detect_reduction_type(out_edge.data.wcr)
+    identity = None if redtype == dtypes.ReductionType.Custom else dtypes.reduction_identity(desc.dtype, redtype)
+    if identity is None:
+        return
+
+    for number, edges in enumerate(elements.values()):
+        element = copy.deepcopy(edges[0].data)
+        name, _ = sdfg.add_scalar(f"{element.data}_lane", desc.dtype, transient=True, find_new_name=True)
+        seed_lane_partial(state, inner_map, name, lane_identity_literal(desc.dtype, identity))
+        partial = f"{connector}_lane{number}"
+        inner_exit.add_in_connector(f"IN_{partial}")
+        inner_exit.add_out_connector(f"OUT_{partial}")
+        for edge in edges:
+            memlet = Memlet(data=name, subset="0", wcr=element.wcr)
+            state.add_edge(edge.src, edge.src_conn, inner_exit, f"IN_{partial}", memlet)
+            state.remove_edge(edge)
+        total = state.add_access(name)
+        state.add_edge(inner_exit, f"OUT_{partial}", total, None, Memlet(data=name, subset="0", wcr=element.wcr))
+        combine = state.add_tasklet("lane_combine", {"__in"}, {"__out"}, "__out = __in")
+        state.add_edge(total, None, combine, "__in", Memlet(name))
+        state.add_edge(combine, "__out", out_edge.dst, out_edge.dst_conn, element)
+    state.remove_edge(out_edge)
+    inner_exit.remove_in_connector(f"IN_{connector}")
+    inner_exit.remove_out_connector(out_edge.src_conn)
+
+
 def writes_and_reduces(state: SDFGState, inner_map: nodes.MapEntry) -> bool:
     """Whether ``inner_map`` writes one container both plainly and through a reduction: lanes fold their partials
     after every plain write, which no order of the map's iterations does."""
@@ -206,7 +251,10 @@ class WarpTiling(xf.SingleStateTransformation):
                 # The lanes share the accumulator when it leaves the kernel or lives in global memory. The block folds
                 # it where only this kernel iteration writes the element: the plain write below races with no block
                 shared = leaves or dst.desc(nsdfg).storage == dtypes.StorageType.GPU_Global
-                if shared and (nstate is not graph or not owns_element(me, out_edge.data)):
+                # The block fold below writes plainly: only for one element that this kernel iteration owns
+                folded = not shared or (nstate is graph and owns_element(me, out_edge.data))
+                if out_edge.data.wcr is not None and not (folded and out_edge.data.subset.num_elements() == 1):
+                    accumulate_per_lane(nstate, nmap, out_edge)
                     continue
                 if out_edge.data.wcr is not None:
                     ctype = nsdfg.arrays[out_edge.data.data].dtype.ctype
@@ -219,76 +267,71 @@ class WarpTiling(xf.SingleStateTransformation):
                     # starts at the op's IDENTITY (starting it at the accumulator's value would count
                     # that value once per lane), then every lane folds the lanes' total into its copy.
                     assert out_edge.data.subset is not None
-                    if out_edge.data.subset.num_elements() == 1:
-                        acc_desc = nsdfg.arrays[out_edge.data.data]
-                        identity = dtypes.reduction_identity(acc_desc.dtype, redtype)
-                        if identity is None:
-                            continue
-                        name = nsdfg._find_new_name(out_edge.data.data)
-                        nsdfg.add_scalar(name, acc_desc.dtype, transient=True)
-
-                        seed_lane_partial(nstate, nmap, name, lane_identity_literal(acc_desc.dtype, identity))
-
-                        newnode = nstate.add_access(name)
-                        nstate.remove_edge(out_edge)
-                        edge = nstate.add_edge(
-                            out_edge.src, out_edge.src_conn, newnode, None, copy.deepcopy(out_edge.data)
-                        )
-                        # The whole tree: several tasklets may fold into this element through one exit connector
-                        tree = list(nstate.memlet_tree(edge))
-                        for e in tree:
-                            e.data.data = name
-                            e.data.subset = subsets.Range([(0, 0, 1)])
-
-                        functor = block_redop(redtype, ctype)
-                        if self.warp_size == 32 and not self.block_collective:
-                            code = f"{ctype} __start = __acc;\n__out = {functor}(__start, dace::warpReduce<{credtype}, {ctype}>::reduce(__a));"
-                        else:
-                            total = f"__lanes_{name}"
-                            code = (
-                                f"{ctype} __start = __acc;\n{ctype} {total};\n"
-                                + block_allreduce_code(name, ctype, self.warp_size, "__a", functor, total)
-                                + f"\n__out = {functor}(__start, {total});"
-                            )
-                        wrt = nstate.add_tasklet(
-                            "lanereduce", {"__a": None, "__acc": None}, {"__out"}, code, dtypes.Language.CPP
-                        )
-                        nstate.add_edge(newnode, None, wrt, "__a", Memlet(name))
-                        acc_memlet = copy.deepcopy(out_edge.data)
-                        acc_memlet.wcr = None
-                        # Every lane writes its fold once: a plain element write, a value connector even into a
-                        # length-1 array (a dynamic one would infer a pointer). Connect the output before the
-                        # accumulator path: the removed edge left a map exit without an incoming edge, and the
-                        # path's memlet propagation resolves scopes.
-                        out_edge.data.wcr = None
-                        out_edge.data.dynamic = False
-                        for outer in path[1:]:
-                            outer.data.wcr = None
-                        nstate.add_edge(wrt, "__out", out_edge.dst, out_edge.dst_conn, out_edge.data)
-                        # A nested SDFG feeding the tree still describes the accumulator's container, now the
-                        # partial. Restated once the scopes are whole again: the restatement resolves them
-                        for e in tree:
-                            if isinstance(e.src, nodes.NestedSDFG):
-                                dealias.reduce_connector(e.src.sdfg, e.src_conn, nsdfg.arrays[name])
-                        # The value the kernel's earlier code (a zero fill) left, else the one from before the kernel
-                        held = None if leaves else accumulator_source(nstate, nmap, out_edge.data.data)
-                        if held is None and nstate is graph:
-                            # Read through both scopes
-                            nstate.add_memlet_path(
-                                nstate.add_read(out_edge.data.data),
-                                me,
-                                new_me,
-                                wrt,
-                                dst_conn="__acc",
-                                memlet=acc_memlet,
-                            )
-                        else:
-                            source = held if held is not None else nstate.add_read(out_edge.data.data)
-                            nstate.add_edge(source, None, wrt, "__acc", acc_memlet)
-                    else:  # More than one element: mapped tasklet
-                        # Could be a parallel summation
-                        # TODO(later): Check if reduction
+                    acc_desc = nsdfg.arrays[out_edge.data.data]
+                    identity = dtypes.reduction_identity(acc_desc.dtype, redtype)
+                    if identity is None:
                         continue
+                    name = nsdfg._find_new_name(out_edge.data.data)
+                    nsdfg.add_scalar(name, acc_desc.dtype, transient=True)
+
+                    seed_lane_partial(nstate, nmap, name, lane_identity_literal(acc_desc.dtype, identity))
+
+                    newnode = nstate.add_access(name)
+                    nstate.remove_edge(out_edge)
+                    edge = nstate.add_edge(out_edge.src, out_edge.src_conn, newnode, None, copy.deepcopy(out_edge.data))
+                    # The whole tree: several tasklets may fold into this element through one exit connector
+                    tree = list(nstate.memlet_tree(edge))
+                    for e in tree:
+                        e.data.data = name
+                        e.data.subset = subsets.Range([(0, 0, 1)])
+
+                    functor = block_redop(redtype, ctype)
+                    if self.warp_size == 32 and not self.block_collective:
+                        code = f"{ctype} __start = __acc;\n__out = {functor}(__start, dace::warpReduce<{credtype}, {ctype}>::reduce(__a));"
+                    else:
+                        total = f"__lanes_{name}"
+                        code = (
+                            f"{ctype} __start = __acc;\n{ctype} {total};\n"
+                            + block_allreduce_code(name, ctype, self.warp_size, "__a", functor, total)
+                            + f"\n__out = {functor}(__start, {total});"
+                        )
+                    wrt = nstate.add_tasklet(
+                        "lanereduce", {"__a": None, "__acc": None}, {"__out"}, code, dtypes.Language.CPP
+                    )
+                    nstate.add_edge(newnode, None, wrt, "__a", Memlet(name))
+                    acc_memlet = copy.deepcopy(out_edge.data)
+                    acc_memlet.wcr = None
+                    # Every lane writes its fold once: a plain element write, a value connector even into a
+                    # length-1 array (a dynamic one would infer a pointer). Connect the output before the
+                    # accumulator path: the removed edge left a map exit without an incoming edge, and the
+                    # path's memlet propagation resolves scopes.
+                    out_edge.data.wcr = None
+                    out_edge.data.dynamic = False
+                    for outer in path[1:]:
+                        outer.data.wcr = None
+                    nstate.add_edge(wrt, "__out", out_edge.dst, out_edge.dst_conn, out_edge.data)
+                    # A nested SDFG feeding the tree still describes the accumulator's container, now the
+                    # partial. Restated once the scopes are whole again: the restatement resolves them
+                    for e in tree:
+                        if isinstance(e.src, nodes.NestedSDFG):
+                            dealias.reduce_connector(e.src.sdfg, e.src_conn, nsdfg.arrays[name])
+                    # The value the kernel's earlier code (a zero fill) left, else the one from before the kernel
+                    held = None if leaves else accumulator_source(nstate, nmap, out_edge.data.data)
+                    if held is None and nstate is graph:
+                        # Read through both scopes, from the node the kernel follows where one does: a new read node
+                        # would not wait for a fill of the element earlier in this state
+                        before = accumulator_source(graph, me, out_edge.data.data)
+                        nstate.add_memlet_path(
+                            before if before is not None else nstate.add_read(out_edge.data.data),
+                            me,
+                            new_me,
+                            wrt,
+                            dst_conn="__acc",
+                            memlet=acc_memlet,
+                        )
+                    else:
+                        source = held if held is not None else nstate.add_read(out_edge.data.data)
+                        nstate.add_edge(source, None, wrt, "__acc", acc_memlet)
             # End of WCR to warp reduction
 
         # Make nested SDFG out of new scope
