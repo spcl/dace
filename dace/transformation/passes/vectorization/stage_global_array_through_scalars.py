@@ -251,9 +251,21 @@ class StageGlobalArrayThroughScalars(ppl.Pass):
             if key not in written and (meets_written(subset) or any(meet(subset, own) for own in earlier)):
                 return None
 
+        def readers(node: dace.nodes.AccessNode) -> list[dace.nodes.Node]:
+            """The nodes whose turn makes the reads off ``node``: a tasklet that an ordering edge holds back reads then,
+            however early its access node comes. A copy between access nodes is made at its source."""
+            ends = [e.dst for e in state.out_edges(node) if not e.data.is_empty()]
+            return [node if isinstance(end, dace.nodes.AccessNode) else end for end in ends]
+
+        # A consumer of the bridge that an ordering edge holds behind another write reads what that write stored
+        rewritten = {n for n in same if n in after and any(meets_written(w) for w in elements(stores[n]).values())}
+        if rewritten and any(rewritten & nx.ancestors(state.nx, reader) for reader in readers(bridge)):
+            return None
+
         found: list[tuple[dace.nodes.AccessNode, str]] = []
         for node in same:
-            if node not in after:
+            behind = [reader in after for reader in readers(node)]
+            if node not in after and not any(behind):
                 continue
             for store in stores[node]:
                 subset = cls._array_side_subset(store, name)
@@ -263,14 +275,15 @@ class StageGlobalArrayThroughScalars(ppl.Pass):
             reads = {k: r for k, r in elements(state.out_edges(node)).items() if k not in own_writes}
             if not any(meets_written(read) for read in reads.values()):
                 continue
-            if stores[node] or len(reads) != 1 or not reads.keys() <= written.keys():
+            if not all(behind) or stores[node] or len(reads) != 1 or not reads.keys() <= written.keys():
                 return None
             ((key, read),) = reads.items()
-            above = nx.ancestors(state.nx, node)
-            others = [n for n in same if n in above and any(meet(w, read) for w in elements(stores[n]).values())]
-            if any(n in after for n in others):
+            writes = {n for n in same if any(meet(w, read) for w in elements(stores[n]).values())}
+            seen = [writes & nx.ancestors(state.nx, reader) for reader in readers(node)]
+            overwritten = [any(n in after for n in others) for others in seen]
+            if all(overwritten):
                 continue  # It reads what a later write stored
-            if any(n not in before for n in others):
+            if any(overwritten) or any(n not in before for others in seen for n in others):
                 return None
             found.append((node, key))
         return found
