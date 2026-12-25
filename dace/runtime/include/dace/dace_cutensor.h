@@ -21,9 +21,7 @@
 #include <cutensor.h>
 #endif
 
-#include <algorithm>
 #include <cstddef>
-#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <optional>
@@ -36,13 +34,6 @@ namespace dace {
                 throw std::runtime_error("cuTENSOR failed with error code: " +
                                          std::string(cutensorGetErrorString(status)));
             }
-        }
-
-        // Largest power-of-two byte alignment of ``ptr``, at most 256: the most a tensor descriptor may
-        // promise for it. An operand at an element offset into its array is only element-aligned.
-        static uint32_t OperandAlignment(const void *ptr) {
-            const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
-            return static_cast<uint32_t>(std::min<uintptr_t>(256, address & (~address + 1)));
         }
 
         static cutensorHandle_t CreateCuTensorHandle() {

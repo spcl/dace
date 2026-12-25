@@ -429,6 +429,14 @@ def stepped_descriptor(desc: "dace.data.Array", subset: "dace.subsets.Range") ->
     return stepped
 
 
+def operand_alignment(pointer: str) -> str:
+    """C++ expression: the bytes ``pointer`` is aligned to, a power of two up to 256, the most a tensor descriptor may
+    promise for it. An operand at an element offset into its array is only element-aligned. Plain C++, since standalone
+    code has no DaCe runtime to call."""
+    address = f"(reinterpret_cast<uintptr_t>({pointer}) | 256)"
+    return f"static_cast<uint32_t>({address} & (~{address} + 1))"
+
+
 def tensor_modes(
     desc: "dace.data.Array", subset: "dace.subsets.Range", dims: list[int] | None
 ) -> tuple["dace.data.Array", list]:

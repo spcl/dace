@@ -442,7 +442,7 @@ def test_shared_folds_stay_atomic(names, marker):
     if marker == "owned":
         mark_owned_folds_nonatomic(state, entry)
     elif marker == "tile":
-        mark_tile_owned_folds(SimpleNamespace(state=state), SimpleNamespace(nested=None, owner=entry, param="i"))
+        mark_tile_owned_folds(SimpleNamespace(state=state), SimpleNamespace(nested=None, owner=entry, param="i"), {"S"})
     else:
         SupplyNumThreads().apply_pass(sdfg, {})  # the stripe width divides by the thread count
         stripe_inside_reduced_axes(state, entry, {"i"}, ["i"])
