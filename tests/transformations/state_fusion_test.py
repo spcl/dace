@@ -722,6 +722,27 @@ def test_unordered_write_to_another_element_is_fused(fusion):
     assert sdfg.number_of_nodes() == 1
 
 
+def test_fuse_empty_start_block_with_unreachable_block():
+    """The start block is known although another block has no predecessor either."""
+    for empty in ("first", "second"):
+        sdfg = dace.SDFG(f"fuse_empty_{empty}")
+        sdfg.add_array("A", [1], dace.float64)
+        first = sdfg.add_state("first", is_start_block=True)
+        second = sdfg.add_state_after(first, "second")
+        unreachable = sdfg.add_state("unreachable")
+        sdfg.add_edge(unreachable, sdfg.add_state_after(second, "last"), dace.InterstateEdge())
+        written = second if empty == "first" else first
+        written.add_edge(
+            written.add_tasklet("write", {}, {"out"}, "out = 1"),
+            "out",
+            written.add_write("A"),
+            None,
+            dace.Memlet("A[0]"),
+        )
+        StateFusion.apply_to(sdfg, first_state=first, second_state=second)
+        assert sdfg.start_block is written
+
+
 if __name__ == "__main__":
     test_fuse_assignments()
     test_fuse_assignments_2()

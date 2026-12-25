@@ -552,6 +552,9 @@ class StateFusion(transformation.MultiStateTransformation):
         second_state: SDFGState = self.second_state
 
         graph = first_state.parent_graph
+        start_block = (
+            graph.start_block
+        )  # Unknown once the start block is removed, if several blocks have no predecessor
 
         # Remove interstate edge(s)
         edges = graph.edges_between(first_state, second_state)
@@ -565,7 +568,7 @@ class StateFusion(transformation.MultiStateTransformation):
         if first_state.is_empty():
             sdutil.change_edge_dest(graph, first_state, second_state)
             graph.remove_node(first_state)
-            if graph.start_block == first_state:
+            if start_block is first_state:
                 graph.start_block = graph.node_id(second_state)
             return
 
@@ -574,7 +577,7 @@ class StateFusion(transformation.MultiStateTransformation):
             sdutil.change_edge_src(graph, second_state, first_state)
             sdutil.change_edge_dest(graph, second_state, first_state)
             graph.remove_node(second_state)
-            if graph.start_block == second_state:
+            if start_block is second_state:
                 graph.start_block = graph.node_id(first_state)
             return
 
@@ -669,5 +672,5 @@ class StateFusion(transformation.MultiStateTransformation):
         # Redirect edges and remove second state
         sdutil.change_edge_src(graph, second_state, first_state)
         graph.remove_node(second_state)
-        if graph.start_block == second_state:
+        if start_block is second_state:
             graph.start_block = graph.node_id(first_state)
