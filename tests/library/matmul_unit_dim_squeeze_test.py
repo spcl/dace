@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``SpecializeMatMul``, ``Gemm.validate`` and the GEMM expansions read one matrix view of an operand.
 
 ``np.reshape(x, (NQ, 1, NP)) @ C4`` (npbench's doitgen) is a single ``(NQ, NP) @ (NP, NP)`` GEMM, which keeps
@@ -81,6 +82,23 @@ def test_unit_batch_keeps_alpha():
     assert np.allclose(c[0], 2.0 * (a[0] @ bmat))
 
 
+VENDOR_BLAS = [
+    pytest.param(
+        "OpenBLAS",
+        marks=[
+            pytest.mark.openblas,
+            pytest.mark.skipif(not blas.environments.OpenBLAS.is_installed(), reason="OpenBLAS not installed"),
+        ],
+    ),
+    pytest.param(
+        "MKL",
+        marks=[
+            pytest.mark.mkl,
+            pytest.mark.skipif(not blas.environments.IntelMKL.is_installed(), reason="MKL not installed"),
+        ],
+    ),
+]
+
 UNIT_OPERANDS = [
     ((4, 1), "0:4, 0:1", (5, 5), "0:1, 0:1", (4, 1)),
     ((4, 1), "0:4, 0:1", (1,), "0:1", (4,)),
@@ -109,6 +127,57 @@ def test_only_a_one_element_result_is_a_dot_product(left_shape, left, right_shap
     selected_a = a[tuple(subset_slice(r) for r in left.split(", "))]
     selected_b = b[tuple(subset_slice(r) for r in right.split(", "))]
     assert np.allclose(c, selected_a @ selected_b)
+
+
+@pytest.mark.parametrize(
+    "left_shape, right_shape",
+    [
+        ((3, 4, 5), (5, 1)),  # ``ijk,kl->ijl`` with a unit ``l``: raised
+        ((3, 4, 1), (1, 6)),  # the same with a unit ``k``: raised
+        ((3, 3), (3, 3, 1)),  # looks like one 3 by 3 product without its unit dimension: wrong values
+        ((1, 5), (3, 5, 1)),
+        ((3, 1, 1), (3, 1, 6)),
+        ((1, 4, 1), (1, 1, 6)),
+        ((3, 4, 1), (1, 1)),  # one element, which a BLAS call got by value
+    ],
+)
+@pytest.mark.parametrize("impl", ["pure", VENDOR_BLAS[0]])
+def test_a_batch_keeps_its_matrices_when_one_of_their_dimensions_is_a_unit(left_shape, right_shape, impl):
+    """Reproducer (12-25): the product was chosen by the shapes without their unit dimensions, in which a matrix of one
+    row or column is a vector and a batch of them a matrix."""
+    rng = np.random.default_rng(0)
+    a, b = rng.random(left_shape), rng.random(right_shape)
+    expected = 2.0 * (a @ b)
+    sdfg = dace.SDFG("unit_in_batch_" + "_".join(map(str, (*left_shape, *right_shape))))
+    state = sdfg.add_state()
+    for name, shape in (("A", left_shape), ("B", right_shape), ("C", expected.shape)):
+        sdfg.add_array(name, list(shape), dace.float64)
+    node = MatMul("matmul", alpha=2.0)
+    state.add_node(node)
+    for name, connector in (("A", "_a"), ("B", "_b")):
+        state.add_edge(state.add_read(name), None, node, connector, mm.Memlet.from_array(name, sdfg.arrays[name]))
+    state.add_edge(node, "_c", state.add_write("C"), None, mm.Memlet.from_array("C", sdfg.arrays["C"]))
+    with change_default(blas, impl):
+        sdfg.expand_library_nodes()
+    c = np.zeros(expected.shape)
+    sdfg(A=a, B=b, C=c)
+    assert np.allclose(c, expected)
+
+
+@pytest.mark.parametrize("impl", ["pure", VENDOR_BLAS[0]])
+def test_a_product_of_two_one_element_matrices(impl):
+    """Reproducer (12-25): ``Dot`` asked for the stride of the dimension longer than one, which does not exist."""
+
+    @dace.program
+    def product(a: dace.float64[1, 1], b: dace.float64[1, 1], c: dace.float64[1, 1]):
+        c[:] = a @ b
+
+    sdfg = product.to_sdfg()
+    with change_default(blas, impl):
+        sdfg.expand_library_nodes()
+    c = np.zeros((1, 1))
+    sdfg(a=np.full((1, 1), 3.0), b=np.full((1, 1), 5.0), c=c)
+    assert c[0, 0] == 15.0
 
 
 def subset_slice(text: str) -> slice:
@@ -182,24 +251,6 @@ def test_a_unit_matrix_extent_gets_the_stride_of_a_packed_matrix():
     assert packed_unit_extent([7, m, k], [m, 1, 1]) == [m, k, 1]
 
 
-VENDOR_BLAS = [
-    pytest.param(
-        "OpenBLAS",
-        marks=[
-            pytest.mark.openblas,
-            pytest.mark.skipif(not blas.environments.OpenBLAS.is_installed(), reason="OpenBLAS not installed"),
-        ],
-    ),
-    pytest.param(
-        "MKL",
-        marks=[
-            pytest.mark.mkl,
-            pytest.mark.skipif(not blas.environments.IntelMKL.is_installed(), reason="MKL not installed"),
-        ],
-    ),
-]
-
-
 @pytest.mark.parametrize("impl", VENDOR_BLAS)
 @pytest.mark.parametrize("program", [contract_rows, contract_columns])
 def test_a_batched_product_of_a_unit_row_block_keeps_its_batch(impl, program):
@@ -236,3 +287,6 @@ if __name__ == "__main__":
             test_a_batched_product_of_a_unit_row_block_keeps_its_batch(impl, program)
     for case in UNIT_OPERANDS:
         test_only_a_one_element_result_is_a_dot_product(*case)
+    for matrices in (((3, 4, 5), (5, 1)), ((3, 4, 1), (1, 6)), ((3, 3), (3, 3, 1)), ((1, 5), (3, 5, 1))):
+        test_a_batch_keeps_its_matrices_when_one_of_their_dimensions_is_a_unit(*matrices, "pure")
+    test_a_product_of_two_one_element_matrices("pure")

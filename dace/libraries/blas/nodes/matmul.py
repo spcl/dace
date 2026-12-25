@@ -63,11 +63,20 @@ def compile_time_extent(extent, sdfg) -> int | None:
         return None
 
 
+def one_matrix(operand) -> bool:
+    """Whether an operand :func:`_get_matmul_operands` returned has no batch dimension of an extent other than 1."""
+    return all(symbolic.equal_valued(1, extent) for extent in operand[2][:-2])
+
+
 def is_gemm_shape(a, b, c) -> bool:
     """Whether the operands :func:`_get_matmul_operands` returned make a matrix-matrix product, which
     ``SpecializeMatMul`` lowers to a ``Gemm``."""
     size_a, size_b, size_c = a[4], b[4], c[4]
-    return len(size_c) == 2 and ((len(size_a) == 2 and len(size_b) == 2) or (len(a[2]) == 2 and len(b[2]) == 2))
+    if len(a[2]) == 2 and len(b[2]) == 2:
+        return len(size_c) == 2
+    # One matrix ``B`` for all of ``A``, whose batch, if it has one, counts its rows: ``(NQ, 1, K) @ (K, N)``
+    rows_only = one_matrix(b) and (one_matrix(a) or symbolic.equal_valued(1, a[2][-2]))
+    return len(size_a) == len(size_b) == len(size_c) == 2 and rows_only
 
 
 def _get_matmul_operands(node, state, sdfg, name_lhs="_a", name_rhs="_b", name_out="_c"):
@@ -315,6 +324,11 @@ def specialization(a, b, c) -> str | None:
     if (squeezed and rank_a == rank_b == 2) or is_gemm_shape(a, b, c):
         return "gemm"
     if is_batched and len(size_a) >= 2 and len(size_b) >= 2:
+        return "batched"
+    # Without its unit dimensions a stack of vectors looks like a matrix, ``(I, J, K) @ (K, 1)``, and a column times a row
+    # like two vectors, ``(1, M, 1) @ (1, N)``
+    matrices = min(len(a[2]), len(b[2])) >= 2
+    if matrices and (squeezed or not (one_matrix(a) and one_matrix(b))):
         return "batched"
     if rank_a == 2 and rank_b == 1:
         return "gemv"
