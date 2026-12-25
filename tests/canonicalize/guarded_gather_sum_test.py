@@ -53,6 +53,21 @@ def recomposed(name: str) -> dace.SDFG:
     return canonicalize(sdfg, target="gpu", stages=labels[labels.index(RECOMPOSE) :])
 
 
+def check_values(sdfg: dace.SDFG, step: int) -> None:
+    rng = np.random.default_rng(20261224)
+    b, e, levels, q = 3, 4, 9, 70
+    values, weight = rng.random((e, levels, q)), rng.random((b, 3, q))
+    blk, idx = rng.integers(0, e, (3, b, q)), rng.integers(0, q, (3, b, q))
+    out = np.full((b, levels, q), 7.0)
+    expected = out.copy()
+    if step == 1:
+        expected[:] = 0
+        for level in range(1, levels):
+            expected[:, level] = sum(weight[:, n] * values[blk[n], level, idx[n]] for n in range(3))
+    sdfg(values=values, blk=blk, idx=idx, weight=weight, out=out, B=b, E=e, L=levels, Q=q, istep=step)
+    np.testing.assert_allclose(out, expected, rtol=1e-13)
+
+
 def test_a_guarded_gather_sum_is_one_fill_and_one_kernel():
     """Reproducer (12-24): the sum was four kernels per level under a host loop, with the arrays ``acc`` and
     ``gathered`` between them."""
@@ -70,20 +85,19 @@ def test_a_guarded_gather_sum_is_one_fill_and_one_kernel():
     assert buffers == []
 
 
+@pytest.mark.parametrize("step", [1, 2])
+def test_the_whole_pipeline_takes_guards_in_every_element(step: int):
+    """Reproducer (12-25): the arm without the guard kept the map that fills ``gathered``, read by the guard alone. Its
+    exit had no edge, and the next validation failed."""
+    sdfg = guarded_gather_sum.to_sdfg(simplify=True)
+    sdfg.name = f"guarded_gather_sum_whole_{step}"
+    canonicalize(sdfg, target="cpu", validate=True)
+    check_values(sdfg, step)
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("step", [1, 2])
 def test_a_guarded_gather_sum_computes_what_numpy_does(step: int):
-    rng = np.random.default_rng(20261224)
-    b, e, levels, q = 3, 4, 9, 70
-    values, weight = rng.random((e, levels, q)), rng.random((b, 3, q))
-    blk, idx = rng.integers(0, e, (3, b, q)), rng.integers(0, q, (3, b, q))
-    out = np.full((b, levels, q), 7.0)
-    expected = out.copy()
-    if step == 1:
-        expected[:] = 0
-        for level in range(1, levels):
-            expected[:, level] = sum(weight[:, n] * values[blk[n], level, idx[n]] for n in range(3))
     sdfg = recomposed(f"guarded_gather_sum_values_{step}")
     offload_to_gpu(sdfg, validate=True)
-    sdfg(values=values, blk=blk, idx=idx, weight=weight, out=out, B=b, E=e, L=levels, Q=q, istep=step)
-    np.testing.assert_allclose(out, expected, rtol=1e-13)
+    check_values(sdfg, step)
