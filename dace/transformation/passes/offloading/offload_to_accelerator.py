@@ -1858,6 +1858,9 @@ class OffloadToAccelerator(ppl.Pass):
             else:
                 cpu_set |= input_and_output
 
+            # Arrays the body of a host map hands from node to node
+            staged: OrderedSet[str] = OrderedSet()
+
             # internal nodes
             for node in map_nodes:
                 if isinstance(node, nodes.MapEntry):  # recurse on inner map
@@ -1865,8 +1868,11 @@ class OffloadToAccelerator(ppl.Pass):
 
                 elif isinstance(node, nodes.AccessNode):  # find accessed arrays -> add
                     # Staging between a launcher and a kernel says nothing about where data belongs.
-                    if not host_level:
-                        for name in get_data_used_by_outgoing_access_nodes(sdfg, state, node):
+                    names = get_data_used_by_outgoing_access_nodes(sdfg, state, node)
+                    if launcher and not host_level:
+                        staged |= names
+                    elif not host_level:
+                        for name in names:
                             _add_data(name, gpu_set, cpu_set, is_gpu, host_level)
 
                 elif isinstance(node, nodes.Tasklet):  # find accessed arrays -> add
@@ -1915,6 +1921,8 @@ class OffloadToAccelerator(ppl.Pass):
             if launcher:
                 # Unclaimed by the body means device data, or every iteration pays for a copy of it.
                 gpu_set |= input_and_output - cpu_set
+                # What no kernel of the body touches is only copied by the host
+                cpu_set |= staged - gpu_set
 
         # function body, calls recursive helper
         gpu_set: OrderedSet[str] = OrderedSet()

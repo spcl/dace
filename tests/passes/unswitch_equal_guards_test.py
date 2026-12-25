@@ -442,6 +442,88 @@ def test_the_arm_without_an_in_place_guard_keeps_the_value_it_read():
         assert np.array_equal(b, 2 * a + extra), (c, b)
 
 
+def guarded_tasklet(sdfg: dace.SDFG, state: dace.SDFGState, code: str, source: str, target: str) -> nodes.NestedSDFG:
+    """``if c > 0: target = code(source)`` as a nested SDFG in ``state``; both name an element, as ``a[n, i]``."""
+    names = [element.split("[")[0] for element in (source, target)]
+    inner = dace.SDFG(f"guarded_{names[1]}")
+    for name in names:
+        inner.add_array(name, sdfg.arrays[name].shape, dace.float64)
+    branch = ControlFlowRegion("taken")
+    taken = branch.add_state(is_start_block=True)
+    tasklet = taken.add_tasklet("work", {"q"}, {"o"}, code)
+    taken.add_edge(taken.add_read(names[0]), None, tasklet, "q", dace.Memlet(source))
+    taken.add_edge(tasklet, "o", taken.add_write(names[1]), None, dace.Memlet(target))
+    guard = ConditionalBlock("guard")
+    guard.add_branch(dace.properties.CodeBlock("c > 0"), branch)
+    inner.add_node(guard, is_start_block=True)
+    symbols = [name for name in ("c", "n", "i") if name == "c" or name in source + target]
+    for name in symbols:
+        inner.add_symbol(name, dace.int64)
+    return state.add_nested_sdfg(inner, {names[0]}, {names[1]}, symbol_mapping={name: name for name in symbols})
+
+
+def guarded_inner_maps(unguarded_work: bool) -> dace.SDFG:
+    """``for n: for i: if c: g[i] = a[n, i] + 1`` and ``for i: if c: b[n, i] = 2 * g[i]`` in the map over ``n``, with
+    ``d[n] = 5`` beside them if ``unguarded_work``."""
+    sdfg = dace.SDFG(f"guarded_inner_maps_{unguarded_work}")
+    sdfg.add_array("a", [3, 8], dace.float64)
+    sdfg.add_array("b", [3, 8], dace.float64)
+    sdfg.add_array("d", [3], dace.float64)
+    sdfg.add_transient("g", [8], dace.float64)
+    sdfg.add_symbol("c", dace.int64)
+    state = sdfg.add_state(is_start_block=True)
+    outer, outer_exit = state.add_map("edges", {"n": "0:3"})
+    fill, fill_exit = state.add_map("fill", {"i": "0:8"})
+    use, use_exit = state.add_map("use", {"i": "0:8"})
+    first = guarded_tasklet(sdfg, state, "o = q + 1", "a[n, i]", "g[i]")
+    second = guarded_tasklet(sdfg, state, "o = 2 * q", "g[i]", "b[n, i]")
+    buffer = state.add_access("g")
+    state.add_memlet_path(state.add_read("a"), outer, fill, first, dst_conn="a", memlet=dace.Memlet("a[n, i]"))
+    state.add_memlet_path(first, fill_exit, buffer, src_conn="g", memlet=dace.Memlet("g[i]", dynamic=True))
+    state.add_memlet_path(buffer, use, second, dst_conn="g", memlet=dace.Memlet("g[i]"))
+    state.add_memlet_path(
+        second, use_exit, outer_exit, state.add_write("b"), src_conn="b", memlet=dace.Memlet("b[n, i]", dynamic=True)
+    )
+    if unguarded_work:
+        five = state.add_tasklet("five", {}, {"o"}, "o = 5")
+        state.add_edge(outer, None, five, None, dace.Memlet())
+        state.add_memlet_path(five, outer_exit, state.add_write("d"), src_conn="o", memlet=dace.Memlet("d[n]"))
+    sdfg.validate()
+    return sdfg
+
+
+def check_guarded_inner_maps(sdfg: dace.SDFG, unguarded_work: bool) -> None:
+    for c in (1, 0):
+        a, b, d = np.random.default_rng(c).random((3, 8)), np.full((3, 8), 7.0), np.zeros(3)
+        sdfg(a=a, b=b, d=d, c=c)
+        assert np.array_equal(b, 2 * (a + 1) if c else np.full((3, 8), 7.0))
+        assert np.array_equal(d, np.full(3, 5.0 if unguarded_work else 0.0))
+
+
+def test_equal_guards_in_the_inner_maps_of_a_map_unswitch_together():
+    """Reproducer (12-24): only the reading map got rid of its guard, into a nested SDFG of its own, which kept ICON
+    velocity tendencies' gather buffer from fusing away and tore the level map around it into a host loop."""
+    sdfg = guarded_inner_maps(unguarded_work=False)
+    assert hoist_map_invariant_guards(sdfg) == 1
+    sdfg.validate()
+    (guard,) = sdfg.nodes()
+    assert isinstance(guard, ConditionalBlock) and len(guard.branches) == 1
+    assert not any(
+        isinstance(block, ConditionalBlock)
+        for nested in guard.branches[0][1].all_nodes_recursive()
+        if isinstance(nested[0], nodes.NestedSDFG)
+        for block in nested[0].sdfg.nodes()
+    )
+    check_guarded_inner_maps(sdfg, unguarded_work=False)
+
+
+def test_work_beside_guarded_inner_maps_runs_where_the_guard_fails():
+    sdfg = guarded_inner_maps(unguarded_work=True)
+    hoist_map_invariant_guards(sdfg)
+    sdfg.validate()
+    check_guarded_inner_maps(sdfg, unguarded_work=True)
+
+
 if __name__ == "__main__":
     test_two_equal_invariant_guards_unswitch_out_of_a_loop()
     test_three_equal_invariant_guards_unswitch_out_of_a_loop()
@@ -456,3 +538,5 @@ if __name__ == "__main__":
     test_an_invariant_guard_beside_a_staged_per_element_guard_stays_a_predicate()
     test_the_arm_without_a_token_ordered_guard_drops_the_guard_and_its_token()
     test_the_arm_without_an_in_place_guard_keeps_the_value_it_read()
+    test_equal_guards_in_the_inner_maps_of_a_map_unswitch_together()
+    test_work_beside_guarded_inner_maps_runs_where_the_guard_fails()
