@@ -3,10 +3,13 @@
 Root pytest configuration file.
 """
 
+import ctypes
 import os
 import random
+import re
 import shutil
 import subprocess
+import sys
 import time
 
 import pytest
@@ -99,6 +102,7 @@ def pin_worker_to_gpu(controller: bool = False) -> None:
 GPU_TEST_LOG: list[str] = []  # Tests, builds, and library loads of this process, in order
 LIBRARY_RANGES: list[tuple[int, int, str]] = []  # Addresses of every library that this process loaded so far
 CURRENT_LIBRARIES: list[str] = []  # Library files that the current test loaded
+FAILED_CALLS: list[str] = []  # State of the CUDA runtime at the failed calls of the current test
 
 
 def fix_hash_seed() -> None:
@@ -136,6 +140,55 @@ def log_unload(filename: str) -> None:
     GPU_TEST_LOG.append(f"  unload {filename}: {state}")
 
 
+def kernel_functions(filename: str) -> dict[str, int]:
+    """The offsets of the host functions that a library passes to ``cudaLaunchKernel``, by mangled kernel name."""
+    symbols = {
+        line.split()[-1]: line.split()[0] for line in list_symbols(["nm", filename], " ") if len(line.split()) == 3
+    }
+    kernels: dict[str, int] = {}
+    for symbol in symbols:
+        stub = re.fullmatch(r"_ZL?(\d+)(__device_stub__Z.*)", symbol)
+        if stub is not None:
+            kernel = stub[2][: int(stub[1])].removeprefix("__device_stub_")
+            if kernel in symbols:
+                kernels[kernel] = int(symbols[kernel], 16)
+    return kernels
+
+
+def query_cuda_kernel(runtime: ctypes.CDLL, address: int) -> str:
+    """Asks the CUDA runtime which kernel it has registered for a host function, and whether it can load it."""
+    runtime.cudaGetErrorString.restype = ctypes.c_char_p
+    name = ctypes.c_char_p()
+    name_error = runtime.cudaFuncGetName(ctypes.byref(name), ctypes.c_void_p(address))
+    attributes = ctypes.create_string_buffer(4096)  # Larger than cudaFuncAttributes
+    load_error = runtime.cudaFuncGetAttributes(attributes, ctypes.c_void_p(address))
+    runtime.cudaGetLastError()  # The queries must not leave an error for the next program
+    registered = name.value.decode() if name_error == 0 and name.value else f"error {name_error}"
+    return f"registered as {registered}, loading it again: {runtime.cudaGetErrorString(load_error).decode()} ({load_error})"
+
+
+def log_failed_call(filename: str) -> None:
+    """Records what is loaded when a call fails, before DaCe unloads the library."""
+    addresses = mapped_range(filename)
+    if addresses is None:
+        FAILED_CALLS.append(f"{filename}: not found in /proc/self/maps")
+        return
+    FAILED_CALLS.append(f"{filename} at {addresses[0]:#x}-{addresses[1]:#x}")
+    with open("/proc/self/maps") as maps:
+        mapped = {line.split(maxsplit=5)[5].strip() for line in maps if len(line.split(maxsplit=5)) == 6}
+    runtimes = sorted(path for path in mapped if os.path.basename(path).startswith("libcudart"))
+    FAILED_CALLS.append(f"  CUDA runtimes: {', '.join(runtimes) or 'NONE'}")
+    for kernel, offset in kernel_functions(filename).items():
+        for path in runtimes:
+            state = query_cuda_kernel(ctypes.CDLL(path), addresses[0] + offset)
+            FAILED_CALLS.append(f"  kernel {kernel}: host function {addresses[0] + offset:#x}, {state}")
+    FAILED_CALLS.append("  other loaded programs:")
+    for other in dict.fromkeys(other for _, _, other in LIBRARY_RANGES if other != filename):
+        other_addresses = mapped_range(other)
+        if other_addresses is not None:
+            FAILED_CALLS.append(f"    {other_addresses[0]:#x}-{other_addresses[1]:#x} {other}")
+
+
 def install_gpu_diagnostics() -> None:
     """Records how programs are built, and where their libraries are loaded."""
     # Imported here, as this file is also used by processes that do not run GPU tests
@@ -153,6 +206,8 @@ def install_gpu_diagnostics() -> None:
 
     def unload(self):
         was_loaded = self._lib is not None and self._lib.value is not None
+        if was_loaded and isinstance(sys.exc_info()[1], RuntimeError):  # Called by the error handler of ``fast_call``
+            log_failed_call(self._library_filename)
         original_unload(self)
         if was_loaded:
             log_unload(self._library_filename)
@@ -193,8 +248,8 @@ def describe_library(filename: str) -> list[str]:
     lines.extend(f"    {line}" for line in list_symbols(["cuobjdump", "--list-elf", "--list-ptx", filename], "file"))
     lines.append("  kernels in the device code:")
     lines.extend(f"    {line}" for line in list_symbols(["cuobjdump", "-elf", filename], ".nv.info._Z"))
-    lines.append("  kernels in the host code (offsets from the load address):")
-    lines.extend(f"    {line}" for line in list_symbols(["nm", filename], "__device_stub__") if " b " not in line)
+    lines.append("  kernels in the host code (offsets of the functions that are launched):")
+    lines.extend(f"    {offset:#x} {kernel}" for kernel, offset in kernel_functions(filename).items())
     return lines
 
 
@@ -205,6 +260,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     if not GPU_TEST_LOG:
         install_gpu_diagnostics()
     CURRENT_LIBRARIES.clear()
+    FAILED_CALLS.clear()
     GPU_TEST_LOG.append(f"{time.strftime('%H:%M:%S', time.gmtime())} {item.nodeid}")
 
 
@@ -219,6 +275,8 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
         f"PYTHONHASHSEED={os.environ.get('PYTHONHASHSEED', 'random')}, "
         f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', 'unset')}"
     ]
+    lines.append("At the failed call:")
+    lines.extend(FAILED_CALLS or ["no call failed with an error"])
     for filename in dict.fromkeys(CURRENT_LIBRARIES):
         lines.extend(describe_library(filename))
     lines.append("GPU tests of this process:")
