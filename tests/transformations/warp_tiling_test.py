@@ -79,12 +79,13 @@ def test_warp_softmax(vector_length=1):
 
 def warp_matvec_plus(accumulator: str = "scalar") -> tuple[dace.SDFG, dace.nodes.MapEntry]:
     """``y[i] = b[i] + A[i, :] @ x`` with the accumulator in the kernel body itself (not nested): a register scalar, a
-    register array of length one, or the element ``acc[i]`` of a device array, one per kernel iteration."""
+    register array of length one, or the element ``acc[i]`` of a device array, one per kernel iteration. With
+    ``element_filled_before`` an earlier state stores ``b`` in ``acc`` and the kernel only adds."""
     sdfg = dace.SDFG("warp_matvec_plus")
     for name, shape in (("A", ["M", "N"]), ("x", ["N"]), ("b", ["M"]), ("y", ["M"])):
         sdfg.add_array(name, shape, dace.float64, storage=dace.StorageType.GPU_Global)
-    element = "acc[i]" if accumulator == "element" else "acc[0]"
-    if accumulator == "element":
+    element = "acc[i]" if accumulator.startswith("element") else "acc[0]"
+    if accumulator.startswith("element"):
         sdfg.add_array("acc", ["M"], dace.float64, transient=True, storage=dace.StorageType.GPU_Global)
     elif accumulator == "length_one":
         sdfg.add_array("acc", [1], dace.float64, transient=True, storage=dace.StorageType.Register)
@@ -107,6 +108,21 @@ def warp_matvec_plus(accumulator: str = "scalar") -> tuple[dace.SDFG, dace.nodes
     state.add_memlet_path(mult, cols_exit, acc, src_conn="out", memlet=sum_into)
     state.add_edge(acc, None, store, "inp", dace.Memlet(element))
     state.add_memlet_path(store, rows_exit, y, src_conn="out", memlet=dace.Memlet("y[i]"))
+    if accumulator == "element_filled_before":
+        for edge in list(state.memlet_path(next(e for e in state.in_edges(init)))):
+            state.remove_edge_and_connectors(edge)
+        state.remove_nodes_from([b, init, acc_init])
+        state.add_nedge(rows, cols, dace.Memlet())
+        fill = sdfg.add_state_before(state)
+        fill.add_mapped_tasklet(
+            "fill",
+            dict(k="0:M"),
+            {"inp": dace.Memlet("b[k]")},
+            "out = inp",
+            {"out": dace.Memlet("acc[k]")},
+            schedule=dace.ScheduleType.GPU_Device,
+            external_edges=True,
+        )
     sdfg.validate()
     return sdfg, rows
 
@@ -155,13 +171,14 @@ def test_warp_reduction_into_a_length_one_array_writes_a_value():
 
 
 @pytest.mark.gpu
-def test_warp_reduction_into_a_device_element_of_the_kernel_is_folded_by_the_lanes():
+@pytest.mark.parametrize("accumulator", ["element", "element_filled_before"])
+def test_warp_reduction_into_a_device_element_of_the_kernel_is_folded_by_the_lanes(accumulator):
     """The lanes stride the reduction into ``acc[i]`` of a device array: each needs a partial, or every lane stores its
     own share over the others' (the running sum of a pooled mean in a kernel of its own)."""
     # Reproducer: convt2d_maxpool_htanh_mean_tanh, wrong and different between runs at size M
     import cupy as cp
 
-    sdfg, rows = warp_matvec_plus("element")
+    sdfg, rows = warp_matvec_plus(accumulator)
     WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
     sdfg.validate()
     m, n = 37, 300
