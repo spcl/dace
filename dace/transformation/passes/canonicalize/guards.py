@@ -1586,11 +1586,15 @@ def match_equal_guards(
 
 
 def equal_guards_at(st: SDFGState, me: nodes.MapEntry) -> list[nodes.NestedSDFG] | None:
-    """Guard nested SDFGs of a map body that unswitch together, else None."""
-    body = [n for n in st.nodes() if st.entry_node(n) is me]
-    if any(not isinstance(n, (nodes.NestedSDFG, nodes.Tasklet, nodes.AccessNode, nodes.MapExit)) for n in body):
+    """Guard nested SDFGs of a map body that unswitch together, else None. They may sit in maps of the body if nothing
+    runs outside of them: ICON's gather over three edges, a map that fills a buffer under ``istep == 1`` and one that
+    reads it under the same test."""
+    body = list(st.scope_subgraph(me, include_entry=False).nodes())
+    inner_maps = [n for n in body if isinstance(n, nodes.MapEntry)]
+    allowed = (nodes.NestedSDFG, nodes.Tasklet, nodes.AccessNode, nodes.MapEntry, nodes.MapExit)
+    if any(not isinstance(n, allowed) for n in body):
         return None
-    map_params = {str(p) for p in me.map.params}
+    map_params = {str(p) for entry in (me, *inner_maps) for p in entry.map.params}
     guards: list[nodes.NestedSDFG] = []
     conditions: list[str] = []
     for ns in (n for n in body if isinstance(n, nodes.NestedSDFG)):
@@ -1606,16 +1610,21 @@ def equal_guards_at(st: SDFGState, me: nodes.MapEntry) -> list[nodes.NestedSDFG]
     # A lone guard with nothing beside it is ``sole_map_hoist_candidate``'s case.
     if not guards or (len(guards) == 1 and not unguarded):
         return None
+    if inner_maps and (unguarded or copies_shared_data(st, me, body)):
+        return None
     if not all(move_loop_invariant_if_up.guards_equal(conditions[0], c) for c in conditions[1:]):
         return None
     mx = st.exit_node(me)
     written = {e.data.data for e in st.in_edges(mx) if e.data.data is not None}
     written |= {n.data for n in body if isinstance(n, nodes.AccessNode) and is_written(st, n)}
     for ns in guards:
-        # Dropping guards also drops body reads of their guarded values; refuse such live edges.
+        # Dropping guards also drops body reads of their guarded values; refuse such live edges. Around inner maps
+        # nothing is left that could read them.
         for e in st.out_edges(ns):
-            if isinstance(e.dst, nodes.AccessNode) and any(
-                o.dst is not mx and o.dst not in guards for o in st.out_edges(e.dst)
+            if (
+                isinstance(e.dst, nodes.AccessNode)
+                and not inner_maps
+                and any(o.dst is not mx and o.dst not in guards for o in st.out_edges(e.dst))
             ):
                 return None
         cond = single_meaningful_conditional(ns.sdfg).branches[0][0]
@@ -1626,6 +1635,24 @@ def equal_guards_at(st: SDFGState, me: nodes.MapEntry) -> list[nodes.NestedSDFG]
             if e.dst_conn in names and (e.data.data in written or source_written(st, e, written)):
                 return None
     return guards
+
+
+def copies_shared_data(st: SDFGState, me: nodes.MapEntry, body: list[nodes.Node]) -> bool:
+    """Whether the ``body`` of ``me`` copies an array that something outside of the map accesses too: the copy happens
+    where the guards beside it fail as well. A copy of an array only the guards fill has nothing to copy there."""
+    inside = OrderedSet(body)
+    copied = {
+        e.data.data if isinstance(e.src, nodes.EntryNode) else e.src.data
+        for n in body
+        if isinstance(n, (nodes.AccessNode, nodes.MapExit))
+        for e in st.in_edges(n)
+        if isinstance(e.src, (nodes.AccessNode, nodes.EntryNode)) and not e.data.is_empty()
+    }
+    return any(
+        not st.sdfg.arrays[name].transient
+        or any(n.data == name and n not in inside for other in st.sdfg.states() for n in other.data_nodes())
+        for name in copied
+    )
 
 
 def source_written(st: SDFGState, edge: MultiConnectorEdge[Memlet], written: set[str]) -> bool:
@@ -1788,14 +1815,32 @@ def candidate_at(
 def inner_hoist_candidate(
     sdfg: SDFG, require_full_hoist: bool = False, target: nodes.MapEntry | None = None
 ) -> tuple[SDFGState, nodes.MapEntry, nodes.NestedSDFG, ConditionalBlock] | None:
-    """Guard invariant over an inner map of a chain."""
+    """Guard invariant over an inner map of a chain, no other map or nest beside it holding the same guard: hoisted out
+    of one of them, it would put that one into a nested SDFG, where it fuses with none of the others."""
     for st, me, ns, cb in hoist_candidates(sdfg, True, require_full_hoist, target):
         if st.entry_node(me) is None:
             continue
-        if liftable_prelude(ns, st, {str(p) for p in me.map.params}) is None:
+        if liftable_prelude(ns, st, {str(p) for p in me.map.params}) is None or same_guard_beside(st, me, ns, cb):
             continue
         return st, me, ns, cb
     return None
+
+
+def same_guard_beside(st: SDFGState, me: nodes.MapEntry, ns: nodes.NestedSDFG, cb: ConditionalBlock) -> bool:
+    """Whether the scope around the map ``me``, whose body ``ns`` is the guard ``cb``, holds that guard once more."""
+    if cb.branches[0][0] is None:
+        return False
+    condition = outer_condition(st, ns, cb.branches[0][0])
+    own = st.scope_subgraph(me).nodes()
+    for other in st.scope_subgraph(st.entry_node(me), include_entry=False, include_exit=False).nodes():
+        if other in own or not isinstance(other, nodes.NestedSDFG):
+            continue
+        guard = single_meaningful_conditional(other.sdfg)
+        if guard is None or guard.branches[0][0] is None:
+            continue
+        if move_loop_invariant_if_up.guards_equal(condition, outer_condition(st, other, guard.branches[0][0])):
+            return True
+    return False
 
 
 def liftable_prelude(ns: nodes.NestedSDFG, state: SDFGState, map_params: set[str]) -> dict[str, str] | None:
@@ -1988,11 +2033,20 @@ def move_equal_map_guards(st: SDFGState, me: nodes.MapEntry, guards: list[nodes.
     wrap.add_node(taken, is_start_block=True, ensure_unique_name=True)
     outer_cb.add_branch(cond, wrap)
 
+    inside = st.scope_subgraph(me, include_entry=False, include_exit=False).nodes()
+    if any(isinstance(n, (nodes.Tasklet, nodes.NestedSDFG)) and n not in guards for n in inside):
+        add_unguarded_branch(st, outer_cb, list(conditionals))
+    cfg, in_edges, out_edges, is_start = detach_state(st)
+    attach_guard(cfg, outer_cb, in_edges, out_edges, is_start)
+
+
+def add_unguarded_branch(st: SDFGState, outer_cb: ConditionalBlock, guards: list[int]):
+    """Give ``outer_cb`` the ``else`` branch that runs ``st`` without its nested SDFGs ``guards`` (node IDs)."""
     skipped = copy.deepcopy(st)
     own_local_transients(st, [skipped])
     # Detached copy still needs its SDFG for descriptor lookups.
     skipped.sdfg = st.sdfg
-    for ns in [skipped.node(node_id) for node_id in conditionals]:
+    for ns in [skipped.node(node_id) for node_id in guards]:
         results = {e.dst for e in skipped.out_edges(ns) if isinstance(e.dst, nodes.AccessNode)}
         # In-place update skipped: pass old value through to the exit.
         for out in [e for e in skipped.out_edges(ns) if isinstance(e.dst, nodes.MapExit)]:
@@ -2021,12 +2075,9 @@ def move_equal_map_guards(st: SDFGState, me: nodes.MapEntry, guards: list[nodes.
                         skipped.remove_memlet_path(e)
                 if node in skipped.nodes():
                     skipped.remove_node(node)
-    if any(isinstance(n, (nodes.Tasklet, nodes.NestedSDFG)) for n in skipped.nodes()):
-        wrap = ControlFlowRegion(label=f"{st.label}_branch_1")
-        wrap.add_node(skipped, is_start_block=True, ensure_unique_name=True)
-        outer_cb.add_branch(None, wrap)
-    cfg, in_edges, out_edges, is_start = detach_state(st)
-    attach_guard(cfg, outer_cb, in_edges, out_edges, is_start)
+    wrap = ControlFlowRegion(label=f"{st.label}_branch_1")
+    wrap.add_node(skipped, is_start_block=True, ensure_unique_name=True)
+    outer_cb.add_branch(None, wrap)
 
 
 def hoist_map_invariant_guards(
