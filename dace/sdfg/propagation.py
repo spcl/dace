@@ -490,7 +490,11 @@ class GenericSMemlet(SeparableMemletPattern):
             if node_rs != 1:
                 # Built on the symbols themselves: a string round trip re-parses them at the default dtype.
                 rb_sym, re_sym, rs_sym = (symbolic.pystr_to_symbolic(x) for x in (node_rb, node_re, node_rs))
-                pos_lastindex = rb_sym + symbolic.py_floor(re_sym - rb_sym, rs_sym) * rs_sym
+                # A span shorter than the step holds one iterate, the begin: a block's coarsened tiles
+                # ``b:Min(N, b + 6):6``
+                pos_lastindex = rb_sym
+                if not symbolic.provably_le(re_sym - rb_sym, rs_sym - 1, facts):
+                    pos_lastindex += symbolic.py_floor(re_sym - rb_sym, rs_sym) * rs_sym
                 neg_firstindex = pos_lastindex
 
             if isinstance(dim_exprs, list):
@@ -2241,8 +2245,10 @@ def clipped_tile_end(
         _, map_end, step = (symbolic.pystr_to_symbolic(exact_part(bound)) for bound in names[name])
         if varying(reach) or not symbolic.provably_nonnegative(reach - step + 1, facts):
             continue
+        # The map's own form of the end: where only the facts make both equal, it may hold the one constant bound
+        # ``Min(299, b + 1023)``, a block's columns, is 299 for every ``b >= 0`` yet ``299 - b`` bounds no extent
         if simplify(last + offset - map_end, facts) == 0:
-            return sympy.expand(last + offset)
+            return map_end
     return None
 
 
