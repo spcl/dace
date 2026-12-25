@@ -1795,7 +1795,7 @@ def split_divisible_terms(x, y) -> tuple[sympy.Basic, sympy.Basic] | None:
     return None
 
 
-def fast_term_sign(expr: sympy.Basic) -> int | None:
+def term_sign(expr: sympy.Basic) -> int | None:
     """Fast sound sign classification: ``2`` (>0), ``1`` (>=0), ``0`` (0), ``-1`` (<=0), ``-2`` (<0), or ``None``.
 
     Avoids SymPy's ``Add._eval_is_extended_{positive,negative,nonnegative,nonpositive}`` / ``_monotonic_sign`` fallback
@@ -1815,7 +1815,7 @@ def fast_term_sign(expr: sympy.Basic) -> int | None:
             return -1
         return None
     if isinstance(expr, sympy.Pow):
-        base_s = fast_term_sign(expr.base)
+        base_s = term_sign(expr.base)
         if isinstance(expr.exp, sympy.Integer):
             if expr.exp.is_even:
                 if base_s in (2, -2):
@@ -1830,7 +1830,7 @@ def fast_term_sign(expr: sympy.Basic) -> int | None:
     if isinstance(expr, sympy.Mul):
         sign = 2
         for arg in expr.args:
-            arg_s = fast_term_sign(arg)
+            arg_s = term_sign(arg)
             if arg_s is None:
                 return None
             if arg_s == 0:
@@ -1844,7 +1844,7 @@ def fast_term_sign(expr: sympy.Basic) -> int | None:
     if isinstance(expr, sympy.Add):
         saw_pos = saw_neg = saw_nonneg = saw_nonpos = False
         for term in expr.args:
-            s = fast_term_sign(term)
+            s = term_sign(term)
             if s is None:
                 return None
             if s == 2:
@@ -1861,10 +1861,10 @@ def fast_term_sign(expr: sympy.Basic) -> int | None:
             return -2 if saw_neg else -1 if saw_nonpos else 0
         return None
     if isinstance(expr, IntegerDivision):
-        if fast_term_sign(expr.args[0]) in (0, 1, 2) and fast_term_sign(expr.args[1]) == 2:
+        if term_sign(expr.args[0]) in (0, 1, 2) and term_sign(expr.args[1]) == 2:
             return 1
         return None
-    if isinstance(expr, ipow):
+    if isinstance(expr, (ipow, sympy.Abs)):
         if expr.is_positive is True:
             return 2
         if expr.is_nonnegative is True:
@@ -1875,7 +1875,7 @@ def fast_term_sign(expr: sympy.Basic) -> int | None:
 
 def fast_nonnegative(expr: sympy.Basic) -> bool:
     """Whether ``expr`` is provably nonnegative, without triggering SymPy's ``_monotonic_sign`` on multi-var sums."""
-    sign = fast_term_sign(expr)
+    sign = term_sign(expr)
     if sign is not None:
         return sign >= 0
     if isinstance(expr, sympy.Mul):
@@ -1886,20 +1886,19 @@ def fast_nonnegative(expr: sympy.Basic) -> bool:
             if coeff.is_negative:
                 return fast_nonpositive(rest)
         if any(
-            isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and fast_term_sign(arg) is None
-            for arg in expr.args
+            isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and term_sign(arg) is None for arg in expr.args
         ):
             return False
     if isinstance(expr, sympy.Add) and len(expr.free_symbols) >= 2:
         const, rest = expr.as_coeff_Add()
-        if const.is_zero or fast_term_sign(rest) not in (0, 1, 2):
+        if const.is_zero or term_sign(rest) not in (0, 1, 2):
             return False
     return expr.is_nonnegative is True
 
 
 def fast_nonpositive(expr: sympy.Basic) -> bool:
     """Whether ``expr`` is provably nonpositive, without triggering SymPy's ``_monotonic_sign`` on multi-var sums."""
-    sign = fast_term_sign(expr)
+    sign = term_sign(expr)
     if sign is not None:
         return sign <= 0
     if isinstance(expr, sympy.Mul):
@@ -1910,20 +1909,19 @@ def fast_nonpositive(expr: sympy.Basic) -> bool:
             if coeff.is_negative:
                 return fast_nonnegative(rest)
         if any(
-            isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and fast_term_sign(arg) is None
-            for arg in expr.args
+            isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and term_sign(arg) is None for arg in expr.args
         ):
             return False
     if isinstance(expr, sympy.Add) and len(expr.free_symbols) >= 2:
         const, rest = expr.as_coeff_Add()
-        if const.is_zero or fast_term_sign(rest) not in (0, -1, -2):
+        if const.is_zero or term_sign(rest) not in (0, -1, -2):
             return False
     return expr.is_nonpositive is True
 
 
 def fast_positive(expr: sympy.Basic) -> bool:
     """Whether ``expr`` is provably positive, without triggering SymPy's ``_monotonic_sign`` on multi-var sums."""
-    sign = fast_term_sign(expr)
+    sign = term_sign(expr)
     if sign is not None:
         return sign == 2
     if isinstance(expr, sympy.Mul):
@@ -1934,20 +1932,19 @@ def fast_positive(expr: sympy.Basic) -> bool:
             if coeff.is_negative:
                 return fast_negative(rest)
         if any(
-            isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and fast_term_sign(arg) is None
-            for arg in expr.args
+            isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and term_sign(arg) is None for arg in expr.args
         ):
             return False
     if isinstance(expr, sympy.Add) and len(expr.free_symbols) >= 2:
         const, rest = expr.as_coeff_Add()
-        if const.is_zero or fast_term_sign(rest) not in (0, 1, 2):
+        if const.is_zero or term_sign(rest) not in (0, 1, 2):
             return False
     return expr.is_positive is True
 
 
 def fast_negative(expr: sympy.Basic) -> bool:
     """Whether ``expr`` is provably negative, without triggering SymPy's ``_monotonic_sign`` on multi-var sums."""
-    sign = fast_term_sign(expr)
+    sign = term_sign(expr)
     if sign is not None:
         return sign == -2
     if isinstance(expr, sympy.Mul):
@@ -1958,13 +1955,12 @@ def fast_negative(expr: sympy.Basic) -> bool:
             if coeff.is_negative:
                 return fast_positive(rest)
         if any(
-            isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and fast_term_sign(arg) is None
-            for arg in expr.args
+            isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and term_sign(arg) is None for arg in expr.args
         ):
             return False
     if isinstance(expr, sympy.Add) and len(expr.free_symbols) >= 2:
         const, rest = expr.as_coeff_Add()
-        if const.is_zero or fast_term_sign(rest) not in (0, -1, -2):
+        if const.is_zero or term_sign(rest) not in (0, -1, -2):
             return False
     return expr.is_negative is True
 

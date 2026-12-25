@@ -161,6 +161,19 @@ def score_indexed_strides(edges, sdfg, var_names) -> dict[str, tuple[object, obj
     return score_accesses(access_begins(edges, sdfg), var_names)
 
 
+def smallest_stride(strides: list[sympy.Expr]) -> object:
+    """The ``Min`` of ``strides``, or ``NO_HOME_SCORE`` without any. Only the numbers are compared: SymPy compares every
+    pair of arguments to evaluate a symbolic ``Min``, and :func:`score_to_float` takes a score that depends on a symbol
+    for unknown."""
+    numbers = [stride for stride in strides if stride.is_number]
+    others = [stride for stride in strides if not stride.is_number]
+    if numbers:
+        others.append(min(numbers))
+    if not others:
+        return NO_HOME_SCORE
+    return others[0] if len(others) == 1 else sympy.Min(*others, evaluate=False)
+
+
 def score_accesses(accesses, var_names) -> dict[str, tuple[object, object, object]]:
     """:func:`score_indexed_strides` over ``(descriptor, memlet, begins)`` accesses (:func:`access_begins`). A test that
     compares two variables on ONE access scores the accesses one at a time: an edge into a nested SDFG stands for every
@@ -193,19 +206,7 @@ def score_accesses(accesses, var_names) -> dict[str, tuple[object, object, objec
                     if stride_val not in min_seen[vname]:
                         min_seen[vname].add(stride_val)
                         min_candidates[vname].append(stride_val)
-    min_stride: dict[str, object] = {}
-    for v in var_set:
-        cands = min_candidates[v]
-        if not cands:
-            min_stride[v] = NO_HOME_SCORE
-        elif sympy.S.Zero in min_seen[v]:
-            min_stride[v] = sympy.S.Zero
-        elif sympy.S.One in min_seen[v]:
-            min_stride[v] = sympy.S.One
-        elif len(cands) == 1:
-            min_stride[v] = cands[0]
-        else:
-            min_stride[v] = sympy.Min(*cands, evaluate=False)
+    min_stride = {name: smallest_stride(strides) for name, strides in min_candidates.items()}
     return {v: (min_stride[v], total_stride[v], offset_sum[v]) for v in var_set}
 
 

@@ -1122,90 +1122,9 @@ def is_provably_integer(expr: sympy.Expr) -> bool:
     return expr.is_integer is True
 
 
-def term_sign(expr: sympy.Expr) -> int | None:
-    """Fast sound sign classification of ``expr`` over nonnegative slacks and real symbols:
-    ``2`` (provably > 0), ``1`` (provably >= 0), ``0`` (zero), ``-1`` (provably <= 0), ``-2`` (provably < 0),
-    or ``None`` (unknown). Avoids SymPy's ``Add._eval_is_extended_positive``/``_monotonic_sign`` fallback on
-    multi-variable mixed-sign sums."""
-    if expr.is_Number:
-        if expr.is_zero:
-            return 0
-        return 2 if expr.is_positive else -2
-    if isinstance(expr, sympy.Symbol):
-        if expr.is_positive is True:
-            return 2
-        if expr.is_nonnegative is True:
-            return 1
-        if expr.is_negative is True:
-            return -2
-        if expr.is_nonpositive is True:
-            return -1
-        return None
-    if isinstance(expr, sympy.Pow):
-        base_s = term_sign(expr.base)
-        if isinstance(expr.exp, sympy.Integer):
-            if expr.exp.is_even:
-                if base_s in (2, -2):
-                    return 2
-                if expr.exp > 0 and expr.base.is_real is True:
-                    return 1
-            elif base_s is not None:
-                return base_s
-        if base_s == 2 and expr.exp.is_real is True:
-            return 2
-        return None
-    if isinstance(expr, sympy.Mul):
-        sign = 2
-        for arg in expr.args:
-            arg_s = term_sign(arg)
-            if arg_s is None:
-                return None
-            if arg_s == 0:
-                return 0
-            if arg_s < 0:
-                sign = -sign
-                arg_s = -arg_s
-            if arg_s == 1:
-                sign = 1 if sign > 0 else -1
-        return sign
-    if isinstance(expr, sympy.Add):
-        saw_pos = False
-        saw_neg = False
-        saw_nonneg = False
-        saw_nonpos = False
-        for term in expr.args:
-            s = term_sign(term)
-            if s is None:
-                return None
-            if s == 2:
-                saw_pos = True
-            elif s == 1:
-                saw_nonneg = True
-            elif s == -2:
-                saw_neg = True
-            elif s == -1:
-                saw_nonpos = True
-        if not saw_neg and not saw_nonpos:
-            return 2 if saw_pos else 1 if saw_nonneg else 0
-        if not saw_pos and not saw_nonneg:
-            return -2 if saw_neg else -1 if saw_nonpos else 0
-        return None
-    if isinstance(expr, symbolic.IntegerDivision):
-        if term_sign(expr.args[0]) in (0, 1, 2) and term_sign(expr.args[1]) == 2:
-            return 1
-        return None
-    if isinstance(expr, symbolic.ipow):
-        if expr.is_positive is True:
-            return 2
-        if expr.is_nonnegative is True:
-            return 1
-        return None
-    return None
-
-
 def leaf_proves_sign(expr: sympy.Expr, strict: bool) -> bool:
     """Whether a placeholder-free expanded ``expr`` is provably nonnegative (or positive if ``strict``)."""
-    sign = term_sign(expr)
+    sign = symbolic.term_sign(expr)
     if sign is not None:
         return sign == 2 if strict else sign >= 0
     if isinstance(expr, sympy.Add) and len(expr.free_symbols) >= 2:
@@ -1213,7 +1132,7 @@ def leaf_proves_sign(expr: sympy.Expr, strict: bool) -> bool:
         # nonzero constant ``c + a`` when ``a`` itself is nonnegative; if any non-constant term is not >= 0,
         # SymPy only burns time in ``_monotonic_sign``/``_eval_is_odd``/``random.shuffle`` to return ``None``.
         const, rest = expr.as_coeff_Add()
-        if const.is_zero or term_sign(rest) not in (0, 1, 2):
+        if const.is_zero or symbolic.term_sign(rest) not in (0, 1, 2):
             return False
     return (expr.is_positive if strict else expr.is_nonnegative) is True
 
@@ -1495,7 +1414,15 @@ def prove(query: Relation, facts: Facts) -> Truth:
             if generalized is not expr:
                 answer = prove(Relation(query.kind, sympy.Integer(0), generalized), facts)
         return answer
-    return prove_extremum_free(query.kind, expr, facts.relations, facts.integers)
+    answer = prove_extremum_free(query.kind, expr, facts.relations, facts.integers)
+    if answer is Truth.UNKNOWN and query.kind in (RelationKind.EQ, RelationKind.NE):
+        # An order given as a fact, which the elimination may have solved away as above
+        both = [(query.lhs, query.rhs), (query.rhs, query.lhs)]
+        if any(Relation(RelationKind.LT, *sides) in facts.relations for sides in both):
+            return Truth.TRUE if query.kind is RelationKind.NE else Truth.FALSE
+        if all(Relation(RelationKind.LE, *sides) in facts.relations for sides in both):
+            return Truth.TRUE if query.kind is RelationKind.EQ else Truth.FALSE
+    return answer
 
 
 @functools.lru_cache(maxsize=1 << 13)
@@ -1534,7 +1461,7 @@ def prove_extremum_free(
         relevant_residuals = tuple(
             res
             for res in residuals
-            if not res.free_symbols.isdisjoint(active_symbols) and term_sign(res) not in (0, 1, 2)
+            if not res.free_symbols.isdisjoint(active_symbols) and symbolic.term_sign(res) not in (0, 1, 2)
         )
         memo: dict[tuple[sympy.Expr, bool], bool] = {}
         # A difference that is at least a nonnegative multiple of a residual (or nothing) has the residual's sign
@@ -1567,7 +1494,7 @@ def residual_bounds(
         if active_symbols is not None:
             unmatched_pos = False
             for term in sympy.Add.make_args(residual):
-                if term_sign(term) in (1, 2) and not (term.free_symbols <= active_symbols):
+                if symbolic.term_sign(term) in (1, 2) and not (term.free_symbols <= active_symbols):
                     unmatched_pos = True
                     break
             if unmatched_pos:
