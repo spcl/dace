@@ -22,7 +22,7 @@ def test_a_float_comparison_survives_parsing_and_renaming(condition: str):
     assert parsed not in (True, False)
     assert symbolic.pystr_to_symbolic(symbolic.symstr(parsed)) == parsed
 
-    renamed, _ = resolve_through_mapping(CodeBlock(condition), {"x": "y", "a": "b"})
+    renamed = resolve_through_mapping(CodeBlock(condition), {"x": "y", "a": "b"})[0]
     assert symbolic.pystr_to_symbolic(renamed) not in (True, False)
 
 

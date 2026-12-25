@@ -2440,27 +2440,27 @@ class __right_shift(right_shift):
 # Comparisons sympy must not decide. A symbol stands for a finite integer, so ``x == -inf`` folds to False and ``x != x``,
 # the NaN test, too, which is wrong for floating-point data and makes two such guards look equal. They print as
 # the operator.
-class __float_eq(DaceFunction):
+class float_eq(DaceFunction):
     pass
 
 
-class __float_ne(DaceFunction):
+class float_ne(DaceFunction):
     pass
 
 
-class __float_lt(DaceFunction):
+class float_lt(DaceFunction):
     pass
 
 
-class __float_le(DaceFunction):
+class float_le(DaceFunction):
     pass
 
 
-class __float_gt(DaceFunction):
+class float_gt(DaceFunction):
     pass
 
 
-class __float_ge(DaceFunction):
+class float_ge(DaceFunction):
     pass
 
 
@@ -2831,13 +2831,13 @@ class PythonOpToSympyConverter(ast.NodeTransformer):
         ast.NotIn: "NotIn",
     }
 
-    _ast_to_float_comparators = {
-        ast.Eq: "__float_eq",
-        ast.NotEq: "__float_ne",
-        ast.Lt: "__float_lt",
-        ast.LtE: "__float_le",
-        ast.Gt: "__float_gt",
-        ast.GtE: "__float_ge",
+    float_comparators = {
+        ast.Eq: "float_eq",
+        ast.NotEq: "float_ne",
+        ast.Lt: "float_lt",
+        ast.LtE: "float_le",
+        ast.Gt: "float_gt",
+        ast.GtE: "float_ge",
     }
 
     _ast_to_sympy_functions = {
@@ -2941,8 +2941,8 @@ class PythonOpToSympyConverter(ast.NodeTransformer):
             arguments[0] = _convert_truthy_falsy(node.left)
 
         comparators = self._ast_to_sympy_comparators
-        if type(op) in self._ast_to_float_comparators and holds_only_for_floats(node.left, op, node.comparators[0]):
-            comparators = self._ast_to_float_comparators
+        if type(op) in self.float_comparators and holds_only_for_floats(node.left, op, node.comparators[0]):
+            comparators = self.float_comparators
         func_node = ast.copy_location(ast.Name(id=comparators[type(op)], ctx=ast.Load()), node)
         new_node = ast.Call(func=func_node, args=[self.visit(arg) for arg in arguments], keywords=[])
         return ast.copy_location(new_node, node)
@@ -3654,12 +3654,12 @@ _PYSTR2SYM_locals = {
     "__bitwise_or": __bitwise_or,
     "__bitwise_xor": __bitwise_xor,
     "__bitwise_invert": __bitwise_invert,
-    "__float_eq": __float_eq,
-    "__float_ne": __float_ne,
-    "__float_lt": __float_lt,
-    "__float_le": __float_le,
-    "__float_gt": __float_gt,
-    "__float_ge": __float_ge,
+    "float_eq": float_eq,
+    "float_ne": float_ne,
+    "float_lt": float_lt,
+    "float_le": float_le,
+    "float_gt": float_gt,
+    "float_ge": float_ge,
     "LeftShift": left_shift,
     "left_shift": left_shift,
     "RightShift": right_shift,
@@ -4774,14 +4774,7 @@ class PythonPrinter(DacePrinter):
         # Print operator-backed functions as operators so final Python text names no undefined helper.
         name = str(expr.func)
         base = name.removeprefix("__")
-        as_operator = name.startswith("__") or base in (
-            "bitwise_and",
-            "bitwise_or",
-            "bitwise_xor",
-            "bitwise_invert",
-            "left_shift",
-            "right_shift",
-        )
+        as_operator = name.startswith("__") or base in OPERATOR_SPELLINGS or base == "bitwise_invert"
         if base == "bitwise_invert" and as_operator:
             return f"(~({self._print(expr.args[0])}))"
         if base in OPERATOR_SPELLINGS and as_operator:
