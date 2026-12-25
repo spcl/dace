@@ -108,6 +108,21 @@ def warp_matvec_plus(accumulator: str = "scalar") -> tuple[dace.SDFG, dace.nodes
     state.add_memlet_path(mult, cols_exit, acc, src_conn="out", memlet=sum_into)
     state.add_edge(acc, None, store, "inp", dace.Memlet(element))
     state.add_memlet_path(store, rows_exit, y, src_conn="out", memlet=dace.Memlet("y[i]"))
+    if accumulator == "element_filled_in_this_state":
+        for edge in list(state.memlet_path(next(e for e in state.in_edges(init)))):
+            state.remove_edge_and_connectors(edge)
+        state.remove_nodes_from([b, init, acc_init])
+        state.add_nedge(rows, cols, dace.Memlet())
+        _, _, fill_exit = state.add_mapped_tasklet(
+            "fill",
+            dict(k="0:M"),
+            {"inp": dace.Memlet("b[k]")},
+            "out = inp",
+            {"out": dace.Memlet("acc[k]")},
+            schedule=dace.ScheduleType.GPU_Device,
+            external_edges=True,
+        )
+        state.add_nedge(state.out_edges(fill_exit)[0].dst, rows, dace.Memlet())
     if accumulator == "element_filled_before":
         for edge in list(state.memlet_path(next(e for e in state.in_edges(init)))):
             state.remove_edge_and_connectors(edge)
@@ -171,7 +186,7 @@ def test_warp_reduction_into_a_length_one_array_writes_a_value():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("accumulator", ["element", "element_filled_before"])
+@pytest.mark.parametrize("accumulator", ["element", "element_filled_before", "element_filled_in_this_state"])
 def test_warp_reduction_into_a_device_element_of_the_kernel_is_folded_by_the_lanes(accumulator):
     """The lanes stride the reduction into ``acc[i]`` of a device array: each needs a partial, or every lane stores its
     own share over the others' (the running sum of a pooled mean in a kernel of its own)."""
@@ -519,6 +534,147 @@ def test_warp_tiling_skips_an_ordering_edge_into_a_tasklet():
     assert str(cols.map.range[0][2]) == "32"
 
 
+def forces_over_all_bodies(nested: bool) -> tuple[dace.SDFG, dace.nodes.MapEntry]:
+    """``acc[i, k] += x[j] * w[k]`` for k in 0..2 and ``total[0] += x[j]`` over all ``j``, in a kernel over ``i``: the
+    elements of ``acc`` share one exit connector and ``total`` belongs to no iteration. With ``nested`` the loop over
+    ``j`` is inside a nested SDFG, as an inlined function leaves it."""
+    sdfg = dace.SDFG("forces_over_all_bodies")
+    body = dace.SDFG("body") if nested else sdfg
+    for owner in dict.fromkeys((sdfg, body)):
+        owner.add_array("x", ["N"], dace.float64, storage=dace.StorageType.GPU_Global)
+        owner.add_array("acc", ["M", 3], dace.float64, storage=dace.StorageType.GPU_Global)
+        owner.add_array("total", [1], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = body.add_state()
+    add = "lambda a, b: a + b"
+    scopes = [] if nested else [state.add_map("rows", dict(i="0:M"), schedule=dace.ScheduleType.GPU_Device)]
+    scopes.append(state.add_map("terms", dict(j="0:N"), schedule=dace.ScheduleType.Sequential))
+    entries, exits = [s[0] for s in scopes], [s[1] for s in scopes][::-1]
+    tasklet = state.add_tasklet("pair", {"a"}, {"o0", "o1", "o2", "s"}, "o0 = a\no1 = 2 * a\no2 = 3 * a\ns = a")
+    state.add_memlet_path(state.add_read("x"), *entries, tasklet, dst_conn="a", memlet=dace.Memlet("x[j]"))
+    for name, outputs, subset in (("acc", ("o0", "o1", "o2"), "acc[i, 0:3]"), ("total", ("s",), "total[0]")):
+        for scope_exit in exits:
+            scope_exit.add_in_connector(f"IN_{name}")
+            scope_exit.add_out_connector(f"OUT_{name}")
+        for k, output in enumerate(outputs):
+            element = f"acc[i, {k}]" if name == "acc" else "total[0]"
+            state.add_edge(tasklet, output, exits[0], f"IN_{name}", dace.Memlet(element, wcr=add))
+        if not nested:
+            row = dace.Memlet(subset, wcr=add)
+            state.add_edge(exits[0], f"OUT_{name}", exits[1], f"IN_{name}", row)
+        whole = subset if nested else {"acc": "acc[0:M, 0:3]", "total": "total[0]"}[name]
+        state.add_edge(exits[-1], f"OUT_{name}", state.add_write(name), None, dace.Memlet(whole, wcr=add))
+    rows = entries[0]
+
+    if nested:
+        outer = sdfg.add_state()
+        rows, rows_exit = outer.add_map("rows", dict(i="0:M"), schedule=dace.ScheduleType.GPU_Device)
+        nest = outer.add_nested_sdfg(body, {"x"}, {"acc", "total"}, {s: s for s in ("M", "N", "i")})
+        outer.add_memlet_path(outer.add_read("x"), rows, nest, dst_conn="x", memlet=dace.Memlet("x[0:N]"))
+        for name, subset in (("acc", "acc[0:M, 0:3]"), ("total", "total[0]")):
+            outer.add_memlet_path(
+                nest, rows_exit, outer.add_write(name), src_conn=name, memlet=dace.Memlet(subset, wcr=add)
+            )
+    sdfg.validate()
+    return sdfg, rows
+
+
+def reductions_inside_the_lane_loop(sdfg: dace.SDFG) -> list[str]:
+    """The device containers a tasklet inside a strided lane map still reduces into, one atomic per term each."""
+    return [
+        edge.data.data
+        for state in (s for nested in sdfg.all_sdfgs_recursive() for s in nested.states())
+        for edge in state.edges()
+        if isinstance(edge.src, dace.nodes.Tasklet)
+        and edge.data.wcr is not None
+        and isinstance(edge.dst, dace.nodes.MapExit)
+        and state.sdfg.arrays[edge.data.data].storage == dace.StorageType.GPU_Global
+    ]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_warp_reductions_the_block_cannot_fold_accumulate_per_lane(nested):
+    sdfg, rows = forces_over_all_bodies(nested)
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+    sdfg.validate()
+    assert reductions_inside_the_lane_loop(sdfg) == []
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("nested", [False, True])
+def test_warp_per_lane_partials_add_every_term_once(nested):
+    import cupy as cp
+
+    sdfg, rows = forces_over_all_bodies(nested)
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+    m, n = 37, 300
+    x = np.arange(n, dtype=np.float64)
+    acc, total = cp.ones((m, 3)), cp.ones(1)
+    sdfg(x=cp.asarray(x), acc=acc, total=total, M=m, N=n)
+    np.testing.assert_allclose(acc.get(), 1 + x.sum() * np.tile([1.0, 2.0, 3.0], (m, 1)), rtol=1e-12)
+    np.testing.assert_allclose(total.get(), 1 + m * x.sum(), rtol=1e-12)
+
+
+def test_warp_reads_an_element_filled_in_this_state_from_the_filled_node():
+    """The fold starts at the element's value: it reads the node the fill writes, not a read node of its own that
+    nothing orders after the fill."""
+    sdfg, rows = warp_matvec_plus("element_filled_in_this_state")
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+    sdfg.validate()
+    (state,) = sdfg.states()
+    unordered = [n for n in state.source_nodes() if isinstance(n, dace.nodes.AccessNode) and n.data == "acc"]
+    assert unordered == []
+
+
+def lanes_kernel(form: str) -> tuple[dace.SDFG, dace.nodes.MapEntry]:
+    """A kernel over ``i`` whose lanes reduce over ``j`` into a global array in a ``form`` no lane partial stands for."""
+    sdfg = dace.SDFG(f"lanes_{form}")
+    for size in ("M", "N"):
+        sdfg.add_symbol(size, dace.int64)
+    sdfg.add_array("x", ["N"], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("acc", ["N"], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    rows, rows_exit = state.add_map("rows", dict(i="0:M"), schedule=dace.ScheduleType.GPU_Device)
+    terms, terms_exit = state.add_map("terms", dict(j="0:N"), schedule=dace.ScheduleType.Sequential)
+    code, element = "out = a", "acc[0]"
+    wcr = "lambda a, b: a + b"
+    if form == "varies_along_the_lanes":
+        element = "acc[j]"
+    elif form == "dynamic":
+        code = "if a > 2:\n    out = a"
+    elif form == "custom":
+        wcr = "lambda a, b: a + b + a * b"
+    elif form == "two_elements":
+        code, element = "out[0] = a\nout[1] = a", "acc[0:2]"
+    tasklet = state.add_tasklet("term", {"a"}, {"out"}, code)
+    state.add_memlet_path(state.add_read("x"), rows, terms, tasklet, dst_conn="a", memlet=dace.Memlet("x[j]"))
+    written = dace.Memlet(element, wcr=wcr, dynamic=form == "dynamic")
+    state.add_memlet_path(tasklet, terms_exit, rows_exit, state.add_write("acc"), src_conn="out", memlet=written)
+    sdfg.validate()
+    return sdfg, rows
+
+
+@pytest.mark.parametrize("form", ["varies_along_the_lanes", "dynamic", "custom", "two_elements"])
+def test_warp_leaves_a_reduction_no_lane_partial_stands_for(form):
+    sdfg, rows = lanes_kernel(form)
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+    sdfg.validate()
+    assert reductions_inside_the_lane_loop(sdfg) == ["acc"]
+    assert not [name for nested in sdfg.all_sdfgs_recursive() for name in nested.arrays if "_lane" in name]
+
+
+@pytest.mark.gpu
+def test_warp_reduction_that_varies_along_the_lanes_adds_every_term_once():
+    import cupy as cp
+
+    sdfg, rows = lanes_kernel("varies_along_the_lanes")
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+    m, n = 37, 300
+    x = np.arange(n, dtype=np.float64)
+    acc = cp.ones(n)
+    sdfg(x=cp.asarray(x), acc=acc, M=m, N=n)
+    np.testing.assert_allclose(acc.get(), 1 + m * x, rtol=1e-12)
+
+
 if __name__ == "__main__":
     test_warp_softmax()
     test_warp_reduction_counts_the_initial_value_once()
@@ -530,3 +686,10 @@ if __name__ == "__main__":
     test_warp_reductions_through_two_connectors_add_both_sums()
     test_warp_reduction_over_fewer_terms_than_lanes_counts_each_once()
     test_warp_tiling_skips_an_ordering_edge_into_a_tasklet()
+    for nested in (False, True):
+        test_warp_reductions_the_block_cannot_fold_accumulate_per_lane(nested)
+        test_warp_per_lane_partials_add_every_term_once(nested)
+    test_warp_reads_an_element_filled_in_this_state_from_the_filled_node()
+    for form in ("varies_along_the_lanes", "dynamic", "custom", "two_elements"):
+        test_warp_leaves_a_reduction_no_lane_partial_stands_for(form)
+    test_warp_reduction_that_varies_along_the_lanes_adds_every_term_once()
