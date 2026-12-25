@@ -572,7 +572,7 @@ def run_block_on_lane_zero(block) -> None:
 
 def single_lane_nodes(
     state: SDFGState, kernel: nodes.MapEntry, strided: list[tuple[SDFGState, nodes.MapEntry]]
-) -> tuple[list[nodes.Tasklet], list[nodes.Tasklet], list] | None:
+) -> tuple[list[nodes.Tasklet], list[nodes.Tasklet], list[nodes.Tasklet], list] | None:
     """The tasklets that must run on lane 0 alone for the kernel body to run once per lane, with ``strided``
     split across the lanes, the other tasklets that read what the strided maps wrote, which must wait at a
     barrier for every lane's share, the tasklets that store into what the strided maps write, which every lane must

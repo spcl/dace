@@ -39,9 +39,15 @@ def inline_keeping_names(sdfg: dace.SDFG, state: dace.SDFGState, nest: dace.node
 
 def test_kept_names_spare_the_walk():
     sdfg, state, nest = nest_that_assigns_a_symbol()
-    walked = AssertionError("walked the SDFG for scope-bound names")
-    with mock.patch.object(sdfg_module, "is_scope_bound_name", autospec=True, side_effect=walked):
-        with mock.patch.object(multistate_inline, "is_scope_bound_name", autospec=True, side_effect=walked):
+    collect = multistate_inline.scope_bound_names
+
+    def of_the_nest_only(walked: dace.SDFG):
+        assert walked is not sdfg, "walked the outer SDFG for scope-bound names"
+        return collect(walked)
+
+    refused = AssertionError("walked the SDFG for one scope-bound name")
+    with mock.patch.object(sdfg_module, "is_scope_bound_name", autospec=True, side_effect=refused):
+        with mock.patch.object(multistate_inline, "scope_bound_names", autospec=True, side_effect=of_the_nest_only):
             inline_keeping_names(sdfg, state, nest)
     assert "k" in sdfg.symbols
     sdfg.validate()
