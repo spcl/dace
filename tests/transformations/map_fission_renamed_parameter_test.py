@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """MapFission (nested pattern) on a map whose nested body takes the map parameter under another name (j := i)
 leaves the binding j := i on the nest once the map moved inside it: i is then undefined (ICON VT doall616 through
 OffloadToAccelerator.fission_kernels_over_maps)."""

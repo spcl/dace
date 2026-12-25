@@ -55,7 +55,7 @@ def order_free(assignments: dict[str, str]) -> bool:
     )
 
 
-_INTEGER_DIVISION_CALLS = frozenset(
+INTEGER_DIVISION_CALLS = frozenset(
     {
         "CMod",
         "FtnMod",
@@ -124,7 +124,7 @@ def arithmetic_safe(rhs: str, sdfg: SDFG) -> bool:
                 if isinstance(node.func, ast.Attribute)
                 else None
             )
-            if name in _INTEGER_DIVISION_CALLS and len(node.args) >= 2:
+            if name in INTEGER_DIVISION_CALLS and len(node.args) >= 2:
                 divisor = node.args[1]
         if divisor is not None and not provably_nonzero(divisor, sdfg):
             return False

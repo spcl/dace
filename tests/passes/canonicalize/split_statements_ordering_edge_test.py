@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``DistributeLoops`` and the two things a clone must not lose: ordering edges and View bindings.
 
 An empty memlet transfers nothing and constrains only execution order, so it names no connector; a

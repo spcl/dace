@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Give step 1 back to a map the tile emitters never tiled.
 
 Striding sets ``step = W`` on every candidate map, but the emitters tile only

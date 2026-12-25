@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``GPUTransformSDFG``, kept so callers of the old whole-SDFG offloading keep working. It runs
 :class:`~dace.transformation.passes.offloading.offload_to_accelerator.OffloadToAccelerator` through
 :meth:`SDFG.apply_gpu_transformations`."""

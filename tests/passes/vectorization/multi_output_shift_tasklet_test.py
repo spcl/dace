@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Multi-output shift tasklets: the deriche shift recurrence lowers with explicit order.
 
 A tile body holding one multi-output shift tasklet (composite plus input copies

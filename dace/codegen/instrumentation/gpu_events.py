@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from dace import config, dtypes, registry
 from dace.codegen import common
 from dace.codegen.common import sym2cpp

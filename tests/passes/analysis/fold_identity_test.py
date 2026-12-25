@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``fold_identity``: the one seed table NormalizeWCR, LoopToScan and LiftReductions' masked row share."""
 
 import numpy as np

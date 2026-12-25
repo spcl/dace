@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A map over a handful of species around plane-wide work unrolls, so each plane map is shared out on its own."""
 
 import numpy as np

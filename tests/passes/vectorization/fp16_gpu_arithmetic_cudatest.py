@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """fp16 arithmetic through the GPU half2 vectorizer, end to end.
 
 ``float16`` is the dtype where the tile path keeps being wrong in ways nothing else catches, and

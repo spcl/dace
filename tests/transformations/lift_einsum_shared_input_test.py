@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LiftContractions`` on a map whose two operands read ONE map input: ``np.sum(c * c, axis=1)`` (kmeans).
 
 The operands were keyed by the map connector they enter through, so the second overwrote the first

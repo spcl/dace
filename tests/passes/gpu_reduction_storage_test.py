@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Structural tests for storage-aware GPU reduction lowering + Custom (ITE) WCR handling.
 
 Storage-aware lowering (the GPU ``Reduce`` expansions inspect their OUTPUT descriptor's storage):

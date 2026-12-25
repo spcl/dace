@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Transient placement in ``finalize_for_target``: device transients come from the stream-ordered pool."""
 
 import numpy as np

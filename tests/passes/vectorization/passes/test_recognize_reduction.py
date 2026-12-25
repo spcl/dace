@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for ``utils.reductions.recognize_reduction`` (R-2a).
 
 ``recognize_reduction`` is the robust replacement for the fragile

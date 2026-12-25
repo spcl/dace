@@ -1,4 +1,5 @@
 # Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Map-bound `i` with an `i + 1` transient stays scope-bound through nesting."""
 
 import copy

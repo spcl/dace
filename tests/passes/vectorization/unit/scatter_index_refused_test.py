@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A scatter whose index has no tile-op lowering leaves its map scalar, as a gather does (vloc_psi_k_acc's
 ``psic[nl[igk[i]]] = ...``, bound through interstate symbols, raised NotImplementedError out of the vectorizer)."""
 

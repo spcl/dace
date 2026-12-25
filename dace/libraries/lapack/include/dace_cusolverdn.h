@@ -1,4 +1,5 @@
 // Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 #if defined(__HIPCC__) || defined(WITH_HIP)

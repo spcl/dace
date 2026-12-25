@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A rounding whose DENOMINATOR is itself a rounding call.
 
 ``sympy_intdiv_fix`` normalizes a sympy ``ceiling`` / ``floor`` into DaCe's ``int_ceil`` /

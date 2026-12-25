@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ClosedFormSubstitution`` must not inline a derived symbol that a container's shape names.
 
 ``m := i + 1`` on the loop's edge is a derived symbol. Inlining it replaces its uses inside the loop and drops the

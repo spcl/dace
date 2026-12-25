@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """GPU (cuSOLVER / cuBLAS) lowering of the dense-linear-algebra library nodes.
 
 These exercise the two fixes that make ``Cholesky`` (POTRF) and ``Solve`` (GETRF/GETRS) compile and

@@ -220,7 +220,7 @@ class Ger(LibraryNode):
         out_edges = [e for e in state.out_edges(self) if not e.data.is_empty()]  # ordering edges carry no operand
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from ger rank 1 operation.")
-        blas_helpers.reject_overlapping_output(self, state, "_res", accumulator="_A")
+        blas_helpers.reject_overlapping_output(self, state, "_res", "_A")
         out_memlet = out_edges[0].data
 
         size_out, _ = blas_helpers.matrix_view(out_memlet.subset)

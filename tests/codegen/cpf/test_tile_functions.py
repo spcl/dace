@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF renders a vectorized kernel's tile nodes as calls of one ISA's tile functions, defined in the unit itself."""
 
 import re

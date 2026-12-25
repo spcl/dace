@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Scalar fission of a temporary that sibling loops share inside a sequential outer loop.
 
 CloudSC's horizontal ``jl`` loops sit inside the vertical ``jk`` loop, and its species unrolling

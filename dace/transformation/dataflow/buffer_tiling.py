@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains classes that implement the BufferTiling transformation."""
 
 from dace.properties import ShapeProperty, make_properties

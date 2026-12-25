@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Set the allocation lifetime of transient arrays.
 
 Downstream users: tactics (storage-lifetime move, ICON VT recipe), noise (ICON VT stage 3).

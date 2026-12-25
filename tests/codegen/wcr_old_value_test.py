@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Reading the old value of a write-conflict resolution (an atomic read-modify-write), and its memory ordering.
 
 Assigning a connector of a dynamic WCR memlet updates the data atomically and leaves the old value in the connector.

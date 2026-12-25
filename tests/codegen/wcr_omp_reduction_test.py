@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the WCR -> OpenMP ``reduction(...)`` codegen extension.
 
 The CPU codegen emits ``#pragma omp parallel for reduction(op:var)`` for WCR

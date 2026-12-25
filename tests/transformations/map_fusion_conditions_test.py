@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Map fusion across guarded computations.
 
 Branch-replicated fission produces several identical-condition guarded

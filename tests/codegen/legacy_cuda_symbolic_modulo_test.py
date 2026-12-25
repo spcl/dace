@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Legacy CUDA codegen keeps C's ``%`` for symbolic modulo instead of wrapping it in ``c_mod``."""
 
 import sympy

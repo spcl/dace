@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for :class:`BypassTrivialAssignTasklets`.
 
 Each test builds a minimal body-NSDFG by hand and asserts the pass

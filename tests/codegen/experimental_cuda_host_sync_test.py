@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Host synchronization of device-to-host copies: the first host read of the destination blocks on the copy's stream.
 
 The trisolv shape: scalars copied back and handed to a kernel wrapper, which packs them by value on the host.

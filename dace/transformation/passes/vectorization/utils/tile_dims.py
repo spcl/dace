@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """K-dim tile specification for the multi-dim vectorization track."""
 
 from dataclasses import dataclass

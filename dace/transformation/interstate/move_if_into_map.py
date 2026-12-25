@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Push a single-branch conditional block and the guard chain before it into each map of its branch.
 
 ``MoveIfIntoMap`` is the transformation; :func:`move_guard_match` and :func:`apply_guard_move` are its match and

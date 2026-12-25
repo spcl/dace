@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Forced-parallel scatter / gather-scatter maps vectorize correctly (1-D and multi-dim).
 
 The frontend ``dace.map`` makes each kernel a PARALLEL map up front -- the caller asserts the

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """MoveNodeAcrossBlocks: a node leaves its state for a state of its own, or joins one, only where nothing it crosses
 touches what it reads and writes."""
 

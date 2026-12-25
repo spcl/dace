@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from .arg_reduce import ArgReduce
 from .argminmax import ArgMax, ArgMin
 from .broadcast import Broadcast

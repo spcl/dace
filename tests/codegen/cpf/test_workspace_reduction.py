@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A histogram over a clamped bin index reduces into copies per thread, not through atomics on shared bins."""
 
 from unittest import mock

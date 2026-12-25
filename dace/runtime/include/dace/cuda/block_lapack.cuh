@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Dense LAPACK kernels run by ONE thread block on one small matrix, for library nodes placed inside a GPU kernel.
 // Neither CUDA nor HIP has a block-level solver, so these are the unblocked textbook algorithms: the lanes of the

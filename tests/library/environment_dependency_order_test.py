@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Frame code emits environment headers in the order ``get_environments_and_dependencies`` returns."""
 
 import pytest

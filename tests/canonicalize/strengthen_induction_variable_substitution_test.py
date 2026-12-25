@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Strengthening tests for ClosedFormSubstitution.
 
 Every hunt here is the same one-sided assumption: the pass used to admit only ONE of the

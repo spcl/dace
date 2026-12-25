@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Resolve mixed-dtype binary tasklets by inserting explicit cast tasklets.
 
 The tile pipeline locks one dtype per lib node. Promote operands to the NumPy

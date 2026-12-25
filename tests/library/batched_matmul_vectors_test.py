@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``BatchedMatMul`` over stacks of vectors: a ``[B, M]`` output is a stack of matrix-vector products, a ``[B]`` one a
 stack of dots; each lowers as the batched matrix product it is (``N = 1``, or ``M = N = 1``)."""
 

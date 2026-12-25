@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Kernels canonicalization once changed the value of: each must compute what its unchanged SDFG computes."""
 
 import copy

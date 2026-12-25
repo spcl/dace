@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LiftContractions`` NESTED_LIBNODE row: a perfect loop/map nest around one contraction library node becomes one ``Einsum``."""
 
 import numpy as np

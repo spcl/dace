@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Numerical-correctness tests for the multi-dim tile vectorizer.
 
 These run the vectorized kernel on the portable ``SCALAR`` tile backend (no GPU

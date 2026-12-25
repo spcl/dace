@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The CPU TensorTranspose expansion: one call to DaCe's tiled kernel ``dace::ttranspose`` (``dace/ttranspose.h``),
 checked against numpy per permutation class, element type, alpha/beta and layout."""
 

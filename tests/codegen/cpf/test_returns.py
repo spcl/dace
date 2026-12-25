@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """How a program's return value reaches an CPF caller.
 
 DaCe carries a return value in a container named ``__return`` (a single value) or ``__return_0``,

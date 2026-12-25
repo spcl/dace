@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Thread-block collectives of the BLOCK tile nodes: cub on CUDA, hipcub on HIP (gpucub.cuh). The combine is
 // the tile_apply of cuda.h, so a block reduction computes what the per-thread one does.

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A write-only scratch scalar in a map body must not blind the passes that inspect that body.
 
 ``SDFGState.all_nodes_between`` discards its ENTIRE result the moment the walk reaches a node with

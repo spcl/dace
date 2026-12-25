@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A GPU kernel's scatter WCR into a small array is privatized per block in shared memory: threads fold with
 shared-memory atomics and each block commits every element with one global atomic, instead of one global atomic
 per thread. The emitted HIP/CUDA is what is under test; the GPU run checks the values."""

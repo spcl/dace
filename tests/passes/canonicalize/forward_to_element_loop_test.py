@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ForwardToElement``: a loop staging its sum in a scalar accumulates into the output element instead."""
 
 import numpy as np

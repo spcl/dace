@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Patch release of DaCe extended as the PyPI package dace-extended (import dace), from the ThrudPrimrose/dace fork.
 # The fork's main mirrors spcl/dace main exactly. Its extended is spcl/dace@extended plus ONE release commit that
 # changes only the package metadata: dace.__version__ = X.Y.Z and dace.__commit__ = the released spcl/dace commit.

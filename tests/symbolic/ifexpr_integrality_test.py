@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A conditional expression of integer arms is integer arithmetic: its predicate is no value of it.
 
 HoistInterstateAssignments folds ICON's ``get_indices`` into ``e = (e_in if jb == endblk else nproma)``; a buffer sized

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Row 2 (``hoist_map_invariant_guards``): hoisting a map-invariant guard out of its map.
 
 Covers the single-map case, the map-chain case (the guard lands between the

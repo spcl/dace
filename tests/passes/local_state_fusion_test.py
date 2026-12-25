@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The unroll's local state fusion runs its region to a fixpoint, and only that region.
 
 ``ShortLoopUnroll`` clones a loop body per iteration and then re-merges the clones through

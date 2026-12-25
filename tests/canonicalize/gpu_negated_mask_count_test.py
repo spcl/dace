@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A compaction guarded by a negated boolean (QE ``cegterg``'s ``if not conv[i]``) offloads: the per-block count
 ``run + taken`` becomes ``run + (not conv_index)`` once both scalars are symbols, which SymPy could not add."""
 

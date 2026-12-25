@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Promotion of transients whose allocation size is fixed for a whole program run to Persistent."""
 
 from typing import Any

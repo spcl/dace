@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """K=0 scalar-postamble tile-op remainder coverage.
 
 When ``VectorizeCPUMultiDim`` is invoked with

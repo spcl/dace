@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """One iteration-domain spelling: positive strides, split flat iterators, re-rolled lanes, collapsed tiling, zero-based begins."""
 
 import math

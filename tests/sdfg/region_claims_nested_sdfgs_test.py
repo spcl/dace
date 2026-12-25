@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Claiming a control-flow region claims the nested SDFGs its blocks hold.
 
 A nested SDFG keeps three back-references to where it sits -- ``parent`` (the state), ``parent_sdfg``

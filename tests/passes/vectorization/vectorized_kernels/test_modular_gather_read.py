@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Modular / non-affine index READS vectorize as per-lane GATHERS (1-D and multi-dim).
 
 A tile iter-var nested inside a function -- ``a[i % S]`` (a cyclic/residue index), ``a[i*i]`` --

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Predicates on ``Contraction`` and their ``SpecializeEinsum`` expansions.
 
 Each test builds the einsum of a member program (transpose, batched) or a former whole-array Symm/Syrk/Syr2k

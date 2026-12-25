@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A map's encapsulating C scope must open and close as a pair.
 
 The readable CPU generator elides that scope when it would bound nothing

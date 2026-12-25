@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Rewrite an integer-dtype ``ITE(c, t, e)`` call to ``c*t + (1-c)*e`` in place.
 
 Exact: integers have no inf/nan, so the blend cannot leak a non-finite unselected

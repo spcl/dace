@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The ``Einsum`` expansions to one vendor tensor-library contraction: TBLIS on the host, cuTENSOR and hipTENSOR on
 the device. They live with the linalg tensor libraries, not with ``Einsum`` in BLAS: BLAS importing the linalg
 environments would import linalg's LAPACK-backed nodes while LAPACK, which imports BLAS, is still initializing."""

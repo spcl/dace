@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF forms are race-free and read only what the program reads.
 
 * A scalar written only inside a parallel map is declared inside it, even when a map elsewhere has a parameter

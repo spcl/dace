@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Structural regressions for the autodiff symbolic/nested-SDFG audit.
 
 Each test pins an invariant that used to hold only by accident: how a subset dimension is parsed,

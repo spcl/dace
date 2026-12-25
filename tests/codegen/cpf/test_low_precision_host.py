@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A C++ CPF unit spells ``bfloat16`` and ``float16`` as the compiler's own ``__bf16`` and ``_Float16``.
 
 Both are two bytes in the bit layout of a ``uint16_t`` storage, so an entry taking ``__bf16 *`` takes what a

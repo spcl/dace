@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tile expansion symbol declaration: subset/map-range symbols are declared, unparsable texts refuse."""
 
 import math

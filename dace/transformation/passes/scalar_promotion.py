@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``PromoteScalarOutputsToArrays`` -- replace a written ``Scalar`` descriptor with a length-1 ``Array``.
 
 Two callers want this for unrelated reasons, and only their CRITERIA differ:

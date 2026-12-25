@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF picks the library-node implementation a standalone unit can compile -- not the one named "pure".
 
 The distinction matters twice. It is too NARROW to say "pure": a copy node's ``Auto`` selects one

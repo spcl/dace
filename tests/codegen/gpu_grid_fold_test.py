@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Tests the grid fold of the experimental CUDA code generator: a two-dimensional grid whose second dimension may exceed
 the 65535 blocks that CUDA and HIP allow in ``gridDim.y`` launches ``min(g, 65535)`` blocks there and the remaining

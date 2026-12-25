@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Numerical equivalence of the experimental "readable" CPU generator vs legacy.
 
 For each curated kernel from the polybench, tsvc and tsvc_2_5 corpora:

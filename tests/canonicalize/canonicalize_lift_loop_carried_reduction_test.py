@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`LiftReductions`' ``ARRAY_REDUCE`` row.
 
 The row turns a loop-carried in-place array accumulation ``for k: A[i] = A[i] +

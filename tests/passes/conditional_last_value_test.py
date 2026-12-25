@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``DistributeLoops`` in canonicalization: a scalar stored under a condition and read later in the iteration
 (TSVC s258) splits the loop around a max-scan of the storing iterations, and both halves lift to maps."""
 

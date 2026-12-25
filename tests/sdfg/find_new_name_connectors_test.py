@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Name minting against tasklet connectors.
 
 Validation rejects a tasklet connector that shares its name with a data descriptor, constant or

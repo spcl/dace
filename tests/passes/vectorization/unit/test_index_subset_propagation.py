@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Index-subset propagation: undo frontend index-symbol promotion in memlet subsets.
 
 The frontend promotes a computed index ``i + offset`` to a scalar (``i_plus_offset``,

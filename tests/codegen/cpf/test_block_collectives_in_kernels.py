@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A library node at thread-block level inside a kernel renders as its block collective: one thread block runs the
 node, its lanes striding the operand, with CUB's block primitives and ``__syncthreads``, standalone in both device
 dialects. Finalize picks the block lowering and gives the kernel one iteration per block; CPF used to swap in the

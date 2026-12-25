@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unrolling a loop whose body orders two code nodes keeps the enclosing loop parallel.
 
 The order is an empty edge (``SDFGState.add_order``). When the order was a token container, ``LoopUnroll`` gave every

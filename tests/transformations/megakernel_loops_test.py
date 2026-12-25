@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``MegakernelLoops``: one persistent kernel only for kernels launched inside a sequential loop, behind a runtime test
 of their size on the GPU; straight-line kernels keep one launch each."""
 

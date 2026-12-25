@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``EliminateTrivialMaps`` is ``apply_transformations_repeated(TeamSafeTrivialMapElimination)`` in one sweep per
 state: the same maps go, the same team maps stay, and the generated code is the same.
 

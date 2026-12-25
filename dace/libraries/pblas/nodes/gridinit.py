@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Build a BLACS process grid inside an SDFG from an MPI communicator, as an
 explicit dataflow node.
 

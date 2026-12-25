@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``binary_operation_kind`` returns ``None`` (does not raise) for tasklet bodies SymPy cannot parse."""
 
 import dace

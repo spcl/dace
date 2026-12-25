@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A BLAS call over an extent that is a power of a symbol (ls3df_scf's ``Lb**3``) is emitted as C++, not Python."""
 
 import numpy as np

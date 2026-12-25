@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Split a state in two at a top-level map, so that a node can be placed between the two halves."""
 
 from typing import Any

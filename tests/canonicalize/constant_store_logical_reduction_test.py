@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A guarded store of one truth value into one element per row is a logical reduction (ICON's ``levmask(jb, jk) =
 .TRUE.`` under the CFL clipping guard): the column loop is parallel, and the element ends ``True`` exactly when some
 guard held."""

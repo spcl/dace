@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Move a library call, or a host ``Sync``, out of its state into a state of its own before or after another block of
 the same or an enclosing region, or into an existing state there.
 

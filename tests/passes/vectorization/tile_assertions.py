@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``assert_tiled`` -- the guard that lets a value-only vectorization test fail on a refusal."""
 
 from __future__ import annotations

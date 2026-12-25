@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """finalize_transient_storage turns an all-ones transient ((1, 1), (1, 1, 1)) into a scalar, as it does a (1,) one.
 
 ShrinkMapLocalTransients shrinks a per-iteration temporary to the box it names, so a 2-D scratch buffer indexed at

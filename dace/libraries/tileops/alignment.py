@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The alignment proof behind the widened half-precision loads and stores of the CUDA backend.
 
 Two fp16 elements make one 32-bit word, the minimum vector and the minimum aligned load, so an access the proof cannot

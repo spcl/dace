@@ -1,4 +1,5 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 This sample shows how to extend the frontend and backend of DaCe by adding
 NVIDIA Tensor Core storage type and code generation support.

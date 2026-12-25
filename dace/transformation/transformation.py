@@ -280,10 +280,10 @@ class PatternTransformation(TransformationBase):
     def record(self, applied: "PatternTransformation") -> None:
         super().record(applied)
         if "_subgraph_user" not in self.__dict__:  # ``apply`` may take matched nodes out: their numbers are of before
-            self._subgraph_user = applied._matched_ids()
+            self._subgraph_user = applied.matched_ids()
         self._sdfg = self._pipeline_results = None
 
-    def _matched_ids(self) -> dict["PatternNode", int]:
+    def matched_ids(self) -> dict["PatternNode", int]:
         """The match by node number, also where :meth:`setup_match` was given the nodes (``override``)."""
         if all(isinstance(matched, int) for matched in self._subgraph_user.values()):
             return dict(self._subgraph_user)
@@ -897,6 +897,8 @@ class ExpandTransformation(PatternTransformation):
 
     def apply(self, state, sdfg, *args, **kwargs):
         node = state.node(self.subgraph[type(self)._match_node])
+        if isinstance(node, nd.LibraryNode) and node.expansions_overwrite_outputs:
+            fold_outputs_through_scratch(state, sdfg, node)
         # Read while the node is still in place: the expansion is inferred as the nested SDFG it becomes.
         enclosing = infer_types.enclosing_schedules(state, node)
         # Expansions build their graphs from strings and descriptors over the node's symbols: parse and declare those
@@ -993,6 +995,37 @@ class ExpandTransformation(PatternTransformation):
             ret, json_obj, context=context, ignore_properties={"transformation", "type", "classpath"}
         )
         return ret
+
+
+def fold_outputs_through_scratch(state: SDFGState, sdfg: SDFG, node: nd.LibraryNode) -> None:
+    """Lets ``node`` write a scratch container for each output that has a write-conflict resolution, and folds it into
+    the output with a map. A node that reads its output, scaling it by ``beta``, is left as it is."""
+    if "_beta" in node.in_connectors or not symbolic.equal_valued(0, getattr(node, "beta", 0)):
+        return
+    for edge in [e for e in state.out_edges(node) if e.data.wcr is not None]:
+        desc = sdfg.arrays[edge.data.data]
+        shape = edge.data.subset.size()
+        name, scratch = sdfg.add_transient(
+            f"{edge.data.data}_unfolded", shape, desc.dtype, storage=desc.storage, find_new_name=True
+        )
+        held = state.add_access(name)
+        state.add_edge(node, edge.src_conn, held, None, Memlet.from_array(name, scratch))
+        params = [f"__fold{i}" for i in range(len(shape))]
+        on_host_to_device = desc.storage == StorageType.GPU_Global and not is_devicelevel_gpu(sdfg, state, node)
+        entry, exit_node = state.add_map(
+            f"{node.label}_fold",
+            {p: f"0:{symbolic.symstr(size)}" for p, size in zip(params, shape)},
+            schedule=ScheduleType.GPU_Device if on_host_to_device else ScheduleType.Default,
+        )
+        tasklet = state.add_tasklet(f"{node.label}_fold", {"inp"}, {"out"}, "out = inp")
+        state.add_memlet_path(held, entry, tasklet, dst_conn="inp", memlet=Memlet(f"{name}[{', '.join(params)}]"))
+        position = ", ".join(
+            f"{symbolic.symstr(begin)} + {p} * {symbolic.symstr(step)}"
+            for p, (begin, _, step) in zip(params, edge.data.subset.ndrange())
+        )
+        written = Memlet(f"{edge.data.data}[{position}]", wcr=edge.data.wcr, wcr_nonatomic=edge.data.wcr_nonatomic)
+        state.add_memlet_path(tasklet, exit_node, edge.dst, src_conn="out", dst_conn=edge.dst_conn, memlet=written)
+        state.remove_edge(edge)
 
 
 def load_kernel_operands(nsdfg: SDFG, connectors: frozenset[str]) -> None:

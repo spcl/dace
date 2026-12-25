@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A scan over ``range(M, N)`` with ``M > N`` runs nothing, like the loop it replaces.
 
 The scan form sizes its buffers by the trip count ``N - M`` and reads its seed ``y[M - 1]``; for ``M > N`` the

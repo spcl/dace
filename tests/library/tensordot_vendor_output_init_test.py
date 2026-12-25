@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """hipTensor reads C in ``D = alpha * A * B + beta * C`` even when beta is 0.
 
 A NaN left in the output buffer therefore comes out in every element (``0 * NaN``). A second

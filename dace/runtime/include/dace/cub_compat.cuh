@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Portability macros for the CUB/hipCUB binary-operator functors (CCCL 13 dropped ``gpucub::Sum``/``Min``/
 // ``Max``). Use these macros instead of naming a functor in libnode tasklet code.

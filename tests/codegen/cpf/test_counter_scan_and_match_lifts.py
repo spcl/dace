@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The counter scan and the first/last-match lifts as CPF renders them: the class line of each lifted loop says
 ``parallel`` with its reason (a scan, a min or max reduction), no loop of the kernel stays ``sequential`` or ``unknown``,
 and the C and CUDA units compute what NumPy computes."""

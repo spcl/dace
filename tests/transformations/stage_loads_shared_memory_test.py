@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """StageLoadsThroughSharedMemory stages the global arrays a kernel's threads reuse through shared memory.
 
 The structural checks need no GPU; the numeric ones run on the device, at sizes that leave the last tile partial.

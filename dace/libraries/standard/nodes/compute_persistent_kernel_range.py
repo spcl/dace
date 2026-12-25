@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ComputePersistentKernelRange``: the host computes how many thread blocks of a cooperative kernel fit the device,
 before launching it."""
 

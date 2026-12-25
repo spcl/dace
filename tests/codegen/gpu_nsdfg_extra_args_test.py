@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Nested SDFGs in a GPU kernel must only receive the kernel's extra arguments they use.
 
 Transients of nested SDFGs inside a GPU kernel that are allocated outside of their nested SDFG

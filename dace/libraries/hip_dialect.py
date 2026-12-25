@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """HIP as a dialect of the CUDA libraries.
 
 The GPU library expansions are written against the CUDA libraries, which their HIP counterparts mirror name for name,

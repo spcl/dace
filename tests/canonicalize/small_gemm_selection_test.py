@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A small constant-shape GEMM that a map or loop runs once per iteration is that iteration's work.
 
 On the CPU it lowers to the row-wise loop nest, single-threaded; on the GPU it lowers to the in-thread

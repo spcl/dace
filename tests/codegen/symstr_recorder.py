@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Records ``dace.symbolic.symstr`` calls into the corpus ``symstr_corpus_test.py`` replays.
 
 Load it as a pytest plugin with the target file in ``DACE_RECORD_SYMSTR``::

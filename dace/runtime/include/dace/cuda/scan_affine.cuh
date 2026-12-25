@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // CUDA recurrence ``out[k] = c[k]*out[k-s] + d[k]`` from ``out[r-s] = seed[r]``, as a prefix scan over affine maps.
 // The seed folds into each residue class's first element, so no coefficient product spans the whole prefix and

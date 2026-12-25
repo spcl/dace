@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Device-neutral legality predicates of scatter-reduction privatization.
 
 The CPU lowerings (the ``thread_private`` and ``range_private`` ScatterReduce) and the GPU per-block privatization

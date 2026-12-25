@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A complex reduction inside a GPU kernel compiles: the warp shuffle splits a complex value into its parts.
 
 The vendor lane-xor shuffles take arithmetic types only, so ``dace::warpReduce<Sum, complex128>`` did not compile

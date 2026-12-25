@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A scatter whose row reads a scalar set before the map and gathers from a read-only array range-privatizes."""
 
 from unittest import mock

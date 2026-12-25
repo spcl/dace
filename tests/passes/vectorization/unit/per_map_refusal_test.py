@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A refusal raised after the tile passes began mutating propagates, naming the map; nothing is restored.
 
 The vectorizer used to snapshot the SDFG and restore it on any refusal. The gate is patched here so the refused

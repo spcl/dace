@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A vendor tensor contraction the library cannot do in the operands' type is refused.
 
 The ``pure`` expansion over GPU-resident operands is still a device map, and the owner picks it.

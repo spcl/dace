@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``StateFusion`` / ``StateFusionExtended`` must never raise out of ``can_be_applied`` or
 ``apply``; a shape they cannot reason about has to be REFUSED (``can_be_applied is False``).
 

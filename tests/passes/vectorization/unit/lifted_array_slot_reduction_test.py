@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A reduction into ONE element of a larger array must tile, not be refused.
 
 The tile-vectorizer's "no loose WCR in the region to be tiled" precondition used to accept a

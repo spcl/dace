@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Widened fp16 loads whose base is NOT on a vector boundary (the +-1 stencil neighbour).
 
 ``c13a93c97`` widened a CUDA fp16 tile copy to ``half2`` only where the memlet offset is provably

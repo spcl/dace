@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Scalar fission of thread-local scalars written inside conditional branches.
 
 A scalar reused as a per-iteration temporary across several loop bodies appears

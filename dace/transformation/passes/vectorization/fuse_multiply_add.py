@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fuse a multiply feeding an add into a single fused multiply-add.
 
 ``t = a * b ; d = t + c`` (single-use transient ``t``) becomes ``d = fma(a, b, c)``, so

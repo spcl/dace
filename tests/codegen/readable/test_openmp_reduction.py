@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Readable-codegen correctness for OpenMP scalar reductions (ExpandReduceOpenMP).
 
 ``ExpandReduceOpenMP`` lowers onto the ``dace::reduce`` runtime facility, so the ``reduction``

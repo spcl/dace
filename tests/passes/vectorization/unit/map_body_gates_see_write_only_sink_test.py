@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A map body's safety gates must inspect a body that ends in a write-only scratch scalar.
 
 CloudSC's ``zanew_0`` is an ordinary shape: a one-element ``Register`` transient with ``Scope``

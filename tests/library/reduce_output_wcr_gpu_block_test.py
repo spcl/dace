@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A per-thread GPU_Device map's Reduce output WCR must fold the old destination value.
 
 Minimal SDFG: a GPU_Device map over two rows holding ``Reduce("min")`` over each row with a min WCR

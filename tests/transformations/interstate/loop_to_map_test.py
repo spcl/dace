@@ -1,4 +1,5 @@
 # Copyright 2020-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
 import copy
 import os

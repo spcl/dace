@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Turn every top-level loop nest of the root SDFG into an ``ExternalCall`` library node.
 
 Each top-level map nest, loop region and nest-holding conditional block is first wrapped in a

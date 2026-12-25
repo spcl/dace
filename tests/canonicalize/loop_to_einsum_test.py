@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for the scalar contraction lift (``LiftContractions``' scalar row).
 
 The pass lifts a contraction loop nest (matvec / transposed matvec / matmul) to a

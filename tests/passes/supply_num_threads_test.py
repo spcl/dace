@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``__dace_num_threads``: declared by the pass, defined by frame code, kept out of the ABI.
 
 The thread count has to be readable where a buffer is SIZED, but a caller cannot be asked for a

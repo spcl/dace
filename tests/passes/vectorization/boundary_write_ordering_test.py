@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Overlapping boundary writes must keep their happens-before across a scope nesting.
 
 ``u[:, 0] = 0; u[:, -1] = 0; u[-1, :] = 1`` (npbench ``cavity_flow``'s lid-driven boundary) overlaps

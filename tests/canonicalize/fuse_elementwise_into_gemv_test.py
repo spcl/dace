@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the FUSED_GEMV row of :class:`LiftContractions`: a matrix-vector product over an elementwise map's
 private matrix becomes a WCR map that fuses with the producer; GEMM and shared matrices keep their library node."""
 

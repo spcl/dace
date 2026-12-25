@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``onehot.T @ X`` over a label one-hot matrix computes the per-label sums of the rows of ``X``."""
 
 import numpy as np

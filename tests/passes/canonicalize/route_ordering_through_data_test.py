@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Ordering edges on a nested SDFG: dropped when they order no conflicting access, rerouted through the
 nest's data otherwise, and kept when neither is safe -- after which ``InlineSDFG`` can take the nest."""
 

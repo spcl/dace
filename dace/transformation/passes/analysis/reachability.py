@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Control flow block reachability as bitsets over each region's strongly connected components.
 
 The reach sets are quadratic in the number of blocks, so building them item by item is quadratic

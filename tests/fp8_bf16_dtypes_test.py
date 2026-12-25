@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Low-precision dtypes bfloat16 / float8_e4m3fn / float8_e5m2 (ml_dtypes-backed).
 
 Covers registration, numpy interop (passing ml_dtypes arrays in and out),

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The Thomas tridiagonal solve: its back substitution is a reverse affine recurrence, lifted to a scan."""
 
 from unittest import mock

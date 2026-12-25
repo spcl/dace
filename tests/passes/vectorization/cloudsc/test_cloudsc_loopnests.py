@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """T2: CLOUDSC loopnest shapes ported from the dace-fortran corpus.
 
 Faithful Python ``@dace.program`` ports of the characteristic loopnest

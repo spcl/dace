@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The fused-map contraction lift must refuse a map whose tasklet compares its operands instead of multiplying them.
 
 CP2K's ``cp2k_grid_integrate`` gates a table with the broadcast mask ``zi <= si``: a map over two
