@@ -48,6 +48,21 @@ CPU_RESIDENT_STORAGES = frozenset(
 )
 
 
+def free_connectors(names: Sequence[str], sdfgs: Iterable["dace.SDFG"]) -> list[str]:
+    """Fresh tasklet connector names that do not collide with any array, symbol, or constant in ``sdfgs``."""
+    taken: set[str] = set()
+    for sdfg in sdfgs:
+        taken.update(sdfg.arrays)
+        taken.update(sdfg.symbols)
+        taken.update(sdfg.constants_prop)
+    chosen: list[str] = []
+    for base in names:
+        name = find_new_name(base, taken)
+        taken.add(name)
+        chosen.append(name)
+    return chosen
+
+
 def exact_element_count(subset: "dace.subsets.Range") -> "dace.symbolic.SymbolicType":
     """The number of elements ``subset`` names, from its exact bounds: ``num_elements_exact()`` multiplies the
     over-approximated bounding box, which is too many for a partial tile (``tile_i:Min(N, tile_i + 5)``)."""

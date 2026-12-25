@@ -32,6 +32,7 @@ from dace.libraries.tileops import (
     TileUnop,
 )
 from dace.libraries.tileops.kinds import TILE
+from dace.libraries.tileops.validation import edge_moves_a_tile
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg import SDFG
@@ -230,6 +231,40 @@ def dtype_numeric_domain(dtype: dtypes.typeclass) -> str | None:
     if np.issubdtype(npdt, np.floating):
         return "float"
     return None
+
+
+#: The property of a tile node that says whether its operand on a connector is a tile or a scalar.
+OPERAND_KINDS = {
+    "_a": "kind_a",
+    "_b": "kind_b",
+    "_c": "kind_c",
+    "_t": "kind_t",
+    "_e": "kind_e",
+    "_mask": "kind_mask",
+}
+
+
+def has_tile_shape(desc: data.Data | None, widths: tuple[int, ...]) -> bool:
+    """Whether ``desc`` is an Array whose trailing dims equal ``widths`` and any leading dims are 1."""
+    if not isinstance(desc, data.Array):
+        return False
+    shape = tuple(desc.shape)
+    if len(shape) < len(widths):
+        return False
+    split = len(shape) - len(widths)
+    if any(not dace.symbolic.provably_equal(s, 1) for s in shape[:split]):
+        return False
+    return dace.symbolic.shapes_equal(shape[split:], widths)
+
+
+def tile_output_memlet(sdfg: SDFG, out_edge: MultiConnectorEdge[Memlet], widths: tuple[int, ...]) -> dace.Memlet:
+    """Memlet writing a ``widths`` tile to ``out_edge.dst``, preserving any leading unit dims."""
+    if edge_moves_a_tile(out_edge, widths):
+        return dace.Memlet.from_memlet(out_edge.data)
+    desc = sdfg.arrays.get(out_edge.dst.data) if isinstance(out_edge.dst, AccessNode) else None
+    leading = len(desc.shape) - len(widths) if isinstance(desc, data.Array) and len(desc.shape) > len(widths) else 0
+    parts = ["0"] * leading + [f"0:{w}" for w in widths]
+    return dace.Memlet(f"{out_edge.dst.data}[{', '.join(parts)}]")
 
 
 def is_same_domain_constant(rhs: str, target_dtype: dtypes.typeclass) -> bool:
@@ -1010,9 +1045,12 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         const_dst = out_edge.dst
         if out_edge.data is not None and isinstance(const_dst, dace.nodes.AccessNode):
             const_desc = inner_state.sdfg.arrays.get(const_dst.data)
-            # Only when the output is still single-element: a reduction seed whose accumulator is already a
-            # ``(W,)`` tile falls through to the Symbol broadcast fill.
-            out_is_tile = isinstance(const_desc, dace.data.Array) and tuple(const_desc.shape) == tuple(self.body_widths)
+            # Only when the output is still single-element: a reduction seed or a multi-dim transient with leading
+            # unit dims whose trailing shape is ``widths`` (e.g. ``(1, 1, 1, 1, W)``) falls through to the Symbol
+            # broadcast fill.
+            out_is_tile = edge_moves_a_tile(out_edge, self.body_widths) or has_tile_shape(
+                const_desc, tuple(self.body_widths)
+            )
             # An ordering edge's dst is not a consumer; counting it only ever loses the shortcut.
             consumers = [e.dst for e in data_out_edges(inner_state, const_dst)]
             if (
@@ -1036,11 +1074,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             if out_edge.data is not None and isinstance(out_dst, dace.nodes.AccessNode)
             else None
         )
-        is_tile_out = (
-            out_desc is not None
-            and isinstance(out_desc, dace.data.Array)
-            and tuple(out_desc.shape) == tuple(self.body_widths)
-        )
+        is_tile_out = edge_moves_a_tile(out_edge, self.body_widths) or has_tile_shape(out_desc, tuple(self.body_widths))
         if not is_tile_out:
             return False  # scalar const store -- keep the single-statement python tasklet
         tl = TileGather(
@@ -1050,8 +1084,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             src_expr=str(expr),
         )
         inner_state.add_node(tl)
-        subset = ", ".join(f"0:{w}" for w in self.body_widths)
-        inner_state.add_edge(tl, "_dst", out_edge.dst, out_edge.dst_conn, dace.Memlet(f"{out_edge.dst.data}[{subset}]"))
+        dst_memlet = tile_output_memlet(inner_state.sdfg, out_edge, tuple(self.body_widths))
+        inner_state.add_edge(tl, "_dst", out_edge.dst, out_edge.dst_conn, dst_memlet)
         inner_state.remove_edge(out_edge)
         reanchor_order_edges(inner_state, tasklet, tl)
         inner_state.remove_node(tasklet)
@@ -1655,8 +1689,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         if wire_e is not None:
             inner_state.add_edge(wire_e[0], wire_e[1], ite, "_e", wire_e[2])
         if self._ensure_output_widened(inner_state, out_edge, ite):
-            subset_str = ", ".join(f"0:{w}" for w in self.body_widths)
-            _out_memlet = dace.Memlet(f"{out_edge.dst.data}[{subset_str}]")
+            _out_memlet = tile_output_memlet(inner_state.sdfg, out_edge, tuple(self.body_widths))
         else:
             _out_memlet = dace.Memlet.from_memlet(out_edge.data)
         inner_state.add_edge(ite, "_o", out_edge.dst, out_edge.dst_conn, _out_memlet)
@@ -1857,8 +1890,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         out_edge = out_edges[0]
         self._wire_mask(inner_state, lib_node, mask_an)
         if self._ensure_output_widened(inner_state, out_edge, lib_node):
-            subset_str = ", ".join(f"0:{w}" for w in self.body_widths)
-            out_memlet = dace.Memlet(f"{out_edge.dst.data}[{subset_str}]")
+            out_memlet = tile_output_memlet(inner_state.sdfg, out_edge, tuple(self.body_widths))
         else:
             out_memlet = dace.Memlet.from_memlet(out_edge.data)
         inner_state.add_edge(lib_node, out_conn, out_edge.dst, out_edge.dst_conn, out_memlet)
@@ -2047,7 +2079,11 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         inner_state.add_edge(an, None, lib_node, dst_conn, dace.Memlet(f"{tile_name}[{subset}]"))
 
     def _ensure_output_widened(
-        self, inner_state: SDFGState, out_edge: MultiConnectorEdge[Memlet], lib_node: LibraryNode | None = None
+        self,
+        inner_state: SDFGState,
+        out_edge: MultiConnectorEdge[Memlet],
+        lib_node: LibraryNode | None = None,
+        propagate: bool = True,
     ) -> bool:
         # Widen the destination transient + memlets to ``(W_0, ..., W_{K-1})``.
 
@@ -2070,7 +2106,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
                 src_desc = sdfg.arrays.get(e.src.data)
                 if src_desc is None or isinstance(src_desc, data.Scalar):
                     continue
-                if isinstance(src_desc, data.Array) and tuple(src_desc.shape) == widths:
+                if has_tile_shape(src_desc, widths) or edge_moves_a_tile(e, widths):
                     any_tile_in = True
                     break
             if not any_tile_in:
@@ -2081,7 +2117,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         elif isinstance(desc, data.Array):
             shape = tuple(desc.shape)
             if shape:
-                if tuple(shape) == widths:
+                if has_tile_shape(desc, widths):
                     return True
                 try:
                     is_widenable = all(bool(dace.symbolic.simplify(s - 1) == 0) for s in shape)
@@ -2104,7 +2140,37 @@ class ConvertTaskletsToTileOps(ppl.Pass):
                 # bridge ``a[0:W] -> b[0:W]`` is well-formed.
                 if edge.data.other_subset is not None:
                     edge.data.other_subset = subsets.Range(list(target_range.ranges))
+        if propagate:
+            self.propagate_widened_tile(sdfg, out_edge.dst.data)
         return True
+
+    def propagate_widened_tile(self, sdfg: SDFG, root_name: str) -> None:
+        """Upgrade already-converted TileOps whose Scalar operand was later widened to a tile."""
+        worklist = [root_name]
+        visited: set[str] = set()
+        while worklist:
+            name = worklist.pop(0)
+            if name in visited:
+                continue
+            visited.add(name)
+            for state in sdfg.states():
+                for node in list(state.nodes()):
+                    if not isinstance(node, (TileBinop, TileUnop, TileFMA, TileITE)):
+                        continue
+                    upgraded = False
+                    for edge in state.in_edges(node):
+                        kind = OPERAND_KINDS.get(edge.dst_conn)
+                        if edge.data.data == name and kind and getattr(node, kind, None) == "Scalar":
+                            setattr(node, kind, "Tile")
+                            upgraded = True
+                    if not upgraded:
+                        continue
+                    worklist += [
+                        out_edge.dst.data
+                        for out_edge in data_out_edges(state, node)
+                        if isinstance(out_edge.dst, AccessNode)
+                        and self._ensure_output_widened(state, out_edge, node, propagate=False)
+                    ]
 
     def _convert_unop_with_symbol(
         self, inner_state: SDFGState, tasklet: Tasklet, detected: tuple[str, str, str], iter_vars: tuple[str, ...]

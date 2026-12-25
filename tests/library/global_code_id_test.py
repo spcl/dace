@@ -77,6 +77,30 @@ def test_two_checks_in_one_state_get_distinct_wrappers():
     assert len(names) == 2 and len(set(names)) == 2, names
 
 
+def test_checks_in_nested_sdfgs_of_one_name_get_distinct_wrappers():
+    """Two nested SDFGs called ``loop_body``, a check at the same ids in both: two wrappers.
+
+    ``snapkv`` on the GPU failed to build that way, with two scans in two loop bodies.
+    """
+    sdfg = dace.SDFG("nested_checks")
+    sdfg.add_array("ip", [N], dace.int64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state("main", is_start_block=True)
+    for i in range(2):
+        sdfg.add_array(f"flag{i}", [1], dace.int64)
+        body = dace.SDFG("loop_body")
+        body.add_array("ip", [N], dace.int64, storage=dace.StorageType.GPU_Global)
+        body.add_array("flag", [1], dace.int64)
+        body.add_transient("owner", [N], dace.int64, storage=dace.StorageType.CPU_Heap)
+        add_check(body.add_state("check", is_start_block=True), "ip", "flag", "owner")
+        nested = state.add_nested_sdfg(body, {"ip"}, {"flag"}, {"N": N})
+        state.add_edge(state.add_read("ip"), None, nested, "ip", dace.Memlet("ip[0:N]"))
+        state.add_edge(nested, "flag", state.add_write(f"flag{i}"), None, dace.Memlet(f"flag{i}[0]"))
+    sdfg.validate()
+    sdfg.expand_library_nodes()
+    names = [name for sd in sdfg.all_sdfgs_recursive() if "cuda" in sd.global_code for name in wrapper_definitions(sd)]
+    assert len(names) == 2 and len(set(names)) == 2, names
+
+
 def test_top_level_state_keeps_the_plain_name():
     """A node in a top-level state is still named ``<sdfg>_<state>_<node>``."""
     sdfg = dace.SDFG("top_level_check")
@@ -103,5 +127,6 @@ def test_nested_region_id_spells_the_region_path():
 if __name__ == "__main__":
     test_checks_in_sibling_regions_get_distinct_wrappers()
     test_two_checks_in_one_state_get_distinct_wrappers()
+    test_checks_in_nested_sdfgs_of_one_name_get_distinct_wrappers()
     test_top_level_state_keeps_the_plain_name()
     test_nested_region_id_spells_the_region_path()

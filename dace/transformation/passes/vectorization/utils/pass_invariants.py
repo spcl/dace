@@ -20,6 +20,7 @@ from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.tileops import TileBinop, TileMaskGen
 from dace.libraries.tileops.alignment import TILE_MAIN_MARKER
+from dace.libraries.tileops.validation import edge_moves_a_tile
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState
@@ -555,7 +556,9 @@ def no_widened_scalar_tasklets(
                     if edge.data is None or edge.data.data is None:
                         continue
                     desc = inner_sdfg.arrays.get(edge.data.data)
-                    if not isinstance(desc, data.Array) or tuple(desc.shape) != map_widths:
+                    if not edge_moves_a_tile(edge, map_widths) and (
+                        not isinstance(desc, data.Array) or tuple(desc.shape) != map_widths
+                    ):
                         continue
                     return map_entry.map.label, (
                         f"{inner_sdfg.name}.{state.label}: tasklet ``{node.label}`` still holds "

@@ -1237,8 +1237,11 @@ def resolve_symbol_to_constant(symb, start_sdfg):
         return None
 
 
+RESERVED_LITERAL_NAMES = frozenset({"inf", "nan", "True", "False", "None"})
+
+
 def symbols_in_ast(tree: ast.AST):
-    """Walks an AST and finds all names, excluding function names."""
+    """Walks an AST and finds all names, excluding function names and reserved literals."""
     symbols = []
     skip = set()
     for node in ast.walk(tree):
@@ -1247,7 +1250,7 @@ def symbols_in_ast(tree: ast.AST):
         if isinstance(node, ast.Call):
             # Skip the whole callee: attribute calls also contain module names that are not free symbols.
             skip.update(ast.walk(node.func))
-        if isinstance(node, ast.Name):
+        if isinstance(node, ast.Name) and node.id not in RESERVED_LITERAL_NAMES:
             symbols.append(node.id)
     return dtypes.deduplicate(symbols)
 

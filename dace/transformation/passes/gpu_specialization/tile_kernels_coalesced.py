@@ -31,7 +31,7 @@ Re-blocking any of these after the block selection conflicts with what was sized
 
 from typing import Any
 
-from dace import SDFG, SDFGState, dtypes, properties, subsets, symbolic
+from dace import SDFG, Config, SDFGState, dtypes, properties, subsets, symbolic
 from dace.sdfg import nodes
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
@@ -110,9 +110,12 @@ class TileKernelsCoalesced(ppl.Pass):
         rest = [p for p in kernel.map.params if p not in (coalesced, outer)]
         preset = kernel.map.gpu_block_size
         threads = dict(zip(kernel.map.params[::-1], (int(b) for b in preset))) if preset else {}
+        lastdim_limit = int(Config.get("compiler", "cuda", "block_size_lastdim_limit"))
         if coalesced in threads and outer in threads:
-            # A selected block is in CUDA order, the reversed map parameters: read each parameter's own threads
-            bx, by, bz = threads[coalesced], threads[outer], threads.get(rest[-1], 1) if rest else 1
+            # A selected block is in CUDA order, the reversed map parameters: read each parameter's own threads.
+            # Permuting axes can move a former x/y axis into z, which must stay within the hardware z-dimension limit.
+            bx, by = threads[coalesced], threads[outer]
+            bz = min(threads.get(rest[-1], 1), lastdim_limit) if rest else 1
         else:
             lanes = coalesced_lane_floor()
             bx, by, bz = lanes, max(1, self.block_threads // lanes), 1

@@ -2,6 +2,7 @@
 import ast
 import ctypes.util
 import os
+import re
 import shutil
 import subprocess
 import warnings
@@ -18,6 +19,7 @@ from dace.codegen import compiler_family, cppunparse
 from dace.codegen.tools import gpu_runtime
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG
+from dace.sdfg.sdfg import root_sdfg
 
 
 def find_incoming_edges(node, dfg):
@@ -189,6 +191,10 @@ def global_code_id(sdfg: SDFG, state: "sd.SDFGState", node) -> str:
     ``<sdfg>_<state>_<node>`` repeats for two nodes in the same spot of two loop bodies. The id
     therefore spells the region path down from the SDFG (``3r19``: block 19 of region 3); a
     top-level state keeps its old ``<sdfg>_<state>_<node>`` name.
+
+    Two nested SDFGs may share a name (two loop bodies are both called ``loop_body``), and an
+    expansion moves the ids of the nodes after it. The spelled id is therefore compared with the
+    global code the program holds so far, and a counter is added if it is taken.
     """
     path = []
     block = state
@@ -198,7 +204,15 @@ def global_code_id(sdfg: SDFG, state: "sd.SDFGState", node) -> str:
         if isinstance(parent, SDFG):
             break
         block = parent
-    return f"{sdfg.name}_{'r'.join(reversed(path))}_{state.node_id(node)}"
+    spelled = f"{sdfg.name}_{'r'.join(reversed(path))}_{state.node_id(node)}"
+    program = root_sdfg(sdfg).all_sdfgs_recursive()
+    written = "\n".join(code.as_string for part in program for code in part.global_code.values())
+    name = spelled
+    copies = 0
+    while re.search(rf"{name}(?!\d|_v\d)", written):
+        copies += 1
+        name = f"{spelled}_v{copies}"
+    return name
 
 
 #: GCC releases whose auto-vectorizer mislowers a select whose operands are loaded inline. It builds

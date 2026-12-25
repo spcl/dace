@@ -8,7 +8,12 @@ import dace
 from dace import library, nodes, subsets, symbolic
 from dace.codegen.common import get_gpu_backend, sym2cpp
 from dace.libraries.standard import environments
-from dace.libraries.standard.helper import CURRENT_STREAM_NAME, collapse_shape_and_strides, free_parameters
+from dace.libraries.standard.helper import (
+    CURRENT_STREAM_NAME,
+    collapse_shape_and_strides,
+    free_connectors,
+    free_parameters,
+)
 from dace.libraries.standard.nodes.copy.common import (
     INPUT_CONNECTOR_NAME,
     OUTPUT_CONNECTOR_NAME,
@@ -114,7 +119,7 @@ class ExpandMemcpyCUDANDStrided(ExpandTransformation):
 
         in_memlet = dace.memlet.Memlet(data=ctx.inp_name, subset=_row_subset(ctx.in_shape_collapsed))
         out_memlet = dace.memlet.Memlet(data=ctx.out_name, subset=_row_subset(ctx.out_shape_collapsed))
-        inner_in, inner_out = "_in", "_out"
+        inner_in, inner_out = free_connectors(["_in", "_out"], (ctx.sdfg, parent_state.sdfg))
         if pitched:
             box = [in_shape_collapsed, in_strides_collapsed, out_strides_collapsed]
             box = [values[ndims - pitched :] for values in box]
