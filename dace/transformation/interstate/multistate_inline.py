@@ -17,7 +17,6 @@ from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.replace import replace_datadesc_names, replace_dict, replace_properties_dict
-from dace.sdfg.sdfg import is_scope_bound_name
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, LoopRegion, ReturnBlock, cfg_tree_list
 from dace.sdfg.symbol_repo import move_scopes, scope_bound_names
 from dace.sdfg.tasklet_utils import tasklet_replace_code, token_replace_dict
@@ -512,22 +511,24 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         # Declared in the parent below, which a scope binding the name there forbids, and so does a tasklet connector
         declared = (edge_assigned - loop_variables) | non_identity_mapping.keys()
         parent_connectors: set[str] = set()
-        if declared:
+        parent_scoped: set[str] = set()
+        inner_scoped: set[str] = set()
+        if declared or inner_assignments:
             parent_connectors = tasklet_connector_names(sdfg) if names is None else set(names.connectors)
-        allnames |= {
-            name
-            for name in declared
-            if name in parent_connectors or (is_scope_bound_name(sdfg, name) if names is None else name in names.scoped)
-        }
+            parent_scoped = scope_bound_names(sdfg) if names is None else set(names.scoped)
+            inner_scoped = scope_bound_names(nsdfg)
+        allnames |= {name for name in declared if name in parent_connectors or name in parent_scoped}
         assignments_to_replace = inner_assignments & (outer_assignments | allnames)
         # Inner symbols that received their value from an IDENTITY symbol-mapping entry
         # (outer ``K`` -> inner ``K``, lowered above via ``safe_replace`` as a no-op rename).
         # Renaming such a symbol on collision (below) severs that implicit outer->inner link.
         identity_names = {str(k) for k in identity_mapping}
         sym_replacements: dict[str, str] = {}
+        forbidden_names = allnames | parent_connectors | parent_scoped | inner_scoped
         for assign in assignments_to_replace:
-            newname = utils.find_new_name(assign, allnames | parent_connectors)
+            newname = utils.find_new_name(assign, forbidden_names)
             allnames.add(newname)
+            forbidden_names.add(newname)
             # A loop variable stays bound by its loop; declaring its new name too would be invalid
             if assign not in loop_variables:
                 outer_symbols[newname] = nsdfg.symbols.get(assign, None)

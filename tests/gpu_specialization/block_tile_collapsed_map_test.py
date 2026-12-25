@@ -10,6 +10,7 @@ from dace import PremiseKind as P
 from dace import dtypes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.gpu_specialization.block_tile_kernels import flatten_collapsed_map
 
 NB, H, T = (dace.symbol(s) for s in ("NB", "H", "T"))
 
@@ -51,6 +52,33 @@ def test_the_lanes_stride_the_flattened_rows_and_heads():
     assert len(strided) == 1 and len(strided[0].map.params) == 1
     end = strided[0].map.range[0][1]
     assert {"H", "start"} <= {str(s) for s in end.free_symbols}, "the flat range spans rows times heads"
+
+
+def test_flatten_collapsed_map_with_no_inputs_keeps_scope_connected():
+    """Reproducer (ragged_hstu_attention): a 2-D constant-fill map has no incoming edges; flattening it must still
+    connect the new outer map entry to the inner map entry before reconnecting outputs."""
+    sdfg = dace.SDFG("constant_fill_2d")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol("K", dace.int64)
+    sdfg.add_array("out", ["M", "K"], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    entry = state.add_mapped_tasklet(
+        "zero",
+        {"i": "0:M", "j": "0:K"},
+        {},
+        "o = 0.0",
+        {"o": dace.Memlet("out[i, j]")},
+        external_edges=True,
+    )[1]
+
+    flat_entry = flatten_collapsed_map(state, entry)
+    assert state.entry_node(state.exit_node(flat_entry)) is flat_entry
+    assert state.entry_node(entry) is flat_entry
+    sdfg.validate()
+
+    out = np.ones((3, 4), dtype=np.float64)
+    sdfg(out=out, M=3, K=4)
+    assert np.all(out == 0.0)
 
 
 @pytest.mark.gpu

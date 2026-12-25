@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Ctypes interoperability for data descriptors.
 
@@ -98,7 +99,7 @@ def make_ctypes_argument(
     :return: The argument converted to the appropriate ctypes type.
     """
     # Import here to avoid circular imports
-    from dace.data.core import Array, ContainerArray, Structure
+    from dace.data.core import Array, ContainerArray, Scalar, Structure
 
     if allow_views is None:
         no_view_arguments = not config.Config.get_bool("compiler", "allow_view_arguments")
@@ -127,7 +128,10 @@ def make_ctypes_argument(
     elif is_array and not is_dtArray:
         # GPU scalars and return values are pointers, so this is fine
         if argtype.storage != dtypes.StorageType.GPU_Global and not a.startswith("__return"):
-            raise TypeError(f'Passing an array to a scalar (type {argtype.dtype.ctype}) in argument "{a}"')
+            if isinstance(argtype, Scalar) and getattr(arg, "ndim", None) == 0 and hasattr(arg, "item"):
+                result = argtype.dtype.type(arg.item())
+            else:
+                raise TypeError(f'Passing an array to a scalar (type {argtype.dtype.ctype}) in argument "{a}"')
     elif (
         is_dtArray
         and is_ndarray
