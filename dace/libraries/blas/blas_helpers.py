@@ -615,7 +615,7 @@ def scalar_arguments(dtype: dtypes.typeclass, **values: Any) -> tuple[str, dict[
 
 
 def reject_overlapping_output(
-    node: nodes.LibraryNode, state: "dace.SDFGState", output: str, accumulator: str | None = None
+    node: nodes.LibraryNode, state: "dace.SDFGState", output: str, *accumulators: str
 ) -> None:
     """Raise if ``output`` provably overlaps an input: expansions write it before reading that input, and BLAS forbids
     the overlap. An overlap the subsets cannot prove stays allowed.
@@ -623,12 +623,12 @@ def reject_overlapping_output(
     :param node: The node.
     :param state: The state of the node.
     :param output: The output connector.
-    :param accumulator: The input the node updates in place, legal on exactly the output's subset.
+    :param accumulators: The inputs the node updates in place, legal on exactly the output's subset.
     """
     write = sdutil.out_edge_with_name(node, state, output).data
     for edge in state.in_edges(node):
         read = edge.data
-        if read.data != write.data or (edge.dst_conn == accumulator and read.subset == write.subset):
+        if read.data != write.data or (edge.dst_conn in accumulators and read.subset == write.subset):
             continue
         if subsets.intersects(read.subset, write.subset, state.sdfg.facts()) is symbolic.Truth.TRUE:
             raise ValueError(f"{node.label}: {output} overlaps {edge.dst_conn} on {read.data}")

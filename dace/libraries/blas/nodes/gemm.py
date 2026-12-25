@@ -1699,7 +1699,7 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
         out_edges = blas_helpers.data_out_edges(self, state)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from matrix-matrix product")
-        reject_overlapping_output(self, state, "_c", accumulator="_c")
+        reject_overlapping_output(self, state, "_c", "_c")
         out_memlet = out_edges[0].data
         # Function is symmetric, edge order does not matter
         if len(size0) != 2 or len(size1) != 2:

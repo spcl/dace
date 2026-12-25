@@ -163,6 +163,17 @@ class Einsum(nodes.LibraryNode):
             return parsed.inputs[inputs.index(connector)]
         return parsed.output
 
+    def validate(self, sdfg: SDFG, state: SDFGState) -> None:
+        """An output that shares elements with an input is refused: every lowering writes it while it still reads.
+        An elementwise term on exactly the output's subset reads each element before it is written."""
+        inputs = [c for c in self.in_connectors if c not in ("_alpha", "_beta")]
+        parsed = einsum.EinsumParser(self.einsum_str) if self.einsum_str else None
+        if parsed is None or len(inputs) != len(parsed.inputs):
+            return
+        elementwise = [c for c in inputs if self.term_of(c) == parsed.output]
+        for output in self.out_connectors:
+            blas_helpers.reject_overlapping_output(self, state, output, *elementwise)
+
     def operand_window(self, connector: str, subset) -> tuple[list, list[int]]:
         """The extents of the dimensions of ``subset`` the operand on ``connector`` reads, and those dimensions: the
         ones of extent other than 1 and as many unit ones as its term has letters more."""
