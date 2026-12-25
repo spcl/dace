@@ -1943,9 +1943,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
         # ``_out``'s declared strides are those of the memory it is written into, the output's own: the planner folds
         # axes that are adjacent in the INPUT, and the output (a window of a larger array) need not be laid out so.
         # Where no strides express the folded shape there, the reduction writes a contiguous scratch.
-        physical_out_strides = folded_output_strides(
-            schedule.out_shape, outedge.data.subset, raw_output_data.strides
-        )
+        physical_out_strides = folded_output_strides(schedule.out_shape, outedge.data.subset, raw_output_data.strides)
         scattered = physical_out_strides is None
         if scattered and not output_on_device:
             raise NotImplementedError(
