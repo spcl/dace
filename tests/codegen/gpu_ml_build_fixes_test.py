@@ -19,6 +19,8 @@ from dace.symbolic import symbols_in_ast
 from dace.transformation.dataflow.add_threadblock_map import spill_block_threads, validate_block_size_limits
 from dace.transformation.dataflow.map_fission import MapFission
 from dace.transformation.interstate.loop_to_map import LoopToMap
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import offload_to_gpu
 from dace.transformation.passes.gpu_specialization.tile_kernels_coalesced import TileKernelsCoalesced
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import ConvertTaskletsToTileOps
@@ -210,6 +212,36 @@ def test_a_kernel_splits_around_a_buffer_that_is_read_after_it(read_after: bool)
         if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Device
     ]
     assert ["k", "i"] in kernels, kernels
+
+
+COLS = dace.symbol("COLS", dtype=dace.int64, positive=True)
+ROWS = dace.symbol("ROWS", dtype=dace.int64, positive=True)
+
+
+@dace.program
+def largest_from_here_on(x: dace.float64[ROWS, COLS], out: dace.float64[ROWS, COLS]):
+    back = np.arange(COLS - 1, -1, -1)
+    turned = x[:, back]
+    scanned = np.maximum.accumulate(turned, axis=-1)
+    out[:] = scanned[:, back]
+
+
+def test_a_scan_beside_the_fill_of_its_input_stays_one_kernel():
+    """Reproducer (max_filter): the kernel that turns the rows and scans them splits around ``turned``. A later kernel
+    reads ``scanned``, and for that the first element of the scan became a kernel of its own, in front of the rest."""
+    sdfg = largest_from_here_on.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    sdfg.validate()
+    writers = [
+        node
+        for state in sdfg.states()
+        for node in state.nodes()
+        if isinstance(node, dace.nodes.MapExit)
+        and node.map.schedule == dtypes.ScheduleType.GPU_Device
+        and any(edge.data.data == "scanned" for edge in state.out_edges(node))
+    ]
+    assert len(writers) == 1, writers
 
 
 def test_symbols_in_ast_and_loop_to_map_ignore_inf_nan():
