@@ -100,6 +100,26 @@ def test_a_sequential_map_is_no_parallel_region():
     assert numbers(sdfg) == (N, 0, 0)
 
 
+@pytest.mark.parametrize("clause", [{"omp_parallel_if": "0 > 1024"}, {"omp_num_threads": 1}])
+@pytest.mark.parametrize("schedule", [dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent])
+def test_a_team_of_one_thread_is_no_parallel_region(clause: dict, schedule: dtypes.ScheduleType) -> None:
+    """A strip-mined tile loop ran under ``if(false)`` and counted as shared out."""
+    sdfg = program("alone")
+    state = mapped(sdfg, {"i": "0:N"}, "i, 0", schedule=schedule)
+    (entry,) = [node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry)]
+    for name, value in clause.items():
+        setattr(entry.map, name, value)
+    assert numbers(sdfg) == (N, 0, 0)
+
+
+def test_a_condition_on_the_size_keeps_a_region_parallel() -> None:
+    sdfg = program("large_enough")
+    state = mapped(sdfg, {"i": "0:N"}, "i, 0", schedule=dtypes.ScheduleType.CPU_Multicore)
+    (entry,) = [node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry)]
+    entry.map.omp_parallel_if = "N >= 256"
+    assert numbers(sdfg) == (N, N, 1)
+
+
 def test_a_triangular_nest_is_counted_exactly():
     """The last row is empty, so it starts no team."""
     sdfg = program("triangle")
