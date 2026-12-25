@@ -721,6 +721,30 @@ def test_a_short_axis_under_the_columns_leaves_them_the_vector():
     np.testing.assert_allclose(a, expected)
 
 
+# Reproducer: viterbi's column argmax, inside a time loop with other parallel maps, got ``parallel for if(false)``
+def test_a_tile_loop_between_other_parallel_maps_runs_in_parallel() -> None:
+    """The team's guard counts the iterations its maps share out, and strip-mined there are none left inside."""
+    sdfg, levels = lane_carry(point=True)
+    steps = LoopRegion("steps", "t < 2", "t", "t = 0", "t = t + 1")
+    sdfg.remove_node(levels)
+    sdfg.add_node(steps, is_start_block=True)
+    fill = steps.add_state("fill", is_start_block=True)
+    fill.add_mapped_tasklet(
+        "first_row",
+        dict(j="0:N"),
+        {},
+        "a = t",
+        {"a": dace.Memlet("A[0, j]")},
+        external_edges=True,
+        schedule=dace.ScheduleType.CPU_Multicore,
+    )
+    steps.add_node(levels)
+    steps.add_edge(fill, levels, dace.InterstateEdge())
+    assert smi.StripMineInterchange().apply_pass(sdfg, {}) == 1
+    code = emitted(sdfg)
+    assert re.search(r"#pragma omp parallel for\s*\n\s*for \(\w+ __dace_tile", code), code
+
+
 if __name__ == "__main__":
     test_a_column_a_tile_owns_takes_no_copy_per_thread()
     test_a_fold_a_nested_sdfg_writes_into_the_tile_s_own_column_needs_no_atomic()

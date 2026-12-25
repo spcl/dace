@@ -1067,7 +1067,7 @@ def shared_work(loop: LoopRegion) -> symbolic.SymbolicType | None:
     symbols defined ahead of ``loop``. ``None`` if an extent reads a loop variable or a symbol the nest assigns (a
     wavefront's rows are longest in the middle of its range, so neither end bounds them), or a name that is not a
     symbol of ``loop``'s SDFG, or if a nested SDFG in a map's body does work the count does not see (vexx_k's band
-    loop: 33 iterations, each with FFTs over the whole grid)."""
+    loop: 33 iterations, each with FFTs over the whole grid), or if no map in ``loop`` shares anything out."""
     work = sympy.Integer(0)
     resolver = SymbolResolver()
     for block in loop.all_control_flow_blocks():
@@ -1080,6 +1080,8 @@ def shared_work(loop: LoopRegion) -> symbolic.SymbolicType | None:
                     ):
                         return None
                     work = sympy.Max(work, scope_iterations(node, block, children, OrderedSet()))
+    if work == 0:
+        return None  # strip-mined: the tile loop to come around ``loop`` shares the work out
     inside = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
     inside |= {b.loop_variable for b in (loop, *loop.all_control_flow_blocks()) if isinstance(b, LoopRegion)}
     if any(str(s) in inside for s in work.free_symbols):
