@@ -2111,6 +2111,11 @@ def add_unguarded_branch(st: SDFGState, outer_cb: ConditionalBlock, guards: list
     own_local_transients(st, [skipped])
     # Detached copy still needs its SDFG for descriptor lookups.
     skipped.sdfg = st.sdfg
+    children = skipped.scope_children()
+    entries = [n for n in children[None] if isinstance(n, nodes.EntryNode)]
+    for entry in entries:  # grows as it runs: every map after the one around it
+        entries += [n for n in children[entry] if isinstance(n, nodes.EntryNode)]
+    maps = [(entry, skipped.exit_node(entry)) for entry in reversed(entries)]
     for ns in [skipped.node(node_id) for node_id in guards]:
         results = {e.dst for e in skipped.out_edges(ns) if isinstance(e.dst, nodes.AccessNode)}
         # In-place update skipped: pass old value through to the exit.
@@ -2140,7 +2145,8 @@ def add_unguarded_branch(st: SDFGState, outer_cb: ConditionalBlock, guards: list
                         skipped.remove_memlet_path(e)
                 if node in skipped.nodes():
                     skipped.remove_node(node)
-    drop_unread_work(st, skipped)
+    close_maps(skipped, maps)
+    drop_unread_work(st, skipped, maps)
     if not any(isinstance(n, (nodes.Tasklet, nodes.NestedSDFG)) for n in skipped.nodes()):
         return
     wrap = ControlFlowRegion(label=f"{st.label}_branch_1")
@@ -2148,7 +2154,39 @@ def add_unguarded_branch(st: SDFGState, outer_cb: ConditionalBlock, guards: list
     outer_cb.add_branch(None, wrap)
 
 
-def drop_unread_work(st: SDFGState, skipped: SDFGState):
+def close_maps(state: SDFGState, maps: list[tuple[nodes.EntryNode, nodes.ExitNode]]):
+    """Repair ``maps``, the ``(entry, exit)`` pairs of ``state`` from the innermost out, after nodes left their bodies: a
+    map with an empty body goes, both ends at once, and the order it carried stays. In any other, a node left without an
+    edge from the entry or to the exit gets an empty one, which keeps it in the map."""
+    for ends in maps:
+        entry, exit_ = ends
+        present = [n for n in ends if n in state.nodes()]
+        inside: OrderedSet[nodes.Node] = OrderedSet()
+        ahead = [e.dst for n in present if n is entry for e in state.out_edges(n)]
+        behind = [e.src for n in present if n is exit_ for e in state.in_edges(n)]
+        while ahead or behind:
+            node = ahead.pop() if ahead else behind.pop()
+            if node not in ends and node not in inside:
+                inside.add(node)
+                ahead += state.successors(node)
+                behind += state.predecessors(node)
+        if not inside:
+            for edge in [e for n in present for e in state.all_edges(n) if not e.data.is_empty()]:
+                if edge in state.edges():
+                    state.remove_memlet_path(edge)
+            present = [n for n in present if n in state.nodes()]
+            state.keep_order_through(present)
+            for node in present:
+                state.detach_node(node)
+            continue
+        for node in inside:
+            if state.in_degree(node) == 0:
+                state.add_nedge(entry, node, Memlet())
+            if state.out_degree(node) == 0:
+                state.add_nedge(node, exit_, Memlet())
+
+
+def drop_unread_work(st: SDFGState, skipped: SDFGState, maps: list[tuple[nodes.EntryNode, nodes.ExitNode]]):
     """Remove from ``skipped``, a copy of ``st`` without its guards, the work in maps whose results only the guards
     read: buffers of its own that nothing reads any more, and the code that filled them. Left in, that code is all a map
     may hold, whose exit then has no edge."""
@@ -2177,6 +2215,7 @@ def drop_unread_work(st: SDFGState, skipped: SDFGState):
                 skipped.remove_memlet_path(edge)
             if node in skipped.nodes():
                 skipped.remove_node(node)
+        close_maps(skipped, maps)
 
 
 def hoist_map_invariant_guards(

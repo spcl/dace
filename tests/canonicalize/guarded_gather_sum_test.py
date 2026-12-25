@@ -8,8 +8,11 @@ import pytest
 
 import dace
 from dace import data
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.propagation import propagate_memlets_sdfg
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.transformation.passes.canonicalize.guards import move_equal_map_guards
 from dace.transformation.passes.canonicalize.pipeline import RECOMPOSE, canonicalize, stage_labels
 from dace.transformation.passes.finalize.finalize import offload_to_gpu
 
@@ -94,6 +97,72 @@ def test_the_whole_pipeline_takes_guards_in_every_element(step: int):
     sdfg.name = f"guarded_gather_sum_whole_{step}"
     canonicalize(sdfg, target="cpu", validate=True)
     check_values(sdfg, step)
+
+
+def guarded_store() -> dace.SDFG:
+    """``if flag == 1: o[j, i] = a[0]``"""
+    body = dace.SDFG("guarded_store")
+    for name in ("flag", "i", "j"):
+        body.add_symbol(name, dace.int64)
+    body.add_array("a", [1], dace.float64)
+    body.add_array("o", [4, 5], dace.float64)
+    guard, arm = ConditionalBlock("guard"), ControlFlowRegion("arm")
+    body.add_node(guard, is_start_block=True)
+    guard.add_branch(CodeBlock("flag == 1"), arm)
+    state = arm.add_state("store", is_start_block=True)
+    store = state.add_tasklet("store", {"x"}, {"y"}, "y = x")
+    state.add_edge(state.add_read("a"), None, store, "x", dace.Memlet("a[0]"))
+    state.add_edge(store, "y", state.add_write("o"), None, dace.Memlet("o[j, i]"))
+    return body
+
+
+def row_of_guarded_and_free_map(order: str) -> dace.SDFG:
+    """Per row, ``if flag == 1: o[j, i] = 2 * a[j, i]`` in one map and ``w[j, i] = a[j, i] + 1`` in another, with an
+    ordering edge from the first to the second (``after``), the other way (``before``) or none."""
+    sdfg = dace.SDFG(f"guarded_and_free_map_{order}")
+    sdfg.add_symbol("flag", dace.int64)
+    for name in ("a", "o", "w"):
+        sdfg.add_array(name, [4, 5], dace.float64)
+    sdfg.add_transient("buffer", [1], dace.float64)
+    state = sdfg.add_state()
+    rows, rows_exit = state.add_map("rows", {"j": "0:4"})
+    guarded, guarded_exit = state.add_map("guarded", {"i": "0:5"})
+    free, free_exit = state.add_map("free", {"i": "0:5"})
+    scale = state.add_tasklet("scale", {"x"}, {"y"}, "y = 2.0 * x")
+    increment = state.add_tasklet("increment", {"x"}, {"y"}, "y = x + 1.0")
+    nest = state.add_nested_sdfg(guarded_store(), {"a"}, {"o"}, {name: name for name in ("flag", "i", "j")})
+    read, buffer = state.add_read("a"), state.add_access("buffer")
+    state.add_memlet_path(read, rows, guarded, scale, dst_conn="x", memlet=dace.Memlet("a[j, i]"))
+    state.add_edge(scale, "y", buffer, None, dace.Memlet("buffer[0]"))
+    state.add_edge(buffer, None, nest, "a", dace.Memlet("buffer[0]"))
+    whole = dace.Memlet("o[0:4, 0:5]")
+    state.add_memlet_path(nest, guarded_exit, rows_exit, state.add_write("o"), src_conn="o", memlet=whole)
+    state.add_memlet_path(read, rows, free, increment, dst_conn="x", memlet=dace.Memlet("a[j, i]"))
+    written = dace.Memlet("w[j, i]")
+    state.add_memlet_path(increment, free_exit, rows_exit, state.add_write("w"), src_conn="y", memlet=written)
+    if order != "none":
+        state.add_nedge(*((guarded_exit, free) if order == "after" else (free_exit, guarded)), dace.Memlet())
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("order", ["none", "after", "before"])
+def test_a_map_the_guard_leaves_empty_goes_from_the_arm_without_it(order: str):
+    """Reproducer (cloudsc on the GPU): beside a map with other work, the arm without the guard kept the entry and the
+    exit of a map that held only guarded work, and memlet propagation failed on the exit."""
+    sdfg = row_of_guarded_and_free_map(order)
+    (state,) = sdfg.states()
+    rows = next(n for n in state.nodes() if isinstance(n, nodes.MapEntry) and n.map.label == "rows")
+    move_equal_map_guards(state, rows, [n for n in state.nodes() if isinstance(n, nodes.NestedSDFG)])
+    propagate_memlets_sdfg(sdfg)
+    sdfg.validate()
+
+    a = np.random.default_rng(0).random((4, 5))
+    for flag in (0, 1):
+        o, w = np.zeros((4, 5)), np.zeros((4, 5))
+        sdfg(a=a, o=o, w=w, flag=flag)
+        np.testing.assert_allclose(o, 2.0 * a * flag)
+        np.testing.assert_allclose(w, a + 1.0)
 
 
 @pytest.mark.gpu
