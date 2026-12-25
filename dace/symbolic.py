@@ -2690,11 +2690,12 @@ class float_ge(DaceFunction):
 
 def holds_only_for_floats(left: ast.AST, op: ast.cmpop, right: ast.AST) -> bool:
     """Whether ``left op right`` means something only floating-point data can decide: an operand is infinite or NaN, or
-    it compares a value with itself."""
+    it tests a value for equality with itself, the NaN test. ``k <= k`` is no such test: it comes from guards on integers
+    and folds."""
     if any(isinstance(n, ast.Name) and n.id in ("inf", "nan", "oo") for side in (left, right) for n in ast.walk(side)):
         return True
     return (
-        isinstance(op, (ast.Eq, ast.NotEq, ast.LtE, ast.GtE))
+        isinstance(op, (ast.Eq, ast.NotEq))
         and ast.dump(left) == ast.dump(right)
         and any(isinstance(n, ast.Name) for n in ast.walk(left))
     )

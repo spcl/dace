@@ -16,7 +16,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.passes.canonicalize.guards import NormalizeGuards, resolve_through_mapping
 
 
-@pytest.mark.parametrize("condition", ["x == (- inf)", "x != x", "x < inf", "x <= x", "nan == x", "a[i] != a[i]"])
+@pytest.mark.parametrize("condition", ["x == (- inf)", "x != x", "x < inf", "x == x", "nan == x", "a[i] != a[i]"])
 def test_a_float_comparison_survives_parsing_and_renaming(condition: str):
     parsed = symbolic.pystr_to_symbolic(condition)
     assert parsed not in (True, False)
