@@ -145,11 +145,14 @@ from dace.transformation.interstate.loop_peeling import propagate_memlets_of_sta
 from dace.transformation.interstate.move_loop_into_map import wrap_code_node_in_unit_map
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops, get_loop_stride, upward_exposed_reads
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
+    SMALL_REASON,
     nested_loop_work,
+    note_sequential,
     small_count,
     without_sequential_note,
 )
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import unfold_small_maps
+from dace.transformation.passes.cpu_specialization.machine import give_team
 from dace.transformation.passes.loop_fission import LoopFission, block_rw, independent_block_groups
 from dace.transformation.passes.remove_views import RemoveViews
 
@@ -1136,9 +1139,28 @@ def outline(loop: LoopRegion, sdfg: SDFG, keep_outside: set[str]) -> None:
                 lift_team_shared(node, block, nsdfg, state)
     team, _ = wrap_code_node_in_unit_map(state, nsdfg, dtypes.ScheduleType.CPU_Persistent, "_team")
     if work is not None and reopened_among_others(state, nsdfg):
-        team.map.omp_parallel_if = f"({symbolic.symstr(work)}) > {PARALLEL_MIN_WORK_PER_THREAD}"
+        give_team(team.map, work, PARALLEL_MIN_WORK_PER_THREAD + 1, SymbolResolver().facts_at(state))
     elif work is not None:
         team.map.omp_team_work = work / sympy.Integer(PARALLEL_MIN_WORK_PER_THREAD)
+
+
+def run_without_team(loop: LoopRegion) -> bool:
+    """Make the shared maps of ``loop`` sequential if they provably never share out more than one thread's work.
+
+    :returns: Whether they are; else ``loop`` is unchanged."""
+    work = shared_work(loop)
+    facts = SymbolResolver().facts_at(loop)
+    if work is None or not symbolic.provably_le(work, PARALLEL_MIN_WORK_PER_THREAD, facts):
+        return False
+    states = [block for block in loop.all_control_flow_blocks() if isinstance(block, SDFGState)]
+    # A team that would join this one has maps ``shared_work`` does not count
+    if any(nested_team(node) is not None for state in states for node in top_level_nodes(state)):
+        return False
+    for state in states:
+        for node in top_level_nodes(state):
+            if isinstance(node, nodes.MapEntry) and node.map.schedule == WORKSHARED:
+                note_sequential(state, node, SMALL_REASON.format(count=work))
+    return True
 
 
 def reopened_among_others(state: SDFGState, nsdfg: nodes.NestedSDFG) -> bool:
@@ -1298,6 +1320,8 @@ class HoistParallelRegion(ppl.Pass):
         :param loop: the loop region to wrap; must satisfy :meth:`hoistable`.
         :param sdfg: the SDFG owning ``loop``.
         """
+        if run_without_team(loop):
+            return
         replicated, private = replicable_tasklets(sdfg, loop)
         resolver = SymbolResolver()
         for block in loop.all_control_flow_blocks():

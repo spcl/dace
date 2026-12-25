@@ -305,7 +305,7 @@ def test_a_team_reopened_between_other_parallel_maps_takes_all_threads_or_one(ot
     ]
     if other_map:
         assert team.map.omp_team_work == 0
-        assert "if(" in line and "> 1024" in line and "num_threads" not in line, line
+        assert "if(" in line and ">= 1025" in line and "num_threads" not in line, line
     else:
         assert team.map.omp_team_work == sympy.Max(0, N) / 1024
         assert "num_threads" in line, line

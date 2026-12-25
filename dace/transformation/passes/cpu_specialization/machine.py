@@ -12,6 +12,10 @@ import os
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
+
+from dace import symbolic
+from dace.sdfg import nodes
 
 #: Cores assumed where the operating system does not tell.
 REFERENCE_CORES = 8
@@ -27,6 +31,18 @@ MAX_TILE = 256
 
 CPU_ROOT = Path("/sys/devices/system/cpu")
 NODE_ROOT = Path("/sys/devices/system/node")
+
+
+def give_team(shared: nodes.Map, work: Any, least: int, facts: symbolic.Facts) -> bool:
+    """Let ``shared`` start its team from ``least`` iterations of ``work`` on. What ``facts`` decide needs no test at
+    run time: always, or never.
+
+    :returns: Whether ``shared`` may start a team at all. If not, the caller makes its loop sequential, so that the
+              generated code shows a loop of one thread and not a team under ``if(false)``."""
+    never = symbolic.provably_le(work, least - 1, facts)
+    decided = never or symbolic.provably_le(least, work, facts)
+    shared.omp_parallel_if = None if decided else f"({symbolic.symstr(work)}) >= {least}"
+    return not never
 
 
 @dataclass(frozen=True, slots=True)
