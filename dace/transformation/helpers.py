@@ -398,7 +398,7 @@ def nest_sdfg_subgraph(
             nsdfg, read_set, write_set, mapping, bound_inside=outright_counters | outright_assigned
         )
         move_scopes(sdfg, nsdfg)
-        for s in strictly_defined_symbols:
+        for s in sorted(strictly_defined_symbols):
             if s in sdfg.symbols:
                 # Assigned symbols keep their declared type inside the nest.
                 if s not in nsdfg.symbols:
