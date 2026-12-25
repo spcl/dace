@@ -6,6 +6,8 @@ import numbers
 from dataclasses import dataclass
 from typing import Any
 
+import sympy
+
 from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import rname
@@ -121,6 +123,21 @@ def index_list_entry(entry: Any, extent: Any) -> Any:
     return index
 
 
+def last_strided_index(begin: Any, end: Any, step: Any) -> Any:
+    """The last index a slice ``begin:end + 1:step`` visits, when its extent and positive step are constants.
+
+    Python visits ``begin, begin + step, ...`` up to ``end``; the inclusive end of the parsed range is ``stop - 1``,
+    which for a step above one need not be visited. ``x[:, k:k + 7:7]`` on an axis of size 7 reads only ``k``, yet
+    its end ``k + 6`` lies past the axis. Ending the range at the visited index keeps it in bounds. A symbolic
+    extent or step keeps the end as written.
+    """
+    extent = sympy.sympify(end - begin)
+    step_value = sympy.sympify(step)
+    if not (extent.is_Integer and step_value.is_Integer and step_value > 1 and extent >= 0):
+        return end
+    return begin + (extent // step_value) * step_value
+
+
 def _fill_missing_slices(das, ast_ndslice, array, indices):
     # Filling ndslice with default values from array dimensions
     # if ranges not specified (e.g., of the form "A[:]")
@@ -154,6 +171,7 @@ def _fill_missing_slices(das, ast_ndslice, array, indices):
                     rb, re = from_the_end(rb, extent), from_the_end(stop - 1, extent)
                 else:
                     rb, re = slice_bound(rb, extent), slice_bound(stop, extent) - 1
+                    re = last_strided_index(rb, re, rs)
             except (TypeError, ValueError):
                 re = stop - 1
             ndslice[idx] = (rb, re, rs)
