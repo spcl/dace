@@ -905,6 +905,25 @@ def nested_write_target(
     return translated.subset
 
 
+def lanes_sharing(state, node, written):
+    """The thread-block map around ``node``, nested SDFGs included, whose lanes all write the elements ``written``
+    (none of its parameters selects them), or ``None``."""
+    used = {str(symbol) for symbol in written.free_symbols}
+    while node is not None:
+        scope = state.entry_node(node)
+        while scope is not None:
+            if (
+                isinstance(scope, nodes.MapEntry)
+                and scope.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+                and not used & set(scope.map.params)
+            ):
+                return scope
+            scope = state.entry_node(scope)
+        sdfg = state.parent
+        node, state = sdfg.parent_nsdfg_node, sdfg.parent
+    return None
+
+
 def is_write_conflicted(dfg, edge, datanode=None, sdfg_schedule=None):
     """
     Detects whether a write-conflict-resolving edge can be emitted without
@@ -1017,7 +1036,11 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
             else:
                 break
         else:
-            # Memlet path ends here, transient. We can thus safely write here
+            # Memlet path ends here, transient. A device container is still one for all lanes of a thread block
+            if sdfg.arrays[dst.data].storage in (dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared):
+                lanes = lanes_sharing(dfg, dst, path[-1].data.get_dst_subset(path[-1], dfg))
+                if lanes is not None:
+                    return lanes
             edge = None
             # print('PAR: Reached transient')
             return None
