@@ -248,6 +248,10 @@ class SDFGClosure:
     # The called SDFG-convertible objects and their closures, by the `id` of the object
     callee_closures: dict[int, tuple[SDFGConvertible, "SDFGClosure"]]
 
+    # Attributes and global variables that must not change while the program runs, and their descriptions (see
+    # `dace.frontend.python.rebound_values`). Only collected if an unknown function runs before a part of the program.
+    fixed_values: dict[Any, str]
+
     # Trace of called functions (as their `id`) until this point
     callstack: list[int]
 
@@ -262,6 +266,7 @@ class SDFGClosure:
         self.callbacks = collections.OrderedDict()
         self.nested_closures = []
         self.callee_closures = {}
+        self.fixed_values = {}
         self.array_mapping = {}
         self.callstack = []
         self.function_args = []

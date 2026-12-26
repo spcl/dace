@@ -28,7 +28,10 @@ from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
 from dace.frontend.python.nextgen.lowering.mechanisms.allocations import insert_allocations
 from dace.frontend.python.nextgen.lowering.mechanisms.dead_temporaries import drop_unread_symbolic_temporaries
 from dace.frontend.python.nextgen.lowering.mechanisms.iteration_symbols import unify_iteration_symbols
-from dace.frontend.python.nextgen.lowering.mechanisms.reachable_arrays import connect_reachable_arrays
+from dace.frontend.python.nextgen.lowering.mechanisms.reachable_arrays import (
+    connect_accessed_arrays,
+    connect_reachable_arrays,
+)
 from dace.frontend.python.nextgen.lowering.mechanisms.return_elision import elide_return_copies
 from dace.frontend.python.nextgen.lowering.mechanisms.runtime_indices import warn_about_runtime_indices
 from dace.frontend.python.nextgen.lowering.mechanisms.thread_local import serialize_thread_local_scopes
@@ -186,6 +189,7 @@ def build_schedule_tree(
 
     unify_iteration_symbols(root)
 
+    connect_accessed_arrays(root, context.callback_accesses, context.closure, context.closure_identities)
     if Config.get_bool("frontend", "conservative_callbacks"):
         connect_reachable_arrays(root)
 

@@ -8,6 +8,8 @@ category in brackets, so that reports can group callbacks by their cause:
 - ``detected-callback`` — the callee was already wrapped as a Python callback
   by preprocessing (intended interpreter work, mirrored in the classic
   frontend's ``callback_mapping``),
+- ``rebound-value`` — an attribute or global variable that a called function may
+  have assigned (see :mod:`dace.frontend.python.rebound_values`),
 - ``unknown-call:<qualname>`` — a call with no lowering (the
   missing-replacements worklist),
 - ``opaque-syntax:<stmt-type>`` — statement outside the CPA subset (marked

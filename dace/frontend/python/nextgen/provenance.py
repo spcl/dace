@@ -117,6 +117,12 @@ class _Substituter(ast.NodeTransformer):
             return node
         return _Substituter(self.sources, self.depth - 1).visit(astutils.copy_tree(recorded))
 
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        # Preprocessing replaces values that can change by calls that read them
+        if getattr(node.func, "rebound_value", None) is not None:
+            return astutils.copy_tree(node.func.rebound_value)
+        return self.generic_visit(node)
+
     def visit_Constant(self, node: ast.Constant) -> ast.AST:
         if isinstance(node.value, (bool, int, float, complex, str, bytes, type(None))):
             return node  # Literal

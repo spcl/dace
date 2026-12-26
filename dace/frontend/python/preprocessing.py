@@ -25,8 +25,10 @@ import dace
 from dace import data, dtypes, symbolic, utils
 from dace.attr_enum import ExtensibleAttributeEnum
 from dace.config import Config
-from dace.frontend.python import astutils
+from dace.frontend.python import astutils, parse_session
+from dace.frontend.python.call_analysis import CallAnalysis, ReboundValue
 from dace.frontend.python.common import DaceSyntaxError, SDFGClosure, SDFGConvertible, StringLiteral
+from dace.frontend.python.rebound_values import ReboundValueReader, describe_fixed_value
 from dace.sdfg import SDFG
 
 
@@ -672,12 +674,18 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
         default_args: set[str] = None,
         preserve_raises: bool = False,
         preserve_fstrings: bool = False,
+        preserve_attribute_targets: bool = False,
     ):
+        """
+        :param preserve_attribute_targets: If True, does not replace the target of ``self.array = value`` by the array,
+                                           as the attribute refers to another array afterwards.
+        """
         self._globals = globals
         self.resolve_functions = resolve_functions
         self.default_args = default_args or set()
         self.preserve_raises = preserve_raises
         self.preserve_fstrings = preserve_fstrings
+        self.preserve_attribute_targets = preserve_attribute_targets
         self.current_scope = set()
         self.toplevel_function = True
         self.do_not_detect_callables = False
@@ -747,6 +755,11 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
             newnode = ast.Name(id=value.id, ctx=ast.Load())
         elif dtypes.isconstant(value) or isinstance(value, (StringLiteral, SDFG)) or hasattr(value, "__sdfg__"):
             # Could be a constant, an SDFG, or SDFG-convertible object
+            if isinstance(parent_node, ast.Call) and hasattr(parent_node, "rebound_values"):
+                from dace.frontend.python.parser import DaceProgram  # Avoid import loop
+
+                if isinstance(value, DaceProgram):
+                    value = value.with_rebound_values(parent_node.rebound_values)
             if isinstance(value, SDFG) or hasattr(value, "__sdfg__"):
                 self.closure.closure_sdfgs[id(value)] = (qualname, value)
             elif isinstance(value, StringLiteral):
@@ -1023,6 +1036,12 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
         return node
 
     def visit_Attribute(self, node: ast.Attribute) -> Any:
+        if self.preserve_attribute_targets and isinstance(node.ctx, ast.Store) and not self.ignore_node_ctx:
+            try:
+                if dtypes.is_array(astutils.evalnode(node, self.globals)):
+                    return node
+            except SyntaxError:
+                pass
         # Do not visit node recursilve on fail, it may modify the attribute value too soon
         return self._visit_potential_constant(node, False)
 
@@ -1835,6 +1854,12 @@ class CallTreeResolver(ast.NodeVisitor):
                 child = value.closure_resolver(constant_args, given_args, self.closure)
                 self.closure.nested_closures.append((qualname, child))
                 self.closure.callee_closures[id(value)] = (value, child)
+                # The program uses these values as well, so that functions that ran before must not replace them
+                self.closure.fixed_values.update(child.fixed_values)
+                for guard, values in getattr(node, "rebound_guards", ()):
+                    guard.values.update(child.fixed_values)
+                    descriptions = ((each, describe_fixed_value(each)) for each in values)
+                    guard.values.update((each, text) for each, text in descriptions if text is not None)
                 self.closure.depends_on_callers |= child.depends_on_callers
             else:
                 self.closure.nested_closures.append((qualname, SDFGClosure()))
@@ -1949,6 +1974,7 @@ def next_frontend_options() -> dict[str, Any]:
         "preserve_fstrings": True,
         "preserve_uninlinable_context_managers": True,
         "native_iterators": True,
+        "read_rebound_values": True,
     }
 
 
@@ -2223,6 +2249,8 @@ def preprocess_dace_program(
     preserve_uninlinable_context_managers: bool = False,
     native_iterators: bool = False,
     local_names: "LocalNames | None" = None,
+    read_rebound_values: bool = False,
+    rebound_values: frozenset[ReboundValue] = frozenset(),
 ) -> tuple[PreprocessedAST, SDFGClosure]:
     """
     Preprocesses a ``@dace.program`` and all its nested functions, returning
@@ -2258,6 +2286,9 @@ def preprocess_dace_program(
                              ``reversed`` of ranges instead of unrolling them.
     :param local_names: If given, renames local variables and parameters of the function. ``argtypes``, ``global_vars``
                         and ``default_args`` must use the new names.
+    :param read_rebound_values: If True, reads attributes and global variables at run time if a called function may have
+                                assigned them, instead of replacing them by their values.
+    :param rebound_values: Values that may have changed before a caller calls this function.
     :return: A 2-tuple of the AST and its reduced (used) closure.
     """
     src_ast, src_file, src_line, src = astutils.function_to_ast(f)
@@ -2309,7 +2340,17 @@ def preprocess_dace_program(
         default_args=default_args,
         preserve_raises=preserve_raises,
         preserve_fstrings=preserve_fstrings,
+        preserve_attribute_targets=read_rebound_values,
     )
+
+    rebound_value_reader = None
+    if read_rebound_values:
+        session = parse_session.current_session()
+        analysis = session.call_analysis if session is not None else CallAnalysis()
+        objects = [name for name, desc in argtypes.items() if isinstance(desc.dtype, dtypes.pyobject)]
+        rebound_value_reader = ReboundValueReader(
+            f, resolved, closure_resolver.closure, rebound_values, analysis, objects
+        )
 
     # Append element to call stack and handle max recursion depth
     if parent_closure is not None:
@@ -2361,6 +2402,8 @@ def preprocess_dace_program(
 
     for pass_num in gen:
         try:
+            if rebound_value_reader is not None:
+                src_ast = rebound_value_reader.apply(src_ast)
             closure_resolver.toplevel_function = True
             src_ast = closure_resolver.visit(src_ast)
             DisallowedAssignmentChecker(src_file).visit(src_ast)
@@ -2380,6 +2423,9 @@ def preprocess_dace_program(
                 print(astutils.unparse(src_ast))
             raise
 
+    if rebound_value_reader is not None:
+        src_ast = rebound_value_reader.insert_reads(src_ast)
+
     try:
         # Names that the function assigns are local variables, even if there is a global with the same name
         assigned = {
@@ -2392,6 +2438,8 @@ def preprocess_dace_program(
             raise TypeError("Parsing failed due to recursion in a data-centric context called from this function")
         else:
             raise ex
+    if rebound_value_reader is not None:
+        src_ast = rebound_value_reader.remove_unused_checks(src_ast)
     used_arrays = ArrayClosureResolver(closure_resolver.closure)
     used_arrays.visit(src_ast)
 

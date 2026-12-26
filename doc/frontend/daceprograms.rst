@@ -334,6 +334,49 @@ The following example demonstrates how it all works together:
     # ``b`` is treated as a compile-time constant
 
 
+.. _rebound-values:
+
+Attributes that change while a program runs
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A function that a program calls can assign attributes and global variables. The program then uses the new value of
+numbers:
+
+.. code-block:: python
+
+    class Model:
+        def __init__(self):
+            self.scale: float = 1
+            self.weights = np.ones(20)
+
+        def update(self, value):
+            self.scale = value * 10
+
+        @dace.method
+        def run(self, value, array):
+            self.update(value)
+            array[:] *= self.scale  # Uses value * 10
+
+DaCe reads the source code of the called functions, including the functions that they call, to find out what they assign:
+
+    * If nothing can assign a number before the program uses it, the number is a compile-time constant.
+    * Otherwise, the program reads the number again after the call. Its type is the type hint in the class or constructor,
+      as above, or the type of the value when the program is compiled. A value that does not fit this type is an error.
+    * All other values, such as arrays, objects and strings, are a fixed part of the program. If a called function assigns
+      one that the program uses afterwards, compilation fails. Functions can modify the contents of arrays
+      (``self.weights[:] = 0``), but they cannot replace the array (``self.weights = np.zeros(20)``).
+    * Attributes that the program does not use after the call, for example for debugging, have no effect.
+
+Sometimes, the source code does not show what a function does: if it uses ``setattr``, ``globals()``, ``locals()``,
+``vars()``, ``__dict__``, ``eval`` or ``exec``, if it calls an object that is only known at run time, or if there is no
+Python source code. DaCe then assumes that the function can change everything. The program reads all numbers again after
+the call, does not move computations with visible arrays across it, and raises an error if the call replaced one of the
+other values that the program uses afterwards. Functions of the Python standard library, NumPy, and similar packages are
+assumed not to assign attributes.
+
+DaCe does not take into account code that Python runs implicitly, e.g., for overloaded operators.
+
+
 Compile-Time Arguments
 ~~~~~~~~~~~~~~~~~~~~~~
 

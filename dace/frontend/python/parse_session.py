@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from dace import data
 from dace.config import Config
 from dace.frontend.python import parse_workers
+from dace.frontend.python.call_analysis import CallAnalysis
 from dace.frontend.python.common import SDFGClosure, interpreter_callable
 from dace.sdfg.copying import StoredSDFG
 
@@ -70,12 +71,16 @@ class ParseSession:
     calls: dict[tuple[int, Hashable], list[parse_workers.TaskResult]] = field(default_factory=dict)
     #: Which warnings of workers were already shown
     shown_warnings: dict[Any, Any] = field(default_factory=dict)
+    #: What the functions assign that programs call
+    call_analysis: CallAnalysis = field(default_factory=CallAnalysis)
     _closures: dict[Hashable, _ResolvedClosure] = field(default_factory=dict)
     _locks: dict[int, threading.RLock] = field(default_factory=dict)
 
     def for_worker_thread(self) -> "ParseSession":
         """A session for a thread. Closures do not change once they are resolved, so all threads share them."""
-        return ParseSession(workers=self.workers, _closures=self._closures, _locks=self._locks)
+        return ParseSession(
+            workers=self.workers, call_analysis=self.call_analysis, _closures=self._closures, _locks=self._locks
+        )
 
     def lock_of(self, callee: Any) -> contextlib.AbstractContextManager:
         """

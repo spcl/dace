@@ -561,6 +561,25 @@ def update_through_object(a: F4):
     return a
 
 
+class Settings:
+    def __init__(self):
+        self.factor: float = 1
+
+    def set_factor(self, value):
+        self.factor = value
+
+
+SETTINGS = Settings()
+
+
+@program("Calls")
+def attribute_after_update(a: F4):
+    SETTINGS.set_factor(5)
+    a *= SETTINGS.factor
+    SETTINGS.set_factor(1)
+    return a + SETTINGS.factor
+
+
 ALL = [function for functions in PROGRAMS.values() for function in functions]
 
 

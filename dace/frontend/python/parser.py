@@ -18,6 +18,7 @@ from dace.config import Config
 from dace.data import Data, create_datadescriptor
 from dace.frontend.python import astutils, cached_program, newast, parse_session, preprocessing
 from dace.frontend.python import common as pycommon
+from dace.frontend.python.call_analysis import ReboundValue
 from dace.sdfg import SDFG
 from dace.sdfg import utils as sdutils
 from dace.sdfg.copying import StoredSDFG
@@ -285,6 +286,31 @@ class DaceProgram(pycommon.SDFGConvertible):
         self.closure_array_keys: set[str] = set()
         self.closure_constant_keys: set[str] = set()
 
+        #: Attributes and global variables that the caller of this program may have changed, so that it has to read them
+        #: when it runs (see :mod:`dace.frontend.python.rebound_values`)
+        self.rebound_values: frozenset[ReboundValue] = frozenset()
+        self._rebound_versions: dict[frozenset[ReboundValue], DaceProgram] = {}
+
+    def with_rebound_values(self, rebound_values: frozenset[ReboundValue]) -> "DaceProgram":
+        """
+        Returns the version of this program that reads the given values when it runs, instead of replacing them by their
+        values.
+
+        :param rebound_values: The attributes and global variables.
+        """
+        if rebound_values == self.rebound_values:
+            return self
+        result = self._rebound_versions.get(rebound_values)
+        if result is None:
+            result = copy.copy(self)
+            result.rebound_values = rebound_values
+            result.resolver = None
+            result.closure_arg_mapping = {}
+            result.closure_array_keys, result.closure_constant_keys = set(), set()
+            result._cache = cached_program.DaceProgramCache(result._eval_closure)
+            self._rebound_versions[rebound_values] = result
+        return result
+
     # A modified version of deepcopy that reuses the closure as-is
     def __deepcopy__(self, memo):
         import copy
@@ -293,8 +319,10 @@ class DaceProgram(pycommon.SDFGConvertible):
         result = cls.__new__(cls)
         memo[id(self)] = result
         for k, v in self.__dict__.items():
-            if k == "f" or k == "_methodobj":
+            if k in ("f", "_methodobj", "rebound_values"):
                 setattr(result, k, v)
+            elif k == "_rebound_versions":
+                setattr(result, k, {})
             elif k == "global_vars":
                 setattr(result, k, copy.copy(v))
             else:
@@ -512,6 +540,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             resolve_functions=self.resolve_functions,
             parent_closure=parent_closure,
             default_args=given_default_args.keys(),
+            rebound_values=self.rebound_values,
             **(preprocessing.next_frontend_options() if Config.get_bool("frontend", "use_nextgen") else {}),
         )
 
@@ -1174,6 +1203,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             modules,
             resolve_functions=self.resolve_functions,
             default_args=unspecified_default_args.keys(),
+            rebound_values=self.rebound_values,
             **(preprocessing.next_frontend_options() if next_frontend else {}),
         )
 

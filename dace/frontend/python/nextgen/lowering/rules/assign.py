@@ -841,6 +841,8 @@ def _check_type_of_update(existing: data.Data, inferred: Inferred, statement: as
     if inferred.descriptor is None or not isinstance(inferred.descriptor.dtype, dtypes.typeclass):
         return
     result, target = inferred.descriptor.dtype, existing.dtype
+    if isinstance(result, dtypes.pyobject):
+        return  # NumPy checks the type when the callback runs
     if not all(issubclass(each.type, numpy.generic) for each in (result, target)):
         return
     if not numpy.can_cast(result.type, target.type, casting="same_kind"):

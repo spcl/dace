@@ -1,13 +1,71 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Conservative assumptions about the memory that Python callbacks access (``frontend.conservative_callbacks``).
+The memory that Python callbacks access, apart from their arguments.
 
-By default, a callback accesses the arrays that it uses by name. The functions that it calls can access more: arrays
-that are visible outside of the program, and arrays that they received in an earlier call and kept.
+The functions that a callback calls can access arrays that are visible outside of the program, for example as attributes
+of an object. Preprocessing finds these arrays in the source code of the functions. If this is not possible, the callback
+may access all of them.
+
+Functions could also keep arrays that they received in an earlier call. This is only taken into account with the
+configuration entry ``frontend.conservative_callbacks``.
 """
 
+from typing import Any
+
+import numpy
+
 from dace import data
+from dace.frontend.python.common import SDFGClosure
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+
+
+def connect_accessed_arrays(
+    root: tn.ScheduleTreeRoot,
+    accesses: list[tuple[tn.PythonCallbackNode, list[tuple[Any, ...] | None]]],
+    closure: SDFGClosure,
+    identities: dict[int, str],
+) -> None:
+    """
+    Marks the arrays that the functions in callbacks access as accessed by the callbacks.
+
+    :param root: The complete schedule tree, which is modified in place.
+    :param accesses: Callbacks and the arrays that their functions access, or None if a function may access any array.
+    :param closure: The closure of the program, which contains the arrays.
+    :param identities: The names of containers by the ``id`` of the array.
+    """
+    if not accesses:
+        return
+    arrays: list[tuple[str, Any]] = []
+    for name, (_, _, evaluate, _) in closure.closure_arrays.items():
+        value = evaluate()
+        container = identities.get(id(value), name)
+        if container in root.containers and type(root.containers[container]) is data.Array:
+            arrays.append((container, value))
+    visible = _visible_arrays(root)
+    for node, functions in accesses:
+        for used in functions:
+            if used is None:
+                names = visible
+            else:
+                names = [name for name, array in arrays if any(_may_share_memory(array, each) for each in used)]
+            node.reachable_arrays += [name for name in names if name not in node.reachable_arrays]
+
+
+def _may_share_memory(first: Any, second: Any) -> bool:
+    if first is second:
+        return True
+    if isinstance(first, numpy.ndarray) and isinstance(second, numpy.ndarray):
+        return numpy.may_share_memory(first, second)
+    return False
+
+
+def _visible_arrays(root: tn.ScheduleTreeRoot) -> list[str]:
+    """The arrays that exist outside of the program."""
+    return [
+        name
+        for name, descriptor in root.containers.items()
+        if type(descriptor) is data.Array and not descriptor.transient and not name.startswith("__return")
+    ]
 
 
 def connect_reachable_arrays(root: tn.ScheduleTreeRoot) -> None:
@@ -28,11 +86,7 @@ def connect_reachable_arrays(root: tn.ScheduleTreeRoot) -> None:
         elif isinstance(node, tn.PythonCallbackNode):
             callbacks.append((node, _dataflow_scopes(node)))
 
-    visible = [
-        name
-        for name, descriptor in root.containers.items()
-        if type(descriptor) is data.Array and not descriptor.transient and not name.startswith("__return")
-    ]
+    visible = _visible_arrays(root)
     # Local arrays exist in the innermost map that contains all callbacks that use them
     scopes_of: dict[str, list[tn.DataflowScope]] = {}
     for node, scopes in callbacks:

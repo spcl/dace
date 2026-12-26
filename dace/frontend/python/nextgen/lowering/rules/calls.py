@@ -692,6 +692,7 @@ def _parse_callee(
         default_args=injected_defaults,
         **preprocessing.next_frontend_options(),
         local_names=local_names,
+        rebound_values=callee.rebound_values,
     )
 
     program_ast = parsed_ast.preprocessed_ast

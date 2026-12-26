@@ -99,6 +99,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     # Extend a callback that runs directly before this one, instead of calling the interpreter twice
     children = state.emitter.current_scope.children
     previous = children[-1] if children else None
+    accesses = [call.closure_arrays for each in statement.originals for call in _calls([each]) if _has_accesses(call)]
     if (
         not isinstance(previous, tn.PythonCallbackNode)
         or Config.get_bool("frontend", "dont_fuse_callbacks")
@@ -107,6 +108,9 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         node.outlined_function_name = state.context.fresh_callback_name()
         state.emitter.root.callback_mapping[node.outlined_function_name] = node.outlined_function_name
         state.emitter.emit(node)
+        previous = node
+    if accesses:
+        state.context.callback_accesses.append((previous, accesses))
 
     if statement.always_raises:
         _leave_program(state)
@@ -247,6 +251,11 @@ def _always_bound(statements: list[ast.stmt]) -> set[str]:
 
 def _calls(statements: list[ast.stmt]) -> list[ast.Call]:
     return [node for statement in statements for node in ast.walk(statement) if isinstance(node, ast.Call)]
+
+
+def _has_accesses(call: ast.Call) -> bool:
+    """Whether preprocessing found out which arrays a function can access, apart from its arguments."""
+    return hasattr(call, "closure_arrays")
 
 
 def _is_readonly_call(call: ast.Call, state: LoweringState) -> bool:
@@ -403,6 +412,8 @@ def _return_hint_descriptor(value: ast.expr, state: LoweringState) -> data.Data 
         _, callee = state.inference.calls.resolve_callee(value.func)
     except Exception:
         return None
+    if hasattr(value.func, "rebound_value"):
+        callee = _global_value(value.func.id, state)
     if callee is next and value.args:
         return hint_descriptor(item_hint(iteration.object_hint(value.args[0], state)))
     return hint_descriptor(return_hint(callee))
@@ -458,6 +469,8 @@ def _report_callback(statement: OpaqueStmt, state: LoweringState) -> None:
 
     In programs with ``no_callbacks=True``, each callback is an error instead.
     """
+    if any(_is_refresh(original) for original in statement.originals):
+        return
     program = _program_without_callbacks(statement, state)
     if statement.always_raises and program is None:
         return
@@ -482,6 +495,9 @@ def _report_callback(statement: OpaqueStmt, state: LoweringState) -> None:
             "To compile it, declare the type of the object, for example with an annotation (a: dace.float64[20] = f(b)) "
             "or a return type hint of the function that creates it."
         )
+    elif statement.reason.startswith("[rebound-value]"):
+        subject = "for a value that a called function may have assigned"
+        advice = "To avoid it, use the value before the call, or return it from the function."
     elif callee and not statement.reason.startswith("[forced-callback]"):
         advice = (
             "To compile it, place a @dace.program decorator on the function, or register a replacement through "
@@ -501,6 +517,12 @@ def _report_callback(statement: OpaqueStmt, state: LoweringState) -> None:
     state.emitter.warn(f"Performance warning: Automatically creating callback to the Python interpreter {description}")
 
 
+def _is_refresh(statement: ast.stmt) -> bool:
+    """Whether a statement was added after a function call, to read values again or to check that they are the same."""
+    value = statement.value if isinstance(statement, (ast.Assign, ast.Expr)) else None
+    return isinstance(value, ast.Call) and (hasattr(value.func, "is_refresh") or hasattr(value.func, "guard"))
+
+
 def _report_untyped_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
     """
     Warns about a callback result without a declared type, which becomes an opaque Python object.
@@ -512,12 +534,16 @@ def _report_untyped_result(name: str, statement: OpaqueStmt, state: LoweringStat
     callee = _callee_name(statement)
     subject = f'of function call "{callee}"' if callee else f'of the value assigned to "{name}"'
     line = getattr(statement, "lineno", 0)
+    if statement.reason.startswith("[rebound-value]"):
+        value = state.context.describe_expression(statement.original.value)
+        subject = f'of "{value}"'
     message = (
         f"Cannot infer return type {subject}:\n"
         f'  in File "{state.context.filename}", line {line}\n'
         "To ensure that the return types can be inferred, try to extract the call to a "
         "separate statement and annotate the return values. For example: "
         "a: dace.int32 = call(b, c).\n"
+        "The type of an attribute can also be declared in its class or constructor (self.a: float = 1).\n"
         "To enforce only callbacks with explicit return types, set the "
         "`frontend.typed_callbacks_only` configuration entry to True."
     )

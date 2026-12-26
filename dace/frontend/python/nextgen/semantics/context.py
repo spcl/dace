@@ -388,6 +388,10 @@ class ProgramContext:
         #: The callbacks of the program and its callees by name. The function is None for those of the program itself.
         self.callback_functions: dict[str, Any] = {}
 
+        #: The arrays that callbacks can access without receiving them as an argument (see
+        #: :func:`~dace.frontend.python.nextgen.lowering.mechanisms.reachable_arrays.connect_accessed_arrays`)
+        self.callback_accesses: list[tuple[Any, list[tuple[Any, ...] | None]]] = []
+
         self._name_counter = 0
         self._map_label_counters: dict[str, int] = {}
 

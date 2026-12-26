@@ -75,6 +75,9 @@ The classic frontend compiles the following programs without an error or a warni
    * - ``assert`` statements
      - Raise an error
      - Are ignored
+   * - ``self.update()``, followed by a read of an attribute or global variable that ``update`` assigns
+     - The new value
+     - The value from before the program ran
    * - An exception in a Python function that the program calls
      - Ends the program with this exception
      - Is printed, and the program continues
@@ -121,6 +124,8 @@ What still differs from Python
 - A result that is a number is returned as an array with one element.
 - Indices in tasklets that are written in C++ are not changed: ``v[-1]`` is the element before the memory that ``v``
   points to. In Python tasklets, negative indices have the same meaning as elsewhere.
+- Functions that a program calls can assign new numbers to attributes and global variables, but if they replace an array or
+  another object that the program uses afterwards, there is an error (see :ref:`rebound-values`).
 - Integers have a fixed size, so that large values overflow as they do in NumPy.
 - ``np.maximum(x, y)`` and ``np.minimum(x, y)`` return ``y`` if one of the values is NaN, which avoids another
   comparison for each element. In NumPy, they return NaN. Updates of a minimum or maximum in a map ignore NaN.
