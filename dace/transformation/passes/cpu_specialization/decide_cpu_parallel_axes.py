@@ -787,8 +787,15 @@ def share_out_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: s
 def stripe_block(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> list[str]:
     """The indexing axes :func:`share_out_indexing_axes` walks inside the reduced ones, the last one cut into stripes,
     or none for another split: not when the indexing axes are SMALL (inverted) or an injective scatter keeps the plain
-    split, which writes it without atomics (``mark_nonatomic``)."""
+    split, which writes it without atomics (``mark_nonatomic``). None without the thread count of the top-level SDFG,
+    which sizes the stripes."""
     if small_indexing_axes(state, entry, indexing) or injective_scatters(state, entry, indexing):
+        return []
+    # Ingestion declares the thread count, and pruning drops it again while nothing reads it; a nested SDFG would
+    # need it mapped in
+    if state.sdfg.parent_sdfg is None:
+        SupplyNumThreads().apply_pass(state.sdfg, {})
+    if symbolic.NUM_THREADS_SYMBOL not in state.sdfg.symbols:
         return []
     return contiguous_indexing_axes(state, entry, entry.map.params, indexing)
 
@@ -856,19 +863,12 @@ def contiguous_indexing_axes(
     output is indexed by. The innermost is the one along which fewer accesses move by more than one element
     (:func:`~dace.transformation.passes.minimize_access_strides.strided_accesses`) than along every reduced axis. None
     otherwise: the register sum over a reduced axis is as contiguous and needs no stripes. ``body`` is the innermost
-    map of the fold, ``params`` all its axes. Also none without the thread count of the top-level SDFG, which sizes the
-    stripes the innermost axis is cut into.
+    map of the fold, ``params`` all its axes.
 
     A reduced axis may also move a read to another row, as in a stencil's sum over its neighbours. A register sum then
     opens all those rows for every element, so the output's axis wins a tie. The next indexing axis joins it if an
     indexing axis is left to share out: each step of the innermost axis alone opens every such row anew, where a walk
     over both axes streams along them (vector_stencil_4d with rows of 8, 1 thread: 165 to 69 ms)."""
-    # Ingestion declares the thread count, and pruning drops it again while nothing reads it; a nested SDFG would
-    # need it mapped in
-    if state.sdfg.parent_sdfg is None:
-        SupplyNumThreads().apply_pass(state.sdfg, {})
-    if symbolic.NUM_THREADS_SYMBOL not in state.sdfg.symbols:
-        return []
     edges = state.scope_subgraph(body, include_entry=True, include_exit=True).edges()
     accesses = [(desc, begins) for desc, unused, begins in access_begins(edges, state.sdfg)]
     # A fold out of an access node names that node, not the output

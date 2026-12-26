@@ -15,6 +15,9 @@ copy per thread::
     map i: y[i] = 0
     map i, j: y[i] += A[i, j]
 
+A nest inside a map runs in one thread, so that pass leaves its axes as they are: here they are ordered at once,
+``map j, i``, the contiguous axis innermost.
+
 The split itself is the GPU's (:func:`~dace.transformation.passes.gpu_specialization.fission_imperfect_kernels.
 split_imperfect_map`); which folds it helps is decided here. The nest stays whole where a reduced axis is as contiguous,
 since a register then holds the sum, and where the body reads through an index table: no order makes that read
@@ -23,13 +26,13 @@ contiguous, so the split only walks the output twice.
 
 from typing import Any
 
-from dace import SDFG, dtypes, properties
+from dace import SDFG, Memlet, dtypes, properties
 from dace.sdfg import nodes, propagation
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.symbolic import is_small_extent
+from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
-from dace.transformation.dataflow import MapCollapse
+from dace.transformation.dataflow import MapCollapse, MapDimShuffle
 from dace.transformation.passes.analysis.scatter_reductions import data_dependent_index
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import contiguous_indexing_axes
 from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import split_imperfect_map
@@ -88,6 +91,18 @@ def reads_through_index(state: SDFGState, fold: nodes.MapEntry) -> bool:
     return False
 
 
+def separate_the_fill(state: SDFGState, fold: nodes.MapEntry) -> None:
+    """Give the map that fills what ``fold`` adds into an access node of its own, ordered before ``fold``: code
+    generation makes the adds atomic where a second map writes the node they end in."""
+    [seed_exit] = [e.src for e in state.in_edges(fold) if e.data.is_empty() and isinstance(e.src, nodes.MapExit)]
+    for edge in list(state.out_edges(seed_exit)):
+        if isinstance(edge.dst, nodes.AccessNode) and state.in_degree(edge.dst) > 1:
+            filled = state.add_access(edge.dst.data)
+            state.add_edge(seed_exit, edge.src_conn, filled, None, edge.data)
+            state.add_nedge(filled, fold, Memlet())
+            state.remove_edge(edge)
+
+
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class SplitSeededFolds(ppl.Pass):
@@ -116,8 +131,10 @@ class SplitSeededFolds(ppl.Pass):
     def split(self, state: SDFGState, entry: nodes.MapEntry) -> bool:
         """Split the nest of ``entry`` if its fold runs faster along one of ``entry``'s axes."""
         sdfg = state.sdfg
+        enclosed = helpers.get_parent_map(state, entry) is not None
         fold = seeded_fold(state, entry)
-        if fold is None or reads_through_index(state, fold):
+        # A nest in a nested SDFG that no map holds may still be shared out, which needs the root's thread count
+        if fold is None or (sdfg.parent_sdfg is not None and not enclosed) or reads_through_index(state, fold):
             return False
         outer = entry.map.params
         block = contiguous_indexing_axes(state, fold, [*outer, *fold.map.params], set(outer))
@@ -128,5 +145,12 @@ class SplitSeededFolds(ppl.Pass):
             return False
         if not split_imperfect_map(state, entry):
             return False
-        MapCollapse.apply_to(sdfg, outer_map_entry=state.entry_node(fold), inner_map_entry=fold, annotate=False)
+        flat, _ = MapCollapse.apply_to(
+            sdfg, outer_map_entry=state.entry_node(fold), inner_map_entry=fold, annotate=False
+        )
+        if enclosed:
+            order = [p for p in flat.map.params if p not in block] + block
+            if order != flat.map.params:
+                MapDimShuffle.apply_to(sdfg, map_entry=flat, options={"parameters": order}, save=False)
+            separate_the_fill(state, flat)
         return True
