@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Expand fill/copy library nodes and multi-element copies to maps for fusion."""
 
+from collections.abc import Callable
 from typing import Any
 
 from dace import SDFG, data, dtypes, symbolic
@@ -67,12 +68,13 @@ def copy_edge_to_lift(state: SDFGState, edge: MultiConnectorEdge) -> bool:
     )
 
 
-def expand_transfer_nodes(sdfg: SDFG) -> int:
-    """Expand every fill and copy library node :func:`expands_to_map` admits to its map and inline it.
+def expand_transfer_nodes(sdfg: SDFG, admits: Callable[[Any, SDFGState], bool] = expands_to_map) -> int:
+    """Expand every fill and copy library node ``admits`` takes to its map and inline it.
 
+    :param admits: :func:`expands_to_map`, or a narrowing of it.
     :returns: how many nodes were expanded.
     """
-    found = [(n, s) for n, s in sdfg.all_nodes_recursive() if expands_to_map(n, s)]
+    found = [(n, s) for n, s in sdfg.all_nodes_recursive() if admits(n, s)]
     for node, state in found:
         for entry in expand_in_place(node, state, MAP_EXPANSION[type(node)]):
             # The expansion picks a schedule for where the node sits (one core inside a parallel map); the
