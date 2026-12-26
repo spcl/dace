@@ -8,7 +8,7 @@ from collections import defaultdict
 import networkx as nx
 
 import dace
-from dace import data, symbolic, utils
+from dace import data, subsets, symbolic, utils
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import negate_expr
 from dace.memlet import Memlet
@@ -414,6 +414,14 @@ def _prepare_schedule_tree_edges(
                 # is normalized to the source, with ``other_subset`` as the destination subset. This does not depend on
                 # whether the copy goes into a scope, out of a scope, or stays in the same scope.
                 new_memlet = normalize_memlet(sdfg, state, e, src.data)
+                if new_memlet._is_data_src is False and new_memlet.data == src.data == dst.data:
+                    # ``normalize_memlet`` keeps a copy within one container as is if its memlet is written on the
+                    # destination side. Turn it around, so that ``memlet.subset`` is the subset that is read
+                    read_subset = new_memlet.src_subset
+                    if read_subset is None:
+                        read_subset = subsets.Range.from_array(sdfg.arrays[src.data])
+                    new_memlet.subset, new_memlet.other_subset = read_subset, new_memlet.dst_subset
+                    new_memlet._is_data_src = True
                 result[e] = tn.CopyNode(target=dst.data, memlet=new_memlet)
 
             scope = state.entry_node(e.dst if mtree.downwards else e.src)
