@@ -914,7 +914,8 @@ def _loop_sdfg(
     """
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [4], dace.float64)
-    sdfg.add_symbol("t", dace.int64)
+    if not structured:  # A loop region binds its own variable
+        sdfg.add_symbol("t", dace.int64)
     sdfg.add_symbol("n", dace.int64)
     sdfg.add_array("zero", [1], dace.int64)
     sdfg.add_transient("tmp", [dace.symbolic.pystr_to_symbolic(size)], dace.float64, **descriptor)
@@ -1024,11 +1025,10 @@ def test_nested_loops(size, loops):
     sdfg.add_array("A", [1], dace.float64)
     sdfg.add_array("sizes", [3], dace.int64)
     sdfg.add_symbol("n", dace.int64)
-    sdfg.add_transient("tmp", [dace.symbolic.pystr_to_symbolic(size)], dace.float64)
+    tmp = dace.data.Array(dace.float64, [dace.symbolic.pystr_to_symbolic(size)], transient=True)
+    sdfg.add_datadesc("tmp", tmp, bound_names={"j", "k"})
     parent = sdfg
     for variable in ("i", "j", "k"):
-        if variable not in sdfg.symbols:  # Symbols in the size already exist
-            sdfg.add_symbol(variable, dace.int64)
         loop = LoopRegion(
             f"loop_{variable}", f"{variable} < 3", variable, f"{variable} = 0", f"{variable} = {variable} + 1"
         )
@@ -1076,8 +1076,7 @@ def _nested_loops(levels_up: int, size: int | str = 4) -> dace.SDFG:
     """Three nested loops, where the innermost one uses ``tmp``. The symbol ``n`` is assigned in the outermost loop."""
     sdfg = dace.SDFG(f"region_level_{levels_up}".replace("-", "m"))
     sdfg.add_array("A", [1], dace.float64)
-    for symbol in ("i", "j", "k", "n"):
-        sdfg.add_symbol(symbol, dace.int64)
+    sdfg.add_symbol("n", dace.int64)
     shape = [dace.symbolic.pystr_to_symbolic(size)]
     sdfg.add_transient("tmp", shape, dace.float64, lifetime=AllocationLifetime.Region(levels_up=levels_up))
     parent = sdfg
@@ -1126,7 +1125,6 @@ def test_region_kinds(kind):
     for levels_up, loops, in_region in ((0, 1, True), (1, 1, False), (2, 0, False), (-1, 0, False), (-2, 1, False)):
         sdfg = dace.SDFG(f"region_kind_{kind.replace(' ', '_')}_{levels_up}".replace("-", "m"))
         sdfg.add_array("A", [1], dace.float64)
-        sdfg.add_symbol("i", dace.int64)
         sdfg.add_transient("tmp", [4], dace.float64, lifetime=AllocationLifetime.Region(levels_up=levels_up))
         loop = LoopRegion("loop", "i < 3", "i", "i = 0", "i = i + 1")
         sdfg.add_node(loop, is_start_block=True)
@@ -1162,7 +1160,6 @@ def test_region_with_continue():
     """If a branch may end the iteration, an allocation before the branch would not be freed."""
     sdfg = dace.SDFG("region_with_continue")
     sdfg.add_array("A", [1], dace.float64)
-    sdfg.add_symbol("i", dace.int64)
     sdfg.add_transient("tmp", [4], dace.float64, lifetime=AllocationLifetime.Region(levels_up=1))
     loop = LoopRegion("loop", "i < 3", "i", "i = 0", "i = i + 1")
     sdfg.add_node(loop, is_start_block=True)
@@ -1232,7 +1229,6 @@ def test_levels_do_not_cross_sdfgs(levels_up):
     nested = dace.SDFG("nested")
     nested.add_array("A", [1], dace.float64)
     nested.add_symbol("i", dace.int64)
-    nested.add_symbol("k", dace.int64)
     lifetime = AllocationLifetime.Automatic if levels_up is None else AllocationLifetime.Region(levels_up=levels_up)
     nested.add_transient("tmp", [4], dace.float64, lifetime=lifetime)
     inner = LoopRegion("inner", "k < 3", "k", "k = 0", "k = k + 1")

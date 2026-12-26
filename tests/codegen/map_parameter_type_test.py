@@ -106,6 +106,17 @@ def test_dynamic_map_range_declares_connector_type():
     assert headers and all(h.startswith("for (int64_t i = 0;") for h in headers), headers
 
 
+def test_explicit_map_parameter_declaration_overrides_inference():
+    sdfg = _map_sdfg("map_param_type_declared", dace.int32, 0, 9, size=10)
+    state = next(sdfg.states())
+    entry = next(node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry))
+    sdfg.symbol_repo.add("i", dace.int16, at=entry)
+
+    assert entry.new_symbols(sdfg, state, dict(sdfg.symbols))["i"] is dace.int16
+    headers = _loop_headers(sdfg)
+    assert headers and all(header.startswith("for (int16_t i = 0;") for header in headers), headers
+
+
 def test_64bit_iteration_does_not_overflow():
     """Stepping a parameter past 2**31 requires the 64-bit declaration: an ``int`` would overflow."""
     step = 2**30
@@ -135,15 +146,13 @@ def default_conditional(out: dace.int64[M32]):
             out[i] = i
 
 
-def _nested_symbol_types(sdfg: dace.SDFG, name: str) -> list[dace.typeclass]:
-    return [n.sdfg.symbols[name] for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG)]
-
-
 def test_frontend_declares_map_parameter_with_its_range_type():
-    """The body of a map is a nested SDFG, which receives the parameter as a symbol of the type the frontend infers
-    from the range (``start:stop:step``); it must match the map's, or the call narrows the parameter."""
-    assert _nested_symbol_types(strided_conditional.to_sdfg(simplify=True), "i") == [dace.int64]
-    assert _nested_symbol_types(default_conditional.to_sdfg(simplify=True), "i") == [dace.int32]
+    """The emitted map declaration types its parameter from ``start:stop:step``, even when simplification inlines
+    its body into the parent instead of leaving a nested SDFG with an ``i`` parameter."""
+    strided_headers = _loop_headers(strided_conditional.to_sdfg(simplify=True))
+    assert strided_headers and all(header.startswith("for (int64_t i = ") for header in strided_headers)
+    default_headers = _loop_headers(default_conditional.to_sdfg(simplify=True))
+    assert default_headers and all(header.startswith("for (int i = ") for header in default_headers)
 
 
 def test_frontend_map_parameter_beyond_32_bits():
@@ -208,3 +217,4 @@ if __name__ == "__main__":
     test_frontend_map_parameter_beyond_32_bits()
     test_power_bounds_declare_integer_parameters()
     test_consume_pe_index_declares_inferred_type()
+    test_explicit_map_parameter_declaration_overrides_inference()

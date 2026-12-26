@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import copy
 from typing import Any
@@ -10,7 +10,7 @@ from dace import properties, symbolic
 from dace import sdfg as sd
 from dace.data import Scalar
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import LoopRegion, SymbolResolver
 from dace.subsets import Range
 from dace.symbolic import issymbolic, pystr_to_symbolic
 from dace.transformation import pass_pipeline as ppl
@@ -250,6 +250,7 @@ class LoopLocalMemoryReduction(ppl.Pass):
     ) -> list[int | None]:
         k_values = []
         max_indices = self._get_max_indices_before_loop(array_name, sdfg, loop)
+        facts = SymbolResolver().facts_at(loop)
 
         # For each dimension
         for dim in range(len(read_indices[0])):
@@ -294,15 +295,20 @@ class LoopLocalMemoryReduction(ppl.Pass):
             if cond in (False, sp.false):
                 cond = self._writes_precede_reads(array_name, loop)
 
-            # Add positive symbol assumption
-            if self.assume_positive_symbols and issymbolic(cond):
-                pos_syms = {s: sp.Symbol(s.name, positive=True) for s in cond.free_symbols}
-                cond = cond.xreplace(pos_syms)
+            # Requires the facts to prove a symbolic condition
+            if issymbolic(cond):
+                relation = symbolic.comparison_relation(cond)
+                proof_facts = facts
+                if self.assume_positive_symbols:
+                    # Assumed for this check only
+                    proof_facts = facts.with_relations(
+                        symbolic.Relation(symbolic.RelationKind.LT, sp.Integer(0), s) for s in cond.free_symbols
+                    )
+                cond = relation is not None and symbolic.holds(relation, proof_facts)
 
             # Take maximum from previous accesses into account
             try:
                 k = sp.Max(span, max_indices[dim])
-                not cond  # XXX: This ensures the condition can be evaluated. Do not remove.
             except TypeError:
                 k_values.append(None)
                 continue
@@ -501,7 +507,10 @@ class LoopLocalMemoryReduction(ppl.Pass):
         step = symbolic.resolve_symbol_to_constant(loop_analysis.get_loop_stride(loop), sdfg)
         a = a_values.pop() * step
         if a != 0 and any(
-            i[1] % a != 0 for il in collapsed_read_indices + collapsed_all_write_indices for i in il if i[0] != 0
+            not symbolic.is_multiple(i[1], a)
+            for il in collapsed_read_indices + collapsed_all_write_indices
+            for i in il
+            if i[0] != 0
         ):
             return
 

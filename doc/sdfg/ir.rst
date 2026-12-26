@@ -319,6 +319,8 @@ Symbols that are defined outside a state can also be given to an SDFG as paramet
 have symbolic sizes. We say that a symbol that does not have a defined value is a *free symbol*. The free symbols of an
 SDFG have to be added to the symbol store (``sdfg.symbols``) using :func:`~dace.sdfg.sdfg.SDFG.add_symbol`.
 
+The SDFG also stores what is known about their values, see :ref:`sdfg-symbol-facts`.
+
 DaCe also provides a special kind of symbol called :class:`~dace.symbolic.UndefinedSymbol` that represents values which are
 undefined and deferred to runtime. This allows symbolic analysis to continue even when some data container dimensions
 or other symbolic values cannot be determined at analysis time.
@@ -344,6 +346,68 @@ dimensions:
   a = np.random.rand(100)  # Actual size doesn't matter
   b = np.random.rand(20)
   example_with_undefined(a, b)
+
+.. _sdfg-symbol-facts:
+
+Symbol Facts
+~~~~~~~~~~~~
+
+Many transformations are only correct for some symbol values. For example, whether two memory ranges overlap may depend
+on whether ``A > B``. DaCe uses the following terms for what it knows about symbols:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 85
+
+   * - Term
+     - Meaning
+   * - Premise
+     - What the user declares about the inputs of a program.
+   * - Fact
+     - What is known at a point in the program. Facts come from premises and from the program itself, such as the range
+       of an enclosing loop or map.
+   * - Predicate
+     - The sign of one symbol, such as positive or nonzero (:class:`~dace.symbolic_facts.Predicate`).
+   * - Relation
+     - A comparison of two symbolic expressions, such as ``A > B`` or ``A > 2``, or that one divides the other
+       (:class:`~dace.symbolic_facts.Relation`).
+
+Premises are written as predicates or relations:
+
+.. code-block:: python
+
+  N = dace.symbol("N", dace.int64, positive=True)  # A predicate
+  A, B, X = (dace.symbol(name, dace.int64) for name in ("A", "B", "X"))
+  for symbol in (N, A, B, X):
+      sdfg.add_symbol(symbol)
+  sdfg.add_symbol_relation(A > B)  # Between symbols
+  sdfg.add_symbol_relation(A > 2)  # With a constant
+  sdfg.add_symbol_relation("B == 2*X - 7")  # Equality is written as text (or sympy.Eq)
+
+Transformations ask for the facts at a point in the program and query them. The answer is true, false, or unknown, and a
+transformation must treat unknown as "may not hold":
+
+.. code-block:: python
+
+  facts = SymbolResolver().facts_at(state, node)
+  if dace.symbolic.ask(dace.symbolic.as_relation(A > B), facts) is dace.symbolic.Truth.TRUE:
+      ...
+
+The design follows these rules:
+
+* **A symbol is a name.** Its type and premises are stored in the symbol repository of the SDFG (``sdfg.symbol_repo``).
+  Two symbols with the same name in one scope are the same symbol.
+* **Nothing is assumed without a premise.** A symbol has no known sign by default. The one exception is a symbol that
+  gives the size of a data container, which is nonnegative.
+* **Declarations have a scope.** The iterator of a loop, the parameters of a map, and the symbols a state transition
+  assigns can be declared for that scope only, for example ``sdfg.symbol_repo.add("i", dace.int32, at=loop)``. An inner
+  scope that defines the same name hides the outer declaration. State transitions can only declare types.
+* **Premises are checked.** The compiled program checks the premises on its symbols on every call and raises a
+  ``ValueError`` if one does not hold. Validation checks that the premises of a nested SDFG follow from the facts around
+  it. Premises that contradict each other raise an :class:`~dace.symbolic_facts.InconsistentPremisesError`. Relations
+  declared for a loop or map scope are trusted and have no check at runtime.
+* **Assigned symbols lose their premises.** A premise describes the value at the start of the program, so it is not used
+  for a symbol that a state transition assigns.
 
 .. _division-modulo:
 

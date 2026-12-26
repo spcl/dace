@@ -1,7 +1,7 @@
 # Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
 
-from dace.config import Config
 from dace.subsets import Range
+from dace.symbolic import Facts, Relation, RelationKind, SymExpr, symbol
 
 
 def test_integer_overlap_same_step_no_cover():
@@ -100,31 +100,6 @@ def test_ranges_symbolic_boundaries():
     assert subset2.covers_precise(subset1) is False
 
 
-def test_symbolic_boundaries_not_symbolic_positive():
-    """
-    Tests from test_symbolic_boundaries with symbolic_positive flag deactivated.
-    """
-    symbolic_positive = Config.get("optimizer", "symbolic_positive")
-    Config.set("optimizer", "symbolic_positive", value=False)
-
-    subset1 = Range.from_string("N:M:1")
-    subset2 = Range.from_string("N:M:2")
-    assert subset1.covers_precise(subset2)
-    assert subset2.covers_precise(subset1) is False
-
-    subset1 = Range.from_string("N + 1:M:1")
-    subset2 = Range.from_string("N:M:2")
-    assert subset1.covers_precise(subset2) is False
-    assert subset2.covers_precise(subset1) is False
-
-    subset1 = Range.from_string("-N:M:1")
-    subset2 = Range.from_string("N:M:2")
-    assert subset1.covers_precise(subset2) is False
-    assert subset2.covers_precise(subset1) is False
-
-    Config.set("optimizer", "symbolic_positive", value=symbolic_positive)
-
-
 def test_range_indices():
     """
     Tests the handling of indices covering ranges and vice versa.
@@ -197,12 +172,40 @@ def test_index_index():
     assert subset1.covers_precise(subset2)
 
 
+def test_symbolic_step_divides_under_facts():
+    """A range of step ``s`` contains one of step ``k`` from the same start only when the facts say ``s`` divides
+    ``k``."""
+    s, k = symbol("s"), symbol("k")
+    subset1 = Range.from_string("0:100:s")
+    subset2 = Range.from_string("0:100:k")
+    assert subset1.covers_precise(subset2) is False
+    divides = Facts([Relation(RelationKind.DIVIDES, s, k)], frozenset({"s", "k"}))
+    assert subset1.covers_precise(subset2, divides)
+    assert subset2.covers_precise(subset1, divides) is False
+
+
+def test_approximated_start_is_compared_by_its_exact_bound():
+    exact = Range([(symbol("i"), symbol("i") + 4, 1)])
+    approximated = Range([(SymExpr(symbol("i"), 0), symbol("i") + 4, 1)])
+    assert approximated.covers_precise(exact)
+    assert exact.covers_precise(approximated)
+
+
+def test_subsets_of_other_dimensionality_do_not_cover():
+    subset1 = Range.from_string("0:10, 0:10")
+    subset2 = Range.from_string("0:10")
+    assert subset1.covers(subset2) is False
+    assert subset1.covers_precise(subset2) is False
+
+
 if __name__ == "__main__":
     test_integer_overlap_same_step_no_cover()
     test_integer_bounding_box_cover_coprime_step()
     test_integer_same_step_different_start()
     test_integer_bounding_box_symbolic_step()
     test_ranges_symbolic_boundaries()
-    test_symbolic_boundaries_not_symbolic_positive()
     test_range_indices()
     test_index_index()
+    test_symbolic_step_divides_under_facts()
+    test_approximated_start_is_compared_by_its_exact_bound()
+    test_subsets_of_other_dimensionality_do_not_cover()

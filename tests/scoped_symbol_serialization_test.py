@@ -1,11 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Scope-driven symbol-dtype serialization.
-
-A symbol's serialized dtype is a deterministic function of the enclosing-scope
-authority (the SDFG's registered symbols, overridden by any shadowing map/consume
-scope), not of the symbol instance's own (SymPy-cache-stale) dtype. Outside SDFG
-serialization the instance dtype is used.
-"""
+"""Symbol dtypes serialize through the declaring scope, not the symbol instance."""
 
 import json
 
@@ -21,26 +15,30 @@ def _resave(sdfg: dace.SDFG):
 
 
 def test_scope_authority_overrides_and_restores():
-    """The active authority decides the dtype; opening a scope overrides and closing restores it."""
-    sym = symbolic.symbol("x", dtype=dace.int64)
+    """The declaring scope decides the dtype; entering a scope overrides it and leaving the scope restores it."""
+    sdfg = dace.SDFG("scoped")
+    sdfg.add_symbol("x", dace.int64)
+    sdfg.add_array("A", (symbolic.symbol("x", dace.int64),), dace.float64)
+    state = sdfg.add_state()
+    entry = state.add_mapped_tasklet(
+        "m",
+        map_ranges={"i": "0:x"},
+        inputs={},
+        code="b = 1.0",
+        outputs={"b": dace.Memlet(data="A", subset="i")},
+        external_edges=True,
+    )[1]
+    sdfg.symbol_repo.add("i", dace.uint64, at=entry)
 
-    # No scope active: the symbol's own (instance) dtype is used.
-    assert symbolic.serialize_symbolic(sym) == "symbol($x, dtype=dace.int64)"
-
-    with symbolic.serialization_symbol_dtypes({"x": dace.int32}):
-        assert symbolic.serialize_symbolic(sym) == "$x"  # int32 == DEFAULT_SYMBOL_TYPE -> bare
-        with symbolic.serialization_symbol_dtypes({"x": dace.int64}):
-            assert symbolic.serialize_symbolic(sym) == "symbol($x, dtype=dace.int64)"
-        assert symbolic.serialize_symbolic(sym) == "$x"  # inner scope closed, outer restored
-
-    assert symbolic.serialize_symbolic(sym) == "symbol($x, dtype=dace.int64)"  # back to no-scope
-
-
-def test_scope_authority_only_overrides_named_symbols():
-    """The authority overrides only the names it declares; an absent name keeps its own dtype."""
-    sym = symbolic.symbol("y", dtype=dace.int64)
-    with symbolic.serialization_symbol_dtypes({"other": dace.int64}):
-        assert symbolic.serialize_symbolic(sym) == "symbol($y, dtype=dace.int64)"  # absent -> instance
+    s1, s2 = _resave(sdfg)
+    assert s1 == s2
+    for g in (sdfg, dace.SDFG.from_json(json.loads(s1))):
+        st = g.start_block
+        inner = next(n for n in st.nodes() if isinstance(n, dace.nodes.Tasklet))
+        outer = next(n for n in st.data_nodes() if n.data == "A")
+        assert st.symbols_defined_at(inner)["i"] == dace.uint64  # scope opened: its declaration
+        assert "i" not in st.symbols_defined_at(outer)  # scope closed
+        assert st.symbols_defined_at(inner)["x"] == st.symbols_defined_at(outer)["x"] == dace.int64
 
 
 def test_registered_sdfg_symbol_roundtrips_its_dtype():
@@ -51,12 +49,12 @@ def test_registered_sdfg_symbol_roundtrips_its_dtype():
 
     s1, s2 = _resave(sdfg)
     assert s1 == s2
-    assert "symbol($N, dtype=dace.uint64)" in s1
+    assert json.loads(s1)["attributes"]["symbols"]["N"] == "uint64"
 
     restored = dace.SDFG.from_json(json.loads(s1))
     assert restored.symbols["N"] == dace.uint64
     shape_sym = next(iter(restored.arrays["A"].shape[0].free_symbols))
-    assert shape_sym.dtype == dace.uint64
+    assert restored.symbols[shape_sym.name] == dace.uint64
 
 
 def test_map_iterator_dtype_follows_scope():
@@ -77,7 +75,10 @@ def test_map_iterator_dtype_follows_scope():
     s1, s2 = _resave(sdfg)
     assert s1 == s2
     # result_type_of(int32 literal, int64 N) == int64, so the iterator is int64 in scope.
-    assert "symbol($i, dtype=dace.int64)" in s1
+    restored = dace.SDFG.from_json(json.loads(s1))
+    state = restored.start_block
+    tasklet = next(n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet))
+    assert state.symbols_defined_at(tasklet)["i"] == dace.int64
 
 
 def test_nested_symbol_mapping_referencing_outer_map_param_roundtrips():
@@ -121,21 +122,28 @@ def test_nested_symbol_mapping_referencing_outer_map_param_roundtrips():
 
 
 def _subset_symbols(sdfg: dace.SDFG):
-    """``{(data, subset text): {symbol name: dtype}}`` of the symbol instances in every memlet subset."""
+    """``{(data, subset text): {symbol name: dtype}}`` of the symbols in every memlet subset, each resolved through
+    the scope at the memlet."""
     result = {}
     for s in sdfg.all_sdfgs_recursive():
         for state in s.states():
             for e in state.edges():
                 if e.data.subset is None:
                     continue
+                defined = state.symbols_defined_at(e.dst)
                 instances = {}
                 for rng in e.data.subset.ndrange():
                     for bound in rng:
                         for sym in symbolic.pystr_to_symbolic(bound).free_symbols:
-                            instances[sym.name] = sym.dtype
+                            instances[sym.name] = defined[sym.name]
                 if instances:
                     result[(e.data.data, str(e.data.subset))] = instances
     return result
+
+
+def _iterator_dtypes(sdfg: dace.SDFG, name: str) -> list:
+    """The distinct dtypes ``name`` resolves to in the memlet subsets of ``sdfg``."""
+    return sorted({instances[name] for instances in _subset_symbols(sdfg).values() if name in instances}, key=str)
 
 
 _N = dace.symbol("N")
@@ -150,7 +158,7 @@ def _plain(A: dace.float64[_N, 16], B: dace.float64[_N]):
 def test_literal_bound_does_not_widen_the_iteration_symbol():
     """``range(N)`` declares the iterate like any other symbol; the ``0``/``1`` bounds do not widen it."""
     sdfg = _plain.to_sdfg()
-    assert sdfg.symbols["i"] == symbolic.DEFAULT_SYMBOL_TYPE
+    assert _iterator_dtypes(sdfg, "i") == [symbolic.DEFAULT_SYMBOL_TYPE]
 
 
 def test_literal_too_wide_for_the_default_still_widens():
@@ -161,16 +169,8 @@ def test_literal_too_wide_for_the_default_still_widens():
         for k in range(2199023255552):
             A[k] = 1.0
 
-    declared = wide.to_sdfg().symbols["k"]
+    (declared,) = _iterator_dtypes(wide.to_sdfg(), "k")
     assert declared != symbolic.DEFAULT_SYMBOL_TYPE and declared.bytes == 8
-
-
-def test_subset_symbols_agree_with_their_declaration():
-    """A memlet subset's symbol instances must carry the dtype the symbol table declares."""
-    sdfg = _plain.to_sdfg()
-    declared = sdfg.symbols["i"]
-    for key, instances in _subset_symbols(sdfg).items():
-        assert instances.get("i", declared) == declared, f"{key} holds a stale {instances['i']} `i`"
 
 
 def test_loading_does_not_retype_subset_symbols():
@@ -197,6 +197,11 @@ def test_bare_serialization_is_stable_across_a_load():
 
 
 if __name__ == "__main__":
-    import pytest
-
-    pytest.main([__file__, "-v"])
+    test_scope_authority_overrides_and_restores()
+    test_registered_sdfg_symbol_roundtrips_its_dtype()
+    test_map_iterator_dtype_follows_scope()
+    test_nested_symbol_mapping_referencing_outer_map_param_roundtrips()
+    test_literal_bound_does_not_widen_the_iteration_symbol()
+    test_literal_too_wide_for_the_default_still_widens()
+    test_loading_does_not_retype_subset_symbols()
+    test_bare_serialization_is_stable_across_a_load()

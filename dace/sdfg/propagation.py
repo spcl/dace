@@ -9,10 +9,9 @@ import functools
 import itertools
 import warnings
 from collections import deque
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 import sympy
-from sympy import Symbol, ceiling
 from sympy.concrete.summations import Sum
 
 from dace import data, dtypes, registry, subsets, symbolic
@@ -33,10 +32,10 @@ class MemletPattern:
     A pattern match on a memlet subset that can be used for propagation.
     """
 
-    def can_be_applied(self, expressions, variable_context, node_range, orig_edges):
+    def can_be_applied(self, expressions, variable_context, node_range, orig_edges, facts: symbolic.Facts):
         raise NotImplementedError
 
-    def propagate(self, array, expressions, node_range):
+    def propagate(self, array, expressions, node_range, facts: symbolic.Facts):
         raise NotImplementedError
 
 
@@ -45,10 +44,12 @@ class SeparableMemletPattern:
     """Memlet pattern that can be applied to each of the dimensions
     separately."""
 
-    def can_be_applied(self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims):
+    def can_be_applied(
+        self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
+    ):
         raise NotImplementedError
 
-    def propagate(self, array, dim_exprs, node_range):
+    def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
         raise NotImplementedError
 
 
@@ -56,7 +57,7 @@ class SeparableMemletPattern:
 class SeparableMemlet(MemletPattern):
     """Meta-memlet pattern that applies all separable memlet patterns."""
 
-    def can_be_applied(self, expressions, variable_context, node_range, orig_edges):
+    def can_be_applied(self, expressions, variable_context, node_range, orig_edges, facts: symbolic.Facts):
         # Assuming correct dimensionality in each of the expressions
         data_dims = len(expressions[0])
         self.patterns_per_dim = [None] * data_dims
@@ -74,13 +75,13 @@ class SeparableMemlet(MemletPattern):
 
             for pattern_class in SeparableMemletPattern.extensions().keys():
                 smpattern = pattern_class()
-                if smpattern.can_be_applied(dexprs, variable_context, exact_range, orig_edges, dim, data_dims):
+                if smpattern.can_be_applied(dexprs, variable_context, exact_range, orig_edges, dim, data_dims, facts):
                     self.patterns_per_dim[dim] = smpattern
                     break
 
         return None not in self.patterns_per_dim
 
-    def propagate(self, array, expressions, node_range):
+    def propagate(self, array, expressions, node_range, facts: symbolic.Facts):
         result = [(None, None, None)] * len(self.patterns_per_dim)
 
         exact_range = subsets.Range([(_exact(rb), _exact(re), _exact(rs)) for rb, re, rs in node_range])
@@ -94,7 +95,7 @@ class SeparableMemlet(MemletPattern):
                 else:
                     dexprs.append(_exact(expr_i))
 
-            result[i] = smpattern.propagate(array, dexprs, exact_range)
+            result[i] = smpattern.propagate(array, dexprs, exact_range, facts)
 
         # TODO(later): Not necessarily Range (general integer sets)
         return subsets.Range(result)
@@ -106,7 +107,9 @@ class AffineSMemlet(SeparableMemletPattern):
     of the form `a * {index} + b`.
     """
 
-    def can_be_applied(self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims):
+    def can_be_applied(
+        self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
+    ):
 
         params = variable_context[-1]
         defined_vars = variable_context[-2]
@@ -116,7 +119,7 @@ class AffineSMemlet(SeparableMemletPattern):
 
         self.param = None
         self.paramind = None
-        self.mult = None
+        self.multiplier = None
         self.add_min = None
         self.add_max = None
         self.constant_min = None
@@ -164,7 +167,7 @@ class AffineSMemlet(SeparableMemletPattern):
                     return False  # A parameter must match
                 if self.param is not None and param != self.param:
                     return False  # There can only be one parameter
-                if self.mult is not None and multiplier != self.mult:
+                if self.multiplier is not None and multiplier != self.multiplier:
                     return False  # Multiplier must be the same
 
                 self.param = param
@@ -208,8 +211,7 @@ class AffineSMemlet(SeparableMemletPattern):
                     # Map ranges where the last index is not known
                     # exactly are not supported by this pattern.
                     return False
-            # By name: symbols compare by dtype too, and the range may type them differently
-            if not {str(s) for s in node_rb.free_symbols | node_re.free_symbols}.issubset(map(str, defined_vars)):
+            if not (node_rb.free_symbols | node_re.free_symbols).issubset(defined_vars):
                 # Cannot propagate variables only defined in this scope (e.g.,
                 # dynamic map ranges)
                 return False
@@ -219,7 +221,7 @@ class AffineSMemlet(SeparableMemletPattern):
 
         return True
 
-    def propagate(self, array, dim_exprs, node_range):
+    def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
         # Compute the iteration count and the last *visited* index of the map range. For a strided range
         # (``node_rs != 1``) the declared end ``node_re`` is generally not visited; the last visited index is
         # ``node_rlast``. The iteration count is expressed with the exact same ``ceiling`` form that
@@ -263,7 +265,7 @@ class AffineSMemlet(SeparableMemletPattern):
             return (result_begin, re.subs(self.param, node_re).expand(), self.multiplier * node_rs, 1)
 
         # Special case: multiplier < 0
-        if (self.multiplier < 0) == True:
+        if is_negative(self.multiplier, facts):
             result_begin = rb.subs(self.param, node_rlast).expand()
             result_end = re.subs(self.param, node_rb).expand()
 
@@ -298,7 +300,7 @@ class AffineSMemlet(SeparableMemletPattern):
                 candidate_skip = rs
                 candidate_tile = rt * node_rlen
                 candidate_lstart_pt = result_end - result_begin + 1 - candidate_tile
-                if simplify(candidate_lstart_pt / (num_elements / candidate_tile - 1)) == candidate_skip:
+                if simplify(candidate_lstart_pt / (num_elements / candidate_tile - 1), facts) == candidate_skip:
                     result_skip = rs
                     result_tile = rt * node_rlen
                 else:
@@ -310,10 +312,10 @@ class AffineSMemlet(SeparableMemletPattern):
                 result_skip = 1
                 result_tile = 1
 
-        result_begin = simplify(result_begin)
-        result_end = simplify(result_end)
-        result_skip = simplify(result_skip)
-        result_tile = simplify(result_tile)
+        result_begin = simplify(result_begin, facts)
+        result_end = simplify(result_end, facts)
+        result_skip = simplify(result_skip, facts)
+        result_tile = simplify(result_tile, facts)
 
         return (result_begin, result_end, result_skip, result_tile)
 
@@ -326,7 +328,9 @@ class ModuloSMemlet(SeparableMemletPattern):
     Acts as a meta-pattern: Finds the underlying pattern for `f(x)`.
     """
 
-    def can_be_applied(self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims):
+    def can_be_applied(
+        self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
+    ):
         # Pattern does not support unions of expressions
         if len(dim_exprs) > 1:
             return False
@@ -351,14 +355,14 @@ class ModuloSMemlet(SeparableMemletPattern):
         for pattern_class in SeparableMemletPattern.s_smpatterns:
             smpattern = pattern_class()
             if smpattern.can_be_applied(
-                [self.subexpr], variable_context, node_range, orig_edges, dim_index, total_dims
+                [self.subexpr], variable_context, node_range, orig_edges, dim_index, total_dims, facts
             ):
                 self.subpattern = smpattern
 
         return self.subpattern is not None
 
-    def propagate(self, array, dim_exprs, node_range):
-        se_range = self.subpattern.propagate(array, [self.subexpr], node_range)
+    def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
+        se_range = self.subpattern.propagate(array, [self.subexpr], node_range, facts)
 
         # Apply modulo on start and end ranges
         try:
@@ -381,7 +385,9 @@ class ConstantSMemlet(SeparableMemletPattern):
     current scope) expressions.
     """
 
-    def can_be_applied(self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims):
+    def can_be_applied(
+        self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
+    ):
         # Pattern does not support unions of expressions. TODO: Support
         if len(dim_exprs) > 1:
             return False
@@ -413,7 +419,7 @@ class ConstantSMemlet(SeparableMemletPattern):
 
         return True
 
-    def propagate(self, array, dim_exprs, node_range):
+    def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
         if isinstance(dim_exprs[0], tuple):
             return dim_exprs[0]  # Already in range format
         # Convert index to range format
@@ -425,7 +431,9 @@ class GenericSMemlet(SeparableMemletPattern):
     """Separable memlet pattern that detects any expression, and propagates
     interval bounds. Used as a last resort."""
 
-    def can_be_applied(self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims):
+    def can_be_applied(
+        self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
+    ):
         dims = []
         for dim in dim_exprs:
             if isinstance(dim, tuple):
@@ -441,9 +449,7 @@ class GenericSMemlet(SeparableMemletPattern):
             if symbolic.issymbolic(dim):
                 used_symbols.update(dim.free_symbols)
 
-        # By name: symbols compare by dtype too, and the memlet, range and context may type them differently
-        used_names = set(map(str, used_symbols))
-        if not used_names.isdisjoint(map(str, self.params)) and not set(map(str, node_range.free_symbols)).issubset(
+        if not used_symbols.isdisjoint(self.params) and not set(map(str, node_range.free_symbols)).issubset(
             map(str, defined_vars)
         ):
             # Cannot propagate symbols that are undefined in the outer range
@@ -453,7 +459,7 @@ class GenericSMemlet(SeparableMemletPattern):
         # Always matches
         return True
 
-    def propagate(self, array, dim_exprs, node_range):
+    def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
 
         result_begin = None
         result_end = None
@@ -503,9 +509,9 @@ class GenericSMemlet(SeparableMemletPattern):
             # Support for affine expressions with a negative multiplier
             firstindex = pos_firstindex
             lastindex = pos_lastindex
-            if self._negative_affine_transform(rb if result_begin is None else result_begin, idx):
+            if self._negative_affine_transform(rb if result_begin is None else result_begin, idx, facts):
                 firstindex = neg_firstindex
-            if self._negative_affine_transform(re if result_end is None else result_end, idx):
+            if self._negative_affine_transform(re if result_end is None else result_end, idx, facts):
                 lastindex = neg_lastindex
 
             if result_begin is None:
@@ -522,7 +528,7 @@ class GenericSMemlet(SeparableMemletPattern):
 
         return (result_begin, result_end, result_skip, result_tile)
 
-    def _negative_affine_transform(self, expr: sympy.Basic, idx: int) -> bool:
+    def _negative_affine_transform(self, expr: sympy.Basic, idx: int, facts: symbolic.Facts) -> bool:
         """Returns true iff the expression matches an affine transformation with a negative multiplier."""
         if not _maybe_affine_transform(expr):
             return False
@@ -531,7 +537,7 @@ class GenericSMemlet(SeparableMemletPattern):
         b = sympy.Wild("b", exclude=self.params)
         match = expr.match(a * self.params[idx] + b)
 
-        return match is not None and (match[a] < 0) == True
+        return match is not None and is_negative(match[a], facts)
 
 
 def _maybe_affine_transform(expr: sympy.Basic) -> bool:
@@ -541,6 +547,11 @@ def _maybe_affine_transform(expr: sympy.Basic) -> bool:
     coefficients. Matching is kind of slow compared to checking a couple
     properties."""
     return expr.is_Mul or (expr.is_Add and any(arg.is_Mul for arg in expr.args))
+
+
+def is_negative(expr: symbolic.SymbolicType, facts: symbolic.Facts) -> bool:
+    """Whether ``expr`` is provably negative."""
+    return symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, sympy.sympify(expr), sympy.Integer(0)), facts)
 
 
 def _subexpr(dexpr, repldict):
@@ -556,7 +567,7 @@ def _subexpr(dexpr, repldict):
 class ConstantRangeMemlet(MemletPattern):
     """Memlet pattern that matches arbitrary expressions with constant range."""
 
-    def can_be_applied(self, expressions, variable_context, node_range, orig_edges):
+    def can_be_applied(self, expressions, variable_context, node_range, orig_edges, facts: symbolic.Facts):
         constant_range = True
         for dim in node_range:
             for rngelem in dim:  # For (begin, end, skip)
@@ -571,7 +582,7 @@ class ConstantRangeMemlet(MemletPattern):
         return True
 
     # TODO: An integer set library should shine here (unify indices)
-    def propagate(self, array, expressions, node_range):
+    def propagate(self, array, expressions, node_range, facts: symbolic.Facts):
         rng = [(None, None, 1)] * len(array.shape)
         node_range_gen = itertools.starmap(range, node_range)
         for ndind in itertools.product(*tuple(node_range_gen)):
@@ -902,7 +913,7 @@ def propagate_states(sdfg: "SDFG", concretize_dynamic_unbounded: bool = False) -
                     # This resolves ranges based on the order of iteration
                     # variables pushed on to the stack if we're in a nested
                     # loop.
-                    loop_executions = ceiling(((stop + 1) - start) / stride)
+                    loop_executions = symbolic.ceiling_div((stop + 1) - start, stride)
                     for outer_itvar_string in reversed(itvar_stack):
                         outer_range = state.ranges[outer_itvar_string]
                         outer_start = outer_range[0][0]
@@ -911,7 +922,7 @@ def propagate_states(sdfg: "SDFG", concretize_dynamic_unbounded: bool = False) -
                         outer_itvar = symbolic.pystr_to_symbolic(outer_itvar_string)
                         exec_repl = loop_executions.subs({outer_itvar: (outer_itvar * outer_stride + outer_start)})
                         loop_executions = Sum(
-                            exec_repl, (outer_itvar, 0, ceiling((outer_stop - outer_start) / outer_stride))
+                            exec_repl, (outer_itvar, 0, symbolic.ceiling_div(outer_stop - outer_start, outer_stride))
                         )
                     loop_executions = loop_executions.doit()
 
@@ -948,13 +959,11 @@ def propagate_states(sdfg: "SDFG", concretize_dynamic_unbounded: bool = False) -
                             traversal_q.append((oedge.dst, state.executions, False, itvar_stack))
                         if concretize_dynamic_unbounded:
                             # Here we introduce the num_exec symbol and propagate it down the loop.
-                            # We can always assume these symbols to be non-negative.
                             traversal_q.append(
                                 (
                                     unannotated_loop_edge.dst,
-                                    Symbol(
-                                        f"num_execs_{sdfg.cfg_id}_{sdfg.node_id(unannotated_loop_edge.dst)}",
-                                        nonnegative=True,
+                                    symbolic.symbol(
+                                        f"num_execs_{sdfg.cfg_id}_{sdfg.node_id(unannotated_loop_edge.dst)}"
                                     ),
                                     False,
                                     itvar_stack,
@@ -1113,24 +1122,26 @@ def _collect_region_meta_read_candidates(region, candidates) -> None:
             candidates["in"][memlet.data].append(memlet)
 
 
-def _merge_meta_read_candidates(region, border_memlets, arrays) -> None:
+def _merge_meta_read_candidates(region, border_memlets, arrays, symbols: "SymbolResolver") -> None:
     """
     Merge a region's own meta reads (interstate edges, conditions) into border input memlets.
 
     :param region: The control-flow region whose meta reads should be merged.
     :param border_memlets: The accumulated border memlet mapping to update in place.
     :param arrays: The array descriptor mapping of the containing SDFG.
+    :param symbols: The ``SymbolResolver`` of the ongoing propagation.
     :note: ``border_memlets`` mapping is updated in-place.
     """
     candidates = _make_border_memlets(border_memlets, as_lists=True)
     _collect_region_meta_read_candidates(region, candidates)
+    facts = symbols.facts_at(region)
     for connector in border_memlets["in"]:
-        propagated = _propagate_border_memlet_candidates(candidates, arrays, "in", connector)
+        propagated = _propagate_border_memlet_candidates(candidates, arrays, "in", connector, facts)
         if propagated is None:
             continue
         array_name = propagated.data if propagated.data is not None else connector
         border_memlets["in"][connector] = _merge_border_memlet(
-            border_memlets["in"][connector], propagated, arrays[array_name]
+            border_memlets["in"][connector], propagated, arrays[array_name], facts
         )
 
 
@@ -1151,7 +1162,7 @@ def _append_border_memlet_candidates(border_memlets, propagated_memlets) -> None
                 border_memlets[direction][connector].append(memlet)
 
 
-def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data) -> Memlet:
+def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data, facts: symbolic.Facts) -> Memlet:
     """
     Merge two border memlets using union aggregation semantics.
 
@@ -1165,6 +1176,7 @@ def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data) -
     :param incoming: The newly propagated memlet to merge into the result.
     :param array: The array descriptor used to fall back to a full-array subset
                   when subset unioning cannot preserve a more precise result.
+    :param facts: The facts that hold where the memlets are merged.
     :return: The merged memlet.
     """
     if incoming is None:
@@ -1185,14 +1197,14 @@ def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data) -
         result.dynamic = True
         result.volume = 0
     else:
-        result.volume = simplify(result.volume + incoming.volume)
+        result.volume = simplify(result.volume + incoming.volume, facts)
         result.dynamic = result.dynamic or incoming.dynamic
 
     if incoming.subset is not None:
         if result.subset is not None:
             if result.subset.dims() != incoming.subset.dims():
                 raise ValueError("Cannot merge subset ranges of unequal dimension!")
-            result.subset = subsets.union(result.subset, incoming.subset)
+            result.subset = subsets.union(result.subset, incoming.subset, facts)
             if result.subset is None:
                 result.subset = subsets.Range.from_array(array)
         else:
@@ -1201,7 +1213,9 @@ def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data) -
     return result
 
 
-def _merge_border_memlet_upper_bound(existing: Memlet, incoming: Memlet, array: data.Data) -> Memlet:
+def _merge_border_memlet_upper_bound(
+    existing: Memlet, incoming: Memlet, array: data.Data, facts: symbolic.Facts
+) -> Memlet:
     """
     Merge two border memlets using upper-bound conditional semantics.
 
@@ -1215,6 +1229,7 @@ def _merge_border_memlet_upper_bound(existing: Memlet, incoming: Memlet, array: 
                      result.
     :param array: The array descriptor used to fall back to a full-array subset
                   when subset unioning cannot preserve a more precise result.
+    :param facts: The facts that hold where the memlets are merged.
     :return: The merged memlet that conservatively upper-bounds the branches.
     """
     if incoming is None:
@@ -1235,14 +1250,14 @@ def _merge_border_memlet_upper_bound(existing: Memlet, incoming: Memlet, array: 
         result.dynamic = True
         result.volume = 0
     else:
-        result.volume = simplify(sympy.Max(result.volume, incoming.volume))
+        result.volume = simplify(sympy.Max(result.volume, incoming.volume), facts)
         result.dynamic = result.dynamic or incoming.dynamic
 
     if incoming.subset is not None:
         if result.subset is not None:
             if result.subset.dims() != incoming.subset.dims():
                 raise ValueError("Cannot merge subset ranges of unequal dimension!")
-            result.subset = subsets.union(result.subset, incoming.subset)
+            result.subset = subsets.union(result.subset, incoming.subset, facts)
             if result.subset is None:
                 result.subset = subsets.Range.from_array(array)
         else:
@@ -1273,12 +1288,19 @@ def _positive_step_range(start, stop, step):
     # This inequality needs to be checked exactly like this due to
     # constraints in sympy/symbolic expressions, do not simplify!!!
     if (step < 0) == True:
-        start, stop, step = stop + ((start - stop) % -step), start, -step
+        start, stop, step = stop + (0 if step == -1 else (start - stop) % -step), start, -step
     return start, stop, step
 
 
 def _propagate_border_memlet_candidates(
-    candidates, arrays, direction: str, connector: str, params=None, rng=None, scale_by_range: bool = False
+    candidates,
+    arrays,
+    direction: str,
+    connector: str,
+    facts: symbolic.Facts,
+    params=None,
+    rng=None,
+    scale_by_range: bool = False,
 ) -> Memlet:
     """
     Propagate candidate memlets through a symbolic iteration range.
@@ -1294,6 +1316,7 @@ def _propagate_border_memlet_candidates(
                       direction should be propagated.
     :param connector: The connector name whose candidate memlets should be
                       propagated.
+    :param facts: The facts that hold where the candidates are, inside ``rng``.
     :param params: Optional iteration variable names for the propagation range.
                    If omitted together with ``rng``, a dummy singleton range is
                    used.
@@ -1314,20 +1337,20 @@ def _propagate_border_memlet_candidates(
 
     array_name = next((memlet.data for memlet in memlets if memlet.data is not None), connector)
     array = arrays[array_name]
-    propagated = propagate_subset(memlets, array, params, rng, use_dst=(direction == "out"))
+    propagated = propagate_subset(memlets, array, params, rng, facts, use_dst=(direction == "out"))
 
     if any(memlet.dynamic and memlet.volume == 0 for memlet in memlets):
         propagated.dynamic = True
         propagated.volume = 0
     elif not scale_by_range:
-        propagated.volume = simplify(sum(memlet.volume for memlet in memlets))
+        propagated.volume = simplify(sum(memlet.volume for memlet in memlets), facts)
         propagated.dynamic = any(memlet.dynamic for memlet in memlets)
 
     propagated.other_subset = None
     return propagated
 
 
-def _propagate_state_border_memlets(state: "SDFGState", border_memlets, arrays) -> None:
+def _propagate_state_border_memlets(state: "SDFGState", border_memlets, arrays, symbols: "SymbolResolver") -> None:
     """
     Propagate all connector-adjacent memlets contributed by one state.
 
@@ -1340,10 +1363,12 @@ def _propagate_state_border_memlets(state: "SDFGState", border_memlets, arrays) 
     :param border_memlets: The accumulated border memlet mapping to update.
     :param arrays: The array descriptor mapping used for propagation and merge
                    fallback behavior.
+    :param symbols: The ``SymbolResolver`` of the ongoing propagation.
     :note: The ``border_memlets`` mapping is updated in-place.
     """
     candidates = _make_border_memlets(border_memlets, as_lists=True)
     _collect_state_border_memlet_candidates(state, candidates)
+    facts = symbols.facts_at(state)
 
     params = []
     ranges = []
@@ -1364,6 +1389,7 @@ def _propagate_state_border_memlets(state: "SDFGState", border_memlets, arrays) 
                 arrays,
                 direction,
                 connector,
+                facts,
                 params=params,
                 rng=rng,
                 scale_by_range=False,
@@ -1378,13 +1404,14 @@ def _propagate_state_border_memlets(state: "SDFGState", border_memlets, arrays) 
                 propagated.volume = 0
             else:
                 propagated.volume = simplify(
-                    sum(memlet.volume for memlet in candidates[direction][connector]) * state.executions
+                    sum(memlet.volume for memlet in candidates[direction][connector]) * state.executions,
+                    facts,
                 )
                 propagated.dynamic = propagated.dynamic or state.dynamic_executions
 
             array_name = propagated.data if propagated.data is not None else connector
             border_memlets[direction][connector] = _merge_border_memlet(
-                border_memlets[direction][connector], propagated, arrays[array_name]
+                border_memlets[direction][connector], propagated, arrays[array_name], facts
             )
 
 
@@ -1471,9 +1498,9 @@ def propagate_memlets_nested_sdfg(
     # their own propagate_memlets implementations.
     for block in sdfg.nodes():
         if isinstance(block, SDFGState):
-            _propagate_state_border_memlets(block, border_memlets, sdfg.arrays)
+            _propagate_state_border_memlets(block, border_memlets, sdfg.arrays, symbols)
         elif isinstance(block, AbstractControlFlowRegion):
-            block.propagate_memlets(border_memlets)
+            block.propagate_memlets(border_memlets, symbols)
 
     # Make sure any potential NSDFG symbol mapping is correctly reversed
     # when propagating out.
@@ -1848,9 +1875,13 @@ def propagate_memlet(
 
     # Propagate subset
     if isinstance(entry_node, nodes.MapEntry):
+        from dace.sdfg.state import SDFGState, StateSubgraphView, SymbolResolver  # Avoid import loop
+
+        state = cast(SDFGState, dfg_state.graph if isinstance(dfg_state, StateSubgraphView) else dfg_state)
+        facts = (symbols if symbols is not None else SymbolResolver()).facts_in_scope(state, entry_node)
         mapnode = entry_node.map
         return propagate_subset(
-            aggdata, arr, mapnode.params, mapnode.range, defined_variables=defined_vars, use_dst=use_dst
+            aggdata, arr, mapnode.params, mapnode.range, facts, defined_variables=defined_vars, use_dst=use_dst
         )
 
     elif isinstance(entry_node, nodes.ConsumeEntry):
@@ -1871,6 +1902,7 @@ def propagate_subset(
     arr: data.Data,
     params: list[str],
     rng: subsets.Subset,
+    facts: symbolic.Facts = symbolic.Facts.none(),
     *,
     defined_variables: set[symbolic.SymbolicType] = None,
     undefined_variables: set[symbolic.SymbolicType] = None,
@@ -1885,6 +1917,8 @@ def propagate_subset(
     :param params: A list of variable names.
     :param rng: A subset with dimensionality len(params) that contains the
                 range to propagate with.
+    :param facts: The facts that hold where the memlets are, for some value of ``params`` in ``rng``: their images
+                  are united, and are only accessed when the range is not empty.
     :param defined_variables: A set of symbols defined that will remain the
                               same throughout propagation. If None, assumes
                               that all symbols outside of ``params``, except
@@ -1909,10 +1943,8 @@ def propagate_subset(
     else:
         defined_variables = set(defined_variables)
 
-    # Symbols compare by name *and* dtype, so match (un)defined variables by name
-    undefined_names = set(map(str, undefined_variables)) if undefined_variables is not None else set()
-    if undefined_names:
-        defined_variables = {v for v in defined_variables if str(v) not in undefined_names}
+    if undefined_variables:
+        defined_variables -= {symbolic.pystr_to_symbolic(p) for p in undefined_variables}
 
     # Propagate subset
     param_symbols = [symbolic.pystr_to_symbolic(p) for p in params]
@@ -1937,12 +1969,11 @@ def propagate_subset(
             subset = src
         else:
             subset = md.subset
-        subset = _with_param_symbols(subset, param_symbols)
 
         for pclass in MemletPattern.extensions():
             pattern = pclass()
-            if pattern.can_be_applied([subset], variable_context, rng, [md]):
-                tmp_subset = pattern.propagate(arr, [subset], rng)
+            if pattern.can_be_applied([subset], variable_context, rng, [md], facts):
+                tmp_subset = pattern.propagate(arr, [subset], rng, facts)
                 break
         else:
             # No patterns found. Propagate the entire array whenever symbols are used.
@@ -1960,7 +1991,7 @@ def propagate_subset(
                     fsyms = _freesyms(sdim)
                     fsyms_str = set(map(str, fsyms))
                     contains_params |= len(fsyms_str & paramset) != 0
-                    contains_undefs |= len(fsyms_str & undefined_names) != 0
+                    contains_undefs |= len(fsyms_str & set(map(str, undefined_variables or ()))) != 0
                 if contains_params or contains_undefs:
                     tmp_subset_rng.append(ea)
                 else:
@@ -1976,7 +2007,7 @@ def propagate_subset(
             new_subset = tmp_subset
         else:
             old_subset = new_subset
-            new_subset = subsets.union(new_subset, tmp_subset)
+            new_subset = subsets.union(new_subset, tmp_subset, facts)
             if new_subset is None:
                 warnings.warn(f"Subset union failed between {old_subset} and {tmp_subset} ")
                 break
@@ -1994,7 +2025,9 @@ def propagate_subset(
     # Propagate volume:
     # Number of accesses in the propagated memlet is the sum of the internal
     # number of accesses times the size of the map range set (unbounded dynamic)
-    new_memlet.volume = simplify(sum(m.volume for m in memlets) * functools.reduce(lambda a, b: a * b, rng.size(), 1))
+    new_memlet.volume = simplify(
+        sum(m.volume for m in memlets) * functools.reduce(lambda a, b: a * b, rng.size(), 1), facts
+    )
     if any(m.dynamic for m in memlets):
         new_memlet.dynamic = True
     # The subset is propagated through the exact part of ``SymExpr`` range bounds, but ``Range.size`` counts the
@@ -2008,35 +2041,6 @@ def propagate_subset(
         new_memlet.volume = 0
 
     return new_memlet
-
-
-def _with_param_symbols(subset: subsets.Subset, params: list[symbolic.symbol]) -> subsets.Subset:
-    """
-    Returns the subset with every symbol named like a parameter replaced by that parameter's own symbol object.
-
-    Parameters are plain names, but a memlet may spell the same name with a symbol of another dtype (e.g., a typed
-    loop variable). Symbols compare by name *and* dtype, and the memlet patterns match parameters structurally, so
-    such a symbol would otherwise pass for a parameter-independent one.
-
-    :param subset: The subset to reconcile. It is not modified; a copy is returned if any symbol is replaced.
-    :param params: The parameter symbols the patterns match against.
-    :return: The subset, or a reconciled copy of it.
-    """
-    if not isinstance(subset, subsets.Range):
-        return subset
-    by_name = {p.name: p for p in params}
-    exprs = [
-        part
-        for dim in subset.ranges
-        for e in dim
-        for part in ((e.expr, e.approx) if isinstance(e, symbolic.SymExpr) else (e,))
-    ]
-    stale = {s: by_name[s.name] for e in exprs for s in _freesyms(e) if s.name in by_name and s != by_name[s.name]}
-    if not stale:
-        return subset
-    subset = copy.deepcopy(subset)
-    subset.replace(stale)
-    return subset
 
 
 def _freesyms(expr) -> set:

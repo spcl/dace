@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 from typing import TYPE_CHECKING
 
@@ -540,11 +540,10 @@ def _get_assign_tasklet(
                 memlet_access_iterators.append(str(element[0]))
             else:
                 # This is a range tuple we need to add an iterator for
-                # Create a random new free symbol
-                free_symbol = forward_state.sdfg.find_new_symbol("si")
-
-                # Add the new symbol here so that find_new_symbol doesn't return it again
-                forward_state.sdfg.add_symbol(free_symbol, dtypes.int64)
+                # Picks a map parameter name unused by the SDFG and earlier dimensions
+                free_symbol, index = "si", 0
+                while free_symbol in param_dict or forward_state.sdfg.is_name_used(free_symbol):
+                    free_symbol, index = f"si_{index}", index + 1
                 memlet_access_iterators.append(free_symbol)
                 param_dict.update({free_symbol: element})
 
@@ -683,21 +682,8 @@ def _get_symbol_upper_bound_from_loop(
                 # Check if the loop variable has a negative coefficient
                 # by extracting the coefficient from the affine expression
                 s_expr = symbolic.pystr_to_symbolic(s) if isinstance(s, str) else s
-                # Find the actual symbol in the expression that matches loop_index by name
-                loop_symbol = None
-                for sym in s_expr.free_symbols:
-                    if str(sym) == loop_index:
-                        loop_symbol = sym
-                        break
-
-                # Extract the coefficient of the loop variable
-                if loop_symbol is not None:
-                    coeff = s_expr.coeff(loop_symbol)
-                    # If coefficient is negative we need to use smallest instead of largest
-                    matched = coeff is not None and (coeff < 0) == True
-                else:
-                    # Loop variable not found in expression
-                    matched = False
+                # If coefficient is negative we need to use smallest instead of largest
+                matched = (s_expr.coeff(symbolic.symbol(loop_index)) < 0) == True
                 smallest, largest = ad_utils.get_loop_end(start, end, l)
                 if not matched:
                     loop_size = largest

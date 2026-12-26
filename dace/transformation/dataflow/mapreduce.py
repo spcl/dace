@@ -3,7 +3,6 @@
 transformation."""
 
 from dace import data as dt
-from dace import subsets, symbolic
 from dace.memlet import Memlet
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, SDFGState, nodes
@@ -11,17 +10,6 @@ from dace.sdfg import utils as sdutil
 from dace.transformation import transformation as pm
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_fusion_vertical import MapFusionVertical
-
-
-def _subsets_equal(s1: subsets.Subset, s2: subsets.Subset) -> bool:
-    """Compare subsets for equality, tolerating symbols that differ only in SymPy assumptions."""
-    if s1 == s2:
-        return True
-    if not (isinstance(s1, subsets.Range) and isinstance(s2, subsets.Range)):
-        return False
-    return len(s1.ranges) == len(s2.ranges) and all(
-        not symbolic.inequal_symbols(a, b) for r1, r2 in zip(s1.ranges, s2.ranges) for a, b in zip(r1, r2)
-    )
 
 
 @make_properties
@@ -101,10 +89,10 @@ class MapReduceFusion(pm.SingleStateTransformation):
         if tmem.wcr is not None and tmem.wcr != reduce_node.wcr:
             return False
 
-        # Verify that reduction ranges match tasklet map (allowing symbols with differing assumptions).
+        # Verify that reduction ranges match tasklet map
         tout_memlet = graph.in_edges(in_array)[0].data
         rin_memlet = graph.out_edges(in_array)[0].data
-        if not _subsets_equal(tout_memlet.subset, rin_memlet.subset):
+        if tout_memlet.subset != rin_memlet.subset:
             return False
 
         return True
@@ -264,10 +252,10 @@ class MapWCRFusion(pm.SingleStateTransformation):
         ):
             return False
 
-        # Verify that reduction ranges match tasklet map (allowing symbols with differing assumptions).
+        # Verify that reduction ranges match tasklet map
         tout_memlet = graph.in_edges(in_array)[0].data
         rin_memlet = graph.out_edges(in_array)[0].data
-        if not _subsets_equal(tout_memlet.subset, rin_memlet.subset):
+        if tout_memlet.subset != rin_memlet.subset:
             return False
 
         return True

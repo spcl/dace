@@ -25,6 +25,7 @@ from dace.sdfg.state import (
     ControlFlowRegion,
     LoopRegion,
     ReturnBlock,
+    SymbolResolver,
 )
 from dace.sdfg.type_inference import infer_expr_type
 from dace.transformation import helpers
@@ -34,42 +35,7 @@ from dace.transformation.passes.analysis import loop_analysis
 IndexExpr = str | int | symbolic.SymbolicType
 
 
-def _iterations_disjoint(
-    begin: IndexExpr, end: IndexExpr, itersym: symbolic.symbol, step: IndexExpr, extents: dict[str, IndexExpr | None]
-) -> bool:
-    """Whether ``begin:end`` moves by at least its width per iteration. ``extents`` is that of ``_varying_extents``."""
-    begin, itersym = symbolic.equalize_symbols(symbolic.pystr_to_symbolic(begin), itersym)
-    width = symbolic.pystr_to_symbolic(end) - begin + 1
-    for inner in [s for s in begin.free_symbols if s.name in extents]:
-        if extents[inner.name] is None or not begin.diff(inner).is_number:
-            return False
-        width += abs(begin.diff(inner)) * extents[inner.name]
-    # Each argument bounds a clamped end such as ``min(i + 4, N)``
-    clamp = next((term for term in sp.Add.make_args(width) if isinstance(term, sp.Min)), None)
-    widths = [width] if clamp is None else [width - clamp + arg for arg in clamp.args]
-    return any((symbolic.simplify(abs(begin.diff(itersym) * step) - w) >= 0) == True for w in widths)
-
-
-def _varying_extents(loop: LoopRegion) -> dict[str, IndexExpr | None]:
-    """``last - first`` of each symbol that varies inside an iteration of ``loop``, or None if unknown."""
-    extents: dict[str, IndexExpr | None] = dict.fromkeys(loop_varying_symbols(loop))
-    for inner in loop.all_control_flow_regions():
-        if isinstance(inner, LoopRegion) and inner is not loop and inner.loop_variable:
-            first, last = loop_analysis.get_init_assignment(inner), loop_analysis.get_loop_end(inner)
-            if None not in (first, last):
-                extents[inner.loop_variable] = sp.Max(extents[inner.loop_variable] or 0, abs(last - first))
-    return extents
-
-
-def _check_range(
-    subset: subsets.Subset,
-    a: IndexExpr,
-    itersym: symbolic.symbol,
-    b: IndexExpr,
-    step: IndexExpr,
-    extents: dict[str, IndexExpr | None] | None = None,
-) -> bool:
-    """Whether a dimension of ``subset`` moves with ``itersym``; given ``extents``, without overlap of iterations."""
+def _check_range(subset: subsets.Subset, a: IndexExpr, itersym: symbolic.symbol, b: IndexExpr, step: IndexExpr) -> bool:
     found = False
     for rb, re, _ in subset.ndrange():
         if rb != 0:
@@ -84,23 +50,57 @@ def _check_range(
                 continue
             if (abs(m[a]) >= 1) != True:
                 continue
-        if extents is not None and not _iterations_disjoint(rb, re, itersym, step, extents):
-            continue
         found = True
         break
     return found
 
 
+def writes_disjoint_elements(
+    subset: subsets.Subset, itervar: str, step: IndexExpr, varying: OrderedSet[str], facts: symbolic.Facts
+) -> bool:
+    """Whether two iterations write disjoint ranges in some dimension. ``varying`` symbols may differ between them."""
+    step = symbolic.pystr_to_symbolic(step)
+    direction = -1 if (step < 0) == True else 1
+    names = {itervar, *varying, *(str(s) for s in subset.free_symbols if str(s).startswith(NESTED_PREFIX))}
+    later = {name: sp.Symbol(f"later:{name}") for name in names}
+    first, second = (symbolic.symbol(itervar), later[itervar])[::direction]
+    known = [relation for relation in facts.known() if symbolic.relation_names(relation) & names]
+    ordered = [
+        symbolic.Relation(symbolic.RelationKind.LE, first + distance, second) for distance in (1, step * direction)
+    ]
+    try:
+        both = symbolic.Facts(
+            [*facts.known(), *(relation.replaced(later) for relation in known), *ordered],
+            facts.integers | {str(later[name]) for name in names & facts.integers},
+        )
+    except symbolic.InconsistentPremisesError:
+        return True  # The loop has no second iteration
+    for rb, re, _ in subset.ndrange():
+        begin, end = symbolic.pystr_to_symbolic(rb), symbolic.pystr_to_symbolic(re)
+        # Each argument bounds a clamped end such as ``min(i + 4, N)``
+        clamp = next((term for term in sp.Add.make_args(end) if isinstance(term, sp.Min)), None)
+        for bound in [end] if clamp is None else [end - clamp + arg for arg in clamp.args]:
+            later_begin, later_bound = (symbolic.replace_symbols(side, later) for side in (begin, bound))
+            if symbolic.provably_le(bound + 1, later_begin, both) or symbolic.provably_le(later_bound + 1, begin, both):
+                return True
+    return False
+
+
+#: Marks a symbol a nested SDFG does not take from outside
+NESTED_PREFIX = "nested:"
+
+
 def _through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG) -> subsets.Subset:
-    """Copy of an inner ``subset`` in terms of the outer symbols; matches by name, so the inner
-    symbol's dtype does not matter."""
+    """Copy of an inner ``subset`` in terms of the outer symbols, matched by name. Unmapped symbols get
+    ``NESTED_PREFIX``."""
     outer = copy.deepcopy(subset)
     inner_syms = {s for rng in outer.ndrange() for x in rng if symbolic.issymbolic(x) for s in x.free_symbols}
     outer.replace(
         {
             s: symbolic.pystr_to_symbolic(nsdfg_node.symbol_mapping[s.name])
-            for s in inner_syms
             if s.name in nsdfg_node.symbol_mapping
+            else sp.Symbol(NESTED_PREFIX + s.name)
+            for s in inner_syms
         }
     )
     return outer
@@ -109,11 +109,10 @@ def _through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG
 def _nested_writes_iter_indexed(
     nsdfg_node: nodes.NestedSDFG,
     conn: str,
-    itersym: symbolic.symbol,
-    a: IndexExpr,
-    b: IndexExpr,
+    itervar: str,
     step: IndexExpr,
-    extents: dict[str, IndexExpr | None],
+    varying: OrderedSet[str],
+    facts: symbolic.Facts,
 ) -> bool:
     """Every write to ``conn`` inside ``nsdfg_node`` is ``a*i+b``-indexed; the connector memlet is
     the union over the loop, so read the inner subsets through ``symbol_mapping``."""
@@ -126,7 +125,7 @@ def _nested_writes_iter_indexed(
                 if e.data is None or e.data.wcr is not None:
                     return False
                 if isinstance(e.src, nodes.NestedSDFG):
-                    if not _nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step, extents):
+                    if not _nested_writes_iter_indexed(e.src, e.src_conn, itervar, step, varying, facts):
                         return False
                     found = True
                     continue
@@ -134,9 +133,7 @@ def _nested_writes_iter_indexed(
                 if dst_subset is None:
                     return False
                 outer = _through_symbol_mapping(dst_subset, nsdfg_node)
-                # The nested SDFG's own symbols may vary
-                own = dict.fromkeys({str(s) for s in dst_subset.free_symbols} - nsdfg_node.symbol_mapping.keys())
-                if not _check_range(outer, a, itersym, b, step, {**extents, **own}):
+                if not writes_disjoint_elements(outer, itervar, step, varying, facts):
                     return False
                 found = True
     return found
@@ -191,7 +188,7 @@ def _affine_coeffs(
     """``(a, b)`` with ``expr == a*itersym + b``, or ``None`` if not affine. Derivative and
     value at zero, since ``expand`` + ``coeff`` hung on tiled indices; a derivative still naming
     ``itersym`` is the degree test."""
-    e, itersym = symbolic.equalize_symbols(symbolic.pystr_to_symbolic(expr), itersym)
+    e = symbolic.pystr_to_symbolic(expr)
     if not e.is_polynomial(itersym):
         return None
     a = sp.diff(e, itersym)
@@ -202,7 +199,7 @@ def _affine_coeffs(
 
 def _same_injective_index(idx1: IndexExpr, idx2: IndexExpr, itersym: symbolic.symbol) -> bool:
     """True iff ``idx1`` and ``idx2`` are the same injective affine ``a*i+b`` (``a != 0``) of ``itersym``."""
-    e1, e2 = symbolic.equalize_symbols(symbolic.pystr_to_symbolic(idx1), symbolic.pystr_to_symbolic(idx2))
+    e1, e2 = symbolic.pystr_to_symbolic(idx1), symbolic.pystr_to_symbolic(idx2)
     coeffs = _affine_coeffs(e1, itersym)
     return coeffs is not None and coeffs[0] != 0 and sp.simplify(e1 - e2) == 0
 
@@ -309,7 +306,7 @@ def _collision_forces_same_iteration(
         if any(str(s) in varying for s in x1.free_symbols) or any(str(s) in varying for s in x2.free_symbols):
             return False
         eqs.append(sp.expand(x1.subs(itersym, p) - x2.subs(itersym, q)))
-        params |= {s for s in (set(x1.free_symbols) | set(x2.free_symbols)) if str(s) != str(itersym)}
+        params |= (x1.free_symbols | x2.free_symbols) - {itersym}
     monomials = [p, q] + list(params)
     # Affine only: on ``A[i*i]`` a linear certificate lies.
     for eq in eqs:
@@ -550,8 +547,11 @@ class LoopToMap(xf.MultiStateTransformation):
         a = sp.Wild("a", exclude=[itersym])
         b = sp.Wild("b", exclude=[itersym])
 
-        extents = _varying_extents(self.loop)
+        varying = loop_varying_symbols(self.loop)
+        resolver = SymbolResolver()
+
         for state in loop_states:
+            facts = resolver.facts_at(state)
             for dn in state.data_nodes():
                 if dn.data not in other_access_nodes:
                     continue
@@ -563,16 +563,18 @@ class LoopToMap(xf.MultiStateTransformation):
                             continue
                         if e.data.dynamic and e.data.wcr is None:
                             dst_subset = e.data.get_dst_subset(e, state)
-                            if not (dst_subset and _check_range(dst_subset, a, itersym, b, step, extents)):
+                            if not (dst_subset and writes_disjoint_elements(dst_subset, itervar, step, varying, facts)):
                                 return False
 
                         # Unique per iteration: ``a*i+b`` with ``|a| >= 1`` and ``i`` used.
                         if e.data.wcr is None:
                             dst_subset = e.data.get_dst_subset(e, state)
-                            ok = bool(dst_subset) and _check_range(dst_subset, a, itersym, b, step, extents)
+                            ok = bool(dst_subset) and writes_disjoint_elements(
+                                dst_subset, itervar, step, varying, facts
+                            )
                             # The connector memlet hides the inner per-iteration write.
                             if not ok and isinstance(e.src, nodes.NestedSDFG):
-                                ok = _nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step, extents)
+                                ok = _nested_writes_iter_indexed(e.src, e.src_conn, itervar, step, varying, facts)
                                 if ok and not _nested_reads_match_writes(e.src, e.src_conn, itersym, a, b, step):
                                     ok = False
                             if not ok and not permissive:
@@ -595,8 +597,6 @@ class LoopToMap(xf.MultiStateTransformation):
                         continue
                     if not _check_range(src_subset, a, itersym, b, step) and not permissive:
                         return False
-
-        varying = loop_varying_symbols(self.loop)
 
         # Two injective writes still collide across iterations (``A[5*i]``, ``A[3*i]`` at 15).
         for data, mmlts in write_memlets.items():
@@ -718,6 +718,7 @@ class LoopToMap(xf.MultiStateTransformation):
         a = sp.Wild("a", exclude=[itersym])
         b = sp.Wild("b", exclude=[itersym])
         data = mmlt.data
+        facts = SymbolResolver().facts_at(self.loop)
 
         if mmlt.dynamic and mmlt.src_subset.num_elements() != 1:
             # If pointers are involved, give up
@@ -732,7 +733,7 @@ class LoopToMap(xf.MultiStateTransformation):
             mmlt = align_memlet(state, edge, dst=False)
             data = mmlt.data
 
-        pread = propagate_subset([mmlt], sdfg.arrays[data], [itervar], subsets.Range([(start, end, step)]))
+        pread = propagate_subset([mmlt], sdfg.arrays[data], [itervar], subsets.Range([(start, end, step)]), facts)
         for candidate in write_memlets[data]:
             # Simple case: read and write are in the same subset
             read = src_subset
@@ -757,11 +758,11 @@ class LoopToMap(xf.MultiStateTransformation):
                 continue
             # Propagated read does not overlap with propagated write
             pwrite = propagate_subset(
-                [candidate], sdfg.arrays[data], [itervar], subsets.Range([(start, end, step)]), use_dst=True
+                [candidate], sdfg.arrays[data], [itervar], subsets.Range([(start, end, step)]), facts, use_dst=True
             )
             t_pread = _sanitize_by_index(indices, pread.src_subset if pread.src_subset is not None else pread.subset)
             pwrite = _sanitize_by_index(indices, pwrite.dst_subset if pwrite.dst_subset is not None else pwrite.subset)
-            if subsets.intersects(t_pread, pwrite) is False:
+            if subsets.intersects(t_pread, pwrite, facts) is symbolic.Truth.FALSE:
                 continue
             return False
 
@@ -927,14 +928,16 @@ class LoopToMap(xf.MultiStateTransformation):
         # Add NestedSDFG node
         read_set, write_set = dict.fromkeys(sorted(read_set)), dict.fromkeys(sorted(write_set))
         cnode = body.add_nested_sdfg(nsdfg, read_set, write_set)
+        passed_on: dict[str, dtypes.typeclass] = {}
         if sdfg.parent:
             # Only what the loop body uses: a mapped symbol it never reads is an unused mapping
             used = nsdfg.free_symbols
             for s in sdfg.parent_nsdfg_node.symbol_mapping.keys():
                 if s in used and s not in cnode.symbol_mapping:
                     cnode.symbol_mapping[s] = symbolic.pystr_to_symbolic(s)
-                    # Other passes map symbols without declaring them; type it off the symbol.
-                    nsdfg.symbols[s] = sdfg.symbols.get(s, symbolic.symbol(s).dtype)
+                    # Undeclared mapped symbols get the default type
+                    passed_on[s] = sdfg.symbols.get(s, symbolic.DEFAULT_SYMBOL_TYPE)
+                    nsdfg.add_symbol(s, passed_on[s])
         for name in read_set:
             r = body.add_read(name)
             body.add_edge(r, None, cnode, name, memlet.Memlet.from_array(name, sdfg.arrays[name]))
@@ -947,7 +950,10 @@ class LoopToMap(xf.MultiStateTransformation):
             if sym in sdfg.symbols:
                 sdfg.remove_symbol(sym)
         for sym, dtype in nsymbols.items():
-            nsdfg.symbols[sym] = dtype
+            nsdfg.add_symbol(sym, dtype)
+        for sym, dtype in passed_on.items():
+            if sym not in sdfg.symbols:
+                sdfg.add_symbol(sym, dtype)
 
         # Mapping a symbol the nested SDFG assigns itself desyncs a later pruning pass.
         internally_defined = set()
@@ -962,12 +968,12 @@ class LoopToMap(xf.MultiStateTransformation):
                     continue
                 if sym_name in sdfg.symbols:
                     if sym_name not in nsdfg.symbols:
-                        nsdfg.symbols[sym_name] = sdfg.symbols[sym_name]
+                        nsdfg.add_symbol(sym_name, sdfg.symbols[sym_name])
                     if sym_name not in cnode.symbol_mapping:
                         cnode.symbol_mapping[sym_name] = symbolic.pystr_to_symbolic(sym_name)
 
         # Propagate symbols, where types cannot be inferred
-        alltypes = copy.deepcopy(nsdfg.symbols)
+        alltypes = dict(nsdfg.symbols)
         alltypes.update({k: v.dtype for k, v in nsdfg.arrays.items()})
         for e in self.loop.all_interstate_edges():
             for k, v in e.data.assignments.items():
@@ -989,7 +995,7 @@ class LoopToMap(xf.MultiStateTransformation):
 
                 # Only add explicit type, if it cannot be inferred
                 if vtype is None:
-                    nsdfg.symbols[k] = ktype
+                    nsdfg.add_symbol(k, ktype)
 
         # The registrations above can free a symbol after the mapping was fixed; validation
         # rejects one that is missing, so self-map the leftovers.
@@ -999,7 +1005,7 @@ class LoopToMap(xf.MultiStateTransformation):
                 continue
             cnode.symbol_mapping[sym] = symbolic.pystr_to_symbolic(sym)
             if sym not in nsdfg.symbols and sym in sdfg.symbols:
-                nsdfg.symbols[sym] = sdfg.symbols[sym]
+                nsdfg.add_symbol(sym, sdfg.symbols[sym])
 
         # Maps are ascending
         start, end, step = _positive_step_range(start, end, step)

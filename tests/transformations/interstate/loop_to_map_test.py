@@ -1464,6 +1464,25 @@ def test_ranges_written_by_two_iterations_stay_a_loop(program, applications):
     assert np.array_equal(A, expected)
 
 
+@dace.program
+def read_then_overwrite_rows(A: dace.float64[100, 10], B: dace.float64[10, 10]):
+    for i in range(5):
+        for j in range(10):
+            B[i, j] = A[i + 15, 2]
+        for j in range(10, 26):
+            A[i + j, i] = 1
+
+
+def test_a_write_in_a_sibling_loop_is_not_judged_by_the_facts_of_the_read():
+    """``i = 2`` writes ``A[15, 2]`` at ``j = 13``, which ``i = 0`` reads: the facts at the read bound ``j`` by 9."""
+    sdfg = read_then_overwrite_rows.to_sdfg(simplify=True)
+    transformation = LoopToMap()
+    transformation.loop = next(
+        r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable == "i"
+    )
+    assert not transformation.can_be_applied(transformation.loop.parent_graph, 0, sdfg, False)
+
+
 def test_descending_strided_loop_visits_the_same_elements():
     @dace.program
     def descending(A: dace.float64[11]):
@@ -1478,6 +1497,8 @@ def test_descending_strided_loop_visits_the_same_elements():
 
 
 if __name__ == "__main__":
+    test_transient_read_only_on_interstate_edges_of_two_loops()
+    test_symbol_assigned_in_every_branch_before_its_read()
     test_ranges_written_by_two_iterations_stay_a_loop(scale_growing_range, 0)
     test_ranges_written_by_two_iterations_stay_a_loop(scale_sliding_window, 0)
     test_ranges_written_by_two_iterations_stay_a_loop(write_sliding_window, 0)
@@ -1485,9 +1506,8 @@ if __name__ == "__main__":
     test_ranges_written_by_two_iterations_stay_a_loop(write_diagonals, 0)
     test_ranges_written_by_two_iterations_stay_a_loop(write_tiles, 1)
     test_ranges_written_by_two_iterations_stay_a_loop(write_clamped_tiles, 1)
+    test_a_write_in_a_sibling_loop_is_not_judged_by_the_facts_of_the_read()
     test_descending_strided_loop_visits_the_same_elements()
-    test_transient_read_only_on_interstate_edges_of_two_loops()
-    test_symbol_assigned_in_every_branch_before_its_read()
     parser = argparse.ArgumentParser()
     parser.add_argument("--N", default=16, type=int)
     args = parser.parse_args()

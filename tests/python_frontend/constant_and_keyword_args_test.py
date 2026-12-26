@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests constants, optional, and keyword arguments."""
 
 from types import SimpleNamespace
@@ -84,6 +84,17 @@ def test_var_args_empty():
     arg_aot.compile()
 
 
+def test_var_args_symbolic_dtype():
+    N = dace.symbol("N", dace.int64)
+
+    @dace.program
+    def arg_jit(*args):
+        return args[0] + N
+
+    sdfg = arg_jit.to_sdfg(N + 1)
+    assert sdfg.arrays["__arg0"].dtype == dace.int64
+
+
 def test_var_kwargs_jit():
 
     @dace.program
@@ -105,6 +116,17 @@ def test_var_kwargs_aot():
             return kwargs["A"] + kwargs["B"]
 
         kwarg_aot.compile()
+
+
+def test_var_kwargs_symbolic_dtype():
+    N = dace.symbol("N", dace.int64)
+
+    @dace.program
+    def kwarg_jit(**kwargs):
+        return kwargs["value"] + N
+
+    sdfg = kwarg_jit.to_sdfg(value=N + 1)
+    assert sdfg.arrays["__kwarg_value"].dtype == dace.int64
 
 
 def test_none_arrays():
@@ -722,8 +744,10 @@ if __name__ == "__main__":
     test_var_args_jit()
     test_var_args_aot()
     test_var_args_empty()
+    test_var_args_symbolic_dtype()
     test_var_kwargs_jit()
     test_var_kwargs_aot()
+    test_var_kwargs_symbolic_dtype()
     test_none_arrays()
     test_none_arrays_jit()
     test_none_callables()

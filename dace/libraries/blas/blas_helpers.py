@@ -12,6 +12,7 @@ from dace.codegen.common import sym2cpp
 from dace.libraries.standard.nodes.fill import node as fill
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.state import SymbolResolver
 
 
 def matrix_view(subset) -> tuple[list[Any], list[int]]:
@@ -407,11 +408,12 @@ def reject_overlapping_output(
     :param accumulator: The input the node updates in place, legal on exactly the output's subset.
     """
     write = sdutil.out_edge_with_name(node, state, output).data
+    facts = SymbolResolver().facts_at(state, node)
     for edge in state.in_edges(node):
         read = edge.data
         if read.data != write.data or (edge.dst_conn == accumulator and read.subset == write.subset):
             continue
-        if subsets.intersects(read.subset, write.subset) is True:
+        if subsets.intersects(read.subset, write.subset, facts) is symbolic.Truth.TRUE:
             raise ValueError(f"{node.label}: {output} overlaps {edge.dst_conn} on {read.data}")
 
 

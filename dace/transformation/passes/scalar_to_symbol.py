@@ -19,8 +19,8 @@ from dace.frontend.python import astutils
 from dace.sdfg import SDFG
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutils
-from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.sdfg import InterstateEdge
+from dace.sdfg.state import SymbolResolver
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as passes
 from dace.transformation.transformation import explicit_cf_compatible
@@ -142,6 +142,7 @@ def find_promotable_scalars(sdfg: sd.SDFG, transients_only: bool = True, integer
 
     # Check all occurrences of candidates in SDFG and filter out
     candidates_seen: set[str] = set()
+    resolver = SymbolResolver()
     for state in sdfg.states():
         candidates_in_state: set[str] = set()
 
@@ -255,15 +256,17 @@ def find_promotable_scalars(sdfg: sd.SDFG, transients_only: bool = True, integer
                         # an "attribute" call, e.g., "dace.int64". These calls
                         # are not supported currently by the SymPy-based
                         # symbolic module.
-                        tasklet_types = {
-                            **sdfg.symbols,
-                            **{e.dst_conn: sdfg.arrays[e.data.data].dtype for e in state.in_edges(edge.src)},
-                        }
-                        detector = AttributedCallDetector(tasklet_types)
-                        detector.visit(cb.code[0].value)
-                        if detector.detected:
-                            candidates.remove(candidate)
-                            continue
+                        if any(isinstance(expr, ast.Call) for expr in ast.walk(cb.code[0].value)):
+                            # Symbols defined in the state, including loop variables
+                            tasklet_types = {
+                                **resolver.defined_at(state, edge.src),
+                                **{e.dst_conn: sdfg.arrays[e.data.data].dtype for e in state.in_edges(edge.src)},
+                            }
+                            detector = AttributedCallDetector(tasklet_types)
+                            detector.visit(cb.code[0].value)
+                            if detector.detected:
+                                candidates.remove(candidate)
+                                continue
                     elif cb.language is dtypes.Language.CPP:
                         # Try to match a single C assignment
                         cstr = cb.as_string.strip()
@@ -686,11 +689,11 @@ def remove_scalar_reads(sdfg: sd.SDFG, array_names: dict[str, str]):
                         if e.dst_conn != tmp_symname:
                             dst.sdfg.replace_dict({e.dst_conn: tmp_symname}, replace_keys=False)
                         dst.remove_in_connector(e.dst_conn)
-                        dst.sdfg.symbols[tmp_symname] = sdfg.arrays[node.data].dtype
+                        dst.sdfg.add_symbol(tmp_symname, sdfg.arrays[node.data].dtype)
                         dst.symbol_mapping[tmp_symname] = symname
                     elif isinstance(dst, nodes.EntryNode) and e.dst_conn and not e.dst_conn.startswith("IN_"):
-                        # Dynamic scope input, replace in node
-                        replace_properties_dict(dst, {e.dst_conn: symname})
+                        # Dynamic scope input: replaced by the symbol in the whole scope
+                        state.scope_subgraph(dst).replace_dict({e.dst_conn: symname})
                     elif isinstance(dst, (nodes.EntryNode, nodes.ExitNode)):
                         # Skip
                         continue

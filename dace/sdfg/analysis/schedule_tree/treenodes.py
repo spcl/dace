@@ -84,6 +84,10 @@ class ScheduleTreeNode:
             raise ValueError("Non-root schedule tree node has no parent.")
         return self.parent.get_root()
 
+    def tree_facts(self, root: Optional["ScheduleTreeRoot"] = None) -> symbolic.Facts:
+        """The SDFG facts snapshotted on the tree root; per-scope range facts are not included."""
+        return (root if root is not None else self.get_root()).facts
+
     def input_memlets(self, root: Optional["ScheduleTreeRoot"] = None, **kwargs: dict[str, Any]) -> MemletSet:
         """
         Returns a set of inputs for this node. For scopes, returns the union of its contents.
@@ -166,11 +170,11 @@ class ScheduleTreeScope(ScheduleTreeNode):
         if keep_locals:
             if not inputs:
                 # for outputs we don't need to care about read after write
-                return MemletSet().union(*(gather(c, root) for c in self.children))
+                return MemletSet(facts=self.tree_facts(root)).union(*(gather(c, root) for c in self.children))
 
             # for inputs, make sure read-after-write doesn't show up in inputs
-            result = MemletSet()
-            previously_written = MemletSet()
+            result = MemletSet(facts=self.tree_facts(root))
+            previously_written = MemletSet(facts=self.tree_facts(root))
 
             for child in self.children:
                 c_reads = child.input_memlets(root, **kwargs)
@@ -193,8 +197,8 @@ class ScheduleTreeScope(ScheduleTreeNode):
 
         current_locals = set()
         current_locals |= disallow_propagation
-        result = MemletSet()
-        previously_written = MemletSet()
+        result = MemletSet(facts=self.tree_facts(root))
+        previously_written = MemletSet(facts=self.tree_facts(root))
 
         # Loop over children in order, if any new symbol is defined within this scope (e.g., symbol assignment,
         # dynamic map range), consider it as a new local
@@ -216,6 +220,7 @@ class ScheduleTreeScope(ScheduleTreeNode):
                             root.containers[memlet.data],
                             propagate_keys,
                             propagate_values,
+                            root.facts,
                             undefined_variables=current_locals,
                             use_dst=not inputs,
                         )
@@ -291,7 +296,7 @@ class ScheduleTreeScope(ScheduleTreeNode):
 class ScheduleTreeRoot(ScheduleTreeScope):
     """
     The root of a schedule tree. This is a `ScheduleTreeScope` with additional information on
-    the available descriptors, symbol types, and constants of the tree, aka the descriptor repository.
+    the available descriptors, symbol types, symbolic facts, and constants of the tree.
 
     Each schedule tree has only one `ScheduleTreeRoot`. The `ScheduleTreeRoot` is the only `ScheduleTreeScope`
     without a parent (because it is the root node of the tree).
@@ -300,6 +305,7 @@ class ScheduleTreeRoot(ScheduleTreeScope):
     name: str
     containers: dict[str, data.Data]
     symbols: Mapping[str, dtypes.typeclass | symbolic.symbol]
+    facts: symbolic.Facts
     constants: dict[str, tuple[data.Data, Any]]
     callback_mapping: dict[str, str]
     arg_names: list[str]
@@ -313,6 +319,7 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         *,
         name: str,
         children: list[ScheduleTreeNode],
+        facts: symbolic.Facts | None = None,
         containers: dict[str, data.Data] | None = None,
         symbols: Mapping[str, dtypes.typeclass | symbolic.symbol] | None = None,
         constants: dict[str, tuple[data.Data, Any]] | None = None,
@@ -326,6 +333,7 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         super().__init__(children=children, parent=None)
 
         self.name = name
+        self.facts = facts if facts is not None else symbolic.Facts.none()
         self.containers = containers if containers is not None else dict()
         self.symbols = symbols if symbols is not None else dict()
         self.constants = constants if constants is not None else dict()
@@ -516,7 +524,7 @@ class AssignNode(ScheduleTreeNode):
 
     def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
         root = root if root is not None else self.get_root()
-        return MemletSet(self.edge.get_read_memlets(root.containers, include_scalars=True))
+        return MemletSet(self.edge.get_read_memlets(root.containers, include_scalars=True), facts=self.tree_facts(root))
 
     def output_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
         return MemletSet()
@@ -591,7 +599,7 @@ class ForScope(LoopScope):
     ) -> MemletSet:
         root = root if root is not None else self.get_root()
 
-        result = MemletSet()
+        result = MemletSet(facts=self.tree_facts(root))
         result.update(self.loop.get_meta_read_memlets(arrays=root.containers))
 
         # If loop range is well-formed, use it in propagation
@@ -647,7 +655,7 @@ class WhileScope(LoopScope):
     ) -> MemletSet:
         root = root if root is not None else self.get_root()
 
-        result = MemletSet()
+        result = MemletSet(facts=self.tree_facts(root))
         result.update(self.loop.get_meta_read_memlets(arrays=root.containers))
         result.update(super().input_memlets(root, **kwargs))
         return result
@@ -677,7 +685,7 @@ class DoWhileScope(LoopScope):
     ) -> MemletSet:
         root = root if root is not None else self.get_root()
 
-        result = MemletSet()
+        result = MemletSet(facts=self.tree_facts(root))
         result.update(self.loop.get_meta_read_memlets(arrays=root.containers))
         result.update(super().input_memlets(root, **kwargs))
         return result
@@ -715,7 +723,7 @@ class IfScope(ControlFlowScope):
         **kwargs,
     ) -> MemletSet:
         root = root if root is not None else self.get_root()
-        result = MemletSet()
+        result = MemletSet(facts=self.tree_facts(root))
         result.update(memlets_in_ast(self.condition.code[0], root.containers, include_scalars=True))
         result.update(super().input_memlets(root, **kwargs))
         return result
@@ -801,7 +809,7 @@ class ElifScope(ControlFlowScope):
         **kwargs,
     ) -> MemletSet:
         root = root if root is not None else self.get_root()
-        result = MemletSet()
+        result = MemletSet(facts=self.tree_facts(root))
         result.update(memlets_in_ast(self.condition.code[0], root.containers, include_scalars=True))
         result.update(super().input_memlets(root, **kwargs))
         return result
@@ -935,10 +943,10 @@ class TaskletNode(ScheduleTreeNode):
         return indent * INDENTATION + f"{out_memlets} = tasklet({in_memlets})"
 
     def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
-        return MemletSet(self.in_memlets.values())
+        return MemletSet(self.in_memlets.values(), facts=self.tree_facts(root))
 
     def output_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
-        return MemletSet(self.out_memlets.values())
+        return MemletSet(self.out_memlets.values(), facts=self.tree_facts(root))
 
 
 @dataclass
@@ -987,13 +995,13 @@ class LibraryCall(ScheduleTreeNode):
 
     def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
         if isinstance(self.in_memlets, set):
-            return MemletSet(self.in_memlets)
-        return MemletSet(self.in_memlets.values())
+            return MemletSet(self.in_memlets, facts=self.tree_facts(root))
+        return MemletSet(self.in_memlets.values(), facts=self.tree_facts(root))
 
     def output_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
         if isinstance(self.out_memlets, set):
-            return MemletSet(self.out_memlets)
-        return MemletSet(self.out_memlets.values())
+            return MemletSet(self.out_memlets, facts=self.tree_facts(root))
+        return MemletSet(self.out_memlets.values(), facts=self.tree_facts(root))
 
 
 @dataclass

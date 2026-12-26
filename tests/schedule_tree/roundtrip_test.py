@@ -14,6 +14,7 @@ from dace.sdfg import dealias
 from dace.sdfg.analysis.schedule_tree import tree_to_sdfg as t2s
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import BreakBlock, ConditionalBlock, LoopRegion, NamedRegion, ReturnBlock
+from dace.sdfg.symbol_repo import program_premises
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.transformation import ExpandTransformation
@@ -309,7 +310,8 @@ def _inverted_loop_sdfg(name: str, loop: LoopRegion) -> dace.SDFG:
     """
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [10], dace.float64)
-    sdfg.add_symbol("i", dace.int64)
+    if not loop.loop_variable:
+        sdfg.add_symbol("i", dace.int64)
     init = sdfg.add_state("init", is_start_block=True)
     sdfg.add_node(loop)
     sdfg.add_edge(init, loop, dace.InterstateEdge(assignments={} if loop.loop_variable else {"i": "0"}))
@@ -532,9 +534,9 @@ def _nested_return_sdfg(in_map: bool, in_loop: bool) -> dace.SDFG:
     increment = dace.SDFGState("increment")
     if in_loop:
         # for j in range(3): if j >= N: return; X[0] += 1
-        inner.add_symbol("j", dace.int64)
         loop = LoopRegion("loop", "j < 3", "j", "j = 0", "j = j + 1")
         inner.add_node(loop, is_start_block=True)
+        inner.symbol_repo.add("j", dace.int64, at=loop)
         loop.add_node(increment)
         _add_conditional_return(loop, "j >= N", increment)
     else:
@@ -1269,6 +1271,74 @@ def test_roundtrip_empty_memlet_boundaries(name: str):
     )
 
 
+def test_roundtrip_keeps_what_the_program_checks_on_entry():
+    """Declared facts remain checked after a schedule-tree round trip."""
+    K = dace.symbol("K", dace.int64, positive=True)
+    n, m = dace.symbol("N", dace.int64), dace.symbol("M", dace.int64)
+
+    @dace.program
+    def entry_checks(A: dace.int64[1]):
+        A[0] = K + n + m
+
+    sdfg = entry_checks.to_sdfg()
+    sdfg.add_symbol_relation(n <= m)
+    checked = program_premises(sdfg)
+    assert len(checked) == 2
+
+    roundtripped = t2s.from_schedule_tree(sdfg.as_schedule_tree())
+    assert set(program_premises(roundtripped)) == set(checked)
+
+
+def test_roundtrip_filters_only_descriptor_facts() -> None:
+    sdfg = dace.SDFG("descriptor_facts")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_array("A", ["N"], dace.float64)
+    sdfg.add_state(is_start_block=True)
+    n, m = dace.symbolic.symbol("N"), dace.symbolic.symbol("M")
+    extent_fact = dace.symbolic.Relation(dace.symbolic.RelationKind.LE, 0, n)
+    declared = [
+        dace.symbolic.Relation(dace.symbolic.RelationKind.LE, n, m),
+        dace.symbolic.Relation(dace.symbolic.RelationKind.LE, m, n),
+        dace.symbolic.Relation(dace.symbolic.RelationKind.EQ, n, m),
+    ]
+    for relation in declared:
+        sdfg.add_symbol_relation(relation)
+
+    stree = sdfg.as_schedule_tree()
+    assert dace.symbolic.ask(extent_fact, stree.facts) is dace.symbolic.Truth.TRUE
+    roundtripped = t2s.from_schedule_tree(stree)
+    assert set(roundtripped.symbol_repo.params.relations) == set(declared)
+    assert dace.symbolic.ask(extent_fact, roundtripped.facts()) is dace.symbolic.Truth.TRUE
+
+
+def test_roundtrip_exports_nested_facts_through_symbol_mappings() -> None:
+    outer = dace.SDFG("nested_facts_outer")
+    for name in ("N", "M"):
+        outer.add_symbol(name, dace.int64)
+    n, m = dace.symbolic.symbol("N"), dace.symbolic.symbol("M")
+    equal = dace.symbolic.Relation(dace.symbolic.RelationKind.EQ, n, m)
+    outer.add_symbol_relation(equal)
+
+    inner = dace.SDFG("nested_facts_inner")
+    inner.add_symbol("k", dace.int64)
+    inner.add_symbol("n", dace.int64)
+    inner.add_transient("T", [1], dace.int64)
+    k, inner_n = dace.symbolic.symbol("k"), dace.symbolic.symbol("n")
+    inner.add_symbol_relation(dace.symbolic.Relation(dace.symbolic.RelationKind.LE, k, inner_n))
+    state = inner.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("use", {}, {"o"}, "o = k + n")
+    state.add_edge(tasklet, "o", state.add_write("T"), None, dace.Memlet("T[0]"))
+    outer.add_state(is_start_block=True).add_nested_sdfg(inner, {}, {}, symbol_mapping={"k": "N", "n": "M"})
+
+    mapped = dace.symbolic.Relation(dace.symbolic.RelationKind.LE, n, m)
+    stree = outer.as_schedule_tree()
+    assert {equal, mapped} <= set(stree.facts.relations)
+
+    roundtripped = t2s.from_schedule_tree(stree)
+    assert {equal, mapped} <= set(roundtripped.symbol_repo.params.relations)
+
+
 if __name__ == "__main__":
     test_implicit_inline_and_constants()
     test_name_propagation()
@@ -1319,3 +1389,6 @@ if __name__ == "__main__":
     test_sdfg_metadata()
     for name in _EMPTY_MEMLET_ROUNDTRIPS:
         test_roundtrip_empty_memlet_boundaries(name)
+    test_roundtrip_keeps_what_the_program_checks_on_entry()
+    test_roundtrip_filters_only_descriptor_facts()
+    test_roundtrip_exports_nested_facts_through_symbol_mappings()

@@ -449,7 +449,7 @@ def test_a_reduction_into_an_offset_slice_keeps_the_offset():
 
 
 def test_positive_symbol_preserves_assumptions_on_map_and_fuses():
-    """Positive symbols declared in Python must keep their assumptions on ``@dace.map`` bounds and fuse."""
+    """Positive symbols declared in Python are positive facts of the program, and their map bounds fuse."""
     P = dace.symbol("P", positive=True)
     Q = dace.symbol("Q", positive=True)
 
@@ -467,7 +467,8 @@ def test_positive_symbol_preserves_assumptions_on_map_and_fuses():
 
     sdfg = prog.to_sdfg(simplify=True)
     me = next(n for st in sdfg.states() for n in st.nodes() if isinstance(n, dace.nodes.MapEntry))
-    assert all(s.is_positive for (_, hi, _) in me.map.range.ranges for s in hi.free_symbols)
+    positive = {dace.symbolic.Predicate.POSITIVE}
+    assert all(sdfg.symbol_repo.params.predicates[name] == positive for name in me.map.range.free_symbols)
     assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
 
     a = np.random.default_rng(1).random((6, 5))

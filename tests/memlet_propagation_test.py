@@ -7,6 +7,7 @@ import sympy
 
 import dace
 from dace.sdfg.propagation import GenericSMemlet, propagate_memlets_sdfg, propagate_subset
+from dace.sdfg.state import SymbolResolver
 
 
 def test_conditional():
@@ -157,6 +158,27 @@ def test_nested_conditional_in_loop_in_map():
     assert np.allclose(a_test, a_valid)
 
 
+def test_union_around_loop_does_not_assume_it_runs():
+    """A read before a loop that may not run stays covered: the bound is ``Max(1, N - 1)``."""
+    N = dace.symbol("N")
+    M = dace.symbol("M")
+
+    @dace.program
+    def read_before_loop(A: dace.float64[M], B: dace.float64[M]):
+        for i in dace.map[0:M]:
+            s = A[1]
+            for j in range(2, N):
+                s += A[j]
+            B[i] = s
+
+    sdfg = read_before_loop.to_sdfg(simplify=True)
+    propagate_memlets_sdfg(sdfg)
+
+    state, nsdfg_node = next((s, n) for s in sdfg.states() for n in s.nodes() if isinstance(n, dace.nodes.NestedSDFG))
+    (edge,) = [e for e in state.in_edges(nsdfg_node) if e.data.data == "A"]
+    assert edge.data.subset.ranges == [(1, sympy.Max(1, N - 1), 1)], edge.data.subset
+
+
 def test_strided_write_keeps_the_multiplier():
     """``C[2 * i]`` covers every second element, not the first ``N``.
 
@@ -180,18 +202,21 @@ def test_strided_write_keeps_the_multiplier():
     propagate_memlets_sdfg(sdfg)
 
     state = next(s for s in sdfg.states() if any(isinstance(n, dace.sdfg.nodes.MapExit) for n in s.nodes()))
-    out = next(
-        e.data
+    out_edge = next(
+        e
         for e in state.edges()
         if isinstance(e.src, dace.sdfg.nodes.MapExit)
         and isinstance(e.dst, dace.sdfg.nodes.AccessNode)
         and e.dst.data == "C"
     )
+    out = out_edge.data
 
     assert out.subset.ranges == [(0, 2 * N - 2, 2)], out.subset
     assert out.subset.num_elements() == N, out.subset.num_elements()
     # The written elements must be inside the propagated set; the bug put 2*N-2 outside it.
-    assert out.subset.covers(dace.subsets.Range([(2 * N - 2, 2 * N - 2, 1)]))
+    # The element is written inside the map, so the map runs
+    facts = SymbolResolver().facts_at(state, out_edge.src)
+    assert out.subset.covers(dace.subsets.Range([(2 * N - 2, 2 * N - 2, 1)]), facts)
 
 
 def test_typed_parameter_symbol():
@@ -317,17 +342,19 @@ def test_nested_sdfg_own_constant_is_not_the_outer_symbol_of_the_same_name():
 def test_negative_affine_transform_detects_negative_multiplier():
     """`match[a] < 0 == True` was a chained comparison, so a negative multiplier was never
     detected, and a symbolic one raised a TypeError instead of returning False."""
-    i, j = sympy.symbols("i j", integer=True)
-    n = sympy.Symbol("N", integer=True)
+    i, j, n = (dace.symbol(name) for name in "ijN")
+    facts = dace.symbolic.Facts.none()
+
     pattern = GenericSMemlet()
     pattern.params = [i]
 
-    assert pattern._negative_affine_transform(-2 * i + 3 * j, 0)
-    assert not pattern._negative_affine_transform(2 * i + 3 * j, 0)
-    assert not pattern._negative_affine_transform(n * i + 3 * j, 0)
+    assert pattern._negative_affine_transform(-2 * i + 3 * j, 0, facts)
+    assert not pattern._negative_affine_transform(2 * i + 3 * j, 0, facts)
+    assert not pattern._negative_affine_transform(n * i + 3 * j, 0, facts)
 
     # the interval of a negative multiplier must come out ordered
-    begin, end, _, _ = pattern.propagate(None, (-2 * i + 3 * j, -2 * i + 3 * j, 1), dace.subsets.Range([(0, 10, 1)]))
+    expr = (-2 * i + 3 * j, -2 * i + 3 * j, 1)
+    begin, end, _, _ = pattern.propagate(None, expr, dace.subsets.Range([(0, 10, 1)]), facts)
     assert sympy.simplify(end - begin).is_positive
 
 
@@ -391,6 +418,7 @@ if __name__ == "__main__":
     test_runtime_conditional()
     test_nsdfg_memlet_propagation_with_one_sparse_dimension()
     test_nested_conditional_in_loop_in_map()
+    test_union_around_loop_does_not_assume_it_runs()
     test_strided_write_keeps_the_multiplier()
     test_typed_parameter_symbol()
     test_nested_sdfg_connector_in_mapped_symbols()

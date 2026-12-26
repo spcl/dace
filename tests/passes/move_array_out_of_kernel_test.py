@@ -12,6 +12,7 @@ import dace
 from dace import dtypes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.helpers import nest_state_subgraph
+from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.move_array_out_of_kernel import (
     MoveArrayOutOfKernel,
     lifted_layout,
@@ -475,6 +476,26 @@ def test_a_renamed_lift_gives_a_descendant_the_lifted_descriptor():
         if nested.name in ("producer", "consumer"):
             assert tuple(map(str, nested.arrays["tmp"].shape)) == ("NX", "NZ"), nested.arrays["tmp"].shape
     sdfg.validate()
+
+
+def kernel_with_a_unit_dimension_scratch(storage=GLOBAL) -> dace.SDFG:
+    """``out[i, :] = 2 * a[i, :]`` through ``tmp[1, NZ]``, copied out by a plain edge that code generation lowers to a
+    copy nest seeing ``tmp[0, 0:NZ]`` as ``[NZ]``."""
+    sdfg = dace.SDFG(f"unit_dimension_scratch_{storage.name}")
+    sdfg.add_array("a", [NX, NZ], dace.float64, storage=GLOBAL)
+    sdfg.add_array("out", [NX, NZ], dace.float64, storage=GLOBAL)
+    sdfg.add_array("tmp", [1, NZ], dace.float64, transient=True, storage=storage)
+    state = sdfg.add_state("grid", is_start_block=True)
+    entry, exit_node = state.add_map("kernel", dict(i="0:NX"), schedule=GPU_DEVICE)
+    entry.map.gpu_block_size = [32, 1, 1]
+    fill_entry, fill_exit = state.add_map("fill", dict(k="0:NZ"), schedule=SEQUENTIAL)
+    fill = state.add_tasklet("fill", {"__in"}, {"__out"}, "__out = __in * 2.0")
+    tmp = state.add_access("tmp")
+    state.add_memlet_path(state.add_read("a"), entry, fill_entry, fill, dst_conn="__in", memlet=dace.Memlet("a[i, k]"))
+    state.add_memlet_path(fill, fill_exit, tmp, src_conn="__out", memlet=dace.Memlet("tmp[0, k]"))
+    state.add_memlet_path(tmp, exit_node, state.add_write("out"), memlet=dace.Memlet("tmp[0, 0:NZ] -> [i, 0:NZ]"))
+    sdfg.validate()
+    return sdfg
 
 
 def wrap_kernel_around_a_body_it_never_reaches() -> dace.SDFG:
@@ -980,6 +1001,60 @@ def test_a_symbolic_per_thread_array_moved_by_code_generation_computes_the_right
     assert np.array_equal(cupy.asnumpy(out), np.ones(128))
 
 
+@pytest.mark.parametrize("layout, stride", [("contiguous", 1), ("coalesced", 64)])
+def test_a_reshaping_view_scales_with_the_lifted_array(layout, stride):
+    """Reproducer: a view in another shape takes scaled strides."""
+    sdfg = dace.SDFG(f"reshaping_view_{layout}")
+    sdfg.add_array("out", [64, 80], dace.float64, storage=GLOBAL)
+    sdfg.add_array("tmp", [2, 40], dace.float64, transient=True, storage=REGISTER)
+    sdfg.add_view("v", [80], dace.float64, storage=REGISTER)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("k", dict(i="0:64"), schedule=GPU_DEVICE)
+    fill_entry, fill_exit = state.add_map("f", dict(p="0:2", q="0:40"), schedule=SEQUENTIAL)
+    fill = state.add_tasklet("f", {}, {"y"}, "y = p + q")
+    tmp, view = state.add_access("tmp"), state.add_access("v")
+    state.add_nedge(entry, fill_entry, dace.Memlet())
+    state.add_nedge(fill_entry, fill, dace.Memlet())
+    state.add_memlet_path(fill, fill_exit, tmp, src_conn="y", memlet=dace.Memlet("tmp[p, q]"))
+    state.add_edge(tmp, None, view, "views", dace.Memlet("tmp[0:2, 0:40]"))
+    state.add_memlet_path(view, exit_node, state.add_write("out"), memlet=dace.Memlet("v[0:80] -> [i, 0:80]"))
+    assert lift(sdfg, layout) == 1
+    assert sdfg.arrays["v"].strides == (stride,)
+
+
+def test_a_view_dropping_a_unit_dimension_takes_the_lifted_strides():
+    """Reproducer: a view that drops a unit dimension takes the lifted stride."""
+    sdfg = kernel_with_a_unit_dimension_scratch(REGISTER)
+    InsertExplicitCopies().apply_pass(sdfg, {})
+    sdfg.expand_library_nodes()
+
+    assert lift(sdfg) == 1
+
+    lifted_stride = sdfg.arrays["tmp"].strides[-1]
+    views = [
+        desc
+        for nested in sdfg.all_sdfgs_recursive()
+        for desc in nested.arrays.values()
+        if isinstance(desc, dace.data.View) and tuple(desc.shape) == (NZ,)
+    ]
+    windows = [view for view in views if view.strides[0] != 1]
+    assert [view.strides[0] for view in windows] == [lifted_stride], [tuple(view.strides) for view in views]
+
+
+@pytest.mark.gpu
+def test_code_generation_copies_a_unit_dimension_scratch_out_of_every_thread():
+    import cupy  # Only present on GPU runners.
+
+    nx, nz = 300, 7
+    host_a = np.random.default_rng(0).random((nx, nz))
+    sdfg = kernel_with_a_unit_dimension_scratch(REGISTER)
+    out = cupy.zeros((nx, nz))
+
+    sdfg(a=cupy.asarray(host_a), out=out, NX=nx, NZ=nz)
+
+    assert np.allclose(cupy.asnumpy(out), host_a * 2.0)
+
+
 if __name__ == "__main__":
     test_tile_extent(sympy.Min(N - 1, B_I + 31), B_I, 32)
     test_tile_extent(N - 1, sympy.Integer(0), N)
@@ -1033,3 +1108,7 @@ if __name__ == "__main__":
     test_a_scratch_the_kernel_sizes_stays_where_it_is()
     test_a_scratch_sized_by_the_kernel_parameter_stays_where_it_is()
     test_a_symbolic_per_thread_array_moved_by_code_generation_computes_the_right_values()
+    test_a_view_dropping_a_unit_dimension_takes_the_lifted_strides()
+    test_a_reshaping_view_scales_with_the_lifted_array("contiguous", 1)
+    test_a_reshaping_view_scales_with_the_lifted_array("coalesced", 64)
+    test_code_generation_copies_a_unit_dimension_scratch_out_of_every_thread()

@@ -23,6 +23,7 @@ from dace import SDFG, SDFGState, dtypes, properties, subsets, symbolic, utils
 from dace import data as dt
 from dace.memlet import Memlet
 from dace.sdfg import dealias, is_devicelevel_gpu, nodes, propagation
+from dace.sdfg import utils as sdutils
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.scope import allocating_scope_level, common_parent_scope
@@ -437,9 +438,26 @@ def pass_out_through_nests(plan: LiftPlan) -> None:
         inner_name = outer_name
 
 
+def restride_views(sdfg: SDFG, name: str, factor: symbolic.SymbolicType) -> None:
+    """Views of ``name`` in ``sdfg`` scale with it: a lift multiplies every stride by the same ``factor``."""
+    views = {
+        node.data: None
+        for state in sdfg.states()
+        for node in state.data_nodes()
+        if isinstance(node.desc(sdfg), dt.View)
+        and (viewed := sdutils.get_view_node(state, node)) is not None
+        and viewed.data == name
+    }
+    for view in views:
+        desc = sdfg.arrays[view]
+        desc.set_shape(desc.shape, strides=[stride * factor for stride in desc.strides], total_size=desc.total_size)
+        restride_views(sdfg, view, factor)
+
+
 def restride_nests(sdfg: SDFG, name: str, old: list[symbolic.SymbolicType], new: list[symbolic.SymbolicType]) -> None:
     """Nests below that describe ``name`` with its own strides ``old`` take ``new``, so their window stays a plain
-    slice of the lifted array that ``dealias`` widens."""
+    slice of the lifted array that ``dealias`` widens. Views of it scale along."""
+    restride_views(sdfg, name, symbolic.simplify(sympy.sympify(new[-1]) / old[-1]))
     for state in sdfg.states():
         for node in state.nodes():
             if not isinstance(node, nodes.NestedSDFG):

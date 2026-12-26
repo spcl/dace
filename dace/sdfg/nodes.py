@@ -1000,6 +1000,7 @@ class NestedSDFG(CodeNode):
             undeclared_symbols = sorted(s for s in symbols if s not in self.sdfg.symbols)
             if undeclared_symbols:
                 raise ValueError(f"Symbols {undeclared_symbols} are mapped into the nested SDFG but not declared in it")
+            self.validate_premises(state)
 
             # The shapes of connector descriptors are not "used" by the nested SDFG, but they are given by the mapping
             symbols |= connector_symbols
@@ -1010,6 +1011,24 @@ class NestedSDFG(CodeNode):
 
             # Recursively validate nested SDFG
             self.sdfg.validate(references, **context)
+
+    def validate_premises(self, state: "dace.sdfg.SDFGState") -> None:
+        """Raises if a fact the nested SDFG declares for its mapped symbols is not provable at this node."""
+        # Avoid import loop
+        from dace.sdfg.state import SymbolResolver
+
+        premises = self.sdfg.symbol_repo.params.declared_relations()
+        mapped = {name: pystr_to_symbolic(value) for name, value in self.symbol_mapping.items()}
+        checked = [r for r in premises if dace.symbolic.relation_names(r) <= mapped.keys()]
+        if not checked:
+            return
+        facts = SymbolResolver().facts_at(state, self)
+        for relation in checked:
+            outer = relation.replaced(mapped)
+            if not dace.symbolic.holds(outer, facts):
+                raise ValueError(
+                    f"{self.label} assumes {relation}, which is not provable for the mapped values {outer}"
+                )
 
 
 # ------------------------------------------------------------------------------
@@ -1039,6 +1058,17 @@ class ExitNode(Node):
 
 
 # ------------------------------------------------------------------------------
+
+
+def dynamic_input_type(
+    entry: "EntryNode", sdfg: "dace.sdfg.SDFG", edge: "graph.MultiConnectorEdge"
+) -> dtypes.typeclass:
+    """The declared, connector, or source-data type of a dynamic scope input."""
+    declared = sdfg.symbol_repo.declared(entry).types.get(edge.dst_conn)
+    if declared is not None:
+        return declared
+    connector = entry.in_connectors[edge.dst_conn]
+    return connector if connector is not None and connector.type is not None else sdfg.arrays[edge.data.data].dtype
 
 
 @dace.serialize.serializable
@@ -1110,12 +1140,13 @@ class MapEntry(EntryNode):
         dyn_inputs = {c for c in self.in_connectors if not c.startswith("IN_")}
         for e in state.in_edges(self):
             if e.dst_conn in dyn_inputs:
-                result[e.dst_conn] = self.in_connectors[e.dst_conn] or sdfg.arrays[e.data.data].dtype
+                result[e.dst_conn] = dynamic_input_type(self, sdfg, e)
 
         # Add map params
         known = {**symbols, **_constant_types(sdfg), **result}
+        declared = sdfg.symbol_repo.declared(self).types
         for p, rng in zip(self._map.params, self._map.range):
-            result[p] = infer_iteration_symbol_type(rng[0], rng[1], symbols=known)
+            result[p] = declared[p] if p in declared else infer_iteration_symbol_type(rng[0], rng[1], symbols=known)
 
         return result
 
@@ -1507,8 +1538,10 @@ class ConsumeEntry(EntryNode):
     def new_symbols(self, sdfg, state, symbols) -> dict[str, dtypes.typeclass]:
         result = {}
         # Add PE index
-        result[self._consume.pe_index] = infer_iteration_symbol_type(
-            self._consume.num_pes, symbols={**symbols, **_constant_types(sdfg)}
+        declared = sdfg.symbol_repo.declared(self).types
+        result[self._consume.pe_index] = declared.get(
+            self._consume.pe_index,
+            infer_iteration_symbol_type(self._consume.num_pes, symbols={**symbols, **_constant_types(sdfg)}),
         )
 
         # Add dynamic inputs
@@ -1517,7 +1550,7 @@ class ConsumeEntry(EntryNode):
         # Try to get connector type from connector
         for e in state.in_edges(self):
             if e.dst_conn in dyn_inputs:
-                result[e.dst_conn] = self.in_connectors[e.dst_conn] or sdfg.arrays[e.data.data].dtype
+                result[e.dst_conn] = dynamic_input_type(self, sdfg, e)
 
         return result
 

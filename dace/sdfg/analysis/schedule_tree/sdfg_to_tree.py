@@ -36,6 +36,7 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
+from dace.sdfg.symbol_repo import integer_names, scope_bound_names
 from dace.transformation.passes.analysis import StateReachability
 
 NODE_TO_SCOPE_TYPE = {
@@ -817,22 +818,34 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
     :param stree: The tree root in which to make the unified descriptor repository.
     """
     stree.containers = sdfg.arrays
-    stree.symbols = sdfg.symbols
+    stree.symbols = dict(sdfg.symbols)
     stree.constants = sdfg.constants_prop
     stree.callback_mapping = dict(sdfg.callback_mapping)
     stree.arg_names = list(sdfg.arg_names)
+    relations = list(stree.facts.relations)
 
     # Since the SDFG is assumed to be de-aliased and contain unique names, we union the contents of
-    # the nested SDFGs' descriptor repositories
+    # the nested SDFGs' descriptor repositories. A name a loop or map scope binds is defined by that scope.
+    bound = set().union(*(scope_bound_names(nsdfg) for nsdfg in sdfg.all_sdfgs_recursive()))
     for nsdfg in sdfg.all_sdfgs_recursive():
         transients = {k: v for k, v in nsdfg.arrays.items() if v.transient}
-        symbols = {k: v for k, v in nsdfg.symbols.items() if k not in stree.symbols}
+        symbols = {k: v for k, v in nsdfg.symbols.items() if k not in stree.symbols and k not in bound}
         constants = {k: v for k, v in nsdfg.constants_prop.items() if k not in stree.constants}
         stree.containers.update(transients)
         stree.symbols.update(symbols)
         stree.constants.update(constants)
         for name, callback in nsdfg.callback_mapping.items():
             stree.callback_mapping.setdefault(name, callback)
+
+        if nsdfg is not sdfg:
+            current = nsdfg
+            # Only declared relations propagate, translated through each enclosing symbol mapping
+            nested_relations = list(current.symbol_repo.facts().relations)
+            while current.parent_nsdfg_node is not None:
+                replacements = symbolic.symbol_replacements(current.parent_nsdfg_node.symbol_mapping)
+                nested_relations = [relation.replaced(replacements) for relation in nested_relations]
+                current = current.parent_sdfg
+            relations.extend(nested_relations)
 
         # Code blocks of all SDFGs are merged per code generation target, without duplicates
         for merged, code in (
@@ -845,6 +858,12 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
                     merged[target] = CodeBlock(block.as_string, block.language)
                 elif block.as_string.strip() and block.as_string not in merged[target].as_string:
                     merged[target] = CodeBlock(merged[target].as_string + "\n" + block.as_string, block.language)
+
+    declared = stree.symbols.keys()
+    stree.facts = symbolic.Facts(
+        [relation for relation in relations if symbolic.relation_names(relation) <= declared],
+        integer_names(stree.symbols),
+    )
 
 
 def _nested_schedule_tree(sdfg: SDFG, allocations: dict[int, list[str]]) -> tn.ScheduleTreeScope:
@@ -889,7 +908,7 @@ def as_schedule_tree(sdfg: SDFG, *, in_place: bool = False) -> tn.ScheduleTreeRo
 
     _prepare_sdfg_for_conversion(sdfg, toplevel=True)
 
-    result = tn.ScheduleTreeRoot(name=sdfg.name, children=[])
+    result = tn.ScheduleTreeRoot(name=sdfg.name, children=[], facts=sdfg.facts())
     _create_unified_descriptor_repository(sdfg, result)
     result.add_children(_block_schedule_tree(sdfg, _find_allocations(sdfg)))
 

@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 from collections.abc import Iterable
 from typing import Any
@@ -7,6 +7,7 @@ import dace
 from dace import symbolic
 from dace.sdfg import graph, validation
 from dace.sdfg import nodes as nodes
+from dace.sdfg.state import SymbolResolver
 from dace.transformation import helpers
 
 
@@ -223,10 +224,12 @@ def get_new_conn_name(
     # NOTE: One could also say that we should only do that if `edge_that_is_already_there`
     #   covers the new one, but since the order, is kind of arbitrary, we test if
     #   either one covers.
+    # Facts of the state; only top-level maps consolidate
+    facts = SymbolResolver().facts_at(state)
     return (
         (edge_that_is_already_present.dst_conn[3:], True)
-        if edge_that_is_already_present_subset.covers(edge_to_move_subset)
-        or edge_to_move_subset.covers(edge_that_is_already_present_subset)
+        if edge_that_is_already_present_subset.covers(edge_to_move_subset, facts)
+        or edge_to_move_subset.covers(edge_that_is_already_present_subset, facts)
         else (to_node.next_connector(old_conn), False)
     )
 

@@ -1447,8 +1447,16 @@ def from_schedule_tree(
     for key, container in stree.containers.items():
         result._arrays[key] = copy.deepcopy(container)
     result.constants_prop = copy.deepcopy(stree.constants)
+    for name, dtype in stree.symbols.items():
+        if not isinstance(dtype, dtypes.typeclass):
+            raise TypeError(f'Symbol "{name}" of the schedule tree has no type')
+        result.add_symbol(name, dtype)
+    # Skips the facts the descriptors already give (``0 <= N`` of an extent)
+    descriptor_facts = result.facts()
+    for relation in stree.facts.relations:
+        if symbolic.ask(relation, descriptor_facts) is not symbolic.Truth.TRUE:
+            result.add_symbol_relation(relation)
     result.callback_mapping = copy.deepcopy(stree.callback_mapping)
-    result.symbols = copy.deepcopy(stree.symbols)
     for code, tree_code in (
         (result.global_code, stree.global_code),
         (result.init_code, stree.init_code),
@@ -1992,8 +2000,8 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
     :param scope: The scope to insert state boundaries in.
     :param views: Views defined before this scope, mapping view names to memlets on the viewed containers.
     """
-    reads: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict()
-    writes: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict()
+    reads: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict(facts=scope.tree_facts())
+    writes: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict(facts=scope.tree_facts())
     parents: dict[int, set[int]] = defaultdict(set)
     boundaries_to_insert: list[int] = []
     views = dict(views) if views is not None else {}

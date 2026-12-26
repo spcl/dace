@@ -1,13 +1,20 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Various analyses concerning LopoRegions, and utility functions to get information about LoopRegions for other passes.
 """
 
+import ast
+from typing import TYPE_CHECKING
+
 import sympy
 
-from dace import symbolic
+from dace import dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_repo import interstate_bound_names
+
+if TYPE_CHECKING:
+    from dace.sdfg.sdfg import SDFG
 
 
 def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
@@ -38,6 +45,23 @@ def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
     return end
 
 
+def range_holds(loop: LoopRegion, bounds: tuple, sdfg: "SDFG") -> bool:
+    """Whether ``(start, end, step)`` bound the iterator in every iteration."""
+    iterator = loop.loop_variable
+    start, end, step = (sympy.sympify(bound) for bound in bounds)
+    reads = {name for bound in (start, end, step) for name in symbolic.free_symbols_and_functions(bound)}
+    reads |= {name for bound in (start, end, step) for name in symbolic.arrays(bound)}
+    if iterator in symbolic.free_symbols_and_functions(start) or reads & sdfg.arrays.keys():
+        return False
+    if interstate_bound_names(loop, loop) & (reads | {iterator}):
+        return False
+    if loop.new_symbols(sdfg.symbols).get(iterator) not in dtypes.INTEGER_TYPES or end.atoms(sympy.Float):
+        return False
+    if any(sdfg.symbols.get(name, symbolic.DEFAULT_SYMBOL_TYPE) not in dtypes.INTEGER_TYPES for name in reads):
+        return False
+    return step.is_positive == ("<" in symbolic.pystr_to_symbolic(loop.loop_condition.as_string).rel_op)
+
+
 def get_assignments(statement) -> dict[str, str]:
     """
     All ``name = expression`` assignments of a loop init or update statement (a code block may hold several
@@ -53,6 +77,21 @@ def get_assignments(statement) -> dict[str, str]:
         visitor.visit(code)
         assignments.update(visitor.assignments)
     return assignments
+
+
+def assigned_names(statement) -> set[str]:
+    """The names ``get_assignments`` maps, without their expressions."""
+    if statement is None:
+        return set()
+    codes = statement.code if isinstance(statement.code, list) else [statement.code]
+    return {
+        target.id
+        for code in codes
+        for node in ast.walk(code)
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
 
 
 def get_init_assignment(loop: LoopRegion) -> symbolic.SymbolicType | None:
@@ -114,28 +153,6 @@ def get_loop_stride(loop: LoopRegion) -> symbolic.SymbolicType | None:
     return None
 
 
-def _provably_le(a: symbolic.SymbolicType, b: symbolic.SymbolicType) -> bool:
-    """Prove ``a <= b`` SOUNDLY, returning ``False`` when it cannot be decided (never a guess).
-
-    Beyond a concrete numeric verdict and sympy's own non-positivity engine (which respects the
-    codebase's non-negative symbols), this proves the ``Min`` / ``Max`` clamp shape a range split
-    leaves behind: ``Min(..., t) <= t`` for any of its own args ``t``, ``t <= Max(..., t)``, and the
-    combined ``Min(..., t) <= t <= Max(..., t)`` sharing a term ``t``.
-    """
-    diff = symbolic.simplify(a - b)
-    if diff.is_number:
-        return bool(diff <= 0)
-    if diff.is_nonpositive:  # sympy assumption engine; None (undecided) is falsy -> not proven
-        return True
-    a_min = a.args if isinstance(a, sympy.Min) else ()
-    b_max = b.args if isinstance(b, sympy.Max) else ()
-    if b in a_min:  # a = Min(..., b, ...) <= b
-        return True
-    if a in b_max:  # a <= Max(..., a, ...) = b
-        return True
-    return bool(a_min and b_max and (set(a_min) & set(b_max)))  # a <= shared t <= b
-
-
 def loop_provably_at_most_one_iteration(loop: LoopRegion) -> bool:
     """Whether ``loop`` provably runs at most once (zero or one iterations).
 
@@ -147,6 +164,7 @@ def loop_provably_at_most_one_iteration(loop: LoopRegion) -> bool:
     start = get_init_assignment(loop)
     end = get_loop_end(loop)  # inclusive
     step = get_loop_stride(loop)
-    if start is None or end is None or step is None or symbolic.simplify(step) != 1:
+    facts = loop.sdfg.facts()
+    if start is None or end is None or step is None or symbolic.simplify(step, facts) != 1:
         return False
-    return _provably_le(symbolic.simplify(end), symbolic.simplify(start))
+    return symbolic.provably_le(symbolic.simplify(end, facts), symbolic.simplify(start, facts), facts)

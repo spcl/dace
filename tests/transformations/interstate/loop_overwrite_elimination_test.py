@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests loop overwrite elimination transformations."""
 
 from copy import deepcopy
@@ -354,6 +354,25 @@ def test_overwrite_elimination_loop_dep2():
     _test_for_unchanged_behavior(tester, 2, 0)
 
 
+def test_a_write_in_a_sibling_loop_is_not_judged_by_the_facts_of_the_read():
+    """``i = 4`` reads ``A[19]``, which ``i = 0`` wrote: the facts at the read bound the other loop's ``j`` by 9."""
+
+    @dace.program
+    def two_inner_loops(A: dace.float64[100], B: dace.float64[100]):
+        for i in range(5):
+            for j in range(10):
+                B[j] = A[i + 15]
+            for j in range(10, 26):
+                A[j] = 1
+
+    sdfg = two_inner_loops.to_sdfg(simplify=True)
+    transformation = LoopOverwriteElimination()
+    transformation.loop = next(
+        r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable == "i"
+    )
+    assert not transformation.can_be_applied(transformation.loop.parent_graph, 0, sdfg, False)
+
+
 def test_overwrite_elimination_possibly_zero_trip_loop():
     """``for i in range(N)`` may run no iteration; keeping the last one would write ``A[0]`` anyway."""
     sdfg = dace.SDFG("zero_trip")
@@ -398,3 +417,4 @@ if __name__ == "__main__":
     test_overwrite_elimination_tmp2()
     test_overwrite_elimination_loop_dep()
     test_overwrite_elimination_loop_dep2()
+    test_a_write_in_a_sibling_loop_is_not_judged_by_the_facts_of_the_read()

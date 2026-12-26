@@ -4,13 +4,14 @@ import copy
 from collections.abc import Sequence
 from typing import Any
 
-from dace import data, dtypes, properties, subsets
+from dace import data, dtypes, properties, subsets, symbolic
 from dace.codegen import common
 from dace.libraries.comm import environments, utils
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.state import SymbolResolver
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -264,9 +265,9 @@ def pack_noncontiguous_buffers(
         state.remove_edge(edge)
 
 
-def disjoint(subset_a: subsets.Subset, subset_b: subsets.Subset) -> bool:
-    """Whether two subsets of one container provably share no element."""
-    return subsets.intersects(subset_a, subset_b) is False
+def disjoint(subset_a: subsets.Subset, subset_b: subsets.Subset, facts: symbolic.Facts) -> bool:
+    """Whether two subsets of one container provably share no element under ``facts``."""
+    return subsets.intersects(subset_a, subset_b, facts) is symbolic.Truth.FALSE
 
 
 def same_buffer(node: nodes.Node, state: SDFGState) -> bool:
@@ -278,7 +279,7 @@ def same_buffer(node: nodes.Node, state: SDFGState) -> bool:
         return False
     if inp.subset == out.subset:
         return True
-    if disjoint(inp.subset, out.subset):
+    if disjoint(inp.subset, out.subset, SymbolResolver().facts_at(state, node)):
         return False
     raise ValueError(
         f'{type(node).__name__} "{node.label}" reads {inp.data}[{inp.subset}] and writes the (possibly) overlapping '

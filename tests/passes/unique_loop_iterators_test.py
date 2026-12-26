@@ -5,6 +5,7 @@ import numpy as np
 
 import dace
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_repo import scope_bound_names
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
@@ -231,11 +232,7 @@ def test_while_loop_no_induction_var():
 
 
 def test_no_postamble_drops_dead_symbol_declaration():
-    """Nothing reads ``i`` after the loops, so the renamed iterator
-    has no surviving reader, so the stale ``sdfg.symbols[old_name]``
-    declaration left by the frontend must be removed -- otherwise it leaks
-    as a phantom free symbol on the enclosing NestedSDFG boundary
-    (validation: ``Missing symbols on nested SDFG: ['i']``)."""
+    """A renamed iterator that nothing reads later leaves no declaration of ``i``."""
 
     @dace.program
     def sibling_for_loops(x: dace.float64[10, 10]):
@@ -247,12 +244,10 @@ def test_no_postamble_drops_dead_symbol_declaration():
 
     sdfg = sibling_for_loops.to_sdfg(simplify=False)
 
-    # Pre-condition: the body NestedSDFG declares ``i`` in its symbol table
-    # and the parent does not provide it via ``symbol_mapping``; the
-    # frontend keeps the declaration around because the original LoopRegions
-    # use ``i`` as their ``loop_variable``.
+    # Pre-condition: the loops of the body NestedSDFG bind ``i``, and the registry keeps it out of the symbol table.
     body_nsdfgs = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG)]
-    assert any("i" in n.sdfg.symbols for n in body_nsdfgs)
+    assert any("i" in scope_bound_names(n.sdfg) for n in body_nsdfgs)
+    assert all("i" not in n.sdfg.symbols for n in body_nsdfgs)
 
     p = UniqueLoopIterators()
     p.apply_pass(sdfg, {})
@@ -262,9 +257,11 @@ def test_no_postamble_drops_dead_symbol_declaration():
     assert loopvars == sorted(set(loopvars))
     assert all(v.startswith("_loop_it_") for v in loopvars)
 
-    # An SDFG whose last use of ``i`` was renamed no longer declares it.
+    # An SDFG whose last use of ``i`` was renamed neither declares, binds nor reads it.
     for n in body_nsdfgs:
         assert "i" not in n.sdfg.symbols, f"stale 'i' still declared in {n.sdfg.name}.symbols"
+        assert "i" not in scope_bound_names(n.sdfg), f"stale 'i' still bound in {n.sdfg.name}"
+        assert "i" not in n.sdfg.free_symbols and "i" not in n.symbol_mapping
 
     sdfg.validate()
 

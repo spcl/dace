@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from guard_folding_test import read_loop_variable_after_loop
 
 import dace
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -251,7 +252,8 @@ def test_stree_contradiction_removes_scope() -> None:
             if i > 100:
                 B[i] = A[i] + 1.0
 
-    stree = _tree(prog.to_sdfg())
+    # Simplification already drops a branch the map range contradicts
+    stree = _tree(prog.to_sdfg(simplify=False))
     assert _reduce(stree) == 1
     assert not _nodes(stree, tn.MapScope)
 
@@ -266,6 +268,7 @@ def test_stree_loop_variable_read_after_loop_untouched() -> None:
         out[0] = i
 
     stree = _tree(prog.to_sdfg())
+    read_loop_variable_after_loop(stree, "i")
     assert _nodes(stree, tn.IfScope)
     assert _reduce(stree) == 0
     assert _nodes(stree, tn.IfScope)

@@ -16,6 +16,7 @@ from typing import Any, Literal, NamedTuple
 
 import numpy
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import data, dtypes, subsets, symbolic, utils
@@ -52,7 +53,9 @@ from dace.sdfg.state import (
     FunctionCallRegion,
     LoopRegion,
     NamedRegion,
+    SymbolResolver,
 )
+from dace.sdfg.symbol_repo import scope_bound_names
 from dace.sdfg.type_inference import infer_iteration_symbol_type
 from dace.symbolic import inequal_symbols, pystr_to_symbolic
 from dace.utils import until
@@ -411,13 +414,6 @@ def _connected_container(dependency: Memlet | nodes.Tasklet, connector: str) -> 
 ###############################################################
 
 
-def is_affine_in(expr, sym) -> bool:
-    """Returns True if ``expr`` is at most linear in the symbol named like ``sym``."""
-    expr = expr.expr if isinstance(expr, symbolic.SymExpr) else sympy.sympify(expr)
-    matches = [f for f in expr.free_symbols if str(f) == str(sym)]
-    return not matches or (expr.is_polynomial(matches[0]) and sympy.degree(expr, matches[0]) <= 1)
-
-
 def _rescale_by_outer_steps(irng: subsets.Range, orng: subsets.Range):
     for n, ostep in enumerate(orng.strides()):
         if ostep == 1:
@@ -452,39 +448,6 @@ def _subset_is_local_symbol_dependent(subset: subsets.Subset, pvisitor: "Program
     if any(s not in pvisitor.map_symbols and s not in pvisitor.globals for s in subset.free_symbols):
         return True
     return False
-
-
-def _subset_symbols(subset: subsets.Subset) -> set[symbolic.symbol]:
-    result = set()
-    for dim in subset:
-        if not isinstance(dim, tuple):
-            dim = [dim]
-        for r in dim:
-            if isinstance(r, symbolic.SymExpr):
-                r = r.expr
-            if symbolic.issymbolic(r):
-                result.update(s for s in r.free_symbols if isinstance(s, symbolic.symbol))
-    return result
-
-
-def _retype_symbols_like(subset: subsets.Subset, reference: subsets.Subset) -> subsets.Subset:
-    """
-    Replaces the symbols of a subset, by name, with the same-named symbols of another subset.
-
-    Symbols compare by name *and* dtype, and a memlet built from a string carries default-typed symbols. Without this,
-    bounds of the two subsets could not be ordered (e.g., ``N - 1`` and ``N - 2`` if ``N`` is typed in only one).
-
-    :param subset: The subset whose symbols to replace. It is not modified; a copy is returned if any symbol differs.
-    :param reference: The subset whose symbols to use.
-    :return: The subset, or a retyped copy of it.
-    """
-    by_name = {s.name: s for s in _subset_symbols(reference)}
-    repl = {s: by_name[s.name] for s in _subset_symbols(subset) if s.name in by_name and s != by_name[s.name]}
-    if not repl:
-        return subset
-    subset = copy.deepcopy(subset)
-    subset.replace(repl)
-    return subset
 
 
 def add_indirection_subgraph(
@@ -759,6 +722,29 @@ def add_indirection_subgraph(
     return tmp_name
 
 
+def declare_program_symbol(sdfg: SDFG, declared: symbolic.symbol) -> None:
+    """Declares a global symbol of the program with its declaration. Skips declared and scope-bound names."""
+    if declared.name not in sdfg.symbols and declared.name not in sdfg.cached_bound_names()[0]:
+        sdfg.add_symbol(declared)
+
+
+def defined_type(defined: Any) -> dtypes.typeclass:
+    """The type of a defined name. Supports symbol objects, data descriptors and typeclasses."""
+    if isinstance(defined, symbolic.symbol):
+        return defined.declaration.dtype
+    if isinstance(defined, data.Data):
+        return defined.dtype
+    if isinstance(defined, dtypes.typeclass):
+        return defined
+    raise TypeError(f"{defined} is not a typed program name")
+
+
+def declare_read_symbol(sdfg: SDFG, name: str, dtype: dtypes.typeclass) -> None:
+    """Declares a read symbol on the SDFG. Skips declared, scope-bound and edge-assigned names."""
+    if name not in sdfg.symbols and not any(name in bound for bound in sdfg.cached_bound_names()):
+        sdfg.add_symbol(name, dtype)
+
+
 class TaskletTransformer(ExtNodeTransformer):
     """A visitor that traverses a data-centric tasklet, removes memlet
     annotations and returns input and output memlets.
@@ -808,6 +794,10 @@ class TaskletTransformer(ExtNodeTransformer):
         # Disallow keywords
         for stmt in _DISALLOWED_STMTS:
             setattr(self, "visit_" + stmt, lambda n: _disallow_stmt(self, n))
+
+    def facts(self) -> symbolic.Facts:
+        """Facts at the tasklet being parsed."""
+        return self.visitor.facts()
 
     def parse_tasklet(self, tasklet_ast: TaskletType, name: str | None = None):
         """
@@ -935,8 +925,7 @@ class TaskletTransformer(ExtNodeTransformer):
             and node.id in self.defined
             and isinstance(self.defined[node.id], symbolic.symbol)
         ):
-            if node.id not in self.sdfg.symbols:
-                self.sdfg.add_symbol(node.id, self.defined[node.id].dtype)
+            declare_read_symbol(self.sdfg, node.id, defined_type(self.defined[node.id]))
             return self.generic_visit(node)
         # Storing into a symbol is not allowed
         if (
@@ -962,7 +951,7 @@ class TaskletTransformer(ExtNodeTransformer):
 
         fname = rname(node.func)
         if fname in self.defined:
-            ftype = self.defined[fname].dtype
+            ftype = defined_type(self.defined[fname])
             if isinstance(ftype, dtypes.callback):
                 if not ftype.is_scalar_function():
                     raise DaceSyntaxError(
@@ -1033,6 +1022,9 @@ class DefinedNames(collections.abc.Mapping):
             return pv.scope_arrays[scope_name]
         if scope_name in arrays:
             return arrays[scope_name]
+        bound = pv.edge_bound_symbols().get(name)
+        if bound is not None:
+            return bound
         return value if isinstance(value, symbolic.symbol) else MISSING
 
     def __getitem__(self, name: str) -> Any:
@@ -1129,12 +1121,13 @@ class ProgramVisitor(ExtNodeVisitor):
         # Entry point to the program
         # self.program = None
         self.sdfg = SDFG(self.name)
+        # Global symbols keep their declarations
+        for name in sorted({str(sym) for desc in scope_arrays.values() for sym in desc.free_symbols}):
+            declared = self.globals.get(name)
+            if isinstance(declared, symbolic.symbol):
+                self.sdfg.add_symbol(declared)
         for k, v in scope_arrays.items():
             self.sdfg.add_datadesc(k, copy.deepcopy(v))
-        for arr in self.sdfg.arrays.values():
-            for sym in arr.free_symbols:
-                if sym.name not in self.sdfg.symbols:
-                    self.sdfg.add_symbol(sym.name, sym.dtype)
         self.cfg_target = self.sdfg
         self.current_state = self.sdfg.add_state("init", is_start_block=True)
         self.last_block = self.current_state
@@ -1162,6 +1155,11 @@ class ProgramVisitor(ExtNodeVisitor):
 
         # Tmp fix for missing state symbol propagation
         self.symbols = dict()
+        # Last-value symbols for iterators read after their loop
+        self.ended_loops: dict[str, list[LoopRegion]] = {}
+        self.iterator_copies: dict[str, symbolic.symbol] = {}
+
+        self.resolver = SymbolResolver()
 
         # Indirections
         self.indirections = dict()
@@ -1195,7 +1193,12 @@ class ProgramVisitor(ExtNodeVisitor):
                 node.lineno, node.col_offset, node.lineno, node.col_offset, self.filename
             )
         self.current_ast_stack.append(node)
+        # Facts are reused within one statement
+        if isinstance(node, ast.stmt):
+            self.resolver = SymbolResolver()
         result = super().visit(node)
+        if isinstance(node, ast.stmt):
+            self.resolver = SymbolResolver()
         self.current_ast_stack.pop()
         return result
 
@@ -1300,12 +1303,18 @@ class ProgramVisitor(ExtNodeVisitor):
             while nodes:
                 nodes = _views_to_data(state, nodes)
 
-        # Try to replace transients with their python-assigned names
+        # Renames transients to their Python names, except scope-bound names
+        bound = scope_bound_names(self.sdfg)
         for pyname, arrname in self.variables.items():
             if arrname in self.sdfg.arrays and pyname not in FORBIDDEN_ARRAY_NAMES:
                 desc = self.sdfg.arrays[arrname]
                 if desc.transient:
-                    if pyname and dtypes.validate_name(pyname) and pyname not in self.sdfg.arrays:
+                    if (
+                        pyname
+                        and dtypes.validate_name(pyname)
+                        and pyname not in self.sdfg.arrays
+                        and pyname not in bound
+                    ):
                         repl_dict = dict()
                         if isinstance(desc, data.Structure):
                             repl_dict = {f"{arrname}.{k}": f"{pyname}.{k}" for k in desc.keys()}
@@ -1323,11 +1332,26 @@ class ProgramVisitor(ExtNodeVisitor):
     def defined(self) -> DefinedNames:
         return DefinedNames(self)
 
+    def symbol_types(self) -> dict[str, dtypes.typeclass]:
+        """Types of the readable symbols: SDFG symbols, then undeclared program symbol objects."""
+        named = {
+            k for k, v in self.globals.items() if isinstance(v, symbolic.symbol)
+        } | self.edge_bound_symbols().keys()
+        resolved = {name: self.defined.get(name) for name in named}
+        types = {name: v.declaration.dtype for name, v in resolved.items() if isinstance(v, symbolic.symbol)}
+        types.update(self.sdfg.symbols)
+        return types
+
+    def edge_bound_symbols(self) -> dict[str, symbolic.symbol]:
+        """Typed symbols assigned on interstate edges, including post-loop iterator values."""
+        return {s.name: s for s in [*self.iterator_copies.values(), *self.promoted_scalars.values()]}
+
     def defined_dict(self) -> dict[str, Any]:
         """The names ``defined`` resolves, merged into one dict: a later source overwrites an earlier one."""
         # Check parent SDFG arrays first
         result = {}
         result.update({k: v for k, v in self.globals.items() if isinstance(v, symbolic.symbol)})
+        result.update(self.edge_bound_symbols())
         result.update({k: self.sdfg.arrays[v] for k, v in self.scope_vars.items() if v in self.sdfg.arrays})
         result.update({k: self.scope_arrays[v] for k, v in self.scope_vars.items() if v in self.scope_arrays})
         result.update({k: self.sdfg.arrays[v] for k, v in self.variables.items() if v in self.sdfg.arrays})
@@ -1496,6 +1520,23 @@ class ProgramVisitor(ExtNodeVisitor):
         state = self.cfg_target.add_state(label, is_start_block=is_start)
         self._on_block_added(state)
         return state
+
+    def facts(self) -> symbolic.Facts:
+        """Facts at the current control-flow target."""
+        return self.resolver.facts_at(self.cfg_target)
+
+    def copy_out_iterator(self, name: str) -> symbolic.symbol:
+        """Returns a typed last-value symbol for a post-loop iterator read."""
+        ended = self.ended_loops[name]
+        first_type, *others = (loop.new_symbols(self.sdfg.symbols)[name] for loop in ended)
+        dtype = dtypes.result_type_of(first_type, first_type, *others)
+        copy = symbolic.symbol(self.sdfg.find_new_symbol(f"{name}_last"), dtype)
+        for loop in ended:
+            first = loop.start_block
+            entry = loop.add_state(f"{name}_copy", is_start_block=True)
+            loop.add_edge(entry, first, dace.InterstateEdge(assignments={copy.name: name}))
+        self.iterator_copies[name] = copy
+        return copy
 
     def _add_loop_region(
         self,
@@ -1707,7 +1748,6 @@ class ProgramVisitor(ExtNodeVisitor):
                 params, map_inputs = self._parse_map_inputs(node.name, params, node)
                 map_symbols = self._symbols_from_params(params, map_inputs)
                 entry, exit = state.add_map(node.name, ndrange=params, debuginfo=self.current_lineinfo)
-                self._restore_defined_symbols(entry.map.range)
             else:
                 (stream_name, stream_elem, PE_tuple, condition, chunksize) = self._parse_consume_inputs(node)
                 params = [PE_tuple, (stream_elem, self.sdfg.arrays[stream_name].dtype)]
@@ -1744,7 +1784,7 @@ class ProgramVisitor(ExtNodeVisitor):
                 for sym in syms_to_remove:
                     del internal_node.symbol_mapping[sym]
                     if sym != stream_elem or is_tasklet:  # A scope body keeps the element symbol
-                        del sdfg.symbols[sym]
+                        sdfg.remove_symbol(sym)
 
             # Connect internal node with scope/access nodes
             self._add_dependencies(state, internal_node, entry, exit, inputs, outputs, map_inputs)
@@ -2076,7 +2116,7 @@ class ProgramVisitor(ExtNodeVisitor):
                             map_inputs[newvar] = Memlet.from_array(candidate, self.sdfg.arrays[candidate])
                             ctr += 1
                         elif candidate not in self.sdfg.symbols:
-                            self.sdfg.add_symbol(atomstr, self.defined[candidate].dtype)
+                            declare_read_symbol(self.sdfg, atomstr, defined_type(self.defined[candidate]))
 
                 for expr in symbolic.swalk(symval):
                     # An array access in a bound (legacy ``arr(i)`` or ``Subscript(arr, i)``)
@@ -2152,9 +2192,10 @@ class ProgramVisitor(ExtNodeVisitor):
             if n == name and m == mode:
                 if r == rng:
                     return True
-                elif r.covers(rng):
+                facts = self.facts()
+                if r.covers(rng, facts):
                     print(f"WARNING: New access {name}[{rng}] already covered by {name}[{r}]")
-                elif rng.covers(r):
+                elif rng.covers(r, facts):
                     print(f"WARNING: New access {name}[{rng}] covers previous access {name}[{r}]")
                 return False
 
@@ -2179,6 +2220,7 @@ class ProgramVisitor(ExtNodeVisitor):
         map_inputs: dict[str, Memlet] = None,
         symbols: dict[str, "dace.symbol"] = dict(),
     ):
+        resolver = SymbolResolver()
 
         # Parse map inputs (for memory-based ranges)
         if map_inputs:
@@ -2222,7 +2264,15 @@ class ProgramVisitor(ExtNodeVisitor):
                 arr = self._get_array_or_closure(memlet.data)
 
                 for s, r in symbols.items():
-                    memlet = propagate_subset([memlet], arr, [s], r, use_dst=False, defined_variables=set())
+                    memlet = propagate_subset(
+                        [memlet],
+                        arr,
+                        [s],
+                        r,
+                        resolver.facts_at(self.cfg_target),
+                        use_dst=False,
+                        defined_variables=set(),
+                    )
                 if _subset_has_indirection(memlet.subset, self):
                     read_node = entry_node
                     if entry_node is None:
@@ -2231,7 +2281,7 @@ class ProgramVisitor(ExtNodeVisitor):
                     continue
                 if memlet.data not in self.sdfg.arrays:
                     if entry_node:
-                        scope_memlet = propagate_memlet(state, memlet, entry_node, True, arr)
+                        scope_memlet = propagate_memlet(state, memlet, entry_node, True, arr, symbols=resolver)
                     else:
                         scope_memlet = copy.deepcopy(memlet)
                     irng = memlet.subset
@@ -2308,7 +2358,9 @@ class ProgramVisitor(ExtNodeVisitor):
                 arr = self._get_array_or_closure(memlet.data)
 
                 for s, r in symbols.items():
-                    memlet = propagate_subset([memlet], arr, [s], r, use_dst=True, defined_variables=set())
+                    memlet = propagate_subset(
+                        [memlet], arr, [s], r, resolver.facts_at(self.cfg_target), use_dst=True, defined_variables=set()
+                    )
                 if _subset_has_indirection(memlet.subset, self):
                     write_node = exit_node
                     if exit_node is None:
@@ -2329,7 +2381,7 @@ class ProgramVisitor(ExtNodeVisitor):
                 inner_memlet = memlet
                 if memlet.data not in self.sdfg.arrays:
                     if entry_node:
-                        scope_memlet = propagate_memlet(state, memlet, entry_node, True, arr)
+                        scope_memlet = propagate_memlet(state, memlet, entry_node, True, arr, symbols=resolver)
                     else:
                         scope_memlet = copy.deepcopy(memlet)
                     irng = memlet.subset
@@ -2413,9 +2465,9 @@ class ProgramVisitor(ExtNodeVisitor):
             for sym in mv.free_symbols:
                 if sym.name not in self.sdfg.symbols:
                     if sym.name in self.globals and isinstance(self.globals[sym.name], symbolic.symbol):
-                        self.sdfg.add_symbol(sym.name, self.globals[sym.name].dtype)
+                        declare_program_symbol(self.sdfg, self.globals[sym.name])
                     elif sym.name in self.closure.callbacks:
-                        self.sdfg.add_symbol(sym.name, nsdfg_node.sdfg.symbols[sym.name])
+                        declare_read_symbol(self.sdfg, sym.name, nsdfg_node.sdfg.symbols[sym.name])
 
     def _recursive_visit(
         self,
@@ -2470,24 +2522,6 @@ class ProgramVisitor(ExtNodeVisitor):
 
         return previous_last_block, first_inner_block, last_inner_block, return_stmt
 
-    def _restore_defined_symbols(self, rng: subsets.Range) -> None:
-        """Restore declared symbol objects (and their dtype/assumptions) parsed from range strings."""
-        sym_map = {k: v for k, v in self.defined.items() if isinstance(v, sympy.Symbol)}
-        if not sym_map:
-            return
-        for i, (rb, re, rs) in enumerate(rng.ranges):
-            rng.ranges[i] = (
-                rb.xreplace({s: sym_map[s.name] for s in rb.free_symbols if s.name in sym_map})
-                if isinstance(rb, sympy.Basic)
-                else rb,
-                re.xreplace({s: sym_map[s.name] for s in re.free_symbols if s.name in sym_map})
-                if isinstance(re, sympy.Basic)
-                else re,
-                rs.xreplace({s: sym_map[s.name] for s in rs.free_symbols if s.name in sym_map})
-                if isinstance(rs, sympy.Basic)
-                else rs,
-            )
-
     def _replace_with_global_symbols(self, expr: sympy.Expr) -> sympy.Expr:
         repldict = dict()
         for s in expr.free_symbols:
@@ -2529,7 +2563,6 @@ class ProgramVisitor(ExtNodeVisitor):
                 debuginfo=self.current_lineinfo,
                 schedule=schedule,
             )
-            self._restore_defined_symbols(me.map.range)
             # body = SDFG('MapBody')
             body, inputs, outputs, symbols = self._parse_subprogram(
                 self.name,
@@ -2543,7 +2576,10 @@ class ProgramVisitor(ExtNodeVisitor):
         elif iterator == "range":
             # Create an extra typed symbol for the loop iterate
             sym_name = indices[0]
-            integer = True
+            # An existing Python variable used as iterator is written each iteration
+            shadowed = self.variables.pop(sym_name) if self.variables.get(sym_name) in self.sdfg.arrays else None
+            variable = shadowed
+            loop_var = sym_name if variable is None else self.sdfg.find_new_symbol(sym_name)
             nonnegative = None
             positive = None
 
@@ -2555,29 +2591,37 @@ class ProgramVisitor(ExtNodeVisitor):
                 eoff = 1
             try:
                 conditions = [s >= 0 for s in (start, stop, step)]
-                if conditions == [True, True, True] or (start > stop and step < 0):
+                ascending = conditions == [True, True, True]
+                if ascending or (start > stop and step < 0 and stop >= -1):
                     nonnegative = True
-                    if start != 0:
+                    if start != 0 and (ascending or stop >= 0):
                         positive = True
             except:
                 pass
 
             data_dtypes = {
-                k: v.dtype for k, v in self.defined_dict().items() if isinstance(v, (data.Data, symbolic.symbol))
+                k: defined_type(v)
+                for k, v in self.defined_dict().items()
+                if isinstance(v, (data.Data, symbolic.symbol))
             }
             data_dtypes.update(self.sdfg.symbols)
             sym_obj = symbolic.symbol(
-                indices[0],
+                loop_var,
                 infer_iteration_symbol_type(ranges[0][0], ranges[0][1], ranges[0][2], symbols=data_dtypes),
-                integer=integer,
                 nonnegative=nonnegative,
                 positive=positive,
             )
 
-            if sym_name not in self.sdfg.symbols:
-                sym_name = self.sdfg.add_symbol(sym_name, sym_obj.dtype, find_new_name=True)
-
-            extra_syms = {sym_name: sym_obj}
+            extra_syms = {sym_name: sym_obj, loop_var: sym_obj}
+            bound_names = {str(s) for rng in ranges[0] for s in pystr_to_symbolic(rng).free_symbols}
+            if variable is not None and (
+                variable in bound_names
+                or not isinstance(self.sdfg.arrays[variable], data.Scalar)
+                or not self.sdfg.arrays[variable].transient
+            ):
+                variable, _ = self.sdfg.add_scalar(
+                    f"{sym_name}_value", sym_obj.declaration.dtype, transient=True, find_new_name=True
+                )
 
             self.symbols[sym_obj] = subsets.Range([(start, stop + eoff, step)])
 
@@ -2591,19 +2635,21 @@ class ProgramVisitor(ExtNodeVisitor):
                         if astr not in self.defined and not ("." in astr and astr in self.sdfg.arrays):
                             raise DaceSyntaxError(self, node, f'Undefined variable "{atom}"')
                         # Add to global SDFG symbols if not a scalar
-                        if astr not in self.sdfg.symbols and not (astr in self.variables or astr in self.sdfg.arrays):
-                            self.sdfg.add_symbol(astr, atom.dtype)
+                        if isinstance(atom, symbolic.symbol) and not (
+                            astr in self.variables or astr in self.sdfg.arrays
+                        ):
+                            declare_read_symbol(self.sdfg, astr, defined_type(self.defined[astr]))
 
             # Add loop to SDFG
             loop_cond = ">" if ((pystr_to_symbolic(ranges[0][2]) < 0) == True) else "<"
-            loop_cond_expr = f"{indices[0]} {loop_cond} {astutils.unparse(ast_ranges[0][1])}"
-            incr = {indices[0]: f"{indices[0]} = {indices[0]} + {astutils.unparse(ast_ranges[0][2])}"}
+            loop_cond_expr = f"{loop_var} {loop_cond} {astutils.unparse(ast_ranges[0][1])}"
+            incr = {loop_var: f"{loop_var} = {loop_var} + {astutils.unparse(ast_ranges[0][2])}"}
             loop_region = self._add_loop_region(
                 loop_cond_expr,
                 label=f"for_{node.lineno}",
-                loop_var=indices[0],
-                init_expr=f"{indices[0]} = {astutils.unparse(ast_ranges[0][0])}",
-                update_expr=incr[indices[0]],
+                loop_var=loop_var,
+                init_expr=f"{loop_var} = {astutils.unparse(ast_ranges[0][0])}",
+                update_expr=incr[loop_var],
                 inverted=False,
             )
 
@@ -2626,6 +2672,27 @@ class ProgramVisitor(ExtNodeVisitor):
             )
             loop_region.start_block = loop_region.node_id(first_subblock)
             self._connect_break_blocks(loop_region)
+            if variable is None:
+                self.ended_loops.setdefault(sym_name, []).append(loop_region)
+                self.iterator_copies.pop(sym_name, None)
+            else:
+                # Writes the last value back; keeps the old value if the loop never runs
+                self.variables.setdefault(sym_name, variable)
+                write_back = loop_region.add_state(f"{sym_name}_write_back")
+                kept = self.cfg_target.add_state_before(loop_region, f"{sym_name}_keep")
+                for target in OrderedSet([variable, self.variables[sym_name]]):
+                    if not isinstance(self.sdfg.arrays[target], data.Scalar):
+                        continue
+                    tasklet = write_back.add_tasklet("write_back", {}, {"out"}, f"out = {loop_var}")
+                    write_back.add_edge(
+                        tasklet, "out", write_back.add_write(target), None, Memlet(data=target, subset="0")
+                    )
+                    if target != shadowed and isinstance(self.sdfg.arrays[shadowed], data.Scalar):
+                        kept.add_nedge(
+                            kept.add_read(shadowed), kept.add_write(target), Memlet(data=shadowed, subset="0")
+                        )
+                loop_region.add_edge(write_back, first_subblock, dace.InterstateEdge())
+                loop_region.start_block = loop_region.node_id(write_back)
             # Handle else clause
             if node.orelse:
                 # Continue visiting body
@@ -2730,11 +2797,7 @@ class ProgramVisitor(ExtNodeVisitor):
                 raise DaceSyntaxError(self, node, f'Undefined variable "{atom}"')
             # Add to global SDFG symbols if not a scalar
             if astr not in self.sdfg.symbols and astr not in self.variables and astr not in self.sdfg.arrays:
-                # Prefer the dtype of the originally-declared symbol object (if any), since re-parsing the condition
-                # string creates a fresh symbol with the default dtype.
-                defined = self.defined.get(astr, None)
-                dtype = defined.dtype if isinstance(defined, symbolic.symbol) else atom.dtype
-                self.sdfg.add_symbol(astr, dtype)
+                declare_read_symbol(self.sdfg, astr, defined_type(self.defined[astr]))
 
     def visit_While(self, node: ast.While):
         # Get loop condition expression and create the necessary states for it.
@@ -2799,9 +2862,9 @@ class ProgramVisitor(ExtNodeVisitor):
 
     def _generate_orelse(self, loop_region: LoopRegion, postloop_block: ControlFlowBlock):
         did_break_symbol = "__dace_did_break_" + loop_region.label
-        self.sdfg.add_symbol(did_break_symbol, dace.int32)
         for iedge in self.cfg_target.in_edges(loop_region):
             iedge.data.assignments[did_break_symbol] = "0"
+        self.sdfg.extend_bound_names(assigned=[did_break_symbol])
         oedges = self.cfg_target.out_edges(loop_region)
         if len(oedges) > 1:
             raise DaceSyntaxError("Multiple exits to a loop with for-else syntax")
@@ -2947,8 +3010,7 @@ class ProgramVisitor(ExtNodeVisitor):
             op_subset = subsets.Range([(0, 0, 1)])
             if symbolic.issymbolic(operand):
                 for sym in operand.free_symbols:
-                    if str(sym) not in self.sdfg.symbols:
-                        self.sdfg.add_symbol(str(sym), self.globals[str(sym)].dtype)
+                    declare_read_symbol(self.sdfg, str(sym), defined_type(self.defined[str(sym)]))
                 operand = symbolic.symstr(operand)
 
         indirect_indices = indirect_indices or {}
@@ -3186,8 +3248,7 @@ class ProgramVisitor(ExtNodeVisitor):
             op_subset = subsets.Range([(0, 0, 1)])
             if symbolic.issymbolic(operand):
                 for sym in operand.free_symbols:
-                    if str(sym) not in self.sdfg.symbols:
-                        self.sdfg.add_symbol(str(sym), self.globals[str(sym)].dtype)
+                    declare_read_symbol(self.sdfg, str(sym), defined_type(self.defined[str(sym)]))
                 operand = symbolic.symstr(operand)
 
         indirect_indices = indirect_indices or {}
@@ -3731,7 +3792,7 @@ class ProgramVisitor(ExtNodeVisitor):
                     if result in self.sdfg.symbols:
                         rtype = self.sdfg.symbols[result]
                     elif symbolic.issymbolic(result):
-                        rtype = sym_type(result)
+                        rtype = sym_type(result, self.symbol_types())
                     else:
                         rtype = type(result)
                     if name.startswith("__return"):
@@ -3857,12 +3918,8 @@ class ProgramVisitor(ExtNodeVisitor):
 
             # Self-copy check
             if result in self.views and new_name == self.views[result][1].data:
-                # The view's memlet is built from a string, so match its symbols to the target's by name
-                read_rng = _retype_symbols_like(self.views[result][1].subset, new_rng)
-                try:
-                    needs_copy = not (new_rng.intersects(read_rng) == False)
-                except TypeError:
-                    needs_copy = True
+                read_rng = self.views[result][1].subset
+                needs_copy = new_rng.intersects(read_rng, self.facts()) is not symbolic.Truth.FALSE
                 if needs_copy:
                     view = self.sdfg.arrays[result]
                     cname, carr = self.sdfg.add_transient(result, view.shape, view.dtype, find_new_name=True)
@@ -4084,8 +4141,11 @@ class ProgramVisitor(ExtNodeVisitor):
     def _has_sdfg(self, value: Any) -> bool:
         return isinstance(value, SDFG) or hasattr(value, "__sdfg__")
 
-    def _eval_arg(self, arg: str | Any) -> Any:
+    def _eval_arg(self, arg: str | Any, constant: bool = False) -> Any:
         if not isinstance(arg, str):
+            if not constant and symbolic.issymbolic(arg) and not isinstance(arg, symbolic.symbol):
+                # Passes an expression as a scalar typed by this program's symbols
+                return data.Scalar(symbolic.symtype(arg, self.symbol_types()))
             return arg
         if arg in self.defined:
             return self.defined[arg]
@@ -4236,13 +4296,15 @@ class ProgramVisitor(ExtNodeVisitor):
 
             # fcopy = copy.copy(func)
             fcopy = func
-            if hasattr(fcopy, "global_vars"):
-                fcopy.global_vars = {**self.globals, **func.global_vars}
+            own_globals = func.global_vars if isinstance(fcopy, DaceProgram) else None
+            if own_globals is not None:
+                fcopy.global_vars = {**self.globals, **own_globals}
 
             cnt = self.progress_count()
             try:
-                fargs = tuple(self._eval_arg(arg) for _, arg in posargs)
-                fkwargs = {k: self._eval_arg(arg) for k, arg in kwargs}
+                # Keeps compile-time arguments as expressions
+                fargs = tuple(self._eval_arg(arg, k in constant_args) for k, arg in posargs)
+                fkwargs = {k: self._eval_arg(arg, k in constant_args) for k, arg in kwargs}
 
                 if isinstance(fcopy, DaceProgram):
                     fcopy.signature = copy.deepcopy(func.signature)
@@ -4272,6 +4334,9 @@ class ProgramVisitor(ExtNodeVisitor):
                     if Config.get_bool("frontend", "raise_nested_parsing_errors"):
                         ex.__noskipcall__ = True
                     raise ex
+            finally:
+                if own_globals is not None:
+                    fcopy.global_vars = own_globals
 
             funcname = sdfg.name
             all_args = required_args
@@ -4362,13 +4427,15 @@ class ProgramVisitor(ExtNodeVisitor):
             required_args.extend(symbols)
         required_args = dtypes.deduplicate(required_args)
         gargs = {a[0] for a in args}
+        readable = self.symbol_types()
         for rarg in required_args:
             if rarg in gargs:
                 continue
-            if rarg not in self.sdfg.symbols and rarg in symbols and rarg in sdfg.symbols:
+            if rarg not in readable and rarg in symbols and rarg in sdfg.symbols:
                 # A free symbol of the callee only (e.g., a global symbol): one of the caller too
                 self.sdfg.add_symbol(rarg, sdfg.symbols[rarg])
-            if rarg in self.sdfg.symbols:
+                readable[rarg] = sdfg.symbols[rarg]
+            if rarg in readable:
                 args.append((rarg, rarg))
 
         # Argument checks
@@ -4458,11 +4525,11 @@ class ProgramVisitor(ExtNodeVisitor):
                 isedge = self.cfg_target.edges_between(symassign_state, state)[0]
                 newsym = self.sdfg.find_new_symbol(f"sym_{local}")
                 desc = self.sdfg.arrays[local]
-                self.sdfg.add_symbol(newsym, desc.dtype)
                 if isinstance(desc, data.Array):
                     isedge.data.assignments[newsym] = f"{local}[0]"
                 else:
                     isedge.data.assignments[newsym] = local
+                self.sdfg.extend_bound_names(assigned=[newsym])
 
                 # Replace mapping with symbol
                 mapping[sym] = newsym
@@ -4707,6 +4774,8 @@ class ProgramVisitor(ExtNodeVisitor):
                         atype = data.Scalar(dtypes.string)
                     elif isinstance(parsed_arg, (Number, numpy.number, type(None))):
                         atype = data.create_datadescriptor(type(parsed_arg))
+                    elif symbolic.issymbolic(parsed_arg):
+                        atype = data.Scalar(symbolic.symtype(parsed_arg, self.symbol_types()))
                     else:
                         atype = data.create_datadescriptor(parsed_arg)
 
@@ -5301,8 +5370,8 @@ class ProgramVisitor(ExtNodeVisitor):
         if name in self.globals:
             result = inner_eval_ast(self.globals, node)
             # If a symbol, add to symbols
-            if isinstance(result, symbolic.symbol) and name not in self.sdfg.symbols.keys():
-                self.sdfg.add_symbol(result.name, result.dtype)
+            if isinstance(result, symbolic.symbol):
+                declare_program_symbol(self.sdfg, result)
             return result
 
         if name in self.closure.callbacks:
@@ -5316,6 +5385,11 @@ class ProgramVisitor(ExtNodeVisitor):
 
         if name in __builtins__ or name in replacements.operators.MODULO_CALLS:
             return name
+
+        if name in self.iterator_copies:
+            return self.iterator_copies[name]
+        if name in self.ended_loops:
+            return self.copy_out_iterator(name)
 
         if name not in self.scope_vars:
             raise DaceSyntaxError(self, node, f'Use of undefined variable "{name}"')
@@ -5466,7 +5540,7 @@ class ProgramVisitor(ExtNodeVisitor):
         if isinstance(operand1, dtypes.pyobject) or (
             isinstance(operand1, str)
             and operand1 in self.defined
-            and isinstance(self.defined[operand1].dtype, dtypes.pyobject)
+            and isinstance(defined_type(self.defined[operand1]), dtypes.pyobject)
         ):
             raise DaceSyntaxError(
                 self,
@@ -5477,7 +5551,7 @@ class ProgramVisitor(ExtNodeVisitor):
         if isinstance(operand2, dtypes.pyobject) or (
             isinstance(operand2, str)
             and operand2 in self.defined
-            and isinstance(self.defined[operand2].dtype, dtypes.pyobject)
+            and isinstance(defined_type(self.defined[operand2]), dtypes.pyobject)
         ):
             raise DaceSyntaxError(
                 self,
@@ -5617,7 +5691,7 @@ class ProgramVisitor(ExtNodeVisitor):
                     # because Range.size() uses the ceiling method and that way we avoid
                     # false negatives when testing the equality of data shapes.
                     # re = re // rs
-                    re = sympy.ceiling((re + 1) / rs) - 1
+                    re = symbolic.ceiling_div(re + 1, rs) - 1
                     strides[i] *= rs
                     rs = 1
                 other_subset.ranges[i] = (rb, re, rs)
@@ -5758,21 +5832,19 @@ class ProgramVisitor(ExtNodeVisitor):
                     if not sym:
                         sym = self.promoted_scalars.get(scalar)
                     if not sym:
-                        # A name that already means something else here would shadow it. A scalar of an enclosing
-                        # scope (an input) gets a name of this SDFG: the enclosing scope may promote the same scalar
-                        # on other paths, and memlets that leave this SDFG must not mistake one for the other.
-                        symname = f"__sym_{scalar}" if desc.transient else f"__sym_{scalar}_{self.sdfg.label}"
-                        if symname in self.sdfg.symbols:
-                            symname = utils.find_new_name(
-                                symname, set(self.sdfg.symbols.keys()) | set(self.sdfg.arrays.keys())
-                            )
+                        # A scalar of an enclosing scope (an input) gets a name of this SDFG: the enclosing scope may
+                        # promote the same scalar on other paths, and memlets that leave this SDFG must not mistake
+                        # one for the other.
+                        symname = self.sdfg.find_new_symbol(
+                            f"__sym_{scalar}" if desc.transient else f"__sym_{scalar}_{self.sdfg.label}"
+                        )
                         sym = dace.symbol(symname, dtype=desc.dtype)
-                        self.sdfg.add_symbol(symname, desc.dtype)
                         self.promoted_scalars[scalar] = sym
                         self.indirections[node_str] = sym
                     state = self._add_state(f"promote_{scalar}_to_{str(sym)}")
                     edge = state.parent_graph.in_edges(state)[0]
                     edge.data.assignments = {str(sym): scalar}
+                    self.sdfg.extend_bound_names(assigned=[str(sym)])
                     return sym
             return scalar
 

@@ -1,10 +1,10 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Contains operator replacements (e.g., NumPy Mathematical Functions) for supported objects.
 """
 
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from numbers import Number
 
 import numpy as np
@@ -34,7 +34,7 @@ def _unop(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: str, opcode: st
     """Implements a general element-wise array unary operator."""
     arr1 = sdfg.arrays[op1]
 
-    restype, cast = result_type([arr1], opname)
+    restype, cast = result_type([arr1], opname, symbols=pv.symbol_types())
     tasklet_code = f"__out = {opcode} __in1"
     if cast:
         tasklet_code = tasklet_code.replace("__in1", f"{cast}(__in1)")
@@ -70,7 +70,7 @@ def _makeunop(op, opcode):
     @oprepo.replaces_operator("Scalar", op)
     def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: str, op2=None):
         scalar1 = sdfg.arrays[op1]
-        restype, _ = result_type([scalar1], op)
+        restype, _ = result_type([scalar1], op, symbols=visitor.symbol_types())
         op2 = visitor.get_target_name()
         op2, scalar2 = sdfg.add_scalar(op2, restype, transient=True, find_new_name=True)
         tasklet = state.add_tasklet(f"_{op}_", {"__in"}, {"__out"}, f"__out = {opcode} __in")
@@ -140,12 +140,18 @@ def _is_op_boolean(op: str):
 
 
 def result_type(
-    arguments: Sequence[str | Number | symbolic.symbol | sp.Basic], operator: str = None
+    arguments: Sequence[str | Number | symbolic.symbol | sp.Basic],
+    operator: str | None = None,
+    *,
+    symbols: Mapping[str, dtypes.typeclass],
 ) -> tuple[list[dtypes.typeclass] | dtypes.typeclass | str, ...]:
     """The type of the result of ``operator`` on ``arguments``, and the casts of the arguments to it. A Python integer
     adopts the type of the other operands (as in NumPy), unless it does not fit it: it is then a 64-bit operand (as a
-    C++ literal), rather than a value cast to a narrower type."""
-    restype, casting = _result_type(arguments, operator)
+    C++ literal), rather than a value cast to a narrower type.
+
+    :param symbols: The type of every symbol name a symbolic argument may read (``ProgramVisitor.symbol_types``).
+    """
+    restype, casting = _result_type(arguments, operator, symbols)
     if isinstance(restype, dtypes.typeclass) and np.issubdtype(restype.type, np.integer):
         limits = np.iinfo(restype.type)
         widened = [
@@ -155,12 +161,14 @@ def result_type(
             for arg in arguments
         ]
         if any(w is not a for w, a in zip(widened, arguments)):
-            return _result_type(widened, operator)
+            return _result_type(widened, operator, symbols)
     return restype, casting
 
 
 def _result_type(
-    arguments: Sequence[str | Number | symbolic.symbol | sp.Basic], operator: str = None
+    arguments: Sequence[str | Number | symbolic.symbol | sp.Basic],
+    operator: str | None,
+    symbols: Mapping[str, dtypes.typeclass],
 ) -> tuple[list[dtypes.typeclass] | dtypes.typeclass | str, ...]:
 
     datatypes = []
@@ -180,9 +188,10 @@ def _result_type(
             dtypes_for_result.append(arg)
             dtypes_for_result_np2.append(arg)
         elif symbolic.issymbolic(arg):
-            datatypes.append(sym_type(arg))
-            dtypes_for_result.append(representative_num(sym_type(arg)))
-            dtypes_for_result_np2.append(sym_type(arg).type)
+            arg_type = sym_type(arg, symbols)
+            datatypes.append(arg_type)
+            dtypes_for_result.append(representative_num(arg_type))
+            dtypes_for_result_np2.append(arg_type.type)
         elif isinstance(arg, dtypes.typeclass):
             datatypes.append(arg)
             dtypes_for_result.append(representative_num(arg))
@@ -416,7 +425,7 @@ def _array_array_binop(
     # Implicit Python coversion implemented as casting
     arguments = [left_arr, right_arr]
     tasklet_args = ["__in1", "__in2"]
-    restype, casting = result_type(arguments, operator)
+    restype, casting = result_type(arguments, operator, symbols=visitor.symbol_types())
     left_cast = casting[0]
     right_cast = casting[1]
 
@@ -508,7 +517,7 @@ def _array_const_binop(
         arguments = [left_operand, right_arr]
         tasklet_args = [f"({_constant_code(left_operand)})", "__in2"]
 
-    restype, casting = result_type(arguments, operator)
+    restype, casting = result_type(arguments, operator, symbols=visitor.symbol_types())
     left_cast = casting[0]
     right_cast = casting[1]
 
@@ -573,13 +582,13 @@ def _array_sym_binop(
         left_shape = left_arr.shape
         storage = left_arr.storage
         right_arr = None
-        right_type = sym_type(right_operand)
+        right_type = sym_type(right_operand, visitor.symbol_types())
         right_shape = [1]
         arguments = [left_arr, right_operand]
         tasklet_args = ["__in1", f"({astutils.unparse(right_operand)})"]
     else:
         left_arr = None
-        left_type = sym_type(left_operand)
+        left_type = sym_type(left_operand, visitor.symbol_types())
         left_shape = [1]
         right_arr = sdfg.arrays[right_operand]
         right_type = right_arr.dtype
@@ -588,7 +597,7 @@ def _array_sym_binop(
         arguments = [left_operand, right_arr]
         tasklet_args = [f"({astutils.unparse(left_operand)})", "__in2"]
 
-    restype, casting = result_type(arguments, operator)
+    restype, casting = result_type(arguments, operator, symbols=visitor.symbol_types())
     left_cast = casting[0]
     right_cast = casting[1]
 
@@ -656,7 +665,7 @@ def _scalar_scalar_binop(
     # Implicit Python coversion implemented as casting
     arguments = [left_scal, right_scal]
     tasklet_args = ["__in1", "__in2"]
-    restype, casting = result_type(arguments, operator)
+    restype, casting = result_type(arguments, operator, symbols=visitor.symbol_types())
     left_cast = casting[0]
     right_cast = casting[1]
 
@@ -712,7 +721,7 @@ def _scalar_const_binop(
         arguments = [left_operand, right_scal]
         tasklet_args = [f"({_constant_code(left_operand)})", "__in2"]
 
-    restype, casting = result_type(arguments, operator)
+    restype, casting = result_type(arguments, operator, symbols=visitor.symbol_types())
     left_cast = casting[0]
     right_cast = casting[1]
 
@@ -761,19 +770,19 @@ def _scalar_sym_binop(
         left_type = left_scal.dtype
         storage = left_scal.storage
         right_scal = None
-        right_type = sym_type(right_operand)
+        right_type = sym_type(right_operand, visitor.symbol_types())
         arguments = [left_scal, right_operand]
         tasklet_args = ["__in1", f"({astutils.unparse(right_operand)})"]
     else:
         left_scal = None
-        left_type = sym_type(left_operand)
+        left_type = sym_type(left_operand, visitor.symbol_types())
         right_scal = sdfg.arrays[right_operand]
         right_type = right_scal.dtype
         storage = right_scal.storage
         arguments = [left_operand, right_scal]
         tasklet_args = [f"({astutils.unparse(left_operand)})", "__in2"]
 
-    restype, casting = result_type(arguments, operator)
+    restype, casting = result_type(arguments, operator, symbols=visitor.symbol_types())
     left_cast = casting[0]
     right_cast = casting[1]
 
@@ -850,7 +859,7 @@ def _const_const_binop(
     Both operands are Constants or Symbols
     """
 
-    _, casting = result_type([left_operand, right_operand], operator)
+    _, casting = result_type([left_operand, right_operand], operator, symbols=visitor.symbol_types())
     left_cast = casting[0]
     right_cast = casting[1]
 

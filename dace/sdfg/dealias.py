@@ -16,6 +16,7 @@ from dace.sdfg.memlet_utils import MemletReplacer
 from dace.sdfg.replace import replace_datadesc_names
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SymbolResolver
+from dace.sdfg.symbol_repo import scope_bound_names
 from dace.transformation.helpers import unsqueeze_memlet
 from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
 
@@ -1128,27 +1129,16 @@ def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> di
     if remove_symbol_aliases(sdfg, folded):
         # Internal names that clashed were renamed, possibly along with entries of the mapping
         folded = foldable()
-    # A symbol's type and assumptions are part of its identity, so the inner symbols become the parent's
-    # with both properties intact
     if symbols is None:
         symbols = SymbolResolver()
     parent_types = symbols.defined_at(sdfg.parent, parent_node)
-    replacements = {}
-    for inner, outer in folded.items():
-        outer_expr = parent_node.symbol_mapping[inner]
-        if outer in parent_types and not isinstance(parent_types[outer], dtypes.callback):
-            replacements[outer] = symbolic.symbol(outer, parent_types[outer], **outer_expr.assumptions0)
-        else:  # Callbacks (and symbols of unknown type) are passed along unchanged
-            replacements[outer] = outer_expr
-    typed = {inner: replacements[outer] for inner, outer in folded.items()}
-    symbolic.safe_replace(typed, lambda m: sdfg.replace_dict(m))
+    symbolic.safe_replace(folded, lambda m: sdfg.replace_dict(m))
 
-    for inner in folded:
-        del parent_node.symbol_mapping[inner]
-    for outer, replacement in replacements.items():
-        parent_node.symbol_mapping[outer] = replacement
+    folded_values = {outer: parent_node.symbol_mapping.pop(inner) for inner, outer in folded.items()}
+    for outer, value in folded_values.items():
+        parent_node.symbol_mapping[outer] = value
         if outer in parent_types and outer in sdfg.symbols:
-            sdfg.symbols[outer] = parent_types[outer]
+            sdfg.set_symbol_type(outer, parent_types[outer])
 
     # The nested SDFGs below are connected to containers whose descriptors were just restated
     integrate_nested_sdfgs_within(sdfg)
@@ -1459,9 +1449,10 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     # Only the ones the nested SDFG reads: a mapping entry is a read, so mapping a symbol the parent assigns further
     # down would make it free in the parent.
     needed = {str(s) for s in sdfg.free_symbols}
+    shadowed = scope_bound_names(sdfg)
     for sym_name, sym_type in symbol_types.items():
-        # Skip parent symbols that are shadowed by unrelated internal data containers or constants
-        if sym_name not in needed or sym_name in sdfg.arrays or sym_name in sdfg.constants_prop:
+        # Skip parent symbols that are shadowed by unrelated internal data containers, constants or scopes
+        if sym_name not in needed or sym_name in sdfg.arrays or sym_name in sdfg.constants_prop or sym_name in shadowed:
             continue
         if sym_name not in sdfg.symbols:
             # Add the symbol to the SDFG and the parent node's symbol mapping

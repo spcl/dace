@@ -14,6 +14,7 @@ from dace.libraries.standard.helper import (
 )
 from dace.libraries.standard.nodes.copy.common import _both_packed_same_layout, _is_cross_cpu_gpu, cuda2d_pitch_params
 from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
+from dace.sdfg.state import SymbolResolver
 
 if TYPE_CHECKING:
     from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
@@ -92,7 +93,8 @@ def select_copy_implementation(node: "CopyLibraryNode", parent_state: dace.SDFGS
         and out_subset.is_contiguous_subset(out)
         and _both_packed_same_layout(inp, out)
         and not (
-            is_parallel_cpu_transfer_size(in_subset.num_elements()) and not is_in_parallel_scope(node, parent_state)
+            is_parallel_cpu_transfer_size(in_subset.num_elements(), SymbolResolver().facts_at(parent_state, node))
+            and not is_in_parallel_scope(node, parent_state)
         )
     ):
         return "MemcpyCPU"

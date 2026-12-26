@@ -9,6 +9,9 @@ import pytest
 import dace
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes import fuse_loops_for_reuse, refine_loop_local_transients
+from dace.sdfg.analysis.schedule_tree.passes.common import repository_of
+from dace.sdfg.analysis.schedule_tree.passes.loop_fusion import _rename_symbol
+from dace.sdfg.memlet_utils import MemletSet
 
 NI, NJ, NK = 4, 4, 16
 
@@ -354,6 +357,19 @@ def test_fuse_then_refine() -> None:
     _run_equal(stree, reference)
 
 
+def test_renaming_the_loop_variable_keeps_the_memlet_set_of_a_library_call():
+    """Reproducer: a ``MemletSet`` keeps its type and renamed subsets."""
+    memlets = MemletSet([dace.Memlet("A[k]")])
+    call = tn.LibraryCall(node=dace.nodes.LibraryNode("call"), in_memlets=memlets, out_memlets=MemletSet())
+    _rename_symbol(call, "k", "kk")
+    assert [str(memlet.subset) for memlet in call.in_memlets] == ["kk"]
+
+
+def test_a_tree_may_give_its_symbols_as_symbol_objects():
+    root = tn.ScheduleTreeRoot(name="tree", children=[], symbols={"N": dace.symbol("N", dace.int64)})
+    assert repository_of(root).symbols == {"N": dace.int64}
+
+
 if __name__ == "__main__":
     test_fuse_producer_consumer("B[i, j, k - 1]")
     test_fuse_renames_loop_variable_and_guards_range()
@@ -379,3 +395,5 @@ if __name__ == "__main__":
     test_fuse_not_if_loop_variable_used_after("k", 0)
     test_fuse_not_if_loop_variable_used_after("kk", 0)
     test_fuse_not_if_loop_variable_used_after("other", 1)
+    test_renaming_the_loop_variable_keeps_the_memlet_set_of_a_library_call()
+    test_a_tree_may_give_its_symbols_as_symbol_objects()
