@@ -834,7 +834,7 @@ provides-extras = ["ml", "mpi", "gpu", "agent-anthropic", "agent-openai", "agent
 dev = [
     { name = "click" },
     { name = "coverage" },
-    { name = "dace-fortran", specifier = ">=2.0.0a7" },
+    { name = "dace-fortran", specifier = ">=2.0.0a8" },
     { name = "ipykernel" },
     { name = "jinja2", specifier = "<3.2.0" },
     { name = "matplotlib" },
@@ -873,7 +873,7 @@ ml-testing = [
 testing = [
     { name = "click" },
     { name = "coverage" },
-    { name = "dace-fortran", specifier = ">=2.0.0a7" },
+    { name = "dace-fortran", specifier = ">=2.0.0a8" },
     { name = "ipykernel" },
     { name = "matplotlib" },
     { name = "nbconvert" },
@@ -887,17 +887,18 @@ testing = [
 
 [[package]]
 name = "dace-fortran"
-version = "2.0.0a7"
+version = "2.0.0a8"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "fparser" },
     { name = "nanobind" },
     { name = "networkx" },
     { name = "numpy" },
+    { name = "ordered-set" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/24/19/d17fbf3fcb330cee1baf9ee3578a55ec7932b4c264abfe901b86a54caf51/dace_fortran-2.0.0a7.tar.gz", hash = "sha256:6893bf9a2162e94c618a03c3d8a5e776bf55162744f069652311b565e29ea5e9", size = 1055771, upload-time = "2026-12-13T14:46:33.499Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9f/ec/cd91c85fd80f07f62658124303adb9a06a3964fdefb053f2a07e1ae84296/dace_fortran-2.0.0a8.tar.gz", hash = "sha256:b2e2f96ab85052fdd08e849a884bad21b62ff71cac559953d244b00f1991c6f6", size = 1075794, upload-time = "2026-12-26T12:36:17.843Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f4/12/d5928cd2325c8cfd9555250c02ffc057d4a5a2fd028130cc1983f7279fd4/dace_fortran-2.0.0a7-py3-none-any.whl", hash = "sha256:cbe4f09973bb4260eecb26d925a3bc34d76e0468c211efb9c5c7e02065f3d88a", size = 1119541, upload-time = "2026-12-13T14:46:31.188Z" },
+    { url = "https://files.pythonhosted.org/packages/00/c7/f0078b583673ce844d3f9fd7b2b5b455c15fd13844ad843f2f6461da0778/dace_fortran-2.0.0a8-py3-none-any.whl", hash = "sha256:dfc92ad4f8fe28561f5fb00de70698e9b86067a158301fa6c8f04b6a51200513", size = 1140892, upload-time = "2026-12-26T12:36:15.898Z" },
 ]
 
 [[package]]

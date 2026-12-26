@@ -35,7 +35,7 @@ testing = [
     "nbformat",
     "nbconvert",
     # Fortran-input SDFGs for tests/corpus (cloudsc, qe, velocity); its Fortran sources come from DACE_FORTRAN_ROOT.
-    "dace-fortran>=2.0.0a7",
+    "dace-fortran>=2.0.0a8",
     # Plotting the corpus perf results; analysis only, never imported by dace itself.
     "matplotlib",
 ]
