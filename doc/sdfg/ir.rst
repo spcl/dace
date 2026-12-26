@@ -285,7 +285,7 @@ Containers with the same name are the same variable, in the SDFG and in all of i
 a connector. The variable keeps its contents between calls, and all instances of a program share it. This leads to the
 following rules, which validation checks:
 
-  * The size is constant, and the storage is in host memory. Use ``Persistent`` in other cases.
+  * The size is constant, and the storage is ordinary (not pinned) host memory. Use ``Persistent`` in other cases.
   * The container is an array, a scalar, or a structure that is stored by value.
   * All containers with the name have the same descriptor, and nothing else in the SDFG and its nested SDFGs has the name.
 

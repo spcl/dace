@@ -308,7 +308,7 @@ def validate_global_variables(sdfg: "dace.sdfg.SDFG") -> dict[str, tuple["dace.s
             ):
                 raise InvalidSDFGError(
                     f'Global container "{name}" has the storage {desc.storage}, but global variables are always in '
-                    "host memory. Use the Persistent lifetime to keep data in other types of memory between calls",
+                    "ordinary host memory. Use the Persistent lifetime to keep data in other types of memory between calls",
                     nsdfg,
                     None,
                 )

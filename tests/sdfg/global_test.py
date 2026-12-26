@@ -279,10 +279,12 @@ def test_global_variable_may_have_the_size_of_a_constant():
     sdfg.validate()
 
 
-@pytest.mark.parametrize("storage", (dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_ThreadLocal))
+@pytest.mark.parametrize(
+    "storage", (dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned, dtypes.StorageType.CPU_ThreadLocal)
+)
 def test_global_variable_requires_host_memory(storage):
     sdfg = _increment_sdfg("global_storage", "values", storage=storage)
-    with pytest.raises(InvalidSDFGError, match="global variables are always in host memory"):
+    with pytest.raises(InvalidSDFGError, match="global variables are always in ordinary host memory"):
         sdfg.validate()
 
 
