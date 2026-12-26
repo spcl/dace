@@ -893,15 +893,8 @@ class InlineSDFG(transformation.SingleStateTransformation):
                     source_accesses.add(node)
                 except KeyError:
                     pass
-        # An output also written at a node that is read again is no sink in a scope: the exit's memlet must keep
-        # declaring every write, and one read from the last write alone would hide the others
-        rewritten = {
-            node.data
-            for node in nstate.data_nodes()
-            if in_scope and data_edges(nstate, node, True) and data_edges(nstate, node, False)
-        }
         for node in nstate.sink_nodes():
-            if isinstance(node, nodes.AccessNode) and node.data not in {*transients, *reshapes, *rewritten}:
+            if isinstance(node, nodes.AccessNode) and node.data not in transients and node.data not in reshapes:
                 try:
                     new_outgoing_edges[node] = outputs[node.data]
                     sink_accesses.add(node)

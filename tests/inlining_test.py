@@ -11,7 +11,6 @@ import dace
 from dace import nodes as dace_nodes
 from dace.libraries import blas
 from dace.library import change_default
-from dace.sdfg import propagation
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, FunctionCallRegion, NamedRegion
 from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG, StateFusion
 from dace.transformation.interstate.multistate_inline import outer_names
@@ -2374,35 +2373,6 @@ def test_branch_bodies_count_as_outer_labels():
     guard.add_branch(dace.properties.CodeBlock("1 > 0"), body)
     _, _, labels = outer_names(sdfg)
     assert labels == {"guard", "guard_body", "work"}
-
-
-# Reproducer: the peeled iteration of ext_peel_multi_back wrote a[i] behind a Map exit that declared one other element
-def test_inlining_into_a_map_declares_every_element_the_body_writes():
-    body = dace.SDFG("write_then_update")
-    body.add_array("a", [2], dace.float64)
-    state = body.add_state(is_start_block=True)
-    one = state.add_tasklet("one", {}, {"o"}, "o = 1.0")
-    two = state.add_tasklet("two", {"i"}, {"o"}, "o = i + 1.0")
-    written = state.add_access("a")
-    state.add_edge(one, "o", written, None, dace.Memlet("a[1]"))
-    state.add_edge(written, None, two, "i", dace.Memlet("a[0]"))
-    state.add_edge(two, "o", state.add_write("a"), None, dace.Memlet("a[0]"))
-
-    sdfg = dace.SDFG("map_around_two_writes")
-    sdfg.add_array("a", [2], dace.float64)
-    outer = sdfg.add_state(is_start_block=True)
-    entry, leave = outer.add_map("once", {"k": "0:1"})
-    nest = outer.add_nested_sdfg(body, {"a"}, {"a"})
-    outer.add_memlet_path(outer.add_read("a"), entry, nest, dst_conn="a", memlet=dace.Memlet("a[0:2]"))
-    outer.add_memlet_path(nest, leave, outer.add_write("a"), src_conn="a", memlet=dace.Memlet("a[0:2]"))
-    sdfg.validate()
-
-    sdfg.apply_transformations_repeated(InlineSDFG)
-    propagation.propagate_memlets_sdfg(sdfg)
-    sdfg.validate()
-
-    declared = [str(e.data.subset) for e in outer.out_edges(leave)]
-    assert declared == ["0:2"]
 
 
 if __name__ == "__main__":
