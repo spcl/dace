@@ -73,7 +73,7 @@ from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNeste
 from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.canonicalize import prune_and_inline_nested_sdfgs as prune_and_inline
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
-from dace.transformation.passes.canonicalize.expand_fill_copy import expand_transfer_nodes
+from dace.transformation.passes.canonicalize.expand_fill_copy import expand_transfer_nodes, expands_to_map
 from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeStridedMaps
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.pipeline import disable_openmp_sections
@@ -293,6 +293,12 @@ def in_map_body(sdfg: dace.SDFG, top: dace.SDFG, cache: dict[dace.SDFG, bool]) -
             and (sdfg.parent.entry_node(node) is not None or in_map_body(sdfg.parent.sdfg, top, cache))
         )
     return cache[sdfg]
+
+
+def is_transfer_loop_nest(node: Any, state: dace.SDFGState) -> bool:
+    """Whether ``node`` is a fill or copy no map encloses, with no implementation chosen for it: in a map it is one
+    operation of an iteration."""
+    return expands_to_map(node, state) and node.implementation in (None, "Auto") and not get_parent_maps(state, node)
 
 
 def state_fusion_extended_to_fixpoint(sdfg: dace.SDFG) -> int:
@@ -1031,10 +1037,10 @@ class VectorizeMultiDim(ppl.Pipeline):
 
     def vectorize(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """The body of :meth:`apply_pass`, once the input is equalized."""
-        # The tiler widens map bodies, and canonicalize lifts copies and fills to library nodes. On the GPU the offload
-        # has expanded those of the host, and one inside a kernel keeps the implementation chosen for it.
+        # The tiler widens map bodies, so a copy or fill that is a loop nest of its own becomes one. On the GPU the
+        # offload has done that, and a top-level node left over is a device memcpy or memset.
         if self._device == DeviceType.CPU:
-            expand_transfer_nodes(sdfg)
+            expand_transfer_nodes(sdfg, is_transfer_loop_nest)
         result = self._vectorize_once(sdfg, pipeline_results)
         # An empty emit is not a success: count it here, before tile nodes are expanded away.
         if not any(isinstance(node, EMITTABLE_TILE_NODE_TYPES) for node, _ in sdfg.all_nodes_recursive()):
