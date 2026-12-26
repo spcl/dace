@@ -1269,6 +1269,23 @@ def test_roundtrip_empty_memlet_boundaries(name: str):
     )
 
 
+def test_conditional_write_before_read_in_map():
+    """
+    A map body that reads an element after writing it in a branch still reads the original contents of the array.
+    """
+
+    @dace.program
+    def conditional_write_before_read(A: dace.float64[20], B: dace.float64[20], C: dace.float64[20]):
+        for i in dace.map[0:20]:
+            if C[i] > 0:
+                A[i] = C[i] * 2
+            B[i] = A[i] + 1
+
+    rng = np.random.default_rng(0)
+    args = dict(A=rng.random(20), B=np.zeros(20), C=rng.random(20) - 0.5)
+    _roundtrip_and_compare(conditional_write_before_read.to_sdfg(simplify=True), tn.IfScope, args)
+
+
 if __name__ == "__main__":
     test_implicit_inline_and_constants()
     test_name_propagation()
@@ -1319,3 +1336,4 @@ if __name__ == "__main__":
     test_sdfg_metadata()
     for name in _EMPTY_MEMLET_ROUNDTRIPS:
         test_roundtrip_empty_memlet_boundaries(name)
+    test_conditional_write_before_read_in_map()
