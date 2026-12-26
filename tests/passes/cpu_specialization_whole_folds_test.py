@@ -16,11 +16,12 @@ M, N = (dace.symbol(s, dtype=dace.int64) for s in "MN")
 SUM = "lambda a, b: a + b"
 
 
-def seeded_row_sum(name: str, strides: list) -> dace.SDFG:
-    """``map i: { y[i] = 0; map j: y[i] += A[i, j] }`` over an ``A`` of the given strides."""
+def seeded_row_sum(name: str, strides: list, blocks: int = 0) -> dace.SDFG:
+    """``map i: { y[i] = 0; map j: y[i] += A[i, j] }`` over an ``A`` of the given strides, block ``t`` of ``blocks``."""
+    lead, first = ([blocks], "t, ") if blocks else ([], "")
     sdfg = dace.SDFG(name)
-    sdfg.add_array("A", [M, N], dace.float64, strides=strides)
-    sdfg.add_array("y", [M], dace.float64)
+    sdfg.add_array("A", [*lead, M, N], dace.float64, strides=strides)
+    sdfg.add_array("y", [*lead, M], dace.float64)
     state = sdfg.add_state()
     outer, outer_exit = state.add_map("rows", {"i": "0:M"}, schedule=dtypes.ScheduleType.Default)
     inner, inner_exit = state.add_map("columns", {"j": "0:N"}, schedule=dtypes.ScheduleType.Default)
@@ -28,11 +29,10 @@ def seeded_row_sum(name: str, strides: list) -> dace.SDFG:
     fold = state.add_tasklet("fold", {"v"}, {"o"}, "o = v")
     state.add_nedge(outer, seed, dace.Memlet())
     state.add_nedge(seed, inner, dace.Memlet())
-    state.add_memlet_path(seed, outer_exit, state.add_write("y"), src_conn="o", memlet=dace.Memlet("y[i]"))
-    state.add_memlet_path(state.add_read("A"), outer, inner, fold, dst_conn="v", memlet=dace.Memlet("A[i, j]"))
-    state.add_memlet_path(
-        fold, inner_exit, outer_exit, state.add_write("y"), src_conn="o", memlet=dace.Memlet("y[i]", wcr=SUM)
-    )
+    out = state.add_write("y")
+    state.add_memlet_path(seed, outer_exit, out, src_conn="o", memlet=dace.Memlet(f"y[{first}i]"))
+    state.add_memlet_path(state.add_read("A"), outer, inner, fold, dst_conn="v", memlet=dace.Memlet(f"A[{first}i, j]"))
+    state.add_memlet_path(fold, inner_exit, outer_exit, out, src_conn="o", memlet=dace.Memlet(f"y[{first}i]", wcr=SUM))
     sdfg.validate()
     return sdfg
 
@@ -133,7 +133,38 @@ def test_a_fold_that_reads_through_an_index_table_stays_with_its_fill(named_afte
     np.testing.assert_allclose(y, (w * x[idx]).sum(axis=0), rtol=1e-12)
 
 
+# Reproducer (never remove): a row sum inside a map kept the loop over the rows inside the one over the elements,
+# which then neither vectorized nor read the array along its layout (qe_vexx_k, one thread 1.8x)
+def test_a_column_sum_inside_a_map_walks_the_contiguous_axis_innermost():
+    sdfg = dace.SDFG("whole_folds_enclosed")
+    sdfg.add_array("A", [3, M, N], dace.float64, strides=[M * N, 1, M])
+    sdfg.add_array("y", [3, M], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("blocks", {"t": "0:3"})
+    body = seeded_row_sum("row_sum", [M * N, 1, M], blocks=3)
+    nest = state.add_nested_sdfg(body, {"A"}, {"y"}, symbol_mapping={"M": M, "N": N, "t": "t"})
+    state.add_memlet_path(state.add_read("A"), entry, nest, dst_conn="A", memlet=dace.Memlet("A[t, 0:M, 0:N]"))
+    state.add_memlet_path(nest, exit_node, state.add_write("y"), src_conn="y", memlet=dace.Memlet("y[t, 0:M]"))
+    sdfg.validate()
+    assert SplitSeededFolds().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    maps = [n.map.params for n, unused in body.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert sorted(maps) == [["i"], ["j", "i"]]
+    # Code generation makes an add atomic where two maps write the node it ends in
+    adds = [
+        state.in_degree(edge.dst)
+        for edge, state in body.all_edges_recursive()
+        if isinstance(edge.src, nodes.MapExit) and isinstance(edge.dst, nodes.AccessNode) and edge.data.wcr
+    ]
+    assert adds == [1]
+    a = np.random.default_rng(4).random((3, 11, 37))  # block, column, row: the rows are contiguous
+    y = np.full((3, 37), np.nan)
+    sdfg(A=a, y=y, M=37, N=11)
+    np.testing.assert_allclose(y, a.sum(axis=1), rtol=1e-12)
+
+
 if __name__ == "__main__":
+    test_a_column_sum_inside_a_map_walks_the_contiguous_axis_innermost()
     test_a_fold_across_the_layout_leaves_its_fill_and_still_runs_after_it()
     test_a_fold_along_the_layout_keeps_its_register_sum()
     test_the_contiguous_axis_of_a_column_major_row_sum_goes_innermost()
