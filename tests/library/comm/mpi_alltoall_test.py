@@ -1,4 +1,5 @@
 # Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 import pytest
 
@@ -72,6 +73,28 @@ def test_mpi(implementation, dtype):
         raise (ValueError("The received values are not what I expected on root."))
 
 
+@pytest.mark.mpi
+@pytest.mark.parametrize("dtype", [dace.float16, dace.bfloat16])
+def test_half_precision_arrives_bit_for_bit(dtype):
+    """Every bit pattern, NaNs included: MPI moves the two bytes and does not read them as a number."""
+    from mpi4py import MPI as MPI4PY
+
+    world = MPI4PY.COMM_WORLD
+    rank, commsize = world.Get_rank(), world.Get_size()
+    size = 2**16 // commsize * commsize
+    sdfg = make_sdfg(dtype)
+    sdfg.name = f"mpi_alltoall_{dtype.to_string()}"
+    for r in range(commsize):
+        if r == rank:
+            compiled = sdfg.compile()
+        world.Barrier()
+    patterns = np.arange(size, dtype=np.uint16)
+    received = np.zeros(size, dtype=np.uint16)
+    compiled(inbuf=patterns.view(dtype.type), outbuf=received.view(dtype.type), n=size)
+    mine = np.split(patterns, commsize)[rank]
+    assert np.array_equal(received, np.tile(mine, commsize))
+
+
 def make_compound_extents_sdfg():
     sdfg = dace.SDFG("mpi_alltoall_compound_extents")
     state = sdfg.add_state("dataflow")
@@ -114,6 +137,8 @@ def test_mpi_counts_of_compound_extents():
 if __name__ == "__main__":
     test_mpi("MPI", dace.float32)
     test_mpi("MPI", dace.float64)
+    test_half_precision_arrives_bit_for_bit(dace.float16)
+    test_half_precision_arrives_bit_for_bit(dace.bfloat16)
     test_mpi_counts_of_compound_extents()
 
 ###############################################################################

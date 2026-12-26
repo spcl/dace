@@ -1,9 +1,21 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import dace
 from dace import dtypes
 
+#: The half-precision types, which have no MPI type: two bytes MPI can move and not compute with.
+_HALF_PRECISION = (dtypes.float16, dtypes.bfloat16)
+
+
+def mpi_reduction_type(dtype: dtypes.typeclass) -> str:
+    """The MPI type that reduces elements of ``dtype``."""
+    if dtype in _HALF_PRECISION:
+        raise NotImplementedError(f"MPI cannot reduce {dtype}: it would combine the values as integers")
+    return MPI_DDT(dtype)
+
 
 def MPI_DDT(dtype):
+    """The MPI type that moves elements of ``dtype``; :func:`mpi_reduction_type` is the one that reduces them."""
     mpi_dtype_str = "MPI_BYTE"
     if dtype == dace.dtypes.float32:
         mpi_dtype_str = "MPI_FLOAT"
@@ -31,6 +43,8 @@ def MPI_DDT(dtype):
         mpi_dtype_str = "MPI_UNSIGNED"
     elif dtype == dace.dtypes.uint64:
         mpi_dtype_str = "MPI_UNSIGNED_LONG_LONG"
+    elif dtype in _HALF_PRECISION:
+        mpi_dtype_str = "MPI_UINT16_T"
     else:
         raise ValueError("DDT of " + str(dtype) + " not supported yet.")
     return mpi_dtype_str

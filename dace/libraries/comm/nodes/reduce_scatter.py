@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
@@ -35,7 +36,7 @@ class ExpandReduceScatterMPI(ExpandTransformation):
         inbuffer, (outbuffer, out_count_str) = node.validate(parent_sdfg, parent_state)
         if inbuffer.dtype.veclen > 1:
             raise NotImplementedError("MPI expansions do not support vector types")
-        mpi_dtype_str = utils.MPI_DDT(inbuffer.dtype.base_type)
+        mpi_dtype_str = utils.mpi_reduction_type(inbuffer.dtype.base_type)
         comm = mpi_communicator(node, parent_state)
         if node.nonblocking and utils.is_average(node.op):
             raise NotImplementedError(
