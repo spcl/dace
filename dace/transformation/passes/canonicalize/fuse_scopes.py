@@ -17,7 +17,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.distribute_tasklet_into_map import DistributeTaskletIntoMap
 from dace.transformation.dataflow.map_expansion import MapExpansion
-from dace.transformation.dataflow.map_fusion_helper import index_pairs, same_range
+from dace.transformation.dataflow.map_fusion_helper import index_pairs, intermediate_index_pairs, same_range
 from dace.transformation.interstate.loop_fusion import LoopFusion
 from dace.transformation.passes import analysis as ap
 from dace.transformation.passes.analysis.owner_axes import injective_scatter_params
@@ -382,6 +382,11 @@ class FuseScopes(ppl.Pass):
                 # Keyed by transient and the map not split: a merge-back rebuilds the split map, never these two.
                 tried: set[tuple[nodes.AccessNode, nodes.MapEntry]] = set()
                 inner_axis: list[tuple[nodes.MapEntry, nodes.AccessNode, nodes.MapEntry, list[str]]] = []
+                # Which transient connects two maps decides the verdict only through the index pairs it names and
+                # whether an access of its data waits: the other transients of a refused pair are not split for again.
+                refused: set[tuple] = set()
+                # A merge-back rebuilds the split map's entry: the pair is known by the entry it replaced.
+                origin: dict[nodes.MapEntry, nodes.MapEntry] = {}
                 progress = True
                 while progress:
                     progress = False
@@ -390,12 +395,32 @@ class FuseScopes(ppl.Pass):
                         kept = producer if split_consumer else consumer
                         if (node, kept) in tried:
                             continue
-                        if self.try_shared_axes_fuse(
-                            sd, state, producer, node, consumer, axes, split_consumer, fusion, pipeline_results
-                        ):
+                        pairs = intermediate_index_pairs(state, state.exit_node(producer), node, consumer)
+                        key = (
+                            origin.get(producer, producer),
+                            origin.get(consumer, consumer),
+                            tuple(axes),
+                            split_consumer,
+                            tuple(sorted(pairs.items())),
+                        )
+                        if key in refused:
+                            tried.add((node, kept))
+                            continue
+                        # Data an access waiting for the consumer needs stays whole: a split producer would save no
+                        # storage and walk it across its layout
+                        waits = waits_with_data(state, node, consumer)
+                        rebuilt = self.try_shared_axes_fuse(
+                            sd, state, producer, node, consumer, axes, split_consumer, waits, fusion, pipeline_results
+                        )
+                        if rebuilt is None:
                             fused += 1
+                            refused.clear()
                         else:
                             tried.add((node, kept))
+                            split = consumer if split_consumer else producer
+                            origin[rebuilt] = origin.get(split, split)
+                            if not waits:
+                                refused.add(key)
                         # Either way the split map's entry was rebuilt: the remaining candidates name the old one.
                         progress = True
                         break
@@ -412,10 +437,12 @@ class FuseScopes(ppl.Pass):
         consumer: nodes.MapEntry,
         axes: list[str],
         split_consumer: bool,
+        waits: bool,
         fusion: dftrans.MapFusionVertical,
         pipeline_results: dict[str, Any],
-    ) -> bool:
-        """Split the producer (consumer if ``split_consumer``) at ``axes`` and fuse the outer map through ``node``."""
+    ) -> nodes.MapEntry | None:
+        """Split the producer (consumer if ``split_consumer``) at ``axes`` and fuse the outer map through ``node``,
+        unless an access of its data ``waits`` for the consumer. ``None`` when fused, else the split map's new entry."""
         split = consumer if split_consumer else producer
         # The split propagates boundary memlets anew; a refused split puts these back.
         boundary = {("in", e.src, e.src_conn, e.dst_conn): e.data for e in state.in_edges(split)}
@@ -460,12 +487,10 @@ class FuseScopes(ppl.Pass):
         }
         fusion.setup_match(sdfg, state.parent_graph.cfg_id, state.block_id, match, 0, override=True)
         fusion._pipeline_results = pipeline_results
-        # Data an access waiting for the consumer needs stays whole: a split producer would save no storage and walk it
-        # across its layout
-        if not waits_with_data(state, node, second) and fusion.can_be_applied(state, 0, sdfg):
+        if not waits and fusion.can_be_applied(state, 0, sdfg):
             fusion.apply(state, sdfg)
             forget_all_facts(sdfg)
-            return True
+            return None
         # A consumer that only accumulates into the producer's output reads nothing of it: fuse side by side.
         if split_consumer:
             horizontal = dftrans.MapFusionHorizontal()
@@ -477,7 +502,7 @@ class FuseScopes(ppl.Pass):
             if horizontal.can_be_applied(state, 0, sdfg):
                 horizontal.apply(state, sdfg)
                 forget_all_facts(sdfg)
-                return True
+                return None
         merged, merged_exit = sdutil.merge_maps(state, outer, state.exit_node(outer), inner, state.exit_node(inner))
         for edge in state.in_edges(merged):
             edge.data = boundary.get(("in", edge.src, edge.src_conn, edge.dst_conn), edge.data)
@@ -487,4 +512,4 @@ class FuseScopes(ppl.Pass):
         merged.map.collapse = collapse
         merged.map.gpu_block_size = block
         merged.map.range.tile_sizes = original_tiles
-        return False
+        return merged
