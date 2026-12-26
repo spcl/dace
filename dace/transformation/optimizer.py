@@ -1,4 +1,5 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains classes and functions related to optimization of the stateful
 dataflow graph representation."""
 
@@ -9,7 +10,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import dace
-from dace.config import Config
+from dace.config import Config, debug_graph_path
 from dace.sdfg import propagation
 from dace.sdfg.graph import SubgraphView
 from dace.transformation.passes import pattern_matching
@@ -191,11 +192,11 @@ class SDFGOptimizer(Optimizer):
         SAVE_INTERMEDIATE = Config.get_bool("optimizer", "save_intermediate")
 
         if SAVE_INTERMEDIATE:
-            self.sdfg.save(os.path.join("_dacegraphs", "before.sdfg"))
+            self.sdfg.save(debug_graph_path("before.sdfg"))
             if VISUALIZE_SDFV:
                 from dace.cli import sdfv
 
-                sdfv.view(os.path.join("_dacegraphs", "before.sdfg"))
+                sdfv.view(debug_graph_path("before.sdfg"))
 
         # Optimize until there is not pattern matching or user stops the process.
         pattern_counter = 0
@@ -251,7 +252,7 @@ class SDFGOptimizer(Optimizer):
 
             if SAVE_INTERMEDIATE:
                 filename = "after_%d_%s_b4lprop" % (pattern_counter + 1, type(pattern_match).__name__)
-                self.sdfg.save(os.path.join("_dacegraphs", filename + ".sdfg"))
+                self.sdfg.save(debug_graph_path(filename + ".sdfg"))
 
             if not pattern_match.annotates_memlets():
                 propagation.propagate_memlets_sdfg(self.sdfg)
@@ -260,11 +261,11 @@ class SDFGOptimizer(Optimizer):
                 pattern_counter += 1
                 if SAVE_INTERMEDIATE:
                     filename = "after_%d_%s" % (pattern_counter, type(pattern_match).__name__)
-                    self.sdfg.save(os.path.join("_dacegraphs", filename + ".sdfg"))
+                    self.sdfg.save(debug_graph_path(filename + ".sdfg"))
 
                     if VISUALIZE_SDFV:
                         from dace.cli import sdfv
 
-                        sdfv.view(os.path.join("_dacegraphs", filename + ".sdfg"))
+                        sdfv.view(debug_graph_path(filename + ".sdfg"))
 
         return self.sdfg

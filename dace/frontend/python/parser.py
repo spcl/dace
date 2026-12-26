@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, ForwardRef, Union, get_args, get_origin
 import sympy
 
 from dace import data, dtypes, hooks, symbolic
-from dace.config import Config
+from dace.config import Config, debug_graph_path
 from dace.data import Data, create_datadescriptor
 from dace.frontend.python import cached_program, newast, preprocessing
 from dace.frontend.python import common as pycommon
@@ -669,7 +669,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         :param simplify: Whether to apply simplification pass or not (None
                        uses configuration-defined value).
         :param save: If True, saves the generated SDFG to
-                    ``_dacegraphs/program.sdfgz`` after parsing.
+                    ``_dacegraphs/program.sdfgz`` (beside the build folder) after parsing.
         :param validate: If True, validates the resulting SDFG after creation.
         :return: The generated SDFG object.
         """
@@ -693,7 +693,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         # Save the SDFG. Skip this step if running from a cached SDFG, as
         # it might overwrite the cached SDFG.
         if not cached and not Config.get_bool("compiler", "use_cache") and save:
-            sdfg.save(os.path.join("_dacegraphs", "program.sdfgz"), compress=True)
+            sdfg.save(debug_graph_path("program.sdfgz"), compress=True)
 
         # Validate SDFG
         if validate:

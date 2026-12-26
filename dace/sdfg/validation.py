@@ -16,6 +16,7 @@ import sympy
 from dace import dtypes, subsets, symbolic
 from dace import graphlib as nx
 from dace import subsets as sbs
+from dace.config import debug_graph_path
 from dace.dtypes import DebugInfo
 
 if TYPE_CHECKING:
@@ -459,7 +460,7 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] | None = None, **
 
     except InvalidSDFGError as ex:
         # If the SDFG is invalid, save it
-        fpath = os.path.join("_dacegraphs", "invalid.sdfgz")
+        fpath = debug_graph_path("invalid.sdfgz")
         sdfg.save(fpath, exception=ex, compress=True)
         ex.path = fpath
         raise

@@ -35,8 +35,8 @@ using the :func:`dace.sdfg.sdfg.SDFG.validate` method. It can be useful to detec
 Memlets that mismatch their context, out of bounds access, undefined symbol use, scopes that are not properly closed,
 and many more.
 
-On validation failure, (unless specified) a copy of the failing SDFG will be saved in the current working directory,
-under ``_dacegraphs/invalid.sdfg``, which includes the source of the error. Opening it in the Visual Studio Code
+On validation failure, (unless specified) a copy of the failing SDFG will be saved
+under ``_dacegraphs/invalid.sdfgz`` beside the build folder, which includes the source of the error. Opening it in the Visual Studio Code
 extension even zooms in on the issue automatically!
 
 .. _recompilation:

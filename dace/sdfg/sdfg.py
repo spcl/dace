@@ -32,7 +32,7 @@ from dace import data as dt
 from dace import dtypes, hooks, symbolic, utils
 from dace import memlet as mm
 from dace import subsets as sbs
-from dace.config import Config
+from dace.config import Config, debug_graph_path
 from dace.data.distributed import ProcessGrid, RedistrArray, SubArray
 from dace.dtypes import validate_name
 from dace.frontend.python import astutils
@@ -3440,7 +3440,7 @@ class SDFG(ControlFlowRegion):
                 #  It is not yet written to disc.
                 program_objects = codegen.generate_code(sdfg, validate=validate)
             except Exception:
-                fpath = os.path.join("_dacegraphs", "failing.sdfgz")
+                fpath = debug_graph_path("failing.sdfgz")
                 self.save(fpath, compress=True)
                 print(f"Failing SDFG saved for inspection in {os.path.abspath(fpath)}")
                 raise

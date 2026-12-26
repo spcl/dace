@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import contextlib
 import copy
 import io
@@ -599,3 +600,9 @@ def config_int(*key_hierarchy: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"configuration entry {'.'.join(key_hierarchy)} is {value!r}, not an integer")
     return value
+
+
+def debug_graph_path(filename: str) -> str:
+    """The path of a graph DaCe saves for inspection: in ``_dacegraphs`` beside the build folder, which is the working
+    directory unless ``default_build_folder`` names another place."""
+    return os.path.join(os.path.dirname(os.path.normpath(Config.get("default_build_folder"))), "_dacegraphs", filename)

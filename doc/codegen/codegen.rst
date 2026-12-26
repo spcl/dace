@@ -162,7 +162,7 @@ Debugging Code Generation
 
 
 If the code generator fails to generate code for a given SDFG, it will raise an exception. Along with the exception message,
-the failing pre-processed SDFG will be saved to ``_dacegraphs/failing.sdfg``. This file can first be inspected for structural
+the failing pre-processed SDFG will be saved to ``_dacegraphs/failing.sdfgz`` beside the build folder. This file can first be inspected for structural
 issues.
 
 The code generator itself can be debugged in different ways. If the code generation process is failing,

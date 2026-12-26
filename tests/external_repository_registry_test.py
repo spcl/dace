@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import functools
 import importlib.util
 import json
@@ -114,6 +115,14 @@ def _test_load_from_file(env_key: str, env_value: str, filepath: str):
     assert repo_path.exists(), f"Repository directory {repo_path} does not exist"
     found = list(repo_path.rglob(EXPECTED_FILE))
     assert found, f"{EXPECTED_FILE} not found in repository"
+
+
+@_in_fresh_home
+def test_listing_creates_no_folder():
+    """Every use of the tool made ``$HOME/dace_transformations``, also one that registered nothing."""
+    result = run_cli(ENV_KEY, None, "list")
+    assert result.returncode == 0 and "No repositories registered." in result.stdout
+    assert not os.listdir(os.environ["HOME"])
 
 
 @_in_fresh_home
@@ -267,6 +276,7 @@ def test_load_from_json_non_base_path():
 
 
 if __name__ == "__main__":
+    test_listing_creates_no_folder()
     test_add_repository_and_check_file()
     test_import_empty_transformation()
     test_remove_repository()
