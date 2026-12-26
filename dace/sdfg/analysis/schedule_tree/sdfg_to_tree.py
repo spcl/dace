@@ -1,14 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import copy
 import sys
 import time
 from collections import defaultdict
 
-import networkx as nx
-
 import dace
 from dace import data, symbolic, utils
+from dace import graphlib as nx
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import negate_expr
 from dace.memlet import Memlet
@@ -22,7 +22,7 @@ from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.memlet_utils import MemletReplacer
 from dace.sdfg.propagation import align_memlet
-from dace.sdfg.sdfg import SDFG, InterstateEdge
+from dace.sdfg.sdfg import SDFG, InterstateEdge, scope_bound_names
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -36,6 +36,7 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
+from dace.transformation import helpers as xfh
 from dace.transformation.passes.analysis import StateReachability
 
 NODE_TO_SCOPE_TYPE = {
@@ -69,7 +70,7 @@ class _InterstateMemletReplacer(MemletReplacer):
         result.data = self.mapping[memlet.data].data
         return result
 
-    def _rename(self, node: ast.Name) -> ast.Name:
+    def rename_name(self, node: ast.Name) -> ast.Name:
         self.replace_count += 1
         return ast.copy_location(ast.Name(id=self.mapping[node.id].data, ctx=node.ctx), node)
 
@@ -78,7 +79,7 @@ class _InterstateMemletReplacer(MemletReplacer):
             return node
         if isinstance(self.arrays[node.id], data.Scalar):
             return self._replace(node)
-        return self._rename(node)
+        return self.rename_name(node)
 
     def visit_Compare(self, node: ast.Compare):
         # ``arr is [not] None`` refers to the container itself and must keep a bare name
@@ -91,7 +92,7 @@ class _InterstateMemletReplacer(MemletReplacer):
             and isinstance(node.left, ast.Name)
         ):
             if node.left.id in self.array_filter:
-                node.left = self._rename(node.left)
+                node.left = self.rename_name(node.left)
             return node
         return self.generic_visit(node)
 
@@ -795,8 +796,6 @@ def _generate_views_in_scope(
 
 
 def _prepare_sdfg_for_conversion(sdfg: SDFG, *, toplevel: bool) -> None:
-    from dace.transformation import helpers as xfh  # Avoid import loop
-
     # Split edges with assignments and conditions
     xfh.split_interstate_edges(sdfg)
 
@@ -817,16 +816,17 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
     :param stree: The tree root in which to make the unified descriptor repository.
     """
     stree.containers = sdfg.arrays
-    stree.symbols = sdfg.symbols
+    stree.symbols = dict(sdfg.symbols)
     stree.constants = sdfg.constants_prop
     stree.callback_mapping = dict(sdfg.callback_mapping)
     stree.arg_names = list(sdfg.arg_names)
 
     # Since the SDFG is assumed to be de-aliased and contain unique names, we union the contents of
-    # the nested SDFGs' descriptor repositories
+    # the nested SDFGs' descriptor repositories. A name a loop or map scope binds is defined by that scope.
+    bound = set().union(*(scope_bound_names(nsdfg) for nsdfg in sdfg.all_sdfgs_recursive()))
     for nsdfg in sdfg.all_sdfgs_recursive():
         transients = {k: v for k, v in nsdfg.arrays.items() if v.transient}
-        symbols = {k: v for k, v in nsdfg.symbols.items() if k not in stree.symbols}
+        symbols = {k: v for k, v in nsdfg.symbols.items() if k not in stree.symbols and k not in bound}
         constants = {k: v for k, v in nsdfg.constants_prop.items() if k not in stree.constants}
         stree.containers.update(transients)
         stree.symbols.update(symbols)
@@ -889,7 +889,7 @@ def as_schedule_tree(sdfg: SDFG, *, in_place: bool = False) -> tn.ScheduleTreeRo
 
     _prepare_sdfg_for_conversion(sdfg, toplevel=True)
 
-    result = tn.ScheduleTreeRoot(name=sdfg.name, children=[])
+    result = tn.ScheduleTreeRoot(name=sdfg.name, children=[], facts=sdfg.facts())
     _create_unified_descriptor_repository(sdfg, result)
     result.add_children(_block_schedule_tree(sdfg, _find_allocations(sdfg)))
 

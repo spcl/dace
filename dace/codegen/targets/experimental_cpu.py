@@ -1,0 +1,4282 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Experimental readable CPU code generator (``compiler.cpu.implementation = experimental_readable``).
+
+Changes only tasklet and array-access emission; shared with GPU device tasklets.
+"""
+
+import ast
+import collections
+import functools
+import itertools
+import re
+import warnings
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
+from typing import NamedTuple, Optional
+
+import numpy
+import sympy
+from ordered_set import OrderedSet
+
+from dace import cpf_lowering, dtypes, subsets, symbolic
+from dace import data as dt
+from dace import memlet as mmlt
+from dace.codegen import cppunparse
+from dace.codegen.common import (
+    codeblock_to_cpp,
+    sym2cpp,
+    update_persistent_desc,
+)
+from dace.codegen.dispatcher import DefinedType, TargetDispatcher
+from dace.codegen.prettycode import CodeIOStream
+from dace.codegen.target import TargetCodeGenerator
+from dace.codegen.targets import cpp, cpu
+from dace.codegen.targets.cpu import CPUCodeGen, register_array_on_stack
+from dace.codegen.targets.experimental_cuda_helpers.block_reductions import (
+    REDUCTION_TO_OMP_OP,
+    gpu_block_reduction_write_slot,
+    standalone_gpu_atomic,
+    standalone_wcr_expression,
+)
+from dace.config import Config
+from dace.cpf_lowering import LoopClass, Reason
+from dace.frontend import operations
+from dace.frontend.python import astutils
+from dace.frontend.python.astutils import rname
+from dace.libraries.standard.nodes.sync import omp_nowait, validate_explicit_barriers
+from dace.optionals import required
+from dace.properties import CodeBlock
+from dace.sdfg import SDFG, is_array_stream_view, nodes, scope_contains_scope, type_inference
+from dace.sdfg import scope as sdfg_scope
+from dace.sdfg import utils as sdutils
+from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
+from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, StateSubgraphView
+from dace.sdfg.utils import dynamic_map_inputs
+from dace.sdfg.validation import validate_memlet_data
+from dace.symbolic import as_basic, as_expr
+from dace.transformation.passes.analysis.loop_analysis import counter_used_outside_loop, symbol_use_sites
+from dace.transformation.passes.analysis.scatter_reductions import one_element
+from dace.transformation.passes.canonicalize.annotate_loop_kinds import MAP_DIMENSIONS, PARALLEL
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import NESTED_REASON
+from dace.transformation.passes.mark_simd_maps import lanes_fold_apart
+from dace.utils import find_new_name
+
+
+def pointee(ptr: str) -> str:
+    """The lvalue ``*(ptr)`` names, spelled as a standalone unit's reads do."""
+    if cpf_lowering.standalone():
+        scalar = re.fullmatch(r"(&?)(\w+)", ptr)
+        if scalar is not None:
+            return scalar[2] if scalar[1] else f"{scalar[2]}[0]"
+        element = re.fullmatch(r"(\w+) \+ (.+)", ptr)
+        depths = list(itertools.accumulate({"(": 1, ")": -1}.get(char, 0) for char in element[2])) if element else []
+        if element is not None and min(depths, default=0) >= 0 and depths[-1] == 0:
+            index = element[2]
+            group = index.startswith("(") and index.endswith(")") and 0 not in depths[:-1]
+            return f"{element[1]}[{index[1:-1] if group else index}]"
+    return f"*({ptr})"
+
+
+def file_scope_constants(nested: SDFG) -> list[str]:
+    """Constants of ``nested`` equal to the root SDFG's constant of the same name."""
+    root = nested.root_sdfg.constants_prop
+    return [
+        name
+        for name, (desc, value) in nested.constants_prop.items()
+        if name in root and same_constant(root[name], (desc, value))
+    ]
+
+
+def same_constant(first: tuple[dt.Data, object], second: tuple[dt.Data, object]) -> bool:
+    """Whether two constants print the same ``constexpr``: kind, element type, shape and value."""
+    (one, one_value), (other, other_value) = first, second
+    if type(one) is not type(other) or one.dtype != other.dtype or tuple(one.shape) != tuple(other.shape):
+        return False
+    return bool(numpy.array_equal(numpy.asarray(one_value), numpy.asarray(other_value)))
+
+
+def restrict_qualifier(desc: dt.Data, ctype: str) -> str:
+    """``__restrict__ `` for a non-aliased pointer; opaque handles and already-qualified types get none."""
+    if "__restrict__" in ctype or isinstance(desc.dtype, dtypes.opaque):
+        return ""
+    if isinstance(desc, dt.Array) and desc.may_alias:
+        return ""
+    return "__restrict__ "
+
+
+def aligned_new_value(desc: dt.Data) -> int:
+    """Alignment an aligned ``operator new[]`` requests; 0 gets the 64-byte default."""
+    return 64 if desc.alignment == 0 else desc.alignment
+
+
+def standalone_integer_dtype(dtype: dtypes.typeclass) -> dtypes.typeclass:
+    """``dtype`` as CPF declares it: signed integers widen to ``int64`` to match indices and helpers."""
+    if cpf_lowering.standalone() and dtype in (dtypes.int8, dtypes.int16, dtypes.int32, dtypes.int64):
+        return dtypes.int64
+    return dtype
+
+
+def counter_init_assigns_only(loop: LoopRegion) -> bool:
+    """Whether ``loop``'s init is exactly ``<loop_variable> = <expr>``, so it can be declared in place."""
+    code = loop.init_statement.code
+    if not isinstance(code, list) or len(code) != 1:
+        return False
+    stmt = code[0]
+    return (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+        and stmt.targets[0].id == loop.loop_variable
+    )
+
+
+@dataclass(slots=True)
+class LoopCounterIndex:
+    """Loop-local counter ownership and lazily built use-site index for one SDFG."""
+
+    sdfg: SDFG
+    owners: dict[str, list[LoopRegion]]
+    use_sites: dict[str, set[int]] | None = None
+    descriptor_symbols: set[str] | None = None
+
+
+def loop_counter_index(sdfg: SDFG) -> LoopCounterIndex:
+    """One region walk of ``sdfg`` answering "which LoopRegions own this counter" for every name."""
+    owners: dict[str, list[LoopRegion]] = {}
+    for cfr in sdfg.all_control_flow_regions():
+        if isinstance(cfr, LoopRegion) and cfr.init_statement is not None:
+            owners.setdefault(cfr.loop_variable, []).append(cfr)
+    return LoopCounterIndex(sdfg, owners)
+
+
+def loop_local_counter_loop(name: str, index: LoopCounterIndex) -> LoopRegion | None:
+    """The sole loop whose ``for``-init may declare counter ``name``, or ``None`` when unsafe."""
+    owners = index.owners.get(name, ())
+    if len(owners) != 1:
+        return None
+    loop = owners[0]
+    if loop.inverted or not counter_init_assigns_only(loop):
+        return None
+    if index.use_sites is None or index.descriptor_symbols is None:
+        index.use_sites, index.descriptor_symbols = symbol_use_sites(index.sdfg)
+    if counter_used_outside_loop(name, loop, index.sdfg, index.use_sites, index.descriptor_symbols):
+        return None
+    return loop
+
+
+#: Element types an OpenMP ``reduction`` clause combines without a declared reduction.
+SIMD_REDUCTION_TYPES = dtypes.INT_TYPES | {dtypes.bool_, dtypes.float32, dtypes.float64}
+
+
+def replace_float_literals(expr: str) -> str:
+    """Replace floating-point literals with integer literals."""
+    float_literal = re.compile(
+        r"""
+        (?<![\w.])           # no letter before (avoid matching struct.field)
+        (                    # start capture group
+            \d+\.\d*         # 1.0, 2.   , 3.
+        | \d*\.\d+         # .5, 0.25
+        )
+        (?![\w.])            # no letter after
+        """,
+        re.VERBOSE,
+    )
+
+    def convert(m):
+        val = float(m.group(0))
+        return str(int(val))
+
+    return float_literal.sub(convert, expr)
+
+
+#: Complex element types an OpenMP array/scalar reduction can target -- only via a
+#: ``#pragma omp declare reduction`` (OpenMP has no built-in reduction for complex).
+COMPLEX_TYPES = (dtypes.complex64, dtypes.complex128)
+
+
+def contiguous_element_count(desc):
+    """Element count for a plain, 0-offset, C-contiguous ``Array``/``ArrayView``; else ``None``."""
+    # Exact types only -- other subclasses (Reference, Stream) are not plain buffers.
+    if type(desc) not in (dt.Array, dt.ArrayView):
+        return None
+    acc = 1
+    exp = []
+    for s in reversed(list(desc.shape)):
+        exp.append(acc)
+        acc = acc * s
+    if list(desc.strides) != list(reversed(exp)):
+        return None
+    # No allocation padding beyond the logical element count.
+    try:
+        # ``total_size`` is reassigned by passes from reparsed map extents while ``shape`` keeps the
+        # declared assumptions, so one name reaches here as two sympy instances that never cancel.
+        total, count = symbolic.equalize_symbols_across(desc.total_size, acc)
+        if bool(symbolic.simplify(total - count) != 0):
+            return None
+    except TypeError:
+        return None
+    return acc
+
+
+def omp_reduction_writes(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry, map_exit: nodes.MapExit):
+    """Eligible WCR writes through ``map_exit`` for an OpenMP ``reduction(...)`` clause."""
+    for iedge in state.in_edges(map_exit):
+        if iedge.data is None or iedge.data.wcr is None:
+            continue
+        in_conn = iedge.dst_conn
+        if not in_conn or not in_conn.startswith("IN_"):
+            continue
+        out_conn = "OUT_" + in_conn[3:]
+        out_edges = [e for e in state.out_edges(map_exit) if e.src_conn == out_conn]
+        if len(out_edges) != 1:
+            continue
+        oedge = out_edges[0]
+        # Non-atomic writes are injective and need no private copy.
+        if oedge.data.wcr_nonatomic:
+            continue
+        # Re-enter through enclosing sequential maps: each trip is one reduction.
+        while (
+            isinstance(oedge.dst, nodes.MapExit)
+            and oedge.dst.map.schedule == dtypes.ScheduleType.Sequential
+            and oedge.data.wcr is not None
+        ):
+            outer_conn = "OUT_" + oedge.dst_conn[3:]
+            outer_edges = [e for e in state.out_edges(oedge.dst) if e.src_conn == outer_conn]
+            if len(outer_edges) != 1:
+                break
+            oedge = outer_edges[0]
+        if not isinstance(oedge.dst, nodes.AccessNode):
+            continue
+        desc = sdfg.arrays.get(oedge.dst.data)
+        if desc is None:
+            continue
+        # Persistent scalars and External accumulators stay atomic; persistent arrays use an alias.
+        if desc.lifetime == dtypes.AllocationLifetime.External or (
+            desc.lifetime == dtypes.AllocationLifetime.Persistent and not isinstance(desc, dt.Array)
+        ):
+            continue
+        # The target subset must be loop-invariant, not a scatter.
+        if iedge.data.subset is not None:
+            map_param_set = set(map_entry.map.params)
+            if any(s in map_param_set for s in (str(x) for x in iedge.data.subset.free_symbols)):
+                continue
+        redtype = operations.detect_reduction_type(iedge.data.wcr)
+        op_str = REDUCTION_TO_OMP_OP.get(redtype)
+        if op_str is None:
+            continue
+        # A tasklet that reads the old value of its update needs the shared atomic, not a private partial
+        producer = state.memlet_path(iedge)[0]
+        if (
+            isinstance(producer.src, nodes.Tasklet)
+            and producer.src.code.language == dtypes.Language.Python
+            and cpp.wcr_old_value_reads(producer.src.code.code, [producer.src_conn])
+        ):
+            continue
+        # A privatized accumulator must be write-only: reads would see its identity instead of shared data.
+        viewed = sdutils.get_last_view_node(state, oedge.dst) if isinstance(desc, dt.View) else None
+        accumulator_names = {oedge.dst.data} | ({viewed.data} if viewed is not None else set())
+        if any(
+            isinstance(e.src, nodes.AccessNode)
+            and e.src.data in accumulator_names
+            and e.data is not None
+            and not e.data.is_empty()
+            for e in state.in_edges(map_entry)
+        ):
+            continue
+        yield iedge, oedge, desc, op_str
+
+
+def reduction_alias(sdfg: SDFG, name: str) -> str | None:
+    """The local pointer a persistent reduction accumulator is named by inside its map, or ``None`` if it needs none."""
+    desc = sdfg.arrays[name]
+    return (
+        f"__rd_{sdfg.cfg_id}_{name}"
+        if desc.transient and desc.lifetime == dtypes.AllocationLifetime.Persistent
+        else None
+    )
+
+
+def complex_declare_reduction(op_str: str, ctype: str) -> tuple[str, str] | None:
+    """``(identifier, declare line)`` for a complex OpenMP reduction, or ``None`` if unsupported."""
+    named = {"+": ("cpf_cadd", "+=", 0), "*": ("cpf_cmul", "*=", 1)}.get(op_str)
+    if named is None:
+        return None
+    identifier, combine, identity = named
+    initial = str(identity) if cpf_lowering.standalone_c() else f"{ctype}({identity})"
+    return identifier, (
+        f"#pragma omp declare reduction({identifier} : {ctype} : omp_out {combine} omp_in) "
+        f"initializer(omp_priv = {initial})"
+    )
+
+
+def atomic_hint(memlet: mmlt.Memlet, op: str | None) -> str:
+    """The comment above a conflicting accumulation: the operator, the container, and why iterations collide."""
+    verb = {"+": "add into", "*": "multiply into", "max": "fold max into", "min": "fold min into"}.get(
+        op or "", f"combine ({op}) into" if op else "fold into"
+    )
+    # Only an index with no name in it is the same element for every iteration; ``out[idx_index]`` moves.
+    single = memlet.subset is not None and not memlet.subset.free_symbols and not memlet.dynamic
+    where = f"{memlet.data}[{memlet.subset}]" if single else f"an element of {memlet.data}"
+    cause = "every iteration writes that element" if single else "the index may repeat across iterations"
+    return (
+        f"// atomic update: iterations may {verb} {where} ({cause}), so the update is atomic; "
+        "alt: per-thread copies combined after the loop, where a copy per thread fits in memory\n"
+    )
+
+
+def is_gpu_stream_access(node: nodes.Node, state: SDFGState) -> bool:
+    """An access node of a ``gpuStream_t`` array: it assigns streams to kernels and moves no data."""
+    return isinstance(node, nodes.AccessNode) and node.desc(state).dtype == dtypes.gpuStream_t
+
+
+def hands_on_unchanged(
+    dfg: StateSubgraphView, src_node: nodes.Node, dst_node: nodes.Node, edge: MultiConnectorEdge[mmlt.Memlet]
+) -> bool:
+    """Whether ``edge`` hands one container on through scope exits as itself, with a single subset: that moves
+    nothing. A copy would take the exit's slice as the source and the whole container as the target."""
+    return (
+        isinstance(src_node, nodes.AccessNode)
+        and isinstance(dst_node, nodes.AccessNode)
+        and src_node.data == dst_node.data
+        and all(
+            e.data.data == src_node.data and (e.data.other_subset is None or e.data.other_subset == e.data.subset)
+            for e in dfg.memlet_path(edge)
+        )
+    )
+
+
+#: The pragma of a loop whose iterations run as vector lanes of one thread.
+SIMD_PRAGMA = re.compile(r"^\s*#pragma omp simd\b", re.MULTILINE)
+# ``<array>_idx`` / symbolic ``<array>_size`` qualifier: host+device callable, inlined, constexpr.
+INDEX_FUNCTION_QUALIFIER = "static DACE_HDFI constexpr"
+# Constant ``<array>_size`` qualifier: ``consteval`` folds the extent at compile time (C++20).
+SIZE_CONSTEVAL_QUALIFIER = "static DACE_HDFI consteval"
+# Standalone output has no ``types.h`` defining ``DACE_HDFI``, so its host expansion is written out; nvcc warns
+# about an unreferenced internal function, and a unit need not use every helper.
+STANDALONE_INDEX_FUNCTION_QUALIFIER = "[[maybe_unused]] static constexpr inline"
+STANDALONE_SIZE_CONSTEVAL_QUALIFIER = "[[maybe_unused]] static consteval inline"
+# The same in a standalone device unit, where kernels call the helpers: nvcc admits a host ``constexpr`` function in
+# device code only under ``--expt-relaxed-constexpr``, which a judge's build need not pass.
+STANDALONE_DEVICE_INDEX_FUNCTION_QUALIFIER = "[[maybe_unused]] static __host__ __device__ constexpr inline"
+STANDALONE_DEVICE_SIZE_CONSTEVAL_QUALIFIER = "[[maybe_unused]] static __host__ __device__ consteval inline"
+# C has no constexpr functions; gcc and clang emit the same code for this and a macro at -O1 and up.
+STANDALONE_C_INDEX_FUNCTION_QUALIFIER = "static inline"
+# The 64-bit integer spellings a declared variable may carry.
+WIDE_INTEGER_CTYPES = frozenset({"int64_t", "uint64_t", "long long", "unsigned long long", "size_t", "long"})
+# Identifier tokens of code without an AST here; over-matching only costs a refusal.
+IDENTIFIER_TOKENS = re.compile(r"[A-Za-z_]\w*")
+# Declarator punctuation _declared_identifiers looks through (``double *p``, ``T &r``, ``vector<T> v``).
+DECLARATOR_TOKENS = frozenset({"*", "&", ">"})
+# C++ lexemes: string and character literals and comments as one opaque token each, words, punctuation
+CPP_TOKENS = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/|\w+|[^\w\s]', re.DOTALL)
+# A preprocessor line: a C++ body with one keeps its connector copies
+NOT_INLINABLE = re.compile(r"(?m)^[ \t]*#")
+# Storages of a scalar held by value in a plain brace.
+VALUE_SCALAR_STORAGES = (dtypes.StorageType.Register, dtypes.StorageType.Default, dtypes.StorageType.CPU_Heap)
+
+
+#: A one-trip map in a thread team, which renders as thread 0's block.
+THREAD_ZERO = (
+    LoopClass.SEQUENTIAL.prefix
+    + Reason.NOT_A_LOOP.value
+    + ": the map's one iteration runs on thread 0 of the team, and the other threads wait at "
+    "the barrier after it"
+)
+THREAD_ZERO_NOWAIT = (
+    LoopClass.SEQUENTIAL.prefix
+    + Reason.NOT_A_LOOP.value
+    + ": the map's one iteration runs on thread 0 of the team; the other threads do not wait "
+    "for it (nowait)"
+)
+
+
+def enclosing_parallel_map(
+    sdfg: SDFG, state: SDFGState | None, node: nodes.Node | None
+) -> tuple[nodes.MapEntry, str] | None:
+    """The nearest map around ``node`` that runs in parallel (a thread team's loop, a GPU kernel or thread-level map),
+    looking through the nested SDFGs that hold it (from ``sdfg``'s own holder when ``state`` is ``None``), and the name
+    its counter has where ``node`` is: the symbol each nested SDFG on the way maps it to, "" when one maps it to none
+    (the helper function of that SDFG has no such name); ``None`` if there is none."""
+    parallel = (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent, *dtypes.GPU_SCHEDULES)
+    scope = state.entry_node(node) if state is not None else None
+    holders: list[nodes.NestedSDFG] = []
+    while True:
+        while scope is None:
+            holder = sdfg.parent_nsdfg_node
+            if holder is None:
+                return None
+            holders.append(holder)
+            state, sdfg = sdfg.parent, sdfg.parent_sdfg
+            scope = state.entry_node(holder)
+        if isinstance(scope, nodes.MapEntry) and scope.map.schedule in parallel:
+            name = scope.map.params[0]
+            for holder in reversed(holders):
+                name = next((inner for inner, outer in holder.symbol_mapping.items() if str(outer) == name), "")
+            return scope, name
+        scope = state.entry_node(scope)
+
+
+def nested_reason(outer: nodes.MapEntry, name: str) -> str:
+    """Why a loop inside the parallel map ``outer``, whose counter is called ``name`` there
+    (:func:`enclosing_parallel_map`), runs in order: a thread team runs its body on every thread, and a map
+    counter the loop's function does not have is named as the calling function's."""
+    if outer.map.schedule == dtypes.ScheduleType.CPU_Persistent:
+        return "inside a thread team: each thread of the team runs these iterations in order"
+    where = name or f"{outer.map.params[0]} of the calling function"
+    if outer.map.schedule in dtypes.GPU_SCHEDULES:
+        return f"inside GPU kernel loop {where}: each thread runs these iterations in order"
+    return f"{NESTED_REASON} {where}"
+
+
+def map_hint(node: nodes.MapEntry) -> str:
+    """The comment a map renders with. A map born in codegen (copy lowering) has no label, and a Map is
+    data-parallel by definition; a multi-dimensional one renders as one nested ``for`` per dimension under a single
+    comment, which names them all."""
+    text = node.specialization_hint or PARALLEL
+    if len(node.map.params) > 1:
+        text += "\n" + MAP_DIMENSIONS.format(count=len(node.map.params), params=", ".join(node.map.params))
+    return text
+
+
+@dataclass(slots=True)
+class InstrumentReferences:
+    """Instrumentation code of ``sdfg`` that may name a loop counter outside its loop: condition texts and
+    the symbols symbol-instrumented states dump."""
+
+    sdfg: SDFG
+    condition_texts: list[str]
+    dumped_symbols: OrderedSet[str]
+
+
+@dataclass(slots=True)
+class DeclarationRun:
+    """Counter-gate indices for one run of interstate declarations, which ``framecode`` emits back to back
+    into one SDFG's callsite stream before any state is generated."""
+
+    sdfg: SDFG
+    stream: CodeIOStream
+    counters: LoopCounterIndex
+    instruments: InstrumentReferences | None = None
+
+
+def experimental_loop_local_counter_ctype(name: str, dtype: dtypes.typeclass, run: DeclarationRun) -> str | None:
+    """C++ type to declare a LoopRegion counter inside its ``for``-init clause, or None to keep it hoisted. Gates
+    match :func:`loop_local_counter_loop`, plus instrumentation references.
+    """
+    loop = loop_local_counter_loop(name, run.counters)
+    if loop is None:
+        return None
+    loop_sdfg = loop.sdfg
+    if run.instruments is None or run.instruments.sdfg is not loop_sdfg:
+        run.instruments = instrument_references(loop_sdfg)
+    if loop_variable_in_instrument_conditions(name, run.instruments):
+        return None
+    return dtype.ctype
+
+
+def instrument_references(sdfg: SDFG) -> InstrumentReferences:
+    """Instrumentation emitted around state boundaries, where a ``for``-init counter is not in scope."""
+    condition_texts: list[str] = []
+    for node, _ in sdfg.all_nodes_recursive():
+        if isinstance(node, nodes.AccessNode):
+            cond = node.instrument_condition
+            if isinstance(cond, CodeBlock) and cond.as_string:
+                condition_texts.append(cond.as_string)
+    dumped_symbols: OrderedSet[str] = OrderedSet()
+    for state in sdfg.states():
+        if state.symbol_instrument != dtypes.DataInstrumentationType.No_Instrumentation:
+            dumped_symbols.update(state.defined_symbols())
+        sym_cond = state.symbol_instrument_condition
+        if isinstance(sym_cond, CodeBlock) and sym_cond.as_string:
+            condition_texts.append(sym_cond.as_string)
+    return InstrumentReferences(sdfg, condition_texts, dumped_symbols)
+
+
+def loop_variable_in_instrument_conditions(name: str, refs: InstrumentReferences) -> bool:
+    """Whether instrumentation code emitted outside its loop may reference ``name``."""
+    if name in refs.dumped_symbols:
+        return True
+    name_re = re.compile(r"\b" + re.escape(name) + r"\b")
+    return any(name_re.search(text) for text in refs.condition_texts)
+
+
+def code_blocks_of(value) -> tuple[CodeBlock, ...]:
+    """The ``CodeBlock`` values of one property value: bare, or inside a list / dict. Walking properties
+    finds code of node classes this file does not know, so the deferral gate refuses on them."""
+    if isinstance(value, CodeBlock):
+        return (value,)
+    if isinstance(value, dict):
+        return tuple(v for v in value.values() if isinstance(v, CodeBlock))
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return tuple(v for v in value if isinstance(v, CodeBlock))
+    return ()
+
+
+def identifiers_in(blocks) -> set[str]:
+    """Identifier tokens of a sequence of ``CodeBlock``s."""
+    names: set[str] = set()
+    for block in blocks:
+        text = block.as_string
+        if text:
+            names |= set(IDENTIFIER_TOKENS.findall(text))
+    return names
+
+
+def index_function_qualifier() -> str:
+    """Qualifier of the ``<array>_idx`` / ``<array>_size`` helpers: the standalone CPF spelling or the in-tree one."""
+    if cpf_lowering.device():
+        return STANDALONE_DEVICE_INDEX_FUNCTION_QUALIFIER
+    if cpf_lowering.standalone():
+        return STANDALONE_INDEX_FUNCTION_QUALIFIER
+    return INDEX_FUNCTION_QUALIFIER
+
+
+def size_qualifier(is_constant: bool) -> str:
+    """``consteval`` for a constant ``<array>_size`` extent under C++20+, else ``constexpr``."""
+    if not (is_constant and int(str(Config.get("compiler", "cpp_standard")).strip()) >= 20):
+        return index_function_qualifier()
+    if cpf_lowering.device():
+        return STANDALONE_DEVICE_SIZE_CONSTEVAL_QUALIFIER
+    return STANDALONE_SIZE_CONSTEVAL_QUALIFIER if cpf_lowering.standalone() else SIZE_CONSTEVAL_QUALIFIER
+
+
+def c_heap_alloc_stmt(alloc_name: str, ctype: str, count: str, nodedesc: dt.Data | None) -> str:
+    """The C allocation of a heap transient, paired with ``free``. ``aligned_alloc`` needs a multiple of
+    the alignment, so the byte count is rounded up.
+
+    :param alloc_name: the assignment target: a pointer name or a full declarator.
+    :param ctype: the element type.
+    :param count: the printed element count.
+    :param nodedesc: the descriptor, read for its alignment.
+    :returns: the allocation statement.
+    """
+    # Explicit ``size_t`` cast: an implicit signed-to-size_t conversion is a -Wsign-conversion diagnostic.
+    if nodedesc is None or not cpu._use_aligned_operator_new(nodedesc):
+        return "%s = malloc(sizeof(%s) * (size_t)(%s));\n" % (alloc_name, ctype, count)
+    alignment = aligned_new_value(nodedesc)
+    bytes_needed = "((sizeof(%s) * (size_t)(%s) + %d) / %d) * %d" % (ctype, count, alignment - 1, alignment, alignment)
+    return "%s = aligned_alloc(%d, %s);\n" % (alloc_name, alignment, bytes_needed)
+
+
+def format_index_helper(qualifier: str, ctype: str, fnname: str, parameters: list[str], body: str) -> str:
+    """The ``<array>_idx`` / ``<array>_size`` helper as a function, scoped and typed unlike a macro. C
+    gets ``static inline`` since it has no spelling for the C++ qualifier.
+
+    :param qualifier: the C++ qualifier, ignored in C.
+    :param ctype: the integer type the helper computes in.
+    :param fnname: the helper's name.
+    :param parameters: the parameter names, in order.
+    :param body: the printed expression over ``parameters``.
+    :returns: the definition to emit once per translation unit.
+    """
+    declared = ", ".join("%s %s" % (ctype, name) for name in parameters)
+    if not cpf_lowering.standalone_c():
+        return "%s %s %s(%s) { return %s; }" % (qualifier, ctype, fnname, declared, body)
+    return "%s %s %s(%s) { return %s; }" % (
+        STANDALONE_C_INDEX_FUNCTION_QUALIFIER,
+        ctype,
+        fnname,
+        declared or "void",
+        body,
+    )
+
+
+class IndexAccess(NamedTuple):
+    """A registered ``<array>_idx`` helper and how to call it: ``kept`` are the positions of the indices it takes,
+    every index unless a CPF helper dropped the ones its body does not read. Without helpers (``fnname`` empty),
+    ``strides`` holds ``(position, stride)`` of each kept index, ``offset`` the constant part of the flat offset and
+    ``wide`` tells whether a name is declared with a 64-bit integer type, as the helper's ``int64_t`` parameters."""
+
+    ptrname: str
+    fnname: str
+    ndim: int
+    extra: list[str]
+    kept: tuple[int, ...]
+    strides: tuple[tuple[int, sympy.Basic], ...] = ()
+    offset: sympy.Basic = sympy.Integer(0)
+    wide: Callable[[str], bool] = lambda name: False
+    #: The pointer stands for one value, read and written as ``*ptr`` (:func:`cpf_lowering.dereferenced_out_parameter`).
+    deref: bool = False
+
+
+def wide_index(index: sympy.Basic, wide: Callable[[str], bool]) -> bool:
+    """Whether ``index`` computes in 64 bits already: it reads a 64-bit name and multiplies no two narrow ones, so
+    every operation has a 64-bit operand."""
+    narrow = {str(s) for s in index.free_symbols if not wide(str(s))}
+    if len(narrow) == len(index.free_symbols):
+        return False
+    for term in sympy.Add.make_args(sympy.expand(index)):
+        if sum(power for factor, power in term.as_powers_dict().items() if str(factor) in narrow) > 1:
+            return False
+    return True
+
+
+def inline_offset(info: IndexAccess, indices: list[str | sympy.Basic]) -> str:
+    """The flat offset the ``<array>_idx`` helper would return, written out: ``i * M + j``. The index leads each
+    product so the product computes in its 64-bit type; a narrow index is cast to ``int64_t`` first."""
+    terms: list[str] = []
+    for position, stride in info.strides:
+        index = symbolic.pystr_to_symbolic(indices[position])
+        if index == 0:
+            continue
+        printed = sym2cpp(index)
+        if stride == 1:
+            terms.append(printed)
+            continue
+        if not wide_index(index, info.wide):
+            printed = "(int64_t)" + (printed if index.is_Atom else f"({printed})")
+        factors = sorted(sympy.Mul.make_args(stride), key=lambda f: (not f.is_Number, str(f)))
+        terms.append(" * ".join([printed] + [sym2cpp(f) for f in factors if f != 1]))
+    if info.offset != 0:
+        terms.append(sym2cpp(info.offset))
+    return " + ".join(terms) or "0"
+
+
+def format_index_access(info: IndexAccess, indices: list[str | sympy.Basic]) -> str:
+    """C++ ``ptr[fn(idx.., extra..)]`` access through a registered ``<array>_idx`` index function, passing the
+    indices at ``kept``; without a helper, ``ptr[offset]`` (:func:`inline_offset`)."""
+    if not info.fnname:
+        offset = inline_offset(info, indices)
+        return "*" + info.ptrname if info.deref and offset == "0" else "%s[%s]" % (info.ptrname, offset)
+    passed = [indices[position] for position in info.kept]
+    call_args = [sym2cpp(symbolic.pystr_to_symbolic(ix)) for ix in passed] + list(info.extra)
+    return "%s[%s(%s)]" % (info.ptrname, info.fnname, ", ".join(call_args))
+
+
+def index_parameter_names(ndim: int, extra_names: list[str]) -> list[str]:
+    """The index parameters of an ``<array>_idx`` helper: ``i0, i1, ...`` in a CPF unit, which is read, unless an
+    extent symbol already takes one of those names; ``__d0, __d1, ...`` otherwise."""
+    readable = ["i%d" % position for position in range(ndim)]
+    if cpf_lowering.standalone() and not set(readable) & set(extra_names):
+        return readable
+    return ["__d%d" % position for position in range(ndim)]
+
+
+def flat_offset(indices: list, desc: dt.Data):
+    """Flat element offset ``index . strides + offset . strides``, as the ``<array>_idx`` helper computes."""
+    strides = [symbolic.pystr_to_symbolic(str(s)) for s in desc.strides]
+    offset = [symbolic.pystr_to_symbolic(str(o)) for o in desc.offset]
+    flat = sum(as_expr(symbolic.pystr_to_symbolic(indices[i])) * as_expr(strides[i]) for i in range(len(strides)))
+    return flat + sum(as_expr(offset[i]) * as_expr(strides[i]) for i in range(len(strides)))
+
+
+def parenthesized_ptr(expr: str) -> str:
+    """A base-pointer expression safe to substitute textually for a connector: ``a + 1`` subscripted by
+    the body would parse as ``a + (1[_i])``, so a non-identifier is parenthesized."""
+    return expr if expr.isidentifier() else f"({expr})"
+
+
+def index_expr_nodes(slicenode: ast.AST) -> list[ast.AST]:
+    """The per-dimension index expressions of a subscript's slice."""
+    if isinstance(slicenode, ast.Tuple):
+        return list(slicenode.elts)
+    return [slicenode]
+
+
+# Not registered with the target registry: ``dace.codegen.codegen.generate_code`` selects it for
+# ``compiler.cpu.implementation = experimental_readable``, and registering would instantiate it twice.
+class ExperimentalCPUCodeGen(CPUCodeGen):
+    """Human-readable CPU/GPU-kernel code generator (see module docstring)."""
+
+    def __init__(self, frame, sdfg):
+        super().__init__(frame, sdfg)
+        # Helper name -> C++ definition, for ``<array>_idx`` and ``<array>_size`` helpers.
+        self._index_functions: dict[str, str] = {}
+        self._size_functions: dict[str, str] = {}
+        #: File-scope pointer of a persistent buffer -> its descriptor (_register_persistent_holder)
+        self._persistent_holders: dict[str, dt.Data] = {}
+        # Output-file key -> helper names already flushed into that file (see _flush_generated_functions).
+        self._emitted_functions: dict[int | str, set[str]] = {}
+        # Stream -> the output-file key of its first flush (see _flush_generated_functions).
+        # Keyed by the stream itself: an ``id`` of a stream already written out is reused by a later unit's stream
+        self._stream_file_keys: dict[CodeIOStream, int | str] = {}
+        # (base name, signature) -> helper name, so same-named arrays of different shape get distinct helpers.
+        self._index_sig_to_name: dict[tuple, str] = {}
+        # Index helper name -> the positions of the indices it takes (IndexAccess.kept).
+        self._index_kept: dict[str, tuple[int, ...]] = {}
+        self._size_sig_to_name: dict[tuple, str] = {}
+        # Container, symbol and constant names of the whole program, built on the first helper registration.
+        self._program_sdfg = sdfg
+        self._program_names: set[str] | None = None
+        # id(tasklet) -> identifiers in its body / identifiers its C++ body declares.
+        self._body_identifiers: dict[int, set[str]] = {}
+        self._body_declarations: dict[int, set[str]] = {}
+        # id(C++ tasklet) -> {connector: inlined access}; listed connectors skip their copy-in/out.
+        self._cpp_inline: dict[int, dict[str, str]] = {}
+        # A mutable scope-lifetime value scalar whose ``T x;`` declaration was deferred by
+        # allocate_array is held here until the first tasklet that uses it is emitted
+        # (see late_declarable_scalar / emit_pending_late_decls). ptrname -> declaration info.
+        self._late_pending: dict[tuple[int, str], dict] = {}
+        # Deferral-gate caches keyed by id() of frozen codegen-time objects; None means "not analysable".
+        self._eager_alloc_scopes: dict[tuple[int, str], list] | None = None
+        self._name_owners: dict[int, dict[str, set[int]] | None] = {}
+        self._node_references: dict[int, set[str] | None] = {}
+        self._nested_free_names: dict[int, set[str] | None] = {}
+        # Origin GUIDs of library-node descriptions already written into this unit (see emit_provenance).
+        self._emitted_provenance: set[str] = set()
+        self.declaration_run: DeclarationRun | None = None
+        #: Per-SDFG "may be written" sets, for :meth:`standalone_readonly`. Keyed by id because a
+        #: descriptor set is asked for once per pointer connector and the walk behind it is not free.
+        self._standalone_mutated: dict[int, set[str]] = {}
+        # Stack of {memlet_data_name -> op_str} -- one frame per enclosing
+        # OpenMP-reducible map. ``write_and_resolve_expr`` checks the union
+        # of frames before emitting a WCR atomic: if the target is already
+        # covered by an ``reduction(op:var)`` clause on an enclosing
+        # ``#pragma omp parallel for``, the OMP runtime privatizes + tree-
+        # reduces it, and an extra atomic add on the per-thread copy is
+        # strictly wasted work (and would be incorrect in the rare case
+        # the OMP runtime privatizes-by-value rather than by-pointer).
+        self._omp_reduction_scope_stack = []
+        # Team one-trip maps rendered as thread 0's block -> whether the loop they replace had ``nowait``
+        self.thread_zero_blocks: dict = {}
+        #: Per sequential-map scope: ``{data name: {'var', 'op', 'subset', 'target'}}`` for WCR
+        #: accumulators hoisted into a local scalar for the duration of the loop nest. Pushed by
+        #: ``emit_map_entry``, read by ``write_and_resolve_expr``, drained by ``_generate_MapExit``.
+        self._seq_accumulator_stack = []
+        # Map scope key -> whether its MapEntry opened a C scope, which its MapExit closes
+        self.map_scope_braced: dict[tuple, bool] = {}
+        #: Map parameter -> the bytes of the integer type its loop declares it with (map_loop_ctypes).
+        self.loop_variable_bytes: dict[str, int] = {}
+        # Accumulator data-names whose map-exit WCR is folded by an enclosing GPU thread-block
+        # tree reduction. Maps ``data-name -> {'partial', 'credtype', 'ctype'}``: while a name is
+        # present, ``write_and_resolve_expr`` redirects the per-thread atomic into a register
+        # accumulate on the named partial (``partial = op(partial, value)``) instead, which the
+        # CUDA codegen then folds across the block with ``gpucub::BlockReduce`` (one atomic/block).
+        # The CUDA codegen adds/removes the entries around the thread-block body.
+        self._gpu_block_reduction_covered = {}
+
+    def _viewed_data_is_const(self, sdfg: SDFG, viewed_dnode: nodes.AccessNode) -> bool:
+        # A standalone entry array nothing writes is const too.
+        return super()._viewed_data_is_const(sdfg, viewed_dnode) or self.standalone_readonly(sdfg, viewed_dnode.data)
+
+    def copy_memory(self, sdfg, cfg, dfg, state_id, src_node, dst_node, edge, function_stream, callsite_stream):
+        if hands_on_unchanged(dfg, src_node, dst_node, edge):
+            return
+        super().copy_memory(sdfg, cfg, dfg, state_id, src_node, dst_node, edge, function_stream, callsite_stream)
+
+    def emit_interstate_variable_declaration(self, name, dtype, callsite_stream, sdfg):
+        """LoopRegion counters are declared in their ``for``-init clause; other interstate symbols stay
+        hoisted."""
+        run = self.declaration_run
+        if run is None or run.sdfg is not sdfg or run.stream is not callsite_stream:
+            run = DeclarationRun(sdfg, callsite_stream, loop_counter_index(sdfg))
+            self.declaration_run = run
+        local_ctype = experimental_loop_local_counter_ctype(name, dtype, run)
+        if local_ctype is not None:
+            self._frame.loop_local_counters[(sdfg.cfg_id, name)] = local_ctype
+            self._frame.dispatcher.defined_vars.add(name, DefinedType.Scalar, local_ctype)
+            return
+        super().emit_interstate_variable_declaration(name, dtype, callsite_stream, sdfg)
+
+    def map_scope_needs_brace(self, sdfg, state_dfg, node: nodes.MapEntry) -> bool:
+        """Whether the map's ``{ }`` scope bounds a declaration; without one the braces only nest."""
+        if dynamic_map_inputs(state_dfg, node):
+            return True
+        if node.map.schedule == dtypes.ScheduleType.CPU_Persistent:
+            return True
+        if node.map.instrument != dtypes.InstrumentationType.No_Instrumentation:
+            return True
+        # A complex-type ``#pragma omp declare reduction`` and a persistent array's reduction alias
+        # (``T* __rd_<cfg>_<array> = ...;``) are declared ahead of the loop: a sibling map reducing into the same
+        # array declares the same name.
+        if node.map.schedule == dtypes.ScheduleType.CPU_Multicore and any(
+            declare is not None or reduction_alias(sdfg, dname) is not None
+            for unused_op, unused_target, dname, declare in self.collect_omp_reductions(sdfg, state_dfg, node)
+        ):
+            return True
+        # So is the local pointer a team loop reduces a by-reference scalar through (``__rr_<cfg>_<name>``, see
+        # ``bind_reference_reductions``): sibling maps reducing into the scalar declare the same name.
+        if (
+            node.map.schedule == dtypes.ScheduleType.CPU_Multicore
+            and sdfg.parent_nsdfg_node is not None
+            and is_in_scope(sdfg, state_dfg, node, [dtypes.ScheduleType.CPU_Persistent])
+            and any(
+                isinstance(sdfg.arrays[dname], dt.Scalar) and not sdfg.arrays[dname].transient
+                for unused_op, unused_target, dname, unused_declare in self.collect_omp_reductions(
+                    sdfg, state_dfg, node
+                )
+            )
+        ):
+            return True
+        # So is a sequential map's register accumulator (``T __acc_<depth>_<index>_<array> = ...;``).
+        if node.map.schedule == dtypes.ScheduleType.Sequential:
+            return any(held[5] != held[4] for held in self.collect_sequential_accumulators(sdfg, state_dfg, node))
+        return False
+
+    def emit_provenance(self, node, cfg, state_id, callsite_stream) -> None:
+        """Write the ``// <original library node>`` line CPF recorded for an expansion, once per
+        description per unit. A no-op outside standalone rendering. Under ``HintDetail.KINDS`` only a description that
+        names a class (a scan) writes it, as :func:`cpf_lowering.kind_line`; under ``HintDetail.NONE`` nothing."""
+        record = cpf_lowering.describe(node.guid)
+        detail = cpf_lowering.hint_detail()
+        if record is None or detail is cpf_lowering.HintDetail.NONE:
+            return
+        origin, description = record
+        if origin in self._emitted_provenance:
+            return
+        lines = str(description).splitlines()
+        if detail is cpf_lowering.HintDetail.KINDS:
+            kind = cpf_lowering.kind_line(str(description))
+            lines = [kind] if kind else []
+        if not lines:
+            return
+        self._emitted_provenance.add(origin)
+        for line in lines:
+            if line.strip():
+                callsite_stream.write("// %s" % line, cfg, state_id, node)
+
+    def _generate_MapEntry(self, sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream):
+        self.emit_provenance(node, cfg, state_id, callsite_stream)
+        text = map_hint(node)
+        if self.thread_zero_block(sdfg, cfg.state(state_id), node):
+            # Rendered as thread 0's block, not a loop: the comment says what runs, not what a loop would be.
+            text = "\n".join(
+                [
+                    THREAD_ZERO_NOWAIT if omp_nowait(sdfg, cfg.state(state_id), node) else THREAD_ZERO,
+                    *text.split("\n")[1:],
+                ]
+            )
+        # The header first, so the comment can say whether it carries ``omp simd``
+        header = CodeIOStream()
+        self.emit_map_entry(sdfg, cfg, dfg, state_id, node, function_stream, header)
+        simd = SIMD_PRAGMA.search(header.getvalue()) is not None
+        text = self.with_not_parallelized(sdfg, cfg.state(state_id), node, text, simd)
+        # Declarations ahead of the loop (a held one-element reduction's local) go above the comment, which
+        # belongs on the loop's own pragma or head
+        head_lines = header.getvalue().split("\n")
+        first_loop = next(
+            (n for n, line in enumerate(head_lines) if line.lstrip().startswith(("#pragma", "for ", "for(", "if ("))),
+            0,
+        )
+        lead, body = "\n".join(head_lines[:first_loop]), "\n".join(head_lines[first_loop:])
+        if lead:
+            callsite_stream.write(lead, cfg, state_id, node)
+        hint = cpf_lowering.hint_comment(text)
+        if hint:
+            callsite_stream.write(hint.rstrip("\n"), cfg, state_id, node)
+        callsite_stream.write(body, cfg, state_id, node)
+
+    def with_not_parallelized(
+        self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, text: str, simd: bool = False
+    ) -> str:
+        """``text`` with, on its class line, why a ``parallel`` map that renders as a plain loop (schedule
+        ``Sequential``: no thread pragma on CPU, no kernel on GPU) is not run in parallel. The loop stays ``parallel``
+        because it is; a pass that made it sequential gave its own reason, and only the enclosing loop's name is
+        added here. A loop that carries ``omp simd`` (``simd``) is vectorized, so its note says that instead of
+        ``not parallelized``; a loop a GPU pass spread over a kernel's threads keeps its line as the pass wrote it."""
+        first, newline, notes = text.partition("\n")
+        if (
+            not first.startswith(LoopClass.PARALLEL.prefix)
+            or node.map.schedule != dtypes.ScheduleType.Sequential
+            or cpf_lowering.SPREAD_OVER_THREADS in first
+        ):
+            return text
+        note = cpf_lowering.VECTORIZED_ONLY if simd else cpf_lowering.NOT_PARALLELIZED
+        found = enclosing_parallel_map(sdfg, state, node)
+        if cpf_lowering.NOT_PARALLELIZED in first:
+            if found is not None and first.endswith(NESTED_REASON):
+                first = first.removesuffix(NESTED_REASON) + nested_reason(*found)
+            return f"{first.replace(cpf_lowering.NOT_PARALLELIZED, note)}{newline}{notes}"
+        if found is None:
+            if state.entry_node(node) is None and any(
+                isinstance(child, nodes.MapEntry) and child.map.schedule == dtypes.ScheduleType.CPU_Multicore
+                for child in state.scope_children()[node]
+            ):
+                reason = "generated as sequential (small dimension): the loop inside it shares out the threads"
+            else:
+                reason = "generated as sequential: no thread pragma or kernel was chosen for it"
+        else:
+            reason = nested_reason(*found)
+        return f"{first}{note}{reason}{newline}{notes}"
+
+    def thread_zero_block(self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry) -> bool:
+        """Whether :meth:`emit_map_entry` renders ``node`` as ``if (omp_get_thread_num() == 0)``."""
+        if node.map.schedule != dtypes.ScheduleType.CPU_Multicore or len(node.map.range) != 1:
+            return False
+        in_team = sdfg_scope.is_in_scope(sdfg, state, node, [dtypes.ScheduleType.CPU_Persistent])
+        return self.one_trip_in_team(node, in_team, self.collect_omp_reductions(sdfg, state, node))
+
+    def make_keyword_remover(self, sdfg, memlets, defined_symbols, old_value_reads=None):
+        return ReadableKeywordRemover(sdfg, memlets, sdfg.constants, self, defined_symbols, old_value_reads)
+
+    def connector_needs_copy(self, node: nodes.CodeNode, conn: str) -> bool:
+        # NestedSDFGs and other code nodes keep their connectors as function arguments.
+        if not isinstance(node, nodes.Tasklet):
+            return True
+        if node.language == dtypes.Language.CPP:
+            return conn not in self._cpp_inline.get(id(node), {})
+        # Other non-Python bodies (MLIR, OpenCL, ...) are emitted verbatim.
+        if node.language != dtypes.Language.Python:
+            return True
+        # InlineTaskletConnectors rewrote inlined connectors out of the body.
+        return conn in self._used_identifiers(node)
+
+    def _used_identifiers(self, node) -> set[str]:
+        key = id(node)
+        cached = self._body_identifiers.get(key)
+        if cached is not None:
+            return cached
+        code = node.code.as_string if node.code else ""
+        if node.language == dtypes.Language.Python:
+            ids = {n.id for n in ast.walk(ast.parse(code)) if isinstance(n, ast.Name)}
+        else:
+            ids = set(IDENTIFIER_TOKENS.findall(code))
+        self._body_identifiers[key] = ids
+        return ids
+
+    def _generate_Tasklet(self, sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream, codegen=None):
+        # Computes the C++ inlines that connector_needs_copy reads
+        if isinstance(node, nodes.Tasklet) and node.language == dtypes.Language.CPP:
+            state_dfg = cfg.nodes()[state_id]
+            self._cpp_inline[id(node)] = self._compute_cpp_inline(sdfg, state_dfg, node)
+        self.emit_tasklet(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream, codegen)
+        self._flush_generated_functions(function_stream, cfg, state_id, node)
+
+    def _generate_AITasklet(self, sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream, codegen=None):
+        # No connector inlining: the compile check shows the model its own code back.
+        self.emit_tasklet(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream, codegen)
+        self._flush_generated_functions(function_stream, cfg, state_id, node)
+
+    def unparse_tasklet(
+        self, sdfg, cfg, state_id, dfg, node, function_stream, inner_stream, locals, ldepth, toplevel_schedule
+    ):
+        # No tasklet banner or separators: outside CPF each tasklet line carries a trailing ``// <label>``.
+        cpp.unparse_tasklet(
+            sdfg,
+            cfg,
+            state_id,
+            dfg,
+            node,
+            function_stream,
+            inner_stream,
+            locals,
+            ldepth,
+            toplevel_schedule,
+            self,
+            readable=True,
+        )
+
+    def emit_tasklet_body_block(self, callsite_stream, cfg, state_id, node, inner_body, postamble, has_locals) -> None:
+        self.emit_provenance(node, cfg, state_id, callsite_stream)
+        # The label is a DaCe name, not a verdict: a CPF rendering is read as code and carries none, unless a tool
+        # that maps the unit's lines back to tasklets asks for it (``render(tasklet_labels=True)``)
+        named = not cpf_lowering.standalone() or cpf_lowering.tasklet_labels()
+        label = "  // %s" % node.label if named else ""
+        # A connector-free single-statement tasklet collapses onto one brace-free line; anything with
+        # locals keeps its own ``{ }`` so a declaration cannot leak into the map body.
+        if not has_locals and self._single_statement_body(node):
+            # Strip the baked-in ``////__DACE`` tag so ``// <label>`` lands before the stream's fresh one.
+            line = re.sub(r"[ \t]*////__(DACE:|CODEGEN;).*", "", inner_body).strip()
+            if line:
+                # Only here is the line known to be brace-free, the one place a fused declaration is visible.
+                line = self.explicit_store_conversion(cfg, state_id, node, line)
+                line = self.fuse_pending_decl(node, line)
+                self.emit_pending_late_decls(cfg, state_id, node, callsite_stream)
+                callsite_stream.write("%s%s\n" % (line, label), cfg, state_id, node)
+                return
+        self.emit_pending_late_decls(cfg, state_id, node, callsite_stream)
+        if cpf_lowering.standalone() and not label:
+            from dace.codegen import cpf  # Avoid import loop: cpf drives this generator
+
+            # The connector locals fold into their uses, typed by the tasklet's own connectors and data.
+            block = "{\n%s\n%s\n}" % (re.sub(r"[ \t]*////__(DACE:|CODEGEN;).*", "", inner_body), postamble)
+            callsite_stream.write(
+                cpf.collapse_connector_blocks(block, self.block_types(cfg, state_id, node)), cfg, state_id, node
+            )
+            return
+        callsite_stream.write("{%s" % label, cfg, state_id, node)
+        callsite_stream.write(inner_body, cfg, state_id, node)
+        callsite_stream.write(postamble)
+        callsite_stream.write("}", cfg, state_id, node)
+
+    def memlet_lvalue(self, sdfg, memlet, ptr: str) -> str:
+        lvalue = pointee(ptr)
+        desc = sdfg.arrays.get(memlet.data)
+        # Only the element the memlet itself names: a caller-added offset keeps the pointer form.
+        if not cpf_lowering.standalone() or desc is None or str(memlet.subset.num_elements()) != "1":
+            return lvalue
+        if ptr != cpp.cpp_ptr_expr(sdfg, memlet, DefinedType.Pointer, codegen=self):
+            return lvalue
+        info = self.array_index_access(sdfg, desc, memlet.data)
+        if info is None or info.ndim != len(memlet.subset):
+            return lvalue
+        starts = [str(start) for start in memlet.subset.min_element()]
+        return format_index_access(info, starts)
+
+    def block_types(self, cfg, state_id: int, node) -> dict[str, str]:
+        """The C type of each container a tasklet's edges name, and of each sequential accumulator in scope."""
+        state = cfg.state(state_id)
+        arrays = state.sdfg.arrays
+        types = {
+            edge.data.data: arrays[edge.data.data].dtype.ctype
+            for edge in [*state.in_edges(node), *state.out_edges(node)]
+            if edge.data.data in arrays
+        }
+        types.update((acc["var"], acc["ctype"]) for frame in self._seq_accumulator_stack for acc in frame.values())
+        return types
+
+    @staticmethod
+    def tasklet_read_types(cfg, state_id: int, node) -> dict[str, dtypes.typeclass]:
+        """Types of every name a tasklet body may read: its connectors and its data containers, since an
+        inlined body names the data (``expr_times_a[0, 0]``)."""
+        reads = {name: dtype for name, dtype in node.in_connectors.items() if isinstance(dtype, dtypes.typeclass)}
+        state = cfg.state(state_id)
+        arrays = state.sdfg.arrays
+        for edge in state.in_edges(node):
+            data = edge.data.data
+            if data in arrays:
+                reads.setdefault(data, arrays[data].dtype)
+        return reads
+
+    def explicit_store_conversion(self, cfg, state_id: int, node, line: str) -> str:
+        """Cast a fused store's right-hand side when its type differs from the out connector's, which an
+        implicit conversion would report as ``-Wfloat-conversion``. Standalone renders only.
+
+        :param cfg: the control-flow graph being emitted.
+        :param state_id: index of the state holding the tasklet.
+        :param node: the tasklet, whose body is one assignment.
+        :param line: the emitted statement.
+        :returns: the statement, cast when the types differ.
+        """
+        if not cpf_lowering.standalone() or node.language != dtypes.Language.Python:
+            return line
+        if len(node.out_connectors) != 1:
+            return line
+        dst = next(iter(node.out_connectors.values()))
+        if not isinstance(dst, dtypes.typeclass) or isinstance(dst, (dtypes.pointer, dtypes.vector)):
+            return line
+        value = self.assigned_expression(node)
+        if value is None:
+            return line
+        try:
+            src = type_inference.infer_expr_type(value, self.tasklet_read_types(cfg, state_id, node))
+        except Exception:  # inference is best-effort: an unknown call is not a reason to fail codegen
+            return line
+        if src is None or src == dst or isinstance(src, (dtypes.pointer, dtypes.vector)):
+            return line
+        split = re.search(r"(?<![=!<>+\-*/%&|^])=(?!=)", line)
+        if split is None:
+            return line
+        head, tail = line[: split.start()], line[split.end() :].strip()
+        if not tail.endswith(";"):
+            return line
+        value = tail[:-1].strip()
+        if cpf_lowering.standalone_c():
+            return f"{head}= ({dst.ctype})({value});"
+        return f"{head}= static_cast<{dst.ctype}>({value});"
+
+    @staticmethod
+    def assigned_expression(node):
+        """The Python source of the single assignment's right-hand side, or ``None``."""
+        try:
+            body = ast.parse(node.code.as_string).body
+        except (SyntaxError, TypeError, ValueError):
+            return None
+        if len(body) != 1 or not isinstance(body[0], (ast.Assign, ast.AnnAssign)):
+            return None
+        return astutils.unparse(body[0].value) if body[0].value is not None else None
+
+    def _single_statement_body(self, node) -> bool:
+        if not isinstance(node, nodes.Tasklet) or node.language != dtypes.Language.Python:
+            return False
+        stmts = node.code.code
+        if isinstance(stmts, str):
+            stmts = ast.parse(stmts).body
+        return len(stmts) == 1 and isinstance(stmts[0], (ast.Assign, ast.AugAssign))
+
+    def rewrite_cpp_tasklet_body(self, node, sdfg, state_dfg) -> str:
+        """The C++ body of a native tasklet with every inlinable connector replaced by its access. Strings, character
+        literals and comments stay unchanged."""
+        body = node.code.as_string
+        inline = self._cpp_inline.get(id(node)) or {}
+        if not inline:
+            return body
+        # ``decltype(_in)`` names a value type, ``decltype(a[i])`` a reference: ``decltype(_in)(re, im)`` must stay a cast
+        body = re.sub(
+            r"\bdecltype\(\s*(%s)\s*\)" % "|".join(map(re.escape, inline)), r"std::decay_t<decltype(\1)>", body
+        )
+        return CPP_TOKENS.sub(lambda match: inline.get(match[0], match[0]), body)
+
+    def _compute_cpp_inline(self, sdfg, state_dfg, node) -> dict[str, str]:
+        """``{connector: access}`` for every connector of a native tasklet that can be inlined: a scalar as
+        an ``<array>_idx(...)`` access, a pointer / whole subset as a base-pointer expression."""
+        if NOT_INLINABLE.search(node.code.as_string):
+            return {}
+        in_map: dict[str, str] = {}
+        out_map: dict[str, str] = {}
+        in_edges: dict[str, object] = {}
+        out_edges: dict[str, object] = {}
+        for edge in state_dfg.in_edges(node):
+            access = self._cpp_connector_access(sdfg, state_dfg, node, edge, is_output=False)
+            if access is not None:
+                in_map[edge.dst_conn] = access
+                in_edges[edge.dst_conn] = edge
+        for edge in state_dfg.out_edges(node):
+            access = self._cpp_connector_access(sdfg, state_dfg, node, edge, is_output=True)
+            if access is not None:
+                out_map[edge.src_conn] = access
+                out_edges[edge.src_conn] = edge
+
+        # An inout connector is inlined only if both sides resolve to the same access.
+        inout = set(node.in_connectors) & set(node.out_connectors)
+        inline: dict[str, str] = {}
+        for name in dict.fromkeys((*in_map, *out_map)):
+            if name in inout:
+                if name in in_map and name in out_map and in_map[name] == out_map[name]:
+                    inline[name] = in_map[name]
+            else:
+                inline[name] = in_map.get(name, out_map.get(name))
+
+        self._drop_captured_inlines(node, inline)
+
+        # Skipping the copy dispatch also skips registering its target (e.g. the CUDA setup a host-side
+        # cudaMemcpy needs), so register it here.
+        for name in inline:
+            if name in in_edges:
+                self._register_inlined_copy_target(sdfg, state_dfg, node, in_edges[name], is_output=False)
+            if name in out_edges:
+                self._register_inlined_copy_target(sdfg, state_dfg, node, out_edges[name], is_output=True)
+        return inline
+
+    def _drop_captured_inlines(self, node, inline: dict[str, str]) -> None:
+        # Drop every connector whose access text names an identifier the body declares (``tblis_tensor A``
+        # against an array ``A``): spliced in, it would bind to the local. Reads do not shadow. Dropping a
+        # connector puts its name back into the body, hence the fixpoint.
+        if not inline:
+            return
+        declared = self._declared_identifiers(node)
+        while True:
+            occupied = declared - set(inline)
+            captured = [c for c, access in inline.items() if not occupied.isdisjoint(IDENTIFIER_TOKENS.findall(access))]
+            if not captured:
+                return
+            for conn in captured:
+                del inline[conn]
+
+    def _declared_identifiers(self, node) -> set[str]:
+        # Names the C++ body declares: an identifier after another identifier (or keyword) or a declarator comma.
+        # Over-approximates: ``a * b`` counts as a declaration of ``b``.
+        key = id(node)
+        cached = self._body_declarations.get(key)
+        if cached is not None:
+            return cached
+        declared: set[str] = set()
+        previous = None
+        in_declarator_list = False
+        for value in CPP_TOKENS.findall(node.code.as_string):
+            if value in DECLARATOR_TOKENS or (len(value) > 1 and value.startswith(("/", '"', "'"))):
+                continue
+            if value.isidentifier():
+                if previous is not None and (previous.isidentifier() or (in_declarator_list and previous == ",")):
+                    declared.add(value)
+                    in_declarator_list = True
+                else:
+                    in_declarator_list = False
+            elif value != ",":
+                in_declarator_list = False
+            previous = value
+        self._body_declarations[key] = declared
+        return declared
+
+    def _register_inlined_copy_target(self, sdfg, state_dfg, node, edge, is_output: bool) -> None:
+        if is_output:
+            src_node, dst_node = node, state_dfg.memlet_path(edge)[-1].dst
+        else:
+            src_node, dst_node = state_dfg.memlet_path(edge)[0].src, node
+        target = self._dispatcher.get_copy_dispatcher(src_node, dst_node, edge, sdfg, state_dfg)
+        if target is not None:
+            self._dispatcher.used_targets.add(target)
+
+    def _cpp_connector_access(self, sdfg, state_dfg, node, edge, is_output: bool) -> str | None:
+        # C++ access for one native-tasklet connector, or None to keep the classic copy.
+        conn = edge.src_conn if is_output else edge.dst_conn
+        memlet = edge.data
+        if not conn:
+            return None
+        if memlet.data is None or memlet.data not in sdfg.arrays:
+            return None
+        # Only data in memory, never a tasklet-to-tasklet connector.
+        path = state_dfg.memlet_path(edge)
+        far = path[-1].dst if is_output else path[0].src
+        if not isinstance(far, nodes.AccessNode):
+            return None
+        desc = sdfg.arrays[memlet.data]
+        # Plain arrays (views included) and scalars with flat addressing only.
+        if isinstance(desc, (dt.Stream, dt.Reference, dt.ContainerArray, dt.Structure)):
+            return None
+        if not isinstance(desc, (dt.Array, dt.Scalar)):
+            return None
+        if memlet.wcr is not None:
+            return None
+        subset = memlet.subset
+        if subset is None:
+            return None
+        conntype = node.out_connectors[conn] if is_output else node.in_connectors[conn]
+
+        # Pointer / whole-subset connector (a library-call argument): the base pointer at the subset start.
+        if isinstance(conntype, dtypes.pointer) or subset.num_elements() != 1:
+            ptrname = self.ptr(memlet.data, desc, sdfg)
+            try:
+                defined_type, _ = self._dispatcher.defined_vars.get(ptrname)
+            except KeyError:
+                defined_type = None
+            if defined_type is not None:
+                return parenthesized_ptr(cpp.cpp_ptr_expr(sdfg, memlet, defined_type, codegen=self))
+            offset = cpp.cpp_offset_expr(desc, subset)
+            return ptrname if offset == "0" else parenthesized_ptr("%s + %s" % (ptrname, offset))
+
+        # Single element: an ``<array>_idx`` access, as in ReadableKeywordRemover._bare_access.
+        indices = [str(rb) for (rb, _re, _rs) in subset.ranges]
+        info = self.array_index_access(sdfg, desc, memlet.data)
+        if info is None:
+            return self.ptr(memlet.data, desc, sdfg)
+        if len(indices) != info.ndim:
+            return None
+        return format_index_access(info, indices)
+
+    def allocate_array(
+        self,
+        sdfg,
+        cfg,
+        dfg,
+        state_id,
+        node,
+        nodedesc,
+        function_stream,
+        declaration_stream,
+        allocation_stream,
+        allocate_nested_data: bool = True,
+    ):
+        if self.defer_scalar_declaration(sdfg, dfg, node, nodedesc):
+            return
+        self.emit_array_allocation(
+            sdfg,
+            cfg,
+            dfg,
+            state_id,
+            node,
+            nodedesc,
+            function_stream,
+            declaration_stream,
+            allocation_stream,
+            allocate_nested_data,
+        )
+        # heap_alloc_stmt may have registered an ``<array>_size`` helper.
+        self._flush_generated_functions(function_stream, cfg, state_id, node)
+
+    def fused_heap_declarator(
+        self, sdfg, name: str, nodedesc: dt.Data, arrsize, declared: bool, declaration_stream, allocation_stream
+    ) -> str | None:
+        """Declarator fusing ``T *p;`` and ``p = new T[...];`` into ``T* __restrict__ p = new T[...];``, or
+        None to keep the split pair. Sound only when both land in one scope: the pointer was not already
+        declared in an enclosing scope (``declared``), and the declaration and allocation share a stream
+        (Persistent and External lifetimes allocate into ``__dace_init``, where a local would shadow the
+        state-struct member).
+        """
+        if declared or declaration_stream is not allocation_stream:
+            return None
+        return self.array_pointer_declarator(name, nodedesc)
+
+    def array_pointer_declarator(self, name: str, nodedesc: dt.Data) -> str:
+        """``T* __restrict__ name`` for a heap array pointer; no ``__restrict__`` for a ``may_alias``
+        descriptor."""
+        emit_restrict = not nodedesc.may_alias
+        restrict = "__restrict__ " if emit_restrict else ""
+        return "%s* %s%s" % (nodedesc.dtype.ctype, restrict, name)
+
+    def heap_alloc_stmt(
+        self,
+        alloc_name: str,
+        ctype: str,
+        arrsize: str,
+        alignment: int = 0,
+        sdfg: Optional["SDFG"] = None,
+        nodedesc: dt.Data | None = None,
+        data_name: str | None = None,
+    ) -> str:
+        # A rendering that places its heap transients in the caller's workspace points into it instead.
+        slot = cpf_lowering.workspace_slot(alloc_name, data_name, nodedesc, ctype)
+        if slot is not None:
+            return slot
+        # The aligned ``operator new[]``, with the count through an ``<array>_size`` helper when one
+        # is worthwhile (_register_size_function).
+        count = arrsize
+        if sdfg is not None and nodedesc is not None and data_name is not None and cpf_lowering.index_helpers():
+            registered = self._register_size_function(data_name, nodedesc)
+            if registered is not None:
+                fnname, call_args = registered
+                count = "%s(%s)" % (fnname, ", ".join(call_args))
+        if not cpf_lowering.standalone():
+            if nodedesc is not None and cpu._use_aligned_operator_new(nodedesc):
+                return f"{alloc_name} = dace::aligned_new_array<{ctype}>({count}, {aligned_new_value(nodedesc)});\n"
+            return f"{alloc_name} = new {ctype}[{count}];\n"
+        # A persistent transient without a workspace lives in a file-scope ``static`` pointer: allocated by the first
+        # call, reallocated only by a call that needs more -- one buffer across calls, as the state struct of the
+        # ordinary generators keeps it -- and freed when the program exits or the library is unloaded.
+        holder = cpf_lowering.persistent_static(data_name, nodedesc)
+        if holder is not None:
+            holder = self._register_persistent_holder(holder, ctype, nodedesc)
+            return (
+                f"if ({holder}_count < (size_t)({count})) {{\n"
+                f"{self.standalone_heap_free_stmt(holder, True, nodedesc)}"
+                f"{self.standalone_heap_alloc_stmt(holder, ctype, count, nodedesc)}"
+                f"{holder}_count = (size_t)({count});\n"
+                f"}}\n"
+                f"{alloc_name} = {holder};\n"
+            )
+        return self.standalone_heap_alloc_stmt(alloc_name, ctype, count, nodedesc)
+
+    def _register_persistent_holder(self, holder: str, ctype: str, nodedesc: dt.Data) -> str:
+        """Define the file-scope pointer ``holder`` (and its ``_count``) of a persistent buffer, with its release at exit:
+        the destructor of a ``static`` guard in C++, a ``destructor`` function in C. A name another buffer already
+        holds in this file gets a suffix."""
+        name, suffix = holder, 0
+        while name in self._persistent_holders and self._persistent_holders[name] is not nodedesc:
+            suffix += 1
+            name = f"{holder}_{suffix}"
+        if name in self._persistent_holders:
+            return name
+        self._persistent_holders[name] = nodedesc
+        release = self.standalone_heap_free_stmt(name, True, nodedesc)
+        # The caller of the unit cannot see from the signature that calls share state.
+        contract = (
+            f"// {name}: one buffer every call of this unit shares, reallocated without a lock when a call needs "
+            "more. Calls running at once corrupt it: serialize them, or render the unit with a workspace argument.\n"
+        )
+        if cpf_lowering.standalone_c():
+            defn = contract + (
+                f"static {ctype} *{name} = NULL;\n"
+                f"static size_t {name}_count = 0;\n"
+                f"__attribute__((destructor)) static void {name}_release(void) {{\n{release}}}"
+            )
+        else:
+            # the guard's TYPE has internal linkage too: a named namespace-scope class makes its destructor a weak
+            # symbol, and two units of one library holding a buffer of one name (a GPU kernel's host and device
+            # units) would share it, freeing one unit's pointer twice at unload
+            defn = contract + (
+                f"static {ctype} *{name} = nullptr;\n"
+                f"static size_t {name}_count = 0;\n"
+                f"namespace {{\n"
+                f"struct {name}_release_t {{\n"
+                f"~{name}_release_t() {{\n{release}}}\n"
+                f"}} {name}_release;\n"
+                f"}}"
+            )
+        self._size_functions[name] = defn
+        return name
+
+    @staticmethod
+    def standalone_heap_alloc_stmt(alloc_name: str, ctype: str, count: str, nodedesc: dt.Data | None) -> str:
+        """A CPF unit's heap allocation: ``aligned_alloc`` in C, the aligned ``new`` in C++ (no DaCe header)."""
+        if cpf_lowering.standalone_c():
+            return c_heap_alloc_stmt(alloc_name, ctype, count, nodedesc)
+        placement = ""
+        if nodedesc is not None and cpu._use_aligned_operator_new(nodedesc):
+            placement = " (std::align_val_t(%d))" % aligned_new_value(nodedesc)
+        return "%s = new%s %s[%s];\n" % (alloc_name, placement, ctype, count)
+
+    def heap_free_stmt(self, alloc_name: str, is_array: bool, nodedesc: dt.Data | None = None) -> str:
+        """The matching free: ``free`` for both allocation shapes in C. Nothing for an array in the workspace or
+        in a persistent ``static`` pointer."""
+        if nodedesc is not None and (
+            cpf_lowering.carved_from_workspace(nodedesc) or cpf_lowering.persistent_static_desc(nodedesc)
+        ):
+            return ""
+        if cpf_lowering.standalone():
+            return self.standalone_heap_free_stmt(alloc_name, is_array, nodedesc)
+        if not is_array:
+            return f"delete {alloc_name};\n"
+        if nodedesc is not None and cpu._use_aligned_operator_new(nodedesc):
+            return f"dace::aligned_delete_array({alloc_name}, {aligned_new_value(nodedesc)});\n"
+        return f"delete[] {alloc_name};\n"
+
+    @staticmethod
+    def standalone_heap_free_stmt(alloc_name: str, is_array: bool, nodedesc: dt.Data | None) -> str:
+        """The free paired with :meth:`standalone_heap_alloc_stmt`."""
+        if cpf_lowering.standalone_c():
+            return "free(%s);\n" % alloc_name
+        # A CPF unit includes no DaCe header, so it spells the aligned delete paired with its aligned ``new``
+        # itself. The direct operator call skips destructors and relies on the new-expression emitting no array
+        # cookie -- both only hold for trivially destructible element types.
+        if is_array and nodedesc is not None and cpu._use_aligned_operator_new(nodedesc):
+            return (
+                "static_assert(std::is_trivially_destructible<%s>::value, "
+                '"aligned heap deallocation skips destructors");\n'
+                "::operator delete[](%s, std::align_val_t(%d));\n"
+                % (nodedesc.dtype.ctype, alloc_name, aligned_new_value(nodedesc))
+            )
+        return "delete[] %s;\n" % alloc_name if is_array else "delete %s;\n" % alloc_name
+
+    def _flush_generated_functions(self, function_stream, cfg, state_id, node) -> None:
+        # Emit each registered helper once per output file, since many streams feed one unit. Host code
+        # keys on this generator (the frame .cpp); device code keys on the delegating GPU codegen, which owns
+        # the single .cu.
+        file_key = id(self.calling_codegen)
+        # A stream belongs to one file: the legacy GPU codegen also hands its device stream to allocations it
+        # dispatches without delegating, which would key that same file as host code and emit every helper twice.
+        file_key = self._stream_file_keys.setdefault(function_stream, file_key)
+        emitted = self._emitted_functions.setdefault(file_key, set())
+        for registry in (self._index_functions, self._size_functions):
+            for name, defn in registry.items():
+                if name in emitted:
+                    continue
+                function_stream.write(defn + "\n", cfg, state_id, node)
+                emitted.add(name)
+
+    def defer_scalar_declaration(self, sdfg, dfg, node, desc) -> bool:
+        """Register a mutable scope scalar for a late declaration at its first-use tasklet and return True,
+        or return False to keep the eager one. See :meth:`late_declarable_scalar` for the gate."""
+        placement = self.late_declarable_scalar(sdfg, dfg, node, desc)
+        if placement is None:
+            return False
+        scope_tasklets, setzero = placement
+        ptrname = self.ptr(node.data, desc, sdfg)
+        self._dispatcher.defined_vars.add(ptrname, DefinedType.Scalar, desc.dtype.ctype)
+        state: SDFGState = dfg
+        # Only a writer can carry a fused ``T x = expr;``; a ``setzero`` scalar's ``T x = 0;`` never fuses.
+        writers = {id(edge.src) for an in state.data_nodes() if an.data == node.data for edge in state.in_edges(an)}
+        # Keyed per SDFG: a nested SDFG generated inside this scope may reuse the name
+        self._late_pending[(id(sdfg), ptrname)] = {
+            "ctype": desc.dtype.ctype,
+            "ptrname": ptrname,
+            "setzero": setzero,
+            "tasklets": {id(t) for t in scope_tasklets},
+            "writers": writers,
+            "fusable": not setzero,
+        }
+        return True
+
+    def late_declarable_scalar(self, sdfg, dfg, node, desc) -> tuple[set[nodes.Tasklet], bool] | None:
+        """``(neighbor_tasklets, setzero)`` if the declaration of scalar ``desc`` (allocated at ``node`` in
+        state ``dfg``) may move to its first use, else ``None``.
+
+        Sound only for a plain transient value scalar whose every access is a direct-child tasklet of one
+        scope. Two refusals cover all remaining uses: the allocation planner's scope for the eager
+        declaration must be that scope (:meth:`eager_allocation_scope`), and nothing but those accesses
+        and tasklets may mention the name (:meth:`name_owners`)."""
+        if not isinstance(desc, dt.Scalar) or isinstance(desc, (dt.View, dt.Reference, dt.Stream)):
+            return None
+        if not desc.transient or node.data in sdfg.constants_prop:
+            return None
+        if not desc.lifetime.is_automatic:
+            return None
+        if desc.storage not in VALUE_SCALAR_STORAGES:
+            return None
+        if not isinstance(dfg, SDFGState):
+            return None
+        state: SDFGState = dfg
+        name = node.data
+        access_nodes = [n for n in state.data_nodes() if n.data == name]
+        if not access_nodes:
+            return None
+        scope_dict = state.scope_dict()
+        # One scope (state top level or one map body) is the brace the eager declaration occupies too.
+        scopes = {scope_dict[n] for n in access_nodes}
+        if len(scopes) != 1:
+            return None
+        scope = scopes.pop()
+        neighbor_tasklets: set[nodes.Tasklet] = set()
+        has_write = False
+        for an in access_nodes:
+            # An ordering edge neither reads nor writes
+            edges = [e for e in state.all_edges(an) if not e.data.is_empty()]
+            if any(e.dst is an for e in edges):
+                has_write = True
+            elif edges:
+                # Read before any write in this state: the value is carried from a previous execution,
+                # which a declaration re-entered per execution would lose.
+                return None
+            for edge in edges:
+                other = edge.dst if edge.src is an else edge.src
+                if not isinstance(other, nodes.Tasklet) or scope_dict[other] is not scope:
+                    return None
+                neighbor_tasklets.add(other)
+        if not has_write or not neighbor_tasklets:
+            return None
+        if self.eager_allocation_scope(sdfg, name) is not (state if scope is None else scope):
+            return None
+        owners = self.name_owners(sdfg)
+        if owners is None:
+            return None
+        permitted = {id(n) for n in access_nodes} | {id(t) for t in neighbor_tasklets}
+        if not owners.get(name, frozenset()) <= permitted:
+            return None
+        return neighbor_tasklets, node.setzero
+
+    def eager_allocation_scope(self, sdfg: SDFG, name: str) -> nodes.EntryNode | SDFGState | SDFG | None:
+        """The scope the frame's allocation planner picked for ``name``'s eager declaration, or ``None`` for
+        no entry or several. The planner already saw every use, so an unanticipated use shows up as a
+        scope mismatch, i.e. a refusal.
+        """
+        table = self._eager_alloc_scopes
+        if table is None:
+            table = {}
+            for alloc_scope, entries in required(self._frame).to_allocate.items():
+                for tsdfg, _, alloc_node, _, _, _ in entries:
+                    table.setdefault((id(tsdfg), required(alloc_node).data), []).append(alloc_scope)
+            self._eager_alloc_scopes = table
+        found = table.get((id(sdfg), name))
+        if found is None or len(found) != 1:
+            return None
+        return found[0]
+
+    def name_mentions(self, sdfg: SDFG) -> list[tuple[set[str], tuple[int, ...]]] | None:
+        """Every ``(names, owner ids)`` mention in ``sdfg``, or ``None`` if a node cannot be analysed. A
+        memlet's names are charged to both endpoints; interstate edges and loop / branch conditions to
+        ``id(sdfg)``, an owner no candidate permits. Names come from a crude tokenizer, since
+        ``used_symbols`` cannot see a container named in a C++ body."""
+        mentions: list[tuple[set[str], tuple[int, ...]]] = []
+        for state in sdfg.states():
+            for graph_node in state.nodes():
+                references = self.node_name_references(graph_node, sdfg)
+                if references is None:
+                    return None
+                mentions.append((references, (id(graph_node),)))
+            for edge in state.edges():
+                names = set(edge.data.free_symbols)
+                if edge.data.data:
+                    names.add(edge.data.data)
+                mentions.append((names, (id(edge.src), id(edge.dst))))
+        own = (id(sdfg),)
+        mentions.extend(
+            (edge.data.read_symbols() | set(edge.data.assignments.keys()), own) for edge in sdfg.all_interstate_edges()
+        )
+        mentions.extend((self.code_property_names(block), own) for block in sdfg.all_control_flow_blocks())
+        # ``get_meta_codeblocks``: loop control and branch conditions (ConditionalBlock keeps them
+        # outside its properties).
+        mentions.extend(
+            (identifiers_in(region.get_meta_codeblocks()), own) for region in sdfg.all_control_flow_regions()
+        )
+        return mentions
+
+    def name_owners(self, sdfg: SDFG) -> dict[str, set[int]] | None:
+        """Every name in ``sdfg`` mapped to the ids of the nodes that may mention it, or ``None`` if some
+        node cannot be analysed. Built once per SDFG."""
+        key = id(sdfg)
+        if key in self._name_owners:
+            return self._name_owners[key]
+        mentions = self.name_mentions(sdfg)
+        owners: dict[str, set[int]] | None = None
+        if mentions is not None:
+            owners = {}
+            for names, owner_ids in mentions:
+                for used in names:
+                    owners.setdefault(used, set()).update(owner_ids)
+        self._name_owners[key] = owners
+        return owners
+
+    def node_name_references(self, graph_node: nodes.Node, sdfg: SDFG) -> set[str] | None:
+        """Every name the C++ lowered from ``graph_node`` may reference, or ``None`` when that cannot be
+        decided. Code properties are read generically, so unknown node classes are still covered."""
+        key = id(graph_node)
+        if key in self._node_references:
+            return self._node_references[key]
+        if isinstance(graph_node, nodes.AccessNode):
+            references: set[str] | None = {graph_node.data, graph_node.root_data}
+        elif isinstance(graph_node, nodes.NestedSDFG):
+            # Emitted inline, so names it does not define resolve to the enclosing scope.
+            nested = self.nested_free_names(graph_node.sdfg) if graph_node.sdfg is not None else None
+            references = (
+                None if nested is None else set(graph_node.free_symbols) | self.code_property_names(graph_node) | nested
+            )
+        elif isinstance(graph_node, nodes.Tasklet):
+            references = (
+                set(graph_node.free_symbols) | self.code_property_names(graph_node) | self._used_identifiers(graph_node)
+            )
+        elif isinstance(graph_node, nodes.CodeNode):
+            # A library node lowers through its own ``generate_code``, which this file cannot read.
+            references = None
+        else:
+            # Scope nodes carry only property symbols (map ranges etc.), reported by ``free_symbols``.
+            references = set(graph_node.free_symbols)
+        self._node_references[key] = references
+        return references
+
+    def nested_free_names(self, nested: SDFG) -> set[str] | None:
+        """Names used inside ``nested`` that it does not define itself, or ``None`` if a node cannot be
+        analysed."""
+        key = id(nested)
+        if key in self._nested_free_names:
+            return self._nested_free_names[key]
+        mentions = self.name_mentions(nested)
+        result: set[str] | None = None
+        if mentions is not None:
+            names: set[str] = set()
+            for mentioned, _ in mentions:
+                names |= mentioned
+            result = names - (nested.arrays.keys() | nested.symbols.keys() | nested.constants_prop.keys())
+        self._nested_free_names[key] = result
+        return result
+
+    def code_property_names(self, holder) -> set[str]:
+        """Identifier tokens of every ``CodeBlock`` property of a node or control-flow block."""
+        names: set[str] = set()
+        for _, value in holder.properties():
+            names |= identifiers_in(code_blocks_of(value))
+        return names
+
+    def fuse_pending_decl(self, tasklet, line: str) -> str:
+        """Fold a pending declaration into ``line``, the brace-free statement of ``tasklet`` (``x = expr;``
+        becomes ``T x = expr;``). Unchanged unless the text itself
+        spells the scalar's first write."""
+        for key, info in list(self._late_pending.items()):
+            if not info["fusable"] or id(tasklet) not in info["writers"]:
+                continue
+            ptrname = info["ptrname"]
+            assignment = re.match(r"%s\s*=([^=].*)" % re.escape(ptrname), line)
+            if assignment is None or re.search(r"\b%s\b" % re.escape(ptrname), assignment.group(1)):
+                continue
+            del self._late_pending[key]
+            # The only writer of a scalar no other scope sees: written once, then only read
+            const = "const " if len(info["writers"]) == 1 else ""
+            return "%s%s %s" % (const, info["ctype"], line)
+        return line
+
+    def emit_pending_late_decls(self, cfg, state_id, tasklet, callsite_stream) -> None:
+        """Emit before ``tasklet`` the deferred ``T x;`` of every scalar it uses first."""
+        if not self._late_pending:
+            return
+        for key, info in list(self._late_pending.items()):
+            if id(tasklet) not in info["tasklets"]:
+                continue
+            zero = " = 0" if info["setzero"] else ""
+            callsite_stream.write("%s %s%s;" % (info["ctype"], info["ptrname"], zero), cfg, state_id, tasklet)
+            del self._late_pending[key]
+
+    def array_index_access(self, sdfg, desc, data_name: str):
+        """Register the ``<array>_idx`` helper of ``data_name`` and return ``(ptrname, fnname, ndim,
+        extra_syms)``, or None for a by-value scalar."""
+        ptrname = self.ptr(data_name, desc, sdfg)
+        if self._is_value_scalar(ptrname, desc):
+            return None
+        ndim = len(desc.shape)
+        # ``a_idx(i0) { return i0; }`` is text an agent reads at every access for nothing.
+        identity = ndim == 1 and str(desc.strides[0]) == "1" and str(desc.offset[0]) == "0"
+        if not cpf_lowering.index_helpers() or (cpf_lowering.standalone() and identity):
+            strides = tuple(
+                (position, symbolic.pystr_to_symbolic(str(stride)))
+                for position, stride in enumerate(desc.strides)
+                if symbolic.pystr_to_symbolic(str(stride)) != 0
+            )
+            offset = as_basic(flat_offset([0] * ndim, desc))
+            return IndexAccess(
+                ptrname,
+                "",
+                ndim,
+                [],
+                tuple(p for p, stride in strides),
+                strides,
+                offset,
+                lambda n: self.wide_name(sdfg, n),
+                cpf_lowering.dereferenced_out_parameter(sdfg, desc),
+            )
+        fnname, extra_syms = self._register_index_function(data_name, desc)
+        return IndexAccess(ptrname, fnname, ndim, extra_syms, self._index_kept[fnname])
+
+    def wide_name(self, sdfg, name: str) -> bool:
+        """Whether ``name`` is declared with a 64-bit integer type: a map parameter (``map_loop_ctypes``), a
+        variable the dispatcher declared (a GPU thread index), or an SDFG symbol."""
+        if name in self.loop_variable_bytes:
+            return self.loop_variable_bytes[name] >= 8
+        for registry in (self._dispatcher.defined_vars, self.calling_codegen._dispatcher.defined_vars):
+            if registry.has(name):
+                return registry.get(name)[1].strip() in WIDE_INTEGER_CTYPES
+        return name in sdfg.symbols and sdfg.symbols[name].bytes >= 8
+
+    def _is_value_scalar(self, ptrname: str, desc) -> bool:
+        # Plain value (``x``) or pointer (``x[...]``), by the emitted DefinedType; an undeclared name falls
+        # back to storage (a GPU-global Scalar is a device pointer).
+        for registry in (self._dispatcher.defined_vars, self._dispatcher.declared_arrays):
+            if registry.has(ptrname):
+                defined_type, _ = registry.get(ptrname)
+                return defined_type == DefinedType.Scalar
+        return isinstance(desc, dt.Scalar) and desc.storage != dtypes.StorageType.GPU_Global
+
+    def unshadowed_helper_name(self, fnname: str, registry: dict[str, str]) -> str:
+        """``fnname``, or a fresh name when a container, symbol or constant of the program is called ``fnname``:
+        helpers are file-scope functions, so a parameter or local of the same name shadows them at every call."""
+        if self._program_names is None:
+            self._program_names = {
+                name
+                for sd in self._program_sdfg.all_sdfgs_recursive()
+                for names in (sd.arrays, sd.symbols, sd.constants)
+                for name in names
+            }
+        if fnname not in self._program_names:
+            return fnname
+        return find_new_name(fnname, self._program_names | registry.keys())
+
+    def _register_index_function(self, data_name: str, desc):
+        # Register the ``<name>_idx`` helper once per signature; return (name, extra symbol names).
+        ndim = len(desc.shape)
+        # Placeholders first: the readable names are chosen once the extent symbols are known.
+        placeholders = [symbolic.symbol("__d%d" % i) for i in range(ndim)]
+        free = as_basic(flat_offset(placeholders, desc)).free_symbols
+        extra = sorted((free - set(placeholders)), key=lambda s: str(s))
+        extra_names = [str(s) for s in extra]
+
+        base = re.sub(r"\W", "_", data_name)
+        sig = (ndim, tuple(str(s) for s in desc.strides), tuple(str(o) for o in desc.offset))
+        key = (base, sig)
+        if key in self._index_sig_to_name:
+            return self._index_sig_to_name[key], extra_names
+
+        fnname = base + "_idx"
+        if fnname in self._index_functions:  # same name, different signature
+            fnname = "%s_%dd_%d_idx" % (base, ndim, len(self._index_sig_to_name))
+        fnname = self.unshadowed_helper_name(fnname, self._index_functions)
+        self._index_sig_to_name[key] = fnname
+
+        dim_syms = [symbolic.symbol(name) for name in index_parameter_names(ndim, extra_names)]
+        flatexpr = flat_offset(dim_syms, desc)
+        ctype = "int64_t"
+        # A CPF helper takes only the indices its body reads (a dimension of stride 0 reads none).
+        kept = tuple(range(ndim))
+        if cpf_lowering.standalone():
+            kept = tuple(position for position in kept if placeholders[position] in free)
+        self._index_kept[fnname] = kept
+        parameters = [str(dim_syms[position]) for position in kept] + list(extra_names)
+        self._index_functions[fnname] = format_index_helper(
+            index_function_qualifier(), ctype, fnname, parameters, sym2cpp(flatexpr)
+        )
+        return fnname, extra_names
+
+    def _register_size_function(self, data_name: str, desc) -> tuple[str, list[str]] | None:
+        # Register the ``<array>_size`` helper of ``desc.total_size``; return (name, call args), or None
+        # for a bare symbol (no readability win) or a data-dependent size, whose container would not be in
+        # scope in a free-standing helper (spmv's ``A_indptr[i + 1] - A_indptr[i]``).
+        total = symbolic.pystr_to_symbolic(str(desc.total_size))
+        if total.is_Symbol:
+            return None
+        if symbolic.arrays(total):
+            return None
+        free = sorted(total.free_symbols, key=lambda s: str(s))
+        call_args = [str(s) for s in free]
+        is_constant = len(free) == 0
+
+        base = re.sub(r"\W", "_", data_name)
+        sig = (str(total), tuple(call_args))
+        key = (base, sig)
+        if key in self._size_sig_to_name:
+            return self._size_sig_to_name[key], call_args
+
+        fnname = base + "_size"
+        if fnname in self._size_functions:  # same name, different signature
+            fnname = "%s_%d_size" % (base, len(self._size_sig_to_name))
+        fnname = self.unshadowed_helper_name(fnname, self._size_functions)
+        self._size_sig_to_name[key] = fnname
+
+        self._size_functions[fnname] = format_index_helper(
+            size_qualifier(is_constant), "int64_t", fnname, list(call_args), sym2cpp(total)
+        )
+        return fnname, call_args
+
+    def emit_array_allocation(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg: StateSubgraphView,
+        state_id: int,
+        node: nodes.AccessNode,
+        nodedesc: dt.Data,
+        function_stream: CodeIOStream,
+        declaration_stream: CodeIOStream,
+        allocation_stream: CodeIOStream,
+        allocate_nested_data: bool = True,
+    ) -> None:
+        """Allocates ``node``'s data: the CPU generator's allocation, extended with the CPF and C-dialect forms."""
+        alloc_name = self.ptr(node.data, nodedesc, sdfg)
+        name = alloc_name
+
+        tokens = node.data.split(".")
+        top_desc = sdfg.arrays[tokens[0]]
+        # NOTE: Assuming here that all Structure members share transient/storage/lifetime properties.
+        # TODO: Study what is needed in the DaCe stack to ensure this assumption is correct.
+        top_transient = top_desc.transient
+        top_storage = top_desc.storage
+        top_lifetime = top_desc.lifetime
+
+        if top_transient is False:
+            return
+
+        # Check if array is already allocated
+        if self._dispatcher.defined_vars.has(name):
+            return
+
+        if len(tokens) > 1:
+            for i in range(len(tokens) - 1):
+                tmp_name = ".".join(tokens[: i + 1])
+                tmp_alloc_name = self.ptr(tmp_name, sdfg.arrays[tmp_name], sdfg)
+                if not self._dispatcher.defined_vars.has(tmp_alloc_name):
+                    self.allocate_array(
+                        sdfg,
+                        cfg,
+                        dfg,
+                        state_id,
+                        nodes.AccessNode(tmp_name),
+                        sdfg.arrays[tmp_name],
+                        function_stream,
+                        declaration_stream,
+                        allocation_stream,
+                        allocate_nested_data=False,
+                    )
+            declared = True
+        else:
+            # Check if array is already declared
+            declared = self._dispatcher.declared_arrays.has(name)
+
+        define_var = self._dispatcher.defined_vars.add
+        if top_lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
+            define_var = self._dispatcher.defined_vars.add_global
+            nodedesc = update_persistent_desc(nodedesc, sdfg)
+
+        # Compute array size
+        arrsize = nodedesc.total_size
+
+        on_stack = register_array_on_stack(sdfg, nodedesc, arrsize, top_lifetime, declared)
+
+        if isinstance(nodedesc, dt.Structure) and not isinstance(nodedesc, dt.StructureView):
+            declaration_stream.write(f"{nodedesc.ctype} {name} = new {nodedesc.dtype.base_type};\n")
+            define_var(name, DefinedType.Pointer, nodedesc.ctype)
+            if allocate_nested_data:
+                for k, v in nodedesc.members.items():
+                    if isinstance(v, dt.Data):
+                        ctypedef = dtypes.pointer(v.dtype).ctype if isinstance(v, dt.Array) else v.dtype.ctype
+                        defined_type = DefinedType.Scalar if isinstance(v, dt.Scalar) else DefinedType.Pointer
+                        self._dispatcher.declared_arrays.add(f"{name}->{k}", defined_type, ctypedef)
+                        if isinstance(v, dt.Scalar):
+                            # NOTE: Scalar members are already defined in the struct definition.
+                            self._dispatcher.defined_vars.add(f"{name}->{k}", defined_type, ctypedef)
+                        else:
+                            self.allocate_array(
+                                sdfg,
+                                cfg,
+                                dfg,
+                                state_id,
+                                nodes.AccessNode(f"{name}.{k}"),
+                                v,
+                                function_stream,
+                                declaration_stream,
+                                allocation_stream,
+                            )
+            return
+        if isinstance(nodedesc, dt.View):
+            return self.allocate_view(
+                sdfg, cfg, dfg, state_id, node, function_stream, declaration_stream, allocation_stream
+            )
+        if isinstance(nodedesc, dt.Reference):
+            return self.allocate_reference(
+                sdfg, cfg, dfg, state_id, node, function_stream, declaration_stream, allocation_stream
+            )
+        if isinstance(nodedesc, dt.Scalar):
+            if node.setzero:
+                declaration_stream.write(f"{nodedesc.dtype.ctype} {name} = 0;\n", cfg, state_id, node)
+            else:
+                declaration_stream.write(f"{nodedesc.dtype.ctype} {name};\n", cfg, state_id, node)
+            define_var(name, DefinedType.Scalar, nodedesc.dtype.ctype)
+        elif isinstance(nodedesc, dt.Stream):
+            ###################################################################
+            # Stream directly connected to an array
+
+            if is_array_stream_view(sdfg, dfg, node):
+                if state_id is None:
+                    raise SyntaxError("Stream-view of array may not be defined in more than one state")
+
+                arrnode = sdfg.arrays[nodedesc.sink]
+                state: SDFGState = cfg.nodes()[state_id]
+                edges = state.out_edges(node)
+                if len(edges) > 1:
+                    raise NotImplementedError("Cannot handle streams writing to multiple arrays.")
+
+                memlet_path = state.memlet_path(edges[0])
+                # Allocate the array before its stream view, if necessary
+                self.allocate_array(
+                    sdfg,
+                    cfg,
+                    dfg,
+                    state_id,
+                    memlet_path[-1].dst,
+                    memlet_path[-1].dst.desc(sdfg),
+                    function_stream,
+                    declaration_stream,
+                    allocation_stream,
+                )
+
+                array_expr = cpp.copy_expr(self._dispatcher, sdfg, nodedesc.sink, edges[0].data)
+                threadlocal = ""
+                threadlocal_stores = [dtypes.StorageType.CPU_ThreadLocal, dtypes.StorageType.Register]
+                if sdfg.arrays[nodedesc.sink].storage in threadlocal_stores or nodedesc.storage in threadlocal_stores:
+                    threadlocal = "Threadlocal"
+                ctype = f"dace::ArrayStreamView{threadlocal}<{arrnode.dtype.ctype}>"
+                declaration_stream.write(
+                    f"{ctype} {name} ({array_expr});\n",
+                    cfg,
+                    state_id,
+                    node,
+                )
+                define_var(name, DefinedType.Stream, ctype)
+                return
+
+            ###################################################################
+            # Regular stream
+
+            dtype = nodedesc.dtype.ctype
+            ctypedef = f"dace::Stream<{dtype}>"
+            if nodedesc.buffer_size != 0:
+                definition = f"{ctypedef} {name}({nodedesc.buffer_size});"
+            else:
+                definition = f"{ctypedef} {name};"
+
+            declaration_stream.write(definition, cfg, state_id, node)
+            define_var(name, DefinedType.Stream, ctypedef)
+
+        elif nodedesc.storage == dtypes.StorageType.CPU_Heap or (
+            nodedesc.storage == dtypes.StorageType.Register and not on_stack
+        ):
+            on_frame = (sdfg, node.data) in self._frame.frame_allocated
+            if nodedesc.storage == dtypes.StorageType.Register and not on_frame:
+                if symbolic.issymbolic(arrsize, sdfg.constants):
+                    warnings.warn(
+                        f"Variable-length array {name} with size {cpp.sym2cpp(arrsize)} "
+                        "detected and was allocated on the heap instead of "
+                        f"{nodedesc.storage}. To force allocation on the stack, set the "
+                        "storage type to Register with force=True."
+                    )
+                else:
+                    warnings.warn(
+                        f"Register array {name} with {cpp.sym2cpp(arrsize)} elements was allocated on the "
+                        "heap instead of the stack"
+                    )
+
+            ctypedef = dtypes.pointer(nodedesc.dtype).ctype
+
+            declarator = self.fused_heap_declarator(
+                sdfg, name, nodedesc, arrsize, declared, declaration_stream, allocation_stream
+            )
+            if not declared and declarator is None:
+                declaration_stream.write(f"{nodedesc.dtype.ctype} *{name};\n", cfg, state_id, node)
+            cast = f"({ctypedef})" if cpf_lowering.standalone_c() else f"static_cast<{ctypedef}>"
+            allocation_stream.write(
+                f"{alloc_name} = {cast}(__builtin_alloca_with_align("
+                f"sizeof({nodedesc.dtype.ctype}) * ({cpp.sym2cpp(arrsize)}), 512));"
+                if on_frame
+                else self.heap_alloc_stmt(
+                    alloc_name if declarator is None else declarator,
+                    nodedesc.dtype.ctype,
+                    cpp.sym2cpp(arrsize),
+                    nodedesc.alignment,
+                    sdfg=sdfg,
+                    nodedesc=nodedesc,
+                    data_name=node.data,
+                ),
+                cfg,
+                state_id,
+                node,
+            )
+            define_var(name, DefinedType.Pointer, ctypedef)
+
+            if node.setzero:
+                allocation_stream.write(
+                    f"memset({alloc_name}, 0, sizeof({nodedesc.dtype.ctype})*{cpp.sym2cpp(arrsize)});"
+                )
+            if nodedesc.start_offset != 0:
+                allocation_stream.write(f"{alloc_name} += {cpp.sym2cpp(nodedesc.start_offset)};\n", cfg, state_id, node)
+
+            return
+        elif nodedesc.storage == dtypes.StorageType.Register and nodedesc.dtype == dtypes.gpuStream_t:
+            # The stream array aliases the context's streams; a pointer, so nested SDFGs take ``gpuStream_t*``
+            ctypedef = dtypes.pointer(dtypes.gpuStream_t).ctype
+            allocation_stream.write(f"{ctypedef} {name} = __state->gpu_context->streams;")
+            define_var(name, DefinedType.Pointer, ctypedef)
+            return
+        elif nodedesc.storage == dtypes.StorageType.Register:
+            ctypedef = dtypes.pointer(nodedesc.dtype).ctype
+            if nodedesc.start_offset != 0:
+                raise NotImplementedError("Start offset unsupported for registers")
+            # A VLA is neither alignable nor brace-initializable, so it zeroes by assignment. Its bound
+            # must be positive, while a symbolic extent may evaluate to zero.
+            variable_length_array = symbolic.issymbolic(arrsize, sdfg.constants)
+            bound = cpp.sym2cpp(symbolic.sympy.Max(1, arrsize) if variable_length_array else arrsize)
+            if variable_length_array and cpf_lowering.standalone():
+                bound = f"(size_t)({bound})"
+            alignment = "" if variable_length_array else "  DACE_ALIGN(64)"
+            # ``alignas`` says the same thing without a DaCe macro, and is a keyword in both C++11
+            # and C23, so a standalone unit that includes no DaCe header can still be aligned.
+            prefix = ""
+            if alignment and cpf_lowering.standalone():
+                alignment, prefix = "", "alignas(64) "
+            if node.setzero and not variable_length_array:
+                declaration_stream.write(
+                    "%s%s %s[%s]%s = {0};\n" % (prefix, nodedesc.dtype.ctype, name, bound, alignment),
+                    cfg,
+                    state_id,
+                    node,
+                )
+                define_var(name, DefinedType.Pointer, ctypedef)
+                return
+            raw = None
+            if variable_length_array and self.calling_codegen is self and not cpf_lowering.standalone():
+                raw = cpu.sized_stack_array(nodedesc.dtype, name, bound)
+            elif not top_lifetime.outlives_sdfg and not cpf_lowering.standalone_c():
+                raw = cpu.uninitialized_stack_array(
+                    nodedesc.dtype, name, bound, f"alignof({nodedesc.dtype.ctype})" if variable_length_array else "64"
+                )
+            declaration_stream.write(
+                raw or "%s%s %s[%s]%s;\n" % (prefix, nodedesc.dtype.ctype, name, bound, alignment),
+                cfg,
+                state_id,
+                node,
+            )
+            if node.setzero:
+                allocation_stream.write(
+                    "memset(%s, 0, sizeof(%s)*(%s));\n" % (name, nodedesc.dtype.ctype, bound), cfg, state_id, node
+                )
+            define_var(name, DefinedType.Pointer, ctypedef)
+            return
+        elif nodedesc.storage is dtypes.StorageType.CPU_ThreadLocal:
+            # Define pointer once
+            # NOTE: OpenMP threadprivate storage MUST be declared globally.
+            if not declared:
+                function_stream.write(
+                    f"{nodedesc.dtype.ctype} *{name};\n#pragma omp threadprivate({name})",
+                    cfg,
+                    state_id,
+                    node,
+                )
+                self._dispatcher.declared_arrays.add_global(name, DefinedType.Pointer, f"{nodedesc.dtype.ctype} *")
+
+            # Allocate in each OpenMP thread, through the same statement builder as CPU_Heap so a
+            # generator that spells allocation differently (CPF's C dialect: aligned_alloc) is not
+            # bypassed by this branch.
+            allocation_stream.write(
+                "\n#pragma omp parallel\n{\n"
+                + self.heap_alloc_stmt(
+                    alloc_name,
+                    nodedesc.dtype.ctype,
+                    cpp.sym2cpp(arrsize),
+                    nodedesc.alignment,
+                    sdfg=sdfg,
+                    nodedesc=nodedesc,
+                    data_name=node.data,
+                ),
+                cfg,
+                state_id,
+                node,
+            )
+            if node.setzero:
+                allocation_stream.write(
+                    f"memset({alloc_name}, 0, sizeof({nodedesc.dtype.ctype})*{cpp.sym2cpp(arrsize)});"
+                )
+            if nodedesc.start_offset != 0:
+                allocation_stream.write(f"{alloc_name} += {cpp.sym2cpp(nodedesc.start_offset)};\n", cfg, state_id, node)
+
+            # Close OpenMP parallel section
+            allocation_stream.write("}")
+            self._dispatcher.defined_vars.add_global(name, DefinedType.Pointer, f"{nodedesc.dtype.ctype} *")
+        else:
+            raise NotImplementedError("Unimplemented storage type " + str(nodedesc.storage))
+
+    def deallocate_array(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg: StateSubgraphView,
+        state_id: int,
+        node: nodes.AccessNode,
+        nodedesc: dt.Data,
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+    ) -> None:
+        arrsize = nodedesc.total_size
+
+        alloc_name = self.ptr(node.data, nodedesc, sdfg)
+        if isinstance(nodedesc, dt.Array) and nodedesc.start_offset != 0:
+            alloc_name = f"({alloc_name} - {cpp.sym2cpp(nodedesc.start_offset)})"
+
+        declared = self._dispatcher.declared_arrays.has(alloc_name)
+        if declared:
+            is_global = nodedesc.lifetime in (
+                dtypes.AllocationLifetime.Global,
+                dtypes.AllocationLifetime.Persistent,
+                dtypes.AllocationLifetime.External,
+            )
+            self._dispatcher.declared_arrays.remove(alloc_name, is_global=is_global)
+
+        if isinstance(nodedesc, (dt.Scalar, dt.View, dt.Stream, dt.Reference)):
+            return
+        elif nodedesc.dtype == dtypes.gpuStream_t:
+            # An alias of the context's streams
+            callsite_stream.write(f"{alloc_name} = nullptr;")
+            return
+        elif nodedesc.storage == dtypes.StorageType.CPU_Heap or (
+            nodedesc.storage == dtypes.StorageType.Register
+            and not register_array_on_stack(sdfg, nodedesc, arrsize, nodedesc.lifetime, declared)
+            and (sdfg, node.data) not in self._frame.frame_allocated
+        ):
+            free_stmt = self.heap_free_stmt(alloc_name, isinstance(nodedesc, dt.Array), nodedesc)
+            # A free a loop repeats past an allocation it skipped must not free the same pointer twice
+            if free_stmt:
+                free_stmt += f"{self.ptr(node.data, nodedesc, sdfg)} = nullptr;\n"
+            callsite_stream.write(free_stmt, cfg, state_id, node)
+        elif nodedesc.storage is dtypes.StorageType.CPU_ThreadLocal:
+            # Deallocate in each OpenMP thread, through the same statement builder as the allocation.
+            delete_stmt = self.heap_free_stmt(alloc_name, isinstance(nodedesc, dt.Array), nodedesc)
+            callsite_stream.write(
+                f"""#pragma omp parallel
+                {{
+                    {delete_stmt}
+                }}""",
+                cfg,
+                state_id,
+                node,
+            )
+        else:
+            return
+
+    def _emit_copy(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        state_id: int,
+        src_node: nodes.Node,
+        src_storage: dtypes.StorageType,
+        dst_node: nodes.Node,
+        dst_storage: dtypes.StorageType,
+        dst_schedule: dtypes.ScheduleType,
+        edge: tuple[nodes.Node, str | None, nodes.Node, str | None, mmlt.Memlet],
+        dfg: StateSubgraphView,
+        stream: CodeIOStream,
+    ) -> None:
+        u, uconn, v, vconn, memlet = edge
+        orig_vconn = vconn
+
+        # Determine memlet directionality
+        if isinstance(src_node, nodes.AccessNode) and validate_memlet_data(memlet.data, src_node.data):
+            write = True
+        elif isinstance(dst_node, nodes.AccessNode) and validate_memlet_data(memlet.data, dst_node.data):
+            write = False
+        elif uconn is None and vconn is None and memlet.data is None and dst_schedule == dtypes.ScheduleType.Sequential:
+            # Sequential dependency edge
+            return
+        else:
+            raise LookupError("Memlet does not point to any of the nodes")
+
+        if isinstance(dst_node, nodes.Tasklet):
+            # Copy into tasklet
+            stream.write(
+                "    " + self.memlet_definition(sdfg, memlet, False, vconn, dst_node.in_connectors[vconn]),
+                cfg,
+                state_id,
+                [src_node, dst_node],
+            )
+            return
+        elif isinstance(src_node, nodes.Tasklet):
+            # Copy out of tasklet
+            stream.write(
+                "    " + self.memlet_definition(sdfg, memlet, True, uconn, src_node.out_connectors[uconn]),
+                cfg,
+                state_id,
+                [src_node, dst_node],
+            )
+            return
+        else:  # Copy array-to-array
+            src_nodedesc = src_node.desc(sdfg)
+            dst_nodedesc = dst_node.desc(sdfg)
+
+            if write:
+                vconn = self.ptr(dst_node.data, dst_nodedesc, sdfg)
+            ctype = dst_nodedesc.dtype.ctype
+
+            #############################################
+            # Corner cases
+
+            # Setting a reference
+            if isinstance(dst_nodedesc, dt.Reference) and orig_vconn == "set":
+                srcptr = self.ptr(src_node.data, src_nodedesc, sdfg)
+                defined_type, _ = self._dispatcher.defined_vars.get(srcptr)
+                # A reference is a plain pointer, but it may be set from a read-only (const-qualified) argument,
+                # e.g. an input array of a nested SDFG; cast to the reference's own pointer type.
+                stream.write(
+                    "%s = (%s)(%s);"
+                    % (
+                        vconn,
+                        dtypes.pointer(dst_nodedesc.dtype).ctype,
+                        cpp.cpp_ptr_expr(sdfg, memlet, defined_type, codegen=self),
+                    ),
+                    cfg,
+                    state_id,
+                    [src_node, dst_node],
+                )
+                return
+
+            # The count of a non-blocking pop is written by the pop itself (see ``_stream_try_pop``)
+            if (
+                isinstance(src_node, nodes.AccessNode)
+                and isinstance(src_nodedesc, dt.Stream)
+                and uconn == dt.Stream.NUM_POPPED_CONNECTOR
+            ):
+                return
+
+            # Writing from/to a stream
+            if isinstance(sdfg.arrays[memlet.data], dt.Stream) or (
+                isinstance(src_node, nodes.AccessNode) and isinstance(src_nodedesc, dt.Stream)
+            ):
+                # Identify whether a stream is writing to an array
+                if isinstance(dst_nodedesc, (dt.Scalar, dt.Array)) and isinstance(src_nodedesc, dt.Stream):
+                    # Stream -> Array - pop bulk
+                    if is_array_stream_view(sdfg, dfg, src_node):
+                        return  # Do nothing (handled by ArrayStreamView)
+
+                    array_subset = memlet.subset if memlet.data == dst_node.data else memlet.other_subset
+                    if array_subset is None:  # Need to use entire array
+                        array_subset = subsets.Range.from_array(dst_nodedesc)
+
+                    # stream_subset = (memlet.subset
+                    #                  if memlet.data == src_node.data else
+                    #                  memlet.other_subset)
+                    stream_subset = memlet.subset
+                    if memlet.data != src_node.data and memlet.other_subset:
+                        stream_subset = memlet.other_subset
+
+                    stream_expr = cpp.cpp_offset_expr(src_nodedesc, stream_subset)
+                    array_expr = cpp.cpp_offset_expr(dst_nodedesc, array_subset)
+                    assert functools.reduce(lambda a, b: a * b, src_nodedesc.shape, 1) == 1
+                    if memlet.dynamic:
+                        stream.write(
+                            self._stream_try_pop(
+                                sdfg, dfg, src_node, src_nodedesc, dst_node, dst_nodedesc, array_subset
+                            ),
+                            cfg,
+                            state_id,
+                            [src_node, dst_node],
+                        )
+                        return
+                    stream.write(
+                        f"{self.ptr(src_node.data, src_nodedesc, sdfg)}.pop(&{self.ptr(dst_node.data, dst_nodedesc, sdfg)}[{array_expr}], {cpp.sym2cpp(array_subset.num_elements())});",
+                        cfg,
+                        state_id,
+                        [src_node, dst_node],
+                    )
+                    return
+                # Array -> Stream - push bulk
+                if isinstance(src_nodedesc, (dt.Scalar, dt.Array)) and isinstance(dst_nodedesc, dt.Stream):
+                    if isinstance(src_nodedesc, dt.Scalar):
+                        stream.write(
+                            f"{self.ptr(dst_node.data, dst_nodedesc, sdfg)}.push({self.ptr(src_node.data, src_nodedesc, sdfg)});",
+                            cfg,
+                            state_id,
+                            [src_node, dst_node],
+                        )
+                    elif hasattr(src_nodedesc, "src"):  # Array-stream view, ``src`` set by is_array_stream_view
+                        stream.write(
+                            f"{self.ptr(dst_node.data, dst_nodedesc, sdfg)}.push({self.ptr(src_nodedesc.src, sdfg.arrays[src_nodedesc.src], sdfg)});",
+                            cfg,
+                            state_id,
+                            [src_node, dst_node],
+                        )
+                    else:
+                        # The memlet narrows the connector's container to the element being pushed
+                        push_subset = memlet.subset
+                        if memlet.data != src_node.data and memlet.other_subset:
+                            push_subset = memlet.other_subset
+                        if push_subset is None:
+                            push_subset = subsets.Range.from_array(src_nodedesc)
+                        copysize = " * ".join([cpp.sym2cpp(s) for s in push_subset.size()])
+                        stream.write(
+                            f"{self.ptr(dst_node.data, dst_nodedesc, sdfg)}.push(&{self.ptr(src_node.data, src_nodedesc, sdfg)}[{cpp.cpp_offset_expr(src_nodedesc, push_subset)}], {copysize});",
+                            cfg,
+                            state_id,
+                            [src_node, dst_node],
+                        )
+                    return
+                else:
+                    # Unknown case
+                    raise NotImplementedError
+
+            #############################################
+
+            state_dfg: SDFGState = cfg.nodes()[state_id]
+
+            copy_shape, src_strides, dst_strides, src_expr, dst_expr = cpp.memlet_copy_to_absolute_strides(
+                self._dispatcher, sdfg, state_dfg, edge, src_node, dst_node
+            )
+
+            # Which numbers to include in the variable argument part
+            dynshape, dynsrc, dyndst = 1, 1, 1
+
+            # Dynamic copy dimensions
+            if any(symbolic.issymbolic(s, sdfg.constants) for s in copy_shape):
+                copy_tmpl = "Dynamic<{type}, {veclen}, {aligned}, {dims}>".format(
+                    type=ctype,
+                    veclen=1,  # Taken care of in "type"
+                    aligned="false",
+                    dims=len(copy_shape),
+                )
+            else:  # Static copy dimensions
+                copy_tmpl = "<{type}, {veclen}, {aligned}, {dims}>".format(
+                    type=ctype,
+                    veclen=1,  # Taken care of in "type"
+                    aligned="false",
+                    dims=", ".join(cpp.sym2cpp(copy_shape)),
+                )
+                dynshape = 0
+
+            # Constant src/dst dimensions
+            if not any(symbolic.issymbolic(s, sdfg.constants) for s in dst_strides):
+                # Constant destination
+                shape_tmpl = "template ConstDst<{}>".format(", ".join(cpp.sym2cpp(dst_strides)))
+                dyndst = 0
+            elif not any(symbolic.issymbolic(s, sdfg.constants) for s in src_strides):
+                # Constant source
+                shape_tmpl = "template ConstSrc<{}>".format(", ".join(cpp.sym2cpp(src_strides)))
+                dynsrc = 0
+            else:
+                # Both dynamic
+                shape_tmpl = "Dynamic"
+
+            # Parameter pack handling
+            stride_tmpl_args = [0] * (dynshape + dynsrc + dyndst) * len(copy_shape)
+            j = 0
+            for shape, src, dst in zip(copy_shape, src_strides, dst_strides):
+                if dynshape > 0:
+                    stride_tmpl_args[j] = shape
+                    j += 1
+                if dynsrc > 0:
+                    stride_tmpl_args[j] = src
+                    j += 1
+                if dyndst > 0:
+                    stride_tmpl_args[j] = dst
+                    j += 1
+
+            copy_args = (
+                [src_expr, dst_expr]
+                + ([] if memlet.wcr is None else [cpp.unparse_cr(sdfg, memlet.wcr, dst_nodedesc.dtype)])
+                + cpp.sym2cpp(stride_tmpl_args)
+            )
+
+            # Instrumentation: Pre-copy
+            for instr in self._dispatcher.instrumentation.values():
+                if instr is not None:
+                    instr.on_copy_begin(
+                        sdfg,
+                        cfg,
+                        state_dfg,
+                        src_node,
+                        dst_node,
+                        edge,
+                        stream,
+                        None,
+                        copy_shape,
+                        src_strides,
+                        dst_strides,
+                    )
+
+            nc = True
+            if memlet.wcr is not None:
+                nc = not cpp.is_write_conflicted(dfg, edge, sdfg_schedule=self._toplevel_schedule)
+            if nc:
+                stream.write(
+                    """
+                    dace::CopyND{copy_tmpl}::{shape_tmpl}::{copy_func}(
+                        {copy_args});""".format(
+                        copy_tmpl=copy_tmpl,
+                        shape_tmpl=shape_tmpl,
+                        copy_func="Copy" if memlet.wcr is None else "Accumulate",
+                        copy_args=", ".join(copy_args),
+                    ),
+                    cfg,
+                    state_id,
+                    [src_node, dst_node],
+                )
+            elif dynshape == 1:
+                warnings.warn(
+                    "Performance warning: Emitting dynamically-shaped atomic write-conflict resolution of an array."
+                )
+                stream.write(
+                    """
+                        dace::CopyND{copy_tmpl}::{shape_tmpl}::Accumulate_atomic(
+                        {copy_args});""".format(
+                        copy_tmpl=copy_tmpl,
+                        shape_tmpl=shape_tmpl,
+                        copy_args=", ".join(copy_args),
+                    ),
+                    cfg,
+                    state_id,
+                    [src_node, dst_node],
+                )
+            elif copy_shape == [1]:  # Special case: accumulating one element
+                dst_expr = self.memlet_view_ctor(sdfg, memlet, dst_nodedesc.dtype, True)
+                stream.write(
+                    self.write_and_resolve_expr(sdfg, memlet, nc, dst_expr, pointee(src_expr), dtype=dst_nodedesc.dtype)
+                    + ";",
+                    cfg,
+                    state_id,
+                    [src_node, dst_node],
+                )
+            else:
+                warnings.warn(
+                    "Minor performance warning: Emitting statically-"
+                    "shaped atomic write-conflict resolution of an array."
+                )
+                stream.write(
+                    """
+                        dace::CopyND{copy_tmpl}::{shape_tmpl}::Accumulate_atomic(
+                        {copy_args});""".format(
+                        copy_tmpl=copy_tmpl,
+                        shape_tmpl=shape_tmpl,
+                        copy_args=", ".join(copy_args),
+                    ),
+                    cfg,
+                    state_id,
+                    [src_node, dst_node],
+                )
+
+        #############################################################
+        # Instrumentation: Post-copy
+        for instr in self._dispatcher.instrumentation.values():
+            if instr is not None:
+                instr.on_copy_end(sdfg, cfg, state_dfg, src_node, dst_node, edge, stream, None)
+
+    def write_and_resolve_expr(
+        self,
+        sdfg: SDFG,
+        memlet: mmlt.Memlet,
+        nc: bool,
+        outname: str,
+        inname: str,
+        indices=None,
+        dtype=None,
+        acq_rel: bool = False,
+    ):
+        """
+        Emit a conflict resolution call from a memlet.
+
+        :param acq_rel: Whether the program reads the old value that the update returns, which makes the atomic
+                        update acquire-release (see ``dace::wcr_acq_rel``). Otherwise, it is relaxed.
+        """
+
+        redtype = operations.detect_reduction_type(memlet.wcr)
+        # Enclosing GPU block fold accumulates into a register partial drained once per block.
+        cover = self._gpu_block_reduction_covered.get(memlet.data)
+        if cover is not None and cover["sdfg"] is sdfg and cover["redtype"] == redtype:
+            slot = gpu_block_reduction_write_slot(
+                memlet.subset, cover["base"], cover["m"], sdfg.arrays[memlet.data].strides
+            )
+            # A subscripted write (``o[ix] = v``) lands ``indices`` past the subset's start, as the direct path's
+            # pointer does; one subscripted otherwise goes to memory, the partial left at the identity
+            if slot is not None and indices is not None and not isinstance(indices, str):
+                slot = None
+            if slot is not None:
+                lhs = f"{cover['partial']}[{sym2cpp(slot)}{'' if indices is None else f' + {indices}'}]"
+                # Vector value, scalar partial: horizontal fold first, as the atomic path below does.
+                if isinstance(dtype, dtypes.vector):
+                    if cpf_lowering.standalone():
+                        raise NotImplementedError(
+                            f"CPF cannot render the vector WCR on {memlet.data}: the "
+                            "horizontal fold is the DaCe runtime template dace::wcr_fixed. "
+                            "Scalarize the map before rendering."
+                        )
+                    return (
+                        f"dace::wcr_fixed<{cover['credtype']}, {cover['ctype']}>::"
+                        f"vreduce<{dtype.veclen}>(&{lhs}, {inname})"
+                    )
+                if cpf_lowering.standalone():
+                    # Private register slot: plain read-modify-write, drained once at map exit.
+                    value = self.standalone_wcr_value(
+                        sdfg, memlet, redtype, lhs, inname, f"{memlet.data}[{memlet.subset}]"
+                    )
+                    return f"{lhs} = {value}"
+                return f"{lhs} = dace::_wcr_fixed<{cover['credtype']}, {cover['ctype']}>()({lhs}, {inname})"
+        # Sequential accumulators hoisted into a local scalar; require the same SDFG and subset.
+        for frame in reversed(self._seq_accumulator_stack):
+            acc = frame.get(memlet.data)
+            if acc is not None and acc["sdfg"] is sdfg and str(memlet.subset) == str(acc["subset"]):
+                if acc["op"] in ("min", "max"):
+                    than = "<" if acc["op"] == "min" else ">"
+                    return f"{acc['var']} = ({inname}) {than} {acc['var']} ? ({inname}) : {acc['var']}"
+                return f"{acc['var']} = {acc['var']} {acc['op']} ({inname})"
+        omp_covered = any(memlet.data in frame for frame in self._omp_reduction_scope_stack)
+        atomic = "" if (nc or omp_covered) else "_atomic"
+        wcr_desc = sdfg.arrays[memlet.data]
+        ptrname = self.ptr(memlet.data, wcr_desc, sdfg)
+        # Supports a reduction target that is not on the live defined_vars stack, as process_out_memlets does
+        is_global = wcr_desc.lifetime in (
+            dtypes.AllocationLifetime.Global,
+            dtypes.AllocationLifetime.Persistent,
+            dtypes.AllocationLifetime.External,
+        )
+        try:
+            defined_type = self._dispatcher.declared_arrays.get(ptrname, is_global=is_global)[0]
+        except KeyError:
+            defined_type = self._dispatcher.defined_vars.get(ptrname, is_global=is_global)[0]
+        if isinstance(indices, str):
+            ptr = f"{cpp.cpp_ptr_expr(sdfg, memlet, defined_type, codegen=self)} + {indices}"
+        else:
+            ptr = cpp.cpp_ptr_expr(sdfg, memlet, defined_type, indices=indices, codegen=self)
+        lvalue = self.memlet_lvalue(sdfg, memlet, ptr)
+
+        # OMP-privatized scalar: use plain infix operators where available, else fall through.
+        if omp_covered:
+            omp_op = REDUCTION_TO_OMP_OP.get(redtype)
+            if omp_op in ("+", "*", "&", "|", "^", "&&", "||"):
+                return f"{lvalue} = {lvalue} {omp_op} ({inname})"
+
+        if isinstance(dtype, dtypes.pointer):
+            dtype = dtype.base_type
+
+        # An atomic update whose old value is read is acquire-release
+        acq_rel = acq_rel and bool(atomic)
+        if cpf_lowering.standalone():
+            if acq_rel:
+                raise NotImplementedError(
+                    f"CPF cannot render the acquire-release update of {memlet.data} whose old value the tasklet "
+                    "reads: its atomics are relaxed."
+                )
+            return self.standalone_wcr(sdfg, memlet, redtype, ptr, inname, dtype, bool(atomic))
+
+        # Vector-to-vector WCR casts; otherwise vector-to-scalar uses horizontal reduction.
+        vec_prefix = ""
+        vec_suffix = ""
+        dst_dtype = sdfg.arrays[memlet.data].dtype
+        if isinstance(dtype, dtypes.vector) and not isinstance(dst_dtype, dtypes.vector):
+            if memlet.subset.num_elements() != 1:
+                ptr = f"({dtype.ctype} *)({ptr})"
+            else:
+                vec_prefix = "v"
+                vec_suffix = f"<{dtype.veclen}>"
+                dtype = dtype.base_type
+        func = f"{vec_prefix}reduce{atomic}{vec_suffix}"
+
+        if acq_rel:
+            block = sdfg.arrays[memlet.data].storage == dtypes.StorageType.GPU_Shared
+            ordered = f"dace::wcr_acq_rel<{'true' if block else 'false'}>"
+
+        # Special call for detected reduction types
+        if redtype != dtypes.ReductionType.Custom:
+            credtype = "dace::ReductionType::" + str(redtype)[str(redtype).find(".") + 1 :]
+            if acq_rel and not vec_prefix:
+                return f"{ordered}::fixed<{credtype}, {dtype.ctype}>({ptr}, {inname})"
+            update = f"dace::wcr_fixed<{credtype}, {dtype.ctype}>::{func}({ptr}, {inname})"
+            return f"{ordered}::fenced([&] {{ return {update}; }})" if acq_rel else update
+
+        # General reduction
+        custom_reduction = cpp.unparse_cr(sdfg, memlet.wcr, dtype)
+        # The lambda is an argument, not a named local: two custom reductions in one scope must not redefine a name
+        update = f"dace::wcr_custom<{dtype.ctype}>::{func}({custom_reduction}, {ptr}, {inname})"
+        return f"{ordered}::fenced([&] {{ return {update}; }})" if acq_rel else update
+
+    #: WCR operators ``omp atomic update`` accepts on the ``x = x op expr`` form. ``min``/``max`` take
+    #: ``atomic compare`` (``cpf_atomic_max`` / ``cpf_atomic_min``), ``&&``/``||`` an ``atomic write``,
+    #: and anything else a compare-and-swap loop: a conflicting accumulation never takes a critical section.
+    CPF_ATOMIC_OPS = ("+", "*", "&", "|", "^")
+
+    def standalone_atomic_wcr(self, sdfg: SDFG, memlet, redtype, ptr: str, inname: str, dtype, target: str) -> str:
+        """Render a conflicting accumulation with host OpenMP or device atomics and a proof hint."""
+        if isinstance(dtype, dtypes.vector):
+            raise NotImplementedError(
+                f"CPF cannot render the conflicting vector WCR on {target}: an atomic needs "
+                "one scalar location. Scalarize the map before rendering."
+            )
+        op = REDUCTION_TO_OMP_OP.get(redtype)
+        hint = atomic_hint(memlet, op) if cpf_lowering.hint_detail() is cpf_lowering.HintDetail.PROOFS else ""
+        if cpf_lowering.device():
+            return hint + standalone_gpu_atomic(
+                self.standalone_wcr_operator(sdfg, memlet, redtype, dtype, target), ptr, inname, redtype, dtype.ctype
+            )
+        c_dialect = cpf_lowering.standalone_c()
+        # Multi-statement forms are one block; the semicolon the caller appends is then an empty statement.
+        if dtype.is_complex():
+            # OpenMP atomics take real scalars; a sum is one per component, a product or custom fold has none.
+            if op != "+":
+                raise NotImplementedError(
+                    f"CPF has no atomic form for the conflicting {redtype} on complex {target}: only a sum splits "
+                    "into per-component atomics. Tree-reduce it before rendering."
+                )
+            part = "float" if dtype == dtypes.complex64 else "double"
+            parts = f"(({part} *)({ptr}))" if c_dialect else f"reinterpret_cast<{part} *>({ptr})"
+            real, imag = (
+                (f"creal({inname})", f"cimag({inname})") if c_dialect else (f"({inname}).real()", f"({inname}).imag()")
+            )
+            return (
+                f"{hint}{{\n#pragma omp atomic update\n{parts}[0] += {real};\n"
+                f"#pragma omp atomic update\n{parts}[1] += {imag};\n}}"
+            )
+        if op in self.CPF_ATOMIC_OPS:
+            body = self.standalone_wcr(sdfg, memlet, redtype, ptr, inname, dtype, atomic=False)
+            return f"{hint}#pragma omp atomic update\n{body}"
+        if op in ("max", "min"):
+            helper = f"cpf_atomic_{op}_{dtype.to_string()}" if c_dialect else f"cpf_atomic_{op}"
+            return f"{hint}{helper}({ptr}, {inname})"
+        if op in ("&&", "||"):
+            # Only a falsy (``&&``) or truthy (``||``) value changes the accumulator, and then to a constant.
+            guard, value = (f"!({inname})", 0) if op == "&&" else (f"{inname}", 1)
+            return f"{hint}if ({guard}) {{\n#pragma omp atomic write\n{self.memlet_lvalue(sdfg, memlet, ptr)} = {value};\n}}"
+        # Any other fold (a custom resolution, ``-``, ``/``): compare-and-swap until no other writer intervened.
+        folded = self.standalone_wcr_value(sdfg, memlet, redtype, "cpf_seen", inname, target, dtype)
+        ctype = dtype.ctype
+        lvalue = self.memlet_lvalue(sdfg, memlet, ptr)
+        return (
+            f"{hint}{{\n{ctype} cpf_seen, cpf_next;\n"
+            "#if defined(__NVCOMPILER)\n"
+            f"__atomic_load({ptr}, &cpf_seen, __ATOMIC_RELAXED);\n"
+            f"do {{ cpf_next = {folded}; }} while (!__atomic_compare_exchange({ptr}, &cpf_seen, &cpf_next, 0, "
+            "__ATOMIC_RELAXED, __ATOMIC_RELAXED));\n"
+            "#else\n"
+            "int cpf_done = 0;\n"
+            "while (!cpf_done) {\n"
+            f"#pragma omp atomic read\ncpf_seen = {lvalue};\n"
+            f"cpf_next = {folded};\n"
+            f"#pragma omp atomic compare capture\n{{ cpf_done = {lvalue} == cpf_seen; if (cpf_done) {{ {lvalue} = cpf_next; }} }}\n"
+            "if (cpf_seen != cpf_seen) break;  // a NaN accumulator never compares equal; it stays NaN\n"
+            "}\n"
+            "#endif\n"
+            "}"
+        )
+
+    def standalone_wcr_value(
+        self,
+        sdfg: SDFG,
+        memlet,
+        redtype,
+        lhs: str,
+        rhs: str,
+        target: str,
+        value_dtype: dtypes.typeclass | None = None,
+    ) -> str:
+        """CPF expression folding ``rhs`` into ``lhs`` for any WCR resolution."""
+        types = None
+        if value_dtype is not None:
+            accumulator = sdfg.arrays[memlet.data].dtype
+            types = (accumulator.to_string(), value_dtype.to_string())
+        expression = standalone_wcr_expression(redtype, lhs, rhs, types)
+        if expression is not None:
+            return expression
+        if redtype is dtypes.ReductionType.Custom:
+            # Inline the custom body without a lambda, which the C dialect cannot spell.
+            return cpp.unparse_cr_inline(sdfg, memlet.wcr, (lhs, f"({rhs})"))
+        raise NotImplementedError(
+            f"CPF has no standalone spelling for the {redtype} write-conflict resolution "
+            f"on {target}; it is provided by the DaCe reduction runtime."
+        )
+
+    def standalone_wcr_operator(self, sdfg: SDFG, memlet, redtype, dtype, target: str) -> str:
+        """The resolution as a C++ binary functor lambda for device folds."""
+        value = self.standalone_wcr_value(sdfg, memlet, redtype, "__cpf_acc", "__cpf_val", target)
+        return f"[] (const {dtype.ctype} &__cpf_acc, const {dtype.ctype} &__cpf_val) {{ return {value}; }}"
+
+    def standalone_wcr(self, sdfg: SDFG, memlet, redtype, ptr: str, inname: str, dtype, atomic: bool) -> str:
+        """CPF conflict-resolution statement: non-atomic update, or per-element atomic with a hint."""
+        target = f"{memlet.data}[{memlet.subset}]"
+        if atomic:
+            return self.standalone_atomic_wcr(sdfg, memlet, redtype, ptr, inname, dtype, target)
+        if isinstance(dtype, dtypes.vector):
+            raise NotImplementedError(
+                f"CPF cannot render the vector WCR on {target}: the vector type is a DaCe "
+                "runtime template. Scalarize the map before rendering."
+            )
+        lvalue = self.memlet_lvalue(sdfg, memlet, ptr)
+        return f"{lvalue} = {self.standalone_wcr_value(sdfg, memlet, redtype, lvalue, inname, target, dtype)}"
+
+    def process_out_memlets(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        state_id: int,
+        node: nodes.Node,
+        dfg: StateSubgraphView,
+        dispatcher: TargetDispatcher,
+        result: CodeIOStream,
+        locals_defined: bool,
+        function_stream: CodeIOStream,
+        skip_wcr: bool = False,
+        codegen: TargetCodeGenerator | None = None,
+    ):
+        codegen = codegen if codegen is not None else self
+        state: SDFGState = cfg.nodes()[state_id]
+        scope_dict = state.scope_dict()
+        whole_warps = self.updates_whole_warps(state, node)
+        warp_updates: list[tuple[str, str, str, str]] = []
+
+        for edge in dfg.out_edges(node):
+            _, uconn, v, _, memlet = edge
+            if skip_wcr and memlet.wcr is not None:
+                continue
+            dst_edge = dfg.memlet_path(edge)[-1]
+            dst_node = dst_edge.dst
+
+            # Target is neither a data nor a tasklet node
+            if isinstance(node, nodes.AccessNode) and (
+                not isinstance(dst_node, nodes.AccessNode) and not isinstance(dst_node, nodes.CodeNode)
+            ):
+                continue
+            # A GPU stream handle moves no data
+            if is_gpu_stream_access(dst_node, state):
+                continue
+
+            # Skip array->code (will be handled as a tasklet input)
+            if isinstance(node, nodes.AccessNode) and isinstance(v, nodes.CodeNode):
+                continue
+
+            # If the memlet is not pointing to a data node (e.g. tasklet), then
+            # the tasklet will take care of the copy
+            if not isinstance(dst_node, nodes.AccessNode):
+                continue
+            # If the memlet is pointing into an array in an inner scope, then
+            # the inner scope (i.e., the output array) must handle it
+            if scope_dict[node] != scope_dict[dst_node] and scope_contains_scope(scope_dict, node, dst_node):
+                continue
+
+            # Array to tasklet (path longer than 1, handled at tasklet entry)
+            if node == dst_node:
+                continue
+
+            # Tasklet -> array with a memlet. Writing to array is emitted only if the memlet is not empty
+            if isinstance(node, nodes.CodeNode) and not edge.data.is_empty():
+                if uconn and not self.connector_needs_copy(node, uconn):
+                    continue
+                if not uconn:
+                    raise SyntaxError(
+                        f"Cannot copy memlet without a local connector: {str(edge.src)} to {str(edge.dst)}"
+                    )
+
+                conntype = node.out_connectors[uconn]
+                is_scalar = not isinstance(conntype, dtypes.pointer)
+                if isinstance(conntype, dtypes.pointer) and sdfg.arrays[memlet.data].dtype == conntype:
+                    is_scalar = True  # Pointer to pointer assignment
+                is_stream = isinstance(sdfg.arrays[memlet.data], dt.Stream)
+                is_refset = isinstance(sdfg.arrays[memlet.data], dt.Reference) and dst_edge.dst_conn == "set"
+
+                if (is_scalar and not memlet.dynamic and not is_stream) or is_refset:
+                    out_local_name = "    __" + uconn
+                    in_local_name = uconn
+                    if not locals_defined:
+                        out_local_name = codegen.memlet_ctor(sdfg, memlet, node.out_connectors[uconn], True)
+                        in_memlets = [d for _, _, _, _, d in dfg.in_edges(node)]
+                        assert len(in_memlets) == 1
+                        in_local_name = codegen.memlet_ctor(sdfg, in_memlets[0], node.out_connectors[uconn], False)
+
+                    if memlet.wcr is not None:
+                        nc = not cpp.is_write_conflicted(dfg, edge, sdfg_schedule=self._toplevel_schedule)
+                        combinable = (
+                            self._warp_combinable_update(sdfg, memlet, nc, node.out_connectors[uconn])
+                            if locals_defined and whole_warps
+                            else None
+                        )
+                        if combinable is not None:
+                            warp_updates.append((*combinable, in_local_name))
+                            continue
+                        write_expr = (
+                            codegen.write_and_resolve_expr(
+                                sdfg, memlet, nc, out_local_name, in_local_name, dtype=node.out_connectors[uconn]
+                            )
+                            + ";"
+                        )
+                    else:
+                        if isinstance(node, nodes.NestedSDFG):
+                            # This case happens with nested SDFG outputs,
+                            # which we skip since the memlets are references
+                            continue
+                        desc = sdfg.arrays[memlet.data]
+                        ptrname = codegen.ptr(memlet.data, desc, sdfg)
+                        is_global = desc.lifetime in (
+                            dtypes.AllocationLifetime.Global,
+                            dtypes.AllocationLifetime.Persistent,
+                            dtypes.AllocationLifetime.External,
+                        )
+                        try:
+                            defined_type, _ = self._dispatcher.declared_arrays.get(ptrname, is_global=is_global)
+                        except KeyError:
+                            defined_type, _ = self._dispatcher.defined_vars.get(ptrname, is_global=is_global)
+
+                        if defined_type == DefinedType.Scalar:
+                            mname = codegen.ptr(memlet.data, desc, sdfg)
+                            write_expr = f"{mname} = {in_local_name};"
+                        elif defined_type == DefinedType.Pointer and is_refset:
+                            mname = codegen.ptr(memlet.data, desc, sdfg)
+                            write_expr = f"{mname} = {in_local_name};"
+                        else:
+                            desc_dtype = desc.dtype
+                            expr = cpp.cpp_array_expr(sdfg, memlet, codegen=codegen)
+                            write_expr = codegen.make_ptr_assignment(in_local_name, conntype, expr, desc_dtype)
+
+                    # Write out
+                    result.write(write_expr, cfg, state_id, node)
+
+            # Dispatch array-to-array outgoing copies here
+            elif isinstance(node, nodes.AccessNode):
+                if dst_node != node and not isinstance(dst_node, nodes.Tasklet):
+                    dispatcher.dispatch_copy(
+                        node,
+                        dst_node,
+                        edge,
+                        sdfg,
+                        cfg,
+                        dfg,
+                        state_id,
+                        function_stream,
+                        result,
+                    )
+
+        if warp_updates:
+            result.write(self._write_warp_updates(warp_updates), cfg, state_id, node)
+
+    def defined_type(self, sdfg: SDFG, ptr: str, desc: dt.Data, is_global: bool) -> tuple[DefinedType, str]:
+        """The defined type and C type of the container ``ptr`` names. An array sized by a symbol that is not free
+        is declared at SDFG scope but allocated where its size is known -- in a state that dominates its
+        accesses, whose scope ends before the accesses' states are generated -- so its declaration holds the
+        type. A View is looked up the same way: its view edge is not at hand here."""
+        dependent_shape = (
+            isinstance(desc, dt.Array)
+            and not isinstance(desc, dt.View)
+            and any(str(s) not in self._frame.symbols_and_constants(sdfg) for s in self._frame.free_symbols(desc))
+        )
+        if not ((dependent_shape or isinstance(desc, dt.View)) and self._dispatcher.declared_arrays.has(ptr)):
+            return self._dispatcher.defined_vars.get(ptr, is_global=is_global)
+        var_type, ctypedef = self._dispatcher.declared_arrays.get(ptr)
+        # declared_arrays holds the host declaration, which carries no ``const``. A kernel argument that the launch
+        # declares ``const`` is registered with that qualifier in defined_vars; spelling it the host way would alias a
+        # ``const int*`` parameter as ``int*``, which does not compile (xsbench's index_grid on the canon GPU column).
+        if not ctypedef.startswith("const "):
+            try:
+                defined_ctype = self._dispatcher.defined_vars.get(ptr, is_global=True)[1]
+            except KeyError:
+                defined_ctype = ctypedef
+            if defined_ctype.startswith("const "):
+                ctypedef = defined_ctype
+        return var_type, ctypedef
+
+    def memlet_definition(
+        self,
+        sdfg: SDFG,
+        memlet: mmlt.Memlet,
+        output: bool,
+        local_name: str,
+        conntype: dt.Data | dtypes.typeclass = None,
+        allow_shadowing: bool = False,
+        codegen: Optional["CPUCodeGen"] = None,
+    ):
+        # TODO: Robust rule set
+        if conntype is None:
+            raise ValueError(f'Cannot define memlet for "{local_name}" without connector type')
+        codegen = codegen or self
+        # Convert from Data to typeclass
+        if isinstance(conntype, dt.Data):
+            if isinstance(conntype, dt.Array):
+                conntype = dtypes.pointer(conntype.dtype)
+            else:
+                conntype = conntype.dtype
+
+        desc = sdfg.arrays[memlet.data]
+
+        is_scalar = not isinstance(conntype, dtypes.pointer) or desc.dtype == conntype
+        is_pointer = isinstance(conntype, dtypes.pointer)
+
+        # Allocate variable type
+        memlet_type = conntype.dtype.ctype
+
+        ptr = codegen.ptr(memlet.data, desc, sdfg)
+        var_type, ctypedef = self.defined_type(sdfg, ptr, desc, is_global=True)
+
+        result = ""
+        expr = (
+            cpp.cpp_array_expr(sdfg, memlet, with_brackets=False, codegen=self)
+            if var_type in (DefinedType.Pointer, DefinedType.StreamArray)
+            else ptr
+        )
+
+        if expr != ptr:
+            expr = f"{ptr}[{expr}]"
+        # If there is a type mismatch, cast pointer
+        expr = codegen.make_ptr_vector_cast(expr, desc.dtype, conntype, is_scalar, var_type)
+
+        defined = None
+
+        if var_type in (DefinedType.Scalar, DefinedType.Pointer):
+            if output:
+                if not memlet.dynamic or (memlet.dynamic and memlet.wcr is not None):
+                    # Dynamic WCR memlets start uninitialized
+                    result += f"{memlet_type} {local_name};"
+                    defined = DefinedType.Scalar
+
+            else:
+                if not memlet.dynamic:
+                    if is_scalar:
+                        # We can pre-read the value
+                        result += f"{memlet_type} {local_name} = {expr};"
+                    # constexpr arrays
+                    elif memlet.data in self._frame.symbols_and_constants(sdfg):
+                        result += f"const {memlet_type} {local_name} = {expr};"
+                    elif (
+                        var_type == DefinedType.Scalar
+                        and isinstance(conntype, dtypes.pointer)
+                        and not isinstance(desc.dtype, dtypes.opaque)
+                    ):
+                        # Scalar source feeding a pointer-typed connector (e.g. CopyLibraryNode
+                        # -> cudaMemcpyAsync from a host scalar argument). The connector's
+                        # pointer type wins over the source's scalar ctypedef, and the address
+                        # of the variable is what the callee wants; `define_out_memlet` already
+                        # does this on the write side. Skip opaque dtypes (MPI_Comm /
+                        # MPI_Request / GPU handles) -- the value is already a pointer-like
+                        # handle, so address-of adds an indirection the callee rejects
+                        # (``MPI_Bcast`` expects ``MPI_Comm``, not ``MPI_Comm *``).
+                        result += f"{ctypedef}* {local_name} = &{expr};"
+                    else:
+                        # constexpr arrays
+                        if memlet.data in self._frame.symbols_and_constants(sdfg):
+                            result += f"const {memlet_type} {local_name} = {expr};"
+                        elif (
+                            var_type == DefinedType.Scalar
+                            and isinstance(conntype, dtypes.pointer)
+                            and not isinstance(desc.dtype, dtypes.opaque)
+                        ):
+                            # Scalar source feeding a pointer-typed connector (e.g. CopyLibraryNode
+                            # -> cudaMemcpyAsync from a host scalar argument). The connector's
+                            # pointer type wins over the source's scalar ctypedef, and the address
+                            # of the variable is what the callee wants; `define_out_memlet` already
+                            # does this on the write side. Skip opaque dtypes (MPI_Comm /
+                            # MPI_Request / GPU handles) -- the value is already a pointer-like
+                            # handle, so address-of adds an indirection the callee rejects
+                            # (``MPI_Bcast`` expects ``MPI_Comm``, not ``MPI_Comm *``).
+                            result += f"{ctypedef}* {local_name} = &{expr};"
+                        else:
+                            # Pointer reference. ``ctypedef`` may already include
+                            # ``__restrict__`` (from a parent scope's Scalar->Pointer
+                            # registration in :func:`emit_memlet_reference` ~line 337),
+                            # so don't append a second one — gcc rejects duplicate
+                            # cv-qualifiers.
+                            pruned_expr = replace_float_literals(expr)
+                            restrict = restrict_qualifier(desc, ctypedef)
+                            # A standalone unit gives its read-only parameters ``const`` pointees, so
+                            # an alias of one has to carry it too: gcc rejects the assignment as
+                            # ``discarded-qualifiers`` and g++ as an invalid conversion. Only
+                            # library nodes that lower to a POINTER connector reach this (ArgReduce's
+                            # OpenMP form is the first CPF renders), which is why it went unnoticed
+                            # while every other rendering reached its arrays through memlets.
+                            # A read-only parameter of an outlined nested body is already registered ``const``.
+                            readonly = not output and self.standalone_readonly(sdfg, memlet.data)
+                            qualifier = "const " if readonly and not ctypedef.startswith("const ") else ""
+                            result += f"{qualifier}{ctypedef} {restrict}{local_name} = {pruned_expr};"
+                else:
+                    # Variable number of reads: get a const reference that can
+                    # be read if necessary.
+                    memlet_type = "const %s" % memlet_type
+                    if is_pointer:
+                        restrict = restrict_qualifier(desc, memlet_type)
+                        result += f"{memlet_type} {restrict}{local_name} = {expr};"
+                    elif cpf_lowering.standalone_c():
+                        # C has no references. shortcut: the element is read even on a path that skips it; bind a
+                        # pointer instead if a guarded read of an out-of-bounds element turns up.
+                        result += f"{memlet_type} {local_name} = {expr};"
+                    else:
+                        result += f"{memlet_type} &{local_name} = {expr};"
+                defined = DefinedType.Scalar if is_scalar else DefinedType.Pointer
+        elif var_type in [DefinedType.Stream, DefinedType.StreamArray]:
+            if not memlet.dynamic and memlet.num_accesses == 1:
+                if not output:
+                    if isinstance(desc, dt.Stream) and desc.is_stream_array():
+                        index = cpp.cpp_offset_expr(desc, memlet.subset)
+                        expr = f"{memlet.data}[{index}]"
+                    result += f"{memlet_type} {local_name} = ({expr}).pop();"
+                    defined = DefinedType.Scalar
+            else:
+                # Just forward actions to the underlying object
+                memlet_type = ctypedef
+                result += f"{memlet_type} &{local_name} = {expr};"
+                defined = DefinedType.Stream
+        else:
+            raise TypeError(f"Unknown variable type: {var_type}")
+
+        if desc.dtype == dtypes.gpuStream_t:
+            # Rebound per kernel launch
+            defined, allow_shadowing = DefinedType.GPUStream, True
+
+        if defined is not None:
+            self._dispatcher.defined_vars.add(local_name, defined, memlet_type, allow_shadowing=allow_shadowing)
+
+        return result
+
+    def emit_tasklet(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg: StateSubgraphView,
+        state_id: int,
+        node: nodes.Tasklet,
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+        codegen=None,
+    ):
+        """Emits a tasklet with the copy-in/out locals of only the connectors that need one."""
+
+        # Allow other code generators to call this with a callback
+        codegen = codegen or self
+
+        outer_stream_begin = CodeIOStream()
+        outer_stream_end = CodeIOStream()
+        inner_stream = CodeIOStream()
+
+        # Add code to init and exit functions
+        self._frame._initcode.write(codeblock_to_cpp(node.code_init), sdfg)
+        self._frame._exitcode.write(codeblock_to_cpp(node.code_exit), sdfg)
+
+        state_dfg: SDFGState = cfg.nodes()[state_id]
+
+        # Free tasklets need to be presynchronized (e.g., CPU tasklet after
+        # GPU->CPU copy)
+        if state_dfg.entry_node(node) is None:
+            cpp.presynchronize_streams(sdfg, cfg, state_dfg, state_id, node, callsite_stream)
+
+        # Prepare preamble and code for after memlets
+        after_memlets_stream = CodeIOStream()
+        codegen.generate_tasklet_preamble(
+            sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream, after_memlets_stream
+        )
+
+        self._dispatcher.defined_vars.enter_scope(node)
+
+        arrays = set()
+        for edge in state_dfg.in_edges(node):
+            u = edge.src
+            memlet = edge.data
+            src_node = state_dfg.memlet_path(edge)[0].src
+
+            if edge.dst_conn:  # Not (None or "")
+                if not self.connector_needs_copy(node, edge.dst_conn):
+                    continue
+                if edge.dst_conn in arrays:  # Disallow duplicates
+                    raise SyntaxError("Duplicates found in memlets")
+                ctype = node.in_connectors[edge.dst_conn].ctype
+                self._dispatcher.dispatch_copy(
+                    src_node,
+                    node,
+                    edge,
+                    sdfg,
+                    cfg,
+                    dfg,
+                    state_id,
+                    function_stream,
+                    inner_stream,
+                )
+
+                # Also define variables in the C++ unparser scope
+                self._locals.define(edge.dst_conn, -1, self._ldepth + 1, ctype)
+                arrays.add(edge.dst_conn)
+
+        # Use outgoing edges to preallocate output local vars
+        tasklet_out_connectors = set()
+        for edge in state_dfg.out_edges(node):
+            dst_node = state_dfg.memlet_path(edge)[-1].dst
+
+            if edge.src_conn:
+                if not self.connector_needs_copy(node, edge.src_conn):
+                    continue
+                if edge.src_conn in tasklet_out_connectors:  # Disallow duplicates
+                    continue
+
+                self._dispatcher.dispatch_output_definition(
+                    node, dst_node, edge, sdfg, cfg, dfg, state_id, function_stream, inner_stream
+                )
+
+                # Also define variables in the C++ unparser scope
+                self._locals.define(edge.src_conn, -1, self._ldepth + 1, node.out_connectors[edge.src_conn].ctype)
+                tasklet_out_connectors.add(edge.src_conn)
+
+        # Emit post-memlet tasklet preamble code
+        callsite_stream.write(after_memlets_stream.getvalue())
+
+        # Instrumentation: Pre-tasklet
+        instr = self._dispatcher.instrumentation[node.instrument]
+        if instr is not None:
+            instr.on_node_begin(sdfg, cfg, state_dfg, node, outer_stream_begin, inner_stream, function_stream)
+
+        codegen.unparse_tasklet(
+            sdfg,
+            cfg,
+            state_id,
+            dfg,
+            node,
+            function_stream,
+            inner_stream,
+            self._locals,
+            self._ldepth,
+            self._toplevel_schedule,
+        )
+
+        # Generate pre-memlet tasklet postamble
+        after_memlets_stream = CodeIOStream()
+        codegen.generate_tasklet_postamble(
+            sdfg, cfg, dfg, state_id, node, function_stream, inner_stream, after_memlets_stream
+        )
+
+        # Process outgoing memlets
+        codegen.process_out_memlets(
+            sdfg,
+            cfg,
+            state_id,
+            node,
+            dfg,
+            self._dispatcher,
+            inner_stream,
+            True,
+            function_stream,
+        )
+
+        # Instrumentation: Post-tasklet
+        if instr is not None:
+            instr.on_node_end(sdfg, cfg, state_dfg, node, outer_stream_end, inner_stream, function_stream)
+
+        callsite_stream.write(outer_stream_begin.getvalue(), cfg, state_id, node)
+        has_locals = bool(arrays) or bool(tasklet_out_connectors) or bool(after_memlets_stream.getvalue().strip())
+        codegen.emit_tasklet_body_block(
+            callsite_stream, cfg, state_id, node, inner_stream.getvalue(), after_memlets_stream.getvalue(), has_locals
+        )
+        callsite_stream.write(outer_stream_end.getvalue(), cfg, state_id, node)
+
+        self._locals.clear_scope(self._ldepth + 1)
+        self._dispatcher.defined_vars.exit_scope(node)
+
+    def define_out_memlet(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        state_dfg: StateSubgraphView,
+        state_id: int,
+        src_node: nodes.Node,
+        dst_node: nodes.Node,
+        edge: MultiConnectorEdge[mmlt.Memlet],
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+    ) -> None:
+        cdtype = src_node.out_connectors[edge.src_conn]
+        if isinstance(sdfg.arrays[edge.data.data], dt.Stream):
+            # A dynamic memlet hands the connector the stream object. Python tasklets do not need it,
+            # since their writes become pushes on the stream itself.
+            if (
+                edge.data.dynamic
+                and isinstance(src_node, nodes.Tasklet)
+                and src_node.language != dtypes.Language.Python
+            ):
+                callsite_stream.write(
+                    f"auto &{edge.src_conn} = {self.memlet_stream_ctor(sdfg, edge.data)};", cfg, state_id, src_node
+                )
+        elif is_gpu_stream_access(dst_node, state_dfg):
+            pass
+        elif isinstance(cdtype, dtypes.pointer):  # If pointer, also point to output
+            desc = sdfg.arrays[edge.data.data]
+
+            # If reference set, do not emit initial assignment
+            is_refset = isinstance(desc, dt.Reference) and state_dfg.memlet_path(edge)[-1].dst_conn == "set"
+
+            if not is_refset and not isinstance(desc.dtype, dtypes.pointer):
+                ptrname = self.ptr(edge.data.data, desc, sdfg)
+                is_global = desc.lifetime in (
+                    dtypes.AllocationLifetime.Global,
+                    dtypes.AllocationLifetime.Persistent,
+                    dtypes.AllocationLifetime.External,
+                )
+                # A shared transient is declared at SDFG scope (in ``declared_arrays``) but its
+                # ``define_var`` runs in the allocating state's scope, which is popped before a
+                # pointer-write in a later state / nested control-flow region. Resolve via
+                # ``declared_arrays`` first -- mirroring the normal write path in
+                # ``process_out_memlets`` -- and only fall back to ``defined_vars`` so the
+                # SDFG-scope pointer still resolves.
+                try:
+                    defined_type, _ = self._dispatcher.declared_arrays.get(ptrname, is_global=is_global)
+                except KeyError:
+                    defined_type, _ = self._dispatcher.defined_vars.get(ptrname, is_global=is_global)
+                base_ptr = cpp.cpp_ptr_expr(sdfg, edge.data, defined_type, codegen=self)
+                base_ptr = replace_float_literals(base_ptr)
+                # ``may_alias`` data is deliberately reachable through a second pointer, so promising
+                # no-alias on this out-connector alias is a miscompile -- same guard as
+                # ``generate_nsdfg_header`` and ``ExperimentalCPUCodeGen.array_pointer_declarator``.
+                restrict = "" if (isinstance(desc, dt.Array) and desc.may_alias) else "__restrict__ "
+                callsite_stream.write(
+                    f"{cdtype.ctype} {restrict}{edge.src_conn} = {base_ptr};", cfg, state_id, src_node
+                )
+            else:
+                callsite_stream.write(f"{cdtype.as_arg(edge.src_conn)};", cfg, state_id, src_node)
+        else:
+            callsite_stream.write(f"{cdtype.ctype} {edge.src_conn};", cfg, state_id, src_node)
+
+    @staticmethod
+    def nsdfg_symbol_argument(symbol: dtypes.typeclass, name: str) -> str:
+        """One nested-SDFG symbol parameter, widened to ``int64_t`` for CPF.
+
+        A loop iterator carries the int32 default symbol type, so a nested body that takes one names
+        it ``int`` while every index and ``_size`` helper CPF emits beside it is ``int64_t`` -- the
+        call then narrows an EXTENT (a dot product's trip count, in cholesky) and truncates past
+        2^31. Only the standalone dialect is widened: main's signatures are not this generator's to
+        change.
+        """
+        return standalone_integer_dtype(symbol).as_arg(name)
+
+    def map_loop_ctypes(self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry) -> list[str]:
+        """The declared type of each induction variable of ``node``: its resolved type, ``auto`` where none resolves.
+        CPF writes no ``auto``: there each parameter's resolved type is spelled, widened as a symbol is.
+
+        :raises NotImplementedError: if CPF finds a parameter whose range resolves to no integer type.
+        """
+        standalone = cpf_lowering.standalone()
+        resolved = node.new_symbols(sdfg, state, self._frame.symbols_defined_at(state, node))
+        if not standalone:
+            return [resolved[p].ctype if resolved.get(p) is not None else "auto" for p in node.map.params]
+        ctypes = []
+        for param in node.map.params:
+            dtype = resolved.get(param)
+            if dtype not in dtypes.INTEGER_TYPES:
+                raise NotImplementedError(
+                    f"CPF cannot declare the induction variable {param!r} of map "
+                    f"{node.map.label!r}: its range resolves to {dtype}, not an integer type"
+                )
+            ctypes.append(standalone_integer_dtype(dtype).ctype)
+            self.loop_variable_bytes[param] = standalone_integer_dtype(dtype).bytes
+        return ctypes
+
+    def nsdfg_symbols(self, nsdfg: SDFG) -> frozenset[str]:
+        """The symbols of ``nsdfg`` its function takes (header and call): those its code uses."""
+        return self._frame.free_symbols(nsdfg, keep_defined_in_mapping=True)
+
+    def generate_nsdfg_header(
+        self,
+        sdfg,
+        cfg,
+        state,
+        state_id,
+        node,
+        memlet_references,
+        sdfg_label,
+        state_struct=True,
+        may_alias: Collection[str] = (),
+    ):
+        arguments = []
+
+        # A host CPF emits no state struct (see framecode.generate_fileheader), so a nested function
+        # cannot take a pointer to it. Anything that would have been READ through it -- persistent
+        # buffers, instrumentation, environment handles -- is refused or demoted before rendering,
+        # so dropping the parameter drops nothing the body still needs. A device CPF keeps the struct
+        # for its stream context, and the kernel launchers a nested function calls take it.
+        if state_struct and cpf_lowering.standalone() and not cpf_lowering.device():
+            state_struct = False
+
+        if state_struct:
+            toplevel_sdfg: SDFG = sdfg.cfg_list[0]
+            arguments.append(f"{cpp.mangle_dace_state_struct_name(toplevel_sdfg)} *__state")
+
+        # Add "__restrict__" keywords to arguments that do not alias with others in the context of this SDFG
+        restrict_args = []
+        for atype, aname, _ in memlet_references:
+
+            def make_restrict(expr: str) -> str:
+                # Check whether "restrict" has already been added before and can be added
+                if expr.strip().endswith("*"):
+                    return "__restrict__"
+                else:
+                    return ""
+
+            if aname in node.sdfg.arrays and not node.sdfg.arrays[aname].may_alias and aname not in may_alias:
+                restrict_args.append(make_restrict(atype))
+            else:
+                restrict_args.append("")
+
+        arguments += [
+            f"{atype} {restrict} {aname}" for (atype, aname, _), restrict in zip(memlet_references, restrict_args)
+        ]
+        fsyms = self.nsdfg_symbols(node.sdfg)
+        arguments += [
+            f"{self.nsdfg_symbol_argument(node.sdfg.symbols[aname], aname)}"
+            for aname in sorted(node.symbol_mapping.keys())
+            if aname in fsyms and aname not in sdfg.constants
+        ]
+        arguments = ", ".join(arguments)
+        return f"void {sdfg_label}({arguments}) {{"
+
+    def generate_nsdfg_call(self, sdfg, cfg, state, node, memlet_references, sdfg_label, state_struct=True):
+        prepend = []
+        if state_struct and cpf_lowering.standalone() and not cpf_lowering.device():
+            state_struct = False  # matches generate_nsdfg_header, which drops the parameter
+        if state_struct:
+            prepend = ["__state"]
+        fsyms = self.nsdfg_symbols(node.sdfg)
+        args = ", ".join(
+            prepend
+            + [argval for _, _, argval in memlet_references]
+            + [
+                cpp.sym2cpp(symval)
+                for symname, symval in sorted(node.symbol_mapping.items())
+                if symname in fsyms and symname not in sdfg.constants
+            ]
+        )
+        return f"{sdfg_label}({args});"
+
+    def standalone_readonly(self, sdfg: SDFG, name: str) -> bool:
+        """Whether ``name`` is never written in ``sdfg`` AND this is a standalone rendering.
+
+        Gated on the rendering because ``const`` on an alias is only REQUIRED where the parameter it
+        aliases is itself ``const``, which is the standalone unit's signature and no other backend's.
+        Answering from :meth:`_mutated_descriptors` keeps one definition of "may be written" for the
+        const decision here and the one device-function arguments already make.
+
+        Cached per SDFG: the walk is over every state and memlet, and this is asked once per pointer
+        connector, so recomputing it would make emission quadratic in the graph.
+        """
+        if not cpf_lowering.standalone():
+            return False
+        mutated = self._standalone_mutated.get(id(sdfg))
+        if mutated is None:
+            mutated = self._mutated_descriptors(sdfg)
+            self._standalone_mutated[id(sdfg)] = mutated
+        return name not in mutated
+
+    def generate_nsdfg_arguments(self, sdfg, cfg, dfg, state, node):
+        # Connectors that are both input and output share the same name
+        inout = set(node.in_connectors.keys() & node.out_connectors.keys())
+
+        # An input array argument is ``const``-qualifiable only if the callee never mutates its
+        # data. ``read_and_write_sets`` records a write against the *written access node's* name,
+        # so a write through a ``View`` registers against the view -- not the underlying array.
+        # ``_mutated_descriptors`` therefore propagates non-const *up* a view chain (a written
+        # view exposes its parent through a non-const pointer), mirroring the C++ rule that a
+        # non-const view of const data is illegal while a const view of non-const data is fine.
+        written_inside = self._mutated_descriptors(node.sdfg)
+
+        memlet_references = []
+        for _, _, _, vconn, in_memlet in sorted(state.in_edges(node), key=lambda e: e.dst_conn or ""):
+            if vconn in inout or in_memlet.data is None:
+                continue
+            memlet_references.append(
+                cpp.emit_memlet_reference(
+                    self._dispatcher,
+                    sdfg,
+                    in_memlet,
+                    vconn,
+                    codegen=self,
+                    is_write=vconn in node.out_connectors,
+                    const_read_only_array=vconn not in written_inside,
+                    conntype=node.in_connectors[vconn],
+                )
+            )
+
+        for _, uconn, _, _, out_memlet in sorted(state.out_edges(node), key=lambda e: e.src_conn or ""):
+            if out_memlet.data is not None:
+                reference = cpp.emit_memlet_reference(
+                    self._dispatcher, sdfg, out_memlet, uconn, codegen=self, conntype=node.out_connectors[uconn]
+                )
+                memlet_references.append(reference)
+
+        # Transients of the nested SDFG that the frame allocated in an ancestor scope must be passed in
+        for aname, adesc in node.sdfg.arrays.items():
+            if not adesc.transient or adesc.lifetime in (
+                dtypes.AllocationLifetime.Persistent,
+                dtypes.AllocationLifetime.External,
+            ):
+                continue
+            allocated_in = self._frame.where_allocated.get((node.sdfg, aname))
+            if allocated_in is None or allocated_in is node.sdfg:
+                continue
+            ptrname = cpp.ptr(aname, adesc, node.sdfg, self._frame)
+            if self._dispatcher.defined_vars.has(ptrname):
+                continue
+            # Already passed in by the calling code generator (e.g., in a GPU kernel)
+            if any(ptrname == extra for _, extra, _ in self.calling_codegen.extra_nsdfg_args):
+                continue
+            try:
+                defined_type, ctype = self._dispatcher.defined_vars.get(ptrname, ancestor=1)
+            except KeyError:
+                continue
+            self._dispatcher.defined_vars.add(ptrname, defined_type, ctype, allow_shadowing=True)
+            memlet_references.append((ctype, ptrname, ptrname))
+
+        return memlet_references
+
+    def _generate_NestedSDFG(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg: StateSubgraphView,
+        state_id: int,
+        node: nodes.NestedSDFG,
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+    ):
+        inline = Config.get_bool("compiler", "inline_sdfgs")
+        state_dfg = cfg.nodes()[state_id]
+        self._dispatcher.defined_vars.enter_scope(sdfg, can_access_parent=inline)
+        self._dispatcher.declared_arrays.enter_scope(sdfg, can_access_parent=inline)
+
+        fsyms = self._frame.free_symbols(node.sdfg)
+        arglist = node.sdfg.arglist(scalars_only=False, free_symbols=fsyms)
+        self._define_sdfg_arguments(node.sdfg, arglist)
+
+        # Quick sanity check.
+        # TODO(later): Is this necessary or "can_access_parent" should always be False?
+        if inline:
+            for nestedarr, ndesc in node.sdfg.arrays.items():
+                if self._dispatcher.defined_vars.has(nestedarr) and ndesc.transient:
+                    raise NameError(
+                        f'Data name "{nestedarr}" in SDFG "{node.sdfg.name}" '
+                        "already defined in higher scopes and will be shadowed. "
+                        "Please rename or disable inline_sdfgs in the DaCe "
+                        "configuration to compile."
+                    )
+
+        # Emit nested SDFG as a separate function
+        nested_stream = CodeIOStream()
+        nested_global_stream = CodeIOStream()
+
+        unique_functions_conf = Config.get("compiler", "unique_functions")
+
+        # Backwards compatibility
+        if unique_functions_conf is True:
+            unique_functions_conf = "hash"
+        elif unique_functions_conf is False:
+            unique_functions_conf = "none"
+
+        if unique_functions_conf == "hash":
+            unique_functions = True
+            unique_functions_hash = True
+        elif unique_functions_conf == "unique_name":
+            unique_functions = True
+            unique_functions_hash = False
+        elif unique_functions_conf == "none":
+            unique_functions = False
+        else:
+            raise ValueError(f"Unknown unique_functions configuration: {unique_functions_conf}")
+
+        if unique_functions and not unique_functions_hash and node.unique_name != "":
+            # If the SDFG has a unique name, use it
+            sdfg_label = node.unique_name
+        else:
+            sdfg_label = "%s_%d_%d_%d" % (node.sdfg.name, cfg.cfg_id, state_id, dfg.node_id(node))
+
+        code_already_generated = False
+        if unique_functions and not inline:
+            if unique_functions_hash:
+                # Use hashing to check whether this Nested SDFG has been already generated. If that is the case,
+                # use the saved name to call it, otherwise save the hash and the associated name. A nest no
+                # other nest can equal is neither found nor ever looked up, so it is not hashed.
+                if self.nested_sdfg_may_repeat(sdfg, node.sdfg):
+                    hash = node.sdfg.hash_sdfg()
+                    if hash in self._generated_nested_sdfg:
+                        code_already_generated = True
+                        sdfg_label = self._generated_nested_sdfg[hash]
+                    else:
+                        self._generated_nested_sdfg[hash] = sdfg_label
+            else:
+                hash = node.sdfg.hash_sdfg()
+                # Use the SDFG label to check if this has been already code generated.
+                # Check the hash of the formerly generated SDFG to check that we are not
+                # generating different SDFGs with the same name
+                if sdfg_label in self._generated_nested_sdfg:
+                    code_already_generated = True
+                    if hash != self._generated_nested_sdfg[sdfg_label]:
+                        raise ValueError(f"Different Nested SDFGs have the same unique name: {sdfg_label}")
+                else:
+                    self._generated_nested_sdfg[sdfg_label] = hash
+
+        #########################################
+        # Take care of nested SDFG I/O (arguments)
+        # Arguments are input connectors, output connectors, and symbols
+        codegen = self.calling_codegen
+        memlet_references = codegen.generate_nsdfg_arguments(sdfg, cfg, dfg, state_dfg, node)
+
+        if not inline and (not unique_functions or not code_already_generated):
+            # A standalone unit defines and calls the nest in the SAME file, so it takes internal
+            # linkage. Plain ``inline`` is not merely redundant there, it is ill-formed C: an inline
+            # function with EXTERNAL linkage may not reference an identifier with internal linkage
+            # (C11 6.7.4p3), and these bodies may call ``static`` helpers.
+            if cpf_lowering.standalone():
+                # A GPU codegen prefixes its own DACE_DFI (``__device__ __forceinline__``), which already implies
+                # ``inline``; spelling it twice is "duplicate specifier in declaration" under nvcc.
+                qualifier = "static inline " if codegen is self else "static "
+            else:
+                qualifier = "inline " if codegen is self else ""
+            nested_stream.write(
+                qualifier
+                + codegen.generate_nsdfg_header(sdfg, cfg, state_dfg, state_id, node, memlet_references, sdfg_label),
+                cfg,
+                state_id,
+                node,
+            )
+
+        #############################
+        # Generate function contents
+
+        if inline:
+            callsite_stream.write("{", cfg, state_id, node)
+            for ref in memlet_references:
+                callsite_stream.write("{} {} = {};".format(*ref), cfg, state_id, node)
+            # Emit symbol mappings
+            # We first emit variables of the form __dacesym_X = Y to avoid
+            # overriding symbolic expressions when the symbol names match
+            for symname, symval in sorted(node.symbol_mapping.items()):
+                if symname in sdfg.constants:
+                    continue
+                callsite_stream.write(
+                    f"{node.sdfg.symbols[symname]} __dacesym_{symname} = {cpp.sym2cpp(symval)};\n",
+                    cfg,
+                    state_id,
+                    node,
+                )
+            for symname in sorted(node.symbol_mapping.keys()):
+                if symname in sdfg.constants:
+                    continue
+                callsite_stream.write(
+                    f"{node.sdfg.symbols[symname]} {symname} = __dacesym_{symname};\n",
+                    cfg,
+                    state_id,
+                    node,
+                )
+            ## End of symbol mappings
+            #############################
+            nested_stream = callsite_stream
+            nested_global_stream = function_stream
+
+        if not unique_functions or not code_already_generated:
+            if not inline:
+                # A standalone unit's helper sees the file-scope constants, so it does not declare them again
+                standalone = cpf_lowering.standalone() and codegen is self
+                shared = file_scope_constants(node.sdfg) if standalone else ()
+                # A constant the nest receives through a connector is already the parameter of that name
+                passed = {name for _, name, _ in memlet_references}
+                self._frame.generate_constants(node.sdfg, nested_stream, skip={*shared, *passed})
+
+            old_schedule = self._toplevel_schedule
+
+            # Generate code for internal SDFG
+            global_code, local_code, used_targets, used_environments = self._frame.generate_code(
+                node.sdfg, old_schedule, sdfg_label
+            )
+            self._dispatcher._used_environments |= used_environments
+
+            self._toplevel_schedule = old_schedule
+
+            nested_stream.write(local_code)
+
+            if inline:
+                # `global_code` -- helpers/globals emitted while generating the inlined nest's OWN
+                # states (e.g. a readable ``<array>_idx``/``_size`` helper first referenced inside
+                # it, registered against the shared per-build registry but flushed into THIS call's
+                # own throwaway global stream) -- is only written out by the ``if not inline:``
+                # block below. An inlined nest never reaches that block, so without this write the
+                # helper text is silently dropped while the shared registry still marks it emitted,
+                # leaving `local_code` (just written above) referencing an undeclared name.
+                nested_global_stream.write(global_code)
+
+            # Process outgoing memlets with the internal SDFG
+            codegen.process_out_memlets(
+                sdfg,
+                cfg,
+                state_id,
+                node,
+                state_dfg,
+                self._dispatcher,
+                nested_stream,
+                True,
+                nested_global_stream,
+                skip_wcr=True,
+            )
+
+            nested_stream.write("}\n\n", cfg, state_id, node)
+
+        if not inline:
+            # Generate function call
+            callsite_stream.write(
+                codegen.generate_nsdfg_call(sdfg, cfg, state_dfg, node, memlet_references, sdfg_label),
+                cfg,
+                state_id,
+                node,
+            )
+
+            # Write generated code in the proper places (nested SDFG writes location info). With
+            # ``unique_functions`` deduplicating this label onto a body already emitted, the streams are empty.
+            if not unique_functions or not code_already_generated:
+                function_stream.write(global_code)
+            function_stream.write(nested_global_stream.getvalue())
+            function_stream.write(nested_stream.getvalue())
+
+        self._dispatcher.declared_arrays.exit_scope(sdfg)
+        self._dispatcher.defined_vars.exit_scope(sdfg)
+
+    def collect_sequential_accumulators(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry):
+        """Sequential-map WCR accumulators hoistable into local scalars, as tuples per eligible write.
+
+        Requires one loop-invariant element written only from a tasklet, unread in the map body,
+        with a plain infix operator and no competing write through the map exit.
+        """
+        out = []
+        seen = set()
+        try:
+            map_exit = state.exit_node(map_entry)
+        except (KeyError, StopIteration):
+            return out
+        # Empty memlets are ordering edges, not reads.
+        read_names = {
+            e.src.data
+            for e in state.in_edges(map_entry)
+            if isinstance(e.src, nodes.AccessNode) and e.data is not None and not e.data.is_empty()
+        }
+        map_param_set = set(map_entry.map.params)
+        # A register-held element must be the exit's sole write to its array.
+        writers = collections.Counter(
+            e.data.data for e in state.in_edges(map_exit) if e.data is not None and not e.data.is_empty()
+        )
+        for iedge in state.in_edges(map_exit):
+            if iedge.data is None or iedge.data.wcr is None or iedge.data.subset is None:
+                continue
+            if writers[iedge.data.data] != 1:
+                continue
+            in_conn = iedge.dst_conn
+            if not in_conn or not in_conn.startswith("IN_"):
+                continue
+            out_edges = [e for e in state.out_edges(map_exit) if e.src_conn == "OUT_" + in_conn[3:]]
+            # Into an access node, or into the exit of an enclosing map (a row reduction under a parallel map)
+            if len(out_edges) != 1 or not isinstance(out_edges[0].dst, (nodes.AccessNode, nodes.MapExit)):
+                continue
+            # Under a sequential map that holds the register itself (the element does not move with its parameters)
+            # two would store over each other; an element that moves with them is this map's to hold
+            if (
+                isinstance(out_edges[0].dst, nodes.MapExit)
+                and out_edges[0].dst.map.schedule in (dtypes.ScheduleType.Sequential, dtypes.ScheduleType.Default)
+                and not {str(s) for s in iedge.data.subset.free_symbols} & set(out_edges[0].dst.map.params)
+            ):
+                continue
+            desc = sdfg.arrays.get(iedge.data.data)
+            if desc is None or iedge.data.data in read_names:
+                continue
+            if iedge.data.subset.num_elements() != 1:
+                continue
+            if any(sname in map_param_set for sname in (str(x) for x in iedge.data.subset.free_symbols)):
+                continue
+            op_str = REDUCTION_TO_OMP_OP.get(operations.detect_reduction_type(iedge.data.wcr))
+            # Integer min/max is exact in any order; floating-point min/max must respect NaN.
+            if op_str not in ("+", "*", "&", "|", "^", "&&", "||") and not (
+                op_str in ("min", "max") and desc is not None and desc.dtype in dtypes.INT_TYPES
+            ):
+                continue
+            # Shared targets may be written by other threads.
+            if cpp.is_write_conflicted(state, iedge, sdfg_schedule=self._toplevel_schedule):
+                continue
+            path = state.memlet_path(iedge)
+            if not path or not isinstance(path[0].src, nodes.Tasklet):
+                continue
+            # The tasklet finds the register by the subset it writes: ``c[k]`` from a map over ``k`` of one iteration
+            # is the element ``c[0]`` here, and would go to memory, which the register then overwrites
+            if str(path[0].data.subset) != str(iedge.data.subset):
+                continue
+            key = (iedge.data.data, str(iedge.data.subset))
+            if key in seen:
+                continue
+            seen.add(key)
+            # Match write_and_resolve_expr's pointer lvalue for scalars and array elements alike.
+            ptrname = self.ptr(iedge.data.data, desc, sdfg)
+            try:
+                defined_type, unused_ctype = self._dispatcher.defined_vars.get(ptrname)
+            except KeyError:
+                continue  # not in scope where the accumulator would be declared -> leave it alone
+            target = self.memlet_lvalue(
+                sdfg, iedge.data, cpp.cpp_ptr_expr(sdfg, iedge.data, defined_type, codegen=self)
+            )
+            var = f"__acc_{len(self._seq_accumulator_stack)}_{len(out)}_{iedge.data.data}"
+            # A transient by-value scalar is a register already: CPF accumulates into it in place.
+            if cpf_lowering.standalone() and defined_type == DefinedType.Scalar and desc is not None and desc.transient:
+                var = target
+            out.append((iedge.data.data, iedge.data.subset, op_str, desc.dtype.ctype, target, var))
+        return out
+
+    def simd_reduction_clause(self, state: SDFGState, map_entry: nodes.MapEntry) -> str | None:
+        """The ``reduction`` clauses of a sequential map's ``simd`` loop: one variable per accumulation its exit takes,
+        each held in a register by this map or one around it (:meth:`collect_sequential_accumulators`). ``""``
+        for a map that accumulates nothing or only into another element per lane, without atomics; ``None`` if an
+        accumulation still goes to memory."""
+        by_op: dict[str, list[str]] = {}
+        for edge in state.in_edges(state.exit_node(map_entry)):
+            if edge.data.is_empty() or edge.data.wcr is None:
+                continue
+            held = next(
+                (
+                    frame[edge.data.data]
+                    for frame in reversed(self._seq_accumulator_stack)
+                    if edge.data.data in frame and str(frame[edge.data.data]["subset"]) == str(edge.data.subset)
+                ),
+                None,
+            )
+            if held is None and lanes_fold_apart(state, edge, map_entry.map.params[-1]):
+                if cpp.is_write_conflicted(state, edge, sdfg_schedule=self._toplevel_schedule):
+                    return None
+                continue
+            # OpenMP defines the clause for the arithmetic types only (no std::complex)
+            if held is None or state.sdfg.arrays[edge.data.data].dtype not in SIMD_REDUCTION_TYPES:
+                return None
+            names = by_op.setdefault(held["op"], [])
+            if held["var"] not in names:
+                names.append(held["var"])
+        return "".join(f" reduction({op}:{', '.join(names)})" for op, names in by_op.items())
+
+    def bind_reduction_aliases(self, sdfg: SDFG, names: list[str]) -> str:
+        """Bind each persistent accumulator in ``names`` to its local alias for the map about to open; returns the
+        alias declarations, which precede the map's pragma."""
+        lines = ""
+        for name in dict.fromkeys(names):
+            alias = reduction_alias(sdfg, name)
+            if alias is None:
+                continue
+            desc = sdfg.arrays[name]
+            lines += f"{desc.dtype.ctype}* {alias} = {self.ptr(name, desc, sdfg)};\n"
+            self._frame.reduction_aliases[(sdfg.cfg_id, name)] = alias
+            self._dispatcher.defined_vars.add(
+                alias, DefinedType.Pointer, dtypes.pointer(desc.dtype).ctype, allow_shadowing=True
+            )
+        return lines
+
+    def bind_reference_reductions(self, sdfg: SDFG, reductions: list[tuple]) -> tuple[list[tuple], str]:
+        """``reductions`` of a worksharing loop under a team, each argument scalar of ``sdfg`` (which the outlined body
+        binds by reference) reduced as the one element of a local pointer bound to it; returns them and the pointer
+        declarations, which precede the map's pragma."""
+        out, lines = [], ""
+        for op_str, target, name, declare in reductions:
+            desc = sdfg.arrays[name]
+            if "[" in target or not isinstance(desc, dt.Scalar) or desc.transient:
+                out.append((op_str, target, name, declare))
+                continue
+            alias = f"__rr_{sdfg.cfg_id}_{name}"
+            lines += f"{desc.dtype.ctype}* {alias} = &{target};\n"
+            self._frame.reduction_aliases[(sdfg.cfg_id, name)] = alias
+            self._dispatcher.defined_vars.add(
+                alias, DefinedType.Pointer, dtypes.pointer(desc.dtype).ctype, allow_shadowing=True
+            )
+            out.append((op_str, f"{alias}[0:1]", name, declare))
+        return out, lines
+
+    def one_element_reductions(
+        self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry, reductions: list[tuple]
+    ) -> tuple[list[tuple], list[tuple]]:
+        """``reductions`` with each one-element section ``p[0:1]`` a tasklet accumulates into replaced by a local
+        scalar the map holds like a sequential accumulator, and those accumulators: GCC does not vectorize a gather
+        reducing into a section (tsvc s4115) and does into a scalar. A persistent or View accumulator keeps its section."""
+        out, held = [], []
+        exit_edges = [e for e in state.in_edges(state.exit_node(map_entry)) if e.data.wcr is not None]
+        for op_str, target, name, declare in reductions:
+            desc = sdfg.arrays[name]
+            edges = [e for e in exit_edges if e.data.data == name]
+            if (
+                declare is not None
+                or type(desc) is not dt.Array
+                or not target.endswith("[0:1]")
+                or reduction_alias(sdfg, name) is not None
+                or desc.dtype not in SIMD_REDUCTION_TYPES
+                or not name.isidentifier()
+                or len(edges) != 1
+                or not isinstance(edges[0].src, nodes.Tasklet)
+            ):
+                out.append((op_str, target, name, declare))
+                continue
+            defined_type = self._dispatcher.defined_vars.get(self.ptr(name, desc, sdfg))[0]
+            # Unique per map: sibling maps may share the enclosing C scope.
+            var = f"__red_{sdfg.cfg_id}_{state.block_id}_{state.node_id(map_entry)}_{name}"
+            value = self.memlet_lvalue(
+                sdfg, edges[0].data, cpp.cpp_ptr_expr(sdfg, edges[0].data, defined_type, codegen=self)
+            )
+            held.append((name, edges[0].data.subset, op_str, desc.dtype.ctype, value, var))
+            out.append((op_str, var, name, declare))
+        return out, held
+
+    def collect_omp_reductions(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry):
+        """Eligible WCR accumulators for OpenMP ``reduction(...)`` clauses, as clause tuples.
+
+        Targets are loop-invariant, unread in the map body, and either scalars or one element of an
+        array; every write through the exit must be covered, and complex types need a declaration.
+        """
+        out = []
+        seen = set()
+        try:
+            map_exit = state.exit_node(map_entry)
+        except (KeyError, StopIteration):
+            return out
+        # A clause privatizes the whole array name, so cover every write through the exit.
+        writers = collections.Counter(
+            e.data.data for e in state.in_edges(map_exit) if e.data is not None and not e.data.is_empty()
+        )
+        covered: collections.Counter[str] = collections.Counter()
+        written_as: dict[str, str] = {}
+        # The reduction targets reachable from the map scope.
+        for iedge, oedge, desc, op_str in omp_reduction_writes(sdfg, state, map_entry, map_exit):
+            var_name = reduction_alias(sdfg, oedge.dst.data) or self.ptr(oedge.dst.data, desc, sdfg)
+            # Scalars and single elements only: a larger section folds through a ScatterReduce copy per thread.
+            declare = None
+            if isinstance(desc, dt.Scalar):
+                # Pointer-held scalars reduce through their single element.
+                try:
+                    by_pointer = self._dispatcher.defined_vars.get(var_name)[0] == DefinedType.Pointer
+                except KeyError:
+                    by_pointer = False
+                clause_target = f"{var_name}[0:1]" if by_pointer else var_name
+            elif contiguous_element_count(desc) is not None and one_element(state, map_entry, iedge.data.data):
+                clause_target = f"{var_name}[{cpp.cpp_offset_expr(desc, iedge.data.subset)}:1]"
+            else:
+                continue
+
+            # Complex types need a declare reduction; only + and * have an identity.
+            if desc.dtype in COMPLEX_TYPES:
+                named = complex_declare_reduction(op_str, desc.dtype.ctype)
+                if named is None:
+                    continue
+                op_str, declare = named
+
+            covered[iedge.data.data] += 1
+            written_as[oedge.dst.data] = iedge.data.data
+            key = (op_str, clause_target)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((op_str, clause_target, oedge.dst.data, declare))
+        out = [clause for clause in out if covered[written_as[clause[2]]] == writers[written_as[clause[2]]]]
+        return out
+
+    def renders_simd(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) -> bool:
+        """Whether ``map_entry``'s loop carries ``simd`` without racing fallback atomics or scatter updates."""
+        if not map_entry.map.omp_simd:
+            return False
+        # GCC 15 combines a section that starts at a run-time offset into the wrong element under ``for simd``
+        if map_entry.map.schedule == dtypes.ScheduleType.CPU_Multicore and any(
+            target.endswith(":1]") and not target.endswith("[0:1]")
+            for _, target, _, _ in self.collect_omp_reductions(sdfg, state, map_entry)
+        ):
+            return False
+        if not cpf_lowering.standalone():
+            return True
+        if is_devicelevel_gpu(sdfg, state, map_entry):
+            return False  # a device compiler ignores the host pragma
+        covered = set()
+        if map_entry.map.schedule == dtypes.ScheduleType.CPU_Multicore:
+            covered = {dname for op, target, dname, declare in self.collect_omp_reductions(sdfg, state, map_entry)}
+        scope = state.scope_subgraph(map_entry, include_entry=False, include_exit=True)
+        graphs = [(state, scope.edges())]
+        for node in scope.nodes():
+            if isinstance(node, nodes.NestedSDFG):
+                graphs.extend(
+                    (inner, inner.edges()) for nested in node.sdfg.all_sdfgs_recursive() for inner in nested.states()
+                )
+        for graph, edges in graphs:
+            for edge in edges:
+                if edge.data.wcr is None or (graph is state and edge.data.data in covered):
+                    continue
+                if cpp.is_write_conflicted_with_reason(graph, edge, sdfg_schedule=self._toplevel_schedule) is not None:
+                    return False
+        return True
+
+    def emit_map_entry(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg: StateSubgraphView,
+        state_id: int,
+        node: nodes.MapEntry,
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+    ):
+        """Open the map scope with OpenMP reductions and SIMD."""
+        state_dfg = cfg.state(state_id)
+        map_params = node.map.params
+
+        result = callsite_stream
+        map_header = ""
+        in_persistent = False
+        omp_reductions = []
+        held_reductions = []
+
+        # Encapsulate map with a C scope
+        needs_brace = self.map_scope_needs_brace(sdfg, state_dfg, node)
+        self.map_scope_braced[self.map_scope_key(cfg, state_id, state_dfg, node)] = needs_brace
+        if needs_brace:
+            callsite_stream.write("{", cfg, state_id, node)
+
+        # Define all input connectors of this map entry
+        for e in dynamic_map_inputs(state_dfg, node):
+            if self.ptr(e.data.data, sdfg.arrays[e.data.data], sdfg) != e.dst_conn:
+                callsite_stream.write(
+                    self.memlet_definition(sdfg, e.data, False, e.dst_conn, e.dst.in_connectors[e.dst_conn]),
+                    cfg,
+                    state_id,
+                    node,
+                )
+
+        inner_stream = CodeIOStream()
+        self.generate_scope_preamble(sdfg, dfg, state_id, function_stream, callsite_stream, inner_stream)
+
+        # Instrumentation: Pre-scope
+        instr = self._dispatcher.instrumentation[node.map.instrument]
+        if instr is not None:
+            instr.on_scope_entry(sdfg, cfg, state_dfg, node, callsite_stream, inner_stream, function_stream)
+
+        # TODO: Fold into generate_scope_preamble once CPU inherits a general generator.
+        if node.map.schedule in (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent):
+            # OpenMP header
+            if node.map.schedule == dtypes.ScheduleType.CPU_Multicore:
+                omp_reductions = self.collect_omp_reductions(sdfg, state_dfg, node)
+            if node.map.schedule == dtypes.ScheduleType.CPU_Multicore:
+                in_persistent = is_in_scope(sdfg, state_dfg, node, [dtypes.ScheduleType.CPU_Persistent])
+                if in_persistent:
+                    # If already in a #pragma omp parallel, no need to use it twice
+                    map_header += "#pragma omp for"
+                    if omp_nowait(sdfg, state_dfg, node):
+                        map_header += " nowait"
+                else:
+                    map_header += "#pragma omp parallel for"
+
+            elif node.map.schedule == dtypes.ScheduleType.CPU_Persistent:
+                map_header += "#pragma omp parallel"
+                # Work is capped by HoistParallelRegion; emit it as given.
+                work = node.map.omp_team_work
+                if node.map.omp_num_threads <= 0 and (symbolic.issymbolic(work) or int(work) > 0):
+                    team = f"({sym2cpp(work)})"
+                    function_stream.write("#include <omp.h>", cfg, state_id, node)
+                    map_header += (
+                        f" num_threads({team} < 1 ? 1 : ({team} < omp_get_max_threads() ? (int){team} : "
+                        "omp_get_max_threads()))"
+                    )
+
+            # OpenMP schedule properties, also on a worksharing loop inside a persistent team
+            if node.map.omp_schedule != dtypes.OMPScheduleType.Default:
+                schedule = " schedule("
+                if node.map.omp_schedule == dtypes.OMPScheduleType.Static:
+                    schedule += "static"
+                elif node.map.omp_schedule == dtypes.OMPScheduleType.Dynamic:
+                    schedule += "dynamic"
+                elif node.map.omp_schedule == dtypes.OMPScheduleType.Guided:
+                    schedule += "guided"
+                else:
+                    raise ValueError("Unknown OpenMP schedule type")
+                # Symbolic chunks cannot be compared; only literal 0 omits the chunk clause.
+                chunk = node.map.omp_chunk_size
+                if symbolic.issymbolic(chunk) or int(chunk) > 0:
+                    schedule += f", {sym2cpp(chunk)}"
+                schedule += ")"
+                map_header += schedule
+
+            if not in_persistent:
+                if node.map.omp_parallel_if is not None:
+                    map_header += f" if({sym2cpp(node.map.omp_parallel_if)})"
+                if node.map.omp_num_threads > 0:
+                    map_header += f" num_threads({node.map.omp_num_threads})"
+
+            # OpenMP nested loop properties
+            if node.map.schedule == dtypes.ScheduleType.CPU_Multicore and node.map.collapse > 1:
+                map_header += " collapse(%d)" % node.map.collapse
+
+            # Nested reductions cover covered targets so write_and_resolve_expr skips redundant atomics.
+            if omp_reductions and not in_persistent:
+                omp_reductions, held_reductions = self.one_element_reductions(sdfg, state_dfg, node, omp_reductions)
+            # Team clauses require shared variables; reduce pointer-held scalars via one element.
+            references = ""
+            if in_persistent and sdfg.parent_nsdfg_node is not None:
+                omp_reductions, references = self.bind_reference_reductions(sdfg, omp_reductions)
+            if omp_reductions:
+                declares = []
+                aliases = references + self.bind_reduction_aliases(
+                    sdfg, [d for unused_op, unused_target, d, unused_declare in omp_reductions]
+                )
+                for op_str, clause_target, dname, declare in omp_reductions:
+                    map_header += f" reduction({op_str}:{clause_target})"
+                    if declare is not None and declare not in declares:
+                        declares.append(declare)
+                # declare reduction directives must precede the pragma.
+                for declare in declares:
+                    map_header = declare + "\n" + map_header
+                if aliases:
+                    map_header = aliases + map_header
+
+            # Render MarkSIMDMaps's verdict on the existing pragma.
+            if node.map.schedule == dtypes.ScheduleType.CPU_Multicore and self.renders_simd(sdfg, state_dfg, node):
+                head, sep, rest = map_header.partition(" for")
+                map_header = f"{head}{sep} simd{rest}"
+
+            # Always push so MapExit can pop; keyed by target for covered-WCR checks.
+            frame = {dname: op for op, target, dname, declare in omp_reductions}
+            self._omp_reduction_scope_stack.append(frame)
+
+        # Sequential-map accumulators live in locals for the loop; push unconditionally for MapExit.
+        seq_accumulators = held_reductions
+        if node.map.schedule == dtypes.ScheduleType.Sequential:
+            seq_accumulators = self.collect_sequential_accumulators(sdfg, state_dfg, node)
+        for held in seq_accumulators:
+            if held[5] != held[4]:
+                result.write(f"{held[3]} {held[5]} = {held[4]};", cfg, state_id, node)
+        self._seq_accumulator_stack.append(
+            {
+                dname: {"var": var, "op": op, "subset": subset, "target": target, "ctype": ctype, "sdfg": sdfg}
+                for dname, subset, op, ctype, target, var in seq_accumulators
+            }
+        )
+
+        if node.map.unroll:
+            if node.map.schedule in (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent):
+                raise ValueError("An OpenMP map cannot be unrolled (" + node.map.label + ")")
+
+        # Guard unknown step signs before the pragma; it must immediately precede its loop.
+        for _, _, step in node.map.range:
+            if (step > 0) != True:
+                result.write(
+                    f'assert(({cpp.sym2cpp(step)}) > 0 && "a map requires a positive step");\n',
+                    cfg,
+                    state_id,
+                    node,
+                )
+
+        if self.one_trip_in_team(node, in_persistent, omp_reductions):
+            # One-trip team loop runs on thread 0; the body may read the thread id.
+            map_header = "if (omp_get_thread_num() == 0)"
+            self.thread_zero_blocks[node.map] = omp_nowait(sdfg, state_dfg, node)
+        result.write(map_header, cfg, state_id, node)
+
+        if node.map.schedule == dtypes.ScheduleType.CPU_Persistent:
+            # Its loops end ``nowait`` when the producer placed explicit barriers: refuse a loop racing later work
+            validate_explicit_barriers(state_dfg, node)
+            result.write("{\n", cfg, state_id, node)
+
+            # Find if bounds are used within the scope
+            scope = state_dfg.scope_subgraph(node, False, False)
+            fsyms = self._frame.free_symbols(scope)
+            # Include external edges
+            for n in scope.nodes():
+                for e in state_dfg.all_edges(n):
+                    fsyms |= e.data.used_symbols(False, e)
+            fsyms = set(map(str, fsyms))
+
+            ntid_is_used = "__omp_num_threads" in fsyms
+            tid_is_used = node.map.params[0] in fsyms
+            if tid_is_used or ntid_is_used:
+                function_stream.write("#include <omp.h>", cfg, state_id, node)
+            if tid_is_used:
+                result.write(f"int {node.map.params[0]} = omp_get_thread_num();", cfg, state_id, node)
+            if ntid_is_used:
+                result.write("int __omp_num_threads = omp_get_num_threads();", cfg, state_id, node)
+        else:
+            loop_ctypes = self.map_loop_ctypes(sdfg, state_dfg, node)
+            for i, r in enumerate(node.map.range):
+                var = map_params[i]
+                begin, end, skip = r
+
+                if node.map.unroll:
+                    unroll_pragma = "#pragma unroll"
+                    if node.map.unroll_factor:
+                        unroll_pragma += f" {node.map.unroll_factor}"
+                    result.write(unroll_pragma, cfg, state_id, node)
+
+                # Emit simd only on the innermost sequential loop, immediately before its for.
+                will_have_openmp = node.map.schedule in (
+                    dtypes.ScheduleType.CPU_Multicore,
+                    dtypes.ScheduleType.CPU_Persistent,
+                )
+                pragma = None
+                if (
+                    not will_have_openmp
+                    and not node.map.unroll
+                    and i == len(node.map.range) - 1
+                    and node.map.schedule == dtypes.ScheduleType.Sequential
+                    and self.renders_simd(sdfg, state_dfg, node)
+                ):
+                    # A loop that accumulates carries the clause only with every accumulator in a register
+                    clause = self.simd_reduction_clause(state_dfg, node)
+                    if clause is not None:
+                        pragma = "#pragma omp simd" + clause
+                        will_have_openmp = True
+
+                init = "%s %s = %s" % (loop_ctypes[i], var, cpp.sym2cpp(begin))
+                if pragma is not None:
+                    result.write(pragma, cfg, state_id, node)
+                bound = cpp.sym2cpp(end + 1)
+                # OpenMP rejects floating-point loop bounds from pow.
+                if symbolic.has_symbolic_power(end):
+                    cast = f"({loop_ctypes[i]})" if cpf_lowering.standalone_c() else loop_ctypes[i]
+                    bound = f"{cast}({bound})"
+                if self.one_trip_in_team(node, in_persistent, omp_reductions):
+                    result.write("{\nconst %s;\n" % init, cfg, state_id, node)
+                    continue
+                result.write(
+                    "for (%s; %s < %s; %s += %s) {\n" % (init, var, bound, var, cpp.sym2cpp(skip)),
+                    cfg,
+                    state_id,
+                    node,
+                )
+
+        callsite_stream.write(inner_stream.getvalue())
+
+        # Emit internal transient array allocation
+        self._frame.allocate_arrays_in_scope(sdfg, cfg, node, function_stream, result)
+
+    @staticmethod
+    def one_trip_in_team(node: nodes.MapEntry, in_persistent: bool, omp_reductions: list) -> bool:
+        """Whether a CPF worksharing map renders as thread 0's block inside a team."""
+        if not (cpf_lowering.standalone() and in_persistent and not omp_reductions):
+            return False
+        if node.map.schedule != dtypes.ScheduleType.CPU_Multicore or len(node.map.range) != 1:
+            return False
+        begin, end, step = node.map.range[0]
+        return symbolic.provably_equal(end, begin)
+
+    def _generate_MapExit(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg: StateSubgraphView,
+        state_id: int,
+        node: nodes.MapExit,
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+    ) -> None:
+        result = callsite_stream
+
+        # Obtain start of map
+        scope_dict = dfg.scope_dict()
+        map_node = scope_dict[node]
+        state_dfg = cfg.state(state_id)
+
+        if map_node is None:
+            raise ValueError("Exit node " + str(node.map.label) + " is not dominated by a scope entry node")
+
+        # Emit internal transient array deallocation
+        self._frame.deallocate_arrays_in_scope(sdfg, cfg, map_node, function_stream, result)
+
+        outer_stream = CodeIOStream()
+
+        # Instrumentation: Post-scope
+        instr = self._dispatcher.instrumentation[node.map.instrument]
+        if instr is not None and not is_devicelevel_gpu(sdfg, state_dfg, node):
+            instr.on_scope_exit(sdfg, cfg, state_dfg, node, outer_stream, callsite_stream, function_stream)
+
+        self.generate_scope_postamble(sdfg, dfg, state_id, function_stream, outer_stream, callsite_stream)
+
+        if map_node.map.schedule == dtypes.ScheduleType.CPU_Persistent:
+            result.write("}", cfg, state_id, node)
+        else:
+            for _ in map_node.map.range:
+                result.write("}", cfg, state_id, node)
+        if self.thread_zero_blocks.pop(map_node.map, True) is False:
+            result.write("#pragma omp barrier", cfg, state_id, node)
+
+        result.write(outer_stream.getvalue())
+
+        # Drain hoisted sequential accumulators with one store at loop close.
+        if self._seq_accumulator_stack:
+            for acc in self._seq_accumulator_stack.pop().values():
+                if acc["var"] != acc["target"]:
+                    result.write(f"{acc['target']} = {acc['var']};", cfg, state_id, node)
+
+        # Close the encapsulating C scope only if the matching MapEntry opened one.
+        if self.map_scope_braced.pop(self.map_scope_key(cfg, state_id, state_dfg, map_node), True):
+            callsite_stream.write("}", cfg, state_id, node)
+
+        # Pop only parallel/team frames; nested sequential maps must not pop the outer frame.
+        if map_node.map.schedule in (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent):
+            for name in self._omp_reduction_scope_stack.pop():
+                alias = self._frame.reduction_aliases.pop((sdfg.cfg_id, name), None)
+                if alias is not None:
+                    self._dispatcher.defined_vars.remove(alias)
+
+    @staticmethod
+    def map_scope_key(cfg: ControlFlowRegion, state_id: int, state_dfg: SDFGState, entry: nodes.MapEntry) -> tuple:
+        """Key pairing a MapExit with its MapEntry, even across distinct Map copies."""
+        return (cfg.cfg_id, state_id, state_dfg.node_id(entry))
+
+
+class NestedMultiDimSubscriptLowerer(ast.NodeTransformer):
+    """Rewrites a nested multi-dim subscript (``idx[i, j]``) inside an index expression to its
+    ``<array>_idx`` text. Left as a ``Tuple`` slice it would lower to ``std::make_tuple``; a rank-1 nested
+    subscript already round-trips and is left alone."""
+
+    def __init__(self, remover: "ReadableKeywordRemover"):
+        self.remover = remover
+
+    def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+        if isinstance(node.slice, ast.Tuple) and self.remover._is_bare_data(rname(node)):
+            access = self.remover._bare_access(node)
+            if access is not None:
+                return ast.copy_location(ast.Name(id=access), node)
+        return self.generic_visit(node)
+
+
+class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
+    """The classic keyword remover that also lowers direct array accesses (``A[i, j]`` for ``A`` in
+    ``sdfg.arrays``, left by InlineTaskletConnectors) to ``A[A_idx(i, j, ...)]``."""
+
+    def __init__(self, sdfg, memlets, constants, codegen, defined_symbols=None, old_value_reads=None):
+        super().__init__(sdfg, memlets, constants, codegen, defined_symbols, old_value_reads)
+        #: Operand text -> dtype for the statements rendered here, so the C++ printer can type a bare
+        #: literal against a ``dace::float16`` operand. Inlined connectors are keyed by their access text.
+        self.operand_dtypes: dict[str, dtypes.typeclass] = {
+            conn: entry[3] for conn, entry in memlets.items() if conn is not None
+        }
+
+    def _is_bare_data(self, name: str) -> bool:
+        return name not in self.memlets and name not in self.constants and name in self.sdfg.arrays
+
+    def _scalar_constant_name(self, name: str) -> str | None:
+        # A 0-d SDFG constant (a PromoteConstantTransients-promoted scalar) is a bare ``constexpr T name``; the classic
+        # ``_subscript_expr`` would fail on its empty stride list.
+        if name in self.constants and numpy.ndim(self.constants[name]) == 0:
+            return name
+        return None
+
+    def _bare_access(self, node: ast.AST) -> str | None:
+        # C++ access for a direct (inlined) access to an SDFG array.
+        name = rname(node)
+        desc = self.sdfg.arrays[name]
+        info = self.codegen.array_index_access(self.sdfg, desc, name)
+        if info is None:
+            return self.codegen.ptr(name, desc, self.sdfg)
+        if not isinstance(node, ast.Subscript):
+            return None
+        indices = self._index_list(node.slice)
+        if len(indices) != info.ndim:
+            return None
+        # An index that reads a container (``A[i + off[0]]``) names it as the generated code does.
+        indices = [cpp.containers_by_pointer(self.sdfg, symbolic.pystr_to_symbolic(ix), self.codegen) for ix in indices]
+        return format_index_access(info, indices)
+
+    def visit_Assign(self, node: ast.Assign) -> ast.AST:
+        # A chained assignment (``old = conn = value``) passes the last target on: the others, inlined data
+        # accesses included, are plain stores
+        node.targets[:-1] = [self.visit(t) if self._is_bare_data(rname(t)) else t for t in node.targets[:-1]]
+        target_node = node.targets[-1]
+        target = rname(target_node)
+        if not self._is_bare_data(target):
+            return super().visit_Assign(node)
+        # A bare-data target is never WCR. One statement, so the unparser does not declare the LHS ``auto``.
+        value = self.visit(astutils.copy_tree(node.value))
+        lhs = self._bare_access(target_node)
+        if lhs is None:
+            return self.generic_visit(node)
+        # ``IT(c, v)`` is no C++ function: ``cpp_assignment`` lowers it to ``if (c) { lhs = v; }``
+        plain = cppunparse.cpp_assignment(
+            lhs, value, defined_symbols={**self.defined_symbols, **self.operand_dtypes}, data_names=self.operand_dtypes
+        )
+        return self._replace_assignment(ast.Name(id=plain), node)
+
+    def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+        target = rname(node)
+        bare_const = self._scalar_constant_name(target)
+        if bare_const is not None:
+            return ast.copy_location(ast.Name(id=bare_const), node)
+        if not self._is_bare_data(target):
+            return super().visit_Subscript(node)
+        access = self._bare_access(node)
+        if access is None:
+            return self.generic_visit(node)
+        self.operand_dtypes[access] = self.sdfg.arrays[target].dtype
+        return ast.copy_location(ast.Name(id=access), node)
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        name = rname(node)
+        if self._is_bare_data(name):
+            desc = self.sdfg.arrays[name]
+            ptrname = self.codegen.ptr(name, desc, self.sdfg)
+            if self.codegen._is_value_scalar(ptrname, desc):
+                self.operand_dtypes[ptrname] = desc.dtype
+                return ast.copy_location(ast.Name(id=ptrname), node)
+        return super().visit_Name(node)
+
+    def _index_list(self, slicenode: ast.AST) -> list[str]:
+        lowerer = NestedMultiDimSubscriptLowerer(self)
+        return [ast.unparse(lowerer.visit(astutils.copy_tree(e))) for e in index_expr_nodes(slicenode)]

@@ -1,21 +1,22 @@
-// Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef __DACE_PERF_PAPI_H
 #define __DACE_PERF_PAPI_H
 
-#include <string>
-#include <future>
-#include <mutex>
 #include <omp.h>
-#include <vector>
+#include <papi.h>
+
+#include <array>
 #include <cassert>
-#include <cstdio>
+#include <chrono>
 #include <cstdarg>
+#include <cstdio>
+#include <future>
 #include <iostream>
 #include <memory>
-#include <chrono>
-#include <array>
-
-#include <papi.h>
+#include <mutex>
+#include <string>
+#include <vector>
 #ifdef __WIN32__
 #include <processthreadsapi.h>
 #else
@@ -42,7 +43,8 @@
 #define LOG_ERRORS
 #define TEST_ALIGNMENT
 #define CHECK_BOUNDS
-// Disable runtime byte movement recording. Defining this can reduce cache line ping pong.
+// Disable runtime byte movement recording. Defining this can reduce cache line
+// ping pong.
 #define NO_RUNTIME_BYTEMOVEMENT_ACCUMULATION
 
 #ifndef OVERHEAD_REPETITIONS
@@ -50,8 +52,8 @@
 #endif
 
 #ifndef DACE_INSTRUMENTATION_SUPERSECTION_FLUSH_THRESHOLD
-// Define a threshold for flushing (= don't flush at every supersection, but only if the buffer is filled to a certain
-// percentage.)
+// Define a threshold for flushing (= don't flush at every supersection, but
+// only if the buffer is filled to a certain percentage.)
 #define DACE_INSTRUMENTATION_SUPERSECTION_FLUSH_THRESHOLD 0.5f
 #endif
 
@@ -142,8 +144,9 @@ namespace dace {
                 auto *data = elementArray();
                 assert(data != nullptr);
                 for (size_t i = 0; i < m_size; ++i) {
-                    // The following 2 lines should have the same effect (line 1 is copy-assigned, line 2 is using the
-                    // placement operator new). The 2nd line should be more efficient
+                    // The following 2 lines should have the same effect (line 1 is
+                    // copy-assigned, line 2 is using the placement operator new). The 2nd
+                    // line should be more efficient
                     // data[i] = AlignedElement<T, Alignment>();
                     new (data + i) AlignedElement<T, Alignment>();
 
@@ -205,8 +208,8 @@ namespace dace {
 #ifdef __linux__
             const auto thread_id = sched_getcpu();
 #elif defined(__WIN32__)
-            // More than 64 CPUs are put into processor groups, so the normal GetCurrentProcessorNumber() does not work
-            // with > 64 Threads.
+            // More than 64 CPUs are put into processor groups, so the normal
+            // GetCurrentProcessorNumber() does not work with > 64 Threads.
             PROCESSOR_NUMBER pn;
             GetCurrentProcessorNumberEx(&pn);
             const auto thread_id = static_cast<size_t>(pn.Group) * 64 + static_cast<size_t>(pn.Number);
@@ -248,7 +251,8 @@ namespace dace {
 #endif
         }
 
-        // This class provides an interface to lock threads to prevent multiple concurrent measurements on the same core
+        // This class provides an interface to lock threads to prevent multiple
+        // concurrent measurements on the same core
         class ThreadLockProvider {
         public:
             ThreadLockProvider() {
@@ -286,7 +290,8 @@ namespace dace {
                 }
                 ++(ctx.iteration);
 
-                // This instance is now blocking the thread. When the return value is destroyed, it will no longer block
+                // This instance is now blocking the thread. When the return value is
+                // destroyed, it will no longer block
                 return ThreadLockReleaser(ctx);
             }
 
@@ -361,33 +366,30 @@ namespace dace {
                     std::copy(event_override, event_override + sizeof...(events), event_tags);
                 }
                 std::string entry_name = "papi_entry";
-                const char *counter_name = nullptr;
 
                 if (m_flags == ValueSetType::Default || m_flags == ValueSetType::Copy) {
                     entry_name += " (" + std::to_string(m_nodeid) + ", " + std::to_string(m_coreid) + ", " +
                                   std::to_string(m_iteration) + ", " + std::to_string((int)m_flags) + ") ";
-                    counter_name = entry_name.c_str();
                 } else if (m_flags == ValueSetType::OverheadComp) {
                     entry_name = "papi_overhead";
-                    counter_name = entry_name.c_str();
                 } else if (m_flags == ValueSetType::marker_section_start) {
                     entry_name = "papi_section_start (node " + std::to_string(m_nodeid) + ", core " +
                                  std::to_string(m_coreid) + ") ";
-                    counter_name = (entry_name + "bytes").c_str();
-                    rep.add_counter((entry_name + "bytes").c_str(), "papi", counter_name,
-                                    static_cast<double>(m_values[0]));
+                    const std::string bytes_name = entry_name + "bytes";
+                    rep.add_counter(bytes_name.c_str(), "papi", bytes_name.c_str(), static_cast<double>(m_values[0]));
                     if (m_values[1] != 0) {
-                        counter_name = (entry_name + "input_bytes").c_str();
-                        rep.add_counter((entry_name + "input_bytes").c_str(), "papi", counter_name,
+                        const std::string input_bytes_name = entry_name + "input_bytes";
+                        rep.add_counter(input_bytes_name.c_str(), "papi", input_bytes_name.c_str(),
                                         static_cast<double>(m_values[1]));
                     }
                     return;
                 } else if (m_flags == ValueSetType::OMP_marker_parfor_start) {
-                    // Markers have no values attached to them, so they are not included in the report
-                    // entry_name = "papi_loop_start";
+                    // Markers have no values attached to them, so they are not included in
+                    // the report entry_name = "papi_loop_start";
                     return;
                 } else if (m_flags == ValueSetType::marker_supersection_start) {
-                    // entry_name = "papi_supersection_start (node " + std::to_string(m_nodeid) + ")";
+                    // entry_name = "papi_supersection_start (node " +
+                    // std::to_string(m_nodeid) + ")";
                     return;
                 }
 
@@ -396,9 +398,12 @@ namespace dace {
                 for (const auto &e : event_tags) {
                     if (e == 0)
                         continue;  // Skip unnecessary/invalid entries
-                    const char *counter_name = (entry_name + std::to_string(e)).c_str();
-                    rep.add_counter((entry_name + std::to_string(e)).c_str(), "papi", counter_name,
-                                    static_cast<double>(m_values[i]));
+                    const std::string entry = entry_name + std::to_string(e);
+
+                    /*char buff[PAPI_MAX_STR_LEN] = {0};
+                    PAPI_event_code_to_name(e, buff);
+                    std::string event_name(buff);*/
+                    rep.add_counter(entry.c_str(), "papi", entry.c_str(), static_cast<double>(m_values[i]));
                     ++i;
                 }
             }
@@ -424,7 +429,8 @@ namespace dace {
             ValueSetType m_flags;  // The flags (mode) for this value set.
         };
 
-        // Class to store the value sets during execution and writing it to disk after execution
+        // Class to store the value sets during execution and writing it to disk after
+        // execution
         template <int... events>
         class PAPIValueStore {
         protected:
@@ -459,8 +465,8 @@ namespace dace {
                     flush();
             }
 
-            // Does a couple of empty runs (starting and immediately stopping counters) to get a rough estimate of
-            // overheads
+            // Does a couple of empty runs (starting and immediately stopping counters) to
+            // get a rough estimate of overheads
             void getMeasuredOverhead() {
                 auto _min = PAPIValueSet<events...>(-1, 0, 0, ValueSetType::OverheadComp);
                 auto _max = PAPIValueSet<events...>();
@@ -490,7 +496,8 @@ namespace dace {
                 addEntry(_min);
             }
 
-            // Provides a thread-safe implementation to increase a counter representing the bytes moved
+            // Provides a thread-safe implementation to increase a counter representing
+            // the bytes moved
             inline void addBytesMoved(byte_counter_size_t size) {
 #ifndef NO_RUNTIME_BYTEMOVEMENT_ACCUMULATION
                 byte_counter_size_t oldval = m_moved_bytes;
@@ -551,7 +558,8 @@ namespace dace {
                 m_insertion_position = 0;
             }
 
-            // This is to provide a default sync point. Its effect on the output can be disregarded
+            // This is to provide a default sync point. Its effect on the output can be
+            // disregarded
             void markSuperSectionStart(uint32_t nodeid, ValueSetType flags = ValueSetType::marker_supersection_start) {
                 if (this->m_insertion_position >=
                     static_cast<size_t>(store_reserve_size * DACE_INSTRUMENTATION_SUPERSECTION_FLUSH_THRESHOLD))
@@ -561,12 +569,14 @@ namespace dace {
                 addEntry(set);
             }
 
-            // This marks sections in a threadsafe way. In principle, instead of being a "barrier" syncing threads, it
-            // now just guarantees serial properties per thread
+            // This marks sections in a threadsafe way. In principle, instead of being a
+            // "barrier" syncing threads, it now just guarantees serial properties per
+            // thread
             void markSectionStart(uint32_t nodeid, long long SizeInBytes, long long InputSize, uint32_t threadid,
                                   uint32_t iteration = 0, ValueSetType flags = ValueSetType::marker_section_start) {
-                // Difference SizeInBytes and InputSize: InputSize is just the amount of bytes moved INTO the section,
-                // while sizeInBytes is the amount of bytes MOVED inside a section (without reuses of the same data)
+                // Difference SizeInBytes and InputSize: InputSize is just the amount of
+                // bytes moved INTO the section, while sizeInBytes is the amount of bytes
+                // MOVED inside a section (without reuses of the same data)
                 PAPIValueSet<events...> set(nodeid, threadid, iteration, flags);
                 set.store()[0] = SizeInBytes;  // Use the first slot for memory information
                 set.store()[1] = InputSize;    // Use the second slot for memory input information
@@ -588,17 +598,18 @@ namespace dace {
 
                         // To keep it running, we just have to flush. For this, we should lock
 
-                        // Ideally, we only let the main thread flush (to avoid excess memory movements, especially with
-                        // NUMA) However, it's hard to guarantee termination like this. (What if the main thread is done
-                        // and will never call getNewSlotPosition())
+                        // Ideally, we only let the main thread flush (to avoid excess memory
+                        // movements, especially with NUMA) However, it's hard to guarantee
+                        // termination like this. (What if the main thread is done and will
+                        // never call getNewSlotPosition())
                         if (m_vec_mutex.try_lock()) {
                             // We got the lock, so we can flush
                             flush();
                             m_vec_mutex.unlock();
                         } else {
-                            // We didn't get the lock, which means that somebody else is already flushing.
-                            // Since we lost a lot of time already, we can just use the lock to wait instead of
-                            // spinlocking.
+                            // We didn't get the lock, which means that somebody else is already
+                            // flushing. Since we lost a lot of time already, we can just use the
+                            // lock to wait instead of spinlocking.
                             LogError("Waiting for values to be written\n");
                             m_vec_mutex.lock();
                             m_vec_mutex.unlock();
@@ -631,9 +642,10 @@ namespace dace {
                                                     uint32_t coreid, uint32_t iteration,
                                                     ValueSetType type = ValueSetType::Default) {
                 // If counterevents and store events are not the same, we have an issue.
-                // The value set must have the same arguments as the store, so it will always print the same counter
-                // ids. But in this case, the counterids are not the same. We therefore have to mark the entries as
-                // invalid so the store can deal with it.
+                // The value set must have the same arguments as the store, so it will
+                // always print the same counter ids. But in this case, the counterids are
+                // not the same. We therefore have to mark the entries as invalid so the
+                // store can deal with it.
 
                 static_assert(sizeof...(counterevents) <= sizeof...(events),
                               "Counter event size must not exceed store size");
@@ -648,8 +660,8 @@ namespace dace {
                     }
                 }
                 if (correct_subset) {
-                    // If we have a good subset (same order, same start, same entries), we can skip this expensive
-                    // operation.
+                    // If we have a good subset (same order, same start, same entries), we can
+                    // skip this expensive operation.
                     return __impl_getNewValueSet(nodeid, coreid, iteration, type);
                 }
 
@@ -778,8 +790,8 @@ namespace dace {
                     error_reported = true;
                 }
 #endif
-                // Since we allow storing less, we have to make sure there's no stale data in the value store. Set to an
-                // invalid value, i.e. max.
+                // Since we allow storing less, we have to make sure there's no stale data
+                // in the value store. Set to an invalid value, i.e. max.
                 for (auto i = num_events; i < sizeof...(e); ++i) {
                     values.store()[i] = std::numeric_limits<long long>::max();
                 }

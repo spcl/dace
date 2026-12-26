@@ -1,4 +1,5 @@
 # Copyright 2020-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
 import copy
 import os
@@ -602,7 +603,6 @@ def test_thread_local_transient_single_state():
     body = sdfg.add_state("body")
     end = sdfg.add_state("end")
 
-    sdfg.add_symbol("i", dace.int32)
     i = dace.symbol("i", dace.int32)
 
     sdfg.add_edge(begin, guard, dace.InterstateEdge(assignments={"i": 0}))
@@ -681,7 +681,6 @@ def test_thread_local_transient_multi_state():
     body1 = sdfg.add_state("body1")
     end = sdfg.add_state("end")
 
-    sdfg.add_symbol("i", dace.int32)
     i = dace.symbol("i", dace.int32)
 
     sdfg.add_edge(begin, guard, dace.InterstateEdge(assignments={"i": 0}))
@@ -1268,6 +1267,26 @@ def test_transposed_read_and_write_alias_only_in_one_iteration():
     assert np.allclose(aa, ref)
 
 
+def test_symbolic_step_of_unknown_sign_stays_a_loop():
+    """LoopToMap applies only when the facts prove the sign of the step."""
+    N = dace.symbol("N")
+    S = dace.symbol("S")
+    P = dace.symbol("P", positive=True)
+
+    @dace.program
+    def unknown_step(A: dace.float64[N]):
+        for i in range(0, N, S):
+            A[i] = A[i] + 1
+
+    @dace.program
+    def positive_step(A: dace.float64[N]):
+        for i in range(0, N, P):
+            A[i] = A[i] + 1
+
+    assert unknown_step.to_sdfg(simplify=True).apply_transformations(LoopToMap) == 0
+    assert positive_step.to_sdfg(simplify=True).apply_transformations(LoopToMap) == 1
+
+
 def test_a_symbol_assigned_later_stays_out_of_the_mapping():
     """The nested SDFG a lift makes maps only the symbols it reads: a mapping entry is a read, and ``later`` is
     assigned only after the loop, so mapping it would make it a free symbol of the whole SDFG."""
@@ -1361,6 +1380,94 @@ def test_symbol_assigned_in_every_branch_before_its_read():
     assert np.array_equal(B, 2.0 * np.where(A > 0.5, 1.0, A))
 
 
+def loop_writing_a_fixed_element_per_state(state_count: int) -> LoopRegion:
+    sdfg = dace.SDFG("refusal_order")
+    sdfg.add_symbol("N", dace.int64)
+    loop = LoopRegion("for_i", condition_expr="i < N", loop_var="i", initialize_expr="i = 0", update_expr="i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    states = [loop.add_state(f"s{k}", is_start_block=k == 0) for k in range(state_count)]
+    for k, state in enumerate(states):
+        sdfg.add_array(f"A{k}", (dace.symbol("N"),), dace.float64)
+        tasklet = state.add_tasklet("w", {}, {"o": dace.float64}, "o = 1.0")
+        state.add_edge(tasklet, "o", state.add_write(f"A{k}"), None, dace.Memlet(f"A{k}[0]"))
+    for src, dst in zip(states, states[1:]):
+        loop.add_edge(src, dst, dace.InterstateEdge())
+    return loop
+
+
+def test_refusal_reason_follows_block_order_not_memory_addresses():
+    """Companion passes act on the first refusal, so every rebuild must name the first state's write."""
+    keep_alive = []
+    reasons = []
+    for rebuild in range(12):
+        keep_alive.append([object() for _ in range(rebuild * 1543)])
+        loop = loop_writing_a_fixed_element_per_state(8)
+        sut = LoopToMap()
+        sut.loop = loop
+        assert not sut.can_be_applied(loop.parent_graph, 0, loop.sdfg)
+        reasons.append(sut.last_refusal.message)
+    assert all(reason.startswith("write to A0 ") for reason in reasons), reasons
+
+
+def invariant_temporary_sdfg(name):
+    """Loop over ``r`` whose body GEMS a whole ``tmp`` buffer that no iteration reads back."""
+    from dace.libraries.blas import Gemm
+
+    sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int32)
+    sdfg.add_array("A", ["N", "N"], dace.float64)
+    sdfg.add_array("B", ["N", "N"], dace.float64)
+    sdfg.add_transient("tmp", ["N", "N"], dace.float64)
+    body = sdfg.add_state("body")
+    gemm = Gemm("gemm")
+    body.add_node(gemm)
+    for connector, data in (("_a", "A"), ("_b", "B")):
+        body.add_edge(body.add_read(data), None, gemm, connector, dace.Memlet(f"{data}[0:N, 0:N]"))
+    body.add_edge(gemm, "_c", body.add_write("tmp"), None, dace.Memlet("tmp[0:N, 0:N]"))
+    loop = LoopRegion("loop", "r < N", "r", "r = 0", "r = r + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    sdfg.remove_node(body)
+    loop.add_node(body, is_start_block=True)
+    sdfg.validate()
+    return sdfg, loop
+
+
+def test_invariant_sized_temporary_is_privatized_per_iteration():
+    """An invariant-size GEMM temporary is privatized into the loop body, so the loop lifts.
+
+    The write is not independent across iterations (every iteration writes the whole
+    buffer), but no iteration ever reads it back, so privatizing it per iteration is
+    sound: the lifted map carries a per-iteration copy in the loop-body nested SDFG.
+    """
+    sdfg, loop = invariant_temporary_sdfg("loop_invariant_library_temporary")
+    xform = LoopToMap()
+    xform.setup_match(sdfg, sdfg.cfg_id, -1, {LoopToMap.loop: loop}, 0, override=True)
+    assert xform.can_be_applied(sdfg, 0, sdfg)
+    assert sdfg.apply_transformations([LoopToMap]) == 1
+    assert [c.label for c in sdfg.all_control_flow_regions(recursive=True) if isinstance(c, LoopRegion)] == []
+    maps = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert len(maps) == 1 and maps[0].map.params == ["r"]
+    assert dace.symbolic.equal(maps[0].map.range.num_elements(), dace.symbol("N"))
+    holders = [sd for sd in sdfg.all_sdfgs_recursive() if "tmp" in sd.arrays and sd.arrays["tmp"].transient]
+    assert len(holders) == 1 and "tmp" not in sdfg.arrays
+    assert holders[0].arrays["tmp"].lifetime.is_automatic
+    sdfg.validate()
+    assert sdfg.apply_transformations([LoopToMap]) == 0
+
+
+def test_shared_temporary_read_after_loop_stays_sequential():
+    """A temporary read after the loop cannot be privatized, so the shared write still refuses."""
+    sdfg, loop = invariant_temporary_sdfg("loop_shared_library_temporary")
+    sdfg.add_array("C", ["N", "N"], dace.float64)
+    tail = sdfg.add_state_after(loop, "tail")
+    tail.add_edge(tail.add_read("tmp"), None, tail.add_write("C"), None, dace.Memlet("tmp[0:N, 0:N]"))
+    sdfg.validate()
+    xform = LoopToMap()
+    xform.setup_match(sdfg, sdfg.cfg_id, -1, {LoopToMap.loop: loop}, 0, override=True)
+    assert not xform.can_be_applied(sdfg, 0, sdfg)
+    assert "not uniquely indexed" in xform.last_refusal.message
+
+
 def test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type():
     """``j = 1 if i == 0 else start; A[i] = j`` with ``j`` an ``int32`` symbol: the nested body declares ``j`` as the
     parent did instead of inferring ``int64_t`` from the literal."""
@@ -1384,12 +1491,97 @@ def test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type():
 
     assert sdfg.apply_transformations(LoopToMap) == 1
 
-    nested = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
+    nested = next(n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
     assert nested.sdfg.symbols["j"] == dace.int32
     assert "int64_t j;" not in "\n".join(obj.clean_code for obj in sdfg.generate_code())
     A = np.zeros(10)
     sdfg(A=A, start=7)
     assert np.array_equal(A, np.array([1.0] + [7.0] * 9))
+
+
+def nested_body_with_inner_sweep(name: str):
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("b", [21], dace.float64)
+    loop = LoopRegion("outer", "i < 9", "i", "i = 0", "i = i + 1", sdfg=sdfg)
+    sdfg.add_node(loop, is_start_block=True)
+    inner = dace.SDFG(f"{name}_body")
+    inner.add_symbol("i", dace.int32)
+    inner.add_array("b", [21], dace.float64)
+    sweep = LoopRegion("sweep", "j < 4", "j", "j = 0", "j = j + 1", sdfg=inner)
+    inner.add_node(sweep, is_start_block=True)
+    st = sweep.add_state("write", is_start_block=True)
+    t = st.add_tasklet("store", {}, {"o"}, "o = i")
+    st.add_edge(t, "o", st.add_write("b"), None, dace.Memlet("b[2 * i + j]"))
+    body = loop.add_state("body", is_start_block=True)
+    nsdfg = body.add_nested_sdfg(inner, {}, {"b": None}, symbol_mapping={"i": "i"})
+    body.add_edge(nsdfg, "b", body.add_write("b"), None, dace.Memlet("b[0:21]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_nested_write_offset_by_an_inner_iterator_keeps_the_loop():
+    """``b[2 * i + j]`` written by a nested loop over ``j`` overlaps the next iteration's writes."""
+    sdfg = nested_body_with_inner_sweep("nested_inner_sweep_write")
+    sdfg.apply_transformations_repeated(LoopToMap)
+    assert any(isinstance(n, LoopRegion) and n.label == "outer" for n in sdfg.nodes())
+    b = np.zeros(21)
+    sdfg(b=b)
+    expected = np.zeros(21)
+    for i in range(9):
+        for j in range(4):
+            expected[2 * i + j] = i
+    assert np.allclose(b, expected)
+
+
+def test_a_read_is_judged_against_the_facts_of_the_loop_not_of_the_read():
+    """``B[0] = A[1]`` runs under ``i == 0`` only, while ``A[i] = i`` runs in every iteration: iteration 1 writes the
+    ``A[1]`` iteration 0 reads. Under the guard's ``i == 0`` the write would look like ``A[0]`` alone and the loop
+    independent."""
+    sdfg = dace.SDFG("guarded_read_against_loop_writes")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", ["N"], dace.float64)
+    sdfg.add_array("B", ["N"], dace.float64)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    write = loop.add_state("write", is_start_block=True)
+    tasklet = write.add_tasklet("store", {}, {"out"}, "out = i")
+    write.add_edge(tasklet, "out", write.add_write("A"), None, dace.Memlet("A[i]"))
+    guard = ConditionalBlock("guard")
+    loop.add_node(guard)
+    loop.add_edge(write, guard, dace.InterstateEdge())
+    branch = ControlFlowRegion("first", sdfg=sdfg)
+    guard.add_branch(dace.properties.CodeBlock("i == 0"), branch)
+    read = branch.add_state("read", is_start_block=True)
+    copy_back = read.add_tasklet("copy", {"inp"}, {"out"}, "out = inp")
+    read.add_edge(read.add_read("A"), None, copy_back, "inp", dace.Memlet("A[1]"))
+    read.add_edge(copy_back, "out", read.add_write("B"), None, dace.Memlet("B[0]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(LoopToMap) == 0
+
+
+# Reproducer (never remove): the read and write sets counted a token, written and read at [0] every iteration, as a
+# loop-carried container, which could keep LoopToMap from lifting the loop (review of #2812)
+def test_a_dependency_token_in_the_body_does_not_block_the_map():
+    """A token orders two tasklets within one iteration and carries no data across iterations."""
+    sdfg = dace.SDFG("loop_to_map_token")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("B", [8], dace.float64)
+    loop = LoopRegion("loop", "i < 8", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    reader = body.add_tasklet("reader", {"a"}, {"b"}, "b = a")
+    writer = body.add_tasklet("writer", {}, {"o"}, "o = 42")
+    body.add_edge(body.add_read("A"), None, reader, "a", dace.Memlet("A[i]"))
+    body.add_edge(reader, "b", body.add_write("B"), None, dace.Memlet("B[i]"))
+    body.add_edge(writer, "o", body.add_write("A"), None, dace.Memlet("A[i]"))
+    body.add_order(reader, writer)
+
+    assert sdfg.apply_transformations_repeated(LoopToMap) == 1
+    a = np.arange(8, dtype=np.float64)
+    b = np.zeros(8)
+    sdfg(A=a, B=b)
+    assert np.array_equal(b, np.arange(8)) and np.all(a == 42)
 
 
 @dace.program
@@ -1486,6 +1678,8 @@ if __name__ == "__main__":
     test_ranges_written_by_two_iterations_stay_a_loop(write_tiles, 1)
     test_ranges_written_by_two_iterations_stay_a_loop(write_clamped_tiles, 1)
     test_descending_strided_loop_visits_the_same_elements()
+    test_nested_write_offset_by_an_inner_iterator_keeps_the_loop()
+    test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type()
     test_transient_read_only_on_interstate_edges_of_two_loops()
     test_symbol_assigned_in_every_branch_before_its_read()
     parser = argparse.ArgumentParser()
@@ -1528,8 +1722,11 @@ if __name__ == "__main__":
     test_nested_sdfg_nested_loop()
     test_stride_symbol_propagated_to_nested_sdfg()
     test_loop_to_map_with_loop_invariant_if()
+    test_invariant_sized_temporary_is_privatized_per_iteration()
+    test_shared_temporary_read_after_loop_stays_sequential()
     test_dynamic_write_slab_separated_by_iteration_var()
     test_refuse_when_body_assigns_loop_range_symbol()
+    test_symbolic_step_of_unknown_sign_stays_a_loop()
     test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type()
 
 
@@ -1568,3 +1765,6 @@ def test_conditional_body_does_not_crash_the_match():
     sdfg(A=A)
     expected = np.array([(i + 1) if i % 2 == 0 else (i + 2) for i in range(20)], dtype=np.float64)
     assert np.allclose(A, expected)
+    test_refusal_reason_follows_block_order_not_memory_addresses()
+    test_a_read_is_judged_against_the_facts_of_the_loop_not_of_the_read()
+    test_a_dependency_token_in_the_body_does_not_block_the_map()

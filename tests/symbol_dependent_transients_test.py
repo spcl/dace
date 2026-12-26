@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 import pytest
 
@@ -51,8 +52,8 @@ def _make_sdfg(name, storage=dace.dtypes.StorageType.CPU_Heap, isview=False):
         rednode.implementation = "CUDA (device)"
     body2_state.add_node(rednode)
     write_tmp2 = body2_state.add_write("tmp2")
-    body2_state.add_nedge(read_tmp1, rednode, dace.Memlet.from_array("tmp1", tmp1))
-    body2_state.add_nedge(rednode, write_tmp2, dace.Memlet("tmp2[0]"))
+    body2_state.add_edge(read_tmp1, None, rednode, "_in", dace.Memlet.from_array("tmp1", tmp1))
+    body2_state.add_edge(rednode, "_out", write_tmp2, None, dace.Memlet("tmp2[0]"))
 
     read_tmp2 = body3_state.add_read("tmp2")
     write_b = body3_state.add_write("B")
@@ -153,25 +154,6 @@ def test_symbol_dependent_pinned_array():
     assert np.allclose(B, B_ref)
 
 
-@pytest.mark.skip("Invalid address accessed in kernel")  # @pytest.mark.gpu
-def test_symbol_dependent_gpu_view():
-    # NOTE: This test cannot produce the correct result since the input
-    # data of the reduction are not contiguous and cub:reduce doesn't support
-    # such data.
-    A = np.random.randn(10, 10, 10)
-    B = np.ndarray(10, dtype=np.float64)
-    sdfg = _make_sdfg("symbol_dependent_gpu_view", storage=dace.dtypes.StorageType.GPU_Global, isview=True)
-    # Compile manually to avoid simplification
-    sdfg_exec = sdfg.compile()
-    sdfg_exec(A=A, B=B, N=10)
-    del sdfg_exec
-    B_ref = np.ndarray(10, dtype=np.float64)
-    for i in range(10):
-        tmp = A[2:-2, 2:-2, i:]
-        B_ref[i] = np.sum(tmp)
-    assert np.allclose(B, B_ref)
-
-
 def test_symbol_dependent_array_in_map():
 
     @dace.program
@@ -186,9 +168,6 @@ def test_symbol_dependent_array_in_map():
     sdfg = symbol_dependent_array_in_map.to_sdfg(simplify=False)
     sdfg.apply_transformations_repeated(interstate.StateFusion)
     sdfg.apply_transformations_repeated(interstate.InlineSDFG)
-    # NOTE: Temporary fix for issue with symbols/free_symbols
-    if "i" in sdfg.free_symbols:
-        sdfg.remove_symbol("i")
     func = sdfg.compile()
     A = np.random.randn(10).astype(np.float32)
     val = func(A=A)
@@ -203,5 +182,4 @@ if __name__ == "__main__":
     test_symbol_dependent_cpu_view()
     test_symbol_dependent_gpu_global_array()
     test_symbol_dependent_pinned_array()
-    # test_symbol_dependent_gpu_view()
     test_symbol_dependent_array_in_map()

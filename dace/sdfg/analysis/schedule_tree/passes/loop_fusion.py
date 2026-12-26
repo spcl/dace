@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fusing coarse sibling loops so that the data they share is reused while it is still in cache."""
 
 import copy
@@ -401,7 +402,11 @@ def _rename_symbol(scope: tn.ScheduleTreeNode, old: str, new: str) -> None:
     def all_renamed(memlets: dict[str, Memlet] | MemletSet) -> dict[str, Memlet] | MemletSet:
         if isinstance(memlets, dict):
             return {connector: renamed(memlet) for connector, memlet in memlets.items()}
-        return MemletSet(renamed(memlet) for memlet in memlets)
+        return MemletSet(
+            (renamed(memlet) for memlet in memlets),
+            facts=memlets.facts,
+            intersection_is_contained=memlets.intersection_is_contained,
+        )
 
     for node in scope.preorder_traversal():
         if isinstance(node, (tn.TaskletNode, tn.LibraryCall)):

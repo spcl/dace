@@ -1,0 +1,883 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tests for the WCR -> OpenMP ``reduction(...)`` codegen extension.
+
+The CPU codegen emits ``#pragma omp parallel for reduction(op:var)`` for WCR
+write-edges that target a true ``Scalar`` descriptor outside a parallel map,
+*and* skips the per-edge ``reduce_atomic`` emission for the same target --
+the OMP runtime privatizes the variable per thread and tree-reduces at the
+end, so an extra atomic add is strictly wasted work.
+"""
+
+import os
+import re
+import shutil
+
+import numpy as np
+import pytest
+
+import dace
+from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
+
+N = dace.symbol("N")
+
+
+def _build_wcr_scalar_sum(dtype=dace.float64) -> dace.SDFG:
+    """Hand-built SDFG: scalar 'acc' accumulated via WCR from a parallel map.
+
+    Done by hand (rather than from a @dace.program) so the accumulator is a
+    true Scalar descriptor -- the shape the OMP reduction clause requires.
+    """
+    sdfg = dace.SDFG("wcr_scalar_sum_" + dtype.to_string())
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("src", [N], dtype)
+    sdfg.add_array("out", [1], dtype)
+    sdfg.add_scalar("acc", dtype, transient=True)
+
+    # init: acc = 0
+    init = sdfg.add_state("init", is_start_block=True)
+    t0 = init.add_tasklet("seed", {}, {"o"}, "o = 0.0")
+    init.add_edge(t0, "o", init.add_write("acc"), None, dace.Memlet("acc[0]"))
+
+    # map: parallel for i: WCR-+= src[i] -> acc
+    map_state = sdfg.add_state("map_state")
+    sdfg.add_edge(init, map_state, dace.InterstateEdge())
+    me, mx = map_state.add_map("m", dict(i="0:N"), schedule=dace.ScheduleType.CPU_Multicore)
+    t = map_state.add_tasklet("acc", {"v"}, {"r"}, "r = v")
+    src_an = map_state.add_read("src")
+    acc_an = map_state.add_write("acc")
+    map_state.add_memlet_path(src_an, me, t, dst_conn="v", memlet=dace.Memlet("src[i]"))
+    map_state.add_memlet_path(t, mx, acc_an, src_conn="r", memlet=dace.Memlet("acc[0]", wcr="lambda a, b: a + b"))
+
+    # writeback: out[0] = acc
+    post = sdfg.add_state("post")
+    sdfg.add_edge(map_state, post, dace.InterstateEdge())
+    t1 = post.add_tasklet("wb", {"i"}, {"o"}, "o = i")
+    post.add_edge(post.add_read("acc"), None, t1, "i", dace.Memlet("acc[0]"))
+    post.add_edge(t1, "o", post.add_write("out"), None, dace.Memlet("out[0]"))
+
+    sdfg.validate()
+    return sdfg
+
+
+def _compile_and_read_src(sdfg: dace.SDFG):
+    """Compile the SDFG and return ``(csdfg, generated_cpp_source)``."""
+    # Only the sources: on NFS a loaded library of an earlier test leaves .nfs files that rmtree of the
+    # whole folder cannot delete. Compiling rewrites the sources, so the read below sees this compile.
+    shutil.rmtree(os.path.join(sdfg.build_folder, "src"), ignore_errors=True)
+    csdfg = sdfg.compile()
+    src_path = os.path.join(sdfg.build_folder, "src", "cpu", sdfg.name + ".cpp")
+    assert os.path.exists(src_path), src_path
+    with open(src_path) as f:
+        return csdfg, f.read()
+
+
+def test_complex_scalar_wcr_declares_reduction():
+    """A complex scalar accumulator takes the ``declare reduction``: a plain
+    ``reduction(+:acc)`` on ``dace::complex128`` does not compile (NestForge newdxx_g)."""
+    sdfg = _build_wcr_scalar_sum(dace.complex128)
+    csdfg, src = _compile_and_read_src(sdfg)
+    assert "declare reduction(cpf_cadd : dace::complex128" in src
+    src_in = np.random.default_rng(0).random(64) * (1 + 2j)
+    out = np.zeros(1, np.complex128)
+    csdfg(src=src_in, out=out, N=64)
+    assert np.isclose(out[0], src_in.sum())
+
+
+def test_multiple_omp_reducible_targets_emit_multiple_clauses():
+    """With 2+ scalar WCR targets in one map, each qualifying accumulator gets its own
+    ``reduction(op:var)`` clause on the same pragma -- multi-target reduction is valid
+    OpenMP (the single-target cap was dropped in c1f38eedc). The atomic path is skipped
+    for the covered targets."""
+    sdfg = dace.SDFG("wcr_two_scalars")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("src", [N], dace.float64)
+    sdfg.add_scalar("acc1", dace.float64, transient=True)
+    sdfg.add_scalar("acc2", dace.float64, transient=True)
+    sdfg.add_array("out1", [1], dace.float64)
+    sdfg.add_array("out2", [1], dace.float64)
+
+    init = sdfg.add_state("init", is_start_block=True)
+    init.add_edge(
+        init.add_tasklet("z1", {}, {"o"}, "o = 0.0"), "o", init.add_write("acc1"), None, dace.Memlet("acc1[0]")
+    )
+    init.add_edge(
+        init.add_tasklet("z2", {}, {"o"}, "o = 0.0"), "o", init.add_write("acc2"), None, dace.Memlet("acc2[0]")
+    )
+
+    ms = sdfg.add_state("ms")
+    sdfg.add_edge(init, ms, dace.InterstateEdge())
+    me, mx = ms.add_map("m", dict(i="0:N"), schedule=dace.ScheduleType.CPU_Multicore)
+    t = ms.add_tasklet("two", {"v"}, {"r1": None, "r2": None}, "r1 = v; r2 = 2.0 * v")
+    ms.add_memlet_path(ms.add_read("src"), me, t, dst_conn="v", memlet=dace.Memlet("src[i]"))
+    ms.add_memlet_path(
+        t, mx, ms.add_write("acc1"), src_conn="r1", memlet=dace.Memlet("acc1[0]", wcr="lambda a, b: a + b")
+    )
+    ms.add_memlet_path(
+        t, mx, ms.add_write("acc2"), src_conn="r2", memlet=dace.Memlet("acc2[0]", wcr="lambda a, b: a + b")
+    )
+
+    post = sdfg.add_state("post")
+    sdfg.add_edge(ms, post, dace.InterstateEdge())
+    for tag in ("1", "2"):
+        wb = post.add_tasklet("wb" + tag, {"i"}, {"o"}, "o = i")
+        post.add_edge(post.add_read("acc" + tag), None, wb, "i", dace.Memlet("acc" + tag + "[0]"))
+        post.add_edge(wb, "o", post.add_write("out" + tag), None, dace.Memlet("out" + tag + "[0]"))
+
+    sdfg.validate()
+    csdfg, src = _compile_and_read_src(sdfg)
+    pragma_lines = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
+    assert any("reduction(+:acc1)" in l and "reduction(+:acc2)" in l for l in pragma_lines), (
+        "expected reduction(+:acc1) and reduction(+:acc2) on one pragma -- got:\n" + "\n".join(pragma_lines)
+    )
+    assert "reduce_atomic" not in src, "covered reduction targets must skip the atomic path"
+
+
+def _build_op_sdfg(op_name: str, wcr: str, dtype: dace.typeclass, init: str) -> dace.SDFG:
+    """Scalar accumulator with a configurable WCR op, dtype, and seed value.
+
+    :param op_name: Tag for the SDFG name (no spaces).
+    :param wcr: WCR lambda string (e.g. ``'lambda a, b: a + b'``).
+    :param dtype: DaCe element type for ``src`` / ``acc`` / ``out``.
+    :param init: Tasklet code for the seed write (e.g. ``'o = 0.0'``).
+    """
+    sdfg = dace.SDFG(f"wcr_scalar_{op_name}")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("src", [N], dtype)
+    sdfg.add_array("out", [1], dtype)
+    sdfg.add_scalar("acc", dtype, transient=True)
+
+    init_state = sdfg.add_state("init", is_start_block=True)
+    t0 = init_state.add_tasklet("seed", {}, {"o"}, init)
+    init_state.add_edge(t0, "o", init_state.add_write("acc"), None, dace.Memlet("acc[0]"))
+
+    ms = sdfg.add_state("ms")
+    sdfg.add_edge(init_state, ms, dace.InterstateEdge())
+    me, mx = ms.add_map("m", dict(i="0:N"), schedule=dace.ScheduleType.CPU_Multicore)
+    t = ms.add_tasklet("acc", {"v"}, {"r"}, "r = v")
+    ms.add_memlet_path(ms.add_read("src"), me, t, dst_conn="v", memlet=dace.Memlet("src[i]"))
+    ms.add_memlet_path(t, mx, ms.add_write("acc"), src_conn="r", memlet=dace.Memlet("acc[0]", wcr=wcr))
+
+    post = sdfg.add_state("post")
+    sdfg.add_edge(ms, post, dace.InterstateEdge())
+    wb = post.add_tasklet("wb", {"i"}, {"o"}, "o = i")
+    post.add_edge(post.add_read("acc"), None, wb, "i", dace.Memlet("acc[0]"))
+    post.add_edge(wb, "o", post.add_write("out"), None, dace.Memlet("out[0]"))
+    sdfg.validate()
+    return sdfg
+
+
+_FLOAT_RNG = np.random.default_rng(42)
+
+
+def _f64_rand(n):
+    """Bounded floats so Product / Min / Max don't overflow or saturate."""
+    return _FLOAT_RNG.uniform(0.9, 1.1, size=n)
+
+
+def _i32_rand(n):
+    return np.random.default_rng(7).integers(0, 16, size=n, dtype=np.int32)
+
+
+def _bool_rand_mostly_true(n):
+    """Mostly True so Logical_And does not degenerate to a constant False oracle."""
+    arr = np.random.default_rng(11).choice([True, False], size=n, p=[0.95, 0.05])
+    return arr.astype(np.bool_)
+
+
+def _bool_rand_mostly_false(n):
+    """Mostly False so Logical_Or does not degenerate to a constant True oracle."""
+    arr = np.random.default_rng(13).choice([True, False], size=n, p=[0.05, 0.95])
+    return arr.astype(np.bool_)
+
+
+# Tuple layout: op_name, wcr_lambda, expected_clause_op, dtype, init_tasklet_body,
+# np_input_generator, np_oracle_callable, scalar_compare_callable. The
+# expected_clause_op is the EXACT substring that must appear in the
+# ``reduction(<op>:acc)`` clause of the emitted OMP pragma, jointly pinning
+# detect_reduction_type's WCR-lambda -> ReductionType mapping AND the
+# _REDUCTION_TO_OMP_OP table.
+PER_OP_CASES = [
+    ("sum", "lambda a, b: a + b", "+", dace.float64, "o = 0.0", _f64_rand, lambda x: float(x.sum()), np.isclose),
+    ("product", "lambda a, b: a * b", "*", dace.float64, "o = 1.0", _f64_rand, lambda x: float(x.prod()), np.isclose),
+    ("min", "lambda a, b: min(a, b)", "min", dace.float64, "o = 1e9", _f64_rand, lambda x: float(x.min()), np.isclose),
+    ("max", "lambda a, b: max(a, b)", "max", dace.float64, "o = -1e9", _f64_rand, lambda x: float(x.max()), np.isclose),
+    (
+        "band",
+        "lambda a, b: a & b",
+        "&",
+        dace.int32,
+        "o = -1",
+        _i32_rand,
+        lambda x: int(np.bitwise_and.reduce(x)),
+        lambda a, b: int(a) == int(b),
+    ),
+    (
+        "bor",
+        "lambda a, b: a | b",
+        "|",
+        dace.int32,
+        "o = 0",
+        _i32_rand,
+        lambda x: int(np.bitwise_or.reduce(x)),
+        lambda a, b: int(a) == int(b),
+    ),
+    (
+        "bxor",
+        "lambda a, b: a ^ b",
+        "^",
+        dace.int32,
+        "o = 0",
+        _i32_rand,
+        lambda x: int(np.bitwise_xor.reduce(x)),
+        lambda a, b: int(a) == int(b),
+    ),
+    (
+        "land",
+        "lambda a, b: a and b",
+        "&&",
+        dace.int32,
+        "o = 1",
+        lambda n: _bool_rand_mostly_true(n).astype(np.int32),
+        lambda x: int(bool(np.all(x))),
+        lambda a, b: bool(int(a)) == bool(int(b)),
+    ),
+    (
+        "lor",
+        "lambda a, b: a or b",
+        "||",
+        dace.int32,
+        "o = 0",
+        lambda n: _bool_rand_mostly_false(n).astype(np.int32),
+        lambda x: int(bool(np.any(x))),
+        lambda a, b: bool(int(a)) == bool(int(b)),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "op_name,wcr,expected_op,dtype,init,gen_input,oracle,compare", PER_OP_CASES, ids=[c[0] for c in PER_OP_CASES]
+)
+def test_per_operator_emits_correct_omp_reduction_clause(
+    op_name, wcr, expected_op, dtype, init, gen_input, oracle, compare
+):
+    """Each supported WCR op must emit ``reduction(<op>:acc)``, suppress per-iter
+    ``reduce_atomic`` on the covered target, pair with ``simd`` (except ``min``/``max``,
+    and never with an ``if(...)`` clause), and compute the right numerical result.
+    """
+    sdfg = _build_op_sdfg(op_name, wcr, dtype, init)
+    csdfg, src = _compile_and_read_src(sdfg)
+
+    pragma_lines = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
+    target_clause = f"reduction({expected_op}:"
+    assert any(target_clause in l for l in pragma_lines), (
+        f"expected '{target_clause}' clause for op '{op_name}' (wcr={wcr!r}); got pragmas:\n" + "\n".join(pragma_lines)
+    )
+
+    bad = [l for l in src.splitlines() if "reduce_atomic" in l and "acc" in l]
+    assert not bad, f"{op_name}: per-iter atomic on covered target:\n" + "\n".join(bad)
+
+    red_pragmas = [l for l in src.splitlines() if "reduction(" in l and "#pragma omp" in l and "declare" not in l]
+    assert red_pragmas, f"{op_name}: no reduction pragma emitted"
+    wants_simd = expected_op not in ("min", "max")
+    for line in red_pragmas:
+        assert (" simd " in line) == wants_simd, (
+            f"{op_name}: expected simd={wants_simd} on the combined construct; got: {line.strip()}"
+        )
+        assert not re.search(r"\bif\s*\(", line), f"{op_name}: if-clause on a combined construct: {line.strip()}"
+
+    n = 1024
+    src_arr = gen_input(n)
+    out = np.zeros(1, dtype=src_arr.dtype)
+    csdfg(src=src_arr, out=out, N=n)
+    expected = oracle(src_arr)
+    assert compare(out[0], expected), f"{op_name}: got {out[0]}, expected {expected}"
+
+
+def test_unsupported_op_falls_back_to_atomic():
+    """A WCR op outside _REDUCTION_TO_OMP_OP (here subtraction, which OpenMP
+    does NOT support as a reduction operator -- ``a - b`` is not associative)
+    must fall through to the existing atomic-add path. No reduction clause;
+    the atomic is the only correctness guarantee."""
+    sdfg = _build_op_sdfg("sub", "lambda a, b: a - b", dace.float64, "o = 0.0")
+    _, src = _compile_and_read_src(sdfg)
+    pragma_lines = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
+    assert not any("reduction(" in l for l in pragma_lines), (
+        "expected NO reduction clause for an unsupported op; got:\n" + "\n".join(pragma_lines)
+    )
+    assert any("reduce_atomic" in l and "acc" in l for l in src.splitlines()), (
+        "expected reduce_atomic on 'acc' as fallback when no reduction clause is emitted"
+    )
+
+
+def test_length_one_array_target_reduces_in_a_local_scalar():
+    """A length-1 ``Array`` accumulator (``arr[0]``) is emitted by DaCe as a
+    ``T*`` pointer slot, which OpenMP's ``reduction(...)`` clause cannot name
+    (it needs a scalar VARIABLE). The map reduces into a local scalar loaded from
+    and stored back to ``acc[0]`` instead, with no atomic.
+
+    ``acc`` is deliberately NOT transient. ``compiler.cpu.implementation`` defaults to
+    ``experimental_readable``, whose pipeline runs ``ConvertLengthOneArraysToScalars`` before
+    codegen -- so a length-1 TRANSIENT array never reaches the reduction detector as an Array at
+    all; it arrives as a genuine ``double acc;`` for which ``reduction(+:acc)`` is both legal and
+    what we want. That conversion is ``transient_only``, because a non-transient descriptor is the
+    call contract, so a non-transient length-1 array is the case that still reaches the detector as
+    a pointer -- i.e. the one this test is about."""
+    sdfg = dace.SDFG("wcr_len1_array_target")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("src", [N], dace.float64)
+    sdfg.add_array("acc", [1], dace.float64)  # length-1 Array, NOT Scalar, NOT transient
+    sdfg.add_array("out", [1], dace.float64)
+
+    init = sdfg.add_state("init", is_start_block=True)
+    t0 = init.add_tasklet("seed", {}, {"o"}, "o = 0.0")
+    init.add_edge(t0, "o", init.add_write("acc"), None, dace.Memlet("acc[0]"))
+
+    ms = sdfg.add_state("ms")
+    sdfg.add_edge(init, ms, dace.InterstateEdge())
+    me, mx = ms.add_map("m", dict(i="0:N"), schedule=dace.ScheduleType.CPU_Multicore)
+    t = ms.add_tasklet("acc", {"v"}, {"r"}, "r = v")
+    ms.add_memlet_path(ms.add_read("src"), me, t, dst_conn="v", memlet=dace.Memlet("src[i]"))
+    ms.add_memlet_path(t, mx, ms.add_write("acc"), src_conn="r", memlet=dace.Memlet("acc[0]", wcr="lambda a, b: a + b"))
+
+    post = sdfg.add_state("post")
+    sdfg.add_edge(ms, post, dace.InterstateEdge())
+    wb = post.add_tasklet("wb", {"i"}, {"o"}, "o = i")
+    post.add_edge(post.add_read("acc"), None, wb, "i", dace.Memlet("acc[0]"))
+    post.add_edge(wb, "o", post.add_write("out"), None, dace.Memlet("out[0]"))
+    sdfg.validate()
+
+    _, src = _compile_and_read_src(sdfg)
+    pragma_lines = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
+    assert any(re.search(r"reduction\(\+:__red_\w*acc\)", l) for l in pragma_lines), "\n".join(pragma_lines)
+    assert "reduce_atomic" not in src, "a held one-element accumulator must not fall back to atomics"
+    values = np.random.default_rng(13).standard_normal(1000)
+    out = np.zeros(1)
+    sdfg(src=values, acc=np.zeros(1), out=out, N=1000)
+    assert np.allclose(out[0], values.sum())
+
+
+def test_persistent_scalar_target_falls_back_to_atomic():
+    """A WCR scalar accumulator that is PERSISTENT is emitted as a state-struct
+    member (``__state->acc``), which is not a valid ``reduction(op:var)`` lvalue.
+    Detection must refuse it (no reduction clause) and the atomic path is the
+    correct fallback. Regression: canonicalize's finalize made the go_fast
+    ``trace`` accumulator persistent, so codegen emitted
+    ``reduction(+:__state->__0_trace)`` and the kernel failed to compile."""
+    sdfg = _build_wcr_scalar_sum()
+    sdfg.arrays["acc"].lifetime = dace.dtypes.AllocationLifetime.Persistent
+    sdfg.arrays["acc"].storage = dace.dtypes.StorageType.CPU_Heap
+    sdfg.validate()
+
+    csdfg, src = _compile_and_read_src(sdfg)
+    pragma_lines = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
+    assert not any("reduction(" in l for l in pragma_lines), (
+        "expected NO reduction clause for a persistent (state-resident) target; got:\n" + "\n".join(pragma_lines)
+    )
+    # The illegal ``reduction(+:__state->...)`` lvalue must never be emitted.
+    assert "reduction(+:__state->" not in src, "emitted an illegal OMP reduction on a state-struct member"
+    # The atomic path is the fallback that keeps the persistent reduction correct.
+    assert any("reduce_atomic" in l for l in src.splitlines()), (
+        "expected reduce_atomic fallback for the persistent target"
+    )
+
+    # End-to-end: the atomic fallback still computes the sum correctly.
+    n = 1024
+    rng = np.random.default_rng(0)
+    src_arr = rng.random(n)
+    out = np.array([0.0])
+    csdfg(src=src_arr, out=out, N=n)
+    assert np.isclose(float(out[0]), float(src_arr.sum()))
+
+
+def test_mixed_copy_and_reduce_map():
+    """A single parallel map that BOTH copies element-wise (``a[i] = b[i]``) AND
+    reduces (``d += c[i]``, a scalar WCR) must codegen correctly: the OMP pragma gets
+    a ``reduction(+:d)`` clause for the scalar accumulator while the parallel-for still
+    writes ``a[i]`` element-wise. This is the azimint-shaped "copy + reduce in one map"
+    that the canon round-trip mishandles -- here we pin that the *codegen* of the
+    well-formed (WCR) shape is correct."""
+    N = dace.symbol("N")
+    sdfg = dace.SDFG("mixed_copy_reduce")
+    sdfg.add_symbol("N", dace.int64)
+    for arr in ("b", "c", "a"):
+        sdfg.add_array(arr, [N], dace.float64)
+    sdfg.add_scalar("d", dace.float64, transient=True)
+    sdfg.add_array("out", [1], dace.float64)
+
+    init = sdfg.add_state("init", is_start_block=True)
+    t0 = init.add_tasklet("seed", {}, {"o"}, "o = 0.0")
+    init.add_edge(t0, "o", init.add_write("d"), None, dace.Memlet("d[0]"))
+
+    ms = sdfg.add_state("ms")
+    sdfg.add_edge(init, ms, dace.InterstateEdge())
+    me, mx = ms.add_map("m", dict(i="0:N"), schedule=dace.ScheduleType.CPU_Multicore)
+    # element-wise copy a[i] = b[i]
+    tcopy = ms.add_tasklet("copy", {"bi"}, {"ai"}, "ai = bi")
+    ms.add_memlet_path(ms.add_read("b"), me, tcopy, dst_conn="bi", memlet=dace.Memlet("b[i]"))
+    ms.add_memlet_path(tcopy, mx, ms.add_write("a"), src_conn="ai", memlet=dace.Memlet("a[i]"))
+    # scalar reduction d += c[i]
+    tred = ms.add_tasklet("red", {"ci"}, {"r"}, "r = ci")
+    ms.add_memlet_path(ms.add_read("c"), me, tred, dst_conn="ci", memlet=dace.Memlet("c[i]"))
+    ms.add_memlet_path(tred, mx, ms.add_write("d"), src_conn="r", memlet=dace.Memlet("d[0]", wcr="lambda a, b: a + b"))
+
+    post = sdfg.add_state("post")
+    sdfg.add_edge(ms, post, dace.InterstateEdge())
+    twb = post.add_tasklet("wb", {"i"}, {"o"}, "o = i")
+    post.add_edge(post.add_read("d"), None, twb, "i", dace.Memlet("d[0]"))
+    post.add_edge(twb, "o", post.add_write("out"), None, dace.Memlet("out[0]"))
+    sdfg.validate()
+
+    csdfg, src = _compile_and_read_src(sdfg)
+    pragma_lines = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
+    assert any("reduction(+:" in l for l in pragma_lines), (
+        "expected reduction(+:d) on the copy+reduce map; got:\n" + "\n".join(pragma_lines)
+    )
+
+    n = 256
+    rng = np.random.default_rng(0)
+    b, c = rng.random(n), rng.random(n)
+    a, out = np.zeros(n), np.zeros(1)
+    csdfg(b=b, c=c, a=a, out=out, N=n)
+    assert np.allclose(a, b), "element-wise copy a[i]=b[i] wrong"
+    assert np.isclose(float(out[0]), float(c.sum())), "scalar reduction d=sum(c) wrong"
+
+
+def test_mixed_copy_and_product_reduce_detects_star_op():
+    """Op detection from the WCR edge: a map that copies (``a[i] = b[i]``) AND multiplies
+    (``p *= c[i]``) must emit ``reduction(*:p)`` -- the operator is read from the WCR
+    lambda (``a * b``), NOT hardcoded to ``+``. The element-wise copy coexists."""
+    N = dace.symbol("N")
+    sdfg = dace.SDFG("mixed_copy_prod")
+    sdfg.add_symbol("N", dace.int64)
+    for arr in ("b", "c", "a"):
+        sdfg.add_array(arr, [N], dace.float64)
+    sdfg.add_scalar("p", dace.float64, transient=True)
+    sdfg.add_array("out", [1], dace.float64)
+
+    init = sdfg.add_state("init", is_start_block=True)
+    t0 = init.add_tasklet("seed", {}, {"o"}, "o = 1.0")  # product identity
+    init.add_edge(t0, "o", init.add_write("p"), None, dace.Memlet("p[0]"))
+
+    ms = sdfg.add_state("ms")
+    sdfg.add_edge(init, ms, dace.InterstateEdge())
+    me, mx = ms.add_map("m", dict(i="0:N"), schedule=dace.ScheduleType.CPU_Multicore)
+    tcopy = ms.add_tasklet("copy", {"bi"}, {"ai"}, "ai = bi")
+    ms.add_memlet_path(ms.add_read("b"), me, tcopy, dst_conn="bi", memlet=dace.Memlet("b[i]"))
+    ms.add_memlet_path(tcopy, mx, ms.add_write("a"), src_conn="ai", memlet=dace.Memlet("a[i]"))
+    tred = ms.add_tasklet("red", {"ci"}, {"r"}, "r = ci")
+    ms.add_memlet_path(ms.add_read("c"), me, tred, dst_conn="ci", memlet=dace.Memlet("c[i]"))
+    ms.add_memlet_path(tred, mx, ms.add_write("p"), src_conn="r", memlet=dace.Memlet("p[0]", wcr="lambda a, b: a * b"))
+
+    post = sdfg.add_state("post")
+    sdfg.add_edge(ms, post, dace.InterstateEdge())
+    twb = post.add_tasklet("wb", {"i"}, {"o"}, "o = i")
+    post.add_edge(post.add_read("p"), None, twb, "i", dace.Memlet("p[0]"))
+    post.add_edge(twb, "o", post.add_write("out"), None, dace.Memlet("out[0]"))
+    sdfg.validate()
+
+    csdfg, src = _compile_and_read_src(sdfg)
+    pragma_lines = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
+    assert any("reduction(*:" in l for l in pragma_lines), (
+        "expected reduction(*:p) (op detected from WCR lambda ``a*b``); got:\n" + "\n".join(pragma_lines)
+    )
+    assert not any("reduction(+:" in l for l in pragma_lines), "must not emit '+'; the WCR op is '*'"
+
+    n = 64
+    rng = np.random.default_rng(1)
+    b = rng.random(n)
+    c = rng.random(n) * 0.5 + 0.75  # keep the product well-conditioned
+    a, out = np.zeros(n), np.zeros(1)
+    csdfg(b=b, c=c, a=a, out=out, N=n)
+    assert np.allclose(a, b), "element-wise copy a[i]=b[i] wrong"
+    assert np.isclose(float(out[0]), float(np.prod(c))), "product reduction p=prod(c) wrong"
+
+
+# Array folds: a copy per thread (the CPU ScatterReduce), committed with one atomic per element
+KK, NR, NM = 200, 5, 7
+
+
+def privatized(sd: dace.SDFG) -> dace.SDFG:
+    """``sd`` with every array fold of its parallel maps folded into a copy per thread, as ``cpu_specialize`` does."""
+    assert privatize_cpu_scatters(sd) is not None, "expected a fold a copy per thread can take"
+    return sd
+
+
+def fold_atomics(src: str) -> list[str]:
+    """The atomics of ``src`` outside the commit of a copy per thread: the fold itself must take none."""
+    return [line for line in src.splitlines() if "reduce_atomic" in line and "_thread_private_commit" not in line]
+
+
+def with_four_threads(run):
+    """``run()`` under four OpenMP threads: a race shows at several threads, not at one."""
+    old = os.environ.get("OMP_NUM_THREADS")
+    os.environ["OMP_NUM_THREADS"] = "4"
+    try:
+        return run()
+    finally:
+        if old is None:
+            os.environ.pop("OMP_NUM_THREADS", None)
+        else:
+            os.environ["OMP_NUM_THREADS"] = old
+
+
+def _build_wcr_array_sum(dtype, privatize: bool, wcr: str = "lambda a, b: a + b", strides=None) -> dace.SDFG:
+    """Hand-built target shape: an outer CPU_Multicore reduction map whose body writes
+    a WHOLE array ``A`` with WCR -- ``outer(k){ inner(i,j){ A[i,j] op= X[k,i,j] } }``.
+
+    The WCR memlet at the OUTER map exit covers ``A[0:NR,0:NM]`` (independent of ``k``). ``privatize`` folds it
+    into a copy of ``A`` per thread; ``strides`` forces a non-contiguous layout.
+    """
+    sd = dace.SDFG("wcr_arr_%s_%d_%s" % (dtype.to_string(), int(privatize), "s" if strides else "c"))
+    sd.add_array("X", [KK, NR, NM], dtype)
+    if strides is None:
+        sd.add_array("A", [NR, NM], dtype)
+    else:
+        sd.add_array("A", [NR, NM], dtype, strides=strides)
+    st = sd.add_state()
+    oe, ox = st.add_map("outer", dict(k="0:%d" % KK), schedule=dace.ScheduleType.CPU_Multicore)
+    ie, ix = st.add_map("inner", dict(i="0:%d" % NR, j="0:%d" % NM))
+    t = st.add_tasklet("acc", {"xin"}, {"aout"}, "aout = xin")
+    st.add_memlet_path(st.add_read("X"), oe, ie, t, dst_conn="xin", memlet=dace.Memlet(data="X", subset="k, i, j"))
+    st.add_memlet_path(
+        t, ix, ox, st.add_write("A"), src_conn="aout", memlet=dace.Memlet(data="A", subset="i, j", wcr=wcr)
+    )
+    sd.validate()
+    return privatized(sd) if privatize else sd
+
+
+def _run_arr(sd, X, A0):
+    A = A0.copy()
+    sd(X=X, A=A)
+    return A
+
+
+def test_array_wcr_folds_into_a_copy_per_thread():
+    """A whole-buffer WCR accumulator of a parallel map folds into a copy per thread with no atomic, and no
+    array-section clause: GCC places an array section's copy on the thread stack."""
+    sd = _build_wcr_array_sum(dace.float64, privatize=True)
+    _, src = _compile_and_read_src(sd)
+    assert "A_thread_private" in src, src
+    assert not fold_atomics(src), fold_atomics(src)
+    pragma = [l for l in src.splitlines() if "#pragma omp" in l]
+    assert not any("reduction(+:A[0:" in l for l in pragma), "\n".join(pragma)
+
+
+def test_array_wcr_unprivatized_keeps_the_atomic():
+    """Not privatized: no array-section clause; the atomic path emits as before."""
+    sd = _build_wcr_array_sum(dace.float64, privatize=False)
+    _, src = _compile_and_read_src(sd)
+    pragma = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
+    assert not any("[0:" in l and "reduction(" in l for l in pragma), (
+        "an array fold must NOT emit an array-section reduction clause -- got:\n" + "\n".join(pragma)
+    )
+    assert "reduce_atomic" in src, "an unprivatized array fold keeps the atomic path"
+
+
+def test_array_wcr_numerically_correct_omp4():
+    """OMP=4: the copy per thread is race-free and matches the sequential sum and the atomic result."""
+    rng = np.random.default_rng(2)
+    X = rng.standard_normal((KK, NR, NM))
+    A0 = rng.standard_normal((NR, NM))
+    ref = A0 + X.sum(axis=0)
+    got_on, got_off = with_four_threads(
+        lambda: (
+            _run_arr(_build_wcr_array_sum(dace.float64, privatize=True), X, A0),
+            _run_arr(_build_wcr_array_sum(dace.float64, privatize=False), X, A0),
+        )
+    )
+    assert np.allclose(got_on, ref), "privatized array reduction numerically wrong"
+    assert np.allclose(got_off, ref), "atomic array reduction numerically wrong"
+
+
+def test_complex_array_wcr_folds_into_a_copy_per_thread():
+    """Complex element type: the copy starts at the complex identity 0 and the result is right at OMP=4."""
+    sd = _build_wcr_array_sum(dace.complex128, privatize=True)
+    _, src = _compile_and_read_src(sd)
+    assert "dace::complex128(0.0, 0.0)" in src, "expected the complex sum identity"
+    assert not fold_atomics(src), fold_atomics(src)
+
+    rng = np.random.default_rng(3)
+    X = rng.standard_normal((KK, NR, NM)) + 1j * rng.standard_normal((KK, NR, NM))
+    A0 = np.zeros((NR, NM), np.complex128)
+    ref = A0 + X.sum(axis=0)
+    got = with_four_threads(lambda: _run_arr(_build_wcr_array_sum(dace.complex128, privatize=True), X, A0))
+    assert np.allclose(got, ref), "complex array reduction numerically wrong"
+
+
+def test_noncontiguous_array_target_is_right():
+    """A non-contiguous (transposed-stride) buffer folds right: the copy and the commit address it by its strides."""
+    rng = np.random.default_rng(4)
+    X = rng.standard_normal((KK, NR, NM))
+    A0 = rng.standard_normal((NR, NM))
+    got = np.asfortranarray(A0)
+    sd = _build_wcr_array_sum(dace.float64, privatize=True, strides=[1, NR])
+    with_four_threads(lambda: sd(X=X, A=got))
+    assert np.allclose(got, A0 + X.sum(axis=0))
+
+
+def test_complex_product_copy_starts_at_one():
+    """A complex ``*`` reduction's copy starts at the identity 1 (not 0)."""
+    sd = _build_wcr_array_sum(dace.complex128, privatize=True, wcr="lambda a, b: a * b")
+    _, src = _compile_and_read_src(sd)
+    assert "dace::complex128(1.0, 0.0)" in src, src
+
+
+def _build_wcr_array_sum_reads_target(dtype) -> dace.SDFG:
+    """Like :func:`_build_wcr_array_sum`, but the reducing tasklet ALSO READS ``A``
+    (input connector ``ain`` at ``A[i, j]``, nulled out of the value so numerics stay a
+    pure ``sum_k X``). Models polybench ``trisolv``, whose forward-substitution map
+    reduces into ``x[i]`` yet also reads ``x[j]``: a copy per thread starts at the identity,
+    so every read of ``A`` would see the private zero copy instead of the shared values --
+    silently wrong. When the reduction array is also read, it must keep the (correct) atomic path.
+    """
+    sd = dace.SDFG("wcr_arr_read_%s" % dtype.to_string())
+    sd.add_array("X", [KK, NR, NM], dtype)
+    sd.add_array("A", [NR, NM], dtype)
+    st = sd.add_state()
+    oe, ox = st.add_map("outer", dict(k="0:%d" % KK), schedule=dace.ScheduleType.CPU_Multicore)
+    ie, ix = st.add_map("inner", dict(i="0:%d" % NR, j="0:%d" % NM))
+    t = st.add_tasklet("acc", {"xin": None, "ain": None}, {"aout": None}, "aout = xin + 0 * ain")
+    st.add_memlet_path(st.add_read("X"), oe, ie, t, dst_conn="xin", memlet=dace.Memlet(data="X", subset="k, i, j"))
+    st.add_memlet_path(st.add_read("A"), oe, ie, t, dst_conn="ain", memlet=dace.Memlet(data="A", subset="i, j"))
+    st.add_memlet_path(
+        t,
+        ix,
+        ox,
+        st.add_write("A"),
+        src_conn="aout",
+        memlet=dace.Memlet(data="A", subset="i, j", wcr="lambda a, b: a + b"),
+    )
+    sd.validate()
+    return sd
+
+
+def test_array_wcr_read_target_keeps_the_atomic():
+    """A map that WCR-reduces into ``A`` AND reads ``A`` gets no copy per thread: the reads would see the copy's
+    identity. Regression for polybench ``trisolv`` (the ``-sum L[i,j]x[j]`` term was dropped, giving
+    ``x[i]=b[i]/L[i,i]``). It keeps the atomic path and matches the oracle."""
+    sd = _build_wcr_array_sum_reads_target(dace.float64)
+    assert privatize_cpu_scatters(sd) is None, "a fold whose map reads its target must not be privatized"
+    _, src = _compile_and_read_src(sd)
+    assert "reduce_atomic" in src
+
+    rng = np.random.default_rng(0)
+    X = rng.random((KK, NR, NM))
+    A0 = rng.random((NR, NM))
+    assert np.allclose(_run_arr(sd, X, A0), A0 + X.sum(axis=0)), "atomic fallback numerically wrong"
+
+
+def build_wcr_element_sum(elements, privatize: bool = True) -> dace.SDFG:
+    """An outer CPU_Multicore map over ``k`` accumulating ``X[k]`` into single ELEMENTS of ``A``, one
+    tasklet output per element -- tsvc ``s311``'s ``sum_out[0]`` of a length-N ``sum_out``."""
+    sd = dace.SDFG("wcr_elem_%d" % len(elements))
+    sd.add_array("X", [KK], dace.float64)
+    sd.add_array("A", [NR, NM], dace.float64)
+    st = sd.add_state()
+    me, mx = st.add_map("outer", dict(k="0:%d" % KK), schedule=dace.ScheduleType.CPU_Multicore)
+    outs = {"aout%d" % n: None for n in range(len(elements))}
+    t = st.add_tasklet("acc", {"xin"}, outs, "\n".join("%s = xin" % name for name in outs))
+    st.add_memlet_path(st.add_read("X"), me, t, dst_conn="xin", memlet=dace.Memlet(data="X", subset="k"))
+    write = st.add_write("A")
+    for name, (i, j) in zip(outs, elements):
+        st.add_memlet_path(
+            t,
+            mx,
+            write,
+            src_conn=name,
+            memlet=dace.Memlet(data="A", subset="%d, %d" % (i, j), wcr="lambda a, b: a + b"),
+        )
+    sd.validate()
+    return privatized(sd) if privatize else sd
+
+
+def test_array_wcr_of_one_element_folds_through_a_one_element_clause():
+    """s311: ``reduction(+:sum_out[0:LEN_1D])`` for a write to ``sum_out[0]`` gave every thread a
+    private copy of the whole array on its stack and overflowed it at judge size. The clause names only the
+    element written, as for a scalar, so no thread copies the array, and the fold takes no atomic."""
+    sd = build_wcr_element_sum([(2, 3)], privatize=False)
+    assert privatize_cpu_scatters(sd) is None
+    _, src = _compile_and_read_src(sd)
+    pragma = [line for line in src.splitlines() if "#pragma omp parallel for" in line]
+    assert any("reduction(+:A[17:1])" in line for line in pragma), "\n".join(pragma)
+    assert "A_thread_private" not in src, src
+    assert not fold_atomics(src), fold_atomics(src)
+    X = np.random.default_rng(3).standard_normal(KK)
+    A0 = np.random.default_rng(4).standard_normal((NR, NM))
+    ref = A0.copy()
+    ref[2, 3] += X.sum()
+    assert np.allclose(_run_arr(sd, X, A0), ref)
+
+
+# Reproducer: CPF fixes from the llr40 and scicomp prerender (f91e1cfe51)
+def test_view_wcr_target_emits_section_clause():
+    """s311's ``pure`` Reduce accumulates through a View of ``sum_out[0]``; a contiguous view reduces as a
+    section like the array it views instead of one contended atomic per element."""
+    sd = dace.SDFG("wcr_view_elem")
+    sd.add_array("X", [KK], dace.float64)
+    sd.add_array("A", [NR], dace.float64)
+    sd.add_view("V", [1], dace.float64)
+    st = sd.add_state()
+    me, mx = st.add_map("outer", dict(k="0:%d" % KK), schedule=dace.ScheduleType.CPU_Multicore)
+    t = st.add_tasklet("acc", {"xin"}, {"vout"}, "vout = xin")
+    st.add_memlet_path(st.add_read("X"), me, t, dst_conn="xin", memlet=dace.Memlet(data="X", subset="k"))
+    view = st.add_access("V")
+    st.add_memlet_path(t, mx, view, src_conn="vout", memlet=dace.Memlet(data="V", subset="0", wcr="lambda a, b: a + b"))
+    st.add_edge(view, None, st.add_write("A"), "views", dace.Memlet(data="A", subset="2"))
+    sd.validate()
+    _, src = _compile_and_read_src(sd)
+    pragma = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
+    assert any(re.search(r"reduction\(\+:\w+\[0:1\]\)", l) for l in pragma), "\n".join(pragma)
+    X = np.random.default_rng(7).standard_normal(KK)
+    A0 = np.random.default_rng(8).standard_normal(NR)
+    ref = A0.copy()
+    ref[2] += X.sum()
+    assert np.allclose(_run_arr(sd, X, A0), ref)
+
+
+def test_array_wcr_two_elements_of_one_array_share_one_copy():
+    """Two written elements of one array fold into one copy per thread."""
+    sd = build_wcr_element_sum([(0, 0), (4, 6)])
+    _, src = _compile_and_read_src(sd)
+    assert len(set(re.findall(r"\bA_thread_private\w*\s*=\s*dace::aligned_new_array", src))) == 1, src
+    X = np.random.default_rng(5).standard_normal(KK)
+    A0 = np.random.default_rng(6).standard_normal((NR, NM))
+    ref = A0.copy()
+    ref[0, 0] += X.sum()
+    ref[4, 6] += X.sum()
+    assert np.allclose(_run_arr(sd, X, A0), ref)
+
+
+def nest_in_root(inner: dace.SDFG) -> dace.SDFG:
+    """``inner`` as a nested SDFG of a root, the shape ``finalize_for_target`` leaves when it outlines a loop or
+    expands a library node. The nested SDFG sits under a one-trip map and has two states, as an outlined loop body
+    does, so codegen emits it as its own function rather than inlining it into the root."""
+    inner.add_state_before(inner.start_state, "entry")
+    root = dace.SDFG(inner.name + "_root")
+    for name, desc in inner.arrays.items():
+        root.add_datadesc(name, desc.clone())
+    st = root.add_state()
+    me, mx = st.add_map("team", dict(t="0:1"), schedule=dace.ScheduleType.Sequential)
+    node = st.add_nested_sdfg(inner, {"X"}, {"A"})
+    st.add_memlet_path(st.add_read("X"), me, node, dst_conn="X", memlet=dace.Memlet.from_array("X", root.arrays["X"]))
+    st.add_memlet_path(node, mx, st.add_write("A"), src_conn="A", memlet=dace.Memlet.from_array("A", root.arrays["A"]))
+    root.validate()
+    return root
+
+
+def test_a_fold_in_a_nested_sdfg_gets_a_copy_per_thread():
+    """A fold in a nested SDFG made after ``canonicalize`` is privatized like one at the top: the passes walk every
+    nested SDFG."""
+    root = privatized(nest_in_root(_build_wcr_array_sum(dace.complex128, privatize=False)))
+    _, src = _compile_and_read_src(root)
+    assert "A_thread_private" in src, src
+    assert not fold_atomics(src), fold_atomics(src)
+
+    rng = np.random.default_rng(5)
+    X = rng.standard_normal((KK, NR, NM)) + 1j * rng.standard_normal((KK, NR, NM))
+    A0 = rng.standard_normal((NR, NM)) + 1j * rng.standard_normal((NR, NM))
+    assert np.allclose(_run_arr(root, X, A0), A0 + X.sum(axis=0))
+
+
+def build_one_element_gather_sum() -> dace.SDFG:
+    """tsvc ``s4115`` as Alloy outlines it: ``acc[0] += a[i] * b[ip[i]]`` over a parallel map into a NON-transient
+    one-element array, the caller's pointer once the nest is a standalone function."""
+    sd = dace.SDFG("wcr_one_element_gather")
+    sd.add_symbol("N", dace.int64)
+    sd.add_array("a", [N], dace.float64)
+    sd.add_array("b", [N], dace.float64)
+    sd.add_array("ip", [N], dace.int32)
+    sd.add_array("acc", [1], dace.float64)
+    st = sd.add_state()
+    me, mx = st.add_map("m", dict(i="0:N"), schedule=dace.ScheduleType.CPU_Multicore)
+    t = st.add_tasklet("mul", dict.fromkeys(("ai", "bs", "ix")), {"r": None}, "r = ai * bs[ix]")
+    st.add_memlet_path(st.add_read("a"), me, t, dst_conn="ai", memlet=dace.Memlet("a[i]"))
+    st.add_memlet_path(st.add_read("b"), me, t, dst_conn="bs", memlet=dace.Memlet("b[0:N]"))
+    st.add_memlet_path(st.add_read("ip"), me, t, dst_conn="ix", memlet=dace.Memlet("ip[i]"))
+    st.add_memlet_path(t, mx, st.add_write("acc"), src_conn="r", memlet=dace.Memlet("acc[0]", wcr="lambda x, y: x + y"))
+    sd.validate()
+    return sd
+
+
+# Reproducer: A one-element reduction section reduces in a local scalar: GCC does not vectorize a gather... (d00fe32b50)
+def test_one_element_array_wcr_reduces_into_a_local_scalar():
+    """A one-element section reduction ``reduction(+:acc[0:1])`` keeps GCC from vectorizing the gather (s4115);
+    the map reduces into a local scalar loaded from and stored back to ``acc[0]`` instead."""
+    sd = build_one_element_gather_sum()
+    src = _compile_and_read_src(sd)[1]
+    pragma = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
+    assert any(re.search(r"reduction\(\+:__red_\w*acc\)", l) for l in pragma), "\n".join(pragma)
+    assert not any("[0:1]" in l for l in pragma), "\n".join(pragma)
+    assert "reduce_atomic" not in src, "a covered accumulator must not fall back to atomics"
+    rng = np.random.default_rng(11)
+    n = 1000
+    a, b = rng.standard_normal(n), rng.standard_normal(n)
+    ip = rng.permutation(n).astype(np.int32)
+    acc = np.array([0.5])
+    old = os.environ.get("OMP_NUM_THREADS")
+    os.environ["OMP_NUM_THREADS"] = "4"
+    try:
+        sd(a=a, b=b, ip=ip, acc=acc, N=n)
+    finally:
+        if old is None:
+            os.environ.pop("OMP_NUM_THREADS", None)
+        else:
+            os.environ["OMP_NUM_THREADS"] = old
+    assert np.allclose(acc[0], 0.5 + np.dot(a, b[ip]))
+
+
+def test_two_maps_reducing_into_one_element_each_hold_their_own_local_scalar():
+    """Sibling maps of one state reducing into the same one-element section (a vector body and its remainder) each
+    declare their own local scalar in the one C scope they share."""
+    sd = dace.SDFG("wcr_one_element_two_maps")
+    sd.add_symbol("N", dace.int64)
+    sd.add_array("a", [N], dace.float64)
+    sd.add_array("acc", [1], dace.float64)
+    st = sd.add_state()
+    acc = st.add_write("acc")
+    for half, rng in (("lo", "0:N//2"), ("hi", "N//2:N")):
+        me, mx = st.add_map(half, dict(i=rng), schedule=dace.ScheduleType.CPU_Multicore)
+        t = st.add_tasklet(f"take_{half}", {"x"}, {"r"}, "r = x")
+        st.add_memlet_path(st.add_read("a"), me, t, dst_conn="x", memlet=dace.Memlet("a[i]"))
+        st.add_memlet_path(t, mx, acc, src_conn="r", memlet=dace.Memlet("acc[0]", wcr="lambda x, y: x + y"))
+    src = _compile_and_read_src(sd)[1]
+    held_locals = re.findall(r"double (__red_\w+) = ", src)
+    assert len(held_locals) == 2 and len(set(held_locals)) == 2, held_locals
+    n = 1000
+    a = np.random.default_rng(12).standard_normal(n)
+    acc_value = np.array([0.5])
+    old = os.environ.get("OMP_NUM_THREADS")
+    os.environ["OMP_NUM_THREADS"] = "4"
+    try:
+        sd(a=a, acc=acc_value, N=n)
+    finally:
+        if old is None:
+            os.environ.pop("OMP_NUM_THREADS", None)
+        else:
+            os.environ["OMP_NUM_THREADS"] = old
+    assert np.allclose(acc_value[0], 0.5 + a.sum())
+
+
+if __name__ == "__main__":
+    test_one_element_array_wcr_reduces_into_a_local_scalar()
+    test_two_maps_reducing_into_one_element_each_hold_their_own_local_scalar()
+    test_view_wcr_target_emits_section_clause()
+    test_array_wcr_of_one_element_folds_through_a_one_element_clause()
+    test_array_wcr_two_elements_of_one_array_share_one_copy()
+    test_array_wcr_read_target_keeps_the_atomic()
+    test_mixed_copy_and_reduce_map()
+    test_mixed_copy_and_product_reduce_detects_star_op()
+    test_persistent_scalar_target_falls_back_to_atomic()
+    test_complex_scalar_wcr_declares_reduction()
+    test_multiple_omp_reducible_targets_emit_multiple_clauses()
+    for case in PER_OP_CASES:
+        test_per_operator_emits_correct_omp_reduction_clause(*case)
+    test_unsupported_op_falls_back_to_atomic()
+    test_length_one_array_target_reduces_in_a_local_scalar()
+    test_array_wcr_folds_into_a_copy_per_thread()
+    test_array_wcr_unprivatized_keeps_the_atomic()
+    test_array_wcr_numerically_correct_omp4()
+    test_complex_array_wcr_folds_into_a_copy_per_thread()
+    test_noncontiguous_array_target_is_right()
+    test_complex_product_copy_starts_at_one()
+    test_a_fold_in_a_nested_sdfg_gets_a_copy_per_thread()

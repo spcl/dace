@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
+from typing import TYPE_CHECKING
 
 import dace.autodiff.utils as ad_utils
 from dace import config, symbolic
@@ -13,7 +14,7 @@ from dace.autodiff.base_abc import AutoDiffException
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg import graph as dgraph
 from dace.sdfg import utils as sdfg_utils
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import LoopRegion, SymbolResolver
 from dace.subsets import Range
 
 
@@ -33,7 +34,7 @@ def _check_mapped_output(node: nodes.NestedSDFG, name: str, path: list[dgraph.Mu
 
     # The outer memlet may pass the entire array even when the body only accesses b[i].
     accesses = {"in": {name: None}, "out": {name: None}}
-    node.sdfg.propagate_memlets(accesses)
+    node.sdfg.propagate_memlets(accesses, SymbolResolver())
     read, write = accesses["in"][name], accesses["out"][name]
     desc = node.sdfg.arrays[name]
     distinguished: set[str] = set()
@@ -67,6 +68,10 @@ def _check_mapped_output(node: nodes.NestedSDFG, name: str, path: list[dgraph.Mu
             f"Cannot forward nested SDFG output '{name}': "
             "map iterations may overwrite the value needed by the backward pass"
         )
+
+
+if TYPE_CHECKING:
+    from dace.autodiff.backward_pass_generator import BackwardPassGenerator
 
 
 class DataForwardingManager:

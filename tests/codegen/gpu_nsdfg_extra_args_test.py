@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Nested SDFGs in a GPU kernel must only receive the kernel's extra arguments they use.
 
 Transients of nested SDFGs inside a GPU kernel that are allocated outside of their nested SDFG
@@ -91,7 +92,8 @@ def test_gpu_nsdfg_extra_args_match_deduplicated_signature():
     defs = re.findall(r"DACE_DFI void (ident\w*)\(([^)]*)\)\s*\{", cuda_code)
     assert len(defs) == 1, "identical nested SDFGs should be generated once"
     name, params = defs[0]
-    calls = re.findall(rf"\b{name}\(([^;]*)\);", cuda_code)
+    # Calls only: a definition whose first statement ends in ``);`` would match too
+    calls = re.findall(rf"(?<!void )\b{name}\(([^;{{]*)\);", cuda_code)
     assert len(calls) == 2
     for call in calls:
         assert len(_split_args(call)) == len(_split_args(params)), (params, call)

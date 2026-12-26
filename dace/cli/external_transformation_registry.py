@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 DaCe Transformation Repository Manager
 
@@ -42,8 +43,7 @@ class TransformationRepoManager:
 
     def _set_path(self):
         """
-        Sets up the paths for external transformation repositories and registry files.
-        Ensures the external directory and necessary __init__.py files exist.
+        Sets up the paths for external transformation repositories and registry files. Creates nothing.
         """
         # Get default path for external transformations, eval $HOME if present
         base_path_home_unevaluated_str = dace.config.Config.get("external_transformations_path")
@@ -57,19 +57,11 @@ class TransformationRepoManager:
         self.external_path = self.base_path
         self.registry_file = self.base_path / "local_external_transformation_repositories.json"
 
-        # Ensure external directory exists
+    def _create_folder(self):
+        """Creates the external directory with the ``__init__.py`` files that make it importable."""
         self.external_path.mkdir(parents=True, exist_ok=True)
-
-        # Initialize empty __init__.py if it doesn't exist
-        init_file = self.external_path / "__init__.py"
-        if not init_file.exists():
-            init_file.touch()
-        base_init_file = self.external_path / ".." / "__init__.py"
-        if not base_init_file.exists():
-            base_init_file.touch()
-        if not self.registry_file.exists():
-            with open(self.registry_file, "w") as f:
-                json.dump({}, f, indent=2)
+        (self.external_path / "__init__.py").touch()
+        (self.external_path.parent / "__init__.py").touch()
 
     def __init__(self):
         """
@@ -88,6 +80,8 @@ class TransformationRepoManager:
             Dict: The loaded registry as a dictionary.
         """
         self._set_path()
+        if Path(filepath) == self.registry_file and not self.registry_file.exists():
+            return {}
         try:
             with open(filepath) as f:
                 return json.load(f)
@@ -206,6 +200,7 @@ class TransformationRepoManager:
             return False
 
         # Clone repository
+        self._create_folder()
         target_path = self.external_path / name
         print(f"Cloning repository '{name}' to {target_path}...")
 
@@ -270,7 +265,7 @@ class TransformationRepoManager:
             status = "✓" if (self.external_path / name).exists() else "✗"
             print(f"{status} {name}")
             print(f"  URL: {info['url']}")
-            print(f"  Path: {info['path']}")
+            print(f"  Path: {self.external_path / name}")
             print()
 
     def load_all_repositories(self, filepath: str, force: bool) -> bool:

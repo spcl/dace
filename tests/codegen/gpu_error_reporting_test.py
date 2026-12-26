@@ -1,4 +1,5 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests that a GPU failure inside a compiled SDFG reaches the caller, and reaches the right caller."""
 
 import numpy as np
@@ -7,41 +8,41 @@ import pytest
 import dace
 from dace.codegen import common
 
-N = dace.symbol("N")
-M = dace.symbol("M")
+M = dace.symbol("M", dace.int64)
 
-GRID_Y_LIMIT = 65535
+SIZE = 8
+BLOCK = 64
+GRID_X_LIMIT = 2**31 - 1
 
-# An M above the grid y limit makes the launch itself invalid, which the driver reports without
-# poisoning the context, so the remaining tests can keep using the GPU.
-FAILING_M = GRID_Y_LIMIT + 1
-WORKING_M = 8
+# More blocks than ``gridDim.x`` holds, the one grid limit no code generator folds away. The launch itself is invalid,
+# which the driver reports without poisoning the context, so the remaining tests can keep using the GPU.
+FAILING_M = (GRID_X_LIMIT + 1) * BLOCK
+WORKING_M = SIZE
 
 
 @dace.program
-def gpu_error_doubler(A: dace.float64[M, N], B: dace.float64[M, N]):
-    for i, j in dace.map[0:M, 0:N]:
-        B[i, j] = A[i, j] * 2.0
+def gpu_error_doubler(A: dace.float64[SIZE], B: dace.float64[SIZE]):
+    # The range is not the arrays' size, so a grid past the limit needs no memory
+    for i in dace.map[0:M]:
+        B[i % SIZE] = A[i % SIZE] * 2.0
 
 
 def build_doubler():
-    """Compiles the doubler with block y == 1, so the map's M range lands directly on the grid y dimension."""
+    """Compiles the doubler with a one-dimensional thread block, so ``M / BLOCK`` blocks land on ``gridDim.x``."""
+    if common.get_gpu_backend() == "hip":
+        # HIP bounds a grid dimension by 2**32 threads, and a longer one is folded into the next dimension
+        pytest.skip("HIP folds the grid dimension an argument could exceed")
     sdfg = gpu_error_doubler.to_sdfg(simplify=True)
     sdfg.apply_gpu_transformations()
     for state in sdfg.states():
         for node in state.nodes():
             if isinstance(node, dace.sdfg.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device:
-                node.map.gpu_block_size = [64, 1, 1]
+                node.map.gpu_block_size = [BLOCK, 1, 1]
     return sdfg.compile()
 
 
 def arguments(m):
-    return {
-        "A": np.ones((m, 2), dtype=np.float64),
-        "B": np.zeros((m, 2), dtype=np.float64),
-        "N": 2,
-        "M": m,
-    }
+    return {"A": np.ones(SIZE), "B": np.zeros(SIZE), "M": m}
 
 
 @pytest.mark.gpu

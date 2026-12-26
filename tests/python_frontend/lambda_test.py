@@ -1,4 +1,5 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests lambda functions."""
 
 import operator
@@ -27,86 +28,6 @@ def test_inline_lambda_tasklet():
     B = np.random.rand(20)
     C = np.random.rand(20)
     lamb(A, B, C)
-    assert np.allclose(A, B + C)
-
-
-@pytest.mark.skip("Syntax is not yet supported")
-def test_inline_lambda_scalar():
-
-    @dace.program
-    def lamb(A: dace.float64[20], B: dace.float64[20], C: dace.float64[20]):
-        f = lambda a, b: a + b
-        for i in dace.map[0:20]:
-            A[i] = f(B[i], C[i])
-
-    A = np.random.rand(20)
-    B = np.random.rand(20)
-    C = np.random.rand(20)
-    lamb(A, B, C)
-    assert np.allclose(A, B + C)
-
-
-@pytest.mark.skip("Syntax is not yet supported")
-def test_inline_lambda_array():
-
-    @dace.program
-    def lamb(A: dace.float64[20], B: dace.float64[20], C: dace.float64[20]):
-        f = lambda a, b: a + b
-        A[:] = f(B, C)
-
-    A = np.random.rand(20)
-    B = np.random.rand(20)
-    C = np.random.rand(20)
-    lamb(A, B, C)
-    assert np.allclose(A, B + C)
-
-
-@pytest.mark.skip("Syntax is not yet supported")
-def test_lambda_global():
-    f = lambda a, b: a + b
-
-    @dace.program
-    def lamb(A: dace.float64[20], B: dace.float64[20], C: dace.float64[20]):
-        A[:] = f(B, C)
-
-    A = np.random.rand(20)
-    B = np.random.rand(20)
-    C = np.random.rand(20)
-    lamb(A, B, C)
-    assert np.allclose(A, B + C)
-
-
-@pytest.mark.skip("Syntax is not yet supported")
-def test_lambda_call_jit():
-
-    @dace.program
-    def lamb(A, B, C, f):
-        A[:] = f(B, C)
-
-    A = np.random.rand(20)
-    B = np.random.rand(20)
-    C = np.random.rand(20)
-    f = lambda a, b: a + b
-    lamb(A, B, C, f)
-    assert np.allclose(A, B + C)
-
-
-@pytest.mark.skip("Syntax is not yet supported")
-def test_lambda_nested_call():
-
-    @dace.program
-    def lamb2(A, B, C, f):
-        A[:] = f(B, C)
-
-    @dace.program
-    def lamb1(A: dace.float64[20], B: dace.float64[20], C: dace.float64[20]):
-        f = lambda a, b: a + b
-        lamb2(A, B, C, f)
-
-    A = np.random.rand(20)
-    B = np.random.rand(20)
-    C = np.random.rand(20)
-    lamb1(A, B, C)
     assert np.allclose(A, B + C)
 
 
@@ -220,8 +141,15 @@ def test_reduction_rejects_nested_sdfg(as_sdfg):
 
 if __name__ == "__main__":
     test_inline_lambda_tasklet()
-    # test_inline_lambda_scalar()
-    # test_inline_lambda_array()
-    # test_lambda_global()
-    # test_lambda_call_jit()
-    # test_lambda_nested_call()
+    test_statically_assigned_reduce_lambda()
+    test_reduce_operator_mul()
+    test_named_reduction_function()
+    test_local_reduction_function()
+    test_reduce_operator_cache()
+    test_reduce_native_callable_without_scalar_expression()
+    test_binary_ufunc_lookup_requires_direct_dispatch(lambda a, b: b - a)
+    test_binary_ufunc_lookup_requires_direct_dispatch(lambda a, b: (a + b, a * b)[1])
+    test_binary_ufunc_lookup_requires_direct_dispatch(lambda a, b: (a + b) or 1)
+    test_reduction_rejects_loop_in_function()
+    test_reduction_rejects_nested_sdfg(False)
+    test_reduction_rejects_nested_sdfg(True)

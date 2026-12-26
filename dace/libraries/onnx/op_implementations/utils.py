@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 import inspect
 import textwrap
@@ -6,11 +7,12 @@ from collections.abc import Callable
 from typing import Any
 
 import dace
-from dace import SDFG, SDFGState, dtypes, nodes
+from dace import SDFG, SDFGState, nodes
 from dace.frontend.python.parser import DaceProgram
 from dace.libraries.onnx.forward_implementation_abc import ONNXForward
 from dace.libraries.onnx.nodes import onnx_op
 from dace.libraries.onnx.nodes.node_utils import parse_variadic_param
+from dace.libraries.standard.helper import adopt_descriptors
 from dace.registry import autoregister
 from dace.sdfg.utils import in_desc_with_name, out_desc_with_name
 
@@ -83,6 +85,15 @@ def program_for_node(
         else:
             raise ValueError(f"'{name}' was not found as an input or output for {node.schema.name}")
 
+    # The program is parsed over packed arrays; the operands' own strides may name one of its loops
+    strided = {
+        name: desc
+        for name, desc in annotations.items()
+        if isinstance(desc, dace.data.Array) and not desc.is_packed_c_strides()
+    }
+    for name, desc in strided.items():
+        annotations[name] = copy.deepcopy(desc)
+        annotations[name].set_shape(desc.shape)
     program.__annotations__ = annotations
 
     program.__name__ = node.label + "_expansion"
@@ -93,12 +104,12 @@ def program_for_node(
     for conn in connectors_to_remove:
         constant_folding.remove_node_and_computation(sdfg, state, node, conn)
 
-    sdfg = result.to_sdfg()
-
-    if node.schedule in dtypes.GPU_SCHEDULES:
-        sdfg.apply_gpu_transformations()
-
-    return sdfg
+    nsdfg = result.to_sdfg()
+    for name, desc in strided.items():
+        strided[name] = copy.deepcopy(desc)
+        strided[name].transient = nsdfg.arrays[name].transient
+    adopt_descriptors(nsdfg, strided)
+    return nsdfg
 
 
 def empty_sdfg_for_node(

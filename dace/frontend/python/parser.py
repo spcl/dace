@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """DaCe Python parsing functionality and entry point to Python frontend."""
 
 import ast
@@ -14,10 +15,11 @@ from typing import TYPE_CHECKING, Any, ForwardRef, Union, get_args, get_origin
 import sympy
 
 from dace import data, dtypes, hooks, symbolic
-from dace.config import Config
+from dace.config import Config, debug_graph_path
 from dace.data import Data, create_datadescriptor
 from dace.frontend.python import cached_program, newast, preprocessing
 from dace.frontend.python import common as pycommon
+from dace.premises import PremisesSpec, stated
 from dace.sdfg import SDFG
 from dace.sdfg import utils as sdutils
 
@@ -30,6 +32,11 @@ try:
     from dace.sdfg.utils import distributed_compile
 except ImportError:
     mpi4py = None
+else:
+    # Settle MPI bring-up here, once, rather than at the first communicator call: under a launcher
+    # a process that skipped mpi4py's automatic MPI_Init aborts the whole job the moment anything
+    # touches a communicator, with no Python traceback to say why.
+    preprocessing.ensure_mpi_initialized()
 
 ArgTypes = dict[str, Data]
 
@@ -113,15 +120,45 @@ def infer_symbols_from_datadescriptor(
             desc = sdfg.arrays[arg_name]
             if not hasattr(arg_val, "shape"):
                 continue
-            symbolic_values = list(desc.shape) + list(desc.strides) + list(desc.offset)
-            given_values = list(arg_val.shape)
+            # Distributed descriptors (process grids, subarrays) have no strides
+            desc_strides = [] if isinstance(desc, data.DistributedDescriptor) else desc.strides
             given_strides = []
             if hasattr(arg_val, "strides"):
-                # NumPy arrays use bytes in strides
+                # NumPy arrays use bytes in strides; DaCe descriptors already store element strides (factor == 1).
+                # Skip ``s // 1`` so SymPy does not wrap symbolic strides containing ``py_floor`` in ``floor(...)``.
                 factor = getattr(arg_val, "itemsize", 1)
-                given_strides = [s // factor for s in arg_val.strides]
+                given_strides = list(arg_val.strides) if factor == 1 else [s // factor for s in arg_val.strides]
             given_offset = list(arg_val.offset) if hasattr(arg_val, "offset") else []
-            given_values += given_strides + given_offset
+
+            # On a rank mismatch (e.g. a rank-4 view with a length-1 axis passed to a rank-3 nested
+            # descriptor), first drop size-1 axes of the GIVEN argument right-to-left until the
+            # ranks agree -- the only sound way a higher-rank value can map onto the descriptor.
+            given_shape = list(arg_val.shape)
+            if len(given_shape) > len(desc.shape):
+                for i in range(len(given_shape) - 1, -1, -1):
+                    if len(given_shape) == len(desc.shape):
+                        break
+                    if given_shape[i] == 1:
+                        del given_shape[i]
+                        if given_strides:
+                            del given_strides[i]
+                        if given_offset:
+                            del given_offset[i]
+
+            # Equate shape with shape, strides with strides, offset with offset -- and only when a
+            # section's lengths match. A concatenated zip across mismatched sections shifts every
+            # later section by the rank difference, silently solving stride symbols against shape
+            # entries and producing wrong-but-plausible strides (uninitialized reads at runtime).
+            symbolic_values = []
+            given_values = []
+            for sym_part, given_part in (
+                (desc.shape, given_shape),
+                (desc_strides, given_strides),
+                (desc.offset, given_offset),
+            ):
+                if len(sym_part) == len(given_part):
+                    symbolic_values += list(sym_part)
+                    given_values += list(given_part)
 
             for sym_dim, real_dim in zip(symbolic_values, given_values):
                 repldict = {}
@@ -137,8 +174,7 @@ def infer_symbols_from_datadescriptor(
                 # ``ipow`` is a codegen-only spelling of ``Pow``; restore ``Pow`` so ``solve`` can
                 # invert the shape. A Function-head rewrite can't ride in ``repldict`` (symbol
                 # rename), so do it here.
-                if isinstance(sym_dim, sympy.Basic):
-                    sym_dim = sym_dim.replace(symbolic.ipow, lambda b, e: b**e)
+                sym_dim = symbolic.relax_ipow(sym_dim)
 
                 # Replace symbols with __SOLVE_ symbols so as to allow
                 # the same symbol in the called SDFG
@@ -146,13 +182,25 @@ def infer_symbols_from_datadescriptor(
                     sym_dim = sym_dim.subs(repldict)
 
                 if symbolic.issymbolic(sym_dim - real_dim):
-                    equations.append(sym_dim - real_dim)
+                    # py_floor is an opaque Function head; solve() cannot invert one.
+                    equations.append(symbolic.relax_int_floor(sym_dim - real_dim))
 
     if len(symbols) == 0:
         return {}
 
-    # Solve for all at once
-    results = sympy.solve(equations, *symbols, dict=True, exclude=exclude)
+    # Dimensions, strides and offsets are integers
+    integer_names = frozenset(str(free) for equation in equations for free in equation.free_symbols)
+    integer_equations = [symbolic.with_integers(equation, integer_names) for equation in equations]
+    integer_symbols = [symbolic.with_integers(sym, integer_names) for sym in symbols]
+    integer_exclude = {symbolic.with_integers(sym, integer_names) for sym in exclude}
+    # SymPy cannot invert a C truncation of unknown sign: solve the other equations, then check those by substitution
+    solvable = [equation for equation in integer_equations if not equation.has(symbolic.int_floor)]
+    deferred = [equation for equation in integer_equations if equation.has(symbolic.int_floor)]
+    results = sympy.solve(solvable, *integer_symbols, dict=True, exclude=integer_exclude) if solvable else []
+    for equation in deferred:
+        for candidate in results:
+            if symbolic.equal(equation.subs(candidate), 0, is_length=False) is False:
+                raise ValueError(f"Inferred symbols {candidate} contradict the descriptor equation {equation} == 0")
     if len(results) > 1:
         raise ValueError(f"Ambiguous values for symbols in inference. Options: {str(results)}")
     if len(results) == 0:
@@ -162,8 +210,13 @@ def infer_symbols_from_datadescriptor(
     if not result:
         raise ValueError("Cannot infer values for symbols in inference.")
 
-    # Remove __SOLVE_ prefix
-    return {str(k)[8:]: v for k, v in result.items()}
+    originals = {str(free): free for equation in equations for free in equation.free_symbols}
+    # Removes the __SOLVE_ prefix; skips solutions that still name a placeholder
+    return {
+        str(k)[8:]: symbolic.replace_symbols(v, originals)
+        for k, v in result.items()
+        if not any(str(s).startswith("__SOLVE_") for s in v.free_symbols)
+    }
 
 
 class DaceProgram(pycommon.SDFGConvertible):
@@ -185,9 +238,12 @@ class DaceProgram(pycommon.SDFGConvertible):
         method: bool = False,
         use_explicit_cf: bool = True,
         ignore_type_hints: bool = False,
+        premises: PremisesSpec | None = None,
     ):
 
         self.f = f
+        self.premises: PremisesSpec = premises or {}
+        stated(self.premises)  # Refuses a malformed premise where it is written
         self.dec_args = args
         self.dec_kwargs = kwargs
         self.resolve_functions = constant_functions
@@ -319,18 +375,20 @@ class DaceProgram(pycommon.SDFGConvertible):
 
             if self._cache.has(cachekey):
                 entry = self._cache.get(cachekey)
-                return entry.sdfg
+                return copy.deepcopy(entry.sdfg)
 
         sdfg = self._parse(args, kwargs, simplify=simplify, save=save, validate=validate)
 
         if use_cache:
+            # Add the pristine parsed SDFG to the cache; hand the caller a copy so
+            # any transformations they apply cannot corrupt the cached template.
             # Parsing discovers the program's closure on the first call.
             cachekey = self._cache.make_key(
                 argtypes, specified, self.closure_array_keys, self.closure_constant_keys, constant_args
             )
             self._cache.add(cachekey, sdfg, None)
 
-        return sdfg
+        return copy.deepcopy(sdfg) if use_cache else sdfg
 
     def __sdfg__(self, *args, **kwargs) -> SDFG:
         return self._parse(args, kwargs, simplify=None, save=False, validate=False)
@@ -472,6 +530,13 @@ class DaceProgram(pycommon.SDFGConvertible):
             return self.closure_arg_mapping[arg]()
         return eval(arg, self.global_vars, extra_constants)
 
+    def descriptor_of(self, value: Any) -> Data:
+        """The descriptor of an argument. Types expressions by the program's symbols only."""
+        if symbolic.issymbolic(value) and not isinstance(value, symbolic.symbol):
+            symbols = {k: v.declaration.dtype for k, v in self.global_vars.items() if isinstance(v, symbolic.symbol)}
+            return data.Scalar(symbolic.symtype(value, symbols))
+        return create_datadescriptor(value)
+
     def _create_sdfg_args(self, sdfg: SDFG, args: tuple[Any], kwargs: dict[str, Any]) -> dict[str, Any]:
         # Start with default arguments, then add other arguments
         result = {**self.default_args}
@@ -488,7 +553,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         # Update arguments with symbols in data shapes
         result.update(
             infer_symbols_from_datadescriptor(
-                sdfg, {k: create_datadescriptor(v) for k, v in result.items() if k not in self.constant_args}
+                sdfg, {k: self.descriptor_of(v) for k, v in result.items() if k not in self.constant_args}
             )
         )
         return result
@@ -604,7 +669,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         :param simplify: Whether to apply simplification pass or not (None
                        uses configuration-defined value).
         :param save: If True, saves the generated SDFG to
-                    ``_dacegraphs/program.sdfgz`` after parsing.
+                    ``_dacegraphs/program.sdfgz`` (beside the build folder) after parsing.
         :param validate: If True, validates the resulting SDFG after creation.
         :return: The generated SDFG object.
         """
@@ -628,7 +693,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         # Save the SDFG. Skip this step if running from a cached SDFG, as
         # it might overwrite the cached SDFG.
         if not cached and not Config.get_bool("compiler", "use_cache") and save:
-            sdfg.save(os.path.join("_dacegraphs", "program.sdfgz"), compress=True)
+            sdfg.save(debug_graph_path("program.sdfgz"), compress=True)
 
         # Validate SDFG
         if validate:
@@ -710,6 +775,9 @@ class DaceProgram(pycommon.SDFGConvertible):
             ann = self._evaluate_annotation(sig_arg.annotation)
             if self.ignore_type_hints:
                 ann = inspect._empty
+            elif isinstance(ann, str):
+                # PEP 563 (``from __future__ import annotations``) stringizes every annotation.
+                ann = self._evaluate_annotation(ann)
 
             # Variable-length arguments: obtain from the remainder of given_*
             if sig_arg.kind is sig_arg.VAR_POSITIONAL:
@@ -725,14 +793,14 @@ class DaceProgram(pycommon.SDFGConvertible):
                         f'arguments (invalid argument name: "{aname}").'
                     )
 
-                types.update({f"__arg{j}": create_datadescriptor(varg) for j, varg in enumerate(vargs)})
+                types.update({f"__arg{j}": self.descriptor_of(varg) for j, varg in enumerate(vargs)})
                 arg_mapping.update({f"__arg{j}": varg for j, varg in enumerate(vargs)})
                 gvar_mapping[aname] = tuple(ast.Name(id=f"__arg{j}") for j in range(len(vargs)))
                 specified_args.update(set(gvar_mapping[aname]))
                 # Shift arg_ind to the end
                 arg_ind = len(given_args)
             elif sig_arg.kind is sig_arg.VAR_KEYWORD:
-                vargs = {k: create_datadescriptor(v) for k, v in given_kwargs.items() if k not in types}
+                vargs = {k: self.descriptor_of(v) for k, v in given_kwargs.items() if k not in types}
                 # If an annotation is given but the argument list is empty, fail
                 if not _is_empty(ann) and len(vargs) == 0:
                     raise SyntaxError(
@@ -844,7 +912,7 @@ class DaceProgram(pycommon.SDFGConvertible):
                     continue  # Skip argument
 
                 # Set type
-                types[aname] = create_datadescriptor(curarg)
+                types[aname] = self.descriptor_of(curarg)
                 if is_optional is True and isinstance(types[aname], data.Array):
                     types[aname].optional = True
 
@@ -1021,8 +1089,10 @@ class DaceProgram(pycommon.SDFGConvertible):
         global_vars.update(gvars)
 
         argtypes = {k: v for k, v in argtypes.items() if k not in removed_args}
+        # Free symbols of an annotation do not replace the program's globals
         for argtype in argtypes.values():
-            global_vars.update({v.name: v for v in argtype.free_symbols})
+            for v in argtype.free_symbols:
+                global_vars.setdefault(v.name, v)
 
         # Parse AST to create the SDFG
         parsed_ast, closure = preprocessing.preprocess_dace_program(
@@ -1072,8 +1142,20 @@ class DaceProgram(pycommon.SDFGConvertible):
                     print(astutils.unparse(parsed_ast.preprocessed_ast))
                 raise
 
+            # Extents an assignment took as equal are proven by the caller; a top-level program has none.
+            if newast.NESTED_PROGRAM_CALLS.get() == 0:
+                unproven = [
+                    (pair, origin)
+                    for pair, origin in newast.pop_extent_equalities(sdfg)
+                    if symbolic.inequal_symbols(*pair, sdfg.facts())
+                ]
+                if unproven:
+                    raise IndexError(newast.extent_mismatch([pair for pair, _ in unproven]))
+
             # Set SDFG argument names, filtering out constants
             sdfg.arg_names = [a for a in self.argnames if a in argtypes]
+            for name, premise in stated(self.premises):
+                sdfg.add_premise(name, premise)
 
             # TODO: Add to parsed SDFG cache
 

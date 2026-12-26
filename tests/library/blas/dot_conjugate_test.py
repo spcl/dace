@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 import pytest
 
@@ -24,7 +25,7 @@ def test_conjugate_dot_conjugates_the_first_operand():
 
 
 @pytest.mark.lapack
-def test_a_plain_complex_dot_does_not_conjugate():
+def test_a_plain_complex_dot_is_refused_by_cblas_and_does_not_conjugate_when_pure():
     """CBLAS has no ``cblas_zdot``, only ``?dotu`` and ``?dotc``, so the call did not compile."""
     sdfg = dace.SDFG("plain_complex_dot")
     state = sdfg.add_state()
@@ -37,14 +38,17 @@ def test_a_plain_complex_dot_does_not_conjugate():
     state.add_edge(state.add_read("y"), None, node, "_y", dace.Memlet("y"))
     state.add_edge(node, "_result", state.add_write("out"), None, dace.Memlet("out[0]"))
 
+    with pytest.raises(NotImplementedError, match="cblas has no \\?dot for dace::complex128"):
+        sdfg.expand_library_nodes()
+
+    node.implementation = "pure"
     x = np.array([1 + 2j, 3 - 1j, 0.5j, 2.0])
     y = np.array([2 - 1j, 1j, 1 + 1j, -3.0])
     out = np.zeros(1, dtype=np.complex128)
     sdfg(x=x, y=y, out=out)
-
     assert np.isclose(out[0], np.sum(x * y))
 
 
 if __name__ == "__main__":
     test_conjugate_dot_conjugates_the_first_operand()
-    test_a_plain_complex_dot_does_not_conjugate()
+    test_a_plain_complex_dot_is_refused_by_cblas_and_does_not_conjugate_when_pure()

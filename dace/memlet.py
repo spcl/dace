@@ -1,4 +1,5 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import operator
 from copy import copy
@@ -50,15 +51,30 @@ class Memlet:
         category="Semantics",
         desc="Is the number of elements moved determined at runtime (e.g., data dependent)",
     )
-    subset = SubsetProperty(
-        allow_none=True, category="Semantics", desc="Subset of elements to move from the data attached to this edge."
-    )
-    other_subset = SubsetProperty(
-        allow_none=True,
-        category="Semantics",
-        desc="Subset of elements after reindexing to the data not attached "
-        "to this edge (e.g., for offsets and reshaping).",
-    )
+    if TYPE_CHECKING:
+        # Type-only view of the SubsetProperty descriptors below: reads are Subset or None, writes also take strings.
+        # fmt: off
+        @property
+        def subset(self) -> subsets.Subset | None: ...
+        @subset.setter
+        def subset(self, value: str | subsets.Subset | None) -> None: ...
+        @property
+        def other_subset(self) -> subsets.Subset | None: ...
+        @other_subset.setter
+        def other_subset(self, value: str | subsets.Subset | None) -> None: ...
+        # fmt: on
+    else:
+        subset = SubsetProperty(
+            allow_none=True,
+            category="Semantics",
+            desc="Subset of elements to move from the data attached to this edge.",
+        )
+        other_subset = SubsetProperty(
+            allow_none=True,
+            category="Semantics",
+            desc="Subset of elements after reindexing to the data not attached "
+            "to this edge (e.g., for offsets and reshaping).",
+        )
     data = DataProperty(category="General", desc="Data descriptor attached to this memlet")
     wcr = LambdaProperty(
         allow_none=True,
@@ -643,6 +659,20 @@ class Memlet:
     def free_symbols(self) -> set[str]:
         """Returns a set of symbols used in this edge's properties."""
         return self.used_symbols(all_symbols=True)
+
+    def subset_containers(self) -> set[str]:
+        """The containers this memlet's subsets read through a ``Subscript`` (``off`` in ``B[i + off[0]]``).
+
+        :attr:`free_symbols` does not report them: a ``Subscript``'s container is a data access, not a symbol. A
+        pass that moves or prunes containers by what the memlets name must ask for these too.
+        """
+        names: set[str] = set()
+        for sub in (self.subset, self.other_subset):
+            if isinstance(sub, subsets.Range):
+                for dim in sub.ranges:
+                    for bound in dim:
+                        names |= symbolic.arrays(bound.expr if isinstance(bound, symbolic.SymExpr) else bound)
+        return names
 
     def get_free_symbols_by_indices(self, indices_src: list[int], indices_dst: list[int]) -> set[str]:
         """

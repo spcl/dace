@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ArgMin`` / ``ArgMax``: Fortran ``MINLOC`` / ``MAXLOC``, numpy ``argmin`` / ``argmax``.
 
 Two reductions keep every write-conflict resolution a scalar ``min`` / ``max``: the first finds the extreme value,
@@ -6,10 +7,26 @@ the second the smallest (largest, for ``back``) index holding it.
 """
 
 import dace
-from dace import SDFG, SDFGState, dtypes, library, properties
+from dace import SDFG, SDFGState, data, dtypes, library, properties
 from dace import memlet as mm
+from dace.codegen.common import global_code_id, sym2cpp
 from dace.frontend.common import op_repository as oprepo
-from dace.libraries.standard.helper import connector_array, fortran_axis, map_ranges, reduced_coordinates
+from dace.libraries.standard import block_reduce
+from dace.libraries.standard.block_reduce import (
+    BLOCK_COLLECTIVE_THREADS,
+    block_allreduce_code,
+    block_tasklet_sdfg,
+    in_kernel_block_or,
+    linear_element,
+)
+from dace.libraries.standard.environments.cub import BlockCollectives
+from dace.libraries.standard.helper import (
+    connector_array,
+    element_parameters,
+    fortran_axis,
+    map_ranges,
+    reduced_coordinates,
+)
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.symbolic import symstr
@@ -28,20 +45,21 @@ def extreme_index_sdfg(node: "ExtremeIndex", state: SDFGState, sdfg: SDFG) -> SD
         connector_array(nsdfg, "_mask", sdutil.in_edge_with_name(node, state, "_mask").data, sdfg)
     rank = len(shape)
     axis = fortran_axis(node, node.dim, rank)
+    params = element_parameters(nsdfg, shape)
     dtype = nsdfg.arrays["_x"].dtype
     index_dtype = nsdfg.arrays["_idx"].dtype
 
-    out_ranges, out = reduced_coordinates(shape, axis)
+    out_ranges, out = reduced_coordinates(shape, axis, params)
     out_shape = [1] if axis is None else [s for d, s in enumerate(shape) if d != axis] or [1]
     nsdfg.add_transient("__best_val", out_shape, dtype)
     nsdfg.add_transient("__best_idx", out_shape, index_dtype)
 
     # Without ``dim``, an element is identified by its row-major position among all of them
     if axis is None:
-        position = " + ".join(f"__i{d} * {symstr(prod(shape[d + 1 :]))}" for d in range(rank))
+        position = " + ".join(f"{params[d]} * {symstr(prod(shape[d + 1 :]))}" for d in range(rank))
         positions = prod(shape)
     else:
-        position, positions = f"__i{axis}", shape[axis]
+        position, positions = params[axis], shape[axis]
     no_match = -1 if node.back else symstr(positions)
     identity = dtypes.max_value(dtype) if node.FUNC == "min" else dtypes.min_value(dtype)
     pick = "max" if node.back else "min"
@@ -57,8 +75,8 @@ def extreme_index_sdfg(node: "ExtremeIndex", state: SDFGState, sdfg: SDFG) -> SD
         external_edges=True,
     )
 
-    everything = map_ranges(shape)
-    element = ", ".join(f"__i{d}" for d in range(rank))
+    everything = map_ranges(shape, params)
+    element = ", ".join(params)
     selected = "__m != 0" if masked else "True"
 
     def inputs() -> dict[str, dace.Memlet]:
@@ -119,6 +137,53 @@ class ExpandExtremeIndexPure(ExpandTransformation):
         return extreme_index_sdfg(node, parent_state, parent_sdfg)
 
 
+class ExpandExtremeIndexCUDABlock(ExpandTransformation):
+    """In-kernel lowering of a whole-array ``MINLOC`` / ``MAXLOC``: each lane keeps the first (``back``: the last)
+    extreme of its block-strided selected elements, and ``gpucub::BlockReduce`` folds the (value, position) pairs with
+    the tie rule of the ``ArgReduce`` lowerings. A lane that selected nothing holds position ``-1`` and loses every
+    fold; a NaN is never taken."""
+
+    runs_inside_kernel = True
+    environments: list[type] = []
+
+    @classmethod
+    def expansion(cls, node, parent_state, parent_sdfg, **kwargs):
+
+        cls.environments = [BlockCollectives]
+        idstr = global_code_id(parent_sdfg, parent_state, node)
+        kind = node.FUNC + ("_last" if node.back else "")
+
+        def code(arrays: dict[str, data.Data]) -> str:
+            x, idx = arrays["_x"], arrays["_idx"]
+            vt, pair = x.dtype.ctype, f"dace::arg_pair<{x.dtype.ctype}, int64_t>"
+            count = sym2cpp(prod(x.shape))
+            selected = f"{linear_element('__b_mask', arrays['_mask'], '__bri')} != 0" if "_mask" in arrays else "true"
+            fold = (
+                f"[] (const {pair} &__xil, const {pair} &__xir) {{ return __xil.__ar_i < 0 ? __xir : "
+                f"(__xir.__ar_i < 0 ? __xil : dace::arg_{kind}_combine(__xil, __xir)); }}"
+            )
+            no_match = -1 if node.back else count
+            decode = "\n".join(
+                f"{linear_element('__b_idx', idx, str(d))} = "
+                f"(__xi_pos / ({sym2cpp(prod(x.shape[d + 1 :]))})) % ({sym2cpp(x.shape[d])}) + {int(node.one_based)};"
+                for d in range(len(x.shape))
+            )
+            return (
+                f"{pair} __xi_best = {{{vt}(), -1LL}};\n"
+                f"for (int64_t __bri = threadIdx.x; __bri < ({count}); __bri += {BLOCK_COLLECTIVE_THREADS}) {{\n"
+                f"    if (!({selected})) continue;\n"
+                f"    const {vt} __xi_x = {linear_element('__b_x', x, '__bri')};\n"
+                f"    if (__xi_best.__ar_i >= 0) __xi_best = dace::arg_{kind}_step(__xi_best, __xi_x, __bri);\n"
+                f"    else if (__xi_x == __xi_x) __xi_best = {{__xi_x, __bri}};\n"
+                f"}}\n"
+                + block_allreduce_code(idstr, pair, BLOCK_COLLECTIVE_THREADS, "__xi_best", fold, "__xi_best")
+                + f"\nconst int64_t __xi_pos = __xi_best.__ar_i < 0 ? ({no_match}) : __xi_best.__ar_i;\n"
+                + decode
+            )
+
+        return block_tasklet_sdfg(node, parent_state, parent_sdfg, code)
+
+
 @library.expansion
 class ExpandArgMinPure(ExpandExtremeIndexPure):
     pass
@@ -129,10 +194,23 @@ class ExpandArgMaxPure(ExpandExtremeIndexPure):
     pass
 
 
+@library.expansion
+class ExpandArgMinCUDABlock(ExpandExtremeIndexCUDABlock):
+    pass
+
+
+@library.expansion
+class ExpandArgMaxCUDABlock(ExpandExtremeIndexCUDABlock):
+    pass
+
+
 @properties.make_properties
 class ExtremeIndex(nodes.LibraryNode):
     """The index of the extreme element of ``_x``, whole-array or along ``dim``, among the elements an optional
     ``_mask`` selects."""
+
+    #: Its expansions read every dimension of an operand subset: ``dim`` and the shapes number them
+    operand_subsets = "exact"
 
     FUNC: str
 
@@ -162,8 +240,12 @@ class ExtremeIndex(nodes.LibraryNode):
 class ArgMin(ExtremeIndex):
     """Index of the smallest element: Fortran ``MINLOC``, numpy ``argmin``."""
 
-    implementations = {"pure": ExpandArgMinPure}
-    default_implementation = "pure"
+    implementations = {
+        "Auto": in_kernel_block_or(ExpandArgMinPure),
+        "pure": ExpandArgMinPure,
+        "CUDA (block)": ExpandArgMinCUDABlock,
+    }
+    default_implementation = "Auto"
     FUNC = "min"
 
 
@@ -171,8 +253,12 @@ class ArgMin(ExtremeIndex):
 class ArgMax(ExtremeIndex):
     """Index of the largest element: Fortran ``MAXLOC``, numpy ``argmax``."""
 
-    implementations = {"pure": ExpandArgMaxPure}
-    default_implementation = "pure"
+    implementations = {
+        "Auto": in_kernel_block_or(ExpandArgMaxPure),
+        "pure": ExpandArgMaxPure,
+        "CUDA (block)": ExpandArgMaxCUDABlock,
+    }
+    default_implementation = "Auto"
     FUNC = "max"
 
 
@@ -195,3 +281,6 @@ def argmin_libnode(pv, sdfg: SDFG, state: SDFGState, x, idx, *, one_based=True, 
 @oprepo.replaces("dace.libraries.standard.ArgMax")
 def argmax_libnode(pv, sdfg: SDFG, state: SDFGState, x, idx, *, one_based=True, back=False, dim=None, mask=None):
     return add_extreme_index(ArgMax, state, x, idx, one_based, back, dim, mask)
+
+
+block_reduce.WHOLE_ARRAY_NODES.append(ExtremeIndex)

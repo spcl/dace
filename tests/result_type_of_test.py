@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Type promotion in :func:`dace.dtypes.result_type_of`."""
 
 import functools
@@ -72,5 +73,40 @@ def test_float64_with_complex64_is_the_regression():
     assert dtypes.result_type_of(dace.complex64, dace.float64) == dace.complex128
 
 
+# Reproducer: bool won the float-precedence fallthrough, so bool * int32 was typed bool (nussinov c*t + (1-c)*e).
+@pytest.mark.parametrize("other", [dace.uint8, dace.int32, dace.int64])
+def test_a_bool_operand_takes_the_other_operands_integer_type(other):
+    assert dtypes.result_type_of(dace.bool_, other) == other
+    assert dtypes.result_type_of(other, dace.bool_) == other
+
+
+# Reproducer: a single operand fell through with rhs=None and raised TypeError.
+@pytest.mark.parametrize(
+    "operand,expected",
+    [
+        (dace.float32, dace.float32),
+        (dace.symbol("N", dace.int32), dace.int32),
+        (dace.data.Scalar(dace.float64), dace.float64),
+    ],
+)
+def test_the_type_of_a_single_operand_is_its_own(operand, expected):
+    assert dtypes.result_type_of(operand) == expected
+
+
 if __name__ == "__main__":
-    pytest.main([__file__])
+    test_result_type_of_is_commutative()
+    test_result_type_of_is_order_independent_when_folded()
+    for real, complex_ in [
+        (dace.float16, dace.complex64),
+        (dace.float32, dace.complex64),
+        (dace.float64, dace.complex64),
+        (dace.float64, dace.complex128),
+        (dace.float32, dace.complex128),
+    ]:
+        test_mixing_a_float_and_a_complex_type_keeps_both_parts(real, complex_)
+    test_float64_with_complex64_is_the_regression()
+    for other in (dace.uint8, dace.int32, dace.int64):
+        test_a_bool_operand_takes_the_other_operands_integer_type(other)
+    test_the_type_of_a_single_operand_is_its_own(dace.float32, dace.float32)
+    test_the_type_of_a_single_operand_is_its_own(dace.symbol("N", dace.int32), dace.int32)
+    test_the_type_of_a_single_operand_is_its_own(dace.data.Scalar(dace.float64), dace.float64)

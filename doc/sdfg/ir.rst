@@ -1,3 +1,6 @@
+.. Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+.. SPDX-License-Identifier: GPL-3.0-or-later
+
 .. _sdfg:
 
 Stateful Dataflow multiGraphs (SDFG)
@@ -94,7 +97,7 @@ use their contents.
 
 Tasklets can be written in any language, as long as the code generator supports it. The recommended language is always
 Python (even if the source language is different), which allows the limited analysis (e.g., operation count). Other
-supported languages are C++, MLIR, SystemVerilog, and others (see :class:`~dace.dtypes.Language`).
+supported languages are C++, SystemVerilog, and others (see :class:`~dace.dtypes.Language`).
 
 **Nested SDFG**: Nodes that contain an entire SDFG in a state. Such nodes are useful when control flow is necessary in
 parallel regions. For example, when there is a loop inside a map, or when two separate components need to each run its
@@ -348,7 +351,7 @@ dimensions:
 .. _division-modulo:
 
 Integer Division and Modulo Semantics
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Programming languages disagree on how integer division rounds when operands have opposite signs.
 C/C++ and Fortran's ``/`` and ``MOD`` truncate the quotient toward zero. Python, NumPy, and Fortran's
@@ -444,6 +447,10 @@ Python frontend preserves Python and NumPy semantics across tasklets and symboli
 ``PyMod`` and ``//`` to ``py_floor``. Other frontends emit the function matching their source language (e.g., Fortran
 passes integer ``/`` through and emits ``FtnMod`` for ``MOD`` and ``FtnModulo`` for ``MODULO``).
 
+Python tasklet code is translated to C++, so it can only use constructs that have a C++ counterpart. Formatted string
+literals (f-strings such as ``f"{a:.2f}"``) are not supported in Python tasklets, including inside ``print``: the
+generated code does not compile.
+
 In the symbolic engine, ``%`` and ``FtnMod`` parse to :class:`~dace.symbolic.CMod`, ``PyMod`` and ``FtnModulo`` to
 SymPy's ``Mod``, and ``//`` to :class:`~dace.symbolic.py_floor` (floored), in every IR string: memlets, inter-state
 edges and tasklets follow the same rules. Truncating division is spelled ``int_floor(a, b)``. Using ``//`` or ``%`` on
@@ -528,6 +535,10 @@ a read and a write). Several fields describe the data being moved:
         *For performance reasons, always prefer constructing range subsets from* :class:`~dace.subsets.Range` *over a string.*
       * The alias properties ``src_subset`` and ``dst_subset`` specify the source and destination subsets, regardless of the
         value of ``data``.
+      * ``subset`` belongs to the container that ``data`` names, which may be either end of a copy edge. To get the
+        access at one end, use :pycode:`edge.data.get_src_subset(edge, state)` or
+        :pycode:`edge.data.get_dst_subset(edge, state)` (``None``: the memlet names the other end alone), never
+        ``subset``. ``subset`` is enough only where the other end is a code node.
 
 There are more properties you can set, see :class:`~dace.memlet.Memlet` for a full list.
 

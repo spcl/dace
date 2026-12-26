@@ -1,8 +1,13 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
+import sympy
 
 import dace
 from dace.transformation.dataflow.strip_mining import StripMining
+from dace.transformation.passes.equalize_symbol_dtypes import equalize
+
+N = dace.symbol("N", dtype=dace.int64)
 
 
 def test_strip_mining():
@@ -23,9 +28,7 @@ def test_strip_mining():
     map_entry, map_exit = state.add_map("map", dict(i="0:64"))
 
     # Assign tasklet
-    tasklet = state.add_tasklet(
-        "assign", inputs=dict(), outputs={"_out"}, code="_out = 1;", language=dace.dtypes.Language.CPP
-    )
+    tasklet = state.add_tasklet("assign", inputs=dict(), outputs={"_out"}, code="_out = 1")
 
     # Write first 1 to B[0] then B[0] to A[i]
     state.add_edge(map_entry, None, tasklet, None, dace.Memlet())
@@ -103,7 +106,30 @@ def test_strided_tile_assigns_every_visited_element():
     assert np.array_equal(A_np, expected), f"strided tiling wrote {np.flatnonzero(A_np)}"
 
 
+def test_the_tile_and_its_bounds_keep_the_dtypes_the_scope_declares():
+    """The tile bounds are parsed from strings, so a loop iterator in the strip-mined range must keep its dtype."""
+    # Symbols of one name compare equal whatever their dtype, so SymPy's global cache can hand back a ``k + 1`` an
+    # earlier test built from an ``int`` ``k``; start from an empty cache so only strip mining's own spelling counts.
+    sympy.core.cache.clear_cache()
+
+    @dace.program
+    def triangle(A: dace.float64[N, N], B: dace.float64[N]):
+        for k in range(N):
+            for i in dace.map[k + 1 : N]:
+                B[i] += A[k, i]
+
+    sdfg = triangle.to_sdfg(simplify=False)
+    sdfg.name = "strip_mining_scope_dtypes"
+    equalize(sdfg)
+
+    sdfg.apply_transformations(StripMining, options={"tile_size": 8})
+
+    assert equalize(sdfg) is None, "strip mining spelled a symbol at a dtype its scope does not declare"
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_strip_mining()
     test_strided_tile_extent_is_scaled_by_the_map_step()
     test_strided_tile_assigns_every_visited_element()
+    test_the_tile_and_its_bounds_keep_the_dtypes_the_scope_declares()

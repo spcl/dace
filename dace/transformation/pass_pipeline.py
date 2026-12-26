@@ -1,8 +1,10 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 API for SDFG analysis and manipulation Passes, as well as Pipelines that contain multiple dependent passes.
 """
 
+import copy
 import inspect
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -14,6 +16,7 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.validation import InvalidSDFGError
 
 
 def unique_dependencies(passes: Iterable["Pass"]) -> list[Union[type["Pass"], "Pass"]]:
@@ -120,6 +123,17 @@ class Pass:
         """
         raise NotImplementedError
 
+    def would_change(self, sdfg: SDFG, pipeline_results: dict[str, Any] | None = None) -> bool:
+        """
+        Whether :meth:`apply_pass` would change ``sdfg``. The default applies the pass to a deep copy and leaves
+        ``sdfg`` alone; a pass that can answer without rewriting overrides it. An error ``apply_pass`` raises propagates.
+
+        :param sdfg: The SDFG to ask about.
+        :param pipeline_results: As for :meth:`apply_pass`; ``None`` for an empty dictionary.
+        :return: True if the pass would apply.
+        """
+        return self.apply_pass(copy.deepcopy(sdfg), {} if pipeline_results is None else pipeline_results) is not None
+
     def report(self, pass_retval: Any) -> str | None:
         """
         Returns a user-readable string report based on the results of this pass.
@@ -135,7 +149,9 @@ class Pass:
 
     @staticmethod
     def from_json(json_obj: dict[str, Any], context: dict[str, Any] = None) -> "Pass":
-        pss = next(ext for ext in Pass.subclasses_recursive() if ext.__name__ == json_obj["transformation"])
+        pss = next((ext for ext in Pass.subclasses_recursive() if ext.__name__ == json_obj["transformation"]), None)
+        if pss is None:
+            raise TypeError(f"Unknown Pass {json_obj['transformation']!r}: no such class in any imported module")
 
         # Reconstruct the pass.
         ret = pss()
@@ -338,9 +354,12 @@ class ControlFlowRegionPass(Pass):
         for region in sdfg.all_control_flow_regions(recursive=True, parent_first=self.top_down):
             if isinstance(region, ConditionalBlock) and not self.apply_to_conditionals:
                 continue
+            # Read before ``apply``: a pass may remove the region it visits (PruneEmptyConditionalBranches
+            # replaces an emptied ConditionalBlock), and a removed region is no longer in the CFG list.
+            cfg_id = region.cfg_id
             retval = self.apply(region, pipeline_results)
             if retval is not None:
-                result[region.cfg_id] = retval
+                result[cfg_id] = retval
 
         if not result:
             return None
@@ -586,6 +605,13 @@ class Pipeline(Pass):
                         applied_passes[old_pass] |= self._modified
                 applied_passes[pass_to_apply] = Modifies.Nothing
 
+    #: Validate the SDFG after every subpass that reported a modification. A debugging aid:
+    #: it attributes an invalid SDFG to the subpass that produced it instead of to the whole
+    #: pipeline. Off by default because it costs a full validate per modifying subpass. Not a
+    #: ``Property`` on purpose -- it is a transient debugging switch, not pipeline state to
+    #: serialize. A subclass that overrides ``apply_subpass`` opts out of it.
+    validate_subpasses: bool = False
+
     def apply_subpass(self, sdfg: SDFG, p: Pass, state: dict[str, Any]) -> Any | None:
         """
         Apply a pass from the pipeline. This method is meant to be overridden by subclasses.
@@ -595,7 +621,17 @@ class Pipeline(Pass):
         :param state: The pipeline results state.
         :return: The pass return value.
         """
-        return p.apply_pass(sdfg, state)
+        retval = p.apply_pass(sdfg, state)
+        # A pass returns None exactly when it did not modify the SDFG, so it cannot have
+        #  invalidated anything -- only a modifying subpass is worth the check.
+        if self.validate_subpasses and retval is not None:
+            try:
+                sdfg.validate()
+            except InvalidSDFGError as err:
+                raise InvalidSDFGError(
+                    f"Validation failed after applying {type(p).__name__}. {type(err).__name__}: {err}", sdfg, None
+                ) from err
+        return retval
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
         state = pipeline_results

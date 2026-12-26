@@ -1,9 +1,12 @@
 // Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef __DACE_COPY_H
 #define __DACE_COPY_H
 
-#include "types.h"
+#include <cstring>
+
 #include "reduction.h"
+#include "types.h"
 #include "vector.h"
 
 namespace dace {

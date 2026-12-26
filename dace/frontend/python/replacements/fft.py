@@ -122,7 +122,7 @@ def add_fft_node(
     elif len(lengths) != len(transformed):
         raise ValueError(f"{len(lengths)} transform lengths for {len(transformed)} axes")
     lengths = [symbolic.pystr_to_symbolic(n) for n in lengths]
-    stored = sp.floor(lengths[-1] / 2) + 1
+    stored = symbolic.py_floor(lengths[-1], 2) + 1
 
     in_shape, out_shape = list(desc.shape), list(desc.shape)
     for axis, length in zip(transformed, lengths):
@@ -276,7 +276,7 @@ def add_fftshift(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, x: str, axes,
     """
     desc = sdfg.arrays[x]
     axes = list(range(len(desc.shape))) if axes is None else as_list(axes)
-    halves = [sp.floor(desc.shape[axis] / 2) for axis in axes]
+    halves = [symbolic.py_floor(desc.shape[axis], 2) for axis in axes]
     return numpy_roll(pv, sdfg, state, x, [-half if inverse else half for half in halves], axes)
 
 
@@ -301,14 +301,14 @@ def add_fft_frequencies(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, n, d, 
     if isinstance(d, str):
         raise NotImplementedError("numpy.fft.fftfreq with a spacing computed at runtime")
     n = symbolic.pystr_to_symbolic(scalar_argument(n))
-    count = sp.floor(n / 2) + 1 if half_spectrum else n
+    count = symbolic.py_floor(n, 2) + 1 if half_spectrum else n
     name = pv.add_temp_transient([count], dtypes.float64)[0]
     length = symbolic.symstr(n)
     # numpy's order: the non-negative frequencies, then the negative ones, each half its own map
     spacing = f"({float(d)!r} * float64({length}))"
     halves = [("0", symbolic.symstr(count), "__i")]
     if not half_spectrum:
-        middle = symbolic.symstr(symbolic.int_floor(n + 1, 2))
+        middle = symbolic.symstr(symbolic.py_floor(n + 1, 2))
         halves = [("0", middle, "__i"), (middle, length, f"__i - {length}")]
     for start, stop, index in halves:
         state.add_mapped_tasklet(

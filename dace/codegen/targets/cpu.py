@@ -1,10 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import functools
 import itertools
 import warnings
 from collections.abc import Collection
 from copy import deepcopy
 from typing import TYPE_CHECKING, Optional
+
+import numpy
 
 from dace import Config, data, dtypes, registry, subsets, symbolic
 from dace import memlet as mmlt
@@ -56,6 +59,43 @@ def register_array_on_stack(sdfg: SDFG, nodedesc: data.Data, arrsize, lifetime, 
     return int(arrsize) * nodedesc.dtype.bytes <= Config.get("compiler", "max_stack_array_size")
 
 
+def uninitialized_stack_array(dtype: dtypes.typeclass, name: str, bound: str, alignment: str) -> str | None:
+    """Declaration of a local array whose element type would be zeroed by its default constructor, as raw bytes, or
+    None for a type a plain array declaration leaves uninitialized. ``std::complex`` is such a type, and the bytes
+    implicitly create its objects.
+    """
+    if dtype.type not in (numpy.complex64, numpy.complex128):
+        return None
+    ctype = dtype.ctype
+    return (
+        f"alignas({alignment}) unsigned char {name}_storage[sizeof({ctype}) * ({bound})];\n"
+        f"{ctype} *{name} = reinterpret_cast<{ctype} *>({name}_storage);\n"
+    )
+
+
+def sized_stack_array(dtype: dtypes.typeclass, name: str, bound: str) -> str:
+    """Declaration of a host array of symbolic size ``bound``: on the stack while it is at most
+    ``compiler.max_forced_stack_array_size`` bytes, else on the heap until its block ends. The size is only known when
+    the program runs, and one that grows with the input's volume overflows the stack of a thread.
+    """
+    ctype = dtype.ctype
+    limit = Config.get("compiler", "max_forced_stack_array_size") // dtype.bytes
+    small = f"{name}__small"
+    size = f"{name}__size <= {limit} ? {name}__size : 1"
+    declared = uninitialized_stack_array(dtype, small, size, f"alignof({ctype})")
+    element, count, large = ctype, f"{name}__size", f"{name}__large.get()"
+    if declared is not None:  # as on the stack: ``new`` of the type itself would zero every element
+        element, count, large = "unsigned char", f"{count} * sizeof({ctype})", f"reinterpret_cast<{ctype} *>({large})"
+    else:
+        declared = f"{ctype} {small}[{size}];\n"
+    return (
+        f"const size_t {name}__size = (size_t)({bound});\n"
+        f"{declared}"
+        f"std::unique_ptr<{element}[]> {name}__large({name}__size <= {limit} ? nullptr : new {element}[{count}]);\n"
+        f"{ctype} *{name} = {name}__size <= {limit} ? {small} : {large};\n"
+    )
+
+
 def _use_aligned_operator_new(desc: data.Data) -> bool:
     """Whether heap arrays are allocated with aligned ``operator new``.
 
@@ -70,6 +110,22 @@ def _use_aligned_operator_new(desc: data.Data) -> bool:
         return False
     except ValueError:
         return False
+
+
+def nested_sdfg_fingerprint(nsdfg: SDFG) -> tuple:
+    """Block labels and state sizes in region order.
+
+    Two nests ``hash_sdfg`` calls equal have equal fingerprints: labels and the node and edge lists
+    are serialized under keys its keyword remover keeps.
+    """
+    parts = []
+    for region in nsdfg.all_control_flow_regions(recursive=True):
+        for block in region.nodes():
+            if isinstance(block, SDFGState):
+                parts.append((block.label, block.number_of_nodes(), block.number_of_edges()))
+            else:
+                parts.append((block.label,))
+    return tuple(parts)
 
 
 @registry.autoregister_params(name="cpu")
@@ -144,6 +200,9 @@ class CPUCodeGen(TargetCodeGenerator):
 
         # Keep track of generated NestedSDG, and the name of the assigned function
         self._generated_nested_sdfg = dict()
+        # Fingerprint -> how many nests of the emitted tree carry it; see nested_sdfg_may_repeat.
+        self.nested_sdfg_fingerprint_counts: dict[tuple, int] = {}
+        self.nested_sdfg_fingerprints_counted = False
 
         # Keeps track of generated connectors, so we know how to access them in nested scopes
         arglist = dict(self._frame.arglist)
@@ -649,8 +708,15 @@ class CPUCodeGen(TargetCodeGenerator):
                 )
                 define_var(name, DefinedType.Pointer, ctypedef)
                 return
+            raw = None
+            if variable_length_array and self.calling_codegen is self:
+                raw = sized_stack_array(nodedesc.dtype, name, bound)
+            elif not top_lifetime.outlives_sdfg:
+                raw = uninitialized_stack_array(
+                    nodedesc.dtype, name, bound, f"alignof({nodedesc.dtype.ctype})" if variable_length_array else "64"
+                )
             declaration_stream.write(
-                f"{nodedesc.dtype.ctype} {name}[{bound}]{alignment};\n",
+                raw or f"{nodedesc.dtype.ctype} {name}[{bound}]{alignment};\n",
                 cfg,
                 state_id,
                 node,
@@ -1204,28 +1270,7 @@ class CPUCodeGen(TargetCodeGenerator):
         state: SDFGState = cfg.nodes()[state_id]
         scope_dict = state.scope_dict()
 
-        # Every thread of every warp of the enclosing thread-block map writes back the results of this node: threads
-        # that update the same location may combine their values first (see ``_write_warp_updates``). The map may
-        # enclose the nested SDFG of this node, or loops; whether the warp's threads arrive together is checked when
-        # they run.
-        # Sequential maps (e.g., the loop of a block-strided map) are loops of each thread.
-        scope = scope_dict[node]
-        scope_state = state
-        while True:
-            if isinstance(scope, nodes.MapEntry) and scope.map.schedule == dtypes.ScheduleType.Sequential:
-                scope = scope_state.entry_node(scope)
-            elif scope is None and scope_state.sdfg.parent_nsdfg_node is not None:
-                nsdfg_node = scope_state.sdfg.parent_nsdfg_node
-                scope_state = scope_state.sdfg.parent
-                scope = scope_state.scope_dict()[nsdfg_node]
-            else:
-                break
-        whole_warps = (
-            isinstance(node, nodes.CodeNode)
-            and isinstance(scope, nodes.MapEntry)
-            and scope.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
-            and self._dispatcher.get_scope_dispatcher(scope.map.schedule).runs_on_whole_warps(scope)
-        )
+        whole_warps = self.updates_whole_warps(state, node)
         warp_updates: list[tuple[str, str, str, str]] = []
 
         for edge in dfg.out_edges(node):
@@ -1341,6 +1386,30 @@ class CPUCodeGen(TargetCodeGenerator):
 
         if warp_updates:
             result.write(self._write_warp_updates(warp_updates), cfg, state_id, node)
+
+    def updates_whole_warps(self, state: SDFGState, node: nodes.Node) -> bool:
+        """
+        Whether every thread of every warp of the enclosing thread-block map writes back the results of ``node``:
+        threads that update the same location may combine their values first (see ``_write_warp_updates``). The map may
+        enclose the nested SDFG of ``node``, or loops; whether the warp's threads arrive together is checked when they
+        run. Sequential maps (e.g., the loop of a block-strided map) are loops of each thread.
+        """
+        if not isinstance(node, nodes.CodeNode):
+            return False
+        scope = state.entry_node(node)
+        while True:
+            if isinstance(scope, nodes.MapEntry) and scope.map.schedule == dtypes.ScheduleType.Sequential:
+                scope = state.entry_node(scope)
+            elif scope is None and state.sdfg.parent_nsdfg_node is not None:
+                nsdfg_node, state = state.sdfg.parent_nsdfg_node, state.sdfg.parent
+                scope = state.entry_node(nsdfg_node)
+            else:
+                break
+        return (
+            isinstance(scope, nodes.MapEntry)
+            and scope.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+            and self._dispatcher.get_scope_dispatcher(scope.map.schedule).runs_on_whole_warps(scope)
+        )
 
     def _warp_combinable_update(
         self, sdfg: SDFG, memlet: mmlt.Memlet, nc: bool, dtype: dtypes.typeclass
@@ -1854,6 +1923,23 @@ class CPUCodeGen(TargetCodeGenerator):
         else:
             callsite_stream.write(f"{cdtype.ctype} {edge.src_conn};", cfg, state_id, src_node)
 
+    def nested_sdfg_may_repeat(self, sdfg: SDFG, nsdfg: SDFG) -> bool:
+        """Whether another nest of the emitted tree could hash equal to ``nsdfg``.
+
+        Only a nest sharing its fingerprint can, so a nest alone with its fingerprint skips the whole
+        serialization ``hash_sdfg`` is. Counted when the first nest is emitted, after the last lowering
+        step; a fingerprint the count never saw answers True, which hashes as before.
+        """
+        if not self.nested_sdfg_fingerprints_counted:
+            for node, parent in sdfg.root_sdfg.all_nodes_recursive():
+                if isinstance(node, nodes.NestedSDFG):
+                    fingerprint = nested_sdfg_fingerprint(node.sdfg)
+                    self.nested_sdfg_fingerprint_counts[fingerprint] = (
+                        self.nested_sdfg_fingerprint_counts.get(fingerprint, 0) + 1
+                    )
+            self.nested_sdfg_fingerprints_counted = True
+        return self.nested_sdfg_fingerprint_counts.get(nested_sdfg_fingerprint(nsdfg), 0) != 1
+
     def generate_nsdfg_header(
         self,
         sdfg,
@@ -2060,14 +2146,16 @@ class CPUCodeGen(TargetCodeGenerator):
 
         code_already_generated = False
         if unique_functions and not inline:
-            hash = node.sdfg.hash_sdfg()
+            # Perf: a nest alone with its fingerprint is neither found nor ever looked up, so it is not hashed
+            may_repeat = not unique_functions_hash or self.nested_sdfg_may_repeat(sdfg, node.sdfg)
+            hash = node.sdfg.hash_sdfg() if may_repeat else None
             if unique_functions_hash:
                 # Use hashing to check whether this Nested SDFG has been already generated. If that is the case,
                 # use the saved name to call it, otherwise save the hash and the associated name
                 if hash in self._generated_nested_sdfg:
                     code_already_generated = True
                     sdfg_label = self._generated_nested_sdfg[hash]
-                else:
+                elif hash is not None:
                     self._generated_nested_sdfg[hash] = sdfg_label
             # Use the SDFG label to check if this has been already code generated.
             # Check the hash of the formerly generated SDFG to check that we are not

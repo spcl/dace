@@ -1,7 +1,9 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 
 import dace
+from dace.frontend.python import parser
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -53,6 +55,63 @@ def test_symbol_inference_joint():
     assert np.allclose(B, np.full_like(B, real_M))
 
 
+def test_symbolic_array_strides_infer_an_integer_shape():
+    sdfg = dace.SDFG("symbolic_array_strides")
+    sdfg.add_symbol("N", dace.int32)
+    sdfg.add_array("A", [N, N], dace.float64)
+    array = sdfg.arrays["A"]
+
+    mapping = parser.infer_symbols_from_datadescriptor(sdfg, {"A": array})
+
+    assert mapping == {"N": N}
+
+
+# Reproducer: a kept int_floor (C truncation of unknown sign) made sympy.solve raise on the whole system.
+def test_symbolic_int_floor_array_strides_infer_symbols() -> None:
+    """Array descriptors whose strides carry ``int_floor`` must not be wrapped in ``sympy.floor`` by ``// 1``."""
+    sdfg = dace.SDFG("symbolic_int_floor_strides")
+    sdfg.add_symbol("N", dace.int32)
+    width = dace.symbolic.pystr_to_symbolic("int_floor(N, 4)")
+    sdfg.add_array("A", [N, width], dace.float64)
+    array = sdfg.arrays["A"]
+
+    mapping = parser.infer_symbols_from_datadescriptor(sdfg, {"A": array})
+
+    assert mapping == {"N": N}
+
+
+def test_symbolic_array_strides_with_int_floor_infer_shape():
+    """Reproducer: a DaCe Array descriptor has element strides (itemsize=1); dividing symbolic strides by 1 via
+    ``s // 1`` wrapped ``py_floor`` expressions in ``sympy.floor``, breaking symbol inference on nested calls."""
+    batch = dace.symbol("batch_size", dtype=dace.int64, positive=True)
+    heads = dace.symbol("n_heads", dtype=dace.int64, positive=True)
+    seq_len = dace.symbol("seq_length", dtype=dace.int64, positive=True)
+    blk_len = dace.symbol("block_len", dtype=dace.int64, positive=True)
+    span = dace.symbol("span", dtype=dace.int64)
+
+    callee = dace.SDFG("callee")
+    for sym in (batch, heads, span):
+        callee.add_symbol(str(sym), sym.dtype)
+    callee.add_array("x", [batch, heads, span], dace.float64)
+    callee.add_array("out", [batch, heads, span, span], dace.float64)
+
+    caller = dace.SDFG("caller")
+    for sym in (batch, heads, seq_len, blk_len):
+        caller.add_symbol(str(sym), sym.dtype)
+    chunks = dace.symbolic.py_floor(seq_len, blk_len) + 1
+    caller.add_array("x_in", [batch, heads, chunks], dace.float64)
+    caller.add_array("out_in", [batch, heads, chunks, chunks], dace.float64)
+
+    mapping = parser.infer_symbols_from_datadescriptor(
+        callee,
+        {"x": caller.arrays["x_in"], "out": caller.arrays["out_in"]},
+    )
+
+    assert mapping["batch_size"] == batch
+    assert mapping["n_heads"] == heads
+    assert mapping["span"] == dace.symbolic.relax_int_floor(chunks)
+
+
 def test_dynamic_range_bound_types_the_map_parameter():
     """A dynamic-range connector is the declared type of the bound that names it.
 
@@ -69,7 +128,7 @@ def test_dynamic_range_bound_types_the_map_parameter():
 
     # Parsed from a string, so the bound carries an untyped ``lo`` -- the unstable dtype.
     bound = dace.symbolic.pystr_to_symbolic("lo")
-    assert all(s.dtype is not dace.uint64 for s in bound.free_symbols)
+    assert all(s.declaration.dtype is not dace.uint64 for s in bound.free_symbols)
 
     entry, exit_node = state.add_map("m", {"i": dace.subsets.Range([(bound, 127, 1)])})
     entry.add_in_connector("lo", dace.uint64)
@@ -87,4 +146,7 @@ def test_dynamic_range_bound_types_the_map_parameter():
 if __name__ == "__main__":
     test_symbol_inference()
     test_symbol_inference_joint()
+    test_symbolic_array_strides_infer_an_integer_shape()
+    test_symbolic_int_floor_array_strides_infer_symbols()
+    test_symbolic_array_strides_with_int_floor_infer_shape()
     test_dynamic_range_bound_types_the_map_parameter()

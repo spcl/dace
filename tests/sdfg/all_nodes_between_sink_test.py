@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``all_nodes_between`` discards its whole walk when the region holds a sink.
 
 The docstring now says so, and these pin it. The behavior is easy to read as "omit the dead-ending
@@ -26,7 +27,7 @@ def map_over_a_scaled_copy(with_sink: bool) -> tuple[dace.SDFG, dace.SDFGState, 
     state.add_memlet_path(state.add_read("A"), entry, scale, dst_conn="a", memlet=dace.Memlet("A[i]"))
     state.add_memlet_path(scale, exit_node, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
     if with_sink:
-        sdfg.add_scalar("scratch", dace.float64, transient=True, lifetime=dace.dtypes.AllocationLifetime.Scope)
+        sdfg.add_scalar("scratch", dace.float64, transient=True, lifetime=dace.dtypes.AllocationLifetime.Automatic)
         write_only = state.add_tasklet("stash", {}, {"s"}, "s = 1.0")
         state.add_edge(entry, None, write_only, None, dace.Memlet())
         state.add_edge(write_only, "s", state.add_access("scratch"), None, dace.Memlet("scratch[0]"))

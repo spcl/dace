@@ -1,13 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import copy
 from collections.abc import Sequence
 from typing import Any
 
-from dace import data, dtypes, properties, subsets
+from dace import data, dtypes, properties, subsets, symbolic
 from dace.codegen import common
 from dace.libraries.comm import environments, utils
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
+from dace.libraries.standard.nodes.copy.node import copy_node as copy_or_assignment
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
@@ -140,7 +142,7 @@ def mpi_average(op: str, buffer: str, count: str, comm: str, root: str | None = 
             MPI_Comm_size({comm}, &__avg_size);
             MPI_Comm_rank({comm}, &__avg_rank);
             if ({condition}) {{
-                for (long long __i = 0; __i < ({count}); ++__i) ({buffer})[__i] /= __avg_size;
+                for (long long __avg_at = 0; __avg_at < ({count}); ++__avg_at) ({buffer})[__avg_at] /= __avg_size;
             }}
         }}
         """
@@ -191,6 +193,8 @@ def in_place(sdfg: SDFG, state: SDFGState, edge, node: nodes.Node) -> bool:
     if isinstance(desc, data.Scalar):
         return True
     subset = edge.data.subset
+    if utils.is_empty(subset):
+        return True
     if not subset.is_contiguous_subset(desc):
         return False
     if sum(1 for size in subset.size() if (size == 1) != True) <= 1:  # noqa: E712 (symbolic comparison)
@@ -235,7 +239,16 @@ def pack_noncontiguous_buffers(
             memlet = Memlet(data=src_memlet.data, subset=src_memlet.subset, other_subset=dst_memlet.subset)
             state.add_edge(src, src_conn, dst, dst_conn, memlet)
             return
-        copy_node = CopyLibraryNode(f"copy_{src_memlet.data}_to_{dst_memlet.data}")
+        arrays = state.sdfg.arrays
+        copy_node = copy_or_assignment(
+            state,
+            f"copy_{src_memlet.data}_to_{dst_memlet.data}",
+            src,
+            arrays[src_memlet.data],
+            src_memlet.subset,
+            arrays[dst_memlet.data],
+            dst_memlet.subset,
+        )
         state.add_edge(src, src_conn, copy_node, CopyLibraryNode.INPUT_CONNECTOR_NAME, src_memlet)
         state.add_edge(copy_node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, dst, dst_conn, dst_memlet)
 
@@ -264,9 +277,9 @@ def pack_noncontiguous_buffers(
         state.remove_edge(edge)
 
 
-def disjoint(subset_a: subsets.Subset, subset_b: subsets.Subset) -> bool:
-    """Whether two subsets of one container provably share no element."""
-    return subsets.intersects(subset_a, subset_b) is False
+def disjoint(subset_a: subsets.Subset, subset_b: subsets.Subset, facts: symbolic.Facts) -> bool:
+    """Whether two subsets of one container provably share no element under ``facts``."""
+    return subsets.intersects(subset_a, subset_b, facts) is symbolic.Truth.FALSE
 
 
 def same_buffer(node: nodes.Node, state: SDFGState) -> bool:
@@ -278,7 +291,7 @@ def same_buffer(node: nodes.Node, state: SDFGState) -> bool:
         return False
     if inp.subset == out.subset:
         return True
-    if disjoint(inp.subset, out.subset):
+    if disjoint(inp.subset, out.subset, state.sdfg.facts()):
         return False
     raise ValueError(
         f'{type(node).__name__} "{node.label}" reads {inp.data}[{inp.subset}] and writes the (possibly) overlapping '
@@ -425,9 +438,14 @@ class CommNode(nodes.LibraryNode):
     # Communication reads host control values (ranks, tags, requests) next to buffers in any memory
     bridges_storage = True
 
-    #: Whether the node acts beyond its outputs (creates or frees communicators, synchronizes, or uses its buffers
-    #: after returning), so transformations must neither remove nor reorder it
-    side_effects = False
+    #: Whether the node acts beyond its outputs, so transformations must neither remove nor reorder it. Every
+    #: communication does: the other ranks see it, in the order each rank issues it. Only the queries of a
+    #: communicator (its rank, its size, its handle) set it false.
+    side_effects = True
+
+    #: A communication reads a slice of an array in place: its expansion takes the offset and the count from the
+    #: memlet, and a derived datatype or a packed copy where the slice is not contiguous, so no View stands in front.
+    operand_subsets = "squeeze"
 
     def has_side_effects(self, sdfg) -> bool:
         return self.side_effects
@@ -453,9 +471,6 @@ class NonblockingCommNode(CommNode):
         category="Semantics",
         desc="Start the operation and return; a Wait on the _request output completes it",
     )
-
-    def has_side_effects(self, sdfg) -> bool:
-        return self.nonblocking
 
     def validate_nonblocking(self, sdfg: SDFG, state: SDFGState) -> None:
         """

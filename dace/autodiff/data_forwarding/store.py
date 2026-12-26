@@ -1,4 +1,5 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 from typing import TYPE_CHECKING
 
@@ -6,7 +7,7 @@ import sympy as sp
 
 import dace.autodiff.utils as ad_utils
 from dace import data as dt
-from dace import dtypes, symbolic
+from dace import dtypes, subsets, symbolic
 
 # Autodiff imports
 from dace.autodiff.base_abc import AutoDiffException
@@ -393,7 +394,10 @@ def _store_data(
 
                 # We need to add an empty memlet from the new store tasklet to everything else that reads from that connector
                 for out_edge in collusion_edges:
-                    forward_state.add_edge(assign_tasklet_node, None, out_edge.dst, None, Memlet())
+                    if isinstance(out_edge.dst, nodes.CodeNode):
+                        forward_state.add_order(assign_tasklet_node, out_edge.dst)
+                    else:
+                        forward_state.add_edge(assign_tasklet_node, None, out_edge.dst, None, Memlet())
 
     return new_store_node, memlets_stack
 
@@ -480,6 +484,19 @@ def _connect_stored_data_to_target(
             # Change the memlet data to read from the stored data and not the original data
             memlet_data.data = replicated_source_node.data
 
+            # A nested SDFG connector that is the whole forward container (see
+            # ``dace.sdfg.dealias.integrate_nested_sdfg``) is indexed inside in that container's coordinates: it takes
+            # the stored iteration's whole container, not the window it reads, which would offset its indices again
+            forward_desc = forward_node.desc(bwd_generator.sdfg)
+            if (
+                isinstance(child_node, nodes.NestedSDFG)
+                and not isinstance(forward_desc, dt.View)
+                and tuple(child_node.sdfg.arrays[child_node_in_connector].shape) == tuple(forward_desc.shape)
+            ):
+                kept = memlet_data.subset.ndrange()[: len(memlet_data.subset) - len(forward_desc.shape)]
+                memlet_data.subset = subsets.Range(kept + [(0, s - 1, 1) for s in forward_desc.shape])
+                memlet_data.volume = memlet_data.subset.num_elements()
+
             # Add the final connection to the source node
             backward_state.add_edge(replicated_source_node, None, child_node, child_node_in_connector, memlet_data)
 
@@ -540,11 +557,10 @@ def _get_assign_tasklet(
                 memlet_access_iterators.append(str(element[0]))
             else:
                 # This is a range tuple we need to add an iterator for
-                # Create a random new free symbol
-                free_symbol = forward_state.sdfg.find_new_symbol("si")
-
-                # Add the new symbol here so that find_new_symbol doesn't return it again
-                forward_state.sdfg.add_symbol(free_symbol, dtypes.int64)
+                # Picks a map parameter name unused by the SDFG and earlier dimensions
+                free_symbol, index = "si", 0
+                while free_symbol in param_dict or forward_state.sdfg.is_name_used(free_symbol):
+                    free_symbol, index = f"si_{index}", index + 1
                 memlet_access_iterators.append(free_symbol)
                 param_dict.update({free_symbol: element})
 

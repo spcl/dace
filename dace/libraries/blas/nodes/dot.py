@@ -1,17 +1,65 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
-import warnings
 
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
-from dace import SDFG, SDFGState, dtypes
+from dace import SDFG, SDFGState, dtypes, symbolic
 from dace import memlet as mm
-from dace.codegen.common import sym2cpp
+from dace.codegen.common import global_code_id, sym2cpp
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers, environments
+from dace.libraries.standard.block_reduce import (
+    BLOCK_COLLECTIVE_THREADS,
+    add_block_lane_map,
+    block_redop,
+    block_reduce_code,
+)
+from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import free_parameters
+from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
+
+
+def pure_dot_sdfg(node, parent_state, parent_sdfg, n=None):
+    """The operands of a pure DOT expansion: its SDFG with ``_x``, ``_y`` and ``_result``, the length, the
+    multiply tasklet code, the result type and the multiply's connectors. The expansion may be inlined into the parent,
+    so the connectors name none of its containers (an einsum lifted from a tasklet keeps its ``__out`` as an array)."""
+    (desc_x, stride_x), (desc_y, stride_y), desc_res, sz = node.validate(parent_sdfg, parent_state)
+
+    n = n or node.n or sz
+
+    dtype_x = desc_x.dtype.type
+    dtype_y = desc_y.dtype.type
+    dtype_result = desc_res.dtype.type
+    sdfg = dace.SDFG(node.label + "_sdfg")
+
+    if desc_x.dtype.veclen > 1 or desc_y.dtype.veclen > 1:
+        raise NotImplementedError("Pure expansion not implemented for vector types.")
+
+    declare_parent_symbols(sdfg, parent_sdfg, [n, stride_x, stride_y], parent_state, node)
+    sdfg.add_array("_x", [n], dtype_x, strides=[stride_x], storage=desc_x.storage)
+    sdfg.add_array("_y", [n], dtype_y, strides=[stride_y], storage=desc_y.storage)
+    sdfg.add_array("_result", [1], dtype_result, storage=desc_res.storage)
+
+    # Fortran DOT_PRODUCT(a, b) for complex a is SUM(CONJG(a)*b) = BLAS ?dotc; the
+    # default Dot models ?dotu (no conjugation). conj on a real type would promote to
+    # complex, so only apply it for complex operands.
+    x, y, out = "__x", "__y", "__out"
+    while {x, y, out} & (parent_sdfg.arrays.keys() | parent_sdfg.symbols.keys()):
+        x, y, out = "_" + x, "_" + y, "_" + out
+    if node.conjugate and desc_x.dtype.is_complex():
+        mul_program = f"{out} = conj({x}) * {y}"
+    else:
+        mul_program = f"{out} = {x} * {y}"
+    return sdfg, n, mul_program, dtype_result, (x, y, out)
+
+
+def pointer_operands(dtype: dtypes.typeclass) -> dict[str, dtypes.typeclass]:
+    """The operands of a vendor call: pointers even for one element, whose memlet would bind a value."""
+    return {connector: dtypes.pointer(dtype) for connector in ("_x", "_y")}
 
 
 @dace.library.expansion
@@ -24,29 +72,9 @@ class ExpandDotPure(ExpandTransformation):
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
+        sdfg, n, mul_program, dtype_result, (x, y, out) = pure_dot_sdfg(node, parent_state, parent_sdfg, n)
 
-        (desc_x, stride_x), (desc_y, stride_y), desc_res, sz = node.validate(parent_sdfg, parent_state)
-
-        n = n or node.n or sz
-
-        dtype_x = desc_x.dtype.type
-        dtype_y = desc_y.dtype.type
-        dtype_result = desc_res.dtype.type
-        sdfg = dace.SDFG(node.label + "_sdfg")
-
-        if desc_x.dtype.veclen > 1 or desc_y.dtype.veclen > 1:
-            raise NotImplementedError("Pure expansion not implemented for vector types.")
-
-        sdfg.add_array("_x", [n], dtype_x, strides=[stride_x], storage=desc_x.storage)
-        sdfg.add_array("_y", [n], dtype_y, strides=[stride_y], storage=desc_y.storage)
-        sdfg.add_array("_result", [1], dtype_result, storage=desc_res.storage)
-
-        # ?dotc conjugates _x; conj of a real operand would promote it to complex
-        if node.conjugate and desc_x.dtype.is_complex():
-            mul_program = "__out = conj(__x) * __y"
-        else:
-            mul_program = "__out = __x * __y"
-
+        (i,) = free_parameters(["__i"], sdfg.arrays.values())
         init_state = sdfg.add_state(node.label + "_initstate")
         state = sdfg.add_state_after(init_state, node.label + "_state")
 
@@ -58,10 +86,10 @@ class ExpandDotPure(ExpandTransformation):
         # Multiplication map
         state.add_mapped_tasklet(
             "dot",
-            {"__i": f"0:{n}"},
-            {"__x": dace.Memlet("_x[__i]"), "__y": dace.Memlet("_y[__i]")},
+            {i: f"0:{n}"},
+            {x: dace.Memlet(f"_x[{i}]"), y: dace.Memlet(f"_y[{i}]")},
             mul_program,
-            {"__out": dace.Memlet("_result[0]", wcr="lambda x, y: x + y")},
+            {out: dace.Memlet("_result[0]", wcr="lambda x, y: x + y")},
             external_edges=True,
             output_nodes=None,
         )
@@ -70,25 +98,134 @@ class ExpandDotPure(ExpandTransformation):
 
 
 @dace.library.expansion
-class ExpandDotOpenBLAS(ExpandTransformation):
-    environments = [environments.openblas.OpenBLAS]
+class ExpandDotPureAccumulate(ExpandTransformation):
+    """Single-state DOT for a map body: a register accumulator, so the expansion inlines and its map fuses
+    with an operand's producer (spmv's gathered ``x[cols]``); in a kernel each lane sums its share and a
+    block reduce folds the lanes."""
+
+    environments = []
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
+        sdfg, n, mul_program, dtype_result, (x, y, out) = pure_dot_sdfg(node, parent_state, parent_sdfg, n)
+
+        (i,) = free_parameters(["__i"], sdfg.arrays.values())
+        sdfg.add_scalar("_acc", dtype_result, transient=True, storage=dace.StorageType.Register)
+        state = sdfg.add_state(node.label + "_state")
+        seeded = state.add_access("_acc")
+        zero = state.add_tasklet("_dot_init", {}, {"_out"}, "_out = 0")
+        state.add_edge(zero, "_out", seeded, None, dace.Memlet("_acc[0]"))
+        entry, exit_node = state.add_map("dot", {i: f"0:{n}"})
+        mul = state.add_tasklet("dot", {x: None, y: None}, {out}, mul_program)
+        state.add_memlet_path(state.add_read("_x"), entry, mul, dst_conn=x, memlet=dace.Memlet(f"_x[{i}]"))
+        state.add_memlet_path(state.add_read("_y"), entry, mul, dst_conn=y, memlet=dace.Memlet(f"_y[{i}]"))
+        summed = state.add_access("_acc")
+        state.add_memlet_path(
+            mul, exit_node, summed, src_conn=out, memlet=dace.Memlet("_acc[0]", wcr="lambda x, y: x + y")
+        )
+        state.add_nedge(seeded, entry, dace.Memlet())
+        state.add_nedge(summed, state.add_write("_result"), dace.Memlet("_acc[0] -> [0]"))
+
+        return sdfg
+
+
+@dace.library.expansion
+class ExpandDotCUDABlock(ExpandTransformation):
+    """In-kernel DOT by ONE thread block: a block-strided multiply folded by ``gpucub::BlockReduce``.
+
+    The same collective the in-kernel ``Reduce`` lowers to (:func:`block_reduce_code`), with the product
+    as the element. Every lane reads the whole run; the lane map only supplies the threads.
+    """
+
+    runs_inside_kernel = True
+    environments = [CUDA]
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        (desc_x, _), (desc_y, _), _, _ = node.validate(sdfg, state)
+        if desc_x.dtype.veclen > 1 or desc_y.dtype.veclen > 1:
+            return "the block reduction takes no vector operands"
+        return None
+
+    @staticmethod
+    def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
+        ExpandDotCUDABlock.require_supported(node, parent_state, parent_sdfg)
+        (desc_x, stride_x), (desc_y, stride_y), desc_res, sz = node.validate(parent_sdfg, parent_state)
+        n = n or node.n or sz
+        ctype = desc_res.dtype.base_type.ctype
+        x_element = f"__x[__bri * ({symbolic.symstr(stride_x)})]"
+        if node.conjugate and desc_x.dtype.is_complex():
+            x_element = f"dace::math::conj({x_element})"
+        code = block_reduce_code(
+            idstr=global_code_id(parent_sdfg, parent_state, node),
+            ctype=ctype,
+            lanes=BLOCK_COLLECTIVE_THREADS,
+            count_expr=symbolic.symstr(n),
+            element_expr=f"{x_element} * __y[__bri * ({symbolic.symstr(stride_y)})]",
+            redop=block_redop(dtypes.ReductionType.Sum, ctype),
+            identity=f"static_cast<{ctype}>(0)",
+            out_expr="__res[0]",
+        )
+
+        sdfg = dace.SDFG(node.label + "_block")
+        declare_parent_symbols(sdfg, parent_sdfg, [n, stride_x, stride_y], parent_state, node)
+        sdfg.add_array("_x", [n], desc_x.dtype, strides=[stride_x], storage=desc_x.storage)
+        sdfg.add_array("_y", [n], desc_y.dtype, strides=[stride_y], storage=desc_y.storage)
+        sdfg.add_array("_result", [1], desc_res.dtype, storage=desc_res.storage)
+        state = sdfg.add_state(node.label + "_block_state")
+        tasklet = state.add_tasklet(
+            node.label + "_block_dot",
+            {"__x": dace.pointer(desc_x.dtype.base_type), "__y": dace.pointer(desc_y.dtype.base_type)},
+            {"__res": dace.pointer(desc_res.dtype.base_type)},
+            code,
+            language=dace.Language.CPP,
+        )
+        entry, exit_node = add_block_lane_map(state, node.label + "_block_lanes")
+        for conn, name in (("__x", "_x"), ("__y", "_y")):
+            state.add_memlet_path(
+                state.add_read(name),
+                entry,
+                tasklet,
+                dst_conn=conn,
+                memlet=dace.Memlet.from_array(name, sdfg.arrays[name]),
+            )
+        state.add_memlet_path(
+            tasklet, exit_node, state.add_write("_result"), src_conn="__res", memlet=dace.Memlet("_result[0]")
+        )
+        return sdfg
+
+
+def dot_unsupported(node, state, sdfg, library: str, operand_accumulator: bool) -> str | None:
+    """Why ``library``'s ``?dot`` cannot compute ``node``, or None. ``operand_accumulator``: it accumulates in the operand type."""
+    (desc_x, _), _, _, _ = node.validate(sdfg, state)
+    dtype = desc_x.dtype.base_type
+    # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
+    if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
+        return f"{library} has no ?dot for {dtype}"
+    try:
+        blas_helpers.cublas_type_metadata(dtype)
+    except TypeError as ex:
+        return str(ex)
+    if operand_accumulator and node.accumulator_type is not None and node.accumulator_type != dtype:
+        return f"{library} has no mixed-precision dot, its accumulator is the operand type {dtype}"
+    return None
+
+
+@dace.library.expansion
+class ExpandDotOpenBLAS(ExpandTransformation):
+    environments = [environments.openblas.OpenBLAS]
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return dot_unsupported(node, state, sdfg, "cblas", operand_accumulator=True)
+
+    @staticmethod
+    def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
+        ExpandDotOpenBLAS.require_supported(node, parent_state, parent_sdfg)
         (desc_x, stride_x), (desc_y, stride_y), desc_res, sz = node.validate(parent_sdfg, parent_state)
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
-
-        # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
-        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
-
-        try:
-            func, _, _ = blas_helpers.cublas_type_metadata(dtype)
-        except TypeError as ex:
-            warnings.warn(f"{ex}. Falling back to pure expansion")
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
-
+        func, _, _ = blas_helpers.cublas_type_metadata(dtype)
         func = func.lower() + "dot"
 
         n = n or node.n or sz
@@ -99,7 +236,7 @@ class ExpandDotOpenBLAS(ExpandTransformation):
         code = f"_result = cblas_{func}({n}, _x, {stride_x}, _y, {stride_y});"
         # The return type is scalar in cblas_?dot signature
         tasklet = dace.sdfg.nodes.Tasklet(
-            node.name, node.in_connectors, {"_result": dtype}, code, language=dace.dtypes.Language.CPP
+            node.name, pointer_operands(dtype), {"_result": dtype}, code, language=dace.dtypes.Language.CPP
         )
         return tasklet
 
@@ -107,6 +244,10 @@ class ExpandDotOpenBLAS(ExpandTransformation):
 @dace.library.expansion
 class ExpandDotMKL(ExpandTransformation):
     environments = [environments.intel_mkl.IntelMKL]
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return ExpandDotOpenBLAS.unsupported(node, state, sdfg)
 
     @staticmethod
     def expansion(*args, **kwargs):
@@ -117,21 +258,17 @@ class ExpandDotMKL(ExpandTransformation):
 class ExpandDotCuBLAS(ExpandTransformation):
     environments = [environments.cublas.cuBLAS]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return dot_unsupported(node, state, sdfg, "cuBLAS", operand_accumulator=False)
+
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
+        ExpandDotCuBLAS.require_supported(node, parent_state, parent_sdfg)
         (desc_x, stride_x), (desc_y, stride_y), desc_res, sz = node.validate(parent_sdfg, parent_state)
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
-
-        # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
-        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
-
-        try:
-            func, _, _ = blas_helpers.cublas_type_metadata(dtype)
-        except TypeError as ex:
-            warnings.warn(f"{ex}. Falling back to pure expansion")
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+        func, _, _ = blas_helpers.cublas_type_metadata(dtype)
         func = func + "dot"
 
         n = n or node.n or sz
@@ -161,7 +298,11 @@ class ExpandDotCuBLAS(ExpandTransformation):
             """
 
         tasklet = dace.sdfg.nodes.Tasklet(
-            node.name, node.in_connectors, {"_result": dtypes.pointer(dtype)}, code, language=dace.dtypes.Language.CPP
+            node.name,
+            pointer_operands(dtype),
+            {"_result": dtypes.pointer(dtype)},
+            code,
+            language=dace.dtypes.Language.CPP,
         )
 
         return tasklet
@@ -177,11 +318,18 @@ class Dot(dace.sdfg.nodes.LibraryNode):
     """BLAS dot product of ``_x`` and ``_y``, conjugating ``_x`` if ``conjugate``."""
 
     # Global properties
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
+    expansions_overwrite_outputs = True
+    promoted_operands = ("_x", "_y")
     implementations = {
         "pure": ExpandDotPure,
+        "pure_accumulate": ExpandDotPureAccumulate,
         "OpenBLAS": ExpandDotOpenBLAS,
         "MKL": ExpandDotMKL,
         "cuBLAS": ExpandDotCuBLAS,
+        "CUDA (block strided)": ExpandDotCUDABlock,
         "hipBLAS": ExpandDotHipBLAS,
         "rocBLAS": ExpandDotHipBLAS,
     }
@@ -209,10 +357,10 @@ class Dot(dace.sdfg.nodes.LibraryNode):
         :return: A three-tuple (x, y, res) of the three data descriptors in the
                  parent SDFG.
         """
-        in_edges = state.in_edges(self)
+        in_edges = blas_helpers.data_in_edges(self, state)
         if len(in_edges) != 2:
             raise ValueError("Expected exactly two inputs to dot product")
-        out_edges = state.out_edges(self)
+        out_edges = blas_helpers.data_out_edges(self, state)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from dot product")
         out_memlet = out_edges[0].data
@@ -230,11 +378,6 @@ class Dot(dace.sdfg.nodes.LibraryNode):
             if e.src_conn == "_result":
                 desc_res = sdfg.arrays[e.data.data]
 
-        if desc_x.dtype != desc_y.dtype:
-            raise TypeError(f"Data types of input operands must be equal: {desc_x.dtype}, {desc_y.dtype}")
-        if desc_x.dtype.base_type != desc_res.dtype.base_type:
-            raise TypeError(f"Data types of input and output must be equal: {desc_x.dtype}, {desc_res.dtype}")
-
         # Squeeze input memlets
         squeezed1 = copy.deepcopy(in_memlets[0].subset)
         squeezed2 = copy.deepcopy(in_memlets[1].subset)
@@ -246,9 +389,9 @@ class Dot(dace.sdfg.nodes.LibraryNode):
         if out_memlet.subset.num_elements() != 1:
             raise ValueError("Output of dot product must be a single element")
 
-        # We are guaranteed that there is only one non-squeezed dimension
-        stride_x = blas_helpers.stepped_strides(desc_x, in_memlets[0].subset)[sqdims1[0]]
-        stride_y = blas_helpers.stepped_strides(desc_y, in_memlets[1].subset)[sqdims2[0]]
+        # One dimension is left, or none of a single element, whose stride is free
+        stride_x = blas_helpers.stepped_strides(desc_x, in_memlets[0].subset)[sqdims1[0]] if sqdims1 else 1
+        stride_y = blas_helpers.stepped_strides(desc_y, in_memlets[1].subset)[sqdims2[0]] if sqdims2 else 1
         n = squeezed1.num_elements()
         if squeezed1.num_elements() != squeezed2.num_elements():
             raise ValueError("Size mismatch in inputs")

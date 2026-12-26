@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests different allocation lifetimes."""
 
 import json
@@ -424,20 +425,20 @@ def test_nested_persistent():
 def test_persistent_scalar():
 
     @dace.program
-    def perscal(a: dace.float64[20]):
+    def persistent_scalar(a: dace.float64[20]):
         tmp = dace.define_local_scalar(dace.float64, lifetime=dace.AllocationLifetime.Persistent)
         tmp[:] = a[1] + 1
         return tmp
 
     a = np.random.rand(20)
-    b = perscal(a)
+    b = persistent_scalar(a)
     assert np.allclose(b, a[1] + 1)
 
 
 def test_persistent_scalar_in_map():
 
     @dace.program
-    def perscal(a: dace.float64[20, 20]):
+    def persistent_scalar_in_map(a: dace.float64[20, 20]):
         tmp = dace.define_local_scalar(dace.int32, lifetime=dace.AllocationLifetime.Persistent)
         tmp2 = dace.define_local_scalar(dace.int32, lifetime=dace.AllocationLifetime.Persistent)
         tmp[:] = 1
@@ -449,14 +450,14 @@ def test_persistent_scalar_in_map():
                 aa = 5
 
     a = np.random.rand(20, 20)
-    perscal(a)
+    persistent_scalar_in_map(a)
     assert np.allclose(a[1, 2], 5)
 
 
 def test_persistent_array_access():
 
     @dace.program
-    def perscal(a: dace.float64[20]):
+    def persistent_array_access(a: dace.float64[20]):
         tmp = dace.define_local_scalar(dace.int32, lifetime=dace.AllocationLifetime.Persistent)
         tmp2 = dace.define_local_scalar(dace.int32, lifetime=dace.AllocationLifetime.Persistent)
         tmp[:] = 1
@@ -467,7 +468,7 @@ def test_persistent_array_access():
             aa = 5
 
     a = np.random.rand(20)
-    perscal(a)
+    persistent_array_access(a)
     assert np.allclose(a[3], 5)
 
 
@@ -549,12 +550,8 @@ def test_branched_allocation(mode):
     sdfg.add_edge(state_br1_1, state_merge, dace.InterstateEdge())
     sdfg.add_edge(state_br2_1, state_merge, dace.InterstateEdge())
 
-    tasklet1 = state_br1.add_tasklet(
-        name="br1", inputs=[], outputs=["out"], code="out = 1;", language=dace.Language.CPP
-    )
-    tasklet2 = state_br2.add_tasklet(
-        name="br2", inputs=[], outputs=["out"], code="out = 1;", language=dace.Language.CPP
-    )
+    tasklet1 = state_br1.add_tasklet(name="br1", inputs=[], outputs=["out"], code="out = 1")
+    tasklet2 = state_br2.add_tasklet(name="br2", inputs=[], outputs=["out"], code="out = 1")
 
     arr_A = state_br1.add_write("A")
     memlet = dace.Memlet(expr="A[1]")
@@ -617,6 +614,90 @@ def test_scope_multisize():
     sdfg()
 
 
+@pytest.mark.parametrize("schedule", [dace.ScheduleType.Sequential, dace.ScheduleType.CPU_Multicore])
+def test_code_only_container_read_scope(schedule):
+    """A transient Scalar written via an AccessNode in one nested-SDFG state and read
+    ONLY from a sibling state's tasklet CODE (free name -- no connector/memlet/AccessNode).
+    The allocation-scope analysis must count the code-only use, or the declaration lands
+    inside the writing state's brace scope and the read does not compile (the cloudsc
+    ``zqe_5`` shape, produced by SymbolPropagation folding ``zqe = zqe_5`` into tasklet
+    code). Regression test for determine_allocation_lifetime's code-instance collection.
+    """
+    sdfg = dace.SDFG(f"code_only_read_{schedule.name}")
+    sdfg.add_array("A", [16], dace.float64)
+    sdfg.add_array("B", [16], dace.float64)
+    state = sdfg.add_state("main")
+
+    nest = dace.SDFG("nest")
+    nest.add_symbol("i", dace.int64)
+    nest.add_array("a_in", [16], dace.float64)
+    nest.add_array("b_out", [16], dace.float64)
+    nest.add_scalar("zqe", dace.float64, transient=True)
+
+    # State A: write zqe through a proper AccessNode.
+    st_a = nest.add_state("stA")
+    ra = st_a.add_read("a_in")
+    tw = st_a.add_tasklet("writer", {"a"}, {"o"}, "o = a * 2.0")
+    wz = st_a.add_write("zqe")
+    st_a.add_edge(ra, None, tw, "a", dace.Memlet("a_in[i]"))
+    st_a.add_edge(tw, "o", wz, None, dace.Memlet("zqe[0]"))
+
+    # State B: read zqe ONLY from tasklet code (no AccessNode / memlet).
+    st_b = nest.add_state_after(st_a, "stB")
+    rb = st_b.add_read("a_in")
+    tr = st_b.add_tasklet("reader", {"__in_b"}, {"__out"}, "__out = min(zqe, __in_b)")
+    wb = st_b.add_write("b_out")
+    st_b.add_edge(rb, None, tr, "__in_b", dace.Memlet("a_in[i]"))
+    st_b.add_edge(tr, "__out", wb, None, dace.Memlet("b_out[i]"))
+
+    me, mx = state.add_map("m", dict(i="0:16"), schedule=schedule)
+    nsdfg = state.add_nested_sdfg(nest, inputs={"a_in"}, outputs={"b_out"})
+    an_a = state.add_read("A")
+    an_b = state.add_write("B")
+    state.add_memlet_path(an_a, me, nsdfg, dst_conn="a_in", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(nsdfg, mx, an_b, src_conn="b_out", memlet=dace.Memlet("B[i]"))
+
+    a = np.random.rand(16)
+    b = np.zeros(16)
+    sdfg(A=a, B=b)
+    # b = min(2a, a) = a for a >= 0.
+    assert np.allclose(b, a)
+
+
+def view_read_without_an_access_node(name: str, from_code: bool) -> dace.SDFG:
+    """A View whose EARLIEST use names it with no AccessNode -- from tasklet code, or from an
+    interstate edge. The allocation analysis fabricates an access node for such a use, and that node
+    is not in the state graph, so every graph query on it raises."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("inp", [8], dace.float64)
+    sdfg.add_array("out", [8], dace.float64)
+    sdfg.add_array("buf", [8], dace.float64, transient=True)
+    sdfg.add_view("v", [8], dace.float64)
+
+    s0 = sdfg.add_state("s0", is_start_block=True)
+    code = "y = x + v" if from_code else "y = x"
+    t0 = s0.add_tasklet("first", {"x"}, {"y"}, code)
+    s0.add_edge(s0.add_read("inp"), None, t0, "x", dace.Memlet("inp[0]"))
+    s0.add_edge(t0, "y", s0.add_write("buf"), None, dace.Memlet("buf[0]"))
+
+    s1 = sdfg.add_state("s1")
+    sdfg.add_edge(s0, s1, dace.InterstateEdge(assignments={} if from_code else {"k": "v"}))
+    vn = s1.add_access("v")
+    s1.add_edge(s1.add_read("buf"), None, vn, "views", dace.Memlet("buf[0:8]"))
+    t1 = s1.add_tasklet("use", {"x"}, {"y"}, "y = x * 2.0")
+    s1.add_edge(vn, None, t1, "x", dace.Memlet("v[0]"))
+    s1.add_edge(t1, "y", s1.add_write("out"), None, dace.Memlet("out[0]"))
+    return sdfg
+
+
+@pytest.mark.parametrize("from_code", [True, False])
+def test_view_read_without_an_access_node(from_code):
+    """Both fabricated-node sources reach is_nonfree_sym_dependent, whose View branch queries the
+    node's edges, so a view is never stood in for."""
+    sdfg = view_read_without_an_access_node(f"view_no_access_node_{int(from_code)}", from_code)
+    sdfg.generate_code()
+
+
 def test_multisize():
     """An array that needs to be allocated once, with runtime-dependent sizes."""
     sdfg = dace.SDFG("test")
@@ -665,6 +746,134 @@ def test_multisize():
 
     assert np.allclose(res1, 5)
     assert np.allclose(res2, 6)
+
+
+def add_map_scoped_mutable_scalar(sdfg: dace.SDFG, state: dace.SDFGState) -> None:
+    """``B[i] = ((A[i] * 2) + 1) * 3`` computed through a transient scalar ``zqe`` that is written
+    TWICE inside the map, so it stays a mutable scalar."""
+    me, mx = state.add_map("m", dict(i="0:16"))
+    ra = state.add_read("A")
+    tw = state.add_tasklet("w", {"a"}, {"o"}, "o = a * 2.0")
+    az1 = state.add_access("zqe")
+    tr = state.add_tasklet("r", {"z"}, {"o"}, "o = z + 1.0")
+    az2 = state.add_access("zqe")
+    tf = state.add_tasklet("f", {"z"}, {"o"}, "o = z * 3.0")
+    wb = state.add_write("B")
+    state.add_memlet_path(ra, me, tw, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_edge(tw, "o", az1, None, dace.Memlet("zqe[0]"))
+    state.add_edge(az1, None, tr, "z", dace.Memlet("zqe[0]"))
+    state.add_edge(tr, "o", az2, None, dace.Memlet("zqe[0]"))
+    state.add_edge(az2, None, tf, "z", dace.Memlet("zqe[0]"))
+    state.add_memlet_path(tf, mx, wb, src_conn="o", memlet=dace.Memlet("B[i]"))
+
+
+def run_deferred_scalar_case(sdfg: dace.SDFG, **extra) -> None:
+    """Compile and run ``sdfg`` with scalar declaration deferral always on, and check the map result.
+
+    Every caller's SDFG has a use of ``zqe`` that the deferred
+    declaration would not be in scope of; the test is that the generated C++ still compiles."""
+    a = np.random.rand(16)
+    b = np.zeros(16)
+    sdfg(A=a, B=b, **extra)
+    assert np.allclose(b, (a * 2.0 + 1.0) * 3.0)
+
+
+def add_scalar_reading_nest(state: dace.SDFGState) -> dace.nodes.NestedSDFG:
+    """A NestedSDFG node computing ``cout = cin + k``, with ``k`` bound to the scalar ``zqe`` through
+    ``symbol_mapping`` -- a use of ``zqe`` with no AccessNode, no memlet and no tasklet code."""
+    nest = dace.SDFG("nest")
+    nest.add_symbol("k", dace.float64)
+    nest.add_symbol("i", dace.int64)
+    nest.add_array("cin", [16], dace.float64)
+    nest.add_array("cout", [16], dace.float64)
+    nest_state = nest.add_state("n")
+    nr = nest_state.add_read("cin")
+    nt = nest_state.add_tasklet("nt", {"x"}, {"y"}, "y = x + k")
+    nw = nest_state.add_write("cout")
+    nest_state.add_edge(nr, None, nt, "x", dace.Memlet("cin[i]"))
+    nest_state.add_edge(nt, "y", nw, None, dace.Memlet("cout[i]"))
+    return state.add_nested_sdfg(nest, inputs={"cin"}, outputs={"cout"}, symbol_mapping={"k": "zqe", "i": "i"})
+
+
+def test_deferred_scalar_nested_sdfg_same_scope():
+    """Same NestedSDFG binding, but inside the map and ordered BEFORE the writer. The eager declaration
+    at the top of the map's brace covers it; one deferred to the writer does not -- so the whole-SDFG
+    allocation scope agrees here and only the in-scope check can refuse."""
+    sdfg = dace.SDFG("deferred_scalar_nested_sdfg_same_scope")
+    sdfg.add_array("A", [16], dace.float64)
+    sdfg.add_array("B", [16], dace.float64)
+    sdfg.add_array("C", [16], dace.float64)
+    sdfg.add_scalar("zqe", dace.float64, transient=True)
+    state = sdfg.add_state("main")
+    add_map_scoped_mutable_scalar(sdfg, state)
+
+    me = next(n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry))
+    mx = state.exit_node(me)
+    writer = next(n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet) and n.label == "w")
+    ra = state.add_read("A")
+    nsdfg = add_scalar_reading_nest(state)
+    wc = state.add_write("C")
+    state.add_memlet_path(ra, me, nsdfg, dst_conn="cin", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(nsdfg, mx, wc, src_conn="cout", memlet=dace.Memlet("C[i]"))
+    # Empty memlet: an ordering edge only, forcing the nest ahead of the writer.
+    state.add_edge(nsdfg, None, writer, None, dace.Memlet())
+
+    run_deferred_scalar_case(sdfg, C=np.zeros(16))
+
+
+def test_deferred_scalar_cpp_tasklet_same_scope():
+    """A C++ (non-Python) tasklet in the SAME map scope names the scalar in its body and is emitted
+    BEFORE the writer. The eager declaration at the top of the map's brace covers it; a declaration
+    deferred to the writer does not. ``CodeBlock.get_free_symbols`` returns nothing for a non-Python
+    body, so a free-symbol-based scan cannot see this use at all -- only the raw tokens can."""
+    sdfg = dace.SDFG("deferred_scalar_cpp_tasklet_same_scope")
+    sdfg.add_array("A", [16], dace.float64)
+    sdfg.add_array("B", [16], dace.float64)
+    sdfg.add_array("C", [16], dace.float64)
+    sdfg.add_scalar("zqe", dace.float64, transient=True)
+    state = sdfg.add_state("main")
+
+    me, mx = state.add_map("m", dict(i="0:16"))
+    ra = state.add_read("A")
+    cpp = state.add_tasklet("cppread", {"a"}, {"o"}, "o = zqe + a;", language=dace.Language.CPP)
+    tw = state.add_tasklet("w", {"a"}, {"o"}, "o = a * 2.0")
+    az1 = state.add_access("zqe")
+    tr = state.add_tasklet("r", {"z"}, {"o"}, "o = z + 1.0")
+    az2 = state.add_access("zqe")
+    tf = state.add_tasklet("f", {"z"}, {"o"}, "o = z * 3.0")
+    wb = state.add_write("B")
+    wc = state.add_write("C")
+    state.add_memlet_path(ra, me, cpp, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(cpp, mx, wc, src_conn="o", memlet=dace.Memlet("C[i]"))
+    state.add_memlet_path(ra, me, tw, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    # Empty memlet: an ordering edge only, forcing the C++ tasklet ahead of the writer.
+    state.add_edge(cpp, None, tw, None, dace.Memlet())
+    state.add_edge(tw, "o", az1, None, dace.Memlet("zqe[0]"))
+    state.add_edge(az1, None, tr, "z", dace.Memlet("zqe[0]"))
+    state.add_edge(tr, "o", az2, None, dace.Memlet("zqe[0]"))
+    state.add_edge(az2, None, tf, "z", dace.Memlet("zqe[0]"))
+    state.add_memlet_path(tf, mx, wb, src_conn="o", memlet=dace.Memlet("B[i]"))
+
+    run_deferred_scalar_case(sdfg, C=np.zeros(16))
+
+
+def test_deferred_scalar_still_applies():
+    """The counterpart of the refusal tests: a scalar with NO use outside its map scope must
+    still get the fused ``T zqe = expr;`` declaration, or the refusals above have simply turned the
+    feature off instead of making it sound."""
+    sdfg = dace.SDFG("deferred_scalar_still_applies")
+    sdfg.add_array("A", [16], dace.float64)
+    sdfg.add_array("B", [16], dace.float64)
+    sdfg.add_scalar("zqe", dace.float64, transient=True)
+    state = sdfg.add_state("main")
+    add_map_scoped_mutable_scalar(sdfg, state)
+
+    # Only the readable generator defers a scalar declaration to its first write.
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
+        code = sdfg.generate_code()[0].clean_code
+        assert "double zqe = " in code
+        assert "double zqe;" not in code
+        run_deferred_scalar_case(sdfg)
 
 
 def test_a_view_does_not_reallocate_the_array_it_views():
@@ -759,9 +968,95 @@ def test_a_transient_first_used_in_a_call_region_is_allocated_after_its_assignme
     read.add_nedge(read.add_read("t"), read.add_write("A"), dace.Memlet("t[n - 1]", other_subset="3"))
 
     assert framecode.paired_allocation_blocks([write, read]) == (write, read)
+    # Allocated once ahead of the fill's parallel loop: inside it every thread allocated a buffer of its own
+    code = sdfg.generate_code()[0].clean_code
+    assert code.count("aligned_new_array") == 1
+    assert code.index("aligned_new_array") < code.index("for (int64_t i = 0;")
     A = np.zeros(4)
     sdfg(A=A, N=np.array([3], dtype=np.int64))
     assert A[3] == 2.0
+
+
+def two_branches_sdfg(name: str, resize: bool = False) -> dace.SDFG:
+    """``t`` is sized by ``n``, 0 on entry (Fortran's unallocated extent), which the first conditional resets and then
+    assigns before it fills ``t``; a later conditional reads ``t`` (and, with ``resize``, first assigns ``n`` anew)."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("N", [1], dace.int64)
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_array("t", ["n"], dace.float64, transient=True)
+    previous = sdfg.add_state("first", is_start_block=True)
+    arms = []
+    for label in ("fill", "read"):
+        branches = ConditionalBlock(label)
+        sdfg.add_node(branches)
+        sdfg.add_edge(previous, branches, dace.InterstateEdge(assignments={"n": "0"} if label == "fill" else None))
+        arm = ControlFlowRegion(f"{label}_arm", sdfg=sdfg)
+        branches.add_branch(dace.properties.CodeBlock("A[0] > 0"), arm)
+        arms.append(arm)
+        previous = sdfg.add_state_after(branches, f"after_{label}")
+    size = arms[0].add_state("size", is_start_block=True)
+    zero = arms[0].add_state_after(size, "zero", assignments={"n": "0"})
+    count = arms[0].add_state_after(zero, "count")
+    write = arms[0].add_state_after(count, "write", assignments={"n": "N[0]"})
+    write.add_mapped_tasklet("fill", {"i": "0:n"}, {}, "o = i", {"o": dace.Memlet("t[i]")}, external_edges=True)
+    read = arms[1].add_state("read", is_start_block=True)
+    if resize:
+        read = arms[1].add_state_after(read, "read_resized", assignments={"n": "N[0] + 1"})
+    read.add_nedge(read.add_read("t"), read.add_write("A"), dace.Memlet("t[n - 1]", other_subset="3"))
+    return sdfg
+
+
+# Reproducer: Allocate a transient after the branch that assigns its size (b35befeca8)
+def test_a_transient_sized_in_one_branch_and_read_in_a_later_one_is_allocated_after_its_size():
+    """The allocation of ``t`` follows the assignment of ``n`` in the first branch, not the state ahead of it."""
+    sdfg = two_branches_sdfg("late_size_allocation")
+    code = sdfg.generate_code()[0].clean_code
+    allocation = re.search(r"\bt = (new|dace::aligned_new_array)", code)
+    assert allocation and code.index("n = N[0]") < allocation.start(), code
+
+    for taken in (True, False):
+        A = np.array([1.0 if taken else -1.0, 0.0, 0.0, 0.0])
+        sdfg(A=A, N=np.array([1 << 20], dtype=np.int64))
+        assert A[3] == ((1 << 20) - 1 if taken else 0.0)
+
+
+# Reproducer: Allocate a transient after the branch that assigns its size (b35befeca8)
+def test_a_transient_resized_after_its_first_use_is_refused():
+    """``n`` changes between the fill and the read of ``t``: that needs a reallocation, which codegen refuses."""
+    with pytest.raises(NotImplementedError, match="would need a reallocation"):
+        two_branches_sdfg("resized_allocation", resize=True).generate_code()
+
+
+# Reproducer: framecode must not shrink a transient's allocation past a WCR first-write (38ac0c1b93)
+def test_a_wcr_first_write_after_a_resize_refuses_to_shrink_the_allocation_lifetime():
+    """``t`` is first written by a WCR after its size changes and then read: reallocating would lose the old value."""
+    sdfg = dace.SDFG("wcr_resize_allocation")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("B", [1], dace.float64)
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_array("t", ["n"], dace.float64, transient=True)
+
+    init = sdfg.add_state("init", is_start_block=True)
+    seed = sdfg.add_state_after(init, "seed", assignments={"n": "0"})
+    seed_write = seed.add_tasklet("seed", {}, {"o"}, "o = 5.0")
+    seed.add_edge(seed_write, "o", seed.add_write("t"), None, dace.Memlet("t[0]"))
+
+    acc = sdfg.add_state_after(seed, "acc", assignments={"n": "2"})
+    add = acc.add_tasklet("acc", {"a"}, {"o"}, "o = a")
+    t_acc = acc.add_access("t")
+    acc.add_edge(acc.add_read("A"), None, add, "a", dace.Memlet("A[0]"))
+    acc.add_edge(add, "o", t_acc, None, dace.Memlet("t[0]", wcr="lambda a, b: a + b"))
+
+    read = sdfg.add_state_after(acc, "read")
+    reader = read.add_tasklet("read", {"a"}, {"o"}, "o = a")
+    read.add_edge(read.add_read("t"), None, reader, "a", dace.Memlet("t[0]"))
+    read.add_edge(reader, "o", read.add_write("B"), None, dace.Memlet("B[0]"))
+
+    # The WCR is not a sure write, so no plain write covers the read after the resize: framecode must refuse the split
+    # instead of ending the allocation before the read consumes the accumulated value.
+    with pytest.raises(NotImplementedError, match="would need a reallocation"):
+        sdfg.generate_code()
 
 
 def test_container_read_only_from_tasklet_code():
@@ -914,7 +1209,6 @@ def _loop_sdfg(
     """
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [4], dace.float64)
-    sdfg.add_symbol("t", dace.int64)
     sdfg.add_symbol("n", dace.int64)
     sdfg.add_array("zero", [1], dace.int64)
     sdfg.add_transient("tmp", [dace.symbolic.pystr_to_symbolic(size)], dace.float64, **descriptor)
@@ -951,7 +1245,7 @@ def _loop_sdfg(
 def _allocates_in_loop(sdfg: dace.SDFG) -> bool:
     code = sdfg.generate_code()[0].clean_code
     allocation = re.search(r"tmp\s*=\s*(dace::aligned_new_array|new)", code)
-    return allocation.start() > re.search(r"for \(t = 0", code).start()
+    return allocation.start() > re.search(r"for \((?:int |auto |int64_t )?t = 0", code).start()
 
 
 @pytest.mark.parametrize("size", ("4", "n + 4"))
@@ -1027,8 +1321,6 @@ def test_nested_loops(size, loops):
     sdfg.add_transient("tmp", [dace.symbolic.pystr_to_symbolic(size)], dace.float64)
     parent = sdfg
     for variable in ("i", "j", "k"):
-        if variable not in sdfg.symbols:  # Symbols in the size already exist
-            sdfg.add_symbol(variable, dace.int64)
         loop = LoopRegion(
             f"loop_{variable}", f"{variable} < 3", variable, f"{variable} = 0", f"{variable} = {variable} + 1"
         )
@@ -1049,7 +1341,7 @@ def test_nested_loops(size, loops):
 
     code = sdfg.generate_code()[0].clean_code
     allocation = re.search(r"tmp\s*=\s*(dace::aligned_new_array|new)", code)
-    assert len(re.findall(r"for \([ijk] = 0", code[: allocation.start()])) == loops
+    assert len(re.findall(r"for \((?:int |auto |int64_t )?[ijk] = 0", code[: allocation.start()])) == loops
     result = np.zeros(1)
     sdfg(A=result, sizes=np.array([4, 6, 5], np.int64))
     assert result[0] == 6
@@ -1059,7 +1351,7 @@ def _loops_around_allocation(sdfg: dace.SDFG) -> int:
     """The number of sequential or parallel loops around the allocation of ``tmp``, if all loops are nested."""
     code = sdfg.generate_code()[0].clean_code
     allocation = re.search(r"tmp\s*=\s*(dace::aligned_new_array|new)", code)
-    return len(re.findall(r"for \((int |auto )?[ijk] = 0", code[: allocation.start()]))
+    return len(re.findall(r"for \((?:int |auto |int64_t )?[ijk] = 0", code[: allocation.start()]))
 
 
 def _add_uses(state: dace.SDFGState, value: str) -> None:
@@ -1076,8 +1368,7 @@ def _nested_loops(levels_up: int, size: int | str = 4) -> dace.SDFG:
     """Three nested loops, where the innermost one uses ``tmp``. The symbol ``n`` is assigned in the outermost loop."""
     sdfg = dace.SDFG(f"region_level_{levels_up}".replace("-", "m"))
     sdfg.add_array("A", [1], dace.float64)
-    for symbol in ("i", "j", "k", "n"):
-        sdfg.add_symbol(symbol, dace.int64)
+    sdfg.add_symbol("n", dace.int64)
     shape = [dace.symbolic.pystr_to_symbolic(size)]
     sdfg.add_transient("tmp", shape, dace.float64, lifetime=AllocationLifetime.Region(levels_up=levels_up))
     parent = sdfg
@@ -1126,7 +1417,6 @@ def test_region_kinds(kind):
     for levels_up, loops, in_region in ((0, 1, True), (1, 1, False), (2, 0, False), (-1, 0, False), (-2, 1, False)):
         sdfg = dace.SDFG(f"region_kind_{kind.replace(' ', '_')}_{levels_up}".replace("-", "m"))
         sdfg.add_array("A", [1], dace.float64)
-        sdfg.add_symbol("i", dace.int64)
         sdfg.add_transient("tmp", [4], dace.float64, lifetime=AllocationLifetime.Region(levels_up=levels_up))
         loop = LoopRegion("loop", "i < 3", "i", "i = 0", "i = i + 1")
         sdfg.add_node(loop, is_start_block=True)
@@ -1162,7 +1452,6 @@ def test_region_with_continue():
     """If a branch may end the iteration, an allocation before the branch would not be freed."""
     sdfg = dace.SDFG("region_with_continue")
     sdfg.add_array("A", [1], dace.float64)
-    sdfg.add_symbol("i", dace.int64)
     sdfg.add_transient("tmp", [4], dace.float64, lifetime=AllocationLifetime.Region(levels_up=1))
     loop = LoopRegion("loop", "i < 3", "i", "i = 0", "i = i + 1")
     sdfg.add_node(loop, is_start_block=True)
@@ -1232,7 +1521,6 @@ def test_levels_do_not_cross_sdfgs(levels_up):
     nested = dace.SDFG("nested")
     nested.add_array("A", [1], dace.float64)
     nested.add_symbol("i", dace.int64)
-    nested.add_symbol("k", dace.int64)
     lifetime = AllocationLifetime.Automatic if levels_up is None else AllocationLifetime.Region(levels_up=levels_up)
     nested.add_transient("tmp", [4], dace.float64, lifetime=lifetime)
     inner = LoopRegion("inner", "k < 3", "k", "k = 0", "k = k + 1")
@@ -1373,7 +1661,6 @@ def test_unstructured_loop_warns():
     sdfg.add_array("A", [1], dace.float64)
     sdfg.add_array("size", [1], dace.int64)
     sdfg.add_symbol("n", dace.int64)
-    sdfg.add_symbol("t", dace.int64)
     sdfg.add_transient("tmp", [dace.symbolic.symbol("n")], dace.float64)
     sdfg.add_symbol("other", dace.int64)
     init = sdfg.add_state("init", is_start_block=True)
@@ -1390,6 +1677,39 @@ def test_unstructured_loop_warns():
     first.add_edge(read, "out", first.add_access("A"), None, dace.Memlet("A[0]"))
     with pytest.warns(UserWarning, match="allocated in every iteration"):
         sdfg.generate_code()
+
+
+@pytest.mark.parametrize("lifetime", [AllocationLifetime.Automatic, AllocationLifetime.SDFG])
+def test_a_register_of_literal_size_shared_by_states_is_declared_once(lifetime: AllocationLifetime):
+    """``span = spans[0]; tmp[0:2 * span + 1] = a; b = tmp``, ``tmp`` five elements in registers: declared again in the
+    block of the first state, it left the second one a null pointer (cp2k_grid_integrate's ``rel`` on the GPU)."""
+    sdfg = dace.SDFG("literal_register_two_states")
+    sdfg.add_symbol("span", dace.int64)
+    sdfg.add_array("spans", [1], dace.int64)
+    for name in ("a", "b"):
+        sdfg.add_array(name, [5], dace.float64)
+    sdfg.add_transient("tmp", ["2 * span + 1"], dace.float64, storage=dace.StorageType.Register)
+    sdfg.arrays["tmp"].total_size = 5
+    sdfg.arrays["tmp"].lifetime = lifetime
+    entry = sdfg.add_state("entry", is_start_block=True)
+    fill = sdfg.add_state_after(entry, "fill", assignments={"span": "spans[0]"})
+    drain = sdfg.add_state_after(fill, "drain")
+    for state, source, target in ((fill, "a", "tmp"), (drain, "tmp", "b")):
+        state.add_mapped_tasklet(
+            f"copy_to_{target}",
+            {"i": "0:2 * span + 1"},
+            {"x": dace.Memlet(f"{source}[i]")},
+            "y = x + 1",
+            {"y": dace.Memlet(f"{target}[i]")},
+            schedule=dace.ScheduleType.Sequential,
+            external_edges=True,
+        )
+
+    code = sdfg.generate_code()[0].clean_code
+    assert len(re.findall(r"\bdouble\s*\*?\s*tmp\b", code)) == 1, code
+    a, b = np.arange(5.0), np.zeros(5)
+    sdfg(spans=np.array([1], dtype=np.int64), a=a, b=b)
+    assert np.array_equal(b, [2.0, 3.0, 4.0, 0.0, 0.0])
 
 
 if __name__ == "__main__":
@@ -1450,13 +1770,57 @@ if __name__ == "__main__":
     test_branched_allocation("singlevalue")
     # test_branched_allocation('multivalue')
     # test_scope_multisize()
+    test_code_only_container_read_scope(dace.ScheduleType.Sequential)
+    test_code_only_container_read_scope(dace.ScheduleType.CPU_Multicore)
+    test_view_read_without_an_access_node(True)
+    test_view_read_without_an_access_node(False)
     test_multisize()
+    test_deferred_scalar_nested_sdfg_same_scope()
+    test_deferred_scalar_cpp_tasklet_same_scope()
+    test_deferred_scalar_still_applies()
     test_a_view_does_not_reallocate_the_array_it_views()
     test_branch_local_transient_is_freed_in_its_branch()
     test_a_transient_first_used_in_a_call_region_is_allocated_after_its_assignments()
+    test_a_transient_sized_in_one_branch_and_read_in_a_later_one_is_allocated_after_its_size()
+    test_a_transient_resized_after_its_first_use_is_refused()
+    test_a_wcr_first_write_after_a_resize_refuses_to_shrink_the_allocation_lifetime()
     test_container_read_only_from_tasklet_code()
     test_view_first_read_by_an_interstate_edge()
     test_python_loop_varying_transient()
     test_python_branch_in_loop_transient()
     test_python_branch_sized_transient_after_if_else()
     test_python_loop_counted_branch_transient()
+    for lifetime in (AllocationLifetime.Automatic, AllocationLifetime.SDFG):
+        test_a_register_of_literal_size_shared_by_states_is_declared_once(lifetime)
+
+
+@pytest.mark.parametrize("implementation", ("legacy", "experimental_readable"))
+def test_scalar_of_simd_lane_in_loop_is_declared_in_the_lane(implementation):
+    """A scalar declared outside of an ``omp simd`` loop would be shared by its lanes."""
+    sdfg = dace.SDFG(f"scalar_of_simd_lane_in_loop_{implementation}")
+    sdfg.add_array("A", [16], dace.float64)
+    sdfg.add_array("B", [16], dace.float64)
+    sdfg.add_scalar("lane", dace.float64, transient=True)
+    loop = LoopRegion("loop", "k < 3", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+    entry, exit_ = state.add_map("lanes", {"i": "0:16"}, schedule=dace.ScheduleType.Sequential)
+    entry.map.omp_simd = True
+    first = state.add_tasklet("first", {"inp"}, {"out"}, "out = inp + 1")
+    second = state.add_tasklet("second", {"inp"}, {"out"}, "out = inp * 2")
+    lane = state.add_access("lane")
+    state.add_memlet_path(state.add_read("A"), entry, first, dst_conn="inp", memlet=dace.Memlet("A[i]"))
+    state.add_edge(first, "out", lane, None, dace.Memlet("lane[0]"))
+    state.add_edge(lane, None, second, "inp", dace.Memlet("lane[0]"))
+    state.add_memlet_path(second, exit_, state.add_write("B"), src_conn="out", memlet=dace.Memlet("B[i]"))
+
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value=implementation):
+        code = sdfg.generate_code()[0].clean_code
+        values = np.arange(16.0)
+        result = np.zeros(16)
+        sdfg(A=values, B=result)
+
+    declaration = re.search(r"\bdouble lane\b", code)
+    assert declaration.start() > code.index("for (int i = 0;")
+    assert len(re.findall(r"\bdouble lane\b", code)) == 1
+    assert np.allclose(result, (values + 1) * 2)

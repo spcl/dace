@@ -1,4 +1,5 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Module that provides hooks that can be used to extend DaCe functionality.
 """
@@ -8,7 +9,8 @@ import pydoc
 import warnings
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
-from typing import TYPE_CHECKING, Any
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, cast
 
 from dace import config
 
@@ -18,18 +20,19 @@ if TYPE_CHECKING:
 
 CallHookType = Callable[["SDFG"], None]
 CompiledCallHookType = Callable[["CompiledSDFG", tuple[Any, ...]], None]
-GeneratorType = Generator[Any, None, None]
+#: A hook: called with the hooked event's arguments, returns the context manager wrapped around the event.
+HookContextManager = Callable[..., contextlib.AbstractContextManager[Any]]
 
 # Global list of hooks
-_SDFG_CALL_HOOKS: list[GeneratorType] = []
-_COMPILED_SDFG_CALL_HOOKS: list[GeneratorType] = []
+_SDFG_CALL_HOOKS: list[HookContextManager | None] = []
+_COMPILED_SDFG_CALL_HOOKS: list[HookContextManager | None] = []
 
 
 def _register_hook(
-    hook_list: list[GeneratorType],
+    hook_list: list[HookContextManager | None],
     before_hook: Callable[..., None] | None,
     after_hook: Callable[..., None] | None,
-    context_manager: GeneratorType | None,
+    context_manager: HookContextManager | None,
 ) -> int:
     """
     Internal function that registers function or context manager hooks to be called.
@@ -50,7 +53,7 @@ def _register_hook(
     else:
         # Wrap the hooks in a context manager
         @contextmanager
-        def hook(*args, **kwargs):
+        def wrapped_hook(*args: Any, **kwargs: Any) -> Generator[None, None, None]:
             if before_hook is not None:
                 before_hook(*args, **kwargs)
             try:
@@ -58,6 +61,8 @@ def _register_hook(
             finally:
                 if after_hook is not None:
                     after_hook(*args, **kwargs)
+
+        hook = wrapped_hook
 
     hook_id = len(hook_list)
     hook_list.append(hook)
@@ -68,7 +73,7 @@ def register_sdfg_call_hook(
     *,
     before_hook: CallHookType | None = None,
     after_hook: CallHookType | None = None,
-    context_manager: GeneratorType | None = None,
+    context_manager: HookContextManager | None = None,
 ) -> int:
     """
     Registers a hook that is called when an SDFG is called.
@@ -86,7 +91,7 @@ def register_compiled_sdfg_call_hook(
     *,
     before_hook: CompiledCallHookType | None = None,
     after_hook: CompiledCallHookType | None = None,
-    context_manager: GeneratorType | None = None,
+    context_manager: HookContextManager | None = None,
 ) -> int:
     """
     Registers a hook that is called when a compiled SDFG is called.
@@ -100,7 +105,7 @@ def register_compiled_sdfg_call_hook(
     return _register_hook(_COMPILED_SDFG_CALL_HOOKS, before_hook, after_hook, context_manager)
 
 
-def unregister_sdfg_call_hook(hook_id: int):
+def unregister_sdfg_call_hook(hook_id: int) -> None:
     """
     Unregisters an SDFG call hook.
 
@@ -111,7 +116,7 @@ def unregister_sdfg_call_hook(hook_id: int):
     _SDFG_CALL_HOOKS[hook_id] = None
 
 
-def unregister_compiled_sdfg_call_hook(hook_id: int):
+def unregister_compiled_sdfg_call_hook(hook_id: int) -> None:
     """
     Unregisters a compiled SDFG call hook.
 
@@ -127,8 +132,8 @@ def on_call(
     *,
     before: CallHookType | None = None,
     after: CallHookType | None = None,
-    context_manager: GeneratorType | None = None,
-):
+    context_manager: HookContextManager | None = None,
+) -> Generator[None, None, None]:
     """
     Context manager that registers a function to be called around each SDFG call.
     Use this to modify the SDFG before it is compiled and run.
@@ -171,8 +176,8 @@ def on_compiled_sdfg_call(
     *,
     before: CompiledCallHookType | None = None,
     after: CompiledCallHookType | None = None,
-    context_manager: GeneratorType | None = None,
-):
+    context_manager: HookContextManager | None = None,
+) -> Generator[None, None, None]:
     """
     Context manager that registers a function to be called around each compiled SDFG call.
     Use this to wrap the compiled SDFG's C function call.
@@ -211,32 +216,37 @@ def on_compiled_sdfg_call(
 
 
 def _as_context_manager(
-    begin_func: Callable[..., Any] | contextlib.AbstractContextManager, end_func: Callable[..., Any] | None = None
-) -> GeneratorType:
+    begin_func: Callable[..., Any] | contextlib.AbstractContextManager[Any], end_func: Callable[..., Any] | None = None
+) -> HookContextManager:
     """
     Returns a context manager from a begin and end functions, if not already given.
 
-    :param begin_func: A callable object or context manager.
+    :param begin_func: A context manager, or a callable object, whose returned context manager (if any) is entered.
     :param end_func: An optional callable object.
     :return: Context manager that calls the given functions.
     """
-    # Already a context manager
-    if hasattr(begin_func, "__enter__"):
+    # Already a context manager: every call of the hook enters this one object
+    if isinstance(begin_func, contextlib.AbstractContextManager):
         if end_func is not None:
             raise ValueError("A context manager cannot be given with an end function")
-        return begin_func
+        manager = begin_func
+
+        def enter_manager(*args: Any, **kwargs: Any) -> contextlib.AbstractContextManager[Any]:
+            return manager
+
+        return enter_manager
 
     if end_func is None:
 
-        @contextmanager
-        def begin_ctxmgr(*args, **kwargs):
-            begin_func(*args, **kwargs)
-            yield
+        def begin_ctxmgr(*args: Any, **kwargs: Any) -> contextlib.AbstractContextManager[Any]:
+            returned = begin_func(*args, **kwargs)
+            # A ``@contextmanager`` function or a context manager class only makes the manager: the event enters it
+            return returned if isinstance(returned, contextlib.AbstractContextManager) else contextlib.nullcontext()
 
         return begin_ctxmgr
 
     @contextmanager
-    def begin_end_ctxmgr(*args, **kwargs):
+    def begin_end_ctxmgr(*args: Any, **kwargs: Any) -> Generator[None, None, None]:
         begin_func(*args, **kwargs)
         yield
         end_func(*args, **kwargs)
@@ -249,7 +259,7 @@ def _as_context_manager(
 
 
 @contextmanager
-def invoke_sdfg_call_hooks(sdfg: "SDFG"):
+def invoke_sdfg_call_hooks(sdfg: "SDFG") -> Generator["SDFG", None, None]:
     """
     Internal context manager that calls all SDFG call hooks in their registered order.
     """
@@ -277,6 +287,8 @@ class invoke_compiled_sdfg_call_hooks(contextlib.AbstractContextManager):
 
     __slots__ = ("compiled_sdfg", "args", "exit_stack")
 
+    exit_stack: ExitStack[bool | None] | None
+
     def __init__(self, compiled_sdfg: "CompiledSDFG", args: tuple[Any, ...]) -> None:
         self.compiled_sdfg: CompiledSDFG = compiled_sdfg
         self.args: tuple[Any, ...] = args
@@ -297,16 +309,19 @@ class invoke_compiled_sdfg_call_hooks(contextlib.AbstractContextManager):
             self.exit_stack = None
             return self.compiled_sdfg
 
-    def __exit__(self, *exc_details):
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
+    ) -> bool | None:
         if self.exit_stack is not None:
-            return self.exit_stack.__exit__(*exc_details)
+            return self.exit_stack.__exit__(exc_type, exc_value, traceback)
+        return None
 
 
 ##########################################################################
 # Install hooks from configuration upon import
 
 
-def _install_hooks_helper(config_name: str, register_hook_func: Callable[[GeneratorType], None]):
+def _install_hooks_helper(config_name: str, register_hook_func: Callable[..., int]) -> None:
     hooklist = config.Config.get(config_name)
     if not hooklist:
         return
@@ -316,12 +331,16 @@ def _install_hooks_helper(config_name: str, register_hook_func: Callable[[Genera
         if hookfunc is None:
             warnings.warn(f'Hook "{hook}" was not found or could not be loaded. Skipping.')
             continue
-        register_hook_func(context_manager=_as_context_manager(hookfunc))
+        register_hook_func(
+            context_manager=_as_context_manager(
+                cast(Callable[..., Any] | contextlib.AbstractContextManager[Any], hookfunc)
+            )
+        )
 
 
-def _install_hooks_from_config():
+def _install_hooks_from_config() -> None:
     _install_hooks_helper("call_hooks", register_sdfg_call_hook)
-    _install_hooks_helper("compiled_sdfg_call_hooks", register_sdfg_call_hook)
+    _install_hooks_helper("compiled_sdfg_call_hooks", register_compiled_sdfg_call_hook)
 
     # Convenience hooks
     if config.Config.get_bool("profiling"):

@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 #include <hip/hip_runtime.h>
@@ -19,18 +20,24 @@ namespace dace {
 
     namespace blas {
 
-#define DACE_HIP_CHECK(call)                                                                            \
-    do {                                                                                                \
-        hipError_t dace_hip_err = (call);                                                               \
-        if (dace_hip_err != hipSuccess) {                                                               \
-            throw std::runtime_error(std::string(#call " failed: ") + hipGetErrorString(dace_hip_err)); \
-        }                                                                                               \
-    } while (0)
+        // A function, not a macro: CPF's standalone output may contain no preprocessor definitions.
+        static void CheckHipError(hipError_t const status, char const *call) {
+            if (status != hipSuccess) {
+                throw std::runtime_error(std::string(call) + " failed: " + hipGetErrorString(status));
+            }
+        }
 
         static void CheckHipblasError(hipblasStatus_t const &status) {
             if (status != HIPBLAS_STATUS_SUCCESS) {
                 throw std::runtime_error("hipBLAS failed with error code: " + std::to_string(status));
             }
+        }
+
+        // Whether the GPU runtime still answers. At process exit it may already be unloading; a handle is then the
+        // driver's to reclaim, and destroying it would fail or reach into a runtime that is gone.
+        static bool GpuRuntimeAlive() {
+            int device = 0;
+            return hipGetDevice(&device) == hipSuccess;
         }
 
         static hipblasHandle_t CreateHipblasHandle() {
@@ -70,46 +77,51 @@ namespace dace {
 
             _HipblasConstants() {
                 // Allocate constant zero with the largest used size
-                DACE_HIP_CHECK(hipMalloc(&zero_, sizeof(hipDoubleComplex) * 1));
-                DACE_HIP_CHECK(hipMemset(zero_, 0, sizeof(hipDoubleComplex) * 1));
+                CheckHipError(hipMalloc(&zero_, sizeof(hipDoubleComplex) * 1), "hipMalloc");
+                CheckHipError(hipMemset(zero_, 0, sizeof(hipDoubleComplex) * 1), "hipMemset");
 
                 // Allocate constant one
-                DACE_HIP_CHECK(hipMalloc(&half_pone_, sizeof(__half) * 1));
+                CheckHipError(hipMalloc(&half_pone_, sizeof(__half) * 1), "hipMalloc");
                 __half half_pone = __float2half(1.0f);
-                DACE_HIP_CHECK(hipMemcpy(half_pone_, &half_pone, sizeof(__half) * 1, hipMemcpyHostToDevice));
-                DACE_HIP_CHECK(hipMalloc(&float_pone_, sizeof(float) * 1));
+                CheckHipError(hipMemcpy(half_pone_, &half_pone, sizeof(__half) * 1, hipMemcpyHostToDevice),
+                              "hipMemcpy");
+                CheckHipError(hipMalloc(&float_pone_, sizeof(float) * 1), "hipMalloc");
                 float float_pone = 1.0f;
-                DACE_HIP_CHECK(hipMemcpy(float_pone_, &float_pone, sizeof(float) * 1, hipMemcpyHostToDevice));
-                DACE_HIP_CHECK(hipMalloc(&double_pone_, sizeof(double) * 1));
+                CheckHipError(hipMemcpy(float_pone_, &float_pone, sizeof(float) * 1, hipMemcpyHostToDevice),
+                              "hipMemcpy");
+                CheckHipError(hipMalloc(&double_pone_, sizeof(double) * 1), "hipMalloc");
                 double double_pone = 1.0;
-                DACE_HIP_CHECK(hipMemcpy(double_pone_, &double_pone, sizeof(double) * 1, hipMemcpyHostToDevice));
-                DACE_HIP_CHECK(hipMalloc(&complex64_pone_, sizeof(hipComplex) * 1));
+                CheckHipError(hipMemcpy(double_pone_, &double_pone, sizeof(double) * 1, hipMemcpyHostToDevice),
+                              "hipMemcpy");
+                CheckHipError(hipMalloc(&complex64_pone_, sizeof(hipComplex) * 1), "hipMalloc");
                 hipComplex complex64_pone = make_hipFloatComplex(1.0f, 0.0f);
-                DACE_HIP_CHECK(
-                    hipMemcpy(complex64_pone_, &complex64_pone, sizeof(hipComplex) * 1, hipMemcpyHostToDevice));
-                DACE_HIP_CHECK(hipMalloc(&complex128_pone_, sizeof(hipDoubleComplex) * 1));
+                CheckHipError(
+                    hipMemcpy(complex64_pone_, &complex64_pone, sizeof(hipComplex) * 1, hipMemcpyHostToDevice),
+                    "hipMemcpy");
+                CheckHipError(hipMalloc(&complex128_pone_, sizeof(hipDoubleComplex) * 1), "hipMalloc");
                 hipDoubleComplex complex128_pone = make_hipDoubleComplex(1.0, 0.0);
-                DACE_HIP_CHECK(
-                    hipMemcpy(complex128_pone_, &complex128_pone, sizeof(hipDoubleComplex) * 1, hipMemcpyHostToDevice));
+                CheckHipError(
+                    hipMemcpy(complex128_pone_, &complex128_pone, sizeof(hipDoubleComplex) * 1, hipMemcpyHostToDevice),
+                    "hipMemcpy");
 
                 // Allocate custom factors and default to zero
-                DACE_HIP_CHECK(hipMalloc(&custom_alpha_, sizeof(hipDoubleComplex) * 1));
-                DACE_HIP_CHECK(hipMemset(custom_alpha_, 0, sizeof(hipDoubleComplex) * 1));
-                DACE_HIP_CHECK(hipMalloc(&custom_beta_, sizeof(hipDoubleComplex) * 1));
-                DACE_HIP_CHECK(hipMemset(custom_beta_, 0, sizeof(hipDoubleComplex) * 1));
+                CheckHipError(hipMalloc(&custom_alpha_, sizeof(hipDoubleComplex) * 1), "hipMalloc");
+                CheckHipError(hipMemset(custom_alpha_, 0, sizeof(hipDoubleComplex) * 1), "hipMemset");
+                CheckHipError(hipMalloc(&custom_beta_, sizeof(hipDoubleComplex) * 1), "hipMalloc");
+                CheckHipError(hipMemset(custom_beta_, 0, sizeof(hipDoubleComplex) * 1), "hipMemset");
             }
 
             _HipblasConstants(_HipblasConstants const &) = delete;
 
             ~_HipblasConstants() {
-                DACE_HIP_CHECK(hipFree(zero_));
-                DACE_HIP_CHECK(hipFree(half_pone_));
-                DACE_HIP_CHECK(hipFree(float_pone_));
-                DACE_HIP_CHECK(hipFree(double_pone_));
-                DACE_HIP_CHECK(hipFree(complex64_pone_));
-                DACE_HIP_CHECK(hipFree(complex128_pone_));
-                DACE_HIP_CHECK(hipFree(custom_alpha_));
-                DACE_HIP_CHECK(hipFree(custom_beta_));
+                CheckHipError(hipFree(zero_), "hipFree");
+                CheckHipError(hipFree(half_pone_), "hipFree");
+                CheckHipError(hipFree(float_pone_), "hipFree");
+                CheckHipError(hipFree(double_pone_), "hipFree");
+                CheckHipError(hipFree(complex64_pone_), "hipFree");
+                CheckHipError(hipFree(complex128_pone_), "hipFree");
+                CheckHipError(hipFree(custom_alpha_), "hipFree");
+                CheckHipError(hipFree(custom_beta_), "hipFree");
             }
 
             _HipblasConstants &operator=(_HipblasConstants const &) = delete;
@@ -144,7 +156,7 @@ namespace dace {
 
             hipblasHandle_t &Get() {
                 if (!handle_) {
-                    auto handle = CreateHipblasHandle();
+                    hipblasHandle_t handle = CreateHipblasHandle();
                     hipblasSetPointerMode(handle, HIPBLAS_POINTER_MODE_DEVICE);
                     handle_ = handle;
                 }
@@ -158,10 +170,12 @@ namespace dace {
             }
 
             // A destructor that throws terminates the process. Teardown failures have nowhere left to go, so
-            // they are dropped rather than turned into a crash that hides whatever the program computed.
+            // they are dropped rather than turned into a crash that hides whatever the program computed. A handle
+            // that lives across calls is destroyed at unload or at exit, where the runtime may be gone: then it is
+            // left to the driver.
             ~HipblasHandle() {
-                if (handle_)
-                    CheckHipblasError(hipblasDestroy(*handle_));
+                if (handle_ && GpuRuntimeAlive())
+                    (void)hipblasDestroy(*handle_);
             }
 
             HipblasHandle &operator=(HipblasHandle const &) = delete;

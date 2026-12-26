@@ -1,13 +1,15 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import copy
 import warnings
 from collections import defaultdict
 
-import networkx as nx
 import sympy
+from ordered_set import OrderedSet
 
 from dace import Memlet, data, dtypes, nodes, properties, subsets, symbol, symbolic
+from dace import graphlib as nx
 from dace import memlet as mm
 from dace.libraries.standard import Gearbox
 from dace.sdfg import SDFG, SDFGState
@@ -592,8 +594,8 @@ class StreamingMemory(xf.SingleStateTransformation):
                 maps.append(state.add_map(f"__s{opname}_{mapname}", ranges, map.schedule))
             tasklet = state.add_tasklet(
                 f"{opname}_{mapname}",
-                {m[1] for m in rmemlets},
-                {m[1] for m in wmemlets},
+                OrderedSet(m[1] for m in rmemlets),
+                OrderedSet(m[1] for m in wmemlets),
                 code,
             )
             for node, cname, memlet in rmemlets:
@@ -740,7 +742,7 @@ class StreamingComposition(xf.SingleStateTransformation):
                 break
         else:
             if desc.transient:
-                del sdfg.arrays[access.data]
+                sdfg.remove_data(access.data, validate=False)
 
         # Replace memlets in path with stream access
         for e in first_mpath:

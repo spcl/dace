@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Converting copies around nested SDFG arguments whose dtype differs from the container passed in."""
 
 import copy

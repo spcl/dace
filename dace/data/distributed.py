@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A module that contains type definitions for distributed SDFGs."""
 
 import copy
@@ -267,8 +268,12 @@ class ProcessGrid(DistributedDescriptor):
         """Outputs MPI deallocation code for the process-grid."""
         return f"""
             if (__state->{self.name}_valid) {{
-                MPI_Group_free(&__state->{self.name}_group);
-                MPI_Comm_free(&__state->{self.name});
+                int __state_{self.name}_finalized = 0;
+                MPI_Finalized(&__state_{self.name}_finalized);
+                if (!__state_{self.name}_finalized) {{
+                    MPI_Group_free(&__state->{self.name}_group);
+                    MPI_Comm_free(&__state->{self.name});
+                }}
             }}
         """
 

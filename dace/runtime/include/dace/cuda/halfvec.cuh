@@ -1,4 +1,5 @@
 // Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef __DACE_HALFVEC_H
 #define __DACE_HALFVEC_H
 
@@ -17,22 +18,22 @@ namespace dace {
     namespace math {
 #ifndef __HIPCC__
         DACE_DFI half max(half a, half b) { return __hgt(a, b) ? a : b; }
+#endif
 
         DACE_DFI half tanh(half val) { return __float2half(tanhf(__half2float(val))); }
 
         DACE_DFI half exp(half val) { return hexp(val); }
-#endif
 
         DACE_DFI half reciprocal(half val) { return hrcp(val); }
     }  // namespace math
 }  // namespace dace
 
 #ifndef __HIPCC__
-using dace::math::exp;
 using dace::math::max;
-using dace::math::tanh;
 #endif
+using dace::math::exp;
 using dace::math::reciprocal;
+using dace::math::tanh;
 
 // Vector types
 struct __align__(8) half4 {
@@ -492,7 +493,6 @@ DACE_DFI half8 operator*(half a, half8 b) { return b * a; }
     DACE_DFI half4 op(half4 x) { return half4(op(x.h2<0>()), op(x.h2<1>())); } \
     DACE_DFI half8 op(half8 x) { return half8(op(x.h2<0>()), op(x.h2<1>()), op(x.h2<2>()), op(x.h2<3>())); }
 
-#ifndef __HIPCC__
 namespace dace {
     namespace math {
         HALF_VEC_UFUNC(exp)
@@ -500,6 +500,7 @@ namespace dace {
     }  // namespace math
 }  // namespace dace
 
+#ifndef __HIPCC__
 // Vector comparison functions
 DACE_DFI half2 max(half2 a, half2 b) { return make_half2(max(a.x, b.x), max(a.y, b.y)); }
 #endif

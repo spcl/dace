@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import collections
 import copy
@@ -8,7 +9,9 @@ import operator
 import numpy as np
 
 import dace
+from dace import symbolic
 from dace.codegen.targets.cpp import sym2cpp
+from dace.data import core as datacore
 from dace.frontend.python import astutils
 
 from .subscript_converter import SubscriptConverter
@@ -55,11 +58,32 @@ def check_stencil_shape(shape: tuple, other: tuple):
     if len(other) > len(shape):
         shape = copy.copy(other)
     elif len(other) == len(shape):
-        if shape != other:
+        # Compared by NAME: one extent reaches the two sides through different rewrites and arrives
+        # as two spellings that raw ``!=`` calls unequal, rejecting sizes that match.
+        if not symbolic.shapes_equal(shape, other):
             raise ValueError(f"Inconsistent input sizes: {shape} vs. {other}")
     else:
         # Allow lower-dimensional accesses
         pass
+    return shape
+
+
+def connector_shape(edge, desc) -> list:
+    """The extents an edge moves, refusing a region the expansions cannot address.
+
+    The iteration space is the SUBSET the memlet carries, not the container it is cut from -- a
+    stencil reading ``a[0:size]`` of a ``2*size`` buffer iterates ``size`` points. The expansions
+    build their connector arrays packed, though, so a region that is not itself contiguous in the
+    container would be read at the wrong offsets; that case is refused rather than miscompiled.
+    """
+    shape = edge.data.subset.size()
+    strides = [stride * rng[2] for stride, rng in zip(desc.strides, edge.data.subset.ranges)]
+    if not datacore.strides_equal(datacore.packed_c_strides(shape), strides):
+        raise NotImplementedError(
+            f"Stencil connector '{edge.dst_conn or edge.src_conn}' moves "
+            f"{tuple(shape)}, which is not contiguous in {tuple(desc.shape)} "
+            f"with strides {tuple(strides)}."
+        )
     return shape
 
 
@@ -87,7 +111,7 @@ def parse_connectors(node, state, sdfg):
         field_to_desc[field] = desc
         field_to_edge[field] = e
         vector_lengths[field] = desc.veclen
-        shape = check_stencil_shape(shape, desc.shape)
+        shape = check_stencil_shape(shape, connector_shape(e, desc))
     for e in state.out_edges(node):
         field = e.src_conn
         outputs.append(field)
@@ -97,7 +121,7 @@ def parse_connectors(node, state, sdfg):
         field_to_desc[field] = desc
         field_to_edge[field] = e
         vector_lengths[field] = desc.veclen
-        shape = check_stencil_shape(shape, desc.shape)
+        shape = check_stencil_shape(shape, connector_shape(e, desc))
     # Adjust shape for vector length
     vector_length = max(vector_lengths.values())
     shape = tuple(s * vector_length if i == len(shape) - 1 else s for i, s in enumerate(shape))
@@ -121,12 +145,12 @@ def parse_accesses(code, outputs: list[str]):
     offset = None
     for output in outputs:
         if len(field_accesses[output]) > 1:
-            raise ValueError(f"Stencil {node.label} can only write {output} once.")
+            raise ValueError(f"A stencil can only write {output} once.")
         _offset = next(iter(field_accesses[output].keys()))
         if offset is None:
             offset = _offset
         elif _offset != offset:
-            raise ValueError(f"Inconsistent output offset for {node.label}: {offset} and {_offset}")
+            raise ValueError(f"Inconsistent stencil output offset for {output}: {offset} and {_offset}")
 
     # If the offset is non-zero, rerun the converter to adjust
     if offset is not None and any(o != 0 for o in offset):
@@ -159,7 +183,7 @@ def make_iterator_mapping(node, field_accesses, shape) -> dict[str, tuple[int]]:
     return iterator_mapping
 
 
-def generate_boundary_conditions(node, shape, field_accesses, field_to_desc, iterator_mapping):
+def generate_boundary_conditions(node, shape, field_accesses, field_to_desc, iterator_mapping, parameters):
     boundary_code = ""
     # Conditions where the output should not be written
     oob_cond = set()
@@ -186,21 +210,21 @@ def generate_boundary_conditions(node, shape, field_accesses, field_to_desc, ite
                     unroll_write = ""
                 if offset < 0:
                     offset_str = sym2cpp(-offset)
-                    term = f"_i{i}{unroll_boundary} < {offset_str}"
+                    term = f"{parameters[i]}{unroll_boundary} < {offset_str}"
                     if i != len(indices) - 1:
                         offset_str = sym2cpp(-offset)
-                        cond_global.add(f"_i{i} < {offset_str}")
+                        cond_global.add(f"{parameters[i]} < {offset_str}")
                     elif offset <= -veclen:
                         offset_str = sym2cpp(-offset // veclen)
-                        cond_global.add(f"_i{i} < {offset_str}")
+                        cond_global.add(f"{parameters[i]} < {offset_str}")
                 elif offset > 0:
                     offset_str = sym2cpp(shape[i] - offset)
-                    term = f"_i{i}{unroll_boundary} >= {offset_str}"
+                    term = f"{parameters[i]}{unroll_boundary} >= {offset_str}"
                     if i != len(indices) - 1:
-                        cond_global.add(f"_i{i} >= {offset_str}")
+                        cond_global.add(f"{parameters[i]} >= {offset_str}")
                     elif offset >= veclen:
-                        offset_str = sym2cpp(dace.symbolic.int_floor(shape[i] - offset, veclen))
-                        cond_global.add(f"_i{i} >= {offset_str}")
+                        offset_str = sym2cpp(dace.symbolic.py_floor(shape[i] - offset, veclen))
+                        cond_global.add(f"{parameters[i]} >= {offset_str}")
                 else:
                     continue
                 cond.add(term)
@@ -213,6 +237,9 @@ def generate_boundary_conditions(node, shape, field_accesses, field_to_desc, ite
                     bc = {"btype": "shrink"}
                 btype = bc["btype"]
                 if btype == "copy":
+                    center = tuple(0 for _ in indices)
+                    if center not in accesses:
+                        raise ValueError(f"A copy boundary on {field_name} needs the stencil to read its center.")
                     center_memlet = accesses[center]
                     boundary_val = f"_{center_memlet}"
                 elif btype == "constant":

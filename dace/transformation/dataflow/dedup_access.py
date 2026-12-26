@@ -1,17 +1,31 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains the access deduplication transformation."""
 
 import copy
 import warnings
 from collections import defaultdict
 
+import dace.transformation.helpers as helpers
 from dace import sdfg as sd
 from dace import subsets
 from dace.memlet import Memlet
 from dace.sdfg import dealias, nodes
 from dace.sdfg import graph as gr
-from dace.transformation import helpers
+from dace.sdfg.state import SymbolResolver
 from dace.transformation import transformation as xf
+
+
+def far_end(state: sd.SDFGState, edge, upstream: bool) -> tuple[str, subsets.Subset]:
+    """The container an edge of a map's scope moves data from (``upstream``) or to, and the subset moved there.
+    A copy's memlet may name the container inside the scope instead."""
+    path = state.memlet_path(edge)
+    node = path[0].src if upstream else path[-1].dst
+    memlet = edge.data
+    if not isinstance(node, nodes.AccessNode) or memlet.data == node.data:
+        return memlet.data, memlet.subset
+    subset = memlet.get_src_subset(edge, state) if upstream else memlet.get_dst_subset(edge, state)
+    return node.data, subsets.Range.from_array(node.desc(state.sdfg)) if subset is None else subset
 
 
 class DeduplicateAccess(xf.SingleStateTransformation):
@@ -60,10 +74,13 @@ class DeduplicateAccess(xf.SingleStateTransformation):
 
             # Matching condition: Bounding box union of subsets is smaller than
             # adding the subset sizes
-            memlets: list[Memlet] = [e.data for e in graph.out_edges(map_entry) if e.src_conn == conn]
-            union_subset = memlets[0].subset
-            for memlet in memlets[1:]:
-                union_subset = subsets.bounding_box_union(union_subset, memlet.subset)
+            copies = [e for e in graph.out_edges(map_entry) if e.src_conn == conn]
+            memlets: list[Memlet] = [e.data for e in copies]
+            read = [far_end(graph, e, True)[1] for e in copies]
+            facts = SymbolResolver().facts_at(graph, node1)
+            union_subset = read[0]
+            for subset in read[1:]:
+                union_subset = subsets.bounding_box_union(union_subset, subset, facts)
 
             # TODO: Enhance me!
             # NOTE: This does not always result in correct behaviour for certain
@@ -97,30 +114,32 @@ class DeduplicateAccess(xf.SingleStateTransformation):
         conn = sorted(edges1 & edges2)[0]
 
         edges = [e for e in graph.out_edges(map_entry) if e.src_conn == conn]
+        facts = SymbolResolver().facts_at(graph, node1)
 
         # Get original data descriptor
-        dname = edges[0].data.data
-        desc = sdfg.arrays[edges[0].data.data]
+        read = {e: far_end(graph, e, True) for e in edges}
+        dname = read[edges[0]][0]
+        desc = sdfg.arrays[dname]
 
         # Get unique subsets
-        unique_subsets = {e.data.subset for e in edges}
+        unique_subsets = {subset for _, subset in read.values()}
 
         # Find largest contiguous subsets
         try:
             # Start from stride-1 dimension
             contiguous_subsets = helpers.find_contiguous_subsets(
-                unique_subsets, dim=next(i for i, s in enumerate(desc.strides) if s == 1)
+                unique_subsets, facts=facts, dim=next(i for i, s in enumerate(desc.strides) if s == 1)
             )
         except (StopIteration, NotImplementedError):
             warnings.warn("DeduplicateAcces::Not operating on Stride One Dimension!")
             contiguous_subsets = unique_subsets
         # Then find subsets for rest of the dimensions
-        contiguous_subsets = helpers.find_contiguous_subsets(contiguous_subsets)
+        contiguous_subsets = helpers.find_contiguous_subsets(contiguous_subsets, facts=facts)
         # Map original edges to subsets
         edge_mapping = defaultdict(list)
         for e in edges:
             for ind, subset in enumerate(contiguous_subsets):
-                if subset.covers(e.data.subset):
+                if subset.covers(read[e][1], facts):
                     edge_mapping[ind].append(e)
                     break
             else:
@@ -132,8 +151,17 @@ class DeduplicateAccess(xf.SingleStateTransformation):
             anode = graph.add_access(name)
             graph.add_edge(map_entry, conn, anode, None, Memlet(data=dname, subset=subset))
             for e in edge_mapping[ind]:
+                if e.data.data == dname:
+                    new_memlet = copy.deepcopy(e.data)
+                else:
+                    # The tree below is renamed to the new transient, so the copy has to name what it reads
+                    new_memlet = Memlet(
+                        data=dname,
+                        subset=copy.deepcopy(read[e][1]),
+                        other_subset=copy.deepcopy(e.data.get_dst_subset(e, graph)),
+                        wcr=e.data.wcr,
+                    )
                 graph.remove_edge(e)
-                new_memlet = copy.deepcopy(e.data)
                 new_edge = graph.add_edge(anode, None, e.dst, e.dst_conn, new_memlet)
                 moved = list(graph.memlet_tree(new_edge))
                 for pe in moved:

@@ -1,7 +1,10 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains functionality to load, use, and invoke compiled SDFG libraries."""
 
 import ctypes
+import filecmp
+import hashlib
 import os
 import pathlib
 import pickle
@@ -28,6 +31,16 @@ class ReloadableDLL:
     A reloadable shared object (or dynamically linked library), which
     bypasses Python's dynamic library reloading issues.
     """
+
+    loaded_contents: dict[str, bytes] = {}
+
+    @staticmethod
+    def content_hash(filename: str) -> bytes:
+        digest = hashlib.sha256()
+        with open(filename, "rb") as library:
+            for chunk in iter(lambda: library.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.digest()
 
     def __init__(self, library_filename, **kwargs):
         """Creates a new reloadable shared object.
@@ -111,6 +124,7 @@ class ReloadableDLL:
         is_loaded = True
         lib_cfilename = None
         lib_filename = self._library_filename
+        library_contents = self.content_hash(lib_filename)
         counter = 0
         while is_loaded:
             # Convert library filename to string according to OS
@@ -121,8 +135,10 @@ class ReloadableDLL:
                 # As UTF-8
                 lib_cfilename = ctypes.c_char_p(lib_filename.encode("utf-8"))
 
-            # Test if the library is loaded.
+            # A library already loaded by this class can be shared if its bytes have not changed.
             is_loaded = self._stub.is_library_loaded(lib_cfilename)
+            if is_loaded == 1 and self.loaded_contents.get(lib_filename) == library_contents:
+                break
 
             if is_loaded == 1:
                 warnings.warn(f"Library {self._library_filename} already loaded, renaming file")
@@ -133,8 +149,14 @@ class ReloadableDLL:
                 #  overwrite a file that already exists.
                 lib_filename = self._library_filename + f"_{counter}"
                 counter += 1
+                # A leftover copy of an older build is skipped, never loaded in place of the library
+                while pathlib.Path(lib_filename).exists() and not filecmp.cmp(
+                    self._library_filename, lib_filename, shallow=False
+                ):
+                    lib_filename = self._library_filename + f"_{counter}"
+                    counter += 1
                 if pathlib.Path(lib_filename).exists():
-                    assert pathlib.Path(lib_filename).is_file()
+                    # A copy of this build is reused unless it is loaded too, so repeated runs add no copies
                     continue
 
                 # The file name is not taken, so make a copy. There might be a race condition
@@ -163,6 +185,7 @@ class ReloadableDLL:
                 stderr = result.stderr.decode("utf-8")
                 reason = "Reason:\n" + "\n".join([l for l in stderr.split("\n") if "_start" not in l])
             raise RuntimeError(f"Could not load library {os.path.basename(self._library_filename)}. {reason}")
+        self.loaded_contents[lib_filename] = library_contents
 
     def unload(self):
         """Unloads the internal library using the stub."""
@@ -187,6 +210,15 @@ class ReloadableDLL:
 
     def __deepcopy__(self, memodict={}):
         raise RuntimeError(f"Can not copy ReloadableDLL({self._library_filename})")
+
+
+def init_argument_values(argtuple: Sequence[Any]) -> tuple[Any, ...]:
+    """The plain Python values behind a marshalled ``__dace_init`` argument tuple.
+
+    :param argtuple: Marshalled init arguments, as built by ``CompiledSDFG.construct_arguments``.
+    :returns: One comparable value per argument.
+    """
+    return tuple(arg.value if isinstance(arg, ctypes._SimpleCData) else arg for arg in argtuple)
 
 
 class CompiledSDFG:
@@ -245,6 +277,14 @@ class CompiledSDFG:
         # Present exactly when a GPU target emitted its init/exit pair, which is a sharper test than
         # the ``has_gpu_code`` heuristic below.
         self._gpu_last_error = self.get_exported_function("__dace_gpu_last_error", restype=ctypes.c_int)
+        from dace.sdfg.symbol_repo import program_premises  # Avoid import loop
+
+        # What is assumed of the symbols, checked against their values on every call
+        self._premises = program_premises(sdfg)
+        self._check_premises = (
+            lib.get_symbol(f"__dace_check_premises_{sdfg.name}", restype=ctypes.c_int) if self._premises else None
+        )
+        self._initarg_names: tuple[str, ...] = tuple(aname for aname in sdfg.arglist() if aname in sdfg.free_symbols)
 
         # Cache SDFG return values
         self._return_syms: dict[str, Any] = None
@@ -275,7 +315,14 @@ class CompiledSDFG:
         # Cache SDFG argument properties
         self._typedict = self._sdfg.arglist()
         self._sig = self._sdfg.signature_arglist(with_types=False, arglist=self._typedict)
-        self._free_symbols = self._sdfg.free_symbols
+        # The set the init arguments are filtered by BELOW must be the one the generated
+        # ``__dace_init_`` signature was built from -- `SDFG.init_signature` takes
+        # `used_symbols(all_symbols=False)`, the symbols the code actually needs as arguments. The
+        # wider `free_symbols` additionally carries symbols that only appear in descriptor shapes,
+        # and passing one of those hands ctypes an extra positional value that shifts every later
+        # parameter: pgemv's `GM` sorts ahead of `Px`, so `Cblacs_gridinit` received an array extent
+        # as the process-grid width and BLACS aborted the whole job.
+        self._init_symbols = self._sdfg.used_symbols(all_symbols=False)
         self._constants = self._sdfg.constants
         self.argnames = argnames
 
@@ -301,6 +348,17 @@ class CompiledSDFG:
             for _, _, aval in self._sdfg.arrays_recursive()
             if aval.lifetime == dtypes.AllocationLifetime.External
         }
+
+        # A persistent transient is allocated in ``__dace_init``, i.e. ONCE, from the first call's
+        # symbol values. When its extent names a symbol the caller supplies per call, a later call
+        # with a larger value writes past that allocation -- silent out-of-bounds, a segfault on a
+        # good day. Detected here so the per-call comparison in ``fast_call`` costs nothing for the
+        # SDFGs that cannot hit it.
+        self.reinit_on_symbol_change = any(
+            aval.lifetime == dtypes.AllocationLifetime.Persistent and symbolic.issymbolic(aval.total_size)
+            for _, _, aval in self._sdfg.arrays_recursive()
+        )
+        self.init_symbol_values: tuple[Any, ...] | None = None
 
     def get_exported_function(self, name: str, restype=None) -> Callable[..., Any] | None:
         """
@@ -439,11 +497,38 @@ class CompiledSDFG:
     def _initialize(self, argtuple):
         if self._init is not None:
             res = ctypes.c_void_p(self._init(*argtuple))
-            if res == ctypes.c_void_p(0):
+            # ctypes pointers compare by identity, so the old ``== c_void_p(0)`` never matched and a
+            # failed initializer went on to be called with a null handle.
+            if res.value is None:
                 raise RuntimeError("DaCe application failed to initialize")
+            # A failed device allocation in the initializer is only recorded: the handle comes back valid, and
+            # the first kernel then dereferences the null buffer.
+            if self._gpu_last_error is not None and (error := self._gpu_last_error(res)) != 0:
+                if self._exit is not None:
+                    self._exit(res)
+                raise RuntimeError(
+                    f'DaCe application "{self._sdfg.name}" failed to initialize: {self._get_error_text(error)}'
+                )
 
             self._libhandle = res
             self._initialized = True
+            self.init_symbol_values = init_argument_values(argtuple)
+
+    def reinitialize(self, argtuple):
+        """Free the init-time allocations and redo them for a new set of symbol values.
+
+        :param argtuple: The marshalled init arguments of the call that changed the symbols.
+        """
+        if self._exit is not None and self._initialized is True:
+            res: int = self._exit(self._libhandle)
+            self._initialized = False
+            if res != 0:
+                raise RuntimeError(
+                    f'An error was detected after running "{self._sdfg.name}": {self._get_error_text(res)}'
+                )
+        self._initialized = False
+        self._libhandle = ctypes.c_void_p(0)
+        self._initialize(argtuple)
 
     def initialize(self, *args, **kwargs):
         """
@@ -459,6 +544,9 @@ class CompiledSDFG:
 
         # Construct arguments in the exported C function order
         callargtuple, initargtuple = self.construct_arguments(*args, **kwargs)
+        self._lib.load()
+        if self._check_premises is not None:
+            self.raise_on_broken_premise(initargtuple)
         self._initialize(initargtuple)
 
         # The main reason for setting `_lastargs` here is, to allow calls to `get_workspace_size()`.
@@ -608,7 +696,14 @@ with open(r"{temp_path}", "wb") as f:
             # Call initializer function if necessary, then SDFG
             if self._initialized is False:
                 self._lib.load()
+            # Checked with the library loaded: a failed call unloads it
+            if self._check_premises is not None:
+                self.raise_on_broken_premise(initargs)
+            if self._initialized is False:
                 self._initialize(initargs)
+            elif self.reinit_on_symbol_change and init_argument_values(initargs) != self.init_symbol_values:
+                # The persistent (init-time) allocations were sized by the previous call's symbols.
+                self.reinitialize(initargs)
 
             with hooks.invoke_compiled_sdfg_call_hooks(self, callargs):
                 if self.do_not_execute is False:
@@ -627,6 +722,19 @@ with open(r"{temp_path}", "wb") as f:
             self._lib.unload()
             self._initialized = False
             raise
+
+    def raise_on_broken_premise(self, initargs: Sequence[Any]) -> None:
+        """Raises if the symbol values break a premise or a runtime premise of the program."""
+        broken = self._check_premises(*initargs)
+        if broken == 0:
+            return
+        from dace.sdfg.symbol_repo import broken_premise  # Avoid import loop
+
+        values = {
+            name: value.value if isinstance(value, ctypes._SimpleCData) else value
+            for name, value in zip(self._initarg_names, initargs)
+        }
+        raise broken_premise(self._sdfg.name, self._premises[broken - 1], values)
 
     def __del__(self):
         if self._initialized is True:
@@ -666,6 +774,15 @@ with open(r"{temp_path}", "wb") as f:
                     f"The arguments were passed as both positional and keyword arguments: {set(positional_arguments.keys()).intersection(kwargs.keys())}"
                 )
             kwargs.update(positional_arguments)
+
+        # A shape symbol of a non-transient container is in the signature even when the code does not read it, so a
+        # caller passing only the arrays has it inferred from them, as a call through the frontend does.
+        missing_symbols = {name for name in self._sig if name not in kwargs and name in self._sdfg.symbols}
+        if missing_symbols:
+            from dace.frontend.python.parser import infer_symbols_from_datadescriptor
+
+            inferred = infer_symbols_from_datadescriptor(self._sdfg, kwargs, exclude=set(kwargs))
+            kwargs.update({name: value for name, value in inferred.items() if name in missing_symbols})
 
         # NOTE: This might invalidate the elements associated to the return values of
         #   all argument vectors that were created before.
@@ -714,7 +831,7 @@ with open(r"{temp_path}", "wb") as f:
             for aval, atype, aname in zip(arglist, argtypes, argnames)
         )
 
-        symbols = self._free_symbols
+        symbols = self._init_symbols
         callparams = tuple(
             (carg, aname)
             for arg, carg, aname in zip(arglist, cargs, argnames)
@@ -722,6 +839,7 @@ with open(r"{temp_path}", "wb") as f:
         )
         newargs = tuple(carg for carg, _aname in callparams)
         initargs = tuple(carg for carg, aname in callparams if aname in symbols)
+        self._initarg_names = tuple(aname for _carg, aname in callparams if aname in symbols)
 
         return (newargs, initargs)
 

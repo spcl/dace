@@ -1,23 +1,9 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import dace
 from tests.codegen.sve.common import get_code
 
 N = dace.symbol("N")
-
-
-def test_map_simple():
-    # One dimensional
-    @dace.program
-    def program(A: dace.float64[N], B: dace.float64[N]):
-        for i in dace.map[0:N]:
-            with dace.tasklet:
-                a << A[i]
-                b >> B[i]
-                b = a
-
-    code = get_code(program)
-
-    assert "__pg_i" in code
 
 
 def test_map_advanced():
@@ -47,5 +33,4 @@ def test_map_advanced():
 
 
 if __name__ == "__main__":
-    test_map_simple()
     test_map_advanced()

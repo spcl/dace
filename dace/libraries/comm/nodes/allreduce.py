@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
@@ -36,7 +37,7 @@ class ExpandAllreduceMPI(ExpandTransformation):
                 "The average of a nonblocking MPI reduction: reduce the sum and divide after the Wait"
             )
         (inbuffer, count_str), outbuffer, in_place = node.validate(parent_sdfg, parent_state)
-        mpi_dtype_str = dace.libraries.comm.utils.MPI_DDT(inbuffer.dtype.base_type)
+        mpi_dtype_str = dace.libraries.comm.utils.mpi_reduction_type(inbuffer.dtype.base_type)
         if inbuffer.dtype.veclen > 1:
             raise (NotImplementedError)
 

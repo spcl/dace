@@ -1,5 +1,7 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
+import pytest
 from common import compare_numpy_output
 
 import dace
@@ -240,6 +242,27 @@ def test_all(A: dace.float64[20]):
     return np.all(A > 0.8, axis=0)
 
 
+def test_all_of_all_true():
+    """``all`` over an all-true input.
+
+    The random-input form above cannot see this: with any false element both numpy and a
+    stuck-at-false reduction answer False, so the identity being 0 -- which pins every result to
+    False -- read as agreement.
+    """
+
+    @dace.program
+    def alltrue(a: dace.bool[8], out: dace.bool[1]):
+        out[0] = np.all(a)
+
+    out = np.zeros(1, dtype=np.bool_)
+    alltrue(a=np.ones(8, dtype=np.bool_), out=out)
+    assert out[0] == np.True_
+
+    mixed = np.array([True, False] * 4)
+    alltrue(a=mixed, out=out)
+    assert out[0] == np.all(mixed)
+
+
 @compare_numpy_output()
 def test_all_true(A: dace.float64[20]):
     return np.all(A == A, axis=0)
@@ -279,7 +302,7 @@ if __name__ == "__main__":
     # Test supported reduction with OpenMP library node implementation
     from dace.libraries.standard import Reduce
 
-    Reduce.default_implementation = "OpenMP"
+    Reduce.default_implementation = "CPU"
     test_sum()
     test_sum_1()
     test_max()
@@ -302,6 +325,22 @@ if __name__ == "__main__":
 
     test_any()
     test_all()
+    test_all_of_all_true()
     test_all_true()
     test_all_true_per_column()
     test_all_true_no_axis()
+
+
+@pytest.mark.parametrize("dtype", [dace.bool_, dace.int8, dace.uint8, dace.int32])
+def test_sum_and_prod_accumulate_in_numpy_integer_type(dtype):
+    """Accumulated in the operand's type, a sum of bools stops at one and small integers wrap."""
+
+    @dace.program
+    def accumulate(A: dtype[300]):
+        return np.sum(A), A.sum(), np.add.reduce(A), sum(A), np.prod(A[:8]), A[:8].prod(), np.mean(A), A.mean()
+
+    A = np.full((300,), 100, dtype=dtype.as_numpy_dtype())
+    expected = (np.sum(A), A.sum(), np.add.reduce(A), sum(A), np.prod(A[:8]), A[:8].prod(), np.mean(A), A.mean())
+
+    for got, want in zip(accumulate(A), expected):
+        assert got[0] == want

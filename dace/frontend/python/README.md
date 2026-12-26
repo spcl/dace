@@ -42,6 +42,26 @@ The Python-Frontend currently supports a limited subset of NumPy:
 - Reduction routines `sum`, `mean`, `amax`, `amin`, `argmax`, `argmin` (input positional and `axis` keyword arguments supported)
 - Type conversion routines, e.g., `int32`, `complex64`, etc.
 
+### Routines lowered onto library nodes
+
+The frontend emits library nodes for these routines so each backend can select its implementation:
+
+| Routine | Library node | Notes |
+| --- | --- | --- |
+| `matmul`, `dot`, `@` | `MatMul`, `BatchedMatMul`, `Gemv`, `Ger`, `Dot` | Selected by operand rank |
+| `transpose`, `.T` | `Transpose`, `TensorTranspose` | 2-D and N-D, respectively |
+| `tensordot` | `TensorDot` | |
+| `einsum` | `Einsum` | |
+| `linalg.cholesky`, `linalg.inv`, `linalg.solve` | `Cholesky`, `Inv`, `Solve` | LAPACK-backed |
+| `fft.fft`, `fft.ifft`, `fft.fftn`, `fft.ifftn` | `FFT`, `IFFT` | |
+| `cumsum`, `cumprod` | `Scan` | |
+| `roll` | `CShift` | |
+
+`cumsum` and `cumprod` scan the last axis and follow NumPy's integer widening. Other axes and
+axis-less scans of rank > 1 operands are refused.
+`roll` uses `ShiftDirection.NUMPY` because its sign convention differs from Fortran `CSHIFT`.
+Axis-less rolls of rank > 1 operands are refused because NumPy's flattening requires contiguity.
+
 There is also upcoming support for NumPy ufuncs. You may preview ufunc support with `add`, `subtract`, `multiply`, and `minimum`. The following are supported:
 - Ufunc call with optional `out`, `where`, and `dtype` keyword arguments. Standard NumPy broadcasting rules are applied.
 - Ufunc `reduce` method with optional `out`, `keepdims`, `axis`, and `initial` keyword arguments.

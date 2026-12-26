@@ -1,4 +1,5 @@
-// Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //------------------------------------------------------------------------
 // Adapted from "MAPS: GPU Optimization and Memory Abstraction Framework"
@@ -302,7 +303,7 @@ namespace dace {
 
                     if (ltid < REMAINDER) {
                         // Read remainder
-                        smem[(REMOFF + ltid) * DST_ZSTRIDE + j * DST_YSTRIDE + i * DST_ZSTRIDE] =
+                        smem[(REMOFF + ltid) * DST_XSTRIDE + j * DST_YSTRIDE + i * DST_ZSTRIDE] =
                             *(ptr + src_xstride * (REMOFF + ltid) + src_ystride * j + src_zstride * i);
                     }
                 }
@@ -329,6 +330,101 @@ namespace dace {
         GlobalToShared3D<T, BLOCK_WIDTH, BLOCK_HEIGHT, BLOCK_DEPTH, 1, COPY_YLEN, COPY_XLEN, 1, DST_YSTRIDE,
                          DST_XSTRIDE, ASYNC>(ptr, 1, src_ystride, src_xstride, smem);
     }
+
+    // Block-collective copy of a 1-D to 3-D region between global memory and a shared-memory buffer. Lane i of the
+    // block moves items i, i + BLOCK_SIZE, ... of the whole region in row-major order, so neighbouring lanes touch
+    // neighbouring addresses and no lane idles while another has two items more. The items of a lane are unrolled
+    // where the extents are constants, so their loads overlap. An item is one element, or a 16-byte vector where
+    // every global row starts on a 16-byte boundary, is a whole number of vectors long and the vectors keep at least
+    // half the lanes busy. A store writes vectors only into rows of whole 64-byte blocks: narrower ones measured up
+    // to 4x slower with vectors than with elements. Rank 4 and more loop around this with ASYNC and one barrier after
+    // the loop.
+    template <typename T, int BLOCK_WIDTH, int BLOCK_HEIGHT, int BLOCK_DEPTH, bool ASYNC>
+    struct BlockCollective3D {
+        static constexpr int BLOCK_SIZE = BLOCK_WIDTH * BLOCK_HEIGHT * BLOCK_DEPTH;
+        static constexpr int PER_VECTOR = sizeof(T) < 16 && 16 % sizeof(T) == 0 ? 16 / sizeof(T) : 1;
+
+        // Global (src) -> shared (dst).
+        static DACE_DFI void Load(const T *src, int64_t src_zstride, int64_t src_ystride, int64_t src_xstride, T *dst,
+                                  int64_t dst_zstride, int64_t dst_ystride, int64_t dst_xstride, int zlen, int ylen,
+                                  int xlen) {
+            Copy<false>(src, src_zstride, src_ystride, src_xstride, dst, dst_zstride, dst_ystride, dst_xstride, zlen,
+                        ylen, xlen);
+        }
+
+        // Shared (src) -> global (dst).
+        static DACE_DFI void Store(const T *src, int64_t src_zstride, int64_t src_ystride, int64_t src_xstride, T *dst,
+                                   int64_t dst_zstride, int64_t dst_ystride, int64_t dst_xstride, int zlen, int ylen,
+                                   int xlen) {
+            Copy<true>(src, src_zstride, src_ystride, src_xstride, dst, dst_zstride, dst_ystride, dst_xstride, zlen,
+                       ylen, xlen);
+        }
+
+    private:
+        template <bool STORE>
+        static DACE_DFI void Copy(const T *src, int64_t src_zstride, int64_t src_ystride, int64_t src_xstride, T *dst,
+                                  int64_t dst_zstride, int64_t dst_ystride, int64_t dst_xstride, int zlen, int ylen,
+                                  int xlen) {
+            const T *global = STORE ? dst : src;
+            const int64_t global_rows = (STORE ? dst_zstride : src_zstride) | (STORE ? dst_ystride : src_ystride);
+            const uintptr_t bits = reinterpret_cast<uintptr_t>(global) |
+                                   static_cast<uintptr_t>(global_rows * static_cast<int64_t>(sizeof(T)));
+            const bool vectors = PER_VECTOR > 1 && src_xstride == 1 && dst_xstride == 1 && xlen % PER_VECTOR == 0 &&
+                                 zlen * ylen * (xlen / PER_VECTOR) >= BLOCK_SIZE / 2 &&
+                                 (!STORE || xlen * sizeof(T) % 64 == 0) && bits % 16 == 0;
+            if (vectors)
+                Items<STORE, PER_VECTOR>(src, src_zstride, src_ystride, 1, dst, dst_zstride, dst_ystride, 1, zlen, ylen,
+                                         xlen);
+            else
+                Items<STORE, 1>(src, src_zstride, src_ystride, src_xstride, dst, dst_zstride, dst_ystride, dst_xstride,
+                                zlen, ylen, xlen);
+            if (!ASYNC)
+                __syncthreads();
+        }
+
+        template <bool STORE, int WIDTH>
+        static DACE_DFI void Items(const T *src, int64_t src_zstride, int64_t src_ystride, int64_t src_xstride, T *dst,
+                                   int64_t dst_zstride, int64_t dst_ystride, int64_t dst_xstride, int zlen, int ylen,
+                                   int xlen) {
+            const int ltid = GetLinearTID<BLOCK_WIDTH, BLOCK_HEIGHT, BLOCK_DEPTH>();
+            const int per_row = xlen / WIDTH;
+            const int items = zlen * ylen * per_row;
+            const int rounds = (items + BLOCK_SIZE - 1) / BLOCK_SIZE;
+#pragma unroll
+            for (int round = 0; round < rounds; ++round) {
+                const int item = round * BLOCK_SIZE + ltid;
+                if (item >= items)
+                    continue;
+                const int row = item / per_row;
+                const int x = (item - row * per_row) * WIDTH;
+                const int z = row / ylen;
+                const int y = row - z * ylen;
+                const T *from = src + z * src_zstride + y * src_ystride + x * src_xstride;
+                T *to = dst + z * dst_zstride + y * dst_ystride + x * dst_xstride;
+                if constexpr (WIDTH == 1) {
+                    *to = *from;
+                } else {
+                    // One access of 16 bytes on the global side, element by element on the shared side
+                    union Vector {
+                        uint4 whole;
+                        T element[WIDTH];
+                        DACE_HDFI Vector() {}
+                    } vector;
+                    if (STORE) {
+#pragma unroll
+                        for (int i = 0; i < WIDTH; ++i)
+                            vector.element[i] = from[i];
+                        *reinterpret_cast<uint4 *>(to) = vector.whole;
+                    } else {
+                        vector.whole = *reinterpret_cast<const uint4 *>(from);
+#pragma unroll
+                        for (int i = 0; i < WIDTH; ++i)
+                            to[i] = vector.element[i];
+                    }
+                }
+            }
+        }
+    };
 
     template <typename T, int BLOCK_WIDTH, int BLOCK_HEIGHT, int BLOCK_DEPTH, bool ASYNC>
     static DACE_DFI void GlobalToShared3DDynamic(const T *ptr, int src_zstride, int src_ystride, int src_xstride,
@@ -510,7 +606,7 @@ namespace dace {
 
                     if (ltid < REMAINDER) {
                         // Read remainder
-                        smem[(REMOFF + ltid) * DST_ZSTRIDE + j * DST_YSTRIDE + i * DST_ZSTRIDE] =
+                        smem[(REMOFF + ltid) * DST_XSTRIDE + j * DST_YSTRIDE + i * DST_ZSTRIDE] =
                             *(ptr + src_xstride * (REMOFF + ltid) + src_ystride * j + src_zstride * i);
                     }
                 }

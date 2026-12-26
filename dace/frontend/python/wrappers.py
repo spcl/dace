@@ -1,4 +1,5 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Types and wrappers used in DaCe's Python frontend."""
 
 import itertools
@@ -45,17 +46,17 @@ class stream_array(Generic[T]):
         return self.queue_array.__getslice__(*args)
 
 
-def scalar(dtype=dtypes.float32):
+def scalar(dtype: dtypes.typeclass | type = dtypes.float32):
     """Convenience function that defines a scalar (array of size 1)."""
     return ndarray([1], dtype)
 
 
-def define_local(dimensions, dtype=dtypes.float32):
+def define_local(dimensions, dtype: dtypes.typeclass | type = dtypes.float32):
     """Defines a transient array in a DaCe program."""
     return ndarray(dimensions, dtype=dtype)
 
 
-def define_local_scalar(dtype=dtypes.float32):
+def define_local_scalar(dtype: dtypes.typeclass | type = dtypes.float32):
     """Defines a transient scalar (array of size 1) in a DaCe program."""
     return ndarray([1], dtype=dtype)
 

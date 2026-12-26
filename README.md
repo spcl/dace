@@ -35,7 +35,8 @@ Notebooks or SDFGs can be interactively modified using our [Visual Studio Code e
 Quick Start
 -----------
 
-Install DaCe with pip: `pip install dace`
+Install DaCe with pip: `pip install dace`, or DaCe extended (this branch): `pip install dace-extended`. Both provide the
+module `dace`, so install only one of them.
 
 Having issues? See our full [Installation and Troubleshooting Guide](https://spcldace.readthedocs.io/en/latest/setup/installation.html).
 
@@ -91,3 +92,7 @@ DaCe is an open-source project. We are happy to accept Pull Requests with your c
 License
 -------
 DaCe is published under the New BSD license, see [LICENSE](LICENSE).
+
+DaCe extended (this branch and the PyPI package `dace-extended`) as a whole is distributed under the GNU General Public
+License, version 3 or later, see [LICENSE.GPL-3.0](LICENSE.GPL-3.0). The code it takes from DaCe keeps its New BSD
+license and copyright notice.

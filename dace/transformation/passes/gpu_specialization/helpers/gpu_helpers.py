@@ -1,19 +1,21 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared utilities of the GPU-specialization passes."""
 
 from enum import Flag
 from functools import reduce
 from operator import or_
 
-import networkx as nx
 from ordered_set import OrderedSet
 
 from dace import data, dtypes
-from dace.libraries.standard.helper import CURRENT_STREAM_NAME
+from dace import graphlib as nx
+from dace.libraries.standard.helper import CURRENT_STREAM_NAME, GPU_RESIDENT_STORAGES
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
+from dace.sdfg.state import AbstractControlFlowRegion
 
 #: The stream connector: the legacy codegen's ambient stream name, which expanded code uses under both codegens
 STREAM_CONNECTOR = CURRENT_STREAM_NAME
@@ -222,10 +224,117 @@ def classify_node(node, sdfg: SDFG, state: SDFGState) -> NodeKind:
 def classify_state_top_level(state: SDFGState) -> NodeKind:
     """Where ``state`` computes, folded over its top-level nodes (each scope folds over its own body)."""
     sdfg = state.sdfg
-    return fold_kinds(classify_node(n, sdfg, state) for n in state.nodes())
+    kind = fold_kinds(classify_node(n, sdfg, state) for n in state.nodes())
+    # Nothing waits between two nodes of a GPU state
+    return NodeKind.MIXED if kind == NodeKind.GPU and nested_host_work_shares_data(state) else kind
 
 
 def classify_sdfg(sdfg: SDFG) -> NodeKind:
-    """Where ``sdfg`` computes, folded over all its states."""
+    """Where ``sdfg`` computes, folded over all its states. Host and GPU work in states of their own is scheduled inside
+    ``sdfg``, on its own edges, so its parent only sees the GPU work it leaves running."""
     # Control-flow code (loop and branch conditions) runs on the host but counts as neutral
-    return fold_kinds(classify_state_top_level(state) for state in sdfg.states())
+    kinds = [classify_state_top_level(state) for state in sdfg.states()]
+    if NodeKind.GPU not in kinds or NodeKind.MIXED in kinds:
+        return fold_kinds(kinds)
+    # The level waits at its end for the scratch it frees there, but nothing waits where one of its parts ends
+    lifetimes = {sdfg.arrays[name].lifetime for name in host_scratch_of_kernels(sdfg)}
+    return (
+        NodeKind.MIXED
+        if any(not (l.is_automatic or l == dtypes.AllocationLifetime.SDFG) for l in lifetimes)
+        else NodeKind.GPU
+    )
+
+
+def block_host_reads_and_writes(block, sdfg: SDFG) -> tuple[OrderedSet[str], OrderedSet[str]]:
+    """Arrays read or written by host code inside ``block`` (non-GPU states, interstate edges, and meta headers)."""
+    if isinstance(block, SDFGState):
+        if classify_state_top_level(block) == NodeKind.GPU:
+            return nested_host_reads_and_writes(block)
+        rs, ws = block.read_and_write_sets()
+        return OrderedSet(rs), OrderedSet(ws)
+    if isinstance(block, AbstractControlFlowRegion):
+        reads: OrderedSet[str] = OrderedSet()
+        writes: OrderedSet[str] = OrderedSet()
+        arrays = sdfg.arrays.keys()
+        for sub in [block, *block.all_control_flow_regions(recursive=True)]:
+            if sub.sdfg is not sdfg:
+                continue
+            for code in sub.get_meta_codeblocks():
+                reads |= {str(sym) for sym in code.get_free_symbols()} & arrays
+            for edge in sub.edges():
+                reads |= edge.data.read_symbols() & arrays
+        for state in block.states():
+            rs, ws = block_host_reads_and_writes(state, sdfg)
+            reads |= rs
+            writes |= ws
+        return reads, writes
+    return OrderedSet(), OrderedSet()
+
+
+def nested_host_reads_and_writes(state: SDFGState) -> tuple[OrderedSet[str], OrderedSet[str]]:
+    """Arrays of ``state`` that host work of the host-level SDFGs nested in it reads or writes."""
+    reads: OrderedSet[str] = OrderedSet()
+    writes: OrderedSet[str] = OrderedSet()
+    for node in state.nodes():
+        if isinstance(node, nodes.NestedSDFG) and not is_inside_gpu_device_kernel(node.sdfg):
+            node_reads, node_writes = nested_host_accesses(state, node)
+            reads |= node_reads
+            writes |= node_writes
+    return reads, writes
+
+
+def nested_host_accesses(state: SDFGState, node: nodes.NestedSDFG) -> tuple[OrderedSet[str], OrderedSet[str]]:
+    """Arrays of ``state`` that host work in the host-level nested SDFG ``node`` reads or writes."""
+    reads, writes = block_host_reads_and_writes(node.sdfg, node.sdfg)
+    return (
+        OrderedSet(e.data.data for e in state.in_edges(node) if e.dst_conn in reads),
+        OrderedSet(e.data.data for e in state.out_edges(node) if e.src_conn in writes),
+    )
+
+
+def host_scratch_of_kernels(level: SDFG) -> OrderedSet[str]:
+    """Transients of ``level`` in memory the host frees (a pinned or heap buffer) that GPU states of ``level`` read or
+    write, but those that live as long as the program. Device memory is freed in stream order, or by a call that waits."""
+    accessed: OrderedSet[str] = OrderedSet()
+    for state in level.states():
+        if classify_state_top_level(state) == NodeKind.GPU:
+            reads, writes = state.read_and_write_sets()
+            # A kernel takes a host scalar by value when it is launched
+            accessed |= writes | {name for name in reads if not isinstance(level.arrays[name], data.Scalar)}
+    lasting = (
+        dtypes.AllocationLifetime.Persistent,
+        dtypes.AllocationLifetime.Global,
+        dtypes.AllocationLifetime.External,
+    )
+    return OrderedSet(
+        name
+        for name in accessed & level.arrays.keys()
+        if level.arrays[name].transient
+        and not isinstance(level.arrays[name], (data.View, data.Reference))
+        and level.arrays[name].storage not in GPU_RESIDENT_STORAGES
+        and level.arrays[name].lifetime not in lasting
+        and level.arrays[name].dtype != dtypes.gpuStream_t
+    )
+
+
+def nested_host_work_shares_data(state: SDFGState) -> bool:
+    """Whether host work of a host-level SDFG nested in ``state`` has a data hazard that no wait on an edge resolves:
+    with another node of ``state``, or with GPU work of its own SDFG that knows the same array by another name."""
+    for node in state.nodes():
+        if not isinstance(node, nodes.NestedSDFG) or is_inside_gpu_device_kernel(node.sdfg):
+            continue
+        reads, writes = nested_host_accesses(state, node)
+        if not reads and not writes:
+            continue
+        names: dict[str, set[str]] = {}
+        for edge in state.all_edges(node):
+            if not edge.data.is_empty():
+                names.setdefault(edge.data.data, set()).add(edge.dst_conn if edge.dst is node else edge.src_conn)
+        if any(len(connectors) > 1 and name in reads | writes for name, connectors in names.items()):
+            return True
+        own = {hop for edge in state.all_edges(node) for hop in state.memlet_path(edge)}
+        for edge in state.edges():
+            written = isinstance(edge.dst, nodes.AccessNode)
+            if edge not in own and (edge.data.data in writes or (written and edge.data.data in reads)):
+                return True
+    return False

@@ -1,9 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 import pytest
 
 import dace
-from dace.libraries import lapack, linalg
+import dace.libraries.lapack as lapack
+import dace.libraries.linalg as linalg
+from dace.libraries.linalg.nodes.cholesky import SOLVER_BLAS
 from dace.memlet import Memlet
 
 ###############################################################################
@@ -35,9 +38,9 @@ def make_sdfg(implementation, dtype, storage=dace.StorageType.Default):
         xin = state.add_access("xt" + suffix)
         xout = state.add_access("xt" + suffix)
         transpose_in = linalg.Transpose("transpose_in", dtype=dtype)
-        transpose_in.implementation = "cuBLAS"
+        transpose_in.implementation = SOLVER_BLAS[implementation]
         transpose_out = linalg.Transpose("transpose_out", dtype=dtype)
-        transpose_out.implementation = "cuBLAS"
+        transpose_out.implementation = SOLVER_BLAS[implementation]
         state.add_nedge(xhi, xi, Memlet.from_array(*xhost_arr))
         state.add_nedge(xo, xho, Memlet.from_array(*xhost_arr))
         state.add_memlet_path(xi, transpose_in, dst_conn="_inp", memlet=Memlet.from_array(*x_arr))
@@ -75,6 +78,12 @@ def make_sdfg(implementation, dtype, storage=dace.StorageType.Default):
         pytest.param("OpenBLAS", dace.float64, dace.StorageType.Default, marks=pytest.mark.lapack),
         pytest.param("cuSolverDn", dace.float32, dace.StorageType.GPU_Global, marks=pytest.mark.gpu),
         pytest.param("cuSolverDn", dace.float64, dace.StorageType.GPU_Global, marks=pytest.mark.gpu),
+        pytest.param(
+            "hipSolverDn", dace.float32, dace.StorageType.GPU_Global, marks=[pytest.mark.gpu, pytest.mark.hip]
+        ),
+        pytest.param(
+            "hipSolverDn", dace.float64, dace.StorageType.GPU_Global, marks=[pytest.mark.gpu, pytest.mark.hip]
+        ),
     ],
 )
 def test_getrf(implementation, dtype, storage):

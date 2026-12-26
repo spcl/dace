@@ -1,18 +1,20 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Functionality relating to Memlet propagation (deducing external memlets
 from internal memory accesses and scope ranges).
 """
 
 import copy
+import enum
 import functools
 import itertools
+import math
 import warnings
 from collections import deque
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 import sympy
-from sympy import Symbol, ceiling
 from sympy.concrete.summations import Sum
 
 from dace import data, dtypes, registry, subsets, symbolic
@@ -33,10 +35,10 @@ class MemletPattern:
     A pattern match on a memlet subset that can be used for propagation.
     """
 
-    def can_be_applied(self, expressions, variable_context, node_range, orig_edges):
+    def can_be_applied(self, expressions, variable_context, node_range, orig_edges, facts: symbolic.Facts):
         raise NotImplementedError
 
-    def propagate(self, array, expressions, node_range):
+    def propagate(self, array, expressions, node_range, facts: symbolic.Facts):
         raise NotImplementedError
 
 
@@ -45,10 +47,12 @@ class SeparableMemletPattern:
     """Memlet pattern that can be applied to each of the dimensions
     separately."""
 
-    def can_be_applied(self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims):
+    def can_be_applied(
+        self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
+    ):
         raise NotImplementedError
 
-    def propagate(self, array, dim_exprs, node_range):
+    def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
         raise NotImplementedError
 
 
@@ -56,45 +60,45 @@ class SeparableMemletPattern:
 class SeparableMemlet(MemletPattern):
     """Meta-memlet pattern that applies all separable memlet patterns."""
 
-    def can_be_applied(self, expressions, variable_context, node_range, orig_edges):
+    def can_be_applied(self, expressions, variable_context, node_range, orig_edges, facts: symbolic.Facts):
         # Assuming correct dimensionality in each of the expressions
         data_dims = len(expressions[0])
         self.patterns_per_dim = [None] * data_dims
 
-        exact_range = subsets.Range([(_exact(rb), _exact(re), _exact(rs)) for rb, re, rs in node_range])
+        node_range = exact_range(node_range)
 
         for dim in range(data_dims):
             dexprs = []
             for expr in expressions:
                 expr_dim = expr[dim]
                 if isinstance(expr_dim, tuple):
-                    dexprs.append((_exact(expr_dim[0]), _exact(expr_dim[1]), _exact(expr_dim[2])))
+                    dexprs.append(tuple(exact_part(bound) for bound in expr_dim[:3]))
                 else:
-                    dexprs.append(_exact(expr_dim))
+                    dexprs.append(exact_part(expr_dim))
 
             for pattern_class in SeparableMemletPattern.extensions().keys():
                 smpattern = pattern_class()
-                if smpattern.can_be_applied(dexprs, variable_context, exact_range, orig_edges, dim, data_dims):
+                if smpattern.can_be_applied(dexprs, variable_context, node_range, orig_edges, dim, data_dims, facts):
                     self.patterns_per_dim[dim] = smpattern
                     break
 
         return None not in self.patterns_per_dim
 
-    def propagate(self, array, expressions, node_range):
+    def propagate(self, array, expressions, node_range, facts: symbolic.Facts):
         result = [(None, None, None)] * len(self.patterns_per_dim)
 
-        exact_range = subsets.Range([(_exact(rb), _exact(re), _exact(rs)) for rb, re, rs in node_range])
+        node_range = exact_range(node_range)
 
         for i, smpattern in enumerate(self.patterns_per_dim):
             dexprs = []
             for expr in expressions:
                 expr_i = expr[i]
                 if isinstance(expr_i, tuple):
-                    dexprs.append((_exact(expr_i[0]), _exact(expr_i[1]), _exact(expr_i[2]), expr.tile_sizes[i]))
+                    dexprs.append((*(exact_part(bound) for bound in expr_i[:3]), expr.tile_sizes[i]))
                 else:
-                    dexprs.append(_exact(expr_i))
+                    dexprs.append(exact_part(expr_i))
 
-            result[i] = smpattern.propagate(array, dexprs, exact_range)
+            result[i] = smpattern.propagate(array, dexprs, node_range, facts)
 
         # TODO(later): Not necessarily Range (general integer sets)
         return subsets.Range(result)
@@ -106,17 +110,20 @@ class AffineSMemlet(SeparableMemletPattern):
     of the form `a * {index} + b`.
     """
 
-    def can_be_applied(self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims):
+    def can_be_applied(
+        self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
+    ):
 
         params = variable_context[-1]
-        defined_vars = variable_context[-2]
+        defined_names = set(map(str, variable_context[-2]))
         # Create wildcards for multiplication and addition
         a = sympy.Wild("a", exclude=params)
         b = sympy.Wild("b", exclude=params)
 
+        self.dim_index = dim_index
         self.param = None
         self.paramind = None
-        self.mult = None
+        self.multiplier = None
         self.add_min = None
         self.add_max = None
         self.constant_min = None
@@ -164,7 +171,7 @@ class AffineSMemlet(SeparableMemletPattern):
                     return False  # A parameter must match
                 if self.param is not None and param != self.param:
                     return False  # There can only be one parameter
-                if self.mult is not None and multiplier != self.mult:
+                if self.multiplier is not None and multiplier != self.multiplier:
                     return False  # Multiplier must be the same
 
                 self.param = param
@@ -208,8 +215,9 @@ class AffineSMemlet(SeparableMemletPattern):
                     # Map ranges where the last index is not known
                     # exactly are not supported by this pattern.
                     return False
-            # By name: symbols compare by dtype too, and the range may type them differently
-            if not {str(s) for s in node_rb.free_symbols | node_re.free_symbols}.issubset(map(str, defined_vars)):
+            if any(str(s) not in defined_names for s in node_rb.free_symbols) or any(
+                str(s) not in defined_names for s in node_re.free_symbols
+            ):
                 # Cannot propagate variables only defined in this scope (e.g.,
                 # dynamic map ranges)
                 return False
@@ -217,20 +225,14 @@ class AffineSMemlet(SeparableMemletPattern):
         if self.param is None:  # and self.constant_min is None:
             return False
 
-        return True
+        # Swaps the ends for a negative multiplier
+        self.negative = is_negative(self.multiplier, facts)
+        return self.negative is not symbolic.Truth.UNKNOWN
 
-    def propagate(self, array, dim_exprs, node_range):
-        # Compute the iteration count and the last *visited* index of the map range. For a strided range
-        # (``node_rs != 1``) the declared end ``node_re`` is generally not visited; the last visited index is
-        # ``node_rlast``. The iteration count is expressed with the exact same ``ceiling`` form that
-        # :meth:`subsets.Range.size`/``num_elements`` produces, so that memlets propagated here are structurally
-        # identical (not merely numerically equal) to the ranges that transformations derive from the map size.
-        # Substituting the last visited index (rather than ``node_re``) yields the exact image of the access
-        # function over the range, e.g. ``A[i:i+T]`` over ``i in [0:N:T]`` propagates to the contiguous span up to
-        # the last tile (equal to ``A[0:N-1]`` exactly when ``T`` divides ``N``, exposing the over-run otherwise).
-        node_rb, node_re, node_rs = node_range[self.paramind]
-        node_rlen = subsets.Range([(node_rb, node_re, node_rs)]).num_elements()
-        node_rlast = node_rb + (node_rlen - 1) * node_rs
+    def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
+        # Compute last index in map according to range definition
+        node_rb, node_re, node_rs = node_range[self.paramind]  # node_rs = 1
+        node_rlen = node_re - node_rb + 1
 
         if isinstance(dim_exprs, list):
             dim_exprs = dim_exprs[0]
@@ -253,27 +255,37 @@ class AffineSMemlet(SeparableMemletPattern):
             rs = 1
             rt = 1
 
-        result_begin = rb.subs(self.param, node_rb).expand()
-        result_end = re.subs(self.param, node_rlast).expand()
+        # The image runs from the range begin at the parameter that minimizes it to the range end at the one that
+        # maximizes it: the first and last parameter for a positive multiplier, the last and first for a negative one
+        low, high = (node_re, node_rb) if self.negative is symbolic.Truth.TRUE else (node_rb, node_re)
+        result_begin = rb.subs(self.param, low).expand()
+        result_end = re.subs(self.param, high).expand()
 
-        # Special case: a point access in a strided map accesses every ``multiplier * stride``-th element. The
-        # strided result denotes the same points with the literal map end, which keeps it structurally equal to
-        # ranges derived from the map range itself (e.g., ``Range.size()``).
+        # A map of one iteration (a wavefront's degenerate front) maps the access to itself; the stride below
+        # would divide by its zero span
+        if simplify(node_re - node_rb, facts) == 0:
+            return (simplify(result_begin, facts), simplify(result_end, facts), rs, rt)
+
+        # Special case: a point access in a strided map accesses every ``multiplier * stride``-th element
         if node_rs != 1 and rb == re and rs == 1 and rt == 1 and self.multiplier.is_Integer and self.multiplier > 0:
-            return (result_begin, re.subs(self.param, node_re).expand(), self.multiplier * node_rs, 1)
+            return (result_begin, result_end, self.multiplier * node_rs, 1)
 
-        # Special case: multiplier < 0
-        if (self.multiplier < 0) == True:
-            result_begin = rb.subs(self.param, node_rlast).expand()
-            result_end = re.subs(self.param, node_rb).expand()
-
-        # Special case: a contiguously tiled access, i.e. a per-iteration extent equal to the map stride
-        # (e.g. ``A[i:i+T]`` over ``i in [0:N:T]``, where ``re - rb + 1 == node_rs``). Consecutive tiles abut, so
-        # the image is the contiguous span from the first to the last visited tile. Unlike the old special case,
-        # the end is the *exact* image (``result_end`` is computed from the last visited index ``node_rlast``), which
-        # equals the map range exactly when the stride divides the extent and exposes the over-run otherwise.
+        # Special case: i:i+stride for a begin:end:stride range. The multiplier must be one:
+        # for a single-element access ``(re - rb + 1)`` is 1, so with a unit map stride the length
+        # test below is trivially true, and ``a*i`` starting at a zero map begin also passes the
+        # ``result_begin`` test. Returning the map range verbatim then drops the multiplier, which
+        # UNDER-approximates the write set (``C[2*i]`` over ``i=0:N`` became ``C[0:N]``).
         if self.multiplier == 1 and node_rb == result_begin and (re - rb + 1) == node_rs and rs == 1 and rt == 1:
-            return (result_begin, result_end, 1, 1)
+            # The map's end is the last element if the windows divide the map or the array ends there. Else the last
+            # window decides: over 1:6:2, A[i:i+2] reaches A[6]
+            windows_divide_map = symbolic.Relation(symbolic.RelationKind.DIVIDES, node_rs, node_re - node_rb + 1)
+            if not (
+                node_rs == 1
+                or symbolic.holds(windows_divide_map, facts)
+                or symbolic.provably_le(sympy.sympify(array.shape[self.dim_index] - 1), node_re, facts)
+            ):
+                node_re = node_rb + (symbolic.py_floor(node_re - node_rb, node_rs) + 1) * node_rs - 1
+            return (node_rb, node_re, 1, 1)
 
         # Experimental
         # This should be using sympy.floor
@@ -298,11 +310,11 @@ class AffineSMemlet(SeparableMemletPattern):
                 candidate_skip = rs
                 candidate_tile = rt * node_rlen
                 candidate_lstart_pt = result_end - result_begin + 1 - candidate_tile
-                if simplify(candidate_lstart_pt / (num_elements / candidate_tile - 1)) == candidate_skip:
+                if simplify(candidate_lstart_pt / (num_elements / candidate_tile - 1), facts) == candidate_skip:
                     result_skip = rs
                     result_tile = rt * node_rlen
                 else:
-                    # Shifted tiles have no common step
+                    # No single skip and tile describes the shifted tiles: every element between the ends
                     result_skip = 1
                     result_tile = 1
 
@@ -310,10 +322,10 @@ class AffineSMemlet(SeparableMemletPattern):
                 result_skip = 1
                 result_tile = 1
 
-        result_begin = simplify(result_begin)
-        result_end = simplify(result_end)
-        result_skip = simplify(result_skip)
-        result_tile = simplify(result_tile)
+        result_begin = simplify(result_begin, facts)
+        result_end = simplify(result_end, facts)
+        result_skip = simplify(result_skip, facts)
+        result_tile = simplify(result_tile, facts)
 
         return (result_begin, result_end, result_skip, result_tile)
 
@@ -326,53 +338,41 @@ class ModuloSMemlet(SeparableMemletPattern):
     Acts as a meta-pattern: Finds the underlying pattern for `f(x)`.
     """
 
-    def can_be_applied(self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims):
-        # Pattern does not support unions of expressions
+    def can_be_applied(
+        self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
+    ):
+        # Pattern does not support unions of expressions or ranges
         if len(dim_exprs) > 1:
             return False
         dexpr = dim_exprs[0]
-        # Pattern does not support ranges
-        if not isinstance(dexpr, sympy.Basic):
+        if isinstance(dexpr, tuple) and dexpr[0] == dexpr[1]:
+            dexpr = dexpr[0]
+        if not isinstance(dexpr, sympy.Mod):
+            return False
+        params = variable_context[-1]
+        self.subexpr, self.modulo = cast(tuple[sympy.Expr, sympy.Expr], dexpr.args)
+        # Requires a parameter-dependent dividend and a parameter-free modulo
+        if self.modulo.has(*params) or not self.subexpr.has(*params):
+            return False
+        # Positive modulo: [0, modulo - 1]
+        if not symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, sympy.Integer(0), self.modulo), facts):
             return False
 
-        # Create wildcards
-        val = sympy.Wild("val")
-        mod = sympy.Wild("mod", exclude=variable_context[-1])
-
-        # Try to match an affine expression
-        matches = dexpr.match(val % mod)
-        if matches is None or len(matches) != 2:
-            return False
-
-        self.subexpr = matches[val]
-        self.modulo = matches[mod]
-
-        self.subpattern = None
-        for pattern_class in SeparableMemletPattern.s_smpatterns:
-            smpattern = pattern_class()
-            if smpattern.can_be_applied(
-                [self.subexpr], variable_context, node_range, orig_edges, dim_index, total_dims
+        for pattern_class in SeparableMemletPattern.extensions():
+            self.subpattern = pattern_class()
+            if self.subpattern.can_be_applied(
+                [self.subexpr], variable_context, node_range, orig_edges, dim_index, total_dims, facts
             ):
-                self.subpattern = smpattern
+                return True
+        return False
 
-        return self.subpattern is not None
-
-    def propagate(self, array, dim_exprs, node_range):
-        se_range = self.subpattern.propagate(array, [self.subexpr], node_range)
-
-        # Apply modulo on start and end ranges
-        try:
-            if se_range[0] < 0:
-                se_range = (0, self.modulo, se_range[2])
-        except TypeError:  # cannot determine truth value of Relational
-            print("WARNING: Cannot evaluate relational %s, assuming true." % (se_range[0] < 0))
-        try:
-            if se_range[1] > self.modulo:
-                se_range = (0, self.modulo, se_range[2])
-        except TypeError:  # cannot determine truth value of Relational
-            print("WARNING: Cannot evaluate relational %s, assuming true." % (se_range[1] > self.modulo))
-
-        return se_range
+    def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
+        se_range = self.subpattern.propagate(array, [self.subexpr], node_range, facts)
+        last = self.modulo - 1
+        # The image keeps its shape only if no index wraps
+        if all(symbolic.provably_nonnegative(e, facts) and symbolic.provably_le(e, last, facts) for e in se_range[:2]):
+            return se_range
+        return (sympy.Integer(0), last, 1)
 
 
 @registry.autoregister
@@ -381,7 +381,9 @@ class ConstantSMemlet(SeparableMemletPattern):
     current scope) expressions.
     """
 
-    def can_be_applied(self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims):
+    def can_be_applied(
+        self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
+    ):
         # Pattern does not support unions of expressions. TODO: Support
         if len(dim_exprs) > 1:
             return False
@@ -413,7 +415,7 @@ class ConstantSMemlet(SeparableMemletPattern):
 
         return True
 
-    def propagate(self, array, dim_exprs, node_range):
+    def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
         if isinstance(dim_exprs[0], tuple):
             return dim_exprs[0]  # Already in range format
         # Convert index to range format
@@ -425,7 +427,9 @@ class GenericSMemlet(SeparableMemletPattern):
     """Separable memlet pattern that detects any expression, and propagates
     interval bounds. Used as a last resort."""
 
-    def can_be_applied(self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims):
+    def can_be_applied(
+        self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
+    ):
         dims = []
         for dim in dim_exprs:
             if isinstance(dim, tuple):
@@ -434,26 +438,33 @@ class GenericSMemlet(SeparableMemletPattern):
                 dims.append(dim)
 
         self.params = variable_context[-1]
-        defined_vars = variable_context[-2]
+        defined_names = set(map(str, variable_context[-2]))
 
         used_symbols = set()
         for dim in dims:
             if symbolic.issymbolic(dim):
                 used_symbols.update(dim.free_symbols)
 
-        # By name: symbols compare by dtype too, and the memlet, range and context may type them differently
-        used_names = set(map(str, used_symbols))
-        if not used_names.isdisjoint(map(str, self.params)) and not set(map(str, node_range.free_symbols)).issubset(
-            map(str, defined_vars)
+        # By name: a memlet and a re-parsed parameter may carry one name at two dtypes.
+        param_names = {str(p) for p in self.params}
+        if any(str(s) in param_names for s in used_symbols) and any(
+            s not in defined_names for s in node_range.free_symbols
         ):
             # Cannot propagate symbols that are undefined in the outer range
             # (e.g., dynamic map ranges).
             return False
 
-        # Always matches
-        return True
+        # Maps the range ends through a monotone expression
+        if any(is_negative(r[2], facts) is symbolic.Truth.UNKNOWN for r in node_range):
+            return False
+        dexpr = dim_exprs[0]
+        begin, end = (dexpr[0], dexpr[1]) if isinstance(dexpr, tuple) else (dexpr, dexpr)
+        begin, end = symbolic.pystr_to_symbolic(begin), symbolic.pystr_to_symbolic(end)
+        self.begin_trend = [trend_of(begin, param, facts) for param in self.params]
+        self.end_trend = [trend_of(end, param, facts) for param in self.params]
+        return Trend.UNKNOWN not in self.begin_trend + self.end_trend
 
-    def propagate(self, array, dim_exprs, node_range):
+    def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
 
         result_begin = None
         result_end = None
@@ -468,8 +479,8 @@ class GenericSMemlet(SeparableMemletPattern):
             else:
                 raise NotImplementedError
 
-            if (node_rs < 0) == True:
-                node_rb, node_re, node_rs = node_re, node_rb, -node_rs
+            if is_negative(node_rs, facts) is symbolic.Truth.TRUE:
+                node_rb, node_re, node_rs = ascending_range(node_rb, node_re, node_rs)
 
             # Get true range end
             pos_firstindex = node_rb
@@ -477,9 +488,13 @@ class GenericSMemlet(SeparableMemletPattern):
             pos_lastindex = node_re
             neg_lastindex = node_rb
             if node_rs != 1:
-                pos_lastindex = symbolic.pystr_to_symbolic(
-                    f"{symbolic.symstr(node_rb, cpp_mode=False)} + int_floor({symbolic.symstr(node_re, cpp_mode=False)} - {symbolic.symstr(node_rb, cpp_mode=False)}, {symbolic.symstr(node_rs, cpp_mode=False)}) * {symbolic.symstr(node_rs, cpp_mode=False)}"
-                )
+                # Built on the symbols themselves: a string round trip re-parses them at the default dtype.
+                rb_sym, re_sym, rs_sym = (symbolic.pystr_to_symbolic(x) for x in (node_rb, node_re, node_rs))
+                # A span shorter than the step holds one iterate, the begin: a block's coarsened tiles
+                # ``b:Min(N, b + 6):6``
+                pos_lastindex = rb_sym
+                if not symbolic.provably_le(re_sym - rb_sym, rs_sym - 1, facts):
+                    pos_lastindex += symbolic.py_floor(re_sym - rb_sym, rs_sym) * rs_sym
                 neg_firstindex = pos_lastindex
 
             if isinstance(dim_exprs, list):
@@ -500,47 +515,75 @@ class GenericSMemlet(SeparableMemletPattern):
             else:
                 rb, re = (dim_exprs, dim_exprs)
 
-            # Support for affine expressions with a negative multiplier
-            firstindex = pos_firstindex
-            lastindex = pos_lastindex
-            if self._negative_affine_transform(rb if result_begin is None else result_begin, idx):
-                firstindex = neg_firstindex
-            if self._negative_affine_transform(re if result_end is None else result_end, idx):
-                lastindex = neg_lastindex
-
-            if result_begin is None:
-                result_begin = rb.subs(self.params[idx], firstindex)
-            else:
-                result_begin = result_begin.subs(self.params[idx], firstindex)
-            if result_end is None:
-                result_end = re.subs(self.params[idx], lastindex)
-            else:
-                result_end = result_end.subs(self.params[idx], lastindex)
+            # Swaps the ends for a decreasing expression
+            firstindex = neg_firstindex if self.begin_trend[idx] is Trend.DECREASING else pos_firstindex
+            lastindex = neg_lastindex if self.end_trend[idx] is Trend.DECREASING else pos_lastindex
+            result_begin = (rb if result_begin is None else result_begin).subs(self.params[idx], firstindex)
+            result_end = (re if result_end is None else result_end).subs(self.params[idx], lastindex)
 
         result_skip = 1
         result_tile = 1
 
         return (result_begin, result_end, result_skip, result_tile)
 
-    def _negative_affine_transform(self, expr: sympy.Basic, idx: int) -> bool:
-        """Returns true iff the expression matches an affine transformation with a negative multiplier."""
-        if not _maybe_affine_transform(expr):
-            return False
 
-        a = sympy.Wild("a", exclude=self.params)
-        b = sympy.Wild("b", exclude=self.params)
-        match = expr.match(a * self.params[idx] + b)
+class Trend(enum.Enum):
+    """How an expression changes as one parameter grows, the others fixed anywhere in their range."""
 
-        return match is not None and (match[a] < 0) == True
+    CONSTANT = enum.auto()
+    INCREASING = enum.auto()
+    DECREASING = enum.auto()
+    UNKNOWN = enum.auto()
 
 
-def _maybe_affine_transform(expr: sympy.Basic) -> bool:
-    """Quickly judge whether the given expression might be an affine tranformation.
+FLIPPED_TREND = {Trend.INCREASING: Trend.DECREASING, Trend.DECREASING: Trend.INCREASING}
 
-    Used as a guard before actually trying to sympy.match() affine transformation
-    coefficients. Matching is kind of slow compared to checking a couple
-    properties."""
-    return expr.is_Mul or (expr.is_Add and any(arg.is_Mul for arg in expr.args))
+
+def combined_trend(trends: list[Trend]) -> Trend:
+    """The trend of a sum or extremum of terms with the given trends."""
+    varying = set(trends) - {Trend.CONSTANT}
+    if not varying:
+        return Trend.CONSTANT
+    return varying.pop() if len(varying) == 1 else Trend.UNKNOWN
+
+
+def trend_of(expr: sympy.Expr, param: sympy.Symbol, facts: symbolic.Facts) -> Trend:
+    """The monotonicity of ``expr`` in ``param``, where ``facts`` hold; ``UNKNOWN`` unless proven."""
+    if not expr.has(param):
+        return Trend.CONSTANT
+    if expr == param:
+        return Trend.INCREASING
+    if isinstance(expr, (sympy.Add, sympy.Min, sympy.Max)):
+        return combined_trend([trend_of(arg, param, facts) for arg in expr.args])
+    if isinstance(expr, (symbolic.py_floor, symbolic.int_floor, symbolic.int_ceil)):
+        numerator, denominator = cast(tuple[sympy.Expr, sympy.Expr], expr.args)
+        if denominator.has(param) or not symbolic.provably_le(sympy.Integer(1), denominator, facts):
+            return Trend.UNKNOWN
+        return trend_of(numerator, param, facts)
+    if isinstance(expr, (sympy.floor, sympy.ceiling)):
+        return trend_of(expr.args[0], param, facts)
+    if isinstance(expr, sympy.Mul):
+        varying = [arg for arg in expr.args if arg.has(param)]
+        if len(varying) != 1:
+            return Trend.UNKNOWN
+        trend = trend_of(varying[0], param, facts)
+        coefficient = sympy.Mul(*(arg for arg in expr.args if not arg.has(param)))
+        sign = is_negative(coefficient, facts)
+        if trend is Trend.UNKNOWN or sign is symbolic.Truth.UNKNOWN:
+            return Trend.UNKNOWN
+        return FLIPPED_TREND.get(trend, trend) if sign is symbolic.Truth.TRUE else trend
+    if isinstance(expr, sympy.Pow) and expr.exp.is_Integer and expr.exp > 0:
+        # Odd powers increase everywhere; even powers only over a nonnegative base
+        if expr.exp % 2 == 1 or symbolic.provably_nonnegative(expr.base, facts):
+            return trend_of(expr.base, param, facts)
+    return Trend.UNKNOWN
+
+
+def is_negative(expr: symbolic.SymbolicType, facts: symbolic.Facts) -> symbolic.Truth:
+    """Whether ``expr`` is negative; ``FALSE`` when it is provably nonnegative."""
+    return symbolic.ask(
+        symbolic.Relation(symbolic.RelationKind.LT, cast(sympy.Expr, sympy.sympify(expr)), sympy.Integer(0)), facts
+    )
 
 
 def _subexpr(dexpr, repldict):
@@ -552,11 +595,15 @@ def _subexpr(dexpr, repldict):
         return dexpr.subs(repldict)
 
 
+#: Beyond this many iterations ConstantRangeMemlet leaves a map to the full-array fallback.
+CONSTANT_RANGE_POINTS = 4096
+
+
 @registry.autoregister
 class ConstantRangeMemlet(MemletPattern):
     """Memlet pattern that matches arbitrary expressions with constant range."""
 
-    def can_be_applied(self, expressions, variable_context, node_range, orig_edges):
+    def can_be_applied(self, expressions, variable_context, node_range, orig_edges, facts: symbolic.Facts):
         constant_range = True
         for dim in node_range:
             for rngelem in dim:  # For (begin, end, skip)
@@ -567,26 +614,37 @@ class ConstantRangeMemlet(MemletPattern):
             return False
 
         self.params = variable_context[-1]
+        self.points = [range(int(b), int(e) + (1 if s > 0 else -1), int(s)) for b, e, s in node_range]
+        if not 0 < math.prod(map(len, self.points)) <= CONSTANT_RANGE_POINTS:
+            return False
 
-        return True
+        # Each point is compared by value: an expression that does not evaluate to a number at the first point (e.g.
+        # an unknown function), or holds a symbol the first point may cancel (``c * i`` at 0), cannot be bounded
+        first = {p: dim[0] for p, dim in zip(self.params, node_range)}
+        return all(
+            sympy.sympify(
+                _subexpr(bound, first) if isinstance(bound, (sympy.Basic, symbolic.SymExpr)) else bound
+            ).is_comparable
+            and symbolic.free_symbol_names([bound]).keys() <= set(map(str, self.params))
+            for expr in expressions
+            for dexpr in expr
+            for bound in (dexpr if isinstance(dexpr, tuple) else (dexpr,))
+        )
 
     # TODO: An integer set library should shine here (unify indices)
-    def propagate(self, array, expressions, node_range):
+    def propagate(self, array, expressions, node_range, facts: symbolic.Facts):
         rng = [(None, None, 1)] * len(array.shape)
-        node_range_gen = itertools.starmap(range, node_range)
-        for ndind in itertools.product(*tuple(node_range_gen)):
+        for ndind in itertools.product(*self.points):
             repldict = {p: ndind[i] for i, p in enumerate(self.params)}
             for expr in expressions:
                 for dim, dexpr in enumerate(expr):
-                    evaldexpr = _subexpr(dexpr, repldict)
-                    rb, re, rs = rng[dim]
-                    if rb is None:
-                        rng[dim] = (evaldexpr, evaldexpr, 1)
-                    else:
-                        if evaldexpr < rb:
-                            rng[dim] = (evaldexpr, re, rs)
-                        if evaldexpr > re:  # The +1 is because ranges are exclusive
-                            rng[dim] = (rb, evaldexpr, rs)
+                    values = [_subexpr(b, repldict) for b in (dexpr[:2] if isinstance(dexpr, tuple) else (dexpr,))]
+                    rb, re = rng[dim][:2]
+                    rng[dim] = (
+                        min(values if rb is None else (rb, *values)),
+                        max(values if re is None else (re, *values)),
+                        1,
+                    )
 
         return subsets.Range(rng)
 
@@ -902,7 +960,7 @@ def propagate_states(sdfg: "SDFG", concretize_dynamic_unbounded: bool = False) -
                     # This resolves ranges based on the order of iteration
                     # variables pushed on to the stack if we're in a nested
                     # loop.
-                    loop_executions = ceiling(((stop + 1) - start) / stride)
+                    loop_executions = symbolic.ceiling_div((stop + 1) - start, stride)
                     for outer_itvar_string in reversed(itvar_stack):
                         outer_range = state.ranges[outer_itvar_string]
                         outer_start = outer_range[0][0]
@@ -911,7 +969,7 @@ def propagate_states(sdfg: "SDFG", concretize_dynamic_unbounded: bool = False) -
                         outer_itvar = symbolic.pystr_to_symbolic(outer_itvar_string)
                         exec_repl = loop_executions.subs({outer_itvar: (outer_itvar * outer_stride + outer_start)})
                         loop_executions = Sum(
-                            exec_repl, (outer_itvar, 0, ceiling((outer_stop - outer_start) / outer_stride))
+                            exec_repl, (outer_itvar, 0, symbolic.ceiling_div(outer_stop - outer_start, outer_stride))
                         )
                     loop_executions = loop_executions.doit()
 
@@ -948,13 +1006,11 @@ def propagate_states(sdfg: "SDFG", concretize_dynamic_unbounded: bool = False) -
                             traversal_q.append((oedge.dst, state.executions, False, itvar_stack))
                         if concretize_dynamic_unbounded:
                             # Here we introduce the num_exec symbol and propagate it down the loop.
-                            # We can always assume these symbols to be non-negative.
                             traversal_q.append(
                                 (
                                     unannotated_loop_edge.dst,
-                                    Symbol(
-                                        f"num_execs_{sdfg.cfg_id}_{sdfg.node_id(unannotated_loop_edge.dst)}",
-                                        nonnegative=True,
+                                    symbolic.symbol(
+                                        f"num_execs_{sdfg.cfg_id}_{sdfg.node_id(unannotated_loop_edge.dst)}"
                                     ),
                                     False,
                                     itvar_stack,
@@ -1041,8 +1097,26 @@ def _collect_state_border_memlet_candidates(state: "SDFGState", border_memlets) 
                 continue
 
             edges = state.out_edges(node) if direction == "in" else state.in_edges(node)
+            # An EMPTY memlet is an ordering edge: it sequences a WAR/WAW hazard and moves no data, so it contributes
+            # nothing to what the connector transfers (folding it in widened a border write ``a[i]`` to the array).
             for edge in edges:
+                if edge.data.is_empty():
+                    continue
                 border_memlets[direction][node.label].extend(_candidates_through_view(state, edge, direction))
+
+
+def _at_container(state: "SDFGState", edge, container: nodes.AccessNode) -> Memlet:
+    """``edge``'s memlet as an access to ``container``, one of its ends: a copy that carries the subset of its other end
+    is restated at ``container``'s own, so the border memlet addresses the connector's data."""
+    if edge.data.data == container.data and edge.data.other_subset is None:
+        return edge.data
+    side = edge.data.get_src_subset(edge, state) if edge.src is container else edge.data.get_dst_subset(edge, state)
+    candidate = copy.deepcopy(edge.data)
+    candidate.data = container.data
+    candidate.subset = side if side is not None else subsets.Range.from_array(container.desc(state.sdfg))
+    candidate.other_subset = None
+    candidate._is_data_src = edge.src is container
+    return candidate
 
 
 def _candidates_through_view(state: "SDFGState", edge, direction: str) -> list[Memlet]:
@@ -1065,10 +1139,10 @@ def _candidates_through_view(state: "SDFGState", edge, direction: str) -> list[M
     else:
         container, view_node, is_binding = edge.dst, edge.src, edge.src_conn == "views"
     if not is_binding or not isinstance(view_node, nodes.AccessNode):
-        return [edge.data]
+        return [_at_container(state, edge, container)]
     view_desc = view_node.desc(state.sdfg)
     if not isinstance(view_desc, data.View):
-        return [edge.data]
+        return [_at_container(state, edge, container)]
 
     container_desc = state.sdfg.arrays[container.data]
     subset = edge.data.subset if edge.data.data == container.data else edge.data.other_subset
@@ -1077,18 +1151,18 @@ def _candidates_through_view(state: "SDFGState", edge, direction: str) -> list[M
     # A view that reshapes or permutes has no dimension mapping to the container
     mapping = sdutil.map_view_to_array(view_desc, container_desc, subset)
     if mapping is None:
-        return [edge.data]
+        return [_at_container(state, edge, container)]
 
     inner_edges = state.out_edges(view_node) if direction == "in" else state.in_edges(view_node)
     result: list[Memlet] = []
     for inner in inner_edges:
         if inner.data.is_empty() or inner.data.data != view_node.data:
-            return [edge.data]
+            return [_at_container(state, edge, container)]
         candidate = copy.deepcopy(inner.data)
         candidate.data = container.data
         candidate.subset = sdutil.compose_view_subset(mapping[0], subset, inner.data.subset)
         result.append(candidate)
-    return result or [edge.data]
+    return result or [_at_container(state, edge, container)]
 
 
 def _collect_region_meta_read_candidates(region, candidates) -> None:
@@ -1113,24 +1187,28 @@ def _collect_region_meta_read_candidates(region, candidates) -> None:
             candidates["in"][memlet.data].append(memlet)
 
 
-def _merge_meta_read_candidates(region, border_memlets, arrays) -> None:
+def _merge_meta_read_candidates(region, border_memlets, arrays, symbols: "SymbolResolver") -> None:
     """
     Merge a region's own meta reads (interstate edges, conditions) into border input memlets.
 
     :param region: The control-flow region whose meta reads should be merged.
     :param border_memlets: The accumulated border memlet mapping to update in place.
     :param arrays: The array descriptor mapping of the containing SDFG.
+    :param symbols: The ``SymbolResolver`` of the ongoing propagation.
     :note: ``border_memlets`` mapping is updated in-place.
     """
     candidates = _make_border_memlets(border_memlets, as_lists=True)
     _collect_region_meta_read_candidates(region, candidates)
+    if not any(candidates["in"].values()):
+        return  # Deriving the facts walks the enclosing SDFGs, once per nest and region
+    facts = symbols.facts_at(region)
     for connector in border_memlets["in"]:
-        propagated = _propagate_border_memlet_candidates(candidates, arrays, "in", connector)
+        propagated = _propagate_border_memlet_candidates(candidates, arrays, "in", connector, facts)
         if propagated is None:
             continue
         array_name = propagated.data if propagated.data is not None else connector
         border_memlets["in"][connector] = _merge_border_memlet(
-            border_memlets["in"][connector], propagated, arrays[array_name]
+            border_memlets["in"][connector], propagated, arrays[array_name], facts
         )
 
 
@@ -1151,7 +1229,7 @@ def _append_border_memlet_candidates(border_memlets, propagated_memlets) -> None
                 border_memlets[direction][connector].append(memlet)
 
 
-def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data) -> Memlet:
+def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data, facts: symbolic.Facts) -> Memlet:
     """
     Merge two border memlets using union aggregation semantics.
 
@@ -1165,6 +1243,7 @@ def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data) -
     :param incoming: The newly propagated memlet to merge into the result.
     :param array: The array descriptor used to fall back to a full-array subset
                   when subset unioning cannot preserve a more precise result.
+    :param facts: The facts that hold where the memlets are merged.
     :return: The merged memlet.
     """
     if incoming is None:
@@ -1174,10 +1253,11 @@ def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data) -
 
     result = copy.deepcopy(existing)
 
-    if incoming.wcr is not None:
-        if result.wcr is not None and result.wcr != incoming.wcr:
+    # The border carries a WCR only if every write does: a plain write among them makes it a plain write
+    if result.wcr != incoming.wcr:
+        if result.wcr is not None and incoming.wcr is not None:
             warnings.warn("Memlet appears with more than one type of write-conflict resolution.")
-        result.wcr = incoming.wcr
+        result.wcr = None
 
     if result.dynamic and result.volume == 0:
         pass
@@ -1185,14 +1265,14 @@ def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data) -
         result.dynamic = True
         result.volume = 0
     else:
-        result.volume = simplify(result.volume + incoming.volume)
+        result.volume = simplify(result.volume + incoming.volume, facts)
         result.dynamic = result.dynamic or incoming.dynamic
 
     if incoming.subset is not None:
         if result.subset is not None:
             if result.subset.dims() != incoming.subset.dims():
                 raise ValueError("Cannot merge subset ranges of unequal dimension!")
-            result.subset = subsets.union(result.subset, incoming.subset)
+            result.subset = subsets.union(result.subset, incoming.subset, facts)
             if result.subset is None:
                 result.subset = subsets.Range.from_array(array)
         else:
@@ -1201,7 +1281,9 @@ def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data) -
     return result
 
 
-def _merge_border_memlet_upper_bound(existing: Memlet, incoming: Memlet, array: data.Data) -> Memlet:
+def _merge_border_memlet_upper_bound(
+    existing: Memlet, incoming: Memlet, array: data.Data, facts: symbolic.Facts
+) -> Memlet:
     """
     Merge two border memlets using upper-bound conditional semantics.
 
@@ -1215,6 +1297,7 @@ def _merge_border_memlet_upper_bound(existing: Memlet, incoming: Memlet, array: 
                      result.
     :param array: The array descriptor used to fall back to a full-array subset
                   when subset unioning cannot preserve a more precise result.
+    :param facts: The facts that hold where the memlets are merged.
     :return: The merged memlet that conservatively upper-bounds the branches.
     """
     if incoming is None:
@@ -1224,10 +1307,11 @@ def _merge_border_memlet_upper_bound(existing: Memlet, incoming: Memlet, array: 
 
     result = copy.deepcopy(existing)
 
-    if incoming.wcr is not None:
-        if result.wcr is not None and result.wcr != incoming.wcr:
+    # The border carries a WCR only if every write does: a plain write among them makes it a plain write
+    if result.wcr != incoming.wcr:
+        if result.wcr is not None and incoming.wcr is not None:
             warnings.warn("Memlet appears with more than one type of write-conflict resolution.")
-        result.wcr = incoming.wcr
+        result.wcr = None
 
     if result.dynamic and result.volume == 0:
         pass
@@ -1235,14 +1319,14 @@ def _merge_border_memlet_upper_bound(existing: Memlet, incoming: Memlet, array: 
         result.dynamic = True
         result.volume = 0
     else:
-        result.volume = simplify(sympy.Max(result.volume, incoming.volume))
+        result.volume = simplify(sympy.Max(result.volume, incoming.volume), facts)
         result.dynamic = result.dynamic or incoming.dynamic
 
     if incoming.subset is not None:
         if result.subset is not None:
             if result.subset.dims() != incoming.subset.dims():
                 raise ValueError("Cannot merge subset ranges of unequal dimension!")
-            result.subset = subsets.union(result.subset, incoming.subset)
+            result.subset = subsets.union(result.subset, incoming.subset, facts)
             if result.subset is None:
                 result.subset = subsets.Range.from_array(array)
         else:
@@ -1273,12 +1357,30 @@ def _positive_step_range(start, stop, step):
     # This inequality needs to be checked exactly like this due to
     # constraints in sympy/symbolic expressions, do not simplify!!!
     if (step < 0) == True:
-        start, stop, step = stop + ((start - stop) % -step), start, -step
+        start, stop, step = ascending_range(start, stop, step)
     return start, stop, step
 
 
+def ascending_range(start, stop, step):
+    """The range of a negative ``step`` as a positive one, from the last index it reaches: 10:1:-4 is 2:10:4.
+
+    :param start: First index.
+    :param stop: Last bound (inclusive).
+    :param step: The negative step.
+    :return: The equivalent ``(start, stop, step)`` triple.
+    """
+    return stop + (0 if step == -1 else (start - stop) % -step), start, -step
+
+
 def _propagate_border_memlet_candidates(
-    candidates, arrays, direction: str, connector: str, params=None, rng=None, scale_by_range: bool = False
+    candidates,
+    arrays,
+    direction: str,
+    connector: str,
+    facts: symbolic.Facts,
+    params=None,
+    rng=None,
+    scale_by_range: bool = False,
 ) -> Memlet:
     """
     Propagate candidate memlets through a symbolic iteration range.
@@ -1294,6 +1396,7 @@ def _propagate_border_memlet_candidates(
                       direction should be propagated.
     :param connector: The connector name whose candidate memlets should be
                       propagated.
+    :param facts: The facts that hold where the candidates are, inside ``rng``.
     :param params: Optional iteration variable names for the propagation range.
                    If omitted together with ``rng``, a dummy singleton range is
                    used.
@@ -1314,20 +1417,23 @@ def _propagate_border_memlet_candidates(
 
     array_name = next((memlet.data for memlet in memlets if memlet.data is not None), connector)
     array = arrays[array_name]
-    propagated = propagate_subset(memlets, array, params, rng, use_dst=(direction == "out"))
+    propagated = propagate_subset(memlets, array, params, rng, facts, use_dst=(direction == "out"))
+    # ``propagate_subset`` keeps the first memlet's WCR: the border has one only if every candidate shares it
+    if any(memlet.wcr != memlets[0].wcr for memlet in memlets):
+        propagated.wcr = None
 
     if any(memlet.dynamic and memlet.volume == 0 for memlet in memlets):
         propagated.dynamic = True
         propagated.volume = 0
     elif not scale_by_range:
-        propagated.volume = simplify(sum(memlet.volume for memlet in memlets))
+        propagated.volume = simplify(sum(memlet.volume for memlet in memlets), facts)
         propagated.dynamic = any(memlet.dynamic for memlet in memlets)
 
     propagated.other_subset = None
     return propagated
 
 
-def _propagate_state_border_memlets(state: "SDFGState", border_memlets, arrays) -> None:
+def _propagate_state_border_memlets(state: "SDFGState", border_memlets, arrays, symbols: "SymbolResolver") -> None:
     """
     Propagate all connector-adjacent memlets contributed by one state.
 
@@ -1340,10 +1446,12 @@ def _propagate_state_border_memlets(state: "SDFGState", border_memlets, arrays) 
     :param border_memlets: The accumulated border memlet mapping to update.
     :param arrays: The array descriptor mapping used for propagation and merge
                    fallback behavior.
+    :param symbols: The ``SymbolResolver`` of the ongoing propagation.
     :note: The ``border_memlets`` mapping is updated in-place.
     """
     candidates = _make_border_memlets(border_memlets, as_lists=True)
     _collect_state_border_memlet_candidates(state, candidates)
+    facts = symbols.facts_at(state)
 
     params = []
     ranges = []
@@ -1364,6 +1472,7 @@ def _propagate_state_border_memlets(state: "SDFGState", border_memlets, arrays) 
                 arrays,
                 direction,
                 connector,
+                facts,
                 params=params,
                 rng=rng,
                 scale_by_range=False,
@@ -1378,13 +1487,14 @@ def _propagate_state_border_memlets(state: "SDFGState", border_memlets, arrays) 
                 propagated.volume = 0
             else:
                 propagated.volume = simplify(
-                    sum(memlet.volume for memlet in candidates[direction][connector]) * state.executions
+                    sum(memlet.volume for memlet in candidates[direction][connector]) * state.executions,
+                    facts,
                 )
                 propagated.dynamic = propagated.dynamic or state.dynamic_executions
 
             array_name = propagated.data if propagated.data is not None else connector
             border_memlets[direction][connector] = _merge_border_memlet(
-                border_memlets[direction][connector], propagated, arrays[array_name]
+                border_memlets[direction][connector], propagated, arrays[array_name], facts
             )
 
 
@@ -1454,6 +1564,12 @@ def propagate_memlets_nested_sdfg(
     )
 
     sdfg = nsdfg_node.sdfg
+    # A nest no one annotated (LoopToMap's loop body, a loaded SDFG) reads as executing an unknown number of times,
+    # which turns every write it makes into a dynamic one and blocks fusion through it (warpx's per-particle maps).
+    # An annotated start block runs exactly once, so the default on it says the states were never annotated.
+    start = sdfg.start_block
+    if start.dynamic_executions and symbolic.equal_valued(0, start.executions):
+        propagate_states(sdfg)
     if symbols is None:
         from dace.sdfg.state import SymbolResolver
 
@@ -1465,15 +1581,21 @@ def propagate_memlets_nested_sdfg(
     }
     visible |= parent_sdfg.constants.keys()
     visible.difference_update(sdfg.constants_prop)
+    # A symbol the nest assigns is its own, though the parent declares one of that name (a sequential copy of the loop)
+    owned = {name for edge in sdfg.all_interstate_edges() for name in edge.data.assignments} - visible
+
+    # The nest's own interstate edges read too; a connector read only there would otherwise keep its outer memlet,
+    # and one read in a state as well would lose these reads from it.
+    _merge_meta_read_candidates(sdfg, border_memlets, sdfg.arrays, symbols)
 
     # Collect contributions from top-level CFG blocks. Plain states contribute
     # directly, while control-flow regions aggregate their child blocks via
     # their own propagate_memlets implementations.
     for block in sdfg.nodes():
         if isinstance(block, SDFGState):
-            _propagate_state_border_memlets(block, border_memlets, sdfg.arrays)
+            _propagate_state_border_memlets(block, border_memlets, sdfg.arrays, symbols)
         elif isinstance(block, AbstractControlFlowRegion):
-            block.propagate_memlets(border_memlets)
+            block.propagate_memlets(border_memlets, symbols)
 
     # Make sure any potential NSDFG symbol mapping is correctly reversed
     # when propagating out.
@@ -1502,7 +1624,10 @@ def propagate_memlets_nested_sdfg(
                                 break
                         if fallback_desc is None:
                             continue
-                        fallback_subset = subsets.Range.from_array(fallback_desc)
+                        # The nest's descriptor is shaped by its own symbols; out here they read through the mapping
+                        widened = Memlet(data=connector, subset=subsets.Range.from_array(fallback_desc))
+                        widened.replace(nsdfg_node.symbol_mapping)
+                        fallback_subset = widened.subset
                         for i, rng in enumerate(subset):
                             fall_back = False
                             for item in rng:
@@ -1513,12 +1638,12 @@ def propagate_memlets_nested_sdfg(
                                     fall_back = True
                                     break
                             if fall_back:
-                                subset[i] = fallback_subset[i]
                                 # The widened range bounds where the writes land, not that each element is written
+                                subset[i] = fallback_subset[i]
                                 border_memlet.dynamic = True
 
                 # A volume counted in a symbol assigned inside the nested SDFG means nothing out here
-                if any(str(s) not in outer_symbols for s in symbolic.symlist(border_memlet.volume)):
+                if any(str(s) not in outer_symbols or str(s) in owned for s in symbolic.symlist(border_memlet.volume)):
                     border_memlet.volume = (
                         border_memlet.subset.num_elements() if border_memlet.subset is not None else 0
                     )
@@ -1715,28 +1840,52 @@ def propagate_memlets_map_scope(
 
 def _propagate_node(dfg_state, node, symbols: Optional["SymbolResolver"] = None):
     if isinstance(node, nodes.EntryNode):
+        entry_node = node
         internal_edges = [e for e in dfg_state.out_edges(node) if e.src_conn and e.src_conn.startswith("OUT_")]
         external_edges = [e for e in dfg_state.in_edges(node) if e.dst_conn and e.dst_conn.startswith("IN_")]
         geticonn = lambda e: e.src_conn[4:]
         geteconn = lambda e: e.dst_conn[3:]
         use_dst = False
     else:
+        entry_node = dfg_state.entry_node(node)
         internal_edges = [e for e in dfg_state.in_edges(node) if e.dst_conn and e.dst_conn.startswith("IN_")]
         external_edges = [e for e in dfg_state.out_edges(node) if e.src_conn and e.src_conn.startswith("OUT_")]
         geticonn = lambda e: e.dst_conn[3:]
         geteconn = lambda e: e.src_conn[4:]
         use_dst = True
 
+    # One table for every edge through this node -- it is one scope, and empty memlets need none.
+    defined_variables = None
+
     for edge in external_edges:
         if edge.data.is_empty():
-            new_memlet = Memlet()
-        else:
-            internal_edge = next(e for e in internal_edges if geticonn(e) == geteconn(edge))
-            aligned_memlet = align_memlet(dfg_state, internal_edge, dst=use_dst)
-            new_memlet = propagate_memlet(
-                dfg_state, aligned_memlet, node, True, connector=geteconn(edge), symbols=symbols
-            )
-        edge.data = new_memlet
+            edge.data = Memlet()
+            continue
+        if defined_variables is None:
+            defined_variables = (
+                symbols.defined_at(dfg_state, entry_node)
+                if symbols is not None
+                else dfg_state.symbols_defined_at(entry_node)
+            ).keys() | dfg_state.parent.constants.keys()
+        connector = geteconn(edge)
+        # An empty internal edge is an ORDERING edge, and ``propagate_memlet`` answers Memlet()
+        # for one. Taking it as the seed collapses the external DATA edge to a connector with no
+        # array behind it, which later reads as a Code->Code connector of unknowable type. Seed
+        # from a real data edge instead; when every internal edge on this connector only orders,
+        # there is nothing to derive and the external memlet stands as it is.
+        internal_edge = next((e for e in internal_edges if geticonn(e) == connector and not e.data.is_empty()), None)
+        if internal_edge is None:
+            continue
+        aligned_memlet = align_memlet(dfg_state, internal_edge, dst=use_dst)
+        edge.data = propagate_memlet(
+            dfg_state,
+            aligned_memlet,
+            node,
+            True,
+            connector=connector,
+            defined_variables=defined_variables,
+            symbols=symbols,
+        )
 
 
 def align_memlet(state, e: gr.MultiConnectorEdge[Memlet], dst: bool) -> Memlet:
@@ -1768,6 +1917,15 @@ def align_memlet(state, e: gr.MultiConnectorEdge[Memlet], dst: bool) -> Memlet:
 
 
 # External API
+def names_only_constant_params(entry: nodes.MapEntry, memlets: list[Memlet], arr: data.Data, sdfg: "SDFG") -> bool:
+    """Whether the range of ``entry`` is constant and ``memlets`` and the shape of ``arr`` name nothing but its
+    parameters, about which nothing is declared: then no fact from outside the map says anything about them."""
+    if entry.map.range.free_symbols or entry in sdfg.symbol_repo.scopes or arr.free_symbols:
+        return False
+    names = set().union(*(memlet.free_symbols for memlet in memlets))
+    return names <= set(entry.map.params)
+
+
 def propagate_memlet(
     dfg_state,
     memlet: Memlet,
@@ -1775,6 +1933,7 @@ def propagate_memlet(
     union_inner_edges: bool,
     arr=None,
     connector=None,
+    defined_variables: set[str] | None = None,
     symbols: Optional["SymbolResolver"] = None,
 ):
     """Tries to propagate a memlet through a scope (computes the image of
@@ -1787,6 +1946,9 @@ def propagate_memlet(
     :param union_inner_edges: True if the propagation should take other
                               neighboring internal memlets within the same
                               scope into account.
+    :param defined_variables: The symbols defined at ``scope_node`` plus the SDFG's constants,
+                              when the caller already has them. Deriving them here walks every
+                              descriptor in the SDFG, once per memlet.
     :param symbols: The ``SymbolResolver`` of the ongoing propagation, if there is one; without
                     it the state resolves the symbols itself.
     """
@@ -1810,17 +1972,6 @@ def propagate_memlet(
         raise TypeError("Trying to propagate through a non-scope node")
 
     sdfg = dfg_state.parent
-    scope_node_symbols = {conn for conn in entry_node.in_connectors if not conn.startswith("IN_")}
-    # Without a resolver, ask the state directly: `propagate_memlet()` is also called on graph views
-    #  that only offer `symbols_defined_at()`.
-    entry_node_symbols = (
-        symbols.defined_at(dfg_state, entry_node) if symbols is not None else dfg_state.symbols_defined_at(entry_node)
-    )
-    defined_vars = [
-        symbolic.pystr_to_symbolic(s)
-        for s in (entry_node_symbols.keys() | sdfg.constants.keys())
-        if s not in scope_node_symbols
-    ]
 
     # Find other adjacent edges within the connected to the scope node
     # and union their subsets
@@ -1846,11 +1997,37 @@ def propagate_memlet(
 
         arr = sdfg.arrays[memlet.data]
 
+    # Without symbols from outside the map, neither what is defined there nor its facts matter: deriving them walks the
+    # whole SDFG, for every map the frontend adds
+    self_contained = (
+        defined_variables is None
+        and isinstance(entry_node, nodes.MapEntry)
+        and names_only_constant_params(entry_node, aggdata, arr, sdfg)
+    )
+    if self_contained:
+        defined_variables = set()
+    elif defined_variables is None:
+        defined_variables = (
+            symbols.defined_at(dfg_state, entry_node)
+            if symbols is not None
+            else dfg_state.symbols_defined_at(entry_node)
+        ).keys() | sdfg.constants.keys()
+    defined_vars = set(defined_variables) - {conn for conn in entry_node.in_connectors if not conn.startswith("IN_")}
+
     # Propagate subset
     if isinstance(entry_node, nodes.MapEntry):
+        from dace.sdfg.facts_analysis import FactsAnalysis
+        from dace.sdfg.state import StateSubgraphView, SymbolResolver
+
+        # Facts inside the map
+        state = dfg_state.graph if isinstance(dfg_state, StateSubgraphView) else dfg_state
         mapnode = entry_node.map
+        if self_contained:
+            facts = FactsAnalysis.constant_range_facts(entry_node)
+        else:
+            facts = (symbols if symbols is not None else SymbolResolver()).facts_in_scope(state, entry_node)
         return propagate_subset(
-            aggdata, arr, mapnode.params, mapnode.range, defined_variables=defined_vars, use_dst=use_dst
+            aggdata, arr, mapnode.params, mapnode.range, facts, defined_variables=defined_vars, use_dst=use_dst
         )
 
     elif isinstance(entry_node, nodes.ConsumeEntry):
@@ -1871,6 +2048,7 @@ def propagate_subset(
     arr: data.Data,
     params: list[str],
     rng: subsets.Subset,
+    facts: symbolic.Facts,
     *,
     defined_variables: set[symbolic.SymbolicType] = None,
     undefined_variables: set[symbolic.SymbolicType] = None,
@@ -1885,6 +2063,8 @@ def propagate_subset(
     :param params: A list of variable names.
     :param rng: A subset with dimensionality len(params) that contains the
                 range to propagate with.
+    :param facts: The facts that hold where the memlets are, for some value of ``params`` in ``rng``: their images
+                  are united, and are only accessed when the range is not empty.
     :param defined_variables: A set of symbols defined that will remain the
                               same throughout propagation. If None, assumes
                               that all symbols outside of ``params``, except
@@ -1897,7 +2077,8 @@ def propagate_subset(
                     src instead, depending on propagation direction.
     :return: Memlet with propagated subset and volume.
     """
-    # Argument handling
+    # Argument handling. Defined variables are only ever membership-tested, so keep them as bare names:
+    # symbol identity includes the dtype, which a name reparsed out of its scope cannot know.
     if defined_variables is None:
         # Default defined variables is "everything but params"
         defined_variables = set()
@@ -1905,18 +2086,17 @@ def propagate_subset(
         for memlet in memlets:
             defined_variables |= memlet.free_symbols
         defined_variables -= set(params)
-        defined_variables = {symbolic.pystr_to_symbolic(p) for p in defined_variables}
-    else:
-        defined_variables = set(defined_variables)
+    # ``?`` carries no value, so a range over it stays unpropagatable; by name alone it would read as defined.
+    defined_variables = set(map(str, defined_variables)) - {symbolic.UNDEFINED_NAME}
 
-    # Symbols compare by name *and* dtype, so match (un)defined variables by name
     undefined_names = set(map(str, undefined_variables)) if undefined_variables is not None else set()
-    if undefined_names:
-        defined_variables = {v for v in defined_variables if str(v) not in undefined_names}
+    defined_variables -= undefined_names
+
+    # Scope parameters are matched against the subsets, so they must be the very instances those carry.
+    scope_symbols = symbolic.symbols_in([md.subset for md in memlets] + [md.other_subset for md in memlets] + [rng])
 
     # Propagate subset
-    param_symbols = [symbolic.pystr_to_symbolic(p) for p in params]
-    variable_context = [defined_variables, param_symbols]
+    variable_context = [defined_variables, [symbolic.resolve_symbol(p, scope_symbols) for p in params]]
 
     new_subset = None
     for md in memlets:
@@ -1937,12 +2117,14 @@ def propagate_subset(
             subset = src
         else:
             subset = md.subset
-        subset = _with_param_symbols(subset, param_symbols)
 
-        for pclass in MemletPattern.extensions():
+        # A symbol undefined outside the scope is opaque there: no pattern may express the image in it, so such a
+        # subset takes the conservative fallback below (#2293).
+        opaque = bool(undefined_names) and not undefined_names.isdisjoint(map(str, subset.free_symbols))
+        for pclass in () if opaque else MemletPattern.extensions():
             pattern = pclass()
-            if pattern.can_be_applied([subset], variable_context, rng, [md]):
-                tmp_subset = pattern.propagate(arr, [subset], rng)
+            if pattern.can_be_applied([subset], variable_context, rng, [md], facts):
+                tmp_subset = pattern.propagate(arr, [subset], rng, facts)
                 break
         else:
             # No patterns found. Propagate the entire array whenever symbols are used.
@@ -1966,17 +2148,14 @@ def propagate_subset(
                 else:
                     tmp_subset_rng.append(s)
             tmp_subset = subsets.Range(tmp_subset_rng)
-
-        # Dedicated clipped-tile case: tighten the propagated end of any dimension whose memlet end is a clipped
-        # tile ``Min(param + k, e2)`` that reaches the map's own end exactly on the last iteration.
-        tmp_subset = _tighten_clipped_tiles(subset, tmp_subset, params, rng)
+        tmp_subset = tighten_clipped_tiles(subset, tmp_subset, params, rng, facts)
 
         # Union edges as necessary
         if new_subset is None:
             new_subset = tmp_subset
         else:
             old_subset = new_subset
-            new_subset = subsets.union(new_subset, tmp_subset)
+            new_subset = subsets.union(new_subset, tmp_subset, facts)
             if new_subset is None:
                 warnings.warn(f"Subset union failed between {old_subset} and {tmp_subset} ")
                 break
@@ -1994,49 +2173,21 @@ def propagate_subset(
     # Propagate volume:
     # Number of accesses in the propagated memlet is the sum of the internal
     # number of accesses times the size of the map range set (unbounded dynamic)
-    new_memlet.volume = simplify(sum(m.volume for m in memlets) * functools.reduce(lambda a, b: a * b, rng.size(), 1))
+    # ``Range.size`` counts the over-approximation of a ``SymExpr`` bound, a full tile: the exact count of a clipped tile
+    # names the tile's parameter, which nothing outside of its map can read. The memlet is not dynamic for that: a pass
+    # takes a dynamic one for an access that may not happen.
+    new_memlet.volume = simplify(
+        sum(m.volume for m in memlets) * functools.reduce(lambda a, b: a * b, rng.size(), 1), facts
+    )
     if any(m.dynamic for m in memlets):
         new_memlet.dynamic = True
-    # The subset is propagated through the exact part of ``SymExpr`` range bounds, but ``Range.size`` counts the
-    # iterations of their over-approximation: the volume is then only an upper bound ("up to").
-    if isinstance(rng, subsets.Range) and any(_is_approximate(e) for dim in rng.ranges for e in dim):
-        new_memlet.dynamic = True
-    if symbolic.issymbolic(new_memlet.volume) and not set(map(str, new_memlet.volume.free_symbols)).issubset(
-        map(str, defined_variables)
+    if symbolic.issymbolic(new_memlet.volume) and any(
+        str(s) not in defined_variables for s in new_memlet.volume.free_symbols
     ):
         new_memlet.dynamic = True
         new_memlet.volume = 0
 
     return new_memlet
-
-
-def _with_param_symbols(subset: subsets.Subset, params: list[symbolic.symbol]) -> subsets.Subset:
-    """
-    Returns the subset with every symbol named like a parameter replaced by that parameter's own symbol object.
-
-    Parameters are plain names, but a memlet may spell the same name with a symbol of another dtype (e.g., a typed
-    loop variable). Symbols compare by name *and* dtype, and the memlet patterns match parameters structurally, so
-    such a symbol would otherwise pass for a parameter-independent one.
-
-    :param subset: The subset to reconcile. It is not modified; a copy is returned if any symbol is replaced.
-    :param params: The parameter symbols the patterns match against.
-    :return: The subset, or a reconciled copy of it.
-    """
-    if not isinstance(subset, subsets.Range):
-        return subset
-    by_name = {p.name: p for p in params}
-    exprs = [
-        part
-        for dim in subset.ranges
-        for e in dim
-        for part in ((e.expr, e.approx) if isinstance(e, symbolic.SymExpr) else (e,))
-    ]
-    stale = {s: by_name[s.name] for e in exprs for s in _freesyms(e) if s.name in by_name and s != by_name[s.name]}
-    if not stale:
-        return subset
-    subset = copy.deepcopy(subset)
-    subset.replace(stale)
-    return subset
 
 
 def _freesyms(expr) -> set:
@@ -2051,119 +2202,64 @@ def _freesyms(expr) -> set:
     return set()
 
 
-def _exact(expr: sympy.Basic | symbolic.SymExpr | int) -> sympy.Basic | int:
+def exact_part(expr: symbolic.SymbolicType | symbolic.SymExpr) -> symbolic.SymbolicType:
+    """The exact part of a ``SymExpr``, any other expression as it is. The over-approximation may exceed the array:
+    the full tile ``i + T - 1`` of the clipped end ``Min(N - 1, i + T - 1)``."""
+    return expr.expr if isinstance(expr, symbolic.SymExpr) else expr
+
+
+def exact_range(rng: subsets.Range) -> subsets.Range:
+    """``rng`` with every bound its exact part."""
+    dims = zip(rng.ranges, rng.tile_sizes)
+    return subsets.Range([(*(exact_part(bound) for bound in dim), exact_part(tile)) for dim, tile in dims])
+
+
+def clipped_tile_end(
+    end: symbolic.SymbolicType, params: list[str], rng: subsets.Range, facts: symbolic.Facts
+) -> sympy.Expr | None:
+    """The last element all tiles ending at ``end`` reach together, or None if ``end`` is no clipped tile end.
+
+    A clipped tile ends at ``Min(p + k, last) + offset`` for a map parameter ``p``, with nothing else depending on a
+    parameter. The last ``p`` is above ``map end - step``, so where ``k + offset >= step - 1`` and ``last + offset`` is
+    the end of the map, the last tile is clipped exactly there: ``A[i:min(i+T, N)]`` over ``0:N:T`` is ``A[0:N]``.
     """
-    Return the exact part of a ``SymExpr`` (any other expression is returned as-is).
-
-    Subsets propagate through the exact part: the over-approximation of a ``SymExpr`` may exceed the accessed
-    (and allocated) elements, e.g. the full tile ``i + T - 1`` of a clipped tile end ``Min(N - 1, i + T - 1)``.
-    """
-    if isinstance(expr, symbolic.SymExpr):
-        return expr.expr
-    return expr
-
-
-def _is_approximate(expr: sympy.Basic | symbolic.SymExpr | int) -> bool:
-    """Return True if ``expr`` is a ``SymExpr`` whose over-approximation differs from its exact part."""
-    return isinstance(expr, symbolic.SymExpr) and expr.expr != expr.approx
-
-
-def _plain(expr):
-    """Return the exact sympy expression for a range bound that may be a ``SymExpr``."""
-    return symbolic.pystr_to_symbolic(_exact(expr))
-
-
-def _clipped_tile_end(re_expr, params: list, rng: subsets.Subset):
-    """
-    If a memlet dimension's inclusive end is a clipped tile, return its exact propagated end, else ``None``.
-
-    A clipped tile has the end ``Min(e1, e2)`` (in either argument order, possibly with a parameter-free offset
-    added, e.g. the inclusive ``Min(i + T, N) - 1``) where ``e2`` is free of the map parameter, ``e1 = param + k``
-    with the parameter's coefficient equal to 1, ``k - (node_rs - 1)`` is provably nonnegative, and ``e2`` equals
-    the parameter's own map end ``node_re``. The last visited index exceeds ``node_re - node_rs``, so
-    ``last + k >= node_re`` whenever ``node_rs >= 1`` and ``k >= node_rs - 1``; the clip is therefore reached
-    exactly at ``e2`` on the last tile, and the propagated end is exactly ``e2`` (e.g. ``A[i:Min(i+T, N)]`` over
-    ``i in [0:N:T]`` propagates to ``A[0:N-1]``).
-
-    :param re_expr: The dimension's inclusive end expression.
-    :param params: The list of propagation parameter names.
-    :param rng: The propagation range (one dimension per parameter).
-    :return: The exact end expression ``e2``, or ``None`` if the dimension is not a matching clipped tile.
-    """
-    try:
-        ranges = rng.ranges
-    except AttributeError:
+    end = symbolic.pystr_to_symbolic(exact_part(end))
+    clamps = end.atoms(sympy.Min)
+    if len(clamps) != 1:
         return None
-    if len(ranges) != len(params):
-        return None
-    param_index = {str(p): i for i, p in enumerate(params)}
+    clamp = clamps.pop()
+    offset = sympy.expand(end - clamp)
+    names = {str(p): dim for p, dim in zip(params, rng.ranges)}
 
-    re_expr = _plain(re_expr)
-    mins = [a for a in sympy.preorder_traversal(re_expr) if isinstance(a, sympy.Min)]
-    if len(mins) != 1:
-        return None
-    mn = mins[0]
-    if len(mn.args) != 2:
-        return None
+    def varying(expr: sympy.Expr) -> list[str]:
+        return [str(s) for s in _freesyms(expr) if str(s) in names]
 
-    # The end may be the Min plus a parameter-free offset (e.g. the inclusive ``Min(...) - 1``).
-    offset = sympy.expand(re_expr - mn)
-    if any(pn in set(map(str, offset.free_symbols)) for pn in param_index):
+    if len(clamp.args) != 2 or varying(offset):
         return None
-
-    a1, a2 = mn.args
-    for shifted, free in ((a1, a2), (a2, a1)):
-        shifted_params = [pn for pn in param_index if pn in set(map(str, shifted.free_symbols))]
-        if len(shifted_params) != 1:
+    for moving, last in (clamp.args, clamp.args[::-1]):
+        if len(varying(moving)) != 1 or varying(last):
             continue
-        if any(pn in set(map(str, free.free_symbols)) for pn in param_index):
-            continue  # The free bound must not mention any parameter
-        pname = shifted_params[0]
-        p = symbolic.pystr_to_symbolic(pname)
-        k_shift = sympy.expand(shifted - p)
-        if pname in set(map(str, k_shift.free_symbols)):
-            continue  # Parameter coefficient must be exactly 1
-
-        node_rb, node_re, node_rs = ranges[param_index[pname]]
-        node_re, node_rs = _plain(node_re), _plain(node_rs)
-        k = sympy.expand(k_shift + offset)
-        slack = sympy.simplify(k - (node_rs - 1))
-        if not (slack == 0 or slack.is_nonnegative):
+        name = varying(moving)[0]
+        param = next(s for s in moving.free_symbols if str(s) == name)
+        reach = sympy.expand(moving - param + offset)
+        _, map_end, step = (symbolic.pystr_to_symbolic(exact_part(bound)) for bound in names[name])
+        if varying(reach) or not symbolic.provably_nonnegative(reach - step + 1, facts):
             continue
-        e2 = sympy.expand(free + offset)
-        if symbolic.simplify(e2 - node_re) != 0:
-            continue
-        return e2
+        # The map's own form of the end: where only the facts make both equal, it may hold the one constant bound
+        # ``Min(299, b + 1023)``, a block's columns, is 299 for every ``b >= 0`` yet ``299 - b`` bounds no extent
+        if simplify(last + offset - map_end, facts) == 0:
+            return map_end
     return None
 
 
-def _tighten_clipped_tiles(
-    orig_subset: subsets.Subset, prop_subset: subsets.Subset, params: list, rng: subsets.Subset
+def tighten_clipped_tiles(
+    accessed: subsets.Subset, propagated: subsets.Subset, params: list[str], rng: subsets.Subset, facts: symbolic.Facts
 ) -> subsets.Subset:
-    """
-    Tighten the propagated end of every clipped-tile dimension to its exact value (see :func:`_clipped_tile_end`).
-
-    :param orig_subset: The memlet subset before propagation (used to detect the clipped-tile pattern).
-    :param prop_subset: The propagated subset to tighten.
-    :param params: The propagation parameter names.
-    :param rng: The propagation range.
-    :return: The propagated subset, with clipped-tile dimensions tightened.
-    """
-    if not isinstance(orig_subset, subsets.Range) or not isinstance(prop_subset, subsets.Range):
-        return prop_subset
-    if len(orig_subset.ranges) != len(prop_subset.ranges):
-        return prop_subset
-
-    new_ranges = list(prop_subset.ranges)
-    changed = False
-    for d, (_, re, _) in enumerate(orig_subset.ranges):
-        exact_end = _clipped_tile_end(re, params, rng)
-        if exact_end is None:
-            continue
-        pb, _, ps = new_ranges[d]
-        new_ranges[d] = (pb, exact_end, ps)
-        changed = True
-
-    if not changed:
-        return prop_subset
-    return subsets.Range(new_ranges)
+    """``propagated`` with the end of every dimension of ``accessed`` that is a clipped tile at its exact value."""
+    if not all(isinstance(subset, subsets.Range) for subset in (accessed, propagated, rng)):
+        return propagated
+    ends = [clipped_tile_end(end, params, rng, facts) for _, end, _ in accessed.ranges]
+    if all(end is None for end in ends):
+        return propagated
+    dims = zip(propagated.ranges, propagated.tile_sizes, ends)
+    return subsets.Range([(b, e if end is None else end, s, tile) for (b, e, s), tile, end in dims])

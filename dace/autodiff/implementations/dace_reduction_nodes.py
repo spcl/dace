@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 DaCe Library Node Backward Pass Implementations for Automatic Differentiation.
 
@@ -138,7 +139,7 @@ class ReverseReduce(BackwardImplementation):
             in_begin, _, in_step = in_ranges[axis]
             position = dace.symbol(f"i{axis}") - in_begin
             if (in_step == 1) != True:
-                position = dace.symbolic.int_floor(position, in_step)
+                position = dace.symbolic.py_floor(position, in_step)
             index.append(begin + step * position)
         else:
             if next(kept, None) is None:
@@ -189,20 +190,24 @@ class ReverseReduce(BackwardImplementation):
         rev_input_conn_name = "input_gradient"
         rev_output_conn_name = "output_gradient"
 
-        result.required_grad_names[output_name] = rev_output_conn_name
-        result.given_grad_names[input_name] = rev_input_conn_name
+        # Keyed by the FORWARD node's connectors: a required gradient is looked up by the input
+        # connector it flows back to, a given gradient by the output connector it arrives from.
+        # Reduce used to declare no connectors, so both keys were None and the two were
+        # indistinguishable; now that it declares ``_in`` and ``_out`` the distinction is load-bearing.
+        result.required_grad_names[input_name] = rev_output_conn_name
+        result.given_grad_names[output_name] = rev_input_conn_name
 
         sdfg.add_array(rev_input_conn_name, shape=out_desc.shape, dtype=out_desc.dtype, strides=out_desc.strides)
         sdfg.add_array(rev_output_conn_name, shape=in_desc.shape, dtype=in_desc.dtype, strides=in_desc.strides)
 
-        nsdfg_inputs = {rev_input_conn_name}
+        nsdfg_inputs = [rev_input_conn_name]
 
         if is_extremal:
-            extremal_conn_name = f"input_{type_name}"
-            extremal_idx_conn_name = f"input_{type_name}_idx"
+            extremal_conn_name = f"input_{type_name}_val"
+            extremal_idx_conn_name = f"input_{type_name}_arr"
             sdfg.add_array(extremal_conn_name, shape=out_desc.shape, dtype=out_desc.dtype, strides=out_desc.strides)
             sdfg.add_array(extremal_idx_conn_name, shape=in_desc.shape, dtype=in_desc.dtype, strides=in_desc.strides)
-            nsdfg_inputs.update({extremal_conn_name, extremal_idx_conn_name})
+            nsdfg_inputs += [extremal_conn_name, extremal_idx_conn_name]
 
             # Add transient array to count matching elements per output position. State lifetime,
             # because ``setzero`` clears the counter where it is ALLOCATED: a Scope-lifetime heap

@@ -1,23 +1,31 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 This module contains functions for ensuring SDFGs and nested SDFGs share the same data descriptors.
 """
 
 import ast
 import copy
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterable
 
 from dace import data, dtypes, subsets, symbolic, utils
 from dace.frontend.python import astutils
 from dace.memlet import Memlet
 from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.memlet_utils import MemletReplacer
 from dace.sdfg.replace import replace_datadesc_names
 from dace.sdfg.sdfg import SDFG
-from dace.sdfg.state import SymbolResolver
-from dace.transformation.helpers import unsqueeze_memlet
-from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
+from dace.sdfg.state import SDFGState, SymbolResolver
+from dace.sdfg.symbol_repo import declare_parent_symbols, interstate_bound_names, scope_bound_names
+from dace.transformation.helpers import unsqueeze_memlet, window_as_counted
+
+#: Restates what a node at an edge of a container addresses by the container's dims, when the container is restated:
+#: given the state, the edge, the old and new dimension counts and the dim mapping (``None`` when the container keeps
+#: its dimensions). Library node modules register their own (``Reduce`` axes, tile gather and scatter dims).
+DimRestater = Callable[[SDFGState, MultiConnectorEdge, int, int, Callable[[list[int]], list[int]] | None], None]
+DIM_RESTATERS: list[DimRestater] = []
 
 
 def names_in_subtree(sdfg: SDFG) -> set[str]:
@@ -194,7 +202,7 @@ def dealias_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
             for sym in new_syms:
                 if str(sym) not in sdfg.symbols:
                     symtype = defined_symbols.get(str(sym))
-                    sdfg.add_symbol(str(sym), symtype or dtypes.typeclass(int))
+                    sdfg.add_symbol(str(sym), symtype or symbolic.DEFAULT_SYMBOL_TYPE)
                     parent_node.symbol_mapping[str(sym)] = symbolic.pystr_to_symbolic(str(sym))
 
             if isinstance(parent_arr, data.ArrayView):
@@ -208,10 +216,13 @@ def dealias_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
             # below that is connected to the whole of one of them keeps its coordinates, so it has to
             # be told where the container now begins rather than where the memlet does.
             windows = {name: sdfg.arrays[name] for name in child_names}
+            counted = {
+                name: window_as_counted(parent_edges[name].data, windows[name], parent_arr) for name in child_names
+            }
             # The container's own extent in the parent's coordinates, which is what such a nested
             # SDFG's memlet has to name.
             whole_subsets = {
-                name: unsqueeze_memlet(Memlet.from_array(name, windows[name]), parent_edges[name].data).subset
+                name: unsqueeze_memlet(Memlet.from_array(name, windows[name]), counted[name]).subset
                 for name in child_names
             }
             for name in child_names:
@@ -233,7 +244,7 @@ def dealias_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
                     if isinstance(src, nd.AccessNode) and src.data in child_names:
                         src_data = src.data
                         try:
-                            new_src_memlet = unsqueeze_memlet(e.data, parent_edges[src.data].data, use_src_subset=True)
+                            new_src_memlet = unsqueeze_memlet(e.data, counted[src.data], use_src_subset=True)
                         except (ValueError, NotImplementedError):
                             # The access has no expression in the parent's coordinates -- a reshape,
                             # say. Leaving it names the same data through the container it already
@@ -247,7 +258,7 @@ def dealias_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
                     if isinstance(dst, nd.AccessNode) and dst.data in child_names:
                         dst_data = dst.data
                         try:
-                            new_dst_memlet = unsqueeze_memlet(e.data, parent_edges[dst.data].data, use_dst_subset=True)
+                            new_dst_memlet = unsqueeze_memlet(e.data, counted[dst.data], use_dst_subset=True)
                         except (ValueError, NotImplementedError):
                             dst_data = None
                             new_dst_memlet = None
@@ -287,7 +298,7 @@ def dealias_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
                 syms = e.data.read_symbols()
                 for memlet in e.data.get_read_memlets(sdfg.arrays):
                     if memlet.data in child_names:
-                        repl_dict[str(memlet)] = unsqueeze_memlet(memlet, parent_edges[memlet.data].data)
+                        repl_dict[str(memlet)] = unsqueeze_memlet(memlet, counted[memlet.data])
                         if memlet.data in syms:
                             syms.remove(memlet.data)
                 for s in syms:
@@ -335,7 +346,7 @@ def dealias_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
 
 
 def _same_container(
-    parent_desc: data.Data, inner_desc: data.Data, available_symbols: set[str], parent_node: nd.NestedSDFG
+    parent_desc: data.Data, inner_desc: data.Data, available_symbols: Collection[str], parent_node: nd.NestedSDFG
 ) -> bool:
     """
     Says whether a connector's descriptor already describes the container it is connected to.
@@ -359,7 +370,7 @@ def _same_container(
 
     # Adopting the parent's descriptor is only possible when the nested SDFG knows the symbols it is
     # written in; otherwise it would be left referring to names that mean nothing inside.
-    if {str(s) for s in parent_desc.free_symbols} - available_symbols:
+    if any(str(s) not in available_symbols for s in parent_desc.free_symbols):
         return False
 
     return inner_desc.is_equivalent(parent_desc, symbol_mapping=parent_node.symbol_mapping)
@@ -452,6 +463,32 @@ def _rebase_views(
     return followed
 
 
+def restate_bare_reads(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: data.Data) -> None:
+    """
+    Rewrites the bare reads of ``name`` in the meta code of ``sdfg`` when its descriptor turns from a scalar into an
+    array or back: ``_same_container`` takes a scalar and a length-one array for one container, but a bare name reads
+    the value of the first and the address of the second.
+
+    :param sdfg: The SDFG that holds the container.
+    :param name: The name of the container.
+    :param old_desc: How the container was described before.
+    :param new_desc: How it is described now.
+    :note: This function operates in-place, and does not descend into nested SDFGs.
+    """
+    # Avoid import loop
+    from dace.transformation.passes.length_one_array_scalar_conversion import (
+        rewrite_code_slots,
+        rewrite_refs,
+        rewrite_refs_to_element,
+    )
+
+    was_scalar, is_scalar = isinstance(old_desc, data.Scalar), isinstance(new_desc, data.Scalar)
+    if was_scalar and not is_scalar:
+        rewrite_code_slots(sdfg, lambda text: rewrite_refs_to_element(text, {name: name}))
+    elif is_scalar and not was_scalar:
+        rewrite_code_slots(sdfg, lambda text: rewrite_refs(text, {name: name}))
+
+
 def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: data.Data) -> None:
     """
     Restates the descriptor of every connector below that stands for one of this SDFG's containers.
@@ -496,6 +533,7 @@ def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: dat
                 if isinstance(inner_desc, data.Array) and isinstance(replacement, data.Array):
                     replacement.offset = copy.deepcopy(inner_desc.offset)
                 node.sdfg.arrays[connector] = replacement
+                restate_bare_reads(node.sdfg, connector, inner_desc, replacement)
 
                 # Add any symbol the replacement uses that the nested SDFG does not have, binding
                 # it to the parent's of the same name.
@@ -503,7 +541,7 @@ def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: dat
                 for sym in replacement.free_symbols:
                     sym_name = str(sym)
                     if sym_name not in node.sdfg.symbols:
-                        sym_type = defined_here.get(sym_name) or dtypes.typeclass(int)
+                        sym_type = defined_here.get(sym_name) or symbolic.DEFAULT_SYMBOL_TYPE
                         node.sdfg.add_symbol(sym_name, sym_type)
                         if sym_name not in node.symbol_mapping:
                             node.symbol_mapping[sym_name] = symbolic.pystr_to_symbolic(sym_name)
@@ -618,6 +656,23 @@ def _widening_feasible(sdfg: SDFG, name: str, desc: data.Data, passed_symbols: s
     return True
 
 
+class SubscriptReplacer(MemletReplacer):
+    """Moves only subscripts: a tasklet body naming a container whole hands its pointer on, no access to move."""
+
+    def visit_Name(self, node: ast.Name) -> ast.Name:
+        return node
+
+
+def far_end_is(state: SDFGState, edge, name: str) -> bool:
+    """Whether the end of ``edge``'s memlet path that its ``other_subset`` describes is an access node of ``name``."""
+    path = state.memlet_path(edge)
+    data_is_src = edge.data._is_data_src
+    if data_is_src is None:
+        data_is_src = isinstance(path[0].src, nd.AccessNode) and path[0].src.data == name
+    far = path[-1].dst if data_is_src else path[0].src
+    return isinstance(far, nd.AccessNode) and far.data == name
+
+
 def _restate_container(
     sdfg: SDFG,
     name: str,
@@ -626,12 +681,14 @@ def _restate_container(
     mover: Callable[[str, data.Data, data.Data], Callable[[Memlet], Memlet]],
     passed_symbols: set[str],
     symbol_types: dict[str, dtypes.typeclass],
+    reduce_axes: Callable[[list[int]], list[int]] | None = None,
 ) -> None:
     """
     Restates container ``name`` as ``new_desc`` and moves every access of it accordingly.
 
-    Memlets on edges, memlets in meta code (conditions, assignments, loop headers) and the connectors
-    of the nested SDFGs below that describe the same container all follow; the latter recursively.
+    Memlets on edges, memlets in meta code (conditions, assignments, loop headers), subscripts in
+    Python tasklet bodies and the connectors of the nested SDFGs below that describe the same
+    container all follow; the latter recursively.
 
     :param sdfg: The SDFG the container belongs to.
     :param name: The name of the container.
@@ -641,6 +698,8 @@ def _restate_container(
                   moves a memlet of that container.
     :param passed_symbols: The parent's symbols the moved memlets and the new descriptor are written in.
     :param symbol_types: The types of those symbols.
+    :param reduce_axes: Given the axes a ``Reduce`` of the container folds, or the dims a tile gather or scatter
+                        addresses, the ones of the restated container, or None when the container keeps its dimensions.
     :note: This function operates in-place.
     """
     move = mover(name, old_desc, new_desc)
@@ -659,8 +718,15 @@ def _restate_container(
                 continue
             for stmt in code.code:
                 replacer.visit(stmt)
+    # A Python tasklet may subscript the container in its body rather than through a connector (the frontend's
+    # indirections, ``InlineTaskletConnectors``); those subscripts move like memlets
+    subscripts = SubscriptReplacer(sdfg.arrays, move, {name})
     for state in sdfg.states():
         for node in state.nodes():
+            if isinstance(node, nd.Tasklet) and node.language is dtypes.Language.Python:
+                if name not in node.in_connectors and name not in node.out_connectors:
+                    for stmt in node.code.code:
+                        subscripts.visit(stmt)
             if not isinstance(node, nd.NestedSDFG):
                 continue
             for sym, value in list(node.symbol_mapping.items()):
@@ -671,15 +737,31 @@ def _restate_container(
         for edge in state.edges():
             memlet = edge.data
             if memlet.data == name:
+                for restate in DIM_RESTATERS:
+                    restate(state, edge, len(old_desc.shape), len(new_desc.shape), reduce_axes)
                 if memlet.subset is not None:
                     other = memlet.other_subset
+                    # A copy within the container names it on both sides: the other side's subset moves too
+                    if other is not None and far_end_is(state, edge, name):
+                        other = move(Memlet(data=name, subset=copy.deepcopy(other))).subset
                     edge.data = move(memlet)
                     edge.data.other_subset = other
-            elif memlet.other_subset is not None and any(
-                isinstance(n, nd.AccessNode) and n.data == name for n in (edge.src, edge.dst)
+            elif not memlet.is_empty() and any(
+                # A copy into or out of a scope names the container only at the far end of its path
+                isinstance(n, nd.AccessNode) and n.data == name
+                for n in (state.memlet_path(edge)[0].src, state.memlet_path(edge)[-1].dst)
             ):
-                stand_in = Memlet(data=name, subset=copy.deepcopy(memlet.other_subset))
-                memlet.other_subset = move(stand_in).subset
+                # An edge on the far side of the scope that holds the container unites many copies: it names no subset
+                if memlet.other_subset is None and (
+                    isinstance(edge.src, nd.ExitNode) or isinstance(edge.dst, nd.EntryNode)
+                ):
+                    path = state.memlet_path(edge)
+                    end = path[0].src if isinstance(edge.src, nd.ExitNode) else path[-1].dst
+                    if isinstance(end, nd.AccessNode) and end.data == name:
+                        continue
+                # No other subset means the whole old container, which is no longer the whole new one
+                other = memlet.other_subset or subsets.Range.from_array(old_desc)
+                memlet.other_subset = move(Memlet(data=name, subset=copy.deepcopy(other))).subset
 
     sdfg.arrays[name] = new_desc
 
@@ -701,12 +783,14 @@ def _restate_container(
                 # The nested SDFG has to know the parent's symbols, which are passed down unchanged
                 for sym in passed_symbols:
                     if sym not in node.sdfg.symbols:
-                        node.sdfg.add_symbol(sym, symbol_types.get(sym, dtypes.int64))
+                        node.sdfg.add_symbol(sym, symbol_types.get(sym, symbolic.DEFAULT_SYMBOL_TYPE))
                     if sym not in node.symbol_mapping:
                         node.symbol_mapping[sym] = symbolic.pystr_to_symbolic(sym)
                 replacement = copy.deepcopy(new_desc)
                 replacement.transient = False
-                _restate_container(node.sdfg, conn, inner, replacement, mover, passed_symbols, symbol_types)
+                _restate_container(
+                    node.sdfg, conn, inner, replacement, mover, passed_symbols, symbol_types, reduce_axes
+                )
 
 
 def _widen_container(
@@ -743,8 +827,16 @@ def _widen_container(
 
         return widen
 
+    # The window's dimensions of extent one are the ones the old container lacks: a reduction's axes count the others
+    kept = [d for d, size in enumerate(window.subset.size()) if size != 1]
+    reduce_axes = None
+    if len(new_desc.shape) > len(old_desc.shape) and len(kept) == len(old_desc.shape):
+
+        def reduce_axes(axes: list[int]) -> list[int]:
+            return [kept[axis] for axis in axes]
+
     passed_symbols = set(window.free_symbols) | set(map(str, new_desc.free_symbols))
-    _restate_container(sdfg, name, old_desc, new_desc, mover, passed_symbols, symbol_types)
+    _restate_container(sdfg, name, old_desc, new_desc, mover, passed_symbols, symbol_types, reduce_axes)
 
 
 def _rebase_container(
@@ -755,6 +847,7 @@ def _rebase_container(
     offset: subsets.Range | None,
     squeeze: list[int] | None,
     symbol_types: dict[str, dtypes.typeclass],
+    insert: dict[int, symbolic.SymbolicType] | None = None,
 ) -> None:
     """
     Restates container ``name`` as ``new_desc`` and subtracts the new container's origin from every
@@ -769,6 +862,8 @@ def _rebase_container(
     :param squeeze: The dimensions of the old container the new one does not have, or None if it
                     kept every one of them.
     :param symbol_types: The types of the symbols the offset and the new descriptor are written in.
+    :param insert: The dimensions of the new container the old one does not have, each at the one index every
+                   access of the old container lands on, or None if it adds none.
     :note: This function operates in-place.
     """
 
@@ -784,6 +879,11 @@ def _rebase_container(
                 if len(result.subset) == 0:
                     # Every dimension is gone: the container is a scalar, addressed as its only element
                     result.subset = subsets.Range.from_string("0")
+            if insert:
+                ranges = list(result.subset.ranges)
+                for dim in sorted(insert):
+                    ranges.insert(dim, (insert[dim], insert[dim], 1))
+                result.subset = subsets.Range(ranges)
             return result
 
         return rebase
@@ -791,11 +891,17 @@ def _rebase_container(
     passed_symbols = set(map(str, new_desc.free_symbols))
     if offset is not None:
         passed_symbols |= set(map(str, offset.free_symbols))
+    for index in (insert or {}).values():
+        passed_symbols |= set(map(str, symbolic.pystr_to_symbolic(index).free_symbols))
     _restate_container(sdfg, name, old_desc, new_desc, mover, passed_symbols, symbol_types)
 
 
 def rebase_connector(
-    node: nd.NestedSDFG, connector: str, offset: subsets.Range | None = None, squeeze: list[int] | None = None
+    node: nd.NestedSDFG,
+    connector: str,
+    offset: subsets.Range | None = None,
+    squeeze: list[int] | None = None,
+    insert: dict[int, symbolic.SymbolicType] | None = None,
 ) -> bool:
     """
     Restates a connector as the container it is now connected to, moving the memlets inside with it.
@@ -817,6 +923,9 @@ def rebase_connector(
                    index per dimension of the old container; None if the two share an origin.
     :param squeeze: The dimensions of the old container the new one does not have -- a copy of one
                     row of a matrix is a vector -- or None if it kept every one of them.
+    :param insert: The dimensions of the new container the old one does not have, each at the one
+                   index every access lands on -- a vector written into one row of a matrix -- or
+                   None if it adds none.
     :return: True if the connector was restated, False if it already describes the container it is
              connected to or cannot be restated this way.
     :note: This function operates in-place.
@@ -851,7 +960,7 @@ def rebase_connector(
         return False
     new_desc = copy.deepcopy(_as_container(outer_desc))
     new_desc.transient = False
-    if len(new_desc.shape) != len(old_desc.shape) - len(squeeze or []):
+    if len(new_desc.shape) != len(old_desc.shape) - len(squeeze or []) + len(insert or {}):
         # A container of a different rank is a reinterpretation, not a swap: leave it to integration
         return False
     if offset is not None and len(offset) != len(old_desc.shape):
@@ -863,17 +972,19 @@ def rebase_connector(
     passed_symbols = set(map(str, new_desc.free_symbols))
     if offset is not None:
         passed_symbols |= set(map(str, offset.free_symbols))
+    for index in (insert or {}).values():
+        passed_symbols |= set(map(str, symbolic.pystr_to_symbolic(index).free_symbols))
     if any(sym in sdfg.arrays or sym in sdfg.constants_prop for sym in passed_symbols):
         return False
     if any(sym in sdfg.symbols and str(node.symbol_mapping.get(sym, sym)) != sym for sym in passed_symbols):
         return False
     for sym in passed_symbols:
         if sym not in sdfg.symbols:
-            sdfg.add_symbol(sym, symbol_types.get(sym, dtypes.int64))
+            sdfg.add_symbol(sym, symbol_types.get(sym, symbolic.DEFAULT_SYMBOL_TYPE))
         if sym not in node.symbol_mapping:
             node.symbol_mapping[sym] = symbolic.pystr_to_symbolic(sym)
 
-    _rebase_container(sdfg, connector, old_desc, new_desc, offset, squeeze, symbol_types)
+    _rebase_container(sdfg, connector, old_desc, new_desc, offset, squeeze, symbol_types, insert)
     return True
 
 
@@ -918,6 +1029,9 @@ def reduce_connector(
         passed = set(map(str, new_desc.free_symbols))
         if offset is not None:
             passed |= set(map(str, offset.free_symbols))
+        # A name this SDFG binds itself -- an inner map's ``__i0`` beside the outer map parameter ``__i0`` the
+        # reduced buffer is offset by -- would capture the parent's symbol once the memlets move in.
+        remove_symbol_aliases(nsdfg, {sym: sym for sym in passed if sym not in nsdfg.arrays})
         for sym in passed:
             if sym in nsdfg.arrays or sym in nsdfg.constants_prop:
                 continue
@@ -973,18 +1087,37 @@ def rebase_reconnected_edges(edges, offset: subsets.Range | None = None, squeeze
                 rebase_connector(node, connector, offset, squeeze)
 
 
-def _windowed_edges(sdfg: SDFG, symbol_types: dict[str, dtypes.typeclass]):
+class SymbolsAtNestedSDFG:
+    """Membership view over a nested SDFG's symbols and those defined at its node in the parent. That is a walk over
+    the parent, which only a connector written in a renamed symbol needs, so it runs on the first question."""
+
+    __slots__ = ("sdfg", "symbols", "names")
+
+    def __init__(self, sdfg: SDFG, symbols: SymbolResolver) -> None:
+        self.sdfg = sdfg
+        self.symbols = symbols
+        self.names: set[str] | None = None
+
+    def __contains__(self, name: str) -> bool:
+        if self.names is None:
+            defined = self.symbols.defined_at(self.sdfg.parent, self.sdfg.parent_nsdfg_node)
+            self.names = set(self.sdfg.symbols.keys()) | set(defined.keys())
+        return name in self.names
+
+
+def _windowed_edges(sdfg: SDFG, symbols: SymbolResolver):
     """
     Yields the parent edges whose connector describes something other than the container they connect.
 
     :param sdfg: The nested SDFG to inspect.
-    :param symbol_types: The symbols defined at the nested SDFG node in the parent.
+    :param symbols: Resolves the symbols defined at the nested SDFG node in the parent.
     :return: A generator of (connector, edge, outer descriptor) tuples.
     """
     parent_sdfg = sdfg.parent_sdfg
     parent_state = sdfg.parent
     parent_node = sdfg.parent_nsdfg_node
-    available_symbols = set(sdfg.symbols.keys()) | set(symbol_types.keys())
+
+    available_symbols = SymbolsAtNestedSDFG(sdfg, symbols)
     for edge in parent_state.all_edges(parent_node):
         if edge.data.data not in parent_sdfg.arrays:
             continue
@@ -1012,8 +1145,7 @@ def windowed_connectors(sdfg: SDFG, symbols: SymbolResolver | None = None) -> di
         return {}
     if symbols is None:
         symbols = SymbolResolver()
-    symbol_types = symbols.defined_at(sdfg.parent, sdfg.parent_nsdfg_node)
-    return {connector: edge.data.data for connector, edge, _ in _windowed_edges(sdfg, symbol_types)}
+    return {connector: edge.data.data for connector, edge, _ in _windowed_edges(sdfg, symbols)}
 
 
 def widen_windowed_connectors(sdfg: SDFG, symbols: SymbolResolver | None = None) -> set[str]:
@@ -1042,7 +1174,7 @@ def widen_windowed_connectors(sdfg: SDFG, symbols: SymbolResolver | None = None)
 
     windows: dict[str, tuple[data.Data, Memlet]] = {}
     rejected: set[str] = set()
-    for connector, edge, outer in _windowed_edges(sdfg, symbol_types):
+    for connector, edge, outer in _windowed_edges(sdfg, symbols):
         if connector in rejected:
             continue
         inner = sdfg.arrays[connector]
@@ -1080,7 +1212,7 @@ def widen_windowed_connectors(sdfg: SDFG, symbols: SymbolResolver | None = None)
         window = Memlet(data=connector, subset=copy.deepcopy(memlet.subset))
         for sym in passed_symbols:
             if sym not in sdfg.symbols:
-                sdfg.add_symbol(sym, symbol_types.get(sym, dtypes.int64))
+                sdfg.add_symbol(sym, symbol_types.get(sym, symbolic.DEFAULT_SYMBOL_TYPE))
             if sym not in parent_node.symbol_mapping:
                 parent_node.symbol_mapping[sym] = symbolic.pystr_to_symbolic(sym)
         _widen_container(sdfg, connector, old_desc, new_desc, window, symbol_types)
@@ -1089,6 +1221,26 @@ def widen_windowed_connectors(sdfg: SDFG, symbols: SymbolResolver | None = None)
         # The symbols and containers of this SDFG changed
         symbols.forget(sdfg)
     return widened
+
+
+def adopt_parent_predicates(sdfg: SDFG, names: Iterable[str]) -> None:
+    """Declares the parent's sign predicates of ``names``, which its node maps to themselves, for the nested ``sdfg``.
+
+    A parent declares a predicate of the value on entry, so a name that a scope or interstate edge of the parent
+    rebinds adopts nothing."""
+    declared = sdfg.parent_sdfg.symbol_repo.params.predicates
+    own = sdfg.symbol_repo.params.predicates
+    adopted = {
+        name: declared[name]
+        for name in names
+        if name in sdfg.symbols and declared.get(name, frozenset()) - own.get(name, frozenset())
+    }
+    if not adopted:
+        return  # The walks below visit the whole parent
+    rebound = scope_bound_names(sdfg.parent_sdfg) | interstate_bound_names(sdfg.parent_sdfg)
+    for name, predicates in adopted.items():
+        if name not in rebound:
+            sdfg.set_symbol_predicates(name, own.get(name, frozenset()) | predicates)
 
 
 def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> dict[str, str]:
@@ -1128,8 +1280,7 @@ def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> di
     if remove_symbol_aliases(sdfg, folded):
         # Internal names that clashed were renamed, possibly along with entries of the mapping
         folded = foldable()
-    # A symbol's type and assumptions are part of its identity, so the inner symbols become the parent's
-    # with both properties intact
+    # The inner symbols become the parent's, with the type and the facts the parent declares
     if symbols is None:
         symbols = SymbolResolver()
     parent_types = symbols.defined_at(sdfg.parent, parent_node)
@@ -1137,7 +1288,7 @@ def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> di
     for inner, outer in folded.items():
         outer_expr = parent_node.symbol_mapping[inner]
         if outer in parent_types and not isinstance(parent_types[outer], dtypes.callback):
-            replacements[outer] = symbolic.symbol(outer, parent_types[outer], **outer_expr.assumptions0)
+            replacements[outer] = symbolic.symbol(outer, parent_types[outer])
         else:  # Callbacks (and symbols of unknown type) are passed along unchanged
             replacements[outer] = outer_expr
     typed = {inner: replacements[outer] for inner, outer in folded.items()}
@@ -1148,7 +1299,8 @@ def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> di
     for outer, replacement in replacements.items():
         parent_node.symbol_mapping[outer] = replacement
         if outer in parent_types and outer in sdfg.symbols:
-            sdfg.symbols[outer] = parent_types[outer]
+            sdfg.set_symbol_type(outer, parent_types[outer])
+    adopt_parent_predicates(sdfg, replacements)
 
     # The nested SDFGs below are connected to containers whose descriptors were just restated
     integrate_nested_sdfgs_within(sdfg)
@@ -1199,6 +1351,8 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     """
     if sdfg.parent is None:
         return
+    # Import cycle: the pass loads the library nodes, which register their DIM_RESTATERS in this module
+    from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
 
     # A dtype-only mismatch becomes a converting copy before a connector is retyped into a view of the parent's
     # descriptor; only this call's edges are rewired, so integrating many calls stays linear.
@@ -1273,6 +1427,7 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
                             sdfg.arrays[connector] = sdfg.arrays[connector].as_structure()
 
                         sdfg.arrays[connector].transient = False
+                        restate_bare_reads(sdfg, connector, old_desc, sdfg.arrays[connector])
 
                         # A nested SDFG below is connected to this container and described it the way
                         # it was written before. Nothing about the container changed -- the shape is
@@ -1330,9 +1485,11 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
 
     # Process each data container that needs to be integrated. The names already spoken for in the
     # subtree are collected once and extended as names are minted, rather than re-walking the tree
-    # for every container.
+    # for every container. Scope-bound names are collected once here too and reused below.
+    scope_names = scope_bound_names(sdfg)
     taken_names = names_in_subtree(sdfg)
     visited: set[str] = set()
+    adopted_symbols: set[str] = set()
     for inner_name, (parent_name, parent_desc, parent_memlet) in to_add_and_view.items():
         if inner_name in visited:
             continue
@@ -1353,6 +1510,8 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
         # this SDFG's own containers, symbols and constants, so a fallback name could still land
         # on a map parameter or on a name a descendant already uses.
         new_parent_name = utils.find_new_name(parent_name, taken_names)
+        declare_parent_symbols(sdfg, parent_sdfg, [parent_desc.shape, parent_desc.strides], parent_state, parent_node)
+        adopted_symbols.update(str(sym) for sym in parent_desc.used_symbols(all_symbols=True))
         new_parent_name = sdfg.add_datadesc(new_parent_name, parent_desc, find_new_name=True)
         taken_names.add(new_parent_name)
         parent_mapping[inner_name] = new_parent_name
@@ -1379,9 +1538,17 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
                 # parent per element of the view, so the step multiplies the stride -- without it
                 # a view of ``A[..., 1:N-1:2]`` reads consecutive elements instead of every other.
                 steps = [r[2] for r in parent_memlet.subset.ranges]
-                view_desc.strides = [
-                    parent_desc.strides[i] * steps[i] for i in range(len(parent_desc.shape)) if i not in unsqueezed_dims
-                ]
+                kept = [i for i in range(len(parent_desc.shape)) if i not in unsqueezed_dims]
+                # A connector with strides of its own keeps them: the GEMM of ``ijk,k->ij`` reads ``x[0, j, k]`` as a
+                # matrix over ``(k, j)``
+                if (
+                    not isinstance(view_desc, data.Array)
+                    or view_desc.is_packed_c_strides()
+                    or all(
+                        symbolic.equal(own, parent_desc.strides[i]) is True for own, i in zip(view_desc.strides, kept)
+                    )
+                ):
+                    view_desc.strides = [parent_desc.strides[i] * steps[i] for i in kept]
             except (ValueError, NotImplementedError):
                 # If unsqueezing fails, we keep the original view descriptor
                 pass
@@ -1411,6 +1578,13 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
 
             # Create a new access node for the parent data
             parent_access = state.add_access(parent_name)
+
+            # An empty ordering edge writes nothing: it orders the parent access the read goes through
+            if out_edges and in_edges and all(e.data.is_empty() for e in in_edges):
+                for e in in_edges:
+                    state.add_edge(e.src, e.src_conn, parent_access, None, e.data)
+                    state.remove_edge(e)
+                in_edges = []
 
             # Rewire the graph based on access pattern
             if in_edges and out_edges:
@@ -1458,10 +1632,14 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     # Add remaining symbols to symbol mapping using the symbols defined at the node, which integration did not change.
     # Only the ones the nested SDFG reads: a mapping entry is a read, so mapping a symbol the parent assigns further
     # down would make it free in the parent.
-    needed = {str(s) for s in sdfg.free_symbols}
+    needed = {str(s) for s in sdfg.free_symbols} | adopted_symbols
+    shadowed = scope_names
     for sym_name, sym_type in symbol_types.items():
-        # Skip parent symbols that are shadowed by unrelated internal data containers or constants
-        if sym_name not in needed or sym_name in sdfg.arrays or sym_name in sdfg.constants_prop:
+        # Skips parent symbols shadowed by inner containers, constants, or loop and map scopes
+        if sym_name not in needed or sym_name in sdfg.arrays or sym_name in shadowed:
+            continue
+        # A constant the nested SDFG copied from the parent still names the symbol the adopted descriptor is written in
+        if sym_name in sdfg.constants_prop and sym_name not in adopted_symbols:
             continue
         if sym_name not in sdfg.symbols:
             # Add the symbol to the SDFG and the parent node's symbol mapping
@@ -1548,9 +1726,10 @@ def redirect_meta_accesses(sdfg: SDFG, integrated: dict[str, tuple[str, data.Dat
         entry = integrated.get(memlet.data)
         if entry is None:
             return None
-        parent_name, _, parent_memlet = entry
+        parent_name, parent_desc, parent_memlet = entry
+        window = window_as_counted(parent_memlet, sdfg.arrays[memlet.data], parent_desc)
         try:
-            new_memlet = unsqueeze_memlet(memlet, parent_memlet)
+            new_memlet = unsqueeze_memlet(memlet, window)
         except (ValueError, NotImplementedError):
             # The access cannot be expressed in the parent's coordinate system; leave it alone so
             # that the resulting SDFG fails loudly rather than silently addressing the wrong data.
@@ -1636,9 +1815,12 @@ def remove_symbol_aliases(sdfg: SDFG, symbol_mapping: dict[str, str]) -> dict[st
     node_mapping = sdfg.parent_nsdfg_node.symbol_mapping if sdfg.parent_nsdfg_node is not None else {}
     replaced = {str(k) for k, v in symbol_mapping.items() if str(k) != str(v)}
 
+    # A declared symbol the node maps to itself and a constant pins (``specialize``) is the parent's symbol too
+    pinned = {sym for sym in sdfg.symbols.keys() & sdfg.constants_prop.keys() if str(node_mapping.get(sym)) == sym}
+
     clashing: set[str] = set()
     for sym in target_symbols:
-        if sym in defined_symbols or sym in sdfg.arrays or sym in sdfg.constants_prop:
+        if sym in defined_symbols or sym in sdfg.arrays or (sym in sdfg.constants_prop and sym not in pinned):
             clashing.add(sym)
         elif sym in used_symbols and sym not in symbol_mapping and sym not in free_symbols:
             clashing.add(sym)
@@ -1660,7 +1842,7 @@ def remove_symbol_aliases(sdfg: SDFG, symbol_mapping: dict[str, str]) -> dict[st
         | names_in_subtree(sdfg)
     )
     repl_dict: dict[str, str] = {}
-    for sym in clashing:
+    for sym in sorted(clashing):
         new_name = utils.find_new_name(sym, taken_names)
         repl_dict[sym] = new_name
         taken_names.add(new_name)

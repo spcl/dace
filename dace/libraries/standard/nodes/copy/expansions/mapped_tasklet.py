@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Element-wise mapped copy: the general form every other expansion falls back to."""
 
 from typing import TYPE_CHECKING
@@ -19,6 +20,13 @@ class ExpandMappedTasklet(ExpandTransformation):
     ``GPU_Device`` if any side is GPU, else ``Default``. Raises across the CPU/GPU boundary."""
 
     environments = []
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        (read,) = state.in_edges_by_connector(node, node.INPUT_CONNECTOR_NAME)
+        (write,) = state.out_edges_by_connector(node, node.OUTPUT_CONNECTOR_NAME)
+        source, target = sdfg.arrays[read.data.data].dtype, sdfg.arrays[write.data.data].dtype
+        return None if source == target else f"only Cast converts {source} to {target}"
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg):

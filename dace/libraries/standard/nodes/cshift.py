@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``CShift``: a circular shift by ``shift`` positions along ``dim``, in the Fortran or the numpy direction.
 
 Fortran ``CSHIFT(ARRAY, SHIFT [, DIM])`` reads element ``MODULO(i + SHIFT, n)`` of the input at position ``i``;
@@ -9,6 +10,9 @@ import enum
 
 import dace
 from dace import SDFG, library, properties
+from dace.libraries.standard import block_reduce
+from dace.libraries.standard.block_reduce import in_kernel_block_or, spread_over_lanes
+from dace.libraries.standard.helper import free_parameters, map_ranges
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation.transformation import ExpandTransformation
@@ -28,7 +32,7 @@ def connector_array(sdfg: SDFG, name: str, memlet: dace.Memlet, outer: SDFG) -> 
     shape is the subset's and its strides the container's, scaled by the subset's steps. Returns the shape."""
     desc = outer.arrays[memlet.data]
     shape = memlet.subset.size()
-    strides = [stride * step for stride, (_, _, step) in zip(desc.strides, memlet.subset)]
+    strides = [stride * dim_range[2] for stride, dim_range in zip(desc.strides, memlet.subset)]
     sdfg.add_array(name, shape, desc.dtype, desc.storage, strides=strides)
     return shape
 
@@ -49,18 +53,30 @@ class ExpandCShiftPure(ExpandTransformation):
         axis = node.dim - 1
         # The direction lives on the node, so this is the one place the sign is chosen
         shift = node.shift if node.direction is ShiftDirection.FORTRAN else -node.shift
-        element = [f"__i{d}" for d in range(len(shape))]
+        element = free_parameters([f"__i{d}" for d in range(len(shape))], [*sdfg.arrays.values(), node])
         # ``FtnModulo`` is Fortran's MODULO: a negative shift wraps into range, where ``%`` would not
-        rotated = [f"FtnModulo(__i{d} + ({shift}), {shape[d]})" if d == axis else i for d, i in enumerate(element)]
+        rotated = [f"FtnModulo({i} + ({shift}), {shape[d]})" if d == axis else i for d, i in enumerate(element)]
         sdfg.add_state().add_mapped_tasklet(
             "cshift",
-            {f"__i{d}": f"0:{size}" for d, size in enumerate(shape)},
+            map_ranges(shape, element),
             {"__in": dace.Memlet(f"_x[{', '.join(rotated)}]")},
             "__out = __in",
             {"__out": dace.Memlet(f"_out[{', '.join(element)}]")},
             external_edges=True,
         )
         return sdfg
+
+
+@library.expansion
+class ExpandCShiftCUDABlock(ExpandTransformation):
+    """In-kernel lowering: the ``pure`` map spread over the block's lanes."""
+
+    runs_inside_kernel = True
+    environments: list[type] = []
+
+    @staticmethod
+    def expansion(node, parent_state, parent_sdfg, **kwargs):
+        return spread_over_lanes(ExpandCShiftPure.expansion(node, parent_state, parent_sdfg), node.label)
 
 
 @library.node
@@ -72,8 +88,15 @@ class CShift(nodes.LibraryNode):
     direction is named on the node instead of negated by each caller.
     """
 
-    implementations = {"pure": ExpandCShiftPure}
-    default_implementation = "pure"
+    #: Its expansions read every dimension of an operand subset: ``dim`` and the shapes number them
+    operand_subsets = "exact"
+
+    implementations = {
+        "Auto": in_kernel_block_or(ExpandCShiftPure),
+        "pure": ExpandCShiftPure,
+        "CUDA (block)": ExpandCShiftCUDABlock,
+    }
+    default_implementation = "Auto"
 
     dim = properties.Property(dtype=int, default=1, desc="Fortran 1-based axis to rotate along.")
     shift = properties.SymbolicProperty(allow_none=True, default=None, desc="Positions to shift by, set by expansion.")
@@ -94,3 +117,6 @@ class CShift(nodes.LibraryNode):
             raise ValueError(f"{self.label}: dim={self.dim} is out of range for a rank-{x.dims()} input")
         if x.size() != out.size():
             raise ValueError(f"{self.label}: _x has the shape {x.size()} and _out {out.size()}")
+
+
+block_reduce.LANE_MAP_NODES.append(CShift)

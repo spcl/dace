@@ -1,9 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Automatic optimization routines for SDFGs."""
 
+import itertools
 from collections.abc import Callable
+from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import Memlet, config, dtypes, symbolic
@@ -13,21 +17,25 @@ from dace import data as dt
 from dace.libraries.blas.environments import intel_mkl as mkl
 from dace.libraries.blas.environments import openblas
 from dace.libraries.fft import environments as fft_environments
-from dace.sdfg import SDFG, infer_types, nodes
+from dace.libraries.linalg.environments import cutensor, hiptensor
+from dace.sdfg import SDFG, infer_types, nodes, propagation
 from dace.sdfg import graph as gr
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.scope import is_devicelevel_gpu_kernel
 from dace.sdfg.state import ControlFlowRegion, SDFGState
-from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, ReduceExpansion, TrivialMapElimination
 
 # Enumerator
 from dace.transformation.estimator.enumeration import GreedyEnumerator
-from dace.transformation.interstate import LoopToMap
+from dace.transformation.interstate.loop_to_map import private_large_fills
 
 # Transformations
 from dace.transformation.passes import FullMapFusion
+from dace.transformation.passes.canonicalize.libnode_parallelism import apply_cpu_library_parallelism
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.persistent_transients import MakeTransientsPersistent
+from dace.transformation.passes.undefined_stores import DropUndefinedStores
 from dace.transformation.subgraph import helpers as xfsh
 from dace.transformation.subgraph.composite import CompositeFusion
 
@@ -130,12 +138,16 @@ def greedy_fuse(
             # expand reductions
             if expand_reductions:
                 for graph in sdfg.states():
+                    expanded = False
                     for node in graph.nodes():
                         if isinstance(node, dace.libraries.standard.nodes.Reduce):
                             try:
-                                ReduceExpansion.apply_to(sdfg, reduce=node)
+                                ReduceExpansion.apply_to(sdfg, reduce=node, annotate=False)
+                                expanded = True
                             except ValueError as e:
                                 pass
+                    if expanded:
+                        propagation.propagate_memlets_state(sdfg, graph)
             # permutation settings
             fusion_condition.expansion_split = not permutations_only
 
@@ -193,6 +205,30 @@ def greedy_fuse(
             graph.validate()
 
 
+def map_touches_gpu_global(state, mapentry: nodes.MapEntry, sdfg: SDFG) -> bool:
+    """Whether the scope rooted at ``mapentry`` reads or writes a ``GPU_Global`` array."""
+    mapexit = state.exit_node(mapentry)
+    for boundary_edge in itertools.chain(state.in_edges(mapentry), state.out_edges(mapexit)):
+        for path_edge in state.memlet_path(boundary_edge):
+            for endpoint in (path_edge.src, path_edge.dst):
+                if isinstance(endpoint, nodes.AccessNode):
+                    if sdfg.arrays[endpoint.data].storage == dtypes.StorageType.GPU_Global:
+                        return True
+    return False
+
+
+def make_small_map_sequential(state, mapentry: nodes.MapEntry, sdfg: SDFG, debugprint: bool) -> None:
+    """Schedule a map smaller than a tile sequentially, unless it touches ``GPU_Global`` data, which a
+    sequential (host) loop cannot."""
+    if map_touches_gpu_global(state, mapentry, sdfg):
+        if debugprint:
+            print(f'Keeping map "{mapentry}" device-scheduled (touches GPU_Global data)')
+        return
+    if debugprint:
+        print(f'Making map "{mapentry}" sequential due to being smaller than tile size')
+    mapentry.map.schedule = dtypes.ScheduleType.Sequential
+
+
 def tile_wcrs(graph_or_subgraph: GraphViewType, validate_all: bool, prefer_partial_parallelism: bool = None) -> None:
     """
     Tiles parallel write-conflict resolution maps in an SDFG, state,
@@ -227,7 +263,12 @@ def tile_wcrs(graph_or_subgraph: GraphViewType, validate_all: bool, prefer_parti
         raise TypeError("Graph must be a state, an SDFG, a control flow region, or a subgraph of either")
     sdfg = graph.parent
 
-    edges_to_consider: set[tuple[gr.MultiConnectorEdge[Memlet], nodes.MapEntry]] = set()
+    # Ordered, not plain sets: every one of these is ITERATED to decide which map is tiled and in
+    # what order, and a plain set of unhashable-by-value graph objects iterates by id(), which
+    # tracks allocation history. Two runs of the same program then transform in different orders --
+    # and for a partially-conflicted 2-D reduction that is the difference between a right and a
+    # wrong answer, not just different code.
+    edges_to_consider: OrderedSet[tuple[gr.MultiConnectorEdge[Memlet], nodes.MapEntry]] = OrderedSet()
     for edge in graph_or_subgraph.edges():
         if edge.data.wcr is not None:
             if isinstance(edge.src, (nodes.MapExit, nodes.NestedSDFG)) or isinstance(edge.dst, nodes.MapEntry):
@@ -256,22 +297,23 @@ def tile_wcrs(graph_or_subgraph: GraphViewType, validate_all: bool, prefer_parti
     if prefer_partial_parallelism is None:
         prefer_partial_parallelism = config.Config.get_bool("optimizer", "autotile_partial_parallelism")
 
-    maps_to_consider: set[nodes.MapEntry] = {me for _, me in edges_to_consider}
+    maps_to_consider: OrderedSet[nodes.MapEntry] = OrderedSet(me for _, me in edges_to_consider)
 
-    transformed: set[nodes.MapEntry] = set()
+    transformed: OrderedSet[nodes.MapEntry] = OrderedSet()
+    accumulated = False
 
     # Heuristic: If the map is only partially conflicted, extract
     # parallel dimensions instead of tiling
     if prefer_partial_parallelism:
         for mapentry in maps_to_consider:
             # Check the write-conflicts of all WCR edges in map
-            conflicts: set[str] = set()
+            conflicts: OrderedSet[str] = OrderedSet()
             for edge, me in edges_to_consider:
                 if me is not mapentry:
                     continue
-                conflicts |= set(cpp.write_conflicted_map_params(mapentry, edge))
+                conflicts |= OrderedSet(cpp.write_conflicted_map_params(mapentry, edge))
 
-            nonconflicted_dims = set(mapentry.params) - conflicts
+            nonconflicted_dims = OrderedSet(mapentry.params) - conflicts
             if nonconflicted_dims:
                 dims = [i for i, p in enumerate(mapentry.params) if p in nonconflicted_dims]
                 if (dt._prod(s for i, s in enumerate(mapentry.range.size()) if i in dims) < tile_size) == True:
@@ -290,15 +332,21 @@ def tile_wcrs(graph_or_subgraph: GraphViewType, validate_all: bool, prefer_parti
         # NOTE: The test "(x < y) == True" below is crafted for SymPy
         # to be "definitely True"
         if all((s < tile_size) == True for s in mapentry.map.range.size()):
-            # If smaller than tile size, don't transform and instead
-            # make map sequential
-            if debugprint:
-                print(f'Making map "{mapentry}" sequential due to being smaller than tile size')
-            mapentry.map.schedule = dtypes.ScheduleType.Sequential
+            # If smaller than tile size, don't transform and instead make map sequential
+            make_small_map_sequential(graph, mapentry, sdfg, debugprint)
             continue
 
         # MapTiling -> AccumulateTransient / AccumulateStream
         outer_mapentry = dataflow.MapTiling.apply_to(sdfg, dict(tile_sizes=(tile_size,)), map_entry=mapentry)
+
+        # The tile body accumulates into the per-tile transient one element after another -- that
+        # accumulation is what removes the atomics, and it is sequential by construction. MapTiling
+        # copies the original schedule onto both halves, so on GPU the body stayed GPU_Device: a
+        # kernel inside a kernel, which the codegen refuses and NestedGPUDeviceMapLowering then has
+        # to flatten by hoisting a range naming the outer map's own parameter. Sequential here is a
+        # device-side loop, not the host loop the small-map branch above has to guard against,
+        # because this map now sits inside the outer kernel's scope.
+        mapentry.map.schedule = dtypes.ScheduleType.Sequential
 
         # Transform all outgoing WCR and stream edges
         mapexit = graph.exit_node(mapentry)
@@ -352,7 +400,12 @@ def tile_wcrs(graph_or_subgraph: GraphViewType, validate_all: bool, prefer_parti
                 )
         if to_apply is not None:
             xform, opts, pattern = to_apply
-            xform.apply_to(sdfg, options=opts, **pattern)
+            xform.apply_to(sdfg, options=opts, annotate=False, **pattern)
+            accumulated = True
+
+    if accumulated:
+        # Once, after the last map: the transients and nests only change this state
+        propagation.propagate_memlets_state(sdfg, graph)
 
     if debugprint and len(transformed) > 0:
         print(f"Optimized {len(transformed)} write-conflicted maps")
@@ -370,9 +423,33 @@ def find_fast_library(device: dtypes.DeviceType) -> list[str]:
             backend = "none"
 
         if backend == "cuda":
-            return ["cuBLAS", "cuSolverDn", "GPUAuto", "cuTENSOR", "cuFFT", "CUB", "pure"]
+            # ``CUDA`` for the same reason the CPU branch below carries everything past the vendor
+            # BLAS: it is the key the CUB-backed nodes register under (``Scan``'s ``gpucub::DeviceScan``,
+            # the sorts' ``DeviceRadixSort``, ``ArgReduce``'s ``DeviceReduce::ArgMax``,
+            # ``FindFirst``, ``ScatterConflictCheck``, ``Symmetrize``'s parallel bounding box). Without
+            # it every one of them fell through to the serial ``pure`` loop here while canonicalize
+            # took the device form, so the GPU column compared library selection, not pipelines.
+            #
+            # The tensor library is listed only where this host can build against it. A caller's
+            # own priority list is followed by this one (``set_fast_implementations``), so a vendor
+            # listed here unconditionally is picked whenever the caller's list names nothing the node
+            # implements: a TensorDot took hipTENSOR on ROCm 6.3, whose hipTensor lacks the v2
+            # header the expansion includes, and cp2k_grid_integrate failed to compile on mi200.
+            tensor = ["cuTENSOR"] if cutensor.cuTensor.is_installed() else []
+            return ["cuBLAS", "cuSolverDn", "GPUAuto", *tensor, "TTGT", "cuFFT", "CUB", "CUDA", "pure"]
         elif backend == "hip":
-            return ["hipBLAS", "GPUAuto", "hipFFT", "pure"]
+            # Mirrors the CUDA row entry for entry, and must keep doing so. The two backends are
+            # compared column against column, so a node that takes a tuned expansion under one and
+            # the serial ``pure`` loop under the other measures the priority LIST rather than the
+            # hardware. ``CUB`` and ``CUDA`` earn their place here for the same reason they do
+            # above: they are the keys the device-primitive nodes register under (``Scan``,
+            # ``Sort``, ``IntegerSort``, ``ArgReduce``, ``FindFirst``, ``ScatterConflictCheck``,
+            # ``Symmetrize``), and their emitted code names the backend-neutral ``gpucub`` /
+            # ``gpu*`` aliases, so one expansion serves both. Each node's own environment still
+            # gates whether the library is actually present, except the tensor library's, which is
+            # gated here as in the CUDA row.
+            tensor = ["hipTENSOR"] if hiptensor.hipTensor.is_installed() else []
+            return ["hipBLAS", "hipSolverDn", "GPUAuto", *tensor, "TTGT", "hipFFT", "CUB", "CUDA", "pure"]
         else:
             return ["GPUAuto", "pure"]
     elif device == dtypes.DeviceType.CPU:
@@ -387,7 +464,20 @@ def find_fast_library(device: dtypes.DeviceType) -> list[str]:
         if fft_environments.FFTW3.is_installed():
             result.append("FFTW3")
 
-        return result + ["pure"]
+        # Same order as canonicalize's ``canonicalize_fast_library_priority``, deliberately: the two
+        # pipelines are compared column against column, so a node that lowers to a tuned expansion
+        # under one and to the serial ``pure`` loop under the other measures the priority list rather
+        # than the pipeline. Everything past the vendor BLAS was previously missing here, which left
+        # a tensor transpose/contraction or a threaded reduction falling through to ``pure`` under
+        # auto_optimize while canonicalize took the fast form.
+        #
+        # TTGT is transpose+GEMM with no external dependency; ``CPU`` covers the Reduce / ArgReduce /
+        # OpenMP-5 Scan / sorts / ScatterConflictCheck and the tensor transpose (``dace::ttranspose``;
+        # HPTT only when a node names it). ``apply_cpu_library_parallelism`` still has the last word on
+        # the scope-dependent types, so a node nested in a parallel map keeps its sequential expansion.
+        result.append("TTGT")
+
+        return result + ["CPU", "pure"]
 
     return ["pure"]
 
@@ -421,6 +511,7 @@ def set_fast_implementations(
     device: dtypes.DeviceType,
     blocklist: list[str] = None,
     find_fast_library_fn: Callable[[dtypes.DeviceType], list[str]] = None,
+    selects: Callable[[nodes.LibraryNode, SDFGState], bool] | None = None,
 ) -> None:
     """
     Set fast library node implementations for the given device
@@ -431,8 +522,13 @@ def set_fast_implementations(
     :param find_fast_library_fn: function that returns the prioritized list of
                                   implementations for the given device, which will take priority over
                                   the built-in ``find_fast_library`` function.
+    :param selects: if given, only the library nodes it accepts (node, state) are touched.
     :note: Operates in-place on the given SDFG.
     """
+
+    def selected(node: nodes.Node, state: SDFGState) -> bool:
+        return isinstance(node, nodes.LibraryNode) and (selects is None or selects(node, state))
+
     implementation_prio = []
     if find_fast_library_fn is not None:
         implementation_prio.extend(find_fast_library_fn(device))
@@ -445,43 +541,80 @@ def set_fast_implementations(
     for current_sdfg in sdfg.all_sdfgs_recursive():
         for state in current_sdfg.states():
             for node in state.nodes():
-                if isinstance(node, nodes.LibraryNode):
+                if selected(node, state):
                     if (
                         node.default_implementation == "specialize"
                         and (len(set(node.implementations) & set(implementation_prio))) == 0
                     ):
                         node.expand(state)
 
-    # general nodes
-    for node, _ in sdfg.all_nodes_recursive():
-        if isinstance(node, nodes.LibraryNode):
-            # NOTE: LibraryNodes with sequential schedule on GPU must be expanded to CUDA kernel-compatible code.
-            # NOTE: Pure implementations are a safe choice for now but this should be revisited in the future.
-            if device == dtypes.DeviceType.GPU and node.schedule == dtypes.ScheduleType.Sequential:
-                node.implementation = "pure"
-                continue
-            for impl in implementation_prio:
-                if impl in node.implementations:
+    def pick_implementations() -> None:
+        for node, state in sdfg.all_nodes_recursive():
+            # ``auto_select_implementation`` opts a node out entirely: its lowering was chosen by a
+            # transformation (the tile ops, from the vectorizer's ``target_isa``), and every branch below
+            # would silently reset it to the generic fallback -- no error, just the ISA path gone.
+            if selected(node, state) and node.auto_select_implementation:
+                # NOTE: LibraryNodes with sequential schedule on GPU must be expanded to CUDA kernel-compatible code.
+                # NOTE: Pure implementations are a safe choice for now but this should be revisited in the future.
+                if device == dtypes.DeviceType.GPU and node.schedule == dtypes.ScheduleType.Sequential:
+                    # Not every node has a ``pure`` expansion: a Copy has none, and its own selector
+                    # already picks the in-kernel form.
+                    if "pure" in node.implementations:
+                        node.implementation = "pure"
+                    continue
+                for impl in implementation_prio:
                     if (
-                        isinstance(node, dace.libraries.standard.nodes.reduce.Reduce)
-                        and node.implementation == "CUDA (block)"
+                        impl in node.implementations
+                        and node.implementations[impl].unsupported(node, state, state.sdfg) is None
                     ):
-                        continue
-                    node.implementation = impl
-                    break
+                        if (
+                            isinstance(node, dace.libraries.standard.nodes.reduce.Reduce)
+                            and node.implementation == "CUDA (block)"
+                        ):
+                            continue
+                        node.implementation = impl
+                        break
+
+    # general nodes
+    pick_implementations()
+    # A composite expansion builds further library nodes (TTGT: transposes and a Gemm), which would
+    # expand with their class default -- a pure GEMM loop. Expanded here, they are picked like the rest.
+    composites = [
+        (node, state)
+        for node, state in sdfg.all_nodes_recursive()
+        if selected(node, state)
+        and node.auto_select_implementation
+        and type(node).implementations.get(node.implementation) is not None
+        and type(node).implementations[node.implementation].composite
+    ]
+    for node, state in composites:
+        node.expand(state)
+    if composites:
+        pick_implementations()
+
+    # CPU: the nodes whose parallel lowering depends on scope. ``implementation_prio`` names only the
+    # vendor BLAS libraries, so a Reduce / ArgReduce / Scan / Copy / Fill fell through to the
+    # terminal ``pure`` fallback above and a TOP-LEVEL one silently lost its parallelism. Runs after
+    # the priority loop so it has the last word on exactly those types.
+    if device == dtypes.DeviceType.CPU:
+        for node, state in sdfg.all_nodes_recursive():
+            if selected(node, state) and node.auto_select_implementation:
+                apply_cpu_library_parallelism(node, state, sdfg)
 
     # reduce nodes
     if device == dtypes.DeviceType.GPU:
         for node, state in sdfg.all_nodes_recursive():
-            if isinstance(node, dace.nodes.LibraryNode):
+            if selected(node, state) and node.auto_select_implementation:
                 if device == dtypes.DeviceType.GPU and node.schedule == dtypes.ScheduleType.Sequential:
-                    node.implementation = "pure"
+                    if "pure" in node.implementations:
+                        node.implementation = "pure"
                     continue
                 # use GPUAuto expansion if applicable
                 if (
                     "GPUAuto" in node.implementations
                     and not is_devicelevel_gpu_kernel(state.parent, state, node)
                     and state.scope_dict()[node] is None
+                    and node.implementations["GPUAuto"].unsupported(node, state, state.sdfg) is None
                 ):
                     node.implementation = "GPUAuto"
                     continue
@@ -490,8 +623,23 @@ def set_fast_implementations(
                     "CUDA (device)" in node.implementations
                     and not is_devicelevel_gpu_kernel(state.parent, state, node)
                     and state.scope_dict()[node] is None
+                    and node.implementations["CUDA (device)"].unsupported(node, state, state.sdfg) is None
                 ):
                     node.implementation = "CUDA (device)"
+                    continue
+                # The whole-array algorithms -- Scan, FindFirst, ScatterConflictCheck -- name their
+                # device lowering ``CUDA``, which is in none of the ``find_fast_library`` priority
+                # lists (those name vendor BLAS). Without this they fall through to ``pure`` on the
+                # GPU: a scan loses its Blelloch/CUB sweep, a search and a conflict check lose theirs,
+                # and each becomes a serial walk inside a kernel launch. Host-side only -- a
+                # device-level instance keeps the pure expansion, which is what runs in-kernel.
+                if (
+                    "CUDA" in node.implementations
+                    and not is_devicelevel_gpu_kernel(state.parent, state, node)
+                    and state.scope_dict()[node] is None
+                    and node.implementations["CUDA"].unsupported(node, state, state.sdfg) is None
+                ):
+                    node.implementation = "CUDA"
 
 
 def make_transients_persistent(
@@ -501,96 +649,60 @@ def make_transients_persistent(
     Helper function to change several storage and scheduling properties
 
         * Makes non-view array lifetimes persistent, with some restrictions depending on the device
-        * Reset nonatomic WCR edges on GPU
 
-    The only arrays that are made persistent by default are ones that do not exist inside a scope (and thus may be
-    allocated multiple times), and whose symbols are always given as parameters to the SDFG (so that they can be
-    allocated in a persistent manner).
+    The promotion itself is :class:`~dace.transformation.passes.persistent_transients.MakeTransientsPersistent`:
+    arrays outside every scope whose size reads only top-level parameters that are never reassigned.
 
     :param sdfg: SDFG
     :param device: Device type
     :param toplevel_only: If True, only converts access nodes that do not appear in any scope.
     :return: A dictionary mapping SDFG IDs to a set of transient arrays that were made persistent.
     """
-    result: dict[int, set[str]] = {}
-    for nsdfg in sdfg.all_sdfgs_recursive():
-        fsyms: set[str] = nsdfg.free_symbols
-        persistent: set[str] = set()
-        not_persistent: set[str] = set()
-
-        for state in nsdfg.states():
-            for dnode in state.data_nodes():
-                if dnode.data in not_persistent:
-                    continue
-                # Only convert arrays and scalars that are not compile-time constants
-                if dnode.data in nsdfg.constants_prop:
-                    not_persistent.add(dnode.data)
-                    continue
-                desc = dnode.desc(nsdfg)
-                # Only convert what is not a member of a non-persistent struct.
-                if (
-                    dnode.root_data != dnode.data
-                    and nsdfg.arrays[dnode.root_data].lifetime != dtypes.AllocationLifetime.Persistent
-                ):
-                    continue
-                # Only convert arrays and scalars that are not registers
-                if not desc.transient or type(desc) not in {dt.Array, dt.Scalar}:
-                    not_persistent.add(dnode.data)
-                    continue
-                if desc.storage == dtypes.StorageType.Register:
-                    not_persistent.add(dnode.data)
-                    continue
-                # Only convert arrays where the size depends on SDFG parameters
-                try:
-                    if set(map(str, desc.total_size.free_symbols)) - fsyms:
-                        not_persistent.add(dnode.data)
-                        continue
-                except AttributeError:  # total_size is an integer / has no free symbols
-                    pass
-
-                # Only convert arrays with top-level access nodes
-                if xfh.get_parent_map(state, dnode) is not None:
-                    if toplevel_only:
-                        not_persistent.add(dnode.data)
-                        continue
-                    elif desc.lifetime.is_automatic:
-                        not_persistent.add(dnode.data)
-                        continue
-
-                if desc.lifetime == dtypes.AllocationLifetime.External:
-                    not_persistent.add(dnode.data)
-                    continue
-
-                persistent.add(dnode.data)
-
-        for aname in persistent - not_persistent:
-            nsdfg.arrays[aname].lifetime = dtypes.AllocationLifetime.Persistent
-
-        result[nsdfg.cfg_id] = persistent - not_persistent
-
-    if device == dtypes.DeviceType.GPU:
-        # Reset nonatomic WCR edges
-        for state in sdfg.states():
-            for edge in state.edges():
-                edge.data.wcr_nonatomic = False
-
+    # Callers may index any cfg_id; the pass returns only the ones where something qualified.
+    result: dict[int, set[str]] = {nsdfg.cfg_id: set() for nsdfg in sdfg.all_sdfgs_recursive()}
+    result.update(MakeTransientsPersistent(toplevel_only=toplevel_only).apply_pass(sdfg, {}) or {})
     return result
 
 
+def interstate_read_names(sdfg: SDFG) -> OrderedSet:
+    """The containers this SDFG's interstate edges read, which is host code reading them.
+
+    An interstate edge's reads live in its condition and its assignments rather than on any
+    AccessNode, so no dataflow analysis of the states reports them and a pass that walks nodes
+    alone concludes the container is only ever touched by the maps it can see.
+    """
+    names: OrderedSet = OrderedSet()
+    for edge in sdfg.all_interstate_edges():
+        for memlet in edge.data.get_read_memlets(sdfg.arrays, include_scalars=True):
+            names.add(memlet.data)
+    return names
+
+
 def apply_gpu_storage(sdfg: SDFG) -> None:
-    """Changes the storage of the SDFG's input and output data to GPU global memory."""
+    """Changes the storage of the SDFG's input and output arrays to GPU global memory.
 
-    written_scalars = set()
-    for state in sdfg.states():
-        for node in state.data_nodes():
-            desc = node.desc(sdfg)
-            if isinstance(desc, dt.Scalar) and not desc.transient and state.in_degree(node) > 0:
-                written_scalars.add(node.data)
+    EVERY non-transient array moves, including one an interstate edge indexes. That read -- a loop
+    condition ``A[0] < N``, a branch on ``src[k]`` -- is host code, and host code cannot read device
+    memory; but leaving the array behind does not fix it, it only moves the contradiction. A caller
+    whose ABI hands every array in as a device pointer then has a descriptor that disagrees with the
+    pointer: the same address read as host memory, which is a wrong answer rather than a failed
+    compile. Holding the array back also strands whatever kernel wanted it on the device.
 
+    The offload is what resolves it. ``OffloadToAccelerator.stage_on_host`` gives a device-resident
+    container that host code reads its own host copy, repoints every host use at it -- interstate
+    conditions and the loop and branch metadata included -- and copies at the SDFG boundary. It only
+    considers containers already in ``GPU_Global``, so placing them here is what puts them in front
+    of it. Measured on llr-focus40: six kernels (argmax_with_index, compact_threshold_pack,
+    scatter_accum_dup, tsvc s3110/s316/s318) were unoffloadable for exactly this reason.
+
+    Scalars stay on the host: they are passed by value, so there is no buffer to place, and a device
+    map that writes one gets a GPU transient and a copy back from the offload pass. So does an SDFG constant
+    (``constants_prop``): it is a host ``constexpr`` array no caller passes in, so a kernel reads a device copy.
+    """
     for name, desc in sdfg.arrays.items():
+        if isinstance(desc, dt.Scalar) or name in sdfg.constants_prop:
+            continue
         if not desc.transient and desc.storage == dtypes.StorageType.Default:
-            if isinstance(desc, dt.Scalar) and not name in written_scalars:
-                continue
             desc.storage = dtypes.StorageType.GPU_Global
 
 
@@ -602,6 +714,7 @@ def auto_optimize(
     symbols: dict[str, int] = None,
     use_gpu_storage: bool = False,
     find_fast_library_fn: Callable[[dtypes.DeviceType], list[str]] = None,
+    expand: bool = True,
 ) -> SDFG:
     """
     Runs a basic sequence of transformations to optimize a given SDFG to decent
@@ -626,6 +739,9 @@ def auto_optimize(
     :param find_fast_library_fn: Optional function that returns the prioritized list of
                                  implementations for the given device, which will take priority over
                                  the existing set of fast libraries found using auto-optimize.
+    :param expand: If True (default), select fast library implementations for the device. Library
+                   nodes are left un-expanded either way -- codegen expands whatever remains -- so
+                   this only decides whether ``implementation`` is set.
     :return: The optimized SDFG.
     :note: Operates in-place on the given SDFG.
     :note: This function is still experimental and may harm correctness in
@@ -637,10 +753,15 @@ def auto_optimize(
     transformed = True
     sdfg.apply_transformations_repeated(TrivialMapElimination, validate=validate, validate_all=validate_all)
 
-    while transformed:
-        sdfg.simplify(validate=False, validate_all=validate_all)
-        l2ms = sdfg.apply_transformations_repeated(LoopToMap, validate=False, validate_all=validate_all)
-        transformed = l2ms > 0
+    # The CPU lifts a loop that refills a problem-sized buffer, its private copies on the heap
+    with private_large_fills(device == dtypes.DeviceType.CPU):
+        while transformed:
+            sdfg.simplify(validate=False, validate_all=validate_all)
+            l2ms = ParallelizeLoops().apply_pass(sdfg, {}) or 0
+            if validate_all:
+                sdfg.validate()
+            transformed = l2ms > 0
+    DropUndefinedStores().apply_pass(sdfg, {})
 
     # Collapse maps and eliminate trivial dimensions
     sdfg.simplify()
@@ -680,13 +801,14 @@ def auto_optimize(
             # node.map.collapse = len(node.map.range)
             pass
 
-    # Set all library nodes to expand to fast library calls
-    set_fast_implementations(sdfg, device, find_fast_library_fn=find_fast_library_fn)
-
-    # NOTE: We need to `infer_types` in case a LibraryNode expands to other LibraryNodes (e.g., np.linalg.solve)
-    infer_types.infer_connector_types(sdfg)
-    infer_types.set_default_schedule_and_storage_types(sdfg, None)
-    sdfg.expand_library_nodes()
+    # Pick each library node's fast implementation, but leave it UNEXPANDED. Expansion is codegen's
+    # job (``generate_code`` expands what is left), and doing it here throws away the one node the
+    # later passes can still reason about -- a Gemm is a Gemm until it becomes three nested maps.
+    # ``infer_types`` still runs, because choosing an implementation can change connector types.
+    if expand:
+        set_fast_implementations(sdfg, device, find_fast_library_fn=find_fast_library_fn)
+        infer_types.infer_connector_types(sdfg)
+        infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
     # TODO(later): Safe vectorization
 
@@ -699,6 +821,11 @@ def auto_optimize(
 
     # Make all independent arrays persistent
     make_transients_persistent(sdfg, device)
+    if device == dtypes.DeviceType.GPU:
+        # auto_optimize's own transformations do not prove top-level WCR writes conflict-free on the GPU: reset them
+        for state in sdfg.states():
+            for edge in state.edges():
+                edge.data.wcr_nonatomic = False
 
     if symbols:
         # Specialize for all known symbols

@@ -1,4 +1,5 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 This sample shows how to extend the frontend and backend of DaCe by adding
 NVIDIA Tensor Core storage type and code generation support.
@@ -23,13 +24,11 @@ from dace.codegen.targets.cpp import cpp_array_expr, cpp_offset_expr
 from dace.codegen.targets.framecode import DaCeCodeGenerator
 from dace.sdfg import nodes
 
+# Frontend imports and helpers
+# Transformations
 # Type hints
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
-
-# Frontend imports and helpers
-# Transformations
-from dace.transformation.interstate import GPUTransformSDFG
 
 ############################################################################
 # Tensor core code generator
@@ -320,7 +319,7 @@ if __name__ == "__main__":
 
     # Transform the code to run on the GPU, while ensuring that the warp map
     # in the example runs within a single thread-block.
-    sdfg.apply_transformations(GPUTransformSDFG, options=dict(sequential_innermaps=False))
+    sdfg.apply_gpu_transformations()
 
     sdfg(A=A, B=B, C=C, N=1024)
 

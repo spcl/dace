@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Global memlet-path utilities shared by the memlet access policy passes: finding leaf memlets, following a leaf
 memlet's path through nested SDFGs (:class:`GlobalPath`), and the loop / lane symbols that enclose it."""
 
@@ -15,6 +16,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import LoopRegion
 from dace.subsets import Range
 from dace.transformation import gpu_helpers
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -111,17 +113,6 @@ def path_root(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> tuple[nodes
 # ---------------------------------------------------------------------------------------------------------------
 # Enclosing loops and scopes
 # ---------------------------------------------------------------------------------------------------------------
-def enclosing_loops(block) -> list[LoopRegion]:
-    """Loop regions strictly enclosing a state or control flow region within its SDFG, innermost first."""
-    result = []
-    region = block.parent_graph
-    while region is not None and not isinstance(region, SDFG):
-        if isinstance(region, LoopRegion):
-            result.append(region)
-        region = region.parent_graph
-    return result
-
-
 def outer_loop_variables(loop: LoopRegion) -> set[str]:
     """Induction variables of the loops enclosing ``loop`` (the variables an inner cursor can be chained on)."""
     return {outer.loop_variable for outer in enclosing_loops(loop) if outer.loop_variable}
@@ -385,7 +376,7 @@ class GlobalPath:
             value = value if isinstance(value, sp.Basic) else symbolic.pystr_to_symbolic(value)
             if isinstance(value, sp.Symbol) and value.name == sym.name and str(key) in inner.symbols:
                 return symbolic.symbol(str(key), inner.symbols[str(key)])
-        dtype = self.levels[level].sdfg.symbols.get(sym.name, getattr(sym, "dtype", symbolic.DEFAULT_SYMBOL_TYPE))
+        dtype = self.levels[level].sdfg.symbols.get(sym.name, symbolic.DEFAULT_SYMBOL_TYPE)
         base = sym.name if sym.name.startswith("__dace_") else f"__dace_ap_{sym.name}"
         name, n = base, 1
         while name in inner.symbols or name in inner.arrays or name in node.symbol_mapping:

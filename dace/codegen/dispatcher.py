@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Contains the DaCe code generator target dispatcher, which is responsible for
 flexible code generation with multiple backends by dispatching certain
@@ -8,7 +9,9 @@ functionality to registered code generators based on user-defined predicates.
 from collections.abc import Callable
 from enum import auto
 
-from dace import attr_enum, config, dtypes, nodes
+from ordered_set import OrderedSet
+
+from dace import attr_enum, config, dtypes, nodes, symbolic
 from dace import data as dt
 from dace.codegen import exceptions as cgx
 from dace.codegen import prettycode, target
@@ -31,6 +34,7 @@ class DefinedType(attr_enum.ExtensibleAttributeEnum):
     Object = auto()  # An object moved by reference
     Stream = auto()  # A stream object moved by reference and accessed via a push/pop API
     StreamArray = auto()  # An array of Streams
+    GPUStream = auto()  # A backend GPU stream handle (e.g., cudaStream_t / hipStream_t)
 
 
 class DefinedMemlets:
@@ -113,6 +117,15 @@ class DefinedMemlets:
 
         self._scopes[0][1][name] = (dtype, ctype)
 
+    def snapshot(self) -> list[tuple[dict, dict]]:
+        """Each scope with a copy of its definitions, for :meth:`restore`."""
+        return [(entry[1], dict(entry[1])) for entry in self._scopes]
+
+    def restore(self, snapshot: list[tuple[dict, dict]]) -> None:
+        """Define again what was removed from each scope since ``snapshot``."""
+        for scope, entries in snapshot:
+            scope.update({name: entry for name, entry in entries.items() if name not in scope})
+
     def remove(self, name: str, ancestor: int = 0, is_global: bool = False) -> None:
         for parent, scope, can_access_parent in reversed(self._scopes):
             last_parent = parent
@@ -172,8 +185,13 @@ class TargetDispatcher:
         from dace.codegen.targets import framecode as fc
 
         self.frame: fc.DaCeCodeGenerator = framecode
-        self._used_targets: set[target.TargetCodeGenerator] = set()
-        self._used_environments = set()
+        # OrderedSet, not set: these hold TargetCodeGenerator instances and environment
+        # classes, neither of which overrides __hash__, so a plain set orders them by id()
+        # -- which ASLR moves every process. framecode iterates used_targets to emit the
+        # header includes, the __dace_init_/__dace_exit_ declarations AND the order the
+        # __dace_init_<target>() calls are made in, so that ordering reaches the output.
+        self._used_targets: set[target.TargetCodeGenerator] = OrderedSet()
+        self._used_environments = OrderedSet()
 
         self.instrumentation: dict[
             dtypes.InstrumentationType | dtypes.DataInstrumentationType, instrumentation.InstrumentationProvider
@@ -474,7 +492,8 @@ class TargetDispatcher:
         state = cfg.state(state_id)
         disp = self.get_node_dispatcher(sdfg, state, node)
         self._used_targets.add(disp)
-        disp.generate_node(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
+        with symbolic.printing_facts(lambda: self.frame._symbol_resolver.facts_at(state, node)):
+            disp.generate_node(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
 
     def get_scope_dispatcher(self, schedule: dtypes.ScheduleType) -> target.TargetCodeGenerator:
         return self._map_dispatchers[schedule]
@@ -495,9 +514,11 @@ class TargetDispatcher:
         entry_node = sub_dfg.source_nodes()[0]
         self.defined_vars.enter_scope(entry_node)
         self._used_targets.add(self._map_dispatchers[map_schedule])
-        self._map_dispatchers[map_schedule].generate_scope(
-            sdfg, cfg, sub_dfg, state_id, function_stream, callsite_stream
-        )
+        state = cfg.state(state_id)
+        with symbolic.printing_facts(lambda: self.frame._symbol_resolver.facts_in_scope(state, entry_node)):
+            self._map_dispatchers[map_schedule].generate_scope(
+                sdfg, cfg, sub_dfg, state_id, function_stream, callsite_stream
+            )
         self.defined_vars.exit_scope(entry_node)
 
     def get_array_dispatcher(self, storage: dtypes.StorageType) -> target.TargetCodeGenerator:

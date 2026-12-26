@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared pieces of the ``FillLibraryNode`` expansions.
 
 Imported by both the node and its expansions, so it must not import either.
@@ -9,7 +10,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 import dace
-from dace.libraries.standard.helper import collapse_shape_and_strides
+from dace import cpf_lowering
+from dace.libraries.standard.helper import collapse_to_elements
+from dace.sdfg.symbol_repo import declare_parent_symbols
 
 if TYPE_CHECKING:
     from dace.libraries.standard.nodes.fill.node import FillLibraryNode
@@ -41,6 +44,38 @@ def byte_pattern(value, dtype: dace.dtypes.typeclass) -> int | None:
     """
     raw = numpy_scalar(value, dtype).tobytes()
     return raw[0] if len(set(raw)) == 1 else None
+
+
+def memset_is_exact(value, dtype: dace.dtypes.typeclass) -> bool:
+    """Whether one ``memset`` over ``count * sizeof(element)`` bytes writes exactly this fill.
+
+    Two conditions, both on the value's OBJECT REPRESENTATION rather than on its type. Every byte
+    of it must be the same byte, because ``memset`` writes one byte over the range: ``0.0`` on an
+    IEEE double is all-zero and qualifies, ``1.0f`` is ``0000803f`` and does not. And that
+    representation must be as wide as the element the byte count is computed from, so a padded
+    aggregate -- whose padding the fill value does not define -- takes the loop instead.
+
+    :param value: The Python constant held by the node.
+    :param dtype: Destination element type.
+    :returns: Whether ``memset`` expresses the fill.
+    """
+    return byte_pattern(value, dtype) is not None and numpy_scalar(value, dtype).nbytes == dtype.bytes
+
+
+def c_literal(value, dtype: dace.dtypes.typeclass) -> str:
+    """Render the fill value as a C literal of ``dtype``.
+
+    Differs from :func:`cpp_literal` only where C++ writes a constructor call: a complex constant,
+    which C builds with CPF's component-wise builder function for its width.
+
+    :param value: The Python constant held by the node.
+    :param dtype: Destination element type.
+    :returns: A C expression of type ``dtype.ctype``.
+    """
+    narrowed = numpy_scalar(value, dtype).item()
+    if isinstance(narrowed, complex):
+        return f"{cpf_lowering.C_COMPLEX_BUILDERS[str(dtype)]}({narrowed.real!r}, {narrowed.imag!r})"
+    return cpp_literal(value, dtype)
 
 
 def cpp_literal(value, dtype: dace.dtypes.typeclass) -> str:
@@ -81,9 +116,10 @@ def make_fill_skeleton(
     :returns: ``(sdfg, state, out_name, out, map_lengths)``.
     """
     out_name, out, out_subset = node.validate(parent_state.sdfg, parent_state)
-    out_shape_collapsed, out_strides_collapsed = collapse_shape_and_strides(out_subset, out.strides)
+    out_shape_collapsed, out_strides_collapsed = collapse_to_elements(out_subset, out.strides)
 
     sdfg = dace.SDFG(f"{node.label}_sdfg")
+    declare_parent_symbols(sdfg, parent_state.sdfg, [out_shape_collapsed, out_strides_collapsed], parent_state, node)
     sdfg.add_array(out_name, out_shape_collapsed, out.dtype, out.storage, strides=out_strides_collapsed)
     sdfg.schedule = dace.dtypes.ScheduleType.Sequential
 

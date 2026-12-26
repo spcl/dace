@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the ``LoopRangeReduction`` pass."""
 
 import ast
@@ -417,11 +418,14 @@ def test_data_dependent_guard_untouched() -> None:
 
 
 def test_itervar_read_after_loop_untouched() -> None:
-    sdfg = _make_sdfg("i >= 3", condition="i < 20")
-    sdfg.add_symbol("i", dace.int64)
+    # Extended binds ``i`` to its loop only (a scope symbol is never an SDFG symbol): the loop's final value is read
+    # after it through a copy its body assigns, as the frontend writes it
+    sdfg = _make_sdfg("i >= 3", condition="i < 20", empty_states=True)
     loop = _loops(sdfg)[0]
+    sdfg.add_symbol("i_last", dace.int64)
+    loop.out_edges(loop.start_block)[0].data.assignments["i_last"] = "i"
     after = sdfg.add_state("after")
-    sdfg.add_edge(loop, after, dace.InterstateEdge(assignments={"last": "i"}))
+    sdfg.add_edge(loop, after, dace.InterstateEdge(assignments={"last": "i_last"}))
     assert _apply(sdfg) is None
     assert len(_conditionals(sdfg)) == 1
 
@@ -864,7 +868,8 @@ def test_map_contradiction_removes_scope() -> None:
             if i > 100:
                 B[i] = A[i] + 1.0
 
-    sdfg = prog.to_sdfg(simplify=True)
+    # Extended's simplification already drops a branch the map range contradicts: keep the guard for the pass
+    sdfg = prog.to_sdfg(simplify=False)
     assert _apply(sdfg) == _ONE_MAP
     assert len(_maps(sdfg)) == 0
     sdfg.validate()

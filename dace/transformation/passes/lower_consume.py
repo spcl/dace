@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lowers consume scopes to maps over processing elements whose bodies loop popping chunks."""
 
 import copy
@@ -37,7 +38,7 @@ def pending_name(consume: nodes.Consume) -> str:
 
 
 @transformation.explicit_cf_compatible
-class LowerConsumeScopes(ppl.Pass):
+class LowerConsumeScopes(ppl.Pass):  # type: ignore[type-var]  # typed for instances, applied to classes
     """Rewrites every consume scope into a map over processing elements (PEs).
 
     ``consume(S, num_pes, condition, chunksize) { body(p, chunk) }`` becomes::
@@ -73,7 +74,7 @@ class LowerConsumeScopes(ppl.Pass):
         )
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return modified & (ppl.Modifies.Scopes | ppl.Modifies.Nodes)
+        return bool(modified & (ppl.Modifies.Scopes | ppl.Modifies.Nodes))
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         lowered = 0
@@ -95,7 +96,7 @@ def _find_consume(sdfg: SDFG) -> tuple[SDFG, SDFGState, nodes.ConsumeEntry] | No
     return None
 
 
-def _subtree_edges(state: SDFGState, edge: MultiConnectorEdge) -> list[MultiConnectorEdge]:
+def _subtree_edges(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> list[MultiConnectorEdge[Memlet]]:
     """The edges of the memlet tree below (and excluding) ``edge``."""
     tree = state.memlet_tree(edge)
     root = next(t for t in tree.traverse_children(include_self=True) if t.edge is edge)
@@ -118,7 +119,7 @@ def _read_chunk_in_nested_sdfg(nsdfg_node: nodes.NestedSDFG, conn: str, chunk_de
     nsdfg.add_datadesc(conn, desc)
 
 
-def _unique_connector_pair(node: nodes.EntryNode, base: str) -> str:
+def _unique_connector_pair(node: nodes.EntryNode | nodes.ExitNode, base: str) -> str:
     name = base
     index = 0
     while f"IN_{name}" in node.in_connectors or f"OUT_{name}" in node.out_connectors:
@@ -158,6 +159,7 @@ def lower_consume(sdfg: SDFG, state: SDFGState, entry: nodes.ConsumeEntry) -> no
     if stream_edge is None:
         raise ValueError(f'Consume "{consume.label}" has no input stream connected to IN_stream')
     exit_node = state.exit_node(entry)
+    assert exit_node is not None
     stream_name = stream_edge.data.data
     stream_desc = sdfg.arrays[stream_name]
     if not isinstance(stream_desc, data.Stream):
@@ -175,6 +177,7 @@ def lower_consume(sdfg: SDFG, state: SDFGState, entry: nodes.ConsumeEntry) -> no
         for out_edge in state.out_edges_by_connector(entry, "OUT_stream")
         for e in state.memlet_tree(out_edge).leaves()
     )
+    chunk_desc: data.Data
     if consume.chunksize == 1 and not nested_reader:
         chunk, chunk_desc = sdfg.add_scalar(
             chunk_name(consume), stream_desc.dtype, transient=True, storage=chunk_storage, find_new_name=True
@@ -216,7 +219,9 @@ def lower_consume(sdfg: SDFG, state: SDFGState, entry: nodes.ConsumeEntry) -> no
         # One PE per thread, like a thread per PE, so every PE polls the queue at once
         pe_map.omp_schedule = dtypes.OMPScheduleType.Static
         pe_map.omp_chunk_size = 1
-        if consume.num_pes.is_Integer:
+        if consume.num_pes == 1:
+            pe_map.schedule = dtypes.ScheduleType.Sequential
+        elif consume.num_pes.is_Integer:
             pe_map.omp_num_threads = int(consume.num_pes)
     map_entry = nodes.MapEntry(pe_map)
     map_exit = nodes.MapExit(pe_map)
@@ -294,7 +299,25 @@ def lower_consume(sdfg: SDFG, state: SDFGState, entry: nodes.ConsumeEntry) -> no
             _connect_condition_input(sdfg, state, map_entry, nsdfg_node, name)
 
     _build_pe_loop(nsdfg, consume, inner_stream, chunk, chunk_desc, block_pes)
+    if not stream_desc.transient:
+        write_stream_through_parents(sdfg, stream_name)
     return map_entry
+
+
+def write_stream_through_parents(sdfg: SDFG, name: str) -> None:
+    """Gives every nested SDFG node enclosing ``sdfg`` an output connector for the stream ``sdfg`` now pops from."""
+    nsdfg_node = sdfg.parent_nsdfg_node
+    if nsdfg_node is None or name in nsdfg_node.out_connectors:
+        return
+    state = sdfg.parent
+    in_edge = next(e for e in state.in_edges(nsdfg_node) if e.dst_conn == name)
+    path = state.memlet_path(in_edge)
+    outer_name = path[0].data.data
+    memlet = Memlet(data=outer_name, subset=copy.deepcopy(path[0].data.subset), dynamic=True)
+    exits = [state.exit_node(e.dst) for e in reversed(path) if isinstance(e.dst, nodes.EntryNode)]
+    nsdfg_node.add_out_connector(name, force=True)
+    state.add_memlet_path(nsdfg_node, *exits, state.add_write(outer_name), src_conn=name, memlet=memlet)
+    write_stream_through_parents(state.sdfg, outer_name)
 
 
 def _connect_condition_input(

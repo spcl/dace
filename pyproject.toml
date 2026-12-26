@@ -1,3 +1,5 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 [build-system]
 requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
@@ -13,11 +15,7 @@ linting = ["pre-commit==4.6.2", "ruff==0.17.3"]
 ml-testing = [
     "coverage",
     "pytest-cov",
-    "scipy",
-    "absl-py",
-    "opt_einsum",
     "pymlir",
-    "click",
     "ipykernel",
     "nbconvert",
     "pytest-timeout",
@@ -26,32 +24,36 @@ ml-testing = [
     "efficientnet_pytorch",
 ]
 testing = [
+    "click",  # samples/optimization/matmul.py, run by the General Tests samples step
     "coverage",
     "pytest>=8.0",
     "pytest-cov>=4.0",
     "pytest-timeout>=2.0",
     "pytest-xdist>=3.0",
-    "scipy",
-    "absl-py",
-    "opt-einsum>=3.0",
     "pymlir",
     "ipykernel",
     "nbformat",
     "nbconvert",
+    # Fortran-input SDFGs for tests/corpus (cloudsc, qe, velocity); its Fortran sources come from DACE_FORTRAN_ROOT.
+    "dace-fortran>=2.0.0a8",
+    # Plotting the corpus perf results; analysis only, never imported by dace itself.
+    "matplotlib",
 ]
 
 [project]
-name = "dace"
+name = "dace-extended"
 dynamic = ["version"]
 description = "Data-Centric Parallel Programming Framework"
 readme = "README.md"
-requires-python = ">=3.10, <3.15"
-license = {text = "BSD-3-Clause"}
+requires-python = ">=3.12, <3.15"
+# DaCe itself is BSD-3-Clause (LICENSE); the extended branch adds files under GPL-3.0-or-later (LICENSE.GPL-3.0)
+license = {text = "GPL-3.0-or-later AND BSD-3-Clause"}
 authors = [
     {name = "SPCL @ ETH Zurich", email = "talbn@inf.ethz.ch"},
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
     "License :: OSI Approved :: BSD License",
     "Operating System :: OS Independent",
 ]
@@ -68,10 +70,21 @@ dependencies = [
     "typing-extensions",
     "ml_dtypes",
     "ordered-set>=4.0.0",
-    "scikit-build",
+    # Contraction paths of einsums with three or more operands (dace/frontend/common/einsum.py).
+    "opt-einsum>=3.0",
+    # Curve fits of dace.sdfg.performance_evaluation.operational_intensity.
+    "scipy",
+    # SMT-backed dependence oracle. Not optional: LoopToMap and the canonicalize
+    # parallelization band query it, so an install without it silently refuses
+    # loops the shipped analysis can otherwise prove parallel.
+    "z3-solver",
+    # Exact-integer polyhedral engine. Not optional for the same reason: WavefrontSkew is a silent
+    # no-op without it, so a wavefront nest (polybench nussinov, seidel_2d, the fdtd family) keeps
+    # its sequential loops and the canonical form an install produces depends on which extras were
+    # picked. Whether a scope is parallel is not allowed to be an install-time accident.
+    "islpy",
     "cmake",
     "ninja",
-    "click>=8.0",
 ]
 
 [project.optional-dependencies]
@@ -81,6 +94,16 @@ gpu = ["cupy-cuda13x", "cutensor-cu13"]
 agent-anthropic = ["anthropic>=1.0", "pydantic>=2"]
 agent-openai = ["openai>=1.66", "pydantic>=2"]
 agent = ["anthropic>=1.0", "openai>=1.66", "pydantic>=2"]
+# Optional imports that dace guards: the sdfv/sdfg-diff HTML viewer, dace.jupyter, the tuners' progress bars,
+# host ISA detection, NVIDIA GPU names (nvidia-smi otherwise), the MLIR target and the TensorFlow frontend.
+viewer = ["jinja2"]
+jupyter = ["ipython"]
+tuning = ["tqdm"]
+cpuinfo = ["py-cpuinfo"]
+nvml = ["nvidia-ml-py"]
+tensorflow = ["tensorflow"]
+# Alloy as the build (config compiler.build_plugin = alloy-speculative or alloy-profile); Alloy depends on a bare dace.
+alloy = ["dace-alloy>=0.2.0 ; python_version >= '3.12'"]
 
 [project.scripts]
 dacelab = "dace.cli.dacelab:main"
@@ -102,6 +125,7 @@ exclude = ["*.tests", "*.tests.*", "tests.*", "tests"]
 [tool.setuptools.package-data]
 dace = [
     "*.yml",
+    "premises/*.lean",
     "codegen/CMakeLists.txt",
     "codegen/tools/*.cpp",
     "codegen/**/*.cmake",
@@ -109,11 +133,12 @@ dace = [
     "external/moodycamel/LICENSE.md",
     "external/cub/cub/**/*",
     "external/cub/LICENSE.TXT",
+    "external/ska_sort/*",
     "runtime/include/**/*",
     "libraries/**/include/**/*",
     "libraries/**/*.cmake",
     "viewer/webclient/dist/*.js",
-    "viewer/webclient/external_libs/**/*",
+    "viewer/webclient/external_lib/**/*",
     "viewer/webclient/*.css",
     "viewer/webclient/*.html",
     "viewer/templates/**/*",

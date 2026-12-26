@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the schedule-tree guard folding and index-set splitting passes."""
 
 from collections.abc import Callable
@@ -51,6 +52,20 @@ def _for_headers(stree: tn.ScheduleTreeRoot, var: str = None) -> list:
         for f in _nodes(stree, tn.ForScope)
         if var is None or f.loop.loop_variable == var
     ]
+
+
+def read_loop_variable_after_loop(stree: tn.ScheduleTreeRoot, var: str) -> None:
+    """Extended's frontend reads a loop variable after its loop through a copy ``<var>_last`` the body assigns (a scope
+    symbol never outlives its scope). Read ``var`` itself instead, as the tree of main's frontend does."""
+    copy = f"{var}_last"
+    removed = [n for n in stree.preorder_traversal() if isinstance(n, tn.AssignNode) and n.name == copy]
+    assert removed, f"the frontend no longer copies {var} into {copy}"
+    for node in removed:
+        node.parent.children.remove(node)
+    for node in stree.preorder_traversal():
+        if isinstance(node, tn.TaskletNode) and copy in node.node.code.as_string:
+            node.node.code = dace.properties.CodeBlock(node.node.code.as_string.replace(copy, var))
+    tn.validate_children_and_parents_align(stree, root=True)
 
 
 def _fold(stree: tn.ScheduleTreeRoot) -> int:
@@ -153,7 +168,8 @@ def test_fold_nested_condition_narrows_range() -> None:
                 if i < 5:
                     B[i] = A[i] + 1.0
 
-    stree = _tree(prog.to_sdfg())
+    # Extended's simplification already folds ``i < 5`` under ``i < 3``: keep the nested guard for the pass
+    stree = _tree(prog.to_sdfg(simplify=False))
     assert _fold(stree) == 1
     assert _conditions(stree) == ["(i < 3)"]
 
@@ -364,6 +380,7 @@ def test_split_not_applied_when_loop_variable_read_after() -> None:
         out[0] = i
 
     stree = _tree(prog.to_sdfg())
+    read_loop_variable_after_loop(stree, "i")
     assert _split(stree) == 0
 
 

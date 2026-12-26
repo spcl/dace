@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """HIP as a dialect of the CUDA libraries.
 
 The GPU library expansions are written against the CUDA libraries, which their HIP counterparts mirror name for name,
@@ -9,7 +10,9 @@ import ctypes.util
 import functools
 import os
 import pathlib
+import re
 import shutil
+import subprocess
 
 from dace import nodes
 from dace.transformation.transformation import ExpandTransformation
@@ -37,6 +40,15 @@ BLAS = {
     **RUNTIME,
 }
 
+#: cuSOLVER to hipSOLVER. cuSOLVER takes cuBLAS's fill-mode and operation enums, hipSOLVER its own.
+SOLVER = {
+    "cusolverDn": "hipsolverDn",
+    "CUSOLVER_": "HIPSOLVER_",
+    "CUBLAS_": "HIPSOLVER_",
+    **RUNTIME,
+}
+
+
 #: cuFFT to hipFFT: a prefix swap, except the inverse direction.
 FFT = {
     "CUFFT_INVERSE": "HIPFFT_BACKWARD",
@@ -44,6 +56,10 @@ FFT = {
     "CUFFT_": "HIPFFT_",
     "cuFFT": "hipFFT",
 }
+
+
+#: The GPU BLAS each GPU solver implementation pairs with, for the transposes around a solver call.
+GPU_SOLVER_BLAS = {"cuSolverDn": "cuBLAS", "hipSolverDn": "hipBLAS"}
 
 
 def rocm_roots() -> list[pathlib.Path]:
@@ -56,6 +72,42 @@ def rocm_roots() -> list[pathlib.Path]:
     if hipcc is not None:
         roots.append(pathlib.Path(hipcc).resolve().parent.parent)
     return roots
+
+
+#: The oldest ROCm whose BLAS the HIP expansions link: hipBLAS 3 on rocBLAS 5, the API of ROCm 7.
+MIN_ROCM = (7, 0)
+
+
+@functools.lru_cache(maxsize=None, typed=True)
+def rocm_version() -> tuple[int, ...] | None:
+    """The ROCm version: the first root's ``.info/version`` (``7.2.4``), else ``hipconfig --version`` (a distribution's
+    ROCm has no ``.info``), or None without ROCm."""
+    for root in rocm_roots():
+        info = root / ".info" / "version"
+        if info.is_file():
+            return parsed_version(info.read_text())
+    hipconfig = shutil.which("hipconfig")
+    if hipconfig is None:
+        return None
+    try:
+        done = subprocess.run([hipconfig, "--version"], capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parsed_version(done.stdout) if done.returncode == 0 else None
+
+
+def parsed_version(text: str) -> tuple[int, ...] | None:
+    """``(major, minor)`` of a version string such as ``7.2.4-43`` or ``7.1.52801-9999``."""
+    found = re.match(r"\s*(\d+)\.(\d+)", text)
+    return (int(found[1]), int(found[2])) if found else None
+
+
+def require_rocm(library: str) -> None:
+    """Refuse ``library`` on a ROCm older than :data:`MIN_ROCM`, naming the version found."""
+    version = rocm_version()
+    if version is not None and version < MIN_ROCM:
+        want, have = ".".join(map(str, MIN_ROCM)), ".".join(map(str, version))
+        raise RuntimeError(f"{library} needs ROCm {want} or newer; this ROCm is {have}")
 
 
 def find_rocm_library(name: str) -> str | None:
@@ -85,20 +137,22 @@ def to_hip(code: str, names: dict[str, str]) -> str:
     return code
 
 
-def rename_code(result, names: dict[str, str]) -> None:
+def rename_code(result, names: dict[str, str], environments: dict[str, str] | None = None) -> None:
     """Renames the C++ code of a tasklet or, recursively, an SDFG to HIP.
 
     :param result: The tasklet or SDFG.
     :param names: CUDA name to HIP name.
+    :param environments: CUDA to HIP environment class paths, to retarget the environments the tasklets name.
     """
-    if isinstance(result, nodes.Tasklet):
-        result.code.as_string = to_hip(result.code.as_string, names)
-        return
     if isinstance(result, nodes.NestedSDFG):
         result = result.sdfg
-    for node, _ in result.all_nodes_recursive():
-        if isinstance(node, nodes.Tasklet):
-            node.code.as_string = to_hip(node.code.as_string, names)
+    found = [result] if isinstance(result, nodes.Tasklet) else [node for node, _ in result.all_nodes_recursive()]
+    for node in found:
+        if not isinstance(node, nodes.Tasklet):
+            continue
+        node.code.as_string = to_hip(node.code.as_string, names)
+        if environments and node.environments:
+            node.environments = {environments.get(env, env) for env in node.environments}
 
 
 def hip_expansion(
@@ -113,15 +167,19 @@ def hip_expansion(
     :return: The HIP expansion.
     """
 
+    # The CUDA expansion tags the tasklets it builds with its own environments, which link the CUDA library
+    retarget = {env.full_class_path(): environment.full_class_path() for env in cuda_expansion.environments}
+
     @functools.wraps(cuda_expansion.expansion)
     def expansion(*args, **kwargs):
         result = cuda_expansion.expansion(*args, **kwargs)
-        rename_code(result, names)
+        rename_code(result, names, retarget)
         return result
 
     attributes = {
         "environments": [environment],
         "expansion": staticmethod(expansion),
+        "unsupported": staticmethod(cuda_expansion.unsupported),
         "__module__": cuda_expansion.__module__,
     }
     from dace import library  # Avoid import loop

@@ -1,13 +1,14 @@
 // Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include <dace/intset.h>
 #include <omp.h>
+
 #include <array>
 #include <cassert>
 #include <iostream>
 #include <thread>
 #include <tuple>
 #include <vector>
-
-#include <dace/intset.h>
 
 using dace::const_int_range;
 using dace::make_range;

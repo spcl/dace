@@ -1,10 +1,15 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+import warnings
+
 import numpy as np
 import pytest
 
 import dace
 from dace.libraries import blas
+from dace.libraries.blas.nodes.dot import Dot, ExpandDotPure
 from dace.memlet import Memlet
+from dace.transformation.auto.auto_optimize import set_fast_implementations
 
 ###############################################################################
 
@@ -73,10 +78,12 @@ def make_sdfg(implementation, dtype, storage=dace.StorageType.Default):
         pytest.param("MKL", dace.float64, marks=pytest.mark.mkl),
         pytest.param("cuBLAS", dace.float32, marks=pytest.mark.gpu),
         pytest.param("cuBLAS", dace.float64, marks=pytest.mark.gpu),
+        pytest.param("hipBLAS", dace.float32, marks=[pytest.mark.gpu, pytest.mark.hip]),
+        pytest.param("hipBLAS", dace.float64, marks=[pytest.mark.gpu, pytest.mark.hip]),
     ],
 )
 def test_dot(implementation, dtype):
-    storage = dace.StorageType.GPU_Global if implementation == "cuBLAS" else dace.StorageType.Default
+    storage = dace.StorageType.GPU_Global if implementation in ("cuBLAS", "hipBLAS") else dace.StorageType.Default
     sdfg = make_sdfg(implementation, dtype, storage=storage)
     np_dtype = getattr(np, dtype.to_string())
 
@@ -124,6 +131,101 @@ def test_dot_into_one_element_of_an_array():
 
 ###############################################################################
 
+
+def test_openblas_dot_with_a_wider_accumulator_raises():
+    """``cblas_?dot`` accumulates in the operand type, so a wider accumulator is refused rather than expanded pure."""
+    sdfg = make_sdfg("OpenBLAS", dace.float32)
+    dot_node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, blas.nodes.dot.Dot))
+    dot_node.accumulator_type = dace.float64
+    with pytest.raises(NotImplementedError, match="no mixed-precision dot"):
+        sdfg.expand_library_nodes()
+
+
+def test_pure_dot_with_a_wider_accumulator_computes_its_value():
+    sdfg = make_sdfg("pure", dace.float32)
+    dot_node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, blas.nodes.dot.Dot))
+    dot_node.accumulator_type = dace.float64
+    sdfg.expand_library_nodes()
+    code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
+    assert "cblas_sdot" not in code
+    x = np.arange(8, dtype=np.float32)
+    y = np.ones(8, dtype=np.float32)
+    result = np.zeros(1, dtype=np.float32)
+    sdfg(x=x, y=y, result=result, n=8)
+    assert result[0] == 28
+
+
+def test_the_chooser_skips_openblas_dot_for_a_wider_accumulator():
+    sdfg = make_sdfg(None, dace.float32)
+    dot_node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, blas.nodes.dot.Dot))
+    dot_node.accumulator_type = dace.float64
+    set_fast_implementations(sdfg, dace.DeviceType.CPU, find_fast_library_fn=lambda device: ["OpenBLAS"])
+    assert dot_node.implementation == "pure"
+
+
+@pytest.mark.parametrize("implementation", ["OpenBLAS", "pure"])
+def test_a_length_one_dot_computes_its_value(implementation):
+    """A one-element operand is a scalar to the codegen but a buffer to ``cblas_?dot``."""
+    sdfg = make_sdfg(implementation, dace.float64)
+    x = np.array([3.0])
+    y = np.array([4.0])
+    result = np.zeros(1)
+    sdfg(x=x, y=y, result=result, n=1)
+    assert result[0] == 12.0
+
+
+def _provenance_dot_sdfg():
+    M = dace.symbol("M", dace.int64)
+    sdfg = dace.SDFG("dot_symbol_provenance_parent")
+    sdfg.add_symbol("M", dace.int64, predicates=frozenset({dace.symbolic.Predicate.NONNEGATIVE}))
+    sdfg.add_array("x", ["M"], dace.float64)
+    sdfg.add_array("y", ["M"], dace.float64)
+    sdfg.add_array("result", [1], dace.float64)
+    state = sdfg.add_state("s", is_start_block=True)
+    node = Dot("dot")
+    node.implementation = "pure"
+    state.add_node(node)
+    state.add_edge(state.add_read("x"), None, node, "_x", Memlet("x[0:M]"))
+    state.add_edge(state.add_read("y"), None, node, "_y", Memlet("y[0:M]"))
+    state.add_edge(node, "_result", state.add_write("result"), None, Memlet("result[0]"))
+    return sdfg, state, node
+
+
+def test_dot_pure_keeps_symbol_provenance():
+    sdfg, state, node = _provenance_dot_sdfg()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        nested = ExpandDotPure.expansion(node, state, sdfg)
+    assert nested.symbols["M"] == dace.int64
+    assert dace.symbolic.Predicate.NONNEGATIVE in nested.symbol_repo.params.predicates.get("M", frozenset())
+    assert tuple(nested.arrays["_x"].shape) == (dace.symbol("M", dace.int64),)
+    assert "M" in sdfg.symbols and sdfg.symbols["M"] == dace.int64
+    nested.validate()
+
+
+def test_dot_pure_scoped_length_uses_scope_dtype():
+    sdfg = dace.SDFG("dot_scope_provenance_parent")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("x", ["N"], dace.float64)
+    sdfg.add_array("y", ["N"], dace.float64)
+    sdfg.add_array("r", ["N"], dace.float64)
+    state = sdfg.add_state("s", is_start_block=True)
+    me, mx = state.add_map("m", {"i": "0:N"})
+    node = Dot("dot")
+    node.implementation = "pure"
+    state.add_node(node)
+    state.add_memlet_path(state.add_read("x"), me, node, dst_conn="_x", memlet=Memlet("x[0:i]"))
+    state.add_memlet_path(state.add_read("y"), me, node, dst_conn="_y", memlet=Memlet("y[0:i]"))
+    state.add_memlet_path(node, mx, state.add_write("r"), src_conn="_result", memlet=Memlet("r[i]"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        nested = ExpandDotPure.expansion(node, state, sdfg)
+    assert nested.symbols["i"] == dace.int64
+    assert not nested.symbol_repo.params.predicates.get("i", frozenset())
+    assert "i" not in sdfg.symbols
+    nested.validate()
+
+
 if __name__ == "__main__":
     test_dot("pure", dace.float32)
     test_dot("pure", dace.float64)
@@ -132,3 +234,10 @@ if __name__ == "__main__":
     test_dot("cuBLAS", dace.float32)
     test_dot("cuBLAS", dace.float64)
     test_dot_into_one_element_of_an_array()
+    test_openblas_dot_with_a_wider_accumulator_raises()
+    test_pure_dot_with_a_wider_accumulator_computes_its_value()
+    test_the_chooser_skips_openblas_dot_for_a_wider_accumulator()
+    test_a_length_one_dot_computes_its_value("OpenBLAS")
+    test_a_length_one_dot_computes_its_value("pure")
+    test_dot_pure_keeps_symbol_provenance()
+    test_dot_pure_scoped_length_uses_scope_dtype()

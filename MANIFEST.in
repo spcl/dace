@@ -1,8 +1,12 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 global-include LICENSE LICENSE.*
 include dace/*.yml dace/codegen/CMakeLists.txt dace/codegen/tools/*.cpp dace/external/moodycamel/*.h dace/viewer/webclient/*.css dace/viewer/webclient/*.html dace/viewer/webclient/dist/*.js
 recursive-include dace/codegen *.cmake
+include dace/premises/*.lean
 graft dace/runtime/include
 graft dace/libraries
 graft dace/viewer/webclient/external_lib
 graft dace/viewer/templates
 graft dace/external/cub/cub
+graft dace/external/ska_sort

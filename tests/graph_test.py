@@ -1,4 +1,5 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import unittest
 
 import dace
@@ -47,6 +48,28 @@ class TestOrderedGraphs(unittest.TestCase):
         self.assertEqual(g.number_of_nodes(), 4)
         self.assertEqual(g.number_of_edges(), 1)
         self.assertEqual(len(edges[0]), 3)
+
+    def test_reorder_nodes(self):
+        """A permutation must move the node list AND the backing networkx node order together --
+        the two disagreeing is how a traversal tie-break stops matching ``nodes()`` -- while
+        leaving edges, adjacency and degrees alone."""
+        g = OrderedDiGraph()
+        g.add_edge(0, 1, "a")
+        g.add_edge(1, 2, "b")
+        g.add_edge(0, 2, "c")
+        g.reorder_nodes([2, 0, 1])
+        self.assertEqual(list(g.nodes()), [2, 0, 1])
+        self.assertEqual(list(g.nx.nodes()), [2, 0, 1])
+        self.assertEqual(g.node_id(2), 0)
+        self.assertEqual([e.data for e in g.edges()], ["a", "b", "c"])
+        self.assertEqual([e.data for e in g.out_edges(0)], ["a", "c"])
+        self.assertEqual(g.in_degree(2), 2)
+        self.assertEqual(g.out_degree(0), 2)
+        # Not a permutation: refuse rather than drop or duplicate a node.
+        self.assertRaises(ValueError, g.reorder_nodes, [2, 0])
+        self.assertRaises(ValueError, g.reorder_nodes, [2, 2, 0])
+        self.assertRaises(KeyError, g.reorder_nodes, [2, 0, 9])
+        self.assertEqual(list(g.nodes()), [2, 0, 1])
 
     def test_ordered_multidigraph(self):
 
@@ -118,6 +141,20 @@ class TestOrderedGraphs(unittest.TestCase):
         visited_edges = list(sdfg.dfs_edges(before))
         assert len(visited_edges) == len(set(visited_edges))
         assert all(e in visited_edges for e in sdfg.edges())
+
+    def test_contains_edge_matches_the_edge_object(self):
+        g = OrderedDiGraph()
+        edge = g.add_edge(0, 1, "a")
+        assert g.contains_edge(edge)
+        assert not g.contains_edge(Edge(0, 1, "a"))
+        g.remove_edge(edge)
+        assert not g.contains_edge(edge)
+
+        m = OrderedMultiDiGraph()
+        first, second = m.add_edge(0, 1, "a"), m.add_edge(0, 1, "a")
+        m.remove_edge(first)
+        assert not m.contains_edge(first)
+        assert m.contains_edge(second)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression guards on simplifying the CloudSC corpus kernel: what it costs, and what it answers.
 
 CloudSC is the scaling case: thousands of blocks nested many levels deep, where a pass whose cost
@@ -100,7 +101,7 @@ def test_simplify_preserves_cloudsc_numerics_in_parallel():
     ref_run, cand_run = copy.deepcopy(inputs), copy.deepcopy(inputs)
     saved_args = dace.Config.get("compiler", "cpu", "args")
     try:
-        # -O0, no fast-math, no FP contraction: the compiler may not reassociate, so whatever
+        # No fast-math, no FP contraction: the compiler may not reassociate, so whatever
         # difference remains comes from simplify or from the thread schedule, not from -O3.
         dace.Config.set("compiler", "cpu", "args", value=IEEE_CPU_ARGS)
         reference(**ref_run)

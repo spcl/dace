@@ -1,14 +1,33 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``Norm2``: Fortran ``NORM2(X [, DIM])``, ``sqrt(sum(X**2))`` over the whole array or along ``DIM``."""
 
 import dace
-from dace import SDFG, SDFGState, library, properties
+from dace import SDFG, SDFGState, data, dtypes, library, properties
 from dace import memlet as mm
+from dace.codegen.common import global_code_id, sym2cpp
 from dace.frontend.common import op_repository as oprepo
-from dace.libraries.standard.helper import connector_array, fortran_axis, map_ranges, reduced_coordinates
+from dace.libraries.standard import block_reduce
+from dace.libraries.standard.block_reduce import (
+    BLOCK_COLLECTIVE_THREADS,
+    block_redop,
+    block_reduce_code,
+    block_tasklet_sdfg,
+    in_kernel_block_or,
+    linear_element,
+)
+from dace.libraries.standard.environments.cub import BlockCollectives
+from dace.libraries.standard.helper import (
+    connector_array,
+    element_parameters,
+    fortran_axis,
+    map_ranges,
+    reduced_coordinates,
+)
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation.transformation import ExpandTransformation
+from dace.utils import prod
 
 
 @library.expansion
@@ -23,7 +42,8 @@ class ExpandNorm2Pure(ExpandTransformation):
         shape = connector_array(sdfg, "_x", sdutil.in_edge_with_name(node, parent_state, "_x").data, parent_sdfg)
         connector_array(sdfg, "_out", sdutil.out_edge_with_name(node, parent_state, "_out").data, parent_sdfg)
         axis = fortran_axis(node, node.dim, len(shape))
-        out_ranges, out = reduced_coordinates(shape, axis)
+        params = element_parameters(sdfg, shape)
+        out_ranges, out = reduced_coordinates(shape, axis, params)
         sdfg.add_transient("_sumsq", sdfg.arrays["_out"].shape, sdfg.arrays["_x"].dtype)
 
         init = sdfg.add_state(f"{node.label}_init")
@@ -31,10 +51,10 @@ class ExpandNorm2Pure(ExpandTransformation):
             "init", out_ranges, {}, "__out = 0", {"__out": dace.Memlet(f"_sumsq[{out}]")}, external_edges=True
         )
         squares = sdfg.add_state_after(init, f"{node.label}_squares")
-        element = ", ".join(f"__i{d}" for d in range(len(shape)))
+        element = ", ".join(params)
         squares.add_mapped_tasklet(
             "squares",
-            map_ranges(shape),
+            map_ranges(shape, params),
             {"__in": dace.Memlet(f"_x[{element}]")},
             "__out = __in * __in",
             {"__out": dace.Memlet(f"_sumsq[{out}]", wcr="lambda a, b: a + b")},
@@ -52,12 +72,50 @@ class ExpandNorm2Pure(ExpandTransformation):
         return sdfg
 
 
+@library.expansion
+class ExpandNorm2CUDABlock(ExpandTransformation):
+    """In-kernel lowering of a whole-array norm: one thread block folds the squares, every lane takes the root."""
+
+    runs_inside_kernel = True
+    environments: list[type] = []
+
+    @staticmethod
+    def expansion(node, parent_state, parent_sdfg, **kwargs):
+
+        ExpandNorm2CUDABlock.environments = [BlockCollectives]
+        idstr = global_code_id(parent_sdfg, parent_state, node)
+
+        def code(arrays: dict[str, data.Data]) -> str:
+            ctype = arrays["_out"].dtype.ctype
+            element = linear_element("__b_x", arrays["_x"], "__bri")
+            fold = block_reduce_code(
+                idstr=idstr,
+                ctype=ctype,
+                lanes=BLOCK_COLLECTIVE_THREADS,
+                count_expr=sym2cpp(prod(arrays["_x"].shape)),
+                element_expr=f"static_cast<{ctype}>(({element}) * ({element}))",
+                redop=block_redop(dtypes.ReductionType.Sum, ctype),
+                identity=f"static_cast<{ctype}>(0)",
+                out_expr="__n2_sumsq",
+            )
+            return f"{ctype} __n2_sumsq;\n{fold}\n__b_out[0] = sqrt(__n2_sumsq);"
+
+        return block_tasklet_sdfg(node, parent_state, parent_sdfg, code)
+
+
 @library.node
 class Norm2(nodes.LibraryNode):
     """Fortran ``NORM2(X [, DIM])``: the Euclidean norm."""
 
-    implementations = {"pure": ExpandNorm2Pure}
-    default_implementation = "pure"
+    #: Its expansions read every dimension of an operand subset: ``dim`` and the shapes number them
+    operand_subsets = "exact"
+
+    implementations = {
+        "Auto": in_kernel_block_or(ExpandNorm2Pure),
+        "pure": ExpandNorm2Pure,
+        "CUDA (block)": ExpandNorm2CUDABlock,
+    }
+    default_implementation = "Auto"
 
     dim = properties.Property(
         dtype=int, default=None, allow_none=True, desc="Fortran 1-based axis; None reduces the whole array."
@@ -79,3 +137,6 @@ def norm2_libnode(pv, sdfg: SDFG, state: SDFGState, x, out, *, dim=None):
     state.add_edge(state.add_read(x), None, node, "_x", mm.Memlet(x))
     state.add_edge(node, "_out", state.add_write(out), None, mm.Memlet(out))
     return []
+
+
+block_reduce.WHOLE_ARRAY_NODES.append(Norm2)

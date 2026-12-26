@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef __DACE_VECTOR_H
 #define __DACE_VECTOR_H
 
@@ -264,6 +265,54 @@ namespace dace {
         inline T const &operator[](size_t ind) const { return s[ind]; }
         inline T &operator[](size_t ind) { return s[ind]; }
     };
+
+    // Elementwise arithmetic for non-fundamental element types (half, bfloat16, float8) on
+    // targets without a native vector type: the vectorized low-precision kernels need the same
+    // operators their scalar counterparts have.
+    template <typename T, unsigned int N>
+    DACE_HDFI generalvec<T, N> operator+(const generalvec<T, N> &a, const generalvec<T, N> &b) {
+        generalvec<T, N> result;
+        __DACE_UNROLL
+        for (unsigned int i = 0; i < N; ++i)
+            result[i] = a[i] + b[i];
+        return result;
+    }
+    template <typename T, unsigned int N>
+    DACE_HDFI generalvec<T, N> operator-(const generalvec<T, N> &a, const generalvec<T, N> &b) {
+        generalvec<T, N> result;
+        __DACE_UNROLL
+        for (unsigned int i = 0; i < N; ++i)
+            result[i] = a[i] - b[i];
+        return result;
+    }
+    template <typename T, unsigned int N>
+    DACE_HDFI generalvec<T, N> operator*(const generalvec<T, N> &a, const generalvec<T, N> &b) {
+        generalvec<T, N> result;
+        __DACE_UNROLL
+        for (unsigned int i = 0; i < N; ++i)
+            result[i] = a[i] * b[i];
+        return result;
+    }
+    template <typename T, unsigned int N>
+    DACE_HDFI generalvec<T, N> operator/(const generalvec<T, N> &a, const generalvec<T, N> &b) {
+        generalvec<T, N> result;
+        __DACE_UNROLL
+        for (unsigned int i = 0; i < N; ++i)
+            result[i] = a[i] / b[i];
+        return result;
+    }
+    template <typename T, unsigned int N>
+    DACE_HDFI generalvec<T, N> operator*(const generalvec<T, N> &a, const T &b) {
+        generalvec<T, N> result;
+        __DACE_UNROLL
+        for (unsigned int i = 0; i < N; ++i)
+            result[i] = a[i] * b;
+        return result;
+    }
+    template <typename T, unsigned int N>
+    DACE_HDFI generalvec<T, N> operator*(const T &a, const generalvec<T, N> &b) {
+        return b * a;
+    }
 
     namespace detail {
         // If the element type is not fundamental, for example when nesting

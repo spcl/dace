@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Iteration spaces of loops and maps, and the iterates on which conditions on their variables hold."""
 
 import ast
@@ -44,12 +45,16 @@ _CONSTANT_FUNCTIONS = {"int", "float", "bool", "abs", "min", "max"}
 
 
 class Repository(NamedTuple):
-    """Where names resolve: compile-time constants, data containers and the types of symbols. An SDFG has the same
-    attributes and can be used in its place."""
+    """Where names resolve: compile-time constants, data containers, the types of symbols and the facts assumed about
+    them. An SDFG has the same attributes and can be used in its place."""
 
     constants: dict[str, Any]
     arrays: dict[str, data.Data]
     symbols: dict[str, dtypes.typeclass]
+    assumed: symbolic.Facts
+
+    def facts(self) -> symbolic.Facts:
+        return self.assumed
 
 
 class IterationSpace(NamedTuple):
@@ -185,7 +190,7 @@ def _symbolic_bound(node: ast.expr, info: IterationSpace) -> sympy.Expr | None:
     if not symbolic.free_symbols_and_functions(bound) <= set(names):
         return None  # Calls a function that has no symbolic counterpart
     bound = symbolic.replace_symbols(bound, values)
-    return bound if isinstance(bound, sympy.Expr) and bound.is_integer else None
+    return bound if isinstance(bound, sympy.Expr) and symbolic.integer_operand(bound) else None
 
 
 def _symbolic_atom(atom: ast.expr, info: IterationSpace) -> list[Interval] | None:
@@ -411,7 +416,9 @@ def reduced_map_range(map_range: subsets.Range, dim: int, info: IterationSpace, 
     new_ranges = [rng + (tile,) for rng, tile in zip(map_range.ranges, map_range.tile_sizes)]
     begin, end, step, tile = new_ranges[dim]
     declared = symbolic.symlist((begin, end))
+    # The facts carry what the symbols are assumed to be (``size`` positive drops ``Max(0, size - 1)``'s ``0``)
+    facts = info.repository.facts()
     if first is not None:
-        begin = symbolic.replace_symbols(first, declared)
-    new_ranges[dim] = (begin, symbolic.replace_symbols(last, declared), step, tile)
+        begin = symbolic.replace_symbols(symbolic.fold_extrema(first, facts), declared)
+    new_ranges[dim] = (begin, symbolic.replace_symbols(symbolic.fold_extrema(last, facts), declared), step, tile)
     return subsets.Range(new_ranges)

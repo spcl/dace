@@ -1,23 +1,30 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Various utility functions to create, traverse, and modify SDFGs."""
 
 import collections
 import copy
+import functools
+import re
 import time
 import warnings
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
-import networkx as nx
+import numpy
+import sympy
+from ordered_set import OrderedSet
 
 import dace.sdfg.nodes
 from dace import config, dtypes, symbolic
 from dace import data as dt
+from dace import graphlib as nx
 from dace import memlet as mm
 from dace import subsets as sbs
 from dace.cli.progress import optional_progressbar
 from dace.codegen import compiled_sdfg as csdfg
 from dace.codegen import compiler as sdfg_compiler
+from dace.frontend.python import astutils
 from dace.properties import CodeBlock
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes as nd
@@ -34,7 +41,43 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
     StateSubgraphView,
+    SymbolResolver,
+    UnstructuredControlFlow,
+    sdfg_scope_symbols,
 )
+
+
+class UsedNamesAndConnectors:
+    """Membership view over the names ``sdfg`` uses and every code-node connector of its own states: validation
+    rejects a data descriptor, constant or symbol named like a connector. Nested SDFGs have their own namespaces.
+    The connectors are collected when the first name is looked up and must not change after that."""
+
+    def __init__(self, sdfg: SDFG) -> None:
+        self.sdfg = sdfg
+
+    @functools.cached_property
+    def connectors(self) -> set[str]:
+        return {
+            conn
+            for state in self.sdfg.states()
+            for node in state.nodes()
+            if isinstance(node, nd.CodeNode)
+            for conn in (*node.in_connectors, *node.out_connectors)
+        }
+
+    def __contains__(self, name: str) -> bool:
+        return name in self.connectors or self.sdfg.is_name_used(name)
+
+
+def find_new_name_avoiding_connectors(sdfg: SDFG, name: str) -> str:
+    """A fresh name in ``sdfg`` that is no code-node connector either, for minting a generic name (``tmp``) into a
+    graph whose connectors the caller did not choose. Walks every state, so the ordinary minter stays separate.
+
+    :param sdfg: The SDFG to mint the name in.
+    :param name: The preferred name.
+    :returns: ``name`` or ``name`` with a numeric suffix.
+    """
+    return dace.utils.find_new_name(name, UsedNamesAndConnectors(sdfg))
 
 
 def node_path_graph(*args) -> gr.OrderedDiGraph:
@@ -196,7 +239,7 @@ def _find_nodes_impl(
     seen: set[Node] | None,
 ) -> set[Node]:
     to_scan: list[Node] = [node_to_start]
-    scanned_nodes: set[Node] = set() if seen is None else seen
+    scanned_nodes: OrderedSet[Node] = OrderedSet() if seen is None else seen
     if forward:
         get_edges = state.out_edges
         get_node = lambda e: e.dst
@@ -781,7 +824,99 @@ def canonicalize_memlet_trees(
     return total_modified_memlets
 
 
-def consolidate_edges_scope(state: SDFGState, scope_node: nd.EntryNode | nd.ExitNode) -> int:
+def reanchor_stranded_ordering(state: SDFGState, outer: Node, anchor: Node, is_input: bool) -> bool:
+    """Move ``outer``'s ordering edges to ``anchor`` when the fold left ``outer`` unwritten.
+
+    Only for a folded WRITE, and only once ``outer`` has no producer left: then ``anchor`` stands for
+    the write ``outer`` received, so a happens-after on ``outer`` means a happens-after on
+    ``anchor``. Transfers are left alone -- a read of a node nothing writes is a different
+    defect, and silently re-pointing it would hide it.
+
+    :param state: State holding both nodes.
+    :param outer: The stranded outer endpoint of the folded edge.
+    :param anchor: A node that completes with the absorbed write and precedes nothing ordered after
+                   ``outer`` -- the node that delivered the write to ``outer``, or the access node
+                   that absorbed it when no later scope writes that node.
+    :param is_input: Whether the folded edge was an input; nothing is done if so.
+    :returns: ``True`` if the ordering was moved.
+    """
+    if is_input or anchor is outer:
+        return False
+    # Either endpoint can already be gone: the caller removes the folded path first, and a path can
+    # take its own root with it. Nothing to re-anchor then, and querying a removed node raises.
+    nodes = state.nodes()
+    if outer not in nodes or anchor not in nodes:
+        return False
+    if state.in_edges(outer):
+        return False  # still written: its ordering still means what it says
+    ordering = [e for e in state.out_edges(outer) if e.data.is_empty()]
+    if not ordering or len(ordering) != state.out_degree(outer):
+        return False
+    for e in ordering:
+        # A fresh Memlet per edge -- never the object the old edge carried.
+        state.add_nedge(anchor, e.dst, dace.Memlet())
+        state.remove_edge(e)
+    if state.degree(outer) == 0:
+        state.remove_node(outer)
+    return True
+
+
+def ordering_can_move(state: SDFGState, old: Node, first: Node | None, last: Node) -> bool:
+    """Whether :func:`move_ordering` can hand ``old``'s ordering edges to ``first`` and ``last`` without a cycle.
+
+    ``None`` for ``first`` refuses any ordering edge into ``old``.
+    """
+    for e in state.in_edges(old):
+        if e.data.is_empty() and (first is None or nx.has_path(state._nx, first, e.src)):
+            return False
+    return not any(nx.has_path(state._nx, e.dst, last) for e in state.out_edges(old) if e.data.is_empty())
+
+
+def move_ordering(state: SDFGState, old: Node, first: Node | None, last: Node) -> None:
+    """Re-attach the ordering (empty-memlet) edges of ``old``, which is about to go: what ran before ``old`` now runs
+    before ``first``, the earliest node taking its place, and what waited for ``old`` waits for ``last``, the latest.
+
+    An ordering edge is a happens-before; dropping it with ``old`` would let the nodes it held apart run in either
+    order. Check :func:`ordering_can_move` first.
+    """
+    for e in [e for e in state.all_edges(old) if e.data.is_empty()]:
+        src, dst = (last, e.dst) if e.src is old else (e.src, first)
+        state.remove_edge(e)
+        if src is not dst and not state.edges_between(src, dst):
+            state.add_nedge(src, dst, dace.Memlet())
+
+
+def reanchor_stranded_read(state: SDFGState, outer: Node, anchor: Node) -> bool:
+    """Move ``outer``'s ordering edges to ``anchor`` when the fold took ``outer``'s only read.
+
+    ``anchor`` now performs the read ``outer`` did, so a happens-before on ``outer`` is one on
+    ``anchor``. Left in place, ``outer`` is reached by ordering alone and read by nothing: a sink
+    inside the enclosing scope, which every scope walk then trips on.
+
+    :param state: State holding both nodes.
+    :param outer: The read node the fold left without an out-edge.
+    :param anchor: The read node that absorbed the folded read.
+    :returns: ``True`` if the ordering was moved.
+    """
+    nodes = state.nodes()
+    if not isinstance(outer, nd.AccessNode) or anchor is outer or outer not in nodes or anchor not in nodes:
+        return False
+    if state.out_degree(outer):
+        return False
+    ordering = state.in_edges(outer)
+    if not ordering or not all(e.data.is_empty() for e in ordering):
+        return False
+    for e in ordering:
+        if not state.edges_between(e.src, anchor):
+            state.add_nedge(e.src, anchor, dace.Memlet())
+        state.remove_edge(e)
+    state.remove_node(outer)
+    return True
+
+
+def consolidate_edges_scope(
+    state: SDFGState, scope_node: nd.EntryNode | nd.ExitNode, symbols: Optional["SymbolResolver"] = None
+) -> int:
     """
     Union scope-entering memlets relating to the same data node in a scope.
     This effectively reduces the number of connectors and allows more
@@ -790,6 +925,7 @@ def consolidate_edges_scope(state: SDFGState, scope_node: nd.EntryNode | nd.Exit
 
     :param state: The SDFG state in which the scope to consolidate resides.
     :param scope_node: The scope node whose edges will be consolidated.
+    :param symbols: The ``SymbolResolver`` of the ongoing consolidation, one is made if not given.
     :return: Number of edges removed.
     """
     if scope_node is None:
@@ -806,8 +942,13 @@ def consolidate_edges_scope(state: SDFGState, scope_node: nd.EntryNode | nd.Exit
 
         def get_outer_data(e: MultiConnectorEdge[dace.Memlet]):
             mpath = state.memlet_path(e)
-            assert isinstance(mpath[0].src, nd.AccessNode)
-            return mpath[0].src.data
+            src = mpath[0].src
+            assert isinstance(src, nd.AccessNode)
+            # A written access node is its own program point: folding a read taken through it into
+            # a read of the same container taken elsewhere would move it across that write.
+            if any(not ie.data.is_empty() for ie in state.in_edges(src)):
+                return (src.data, src)
+            return (src.data, None)
 
         def get_outer_subset(e: MultiConnectorEdge[dace.Memlet]):
             return e.data.get_src_subset(e, state)
@@ -838,7 +979,9 @@ def consolidate_edges_scope(state: SDFGState, scope_node: nd.EntryNode | nd.Exit
             e.data.dst_subset = new_subset
 
     edges_by_connector = collections.defaultdict(list)
-    connectors_to_remove = set()
+    # Ordered: the disjointness guard below keeps the first write of an overlapping pair and refuses
+    # the rest, so a plain set would let PYTHONHASHSEED decide which one survives.
+    connectors_to_remove = OrderedSet()
     for e in inner_edges(scope_node):
         if e.data.is_empty():
             continue
@@ -850,14 +993,23 @@ def consolidate_edges_scope(state: SDFGState, scope_node: nd.EntryNode | nd.Exit
         elif data_to_conn[odata] != conn:  # Need to consolidate
             connectors_to_remove.add(conn)
 
+    if not connectors_to_remove:
+        return 0
+    # Per retained (write-side) connector, the exact subset of each write folded into it so far; ``sbs.union`` only
+    # computes a bounding box, so candidates are checked against the precise per-write subsets
+    merged_write_subsets: dict[str, list[sbs.Subset]] = collections.defaultdict(list)
+
+    # Facts outside the scope
+    facts = (symbols if symbols is not None else SymbolResolver()).facts_at(
+        state, scope_node if isinstance(scope_node, nd.EntryNode) else state.entry_node(scope_node)
+    )
     for conn in connectors_to_remove:
         e = edges_by_connector[conn][0]
         odata = get_outer_data(e)
         offset = 3 if conn.startswith("IN_") else (4 if conn.startswith("OUT_") else len(oprefix))
-        # Outer side of the scope - remove edge and union subsets
+        # Outer side of the scope - find the edges first, mutate nothing yet
         target_conn = prefix + data_to_conn[odata][offset:]
         conn_to_remove = prefix + conn[offset:]
-        remove_outer_connector(conn_to_remove)
         if isinstance(scope_node, nd.EntryNode):
             out_edges = [ed for ed in outer_edges(scope_node) if ed.dst_conn == target_conn]
             edges_to_remove = [ed for ed in outer_edges(scope_node) if ed.dst_conn == conn_to_remove]
@@ -867,11 +1019,53 @@ def consolidate_edges_scope(state: SDFGState, scope_node: nd.EntryNode | nd.Exit
         assert len(edges_to_remove) == 1 and len(out_edges) == 1
         edge_to_remove = edges_to_remove[0]
         out_edge = out_edges[0]
-        set_outer_subset(out_edge, sbs.union(get_outer_subset(out_edge), get_outer_subset(edge_to_remove)))
+
+        if isinstance(scope_node, nd.ExitNode):
+            # These are two write paths merging into one outer edge. Consolidation drops
+            # one of the writes' individual position in program order, so it is only safe
+            # when the subsets provably cannot overlap: anything but a proven FALSE means "may overlap".
+            incoming = get_outer_subset(edge_to_remove)
+            history = merged_write_subsets[target_conn]
+            if not history:
+                history.append(get_outer_subset(out_edge))
+            if any(sbs.intersects(incoming, prior, facts) is not dace.symbolic.Truth.FALSE for prior in history):
+                continue
+            # The dropped write's node may order a later scope that itself writes the kept node;
+            # moving that ordering onto the kept node would close a cycle, and dropping it would
+            # lose a happens-before. Keep both writes apart instead.
+            if any(
+                nx.has_path(state._nx, oe.dst, out_edge.dst)
+                for oe in state.out_edges(edge_to_remove.dst)
+                if oe.data.is_empty()
+            ):
+                continue
+            history.append(incoming)
+        else:
+            # The folded read's node can also carry ordering edges in. Once the fold takes its only
+            # read, those move to the read that absorbed it (below), unless that read already
+            # precedes one of their sources.
+            read_from, absorbing = edge_to_remove.src, out_edge.src
+            if state.out_degree(read_from) == 1 and any(
+                nx.has_path(state._nx, absorbing, ie.src) for ie in state.in_edges(read_from) if ie.data.is_empty()
+            ):
+                continue
+
+        remove_outer_connector(conn_to_remove)
+        set_outer_subset(out_edge, sbs.union(get_outer_subset(out_edge), get_outer_subset(edge_to_remove), facts))
+
+        # The disjointness test above reasons about DATA. The dropped edge is also a program point:
+        # whatever it wrote to is where some later scope's happens-before may be anchored, and once
+        # nothing writes that node the constraint means nothing. Captured before the removal, since
+        # the removal is what strands it.
+        stranded, absorbed = edge_to_remove.dst, out_edge.dst
 
         # Check if dangling connectors have been created and remove them,
         # as well as their parent edges
         remove_edge_and_dangling_path(state, edge_to_remove)
+        if isinstance(scope_node, nd.ExitNode):
+            reanchor_stranded_ordering(state, stranded, absorbed, False)
+        else:
+            reanchor_stranded_read(state, read_from, absorbing)
 
         consolidated += 1
         # Inner side of the scope - remove and reconnect
@@ -979,6 +1173,12 @@ def consolidate_edges(
     """
     from dace.sdfg.propagation import propagate_memlets_scope
 
+    # What is visible at SDFG scope is fixed for the whole call: consolidation unions edges inside
+    # a scope and propagation rewrites memlet subsets, so neither adds a symbol, a descriptor or an
+    # interstate edge. Rebuilding it per scope walked every descriptor again -- 93% of this
+    # function's time on CloudSC.
+    resolver = SymbolResolver(sdfg, sdfg_scope_symbols(sdfg)) if propagate else SymbolResolver()
+
     total_consolidated = 0
     for state in sdfg.states():
         # Start bottom-up
@@ -989,21 +1189,15 @@ def consolidate_edges(
         next_queue = []
         while len(queue) > 0:
             for scope in queue:
-                propagate_entry, propagate_exit = False, False
-
-                consolidated = consolidate_edges_scope(state, scope.entry)
-                total_consolidated += consolidated
-                if consolidated > 0:
-                    propagate_entry = True
-
-                consolidated = consolidate_edges_scope(state, scope.exit)
-                total_consolidated += consolidated
-                if consolidated > 0:
-                    propagate_exit = True
+                entry_consolidated = consolidate_edges_scope(state, scope.entry, resolver)
+                exit_consolidated = consolidate_edges_scope(state, scope.exit, resolver)
+                total_consolidated += entry_consolidated + exit_consolidated
 
                 # Repropagate memlets
                 if propagate:
-                    propagate_memlets_scope(sdfg, state, scope, propagate_entry, propagate_exit)
+                    propagate_memlets_scope(
+                        sdfg, state, scope, entry_consolidated > 0, exit_consolidated > 0, symbols=resolver
+                    )
 
                 if scope.parent is not None:
                     next_queue.append(scope.parent)
@@ -1067,7 +1261,7 @@ def get_view_node(state: SDFGState, view: nd.AccessNode) -> nd.AccessNode:
     if existent, else None
     """
     view_edge = get_view_edge(state, view)
-    if view_edge is None:
+    if view_edge is None or not names_viewed_data(view_edge):
         return None
 
     # Follow the memlet path
@@ -1085,10 +1279,15 @@ def get_last_view_node(state: SDFGState, view: nd.AccessNode) -> nd.AccessNode:
     sdfg = state.parent
     node = view
     desc = sdfg.arrays[node.data]
+    # A view chain is only a chain if it ends. Two views that answer ``get_view_edge`` with each
+    # other -- which a staged view and its host copy in one state do -- make this walk run forever
+    # instead of failing, so the cycle is treated as the unresolvable chain it is.
+    seen: OrderedSet[int] = OrderedSet([id(node)])
     while isinstance(desc, dt.View):
         node = get_view_node(state, node)
-        if node is None or not isinstance(node, nd.AccessNode):
+        if node is None or not isinstance(node, nd.AccessNode) or id(node) in seen:
             return None
+        seen.add(id(node))
         desc = sdfg.arrays[node.data]
     return node
 
@@ -1102,10 +1301,13 @@ def get_all_view_nodes(state: SDFGState, view: nd.AccessNode) -> list[nd.AccessN
     node = view
     desc = sdfg.arrays[node.data]
     result = [node]
+    # See :func:`get_last_view_node`: a cyclic chain is unresolvable, not infinite.
+    seen: OrderedSet[int] = OrderedSet([id(node)])
     while isinstance(desc, dt.View):
         node = get_view_node(state, node)
-        if node is None or not isinstance(node, nd.AccessNode):
+        if node is None or not isinstance(node, nd.AccessNode) or id(node) in seen:
             return None
+        seen.add(id(node))
         desc = sdfg.arrays[node.data]
         result.append(node)
     return result
@@ -1119,6 +1321,7 @@ def get_all_view_edges(state: SDFGState, view: nd.AccessNode) -> list[gr.MultiCo
     sdfg = state.parent
     previous_node = view
     result = []
+    seen: OrderedSet[int] = OrderedSet([id(previous_node)])
 
     desc = sdfg.arrays[previous_node.data]
     forward = None
@@ -1135,15 +1338,29 @@ def get_all_view_edges(state: SDFGState, view: nd.AccessNode) -> list[gr.MultiCo
         else:
             next_node = edge.src
 
-        if previous_node is next_node:
+        # ``previous_node is next_node`` catches a self-loop; ``seen`` catches the longer cycle a
+        # pair of mutually-viewing nodes makes. See :func:`get_last_view_node`.
+        if previous_node is next_node or id(next_node) in seen:
             break
         if not isinstance(next_node, nd.AccessNode):
             break
+        seen.add(id(next_node))
         desc = sdfg.arrays[next_node.data]
         result.append(edge)
         previous_node = next_node
 
     return result
+
+
+def names_viewed_data(edge: gr.MultiConnectorEdge[mm.Memlet]) -> bool:
+    """Whether ``edge`` can lead to viewed data: a memlet path through a scope boundary needs that
+    boundary to name its pass-through connector, so an edge crossing one with no connector cannot
+    resolve a view (``get_view_edge`` returns None for such edges, per its invalid-view contract)."""
+    if isinstance(edge.src, nd.EntryNode) and edge.src_conn is None:
+        return False
+    if isinstance(edge.dst, nd.ExitNode) and edge.dst_conn is None:
+        return False
+    return True
 
 
 def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdge[mm.Memlet]:
@@ -1158,10 +1375,9 @@ def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdg
     :see: ``dace.data.View``
     """
 
-    in_edges = state.in_edges(view)
-    # We should ignore empty synchronization edges
-    in_edges = [e for e in in_edges if not e.data.is_empty()]
-    out_edges = state.out_edges(view)
+    # Ordering edges carry no binding, on either side
+    in_edges = data_in_edges(state, view)
+    out_edges = data_out_edges(state, view)
 
     # Invalid case: No data to view
     if len(in_edges) == 0 and len(out_edges) == 0:
@@ -1171,6 +1387,8 @@ def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdg
     # node, and the other side (out/in) has a different number of edges.
     if len(in_edges) == 1 and len(out_edges) != 1:
         # If the edge is not leading to an access node, fail
+        if not names_viewed_data(in_edges[0]):
+            return None
         mpath = state.memlet_path(in_edges[0])
         if not isinstance(mpath[0].src, nd.AccessNode):
             return None
@@ -1178,6 +1396,8 @@ def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdg
         return in_edges[0]
     if len(out_edges) == 1 and len(in_edges) != 1:
         # If the edge is not leading to an access node, fail
+        if not names_viewed_data(out_edges[0]):
+            return None
         mpath = state.memlet_path(out_edges[0])
         if not isinstance(mpath[-1].dst, nd.AccessNode):
             return None
@@ -1185,16 +1405,21 @@ def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdg
         return out_edges[0]
     if len(out_edges) == len(in_edges) and len(out_edges) != 1:
         return None
+    # One side empty, the other with several edges: only a ``views`` connector names the viewed data
+    if not in_edges:
+        return next((e for e in out_edges if e.src_conn == "views"), None)
+    if not out_edges:
+        return next((e for e in in_edges if e.dst_conn == "views"), None)
 
     in_edge = in_edges[0]
     out_edge = out_edges[0] if len(out_edges) > 0 else None
 
     # If there is one incoming and one outgoing edge, and one leads to a code
     # node, the one that leads to an access node is the viewed data.
-    inmpath = state.memlet_path(in_edge)
-    outmpath = state.memlet_path(out_edge) if out_edge else None
+    inmpath = state.memlet_path(in_edge) if names_viewed_data(in_edge) else None
+    outmpath = state.memlet_path(out_edge) if out_edge and names_viewed_data(out_edge) else None
     src_is_data, dst_is_data = False, False
-    if isinstance(inmpath[0].src, nd.AccessNode):
+    if inmpath and isinstance(inmpath[0].src, nd.AccessNode):
         src_is_data = True
     if outmpath and isinstance(outmpath[-1].dst, nd.AccessNode):
         dst_is_data = True
@@ -1327,21 +1552,20 @@ def is_parallel(state: SDFGState, node: nd.Node | None = None) -> bool:
     :param node: An optional node in the state to test. If None, only checks
                  state.
     :return: True if the state or node are located within a map scope that
-             is scheduled to run in parallel, False otherwise.
+             is scheduled to run in parallel, False otherwise. Scopes of the SDFGs nesting the state's SDFG count.
     """
-    if node is not None:
-        sdict = state.scope_dict()
-        curnode = node
-        while curnode is not None:
-            curnode = sdict[curnode]
-            if curnode.schedule != dtypes.ScheduleType.Sequential:
-                return True
-    if state.parent.parent is not None:
-        # Find nested SDFG node and continue recursion
-        nsdfg_node = next(n for n in state.parent.parent if isinstance(n, nd.NestedSDFG) and n.sdfg == state.parent)
-        return is_parallel(state.parent.parent, nsdfg_node)
-
-    return False
+    while True:
+        if node is not None:
+            sdict = state.scope_dict()
+            scope = sdict[node]
+            while scope is not None:
+                if scope.schedule != dtypes.ScheduleType.Sequential:
+                    return True
+                scope = sdict[scope]
+        nsdfg_node = state.sdfg.parent_nsdfg_node
+        if nsdfg_node is None:
+            return False
+        state, node = state.sdfg.parent, nsdfg_node
 
 
 def find_input_arraynode(graph, edge):
@@ -1415,7 +1639,7 @@ def concurrent_subgraphs(graph):
         # fuse them
         to_delete = []
         for i, other in enumerate(subgraphs):
-            if len(other & seen) > 0:
+            if not other.isdisjoint(seen):
                 to_delete.append(i)
         if len(to_delete) == 0:
             # If there was no overlap, this is a concurrent subgraph
@@ -1451,7 +1675,8 @@ def separate_maps(state, dfg, schedule):
     from dace.sdfg.scope import StateSubgraphView
 
     sorted_nodes = list(dfs_topological_sort(dfg, dfg.source_nodes()[0]))
-    nodes_to_skip = [dfg.source_nodes()[0], dfg.sink_nodes()[0]]
+    # Membership only, never iterated.
+    nodes_to_skip = {dfg.source_nodes()[0], dfg.sink_nodes()[0]}
     result = []
 
     current = []
@@ -1462,11 +1687,11 @@ def separate_maps(state, dfg, schedule):
             if node.map.schedule == schedule:
                 result.append(StateSubgraphView(state, current))
                 result.append(state.scope_subgraph(node))
-                nodes_to_skip += result[-1].nodes()
+                nodes_to_skip.update(result[-1].nodes())
                 current = []
             else:
                 temp_nodes = state.scope_subgraph(node).nodes()
-                nodes_to_skip += temp_nodes
+                nodes_to_skip.update(temp_nodes)
                 current += temp_nodes
         else:
             current.append(node)
@@ -1711,8 +1936,6 @@ def inline_control_flow_regions(
 
         DeadStateElimination().apply_pass(sdfg, {})
 
-    sdfg.reset_cfg_list()
-
     return count
 
 
@@ -1862,6 +2085,11 @@ def distributed_compile(sdfg: SDFG | None, comm, *, validate: bool = True) -> cs
     return func
 
 
+def is_empty_state(block: ControlFlowBlock) -> bool:
+    """Whether ``block`` is a state without nodes; any other block (a region, a return) is not empty."""
+    return isinstance(block, SDFGState) and block.number_of_nodes() == 0
+
+
 def data_bound_symbols(sdfg: SDFG) -> set[str]:
     """
     Returns the symbols of ``sdfg`` that the enclosing SDFGs bind to data, through the symbol mapping of its nested SDFG
@@ -1902,13 +2130,11 @@ def get_next_nonempty_states(sdfg: SDFG, state: SDFGState) -> set[SDFGState]:
     # Traverse children until states are not empty
     for succ in state.parent_graph.successors(state):
         result |= set(
-            dfs_conditional(
-                state.parent_graph, sources=[succ], condition=lambda parent, _: parent.number_of_nodes() == 0
-            )
+            dfs_conditional(state.parent_graph, sources=[succ], condition=lambda parent, _: is_empty_state(parent))
         )
 
     # Filter out empty states
-    result = {s for s in result if not s.number_of_nodes() == 0}
+    result = {s for s in result if not is_empty_state(s)}
 
     return result
 
@@ -2051,10 +2277,8 @@ def traverse_sdfg_with_defined_symbols(
     :return: A generator that yields tuples of (state, node in state, currently-defined symbols)
     """
     # Start with global symbols and scalar constants
-    symbols = copy.copy(sdfg.symbols)
+    symbols = dict(sdfg.symbols)
     symbols.update({k: desc.dtype for k, (desc, _) in sdfg.constants_prop.items() if isinstance(desc, dt.Scalar)})
-    for desc in sdfg.arrays.values():
-        symbols.update({str(s): s.dtype for s in desc.free_symbols})
 
     yield from _tswds_cf_region(sdfg, sdfg, symbols, recursive)
 
@@ -2307,9 +2531,44 @@ def prune_symbols(sdfg: SDFG):
                 free_symbols = node.sdfg.free_symbols
                 defined_symbols = declared_symbols - free_symbols
                 for s in defined_symbols:
-                    del node.sdfg.symbols[s]
-                    if s in node.symbol_mapping:
-                        del node.symbol_mapping[s]
+                    node.sdfg.remove_symbol(s)
+
+
+def prune_stale_symbol_mappings(sdfg: SDFG) -> int:
+    """Drop nested-SDFG ``symbol_mapping`` entries the callee no longer needs.
+
+    A lift moves the loop's interstate assignments INTO the new body, so a symbol the enclosing
+    SDFG used to receive from outside can end up produced inside it and stop being free there. The
+    node wrapping that SDFG still maps it -- and a mapping's VALUE is what keeps a name alive in the
+    CALLER -- so the entry holds a symbol one level up that nothing defines any more. It sits
+    harmless until that scope is itself nested, which then has no value to pass for it: azimint_naive
+    fails validation with ``Missing symbols on nested SDFG: ['__map_fusion___tmp0', ...]``, one lift
+    making the entry stale and a later one tripping over it.
+
+    A symbol the callee only declares, or assigns before use, needs no value: the test is the one validation warns by
+    (:meth:`~dace.sdfg.nodes.NestedSDFG.symbols_to_map`).
+    A dropped symbol loses its declaration in the callee too, which would otherwise count as a free symbol there.
+    Bottom-up, because pruning a node's mapping can retire its parent's entry too.
+
+    :param sdfg: the SDFG to clean, recursively.
+    :returns: how many entries were dropped.
+    """
+    removed = 0
+    for block in sdfg.all_control_flow_blocks():
+        if not isinstance(block, SDFGState):
+            continue
+        for node in block.nodes():
+            if not isinstance(node, nd.NestedSDFG):
+                continue
+            removed += prune_stale_symbol_mappings(node.sdfg)
+            keep = node.symbols_to_map() | node.sdfg.arrays.keys()
+            assigned = {name for edge in node.sdfg.all_interstate_edges() for name in edge.data.assignments}
+            for key in [k for k in node.symbol_mapping if k not in keep]:
+                del node.symbol_mapping[key]
+                if key in node.sdfg.symbols and key not in assigned:
+                    node.sdfg.remove_symbol(key)
+                removed += 1
+    return removed
 
 
 def make_dynamic_map_inputs_unique(sdfg: SDFG):
@@ -2466,11 +2725,19 @@ def get_control_flow_block_dominators(
         #   dominator of that loop or conditional.
         # - If the immediate dominator is any other control flow region, change the immediate dominator to be the
         #   immediate dominator of that region's end / exit - or a virtual one if no single one exists.
-        for k in idom.keys():
+        roots: set[ControlFlowBlock] = set()
+        for k in idom:
             if k.parent_graph is not sdfg and k is k.parent_graph.start_block:
-                next_dom = idom[k.parent_graph]
-                while next_dom.parent_graph is not sdfg and next_dom is next_dom.parent_graph.start_block:
-                    next_dom = idom[next_dom.parent_graph]
+                region = k.parent_graph
+                next_dom = idom[region]
+                # Only a region that opens its parent is its own dominator there; climb past it, never past a block.
+                while next_dom is region and region.parent_graph is not sdfg and region not in roots:
+                    region = region.parent_graph
+                    next_dom = idom[region]
+                # A plain region that starts the SDFG is the root: its first block becomes the root instead
+                if next_dom is region and not isinstance(region, (LoopRegion, ConditionalBlock)):
+                    roots.add(k)
+                    next_dom = k
                 idom[k] = next_dom
         changed = True
         while changed:
@@ -2521,16 +2788,21 @@ def get_control_flow_block_dominators(
 
         # Compute the transitive relationship of immediate postdominators, similar to how it works for immediate
         # dominators, but inverse.
-        for k in ipostdom.keys():
+        roots: set[ControlFlowBlock] = set()
+        for k in ipostdom:
             if k.parent_graph is not sdfg and (
                 k is sinks_per_cfg[k.parent_graph] or isinstance(k.parent_graph, ConditionalBlock)
             ):
-                next_pdom = ipostdom[k.parent_graph]
-                while next_pdom.parent_graph is not sdfg and (
-                    next_pdom is sinks_per_cfg[next_pdom.parent_graph]
-                    or isinstance(next_pdom.parent_graph, ConditionalBlock)
-                ):
-                    next_pdom = ipostdom[next_pdom.parent_graph]
+                region = k.parent_graph
+                next_pdom = ipostdom[region]
+                # Only a region that closes its parent is its own post-dominator there; climb past it, never past a block.
+                while next_pdom is region and region.parent_graph is not sdfg and region not in roots:
+                    region = region.parent_graph
+                    next_pdom = ipostdom[region]
+                # A plain region that ends the SDFG is the root: its last block becomes the root instead
+                if next_pdom is region and not isinstance(region, (LoopRegion, ConditionalBlock)):
+                    roots.add(k)
+                    next_pdom = k
                 ipostdom[k] = next_pdom
         changed = True
         while changed:
@@ -2736,7 +3008,7 @@ def _get_used_symbols_impl(
         written_symbols = set()
         for edge in cfg.all_interstate_edges():
             if edge.data is not None:
-                written_symbols = written_symbols.union(edge.data.assignments.keys())
+                written_symbols.update(edge.data.assignments.keys())
         return written_symbols
 
     offset_symbols = set()
@@ -2776,8 +3048,8 @@ def _get_used_symbols_impl(
         raise Exception(f"Unsupported scope type for get_constant_data: {type(scope)}")
 
 
-def _specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalar_name: str, scalar_val: float | int | str):
-    # This function replaces a scalar with the name <scalar_name> with a constant
+def _specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalars: dict[str, float | int | str]):
+    # This function replaces the scalars named by <scalars> with their constant values
     # A scalar can appear on:
     # 1. Interstate Edge
     # -> For 1: Replace occurence on the interstate edge with scalar_name
@@ -2785,117 +3057,322 @@ def _specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalar_name: s
     # -> For 2: Rm. dynamic in connector, remove the edge and the node if the degree is None
     # 3. Access Node
     # -> If access node is used then e.g. [scalar] -> [tasklet]
-    # -> then [tasklet(assign const value)] -> [access node] -> [tasklet]
+    # -> then create a [tasklet] that uses the scalar_val as a constant value inside
+    import ast
+    import re
 
-    def repl_code_block_or_str(input: CodeBlock | str, src: str, dst: str):
-        if isinstance(input, CodeBlock):
-            return CodeBlock(input.as_string.replace(src, dst))
-        else:
-            return input.replace(src, dst)
+    def token_replace(code: str, src: str, dst: str) -> str:
+        # Whole identifiers only (`o = _in*3`), not attributes (`x._in`)
+        return re.sub(r"(?<![A-Za-z0-9_.])" + re.escape(src) + r"(?![A-Za-z0-9_])", dst, code).strip()
+
+    def scalar_literal(value: float | int | str, dtype) -> str:
+        # An integer replacing a floating-point scalar stays a float literal: `_in / 2` must not become `5 / 2`
+        floating = dtype is not None and numpy.issubdtype(dtype.as_numpy_dtype(), numpy.floating)
+        if isinstance(value, str):
+            if not floating:
+                return value
+            try:
+                value = float(value)
+            except ValueError:
+                return value
+        if floating:
+            # At the scalar's width: 0.1 stored in a float32 is not the double 0.1
+            return repr(float(dtype.type(value)))
+        return repr(value) if isinstance(value, float) else str(value)
+
+    def rewrite_code(code: CodeBlock | None, repl: dict[str, str]) -> CodeBlock | None:
+        if code is None:  # A while loop has no init or update statement
+            return None
+        if code.language == dace.dtypes.Language.Python:
+            # On the AST: precedence holds, and a sympy round-trip loses float64 digits and turns 1/3 into int division
+            replacer = astutils.ASTFindReplace(dict(repl))
+            body = CodeBlock(code.as_string, dace.dtypes.Language.Python).code
+            new_body = [ast.fix_missing_locations(replacer.visit(stmt)) for stmt in body]
+            return CodeBlock(code=new_body, language=dace.dtypes.Language.Python)
+        text = code.as_string
+        for src, dst in repl.items():
+            # A negative or compound value keeps its own parentheses: `y-x` must not become `y--1.5`
+            text = token_replace(text, src, dst if re.fullmatch(r"[\w.]+", dst) else f"({dst})")
+        return CodeBlock(code=text, language=code.language)
+
+    def carried_scalar(edge: "dace.sdfg.graph.MultiConnectorEdge") -> str | None:
+        # A copy's memlet may name either endpoint
+        for node in (edge.src, edge.dst):
+            if isinstance(node, nd.AccessNode) and node.data in scalars:
+                return node.data
+        return edge.data.data if edge.data is not None and edge.data.data in scalars else None
+
+    def removable(node: nd.Node) -> bool:
+        return not isinstance(node, nd.CodeNode) or not node.has_side_effects(sdfg)
+
+    # Captured before the descriptors are removed below (see scalar_literal).
+    scalar_dtypes = {name: (sdfg.arrays[name].dtype if name in sdfg.arrays else None) for name in scalars}
+    literals = {name: scalar_literal(val, scalar_dtypes[name]) for name, val in scalars.items()}
+
+    # Before replacing anything collect all nested SDFGs and their in-out edges for recursion
+    nsdfgs = [
+        (node, state, state.in_edges(node), state.out_edges(node))
+        for state in sdfg.states()
+        for node in state.nodes()
+        if isinstance(node, nd.NestedSDFG)
+    ]
 
     # If we are the root SDFG then we need can't remove non-transient scalar (but will just not use it)
     # For nestedSDFGs we will remove
     if root != sdfg:
-        if scalar_name in sdfg.arrays:
-            sdfg.remove_data(scalar_name, validate=False)
+        for scalar_name in scalars:
+            if scalar_name in sdfg.arrays:
+                sdfg.remove_data(scalar_name, validate=False)
 
-        if scalar_name in sdfg.symbols:
-            sdfg.remove_symbol(scalar_name)
+            if scalar_name in sdfg.symbols:
+                sdfg.remove_symbol(scalar_name)
 
-    nsdfgs = set()
-    c = 0
     for state in sdfg.states():
         # Check dynamic inputs
         for e in state.edges():
-            if e not in state.edges():
+            if not state.contains_edge(e):
                 continue
-            if e.data is None or e.data.data != scalar_name:
+            scalar_name = carried_scalar(e)
+            if scalar_name is None:
                 continue
-
-            # Now we know we have an edge where memlet.data is the scalar
+            literal = literals[scalar_name]
 
             src = e.src
             dst = e.dst
+            # What a map entry keeps an edge to once the scalar's path through it is gone
+            scope_target = dst
 
-            assert e.data.data == scalar_name
-
-            if isinstance(e.dst, nd.Tasklet):
-                assign_tasklet = state.add_tasklet(
-                    f"assign_{scalar_name}", inputs={}, outputs={"_out"}, code=f"_out = {scalar_val}"
+            if isinstance(dst, nd.Tasklet) and e.dst_conn is not None:
+                dst.code = rewrite_code(dst.code, {e.dst_conn: literal})
+                dst.remove_in_connector(e.dst_conn)
+            elif isinstance(dst, nd.AccessNode) and dst.data not in scalars and not e.data.is_empty():
+                # A copy out of the scalar: its target still needs the value
+                scope_target = state.add_tasklet(f"{scalar_name}_value", {}, {"__out": None}, f"__out = {literal}")
+                subset = e.data.get_dst_subset(e, state) or dace.subsets.Range.from_array(sdfg.arrays[dst.data])
+                dst_memlet = dace.Memlet(data=dst.data, subset=copy.deepcopy(subset), wcr=e.data.wcr)
+                state.add_edge(scope_target, "__out", dst, e.dst_conn, dst_memlet)
+            elif isinstance(dst, nd.LibraryNode) and e.dst_conn is not None:
+                # The expansion reads the connector, so it keeps it
+                scope_target = state.add_tasklet(f"{scalar_name}_value", {}, {"__out": None}, f"__out = {literal}")
+                name, desc = sdfg.add_scalar(
+                    f"__{scalar_name}_value", scalar_dtypes[scalar_name], transient=True, find_new_name=True
                 )
-                tmp_name = f"__tmp_{scalar_name}_{c}"
-                c += 1
-                copydesc = copy.deepcopy(sdfg.arrays[scalar_name])
-                copydesc.transient = True
-                copydesc.storage = dace.StorageType.Register
-                sdfg.add_datadesc(tmp_name, copydesc)
-                scl_an = state.add_access(tmp_name)
-                state.remove_edge(e)
-                state.add_edge(assign_tasklet, "_out", scl_an, None, dace.memlet.Memlet.from_array(tmp_name, copydesc))
-                state.add_edge(scl_an, None, dst, e.dst_conn, dace.memlet.Memlet.from_array(tmp_name, copydesc))
-                if e.src_conn is not None:
-                    src.remove_out_connector(e.src_conn)
-            else:
-                state.remove_edge(e)
-                if e.src_conn is not None:
-                    src.remove_out_connector(e.src_conn)
-                if e.dst_conn is not None:
-                    dst.remove_in_connector(e.dst_conn)
+                access = state.add_access(name)
+                state.add_edge(scope_target, "__out", access, None, dace.Memlet.from_array(name, desc))
+                state.add_edge(access, None, dst, e.dst_conn, dace.Memlet.from_array(name, desc))
+            elif e.dst_conn is not None:
+                dst.remove_in_connector(e.dst_conn)
 
-            if state.out_degree(src) == 0:
-                if isinstance(src, nd.MapEntry):
-                    # Add a dep edge, to not invalidate the map
-                    state.add_edge(src, None, dst, None, dace.memlet.Memlet())
-                elif state.degree(src) == 0:
-                    state.remove_node(src)
+            state.remove_edge(e)
+            if e.src_conn is not None:
+                src.remove_out_connector(e.src_conn)
+
+            if isinstance(src, nd.MapEntry) and (state.out_degree(src) == 0 or state.in_degree(scope_target) == 0):
+                # Add a dep edge, to not invalidate the map
+                state.add_edge(src, None, scope_target, None, dace.memlet.Memlet())
+            elif state.degree(src) == 0 and removable(src):
+                state.remove_node(src)
             if state.in_degree(dst) == 0:
                 if isinstance(dst, nd.MapExit):
                     state.add_edge(src, None, dst, None, dace.memlet.Memlet())
-                elif state.degree(dst) == 0:
+                elif state.degree(dst) == 0 and removable(dst):
                     state.remove_node(dst)
 
-        for node in state.nodes():
-            if isinstance(node, nd.MapEntry):
-                new_range_list = []
-
-                for b, e, s in node.map.range:
-                    _b = b.subs(scalar_name, scalar_val)
-                    _e = e.subs(scalar_name, scalar_val)
-                    _s = s.subs(scalar_name, scalar_val)
-                    new_range_list.append((_b, _e, _s))
-                node.map.range = dace.subsets.Range(new_range_list)
-            elif isinstance(node, nd.NestedSDFG):
-                nsdfgs.add(node.sdfg)
+        # Uses as a free name: map ranges, memlet subsets, tasklet code, nested symbol mappings
+        state.replace_dict(literals)
 
     # Replace on for CFGs as
     for cfg in sdfg.all_control_flow_regions():
         if isinstance(cfg, LoopRegion):
-            cfg.loop_condition = repl_code_block_or_str(cfg.loop_condition, scalar_name, str(scalar_val))
-            cfg.init_statement = repl_code_block_or_str(cfg.init_statement, scalar_name, str(scalar_val))
-            cfg.update_statement = repl_code_block_or_str(cfg.update_statement, scalar_name, str(scalar_val))
-            assert cfg.loop_variable != scalar_name, (
-                f"Loop variable {cfg.loop_variable} cannot be the same as the scalar {scalar_name}"
+            cfg.loop_condition = rewrite_code(cfg.loop_condition, literals)
+            cfg.init_statement = rewrite_code(cfg.init_statement, literals)
+            cfg.update_statement = rewrite_code(cfg.update_statement, literals)
+            assert cfg.loop_variable not in scalars, (
+                f"Loop variable {cfg.loop_variable} cannot be the same as a specialized scalar"
             )
         if isinstance(cfg, ConditionalBlock):
             for i, (n_cond, n_body) in enumerate(cfg.branches):
                 if n_cond is not None:
-                    cfg.branches[0] = (repl_code_block_or_str(n_cond, scalar_name, str(scalar_val)), n_body)
+                    cfg.branches[i] = (rewrite_code(n_cond, literals), n_body)
 
-    for edge in sdfg.all_interstate_edges(recursive=True):
-        edge.data.replace_dict({f"{scalar_name}": f"{scalar_val}"})
+    # Not recursive: a nested SDFG binds names of its own and is reached through its connectors below
+    for edge in sdfg.all_interstate_edges():
+        edge.data.replace_dict(literals, replace_keys=False)
 
     if root != sdfg:
-        if scalar_name in sdfg.parent_nsdfg_node.symbol_mapping:
-            del sdfg.parent_nsdfg_node.symbol_mapping[scalar_name]
+        for scalar_name in scalars:
+            sdfg.parent_nsdfg_node.symbol_mapping.pop(scalar_name, None)
 
-    for nsdfg in nsdfgs:
-        _specialize_scalar_impl(root, nsdfg, scalar_name, scalar_val)
+    for nsdfg_node, state, in_edges, out_edges in nsdfgs:
+        # Captured before the loop above, which may have deleted the nest
+        if nsdfg_node not in state.nodes():
+            continue
+        assert not any(oe.data.data in scalars for oe in out_edges)
+        # By connector: one scalar can feed several
+        inner = {ie.dst_conn: scalars[ie.data.data] for ie in in_edges if ie.data.data in scalars}
+        if inner:
+            _specialize_scalar_impl(root, nsdfg_node.sdfg, inner)
+
+
+def values_interact(values: dict[str, float | int | str]) -> bool:
+    """Whether any value mentions another entry's name.
+
+    Batching substitutes SIMULTANEOUSLY; the one-at-a-time loop substitutes SEQUENTIALLY, and the two
+    differ exactly when a value names ANOTHER entry's key -- ``{a: 'b+1', b: '2'}`` folds to ``a=3``
+    sequentially but to ``a=b+1`` simultaneously. Naming its own key is degenerate, not an
+    interaction. Only a string value can name anything, so numbers are always safe.
+    """
+    names = values.keys()
+    return any(
+        isinstance(val, str) and ((names - {name}) & set(re.findall(r"[A-Za-z_]\w*", val)))
+        for name, val in values.items()
+    )
 
 
 def specialize_scalar(sdfg: "dace.SDFG", scalar_name: str, scalar_val: float | int | str):
-    assert isinstance(scalar_name, str)
-    assert isinstance(scalar_val, (float, int, str))
-    _specialize_scalar_impl(sdfg, sdfg, scalar_name, scalar_val)
+    """Bake a scalar data container to a constant. Single-entry case of :func:`specialize_scalars`."""
+    assert isinstance(scalar_name, str), f"Expected scalar name to be str got {type(scalar_name)}"
+    specialize_scalars(sdfg, {scalar_name: scalar_val})
+
+
+def specialize_scalars(sdfg: "dace.SDFG", values: Mapping[str, float | int | str]):
+    """Bake scalar data containers to constant values, recursively through nested SDFGs.
+
+    Folds each scalar's reads into the reading tasklets, drops its edges/connectors and rewrites loop
+    and branch conditions and interstate edges. Doing the whole set in one call is what makes it cheap:
+    the traversal (every state, every nested SDFG, every interstate edge) costs the same for one name
+    as for twenty, so N names cost one walk instead of N.
+
+    :param sdfg: The SDFG to specialize.
+    :param values: Map of scalar name to the constant value to substitute in.
+    """
+
+    def sympy_to_python_number(val: float | int | str | sympy.Number) -> float | int | str:
+        """Convert any SymPy numeric type to a native Python int or float."""
+        if isinstance(val, sympy.Integer):
+            return int(val)
+        elif isinstance(val, (sympy.Float, sympy.Rational)):
+            return float(val)
+        elif isinstance(val, sympy.Number):
+            # Fallback for any other sympy numeric type
+            return float(val.evalf())
+        return val  # unchanged if not a number
+
+    if not values:
+        return
+
+    scalars = {}
+    for name, val in values.items():
+        assert isinstance(val, (float, int, str, sympy.Number)), (
+            f"Expected scalar value to be float, int, str, or sympy.Number, got {type(val)}"
+        )
+        scalars[name] = sympy_to_python_number(val) if not isinstance(val, (float, int, str)) else val
+
+    if values_interact(scalars):
+        # Cannot fold into one pass without changing the result -- keep the sequential meaning.
+        for name, val in scalars.items():
+            _specialize_scalar_impl(sdfg, sdfg, {name: val})
+        return
+
+    _specialize_scalar_impl(sdfg, sdfg, scalars)
+
+
+def specialize_symbol(sdfg: "dace.SDFG", symbol_name: str, value: float | int | str):
+    """Bake a free symbol to a constant value, recursively through nested SDFGs.
+
+    Substitutes ``symbol_name`` with ``value`` everywhere (subsets, memlets,
+    tasklets, interstate edges) and drops the now-unused symbol. ``replace_dict``
+    on a single SDFG does not descend into nested SDFG bodies, so this walks every
+    SDFG via :meth:`all_sdfgs_recursive` and also strips the symbol from each
+    nested SDFG node's ``symbol_mapping``. For a *scalar data container* holding
+    the value, use :func:`specialize_scalar`.
+
+    :param sdfg: The SDFG to specialize.
+    :param symbol_name: The symbol to replace.
+    :param value: The constant value to substitute in.
+    """
+    specialize_symbols(sdfg, {symbol_name: value})
+
+
+def specialize_symbols(sdfg: "dace.SDFG", values: dict[str, float | int | str]) -> None:
+    """Bake free symbols to constant values, recursively through nested SDFGs.
+
+    Plural form of :func:`specialize_symbol`, and the one to call when baking several symbols: the
+    recursive walk over every nested SDFG costs the same for one symbol as for twenty, so folding N
+    symbols into a single call turns N walks into one.
+
+    Substituting the symbols together is identical to substituting them one at a time as long as no
+    value names another key; :func:`values_interact` detects the exception and falls back to sequential.
+
+    :param sdfg: The SDFG to specialize.
+    :param values: Map of symbol name to the constant value to substitute in.
+    """
+    if not values:
+        return
+    if values_interact(values):
+        # Cannot fold into one pass without changing the result -- keep the sequential meaning.
+        for name, value in values.items():
+            specialize_symbols(sdfg, {name: value})
+        return
+    bake_symbols(sdfg, {name: str(value) for name, value in values.items()})
+
+
+def scope_iterators(sdfg: "dace.SDFG") -> set[str]:
+    """Iterators of the loops and maps of ``sdfg``, not of its nested SDFGs."""
+    loops = {r.loop_variable for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)}
+    return loops | {p for s in sdfg.states() for n in s.nodes() if isinstance(n, nd.MapEntry) for p in n.map.params}
+
+
+def nested_bindings(sdfg: "dace.SDFG") -> set[str]:
+    """Names ``sdfg`` binds itself, which a value mapped in from outside cannot replace."""
+    return {name for edge in sdfg.all_interstate_edges() for name in edge.data.assignments} | scope_iterators(sdfg)
+
+
+def bake_symbols(sdfg: "dace.SDFG", vals: dict[str, str]) -> None:
+    iterators = scope_iterators(sdfg)
+    vals = {name: val for name, val in vals.items() if name not in iterators}
+    # Drop their interstate definitions first: replace_dict would turn the key into a literal (`5 = ...`)
+    for e in sdfg.all_interstate_edges():
+        for name in vals:
+            e.data.assignments.pop(name, None)
+    free = {str(s) for s in sdfg.free_symbols}
+    present = {name: val for name, val in vals.items() if name in sdfg.symbols or name in free}
+    if present:
+        sdfg.replace_dict(present)
+    for name in vals:
+        if name in sdfg.symbols:
+            sdfg.remove_symbol(name)
+    # Inside a nest a name means its symbol_mapping value: `foo(n + 1)` bakes the nested `n` to the constant it became
+    for state in sdfg.states():
+        for node in state.nodes():
+            if not isinstance(node, NestedSDFG):
+                continue
+            bound = nested_bindings(node.sdfg)
+            mapped = {name: dace.symbolic.pystr_to_symbolic(str(val)) for name, val in node.symbol_mapping.items()}
+            inner = {name: str(val) for name, val in mapped.items() if not val.free_symbols and name not in bound}
+            for name in inner:
+                del node.symbol_mapping[name]
+            if inner:
+                bake_symbols(node.sdfg, inner)
+
+
+#: An edge of a dataflow state that carries a value.
+ValueEdge = MultiConnectorEdge[mm.Memlet]
+
+
+def value_edges(edges: Iterable[MultiConnectorEdge[mm.Memlet]]) -> list[ValueEdge]:
+    """The edges of ``edges`` that carry a value, dropping empty-memlet ordering edges."""
+    return [e for e in edges if e.data is not None and not e.data.is_empty()]
+
+
+def data_in_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge]:
+    """The in-edges of ``node`` that carry data: no empty ordering memlet."""
+    return [e for e in state.in_edges(node) if not e.data.is_empty()]
+
+
+def data_out_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge]:
+    """The out-edges of ``node`` that carry data: no empty ordering memlet."""
+    return [e for e in state.out_edges(node) if not e.data.is_empty()]
 
 
 def in_edge_with_name(node: nd.Node, state: SDFGState, name: str) -> MultiConnectorEdge:
@@ -2911,6 +3388,55 @@ def in_edge_with_name(node: nd.Node, state: SDFGState, name: str) -> MultiConnec
     if len(cands) != 1:
         raise ValueError(f"Expected to find exactly one edge with name '{name}', found {len(cands)}")
     return cands[0]
+
+
+def drop_operand(state: SDFGState, node: nd.Node, connector: str) -> None:
+    """Removes the input ``connector`` of ``node``, which does not read it, and keeps the order it gave: a write of the
+    operand still comes before ``node`` (or before the scope around it)."""
+    path = state.memlet_path(in_edge_with_name(node, state, connector))
+    source, first = path[0].src, path[0].dst
+    state.remove_memlet_path(path[-1])
+    # A read that nothing writes before it orders nothing
+    if source in state.nodes() and state.in_degree(source) and not state.edges_between(source, first):
+        state.add_order(source, first)
+
+
+def order_inserted_nodes(state: SDFGState, node: nd.Node, before: Sequence[nd.Node], after: Sequence[nd.Node]) -> None:
+    """Gives what was put between ``node`` and its former neighbors the order ``node`` has: a copy ahead of ``node`` waits
+    for all of ``before``, and all of ``after`` waits for one behind it.
+
+    :param node: The node, or the one that replaced it.
+    :param before: The predecessors ``node`` had before the insertion.
+    :param after: Its successors at that time.
+    """
+    for neighbors, ahead in ((before, True), (after, False)):
+        step = state.predecessors if ahead else state.successors
+        inserted: OrderedSet[nd.Node] = OrderedSet()
+        seen, pending = {*before, *after, node}, list(step(node))
+        while pending:
+            found = pending.pop()
+            # A scope is one step: its entry waits, and what follows waits for its exit
+            if ahead and isinstance(found, nd.ExitNode) and found not in seen:
+                found = state.entry_node(found)
+            elif not ahead and isinstance(found, nd.EntryNode) and found not in seen:
+                found = state.exit_node(found)
+            if found in seen:
+                continue
+            seen.add(found)
+            pending += step(found)
+            if not isinstance(found, nd.AccessNode):
+                inserted.add(found)
+        for neighbor in OrderedSet(neighbors) if inserted else ():
+            # The scope around the node bounds the copies as well, and a node may have gone with its edge
+            if neighbor not in state.nodes() or isinstance(neighbor, nd.EntryNode if ahead else nd.ExitNode):
+                continue
+            # Nothing happens at an access node that only stands at the end of the graph
+            if isinstance(neighbor, nd.AccessNode) and not step(neighbor):
+                continue
+            for copied in inserted:
+                first, then = (neighbor, copied) if ahead else (copied, neighbor)
+                if not state.edges_between(first, then):
+                    state.add_order(first, then)
 
 
 def out_edge_with_name(node: nd.Node, state: SDFGState, name: str) -> MultiConnectorEdge:
@@ -2979,3 +3505,23 @@ def expand_nodes(sdfg: SDFG, predicate: Callable[[nd.Node], bool]):
 
         if expanded_something:
             states.append(state)
+
+
+def unstructured_control_flow(sdfg: SDFG, recursive: bool = False) -> Generator[ControlFlowBlock, None, None]:
+    """Yield what makes the control flow of ``sdfg`` unstructured.
+
+    Structured control flow branches only through ``ConditionalBlock`` and loops only through ``LoopRegion``, so every
+    region is a line of blocks joined by unconditional edges. This yields each ``UnstructuredControlFlow`` region and
+    each block that leaves through more than one interstate edge or through a conditional one.
+
+    :param sdfg: The SDFG to inspect.
+    :param recursive: Whether to inspect nested SDFGs as well.
+    """
+    for region in sdfg.all_control_flow_regions(recursive=recursive):
+        if isinstance(region, UnstructuredControlFlow):
+            yield region
+        elif isinstance(region, ControlFlowRegion):
+            for block in region.nodes():
+                out_edges = region.out_edges(block)
+                if len(out_edges) > 1 or (out_edges and not out_edges[0].data.is_unconditional()):
+                    yield block

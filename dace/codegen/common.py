@@ -1,21 +1,27 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import ctypes.util
 import os
+import re
 import shutil
 import subprocess
 import warnings
 from copy import deepcopy
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache, lru_cache
 from io import StringIO
 
-from dace import config, data, dtypes, symbolic
+import numpy as np
+
+from dace import config, cpf_lowering, data, dtypes, symbolic
 from dace import sdfg as sd
-from dace.codegen import cppunparse
+from dace.codegen import compiler_family, cppunparse
 from dace.codegen.tools import gpu_runtime
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG
+from dace.sdfg.sdfg import root_sdfg
+from dace.sdfg.type_inference import common_minmax_types, condition_types, is_minmax
 
 
 def find_incoming_edges(node, dfg):
@@ -41,22 +47,81 @@ def find_outgoing_edges(node, dfg):
 
 
 @lru_cache(maxsize=16384, typed=True)
-def _sym2cpp(s, arrayexprs):
-    return cppunparse.pyexpr2cpp(symbolic.symstr(s, arrayexprs, cpp_mode=True))
+def _sym2cpp(s, arrayexprs, dialect, fp_ctype, context):
+    # ``context`` (:func:`~dace.symbolic.printing_context`) only keys the cache: ``symstr`` reads it ambiently
+    # ``pyexpr2cpp`` parses this text again with the PYTHON parser, which ``static_cast<T>(x)``
+    # does not survive: it comes back as ``(static_cast < T) > (x)``. ``reparsed`` says so.
+    text = symbolic.symstr(s, arrayexprs, cpp_mode=True, dialect=dialect, fp_ctype=fp_ctype, reparsed=True)
+    try:
+        ast.parse(text)
+    except SyntaxError:
+        # Already C++ (a ``dace::math::ipow`` beside the cast, say), so ``pyexpr2cpp`` hands it back
+        # untouched and a bare ``int64(x)`` would reach the compiler: spell the cast for it instead.
+        return symbolic.symstr(s, arrayexprs, cpp_mode=True, dialect=dialect, fp_ctype=fp_ctype, reparsed=False)
+    if dialect is cpf_lowering.Dialect.STANDALONE_C and isinstance(s, symbolic.sympy.Basic):
+        # C names a maths function by its argument types (``pow`` against ``powf``); a symbol carries its own.
+        types = {str(sym): sym.dtype for sym in s.free_symbols if isinstance(sym, symbolic.symbol)}
+        return cppunparse.py2cpp(text, expr_semicolon=False, defined_symbols=types, c_operators=True)
+    return cppunparse.pyexpr2cpp(text, c_operators=True)
 
 
-def sym2cpp(s, arrayexprs: set[str] | None = None) -> str | list[str]:
+def readable_cpu() -> bool:
+    """Whether the experimental readable CPU code generator is selected."""
+    cpu_impl = config.Config.get("compiler", "cpu", "implementation")
+    if cpu_impl not in ("legacy", "experimental_readable"):
+        raise ValueError(
+            f"Invalid compiler.cpu.implementation: {cpu_impl!r}. Please select one of 'legacy' or "
+            "'experimental_readable'."
+        )
+    return cpu_impl == "experimental_readable"
+
+
+def sym2cpp(
+    s,
+    arrayexprs: set[str] | None = None,
+    dialect: cpf_lowering.Dialect | None = None,
+    fp_ctype: str | None = None,
+) -> str | list[str]:
     """
     Converts an array of symbolic variables (or one) to C++ strings.
 
     :param s: Symbolic expression to convert.
     :param arrayexprs: Set of names of arrays, used to convert SymPy
                        user-functions back to array expressions.
+    :param dialect: which C++ vocabulary may be emitted. ``None`` (the default) takes the ambient
+                    dialect (:func:`~dace.cpf_lowering.active_dialect`), which is ``RUNTIME``
+                    unless an CPF rendering is in progress -- so the several hundred call sites in
+                    the code generators need no change. Resolved HERE and passed down as an
+                    argument, so it still reaches the ``_sym2cpp`` memoization key; nothing inside
+                    the cached function reads the ambient value. See
+                    :class:`~dace.cpf_lowering.Dialect`.
+    :param fp_ctype: C++ floating type the expression evaluates in, so a sympy ``Rational``
+                     becomes a division of THAT type instead of a truncating integer division.
+                     ``None`` (the default) keeps integer division, which index arithmetic
+                     needs. In the memoization key for the same reason ``dialect`` is.
     :return: C++-compilable expression or list thereof.
     """
-    if not isinstance(s, list):
-        return _sym2cpp(s, None if arrayexprs is None else frozenset(arrayexprs))
-    return [sym2cpp(d, arrayexprs) for d in s]
+    if dialect is None:
+        dialect = cpf_lowering.active_dialect()
+    if isinstance(s, list):
+        return [sym2cpp(d, arrayexprs, dialect, fp_ctype) for d in s]
+    # Prints a bool as ``true``/``false``, a complex number with its width, and a negative zero
+    if isinstance(s, (bool, np.bool_)):
+        return "true" if s else "false"
+    if isinstance(s, (float, np.floating)) and s == 0 and np.signbit(s):
+        return "-0.0"
+    if isinstance(s, (complex, np.complexfloating)):
+        ctype = str(dtypes.dtype_to_typeclass(type(s)))
+        if dialect is cpf_lowering.Dialect.STANDALONE_C:
+            # ``a + b*I`` is not the same literal: it evaluates, so a NaN or an infinite component
+            # propagates through the multiplication. The builder takes the two components.
+            return f"{cpf_lowering.C_COMPLEX_BUILDERS[ctype]}({s.real}, {s.imag})"
+        if dialect is cpf_lowering.Dialect.STANDALONE:
+            ctype = cpf_lowering.ctype_for(ctype, dialect)
+        return f"{ctype}({s.real}, {s.imag})"
+    return _sym2cpp(
+        s, None if arrayexprs is None else frozenset(arrayexprs), dialect, fp_ctype, symbolic.printing_context()
+    )
 
 
 def codeblock_to_cpp(cb: CodeBlock):
@@ -95,12 +160,15 @@ def update_persistent_desc(desc: data.Data, sdfg: SDFG):
     return desc
 
 
-def unparse_interstate_edge(code_ast: ast.AST | str, sdfg: SDFG, symbols=None, codegen=None) -> str:
+def unparse_interstate_edge(code_ast: ast.AST | list[ast.AST] | str, sdfg: SDFG, symbols=None, codegen=None) -> str:
     from dace.codegen.targets.cpp import InterstateEdgeUnparser  # Avoid import loop
 
     # Convert from code to AST as necessary
     if isinstance(code_ast, str):
-        code_ast = ast.parse(code_ast).body[0]
+        code_ast = ast.parse(code_ast).body
+    [code_ast] = code_ast if isinstance(code_ast, list) else [code_ast]
+    if any(is_minmax(node) for node in ast.walk(code_ast)):
+        code_ast = common_minmax_types(code_ast, condition_types(sdfg, symbols))
 
     strio = StringIO()
     InterstateEdgeUnparser(sdfg, code_ast, strio, symbols, codegen)
@@ -114,38 +182,123 @@ def gpu_stream_expr(stream: int | str) -> str:
     stream lives outside it. Going through here keeps that stream an ordinary one, passed to work
     and synchronized like any other.
     """
-    if stream == "nullptr":
+    # A CPF unit without boilerplate has no context: every stream is the default one.
+    if stream == "nullptr" or cpf_lowering.no_boilerplate():
         return "nullptr"
     return f"__state->gpu_context->streams[{stream}]"
 
 
-@lru_cache
-def get_gpu_backend() -> str:
+def global_code_id(sdfg: SDFG, state: "sd.SDFGState", node) -> str:
+    """A name for the free function a library node's expansion appends to the global code.
+
+    Every such wrapper lands in the SAME translation unit, so its name has to be unique across the
+    whole program. A state's ``node_id`` is only local to the control-flow region holding it, so
+    ``<sdfg>_<state>_<node>`` repeats for two nodes in the same spot of two loop bodies. The id
+    therefore spells the region path down from the SDFG (``3r19``: block 19 of region 3); a
+    top-level state keeps its old ``<sdfg>_<state>_<node>`` name.
+
+    Two nested SDFGs may share a name (two loop bodies are both called ``loop_body``), and an
+    expansion moves the ids of the nodes after it. The spelled id is therefore compared with the
+    global code the program holds so far, and a counter is added if it is taken.
     """
-    Returns the currently-selected GPU backend. If automatic,
-    will perform a series of checks to see if an NVIDIA device exists,
-    then if an AMD device exists, or fail.
-    Otherwise, chooses the configured backend in ``compiler.cuda.backend``.
+    path = []
+    block = state
+    while True:
+        parent = block.parent_graph
+        path.append(str(parent.node_id(block)))
+        if isinstance(parent, SDFG):
+            break
+        block = parent
+    spelled = f"{sdfg.name}_{'r'.join(reversed(path))}_{state.node_id(node)}"
+    program = root_sdfg(sdfg).all_sdfgs_recursive()
+    written = "\n".join(code.as_string for part in program for code in part.global_code.values())
+    name = spelled
+    copies = 0
+    while re.search(rf"{name}(?!\d|_v\d)", written):
+        copies += 1
+        name = f"{spelled}_v{copies}"
+    return name
+
+
+#: GCC releases whose auto-vectorizer mislowers a select whose operands are loaded inline. It builds
+#: the lane mask for one operand by sign-extending the low half of an int32 compare and then reuses
+#: that same mask for the high-half ``vmaskmovpd``, which zeroes the lanes it believes are masked
+#: off. A ``mask[i] ? t[i] : f[i]`` over int32/float64 therefore returns zeros for the upper half of
+#: every vector -- a silent wrong answer, not a crash. Reproduced on 13.3.0 at ``-O3`` with any
+#: vectorizing ``-march``; ``-fno-tree-vectorize`` avoids it and GCC 14 fixed it.
+_MISCOMPILING_GCC_MAJORS = (13,)
+
+
+def warn_if_cxx_miscompiles_inline_selects() -> None:
+    """Warn when the configured host compiler is a release known to miscompile the inlined select
+    the readable code generator emits.
+
+    Checked here, at emission time, rather than left to the build: the pattern is emitted for every
+    ``a if c else b`` tasklet, the wrong answer is silent, and by the time a test compares numbers
+    there is nothing left pointing at the toolchain. The lowering itself is correct C++ and stays as
+    it is -- what is reported is the compiler.
+    """
+    if config.Config.get("compiler", "cpu", "implementation") != "experimental_readable":
+        return  # classic codegen keeps the operands in connector locals, so the pattern never forms
+    executable = compiler_family.host_compiler()
+    if compiler_family.detect(executable) != "gnu":
+        return
+    version = compiler_family.detect_version(executable)
+    if version is None or version[0] not in _MISCOMPILING_GCC_MAJORS:
+        return
+    warnings.warn(
+        f"Host C++ compiler {executable} is GCC {'.'.join(str(v) for v in version)}, whose "
+        "auto-vectorizer mislowers a masked select and silently returns zeros for the upper "
+        "half of each vector. Build with GCC 14 or newer, or add -fno-tree-vectorize to "
+        "compiler.cpu.args."
+    )
+
+
+def cuda_emits_tree_reductions() -> bool:
+    """Whether a GPU WCR accumulator folds into a block tree reduction rather than a per-thread atomic.
+
+    The fold redirects each thread's WCR write into its register partial, which only the readable CPU generator
+    (the one emitting the kernel tasklets) does: under main's ``CPUCodeGen`` the per-thread write stays an atomic.
+    """
+    return readable_cpu()
+
+
+def get_gpu_backend() -> str:
+    """Returns the currently-selected GPU backend in ``compiler.cuda.backend``.
+
+    If automatic, will perform a series of checks to see if an NVIDIA device exists,
+    then if an AMD device exists, or fail. Note that the automatically detected case
+    will never be revisited.
+
+    NOT cached as a whole: that would freeze the first answer, so a later
+    ``set_temporary('compiler', 'cuda', 'backend', ...)`` could never take effect. Only the
+    probing is expensive, and it carries its own cache.
     """
     backend: str = config.Config.get("compiler", "cuda", "backend")
     if backend and backend != "auto":
         return backend
+    return probe_gpu_backend()
 
-    def _try_execute(cmd: str) -> bool:
-        process = subprocess.Popen(cmd.split(" "), stderr=subprocess.STDOUT, stdout=subprocess.PIPE, shell=True)
-        errcode = process.wait()
-        return errcode == 0
+
+@cache
+def probe_gpu_backend() -> str:
+    """The GPU backend the machine offers, probed once per process: the probes run external tools."""
+
+    def try_execute(cmd: str) -> bool:
+        # The output is never read: an unread pipe leaks its file and can block a chatty process.
+        completed = subprocess.run(cmd.split(" "), stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, shell=True)
+        return completed.returncode == 0
 
     # Test 1: Test for existence of *-smi
-    if _try_execute("nvidia-smi"):
+    if try_execute("nvidia-smi"):
         return "cuda"
-    if _try_execute("rocm-smi"):
+    if try_execute("rocm-smi"):
         return "hip"
 
     # Test 2: Attempt to check with CMake
-    if _try_execute("cmake --find-package -DNAME=CUDA -DCOMPILER_ID=GNU -DLANGUAGE=CXX -DMODE=EXIST"):
+    if try_execute("cmake --find-package -DNAME=CUDA -DCOMPILER_ID=GNU -DLANGUAGE=CXX -DMODE=EXIST"):
         return "cuda"
-    if _try_execute("cmake --find-package -DNAME=HIP -DCOMPILER_ID=GNU -DLANGUAGE=CXX -DMODE=EXIST"):
+    if try_execute("cmake --find-package -DNAME=HIP -DCOMPILER_ID=GNU -DLANGUAGE=CXX -DMODE=EXIST"):
         return "hip"
 
     # Test 3: Environment variables
@@ -289,13 +442,15 @@ def local_gpus() -> tuple[GPUDevice, ...]:
 
 
 @lru_cache
-def get_gpu_chiplet_count() -> int | None:
+def get_gpu_chiplet_count() -> int:
     """
-    Returns the number of chiplets (XCDs) of the GPU of this machine, or None if it cannot be determined.
+    Returns the number of chiplets (XCDs) of the GPU of this machine.
 
     The result is cached: the device does not change within a process, and ``amdsmi`` has to be
-    initialized and shut down around the query, which must happen exactly once. The warning on
-    failure is emitted from here, so that it is emitted only once per process as well.
+    initialized and shut down around the query, which must happen exactly once.
+
+    :raises RuntimeError: if ``amdsmi`` cannot report it (not installed, or no GPU). Code generated for a
+                          machine without ROCm sets ``compiler.cuda.chiplet_number`` instead.
 
     :note: ``amdsmi`` is not a DaCe dependency, it ships with ROCm. Importing it loads
            ``libamd_smi.so`` through ``ctypes``, which fails on machines without ROCm and not
@@ -319,13 +474,11 @@ def get_gpu_chiplet_count() -> int | None:
         finally:
             amdsmi.amdsmi_shut_down()
     except Exception as e:
-        warnings.warn(
-            f"Could not determine the number of GPU chiplets through `amdsmi`: {e}. The "
-            "distribution of thread-blocks over chiplets is disabled. Set the "
-            "`compiler.cuda.chiplet_number` configuration entry to the number of chiplets of "
-            "the GPU (6 on MI300A) to enable it."
-        )
-        return None
+        raise RuntimeError(
+            f"Could not determine the number of GPU chiplets through `amdsmi`: {e}. Set the "
+            "`compiler.cuda.chiplet_number` configuration entry to the number of chiplets of the target GPU "
+            "(6 on MI300A, 8 on MI300X), or to 1 to turn the distribution of thread-blocks over chiplets off."
+        ) from e
 
 
 def gpu_thread_id_type() -> dtypes.typeclass:
@@ -345,7 +498,10 @@ def gpu_thread_id_type() -> dtypes.typeclass:
 
 
 def gpu_map_index_types(
-    sdfg: SDFG, state: "sd.SDFGState", map_entry: "sd.nodes.MapEntry"
+    sdfg: SDFG,
+    state: "sd.SDFGState",
+    map_entry: "sd.nodes.MapEntry",
+    defined: dict[str, dtypes.typeclass] | None = None,
 ) -> dict[str, dtypes.typeclass]:
     """
     Returns the type to declare each parameter of a GPU map with.
@@ -357,10 +513,11 @@ def gpu_map_index_types(
     :param sdfg: The SDFG that contains the map.
     :param state: The state that contains the map.
     :param map_entry: The entry node of the map.
+    :param defined: The symbols defined at the map, if the caller has them (code generation asks its frame).
     :return: A dictionary mapping each map parameter to its type.
     """
     tidtype = gpu_thread_id_type()
-    inferred = map_entry.new_symbols(sdfg, state, state.symbols_defined_at(map_entry))
+    inferred = map_entry.new_symbols(sdfg, state, state.symbols_defined_at(map_entry) if defined is None else defined)
     result = {}
     for param in map_entry.map.params:
         dtype = inferred.get(param)
@@ -429,6 +586,21 @@ def gpu_max_static_shared_memory() -> int:
         return limit
     # CUDA caps static shared memory at 48 KiB on every architecture; AMD GPUs have 64 KiB of LDS per work-group
     return 64 * 1024 if get_gpu_backend() == "hip" else 48 * 1024
+
+
+def gpu_max_shared_memory() -> int:
+    """
+    Returns the number of bytes of shared memory, static and dynamic, a GPU thread-block may use: the
+    ``compiler.cuda.max_shared_memory`` configuration entry, or the smallest limit of the supported GPUs if it is 0.
+    The device is not asked, so the generated code does not depend on the machine that compiles it.
+
+    :return: The limit in bytes.
+    """
+    limit = config.Config.get("compiler", "cuda", "max_shared_memory")
+    if limit > 0:
+        return limit
+    # The RTX 3090 allows 99 KiB per thread-block (101376 bytes); AMD GPUs have 64 KiB of LDS per work-group
+    return 64 * 1024 if get_gpu_backend() == "hip" else 99 * 1024
 
 
 def platform_library_name(libname: str) -> str:

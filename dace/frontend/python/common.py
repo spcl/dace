@@ -1,4 +1,5 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import collections
 from collections.abc import Callable, Iterable, Sequence
@@ -10,7 +11,7 @@ from dace.sdfg.sdfg import SDFG
 
 
 class DaceSyntaxError(Exception):
-    def __init__(self, visitor, node: ast.AST, message: str):
+    def __init__(self, visitor, node: ast.AST | None, message: str):
         self.visitor = visitor
         self.node = node
         self.message = message

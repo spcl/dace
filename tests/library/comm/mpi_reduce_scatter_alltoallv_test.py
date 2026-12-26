@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ReduceScatter, Alltoallv, averaging reductions and the ordering connectors of Wait."""
 
 import numpy as np
@@ -188,6 +189,51 @@ def _expanded_code(sdfg: dace.SDFG) -> str:
     return "\n".join(n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet))
 
 
+@pytest.mark.parametrize("dtype", [dace.float16, dace.bfloat16])
+@pytest.mark.parametrize("kind", ["Reduce", "Allreduce", "ReduceScatter"])
+def test_mpi_refuses_to_reduce_half_precision(kind, dtype):
+    """MPI has no such type, and the two-byte integer that moves it would be summed as an integer."""
+    node = getattr(comm, kind)("reduction")
+    node.implementation = "MPI"
+    sdfg = _collective_sdfg(
+        f"refused_{kind}_{dtype.to_string()}", node, "4 * n" if kind == "ReduceScatter" else "n", "n"
+    )
+    for name in ("inbuf", "outbuf"):
+        sdfg.arrays[name].dtype = dtype
+    if kind == "Reduce":
+        sdfg.add_array("root", [1], dace.int32)
+        state = sdfg.start_block
+        state.add_edge(state.add_read("root"), None, node, "_root", Memlet("root[0]"))
+    with pytest.raises(NotImplementedError, match=f"MPI cannot reduce {dtype}"):
+        sdfg.expand_library_nodes()
+
+
+@pytest.mark.parametrize("dtype", [dace.float16, dace.bfloat16])
+def test_block_gather_refuses_only_the_reduction_of_half_precision(dtype):
+    """A block gather moves its blocks, and sums them first where replicas hold parts of a block."""
+
+    @dace.program
+    def gathered(block: dtype[16]):
+        grid = dace.comm.Cart_create([2, 2])
+        whole = np.empty_like(block, shape=(32,))
+        leaders = dace.comm.Cart_sub(grid, [False, True], exact_grid=0)
+        dace.comm.BlockGather(block, whole, leaders)
+        return whole
+
+    @dace.program
+    def summed(block: dtype[16]):
+        grid = dace.comm.Cart_create([2, 2])
+        whole = np.empty_like(block, shape=(32,))
+        leaders = dace.comm.Cart_sub(grid, [False, True], exact_grid=0)
+        replicas = dace.comm.Cart_sub(grid, [True, False])
+        dace.comm.BlockGather(block, whole, leaders, replicas)
+        return whole
+
+    assert "MPI_UINT16_T" in _expanded_code(gathered.to_sdfg())
+    with pytest.raises(NotImplementedError, match=f"MPI cannot reduce {dtype}"):
+        summed.to_sdfg().expand_library_nodes()
+
+
 def test_nccl_reduce_scatter_and_alltoallv_expansions():
     rs = comm.ReduceScatter("reduce_scatter", op="avg")
     rs.implementation = "NCCL"
@@ -266,6 +312,11 @@ def test_nccl_point_to_point_with_token_requests():
 
 
 if __name__ == "__main__":
+    test_block_gather_refuses_only_the_reduction_of_half_precision(dace.float16)
+    test_block_gather_refuses_only_the_reduction_of_half_precision(dace.bfloat16)
+    for refused in ("Reduce", "Allreduce", "ReduceScatter"):
+        test_mpi_refuses_to_reduce_half_precision(refused, dace.float16)
+        test_mpi_refuses_to_reduce_half_precision(refused, dace.bfloat16)
     for op in ["MPI_SUM", "avg", "max"]:
         test_reduce_scatter(op)
     test_allreduce_average()

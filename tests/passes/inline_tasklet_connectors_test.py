@@ -1,0 +1,371 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tests for the InlineTaskletConnectors pass."""
+
+import copy
+import functools
+
+import numpy as np
+
+import dace
+from dace.codegen import codegen
+from dace.sdfg import nodes as dnodes
+from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
+
+N, M = dace.symbol("N"), dace.symbol("M")
+
+
+def readable_cpu_generator(test):
+    """Only the readable generator emits a tasklet whose connectors the pass inlined."""
+
+    @functools.wraps(test)
+    def run(*args, **kwargs):
+        with dace.config.set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
+            return test(*args, **kwargs)
+
+    return run
+
+
+def tasklets(sdfg):
+    return [n for st in sdfg.states() for n in st.nodes() if isinstance(n, dnodes.Tasklet)]
+
+
+@readable_cpu_generator
+def test_elementwise_inlined_and_valid():
+
+    @dace.program
+    def ew_elementwise_inlined_and_valid(A: dace.float64[M, N], B: dace.float64[M, N], C: dace.float64[M, N]):
+        C[:] = A + B
+
+    sdfg = ew_elementwise_inlined_and_valid.to_sdfg(simplify=True)
+    changed = InlineTaskletConnectors().apply_pass(sdfg, {})
+    assert changed  # at least one tasklet rewritten
+    tk = tasklets(sdfg)[0]
+    body = tk.code.as_string
+    # Connectors are gone from the body; arrays are referenced directly.
+    assert "__in1" not in body and "__in2" not in body and "__out" not in body
+    assert "A[" in body and "B[" in body and "C[" in body
+    # Array names are excluded from the tasklet's free symbols.
+    assert {"A", "B", "C"} <= set(tk.ignored_symbols)
+    sdfg.validate()
+
+
+@readable_cpu_generator
+def test_stencil_offsets():
+
+    @dace.program
+    def stencil(A: dace.float64[N], B: dace.float64[N]):
+        B[1 : N - 1] = A[0 : N - 2] + A[2:N]
+
+    sdfg = stencil.to_sdfg(simplify=True)
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    body = tasklets(sdfg)[0].code.as_string
+    # The two distinct reads of A keep their distinct per-element offsets.
+    assert "A[__i0]" in body.replace(" ", "") or "A[(__i0)]" in body.replace(" ", "")
+    assert "__i0+2" in body.replace(" ", "")
+    sdfg.validate()
+
+
+@readable_cpu_generator
+def test_idempotent():
+
+    @dace.program
+    def ew_idempotent(A: dace.float64[N], B: dace.float64[N], C: dace.float64[N]):
+        C[:] = A + B
+
+    sdfg = ew_idempotent.to_sdfg(simplify=True)
+    first = InlineTaskletConnectors().apply_pass(sdfg, {})
+    assert first
+    second = InlineTaskletConnectors().apply_pass(sdfg, {})
+    assert second is None  # nothing left to inline
+
+
+@readable_cpu_generator
+def test_wcr_output_not_inlined():
+    # A WCR output connector is not inlined
+    @dace.program
+    def red(A: dace.float64[N], s: dace.float64[1]):
+        s[0] = np.sum(A)
+
+    sdfg = red.to_sdfg(simplify=True)
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    sdfg.validate()
+    # The reducing tasklet still names its output connector
+    for st in sdfg.states():
+        for n in st.nodes():
+            if isinstance(n, dnodes.Tasklet):
+                for e in st.out_edges(n):
+                    if e.data.wcr is not None and e.src_conn:
+                        assert e.src_conn in n.code.as_string
+
+
+@readable_cpu_generator
+# Reproducer: fix: keep shadowed connectors out of tasklet inlining (037f790973)
+def test_shadowed_connector_not_inlined():
+
+    # A connector named like a lambda parameter is not inlined
+    @dace.program
+    def lamb(A: dace.float64[N], B: dace.float64[N], C: dace.float64[N]):
+        for i in dace.map[0:N]:
+            with dace.tasklet:
+                a >> A[i]
+                b << B[i]
+                c << C[i]
+                f = lambda a, b: a + b
+                a = f(b, c)
+
+    sdfg = lamb.to_sdfg(simplify=True)
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    tk = tasklets(sdfg)[0]
+    body = tk.code.as_string
+    assert "A[" not in body and "B[" not in body
+    assert "a" in body and "b" in body
+    # The unshadowed connector is still inlined.
+    assert "C[" in body and "c" not in body
+    assert not ({"A", "B"} & set(tk.ignored_symbols))
+    assert "C" in set(tk.ignored_symbols)
+    sdfg.validate()
+
+
+def read_after_write_sdfg(name: str, read_index: str, body: str = "o_x = x_in + 1.0\no_y = x_in * 2.0") -> dace.SDFG:
+    """``o_x`` writes ``X[2 * i]``, then ``o_y`` reads ``X[<read_index>]`` through ``x_in``."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("X", [2 * N], dace.float64)
+    sdfg.add_array("Y", [N], dace.float64)
+    state = sdfg.add_state()
+    me, mx = state.add_map("m", dict(i="0:N"))
+    tasklet = state.add_tasklet("rw", {"x_in": None}, {"o_x": None, "o_y": None}, body)
+    state.add_memlet_path(state.add_read("X"), me, tasklet, dst_conn="x_in", memlet=dace.Memlet(f"X[{read_index}]"))
+    state.add_memlet_path(tasklet, mx, state.add_write("X"), src_conn="o_x", memlet=dace.Memlet("X[2 * i]"))
+    state.add_memlet_path(tasklet, mx, state.add_write("Y"), src_conn="o_y", memlet=dace.Memlet("Y[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+@readable_cpu_generator
+def test_a_read_of_an_element_another_output_writes_keeps_its_copy():
+    """Inlined, ``o_y`` would read the ``X[2i]`` that ``o_x`` just wrote."""
+    sdfg = read_after_write_sdfg("inline_aliased_read", "2 * i")
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    assert "x_in" in tasklets(sdfg)[0].code.as_string
+
+    n = 5
+    X = np.random.default_rng(3).standard_normal(2 * n)
+    x_inout = X.copy()
+    Y = np.zeros(n)
+    sdfg(X=x_inout, Y=Y, N=n)
+    assert np.array_equal(x_inout[0::2], X[0::2] + 1.0)
+    assert np.array_equal(Y, X[0::2] * 2.0)
+
+
+@readable_cpu_generator
+def test_a_read_disjoint_from_another_outputs_write_is_inlined():
+    sdfg = read_after_write_sdfg("inline_disjoint_read", "2 * i + 1")
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    body = tasklets(sdfg)[0].code.as_string
+    assert "x_in" not in body and "o_x" not in body
+
+    n = 5
+    X = np.random.default_rng(4).standard_normal(2 * n)
+    x_inout = X.copy()
+    Y = np.zeros(n)
+    sdfg(X=x_inout, Y=Y, N=n)
+    assert np.array_equal(x_inout[0::2], X[1::2] + 1.0)
+    assert np.array_equal(Y, X[1::2] * 2.0)
+
+
+@readable_cpu_generator
+def test_a_read_that_precedes_the_aliased_write_is_inlined():
+    sdfg = read_after_write_sdfg("inline_read_before_write", "2 * i", body="o_y = x_in * 2.0\no_x = x_in + 1.0")
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    body = tasklets(sdfg)[0].code.as_string
+    assert "x_in" not in body and "o_x" not in body and "o_y" not in body
+
+    n = 5
+    X = np.random.default_rng(5).standard_normal(2 * n)
+    x_inout = X.copy()
+    Y = np.zeros(n)
+    sdfg(X=x_inout, Y=Y, N=n)
+    assert np.array_equal(x_inout[0::2], X[0::2] + 1.0)
+    assert np.array_equal(Y, X[0::2] * 2.0)
+
+
+@readable_cpu_generator
+def test_a_read_after_the_aliased_write_inside_one_branch_keeps_its_copy():
+    branch = "if x_in > -1e300:\n    o_x = x_in + 1.0\n    o_y = x_in * 2.0\nelse:\n    o_x = x_in\n    o_y = x_in"
+    sdfg = read_after_write_sdfg("inline_branch_read_after_write", "2 * i", body=branch)
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    assert "x_in" in tasklets(sdfg)[0].code.as_string
+
+    n = 5
+    X = np.random.default_rng(6).standard_normal(2 * n)
+    x_inout = X.copy()
+    Y = np.zeros(n)
+    sdfg(X=x_inout, Y=Y, N=n)
+    assert np.array_equal(x_inout[0::2], X[0::2] + 1.0)
+    assert np.array_equal(Y, X[0::2] * 2.0)
+
+
+def keyword_named_input_sdfg():
+    """A writer and a reader of a length-1 transient, with the input array named ``in``."""
+    sdfg = dace.SDFG("keyword_named_input")
+    state = sdfg.add_state()
+    sdfg.add_array("in", [1], dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_transient("A", [1], dace.float64)
+    read, mid, write = state.add_access("in"), state.add_access("A"), state.add_access("out")
+    writer = state.add_tasklet("comp1", {"x"}, {"a"}, "a = x + 1")
+    reader = state.add_tasklet("comp2", {"a"}, {"y"}, "y = a * 2")
+    state.add_edge(read, None, writer, "x", dace.Memlet("in[0]"))
+    state.add_edge(writer, "a", mid, None, dace.Memlet("A[0]"))
+    state.add_edge(mid, None, reader, "a", dace.Memlet("A[0]"))
+    state.add_edge(reader, "y", write, None, dace.Memlet("out[0]"))
+    sdfg.validate()
+    return sdfg
+
+
+@readable_cpu_generator
+def test_a_container_named_like_a_python_keyword_is_not_inlined():
+    """A connector reading the container ``in`` is not inlined; the transient beside it is."""
+    sdfg = keyword_named_input_sdfg()
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    bodies = {tk.label: tk.code.as_string for tk in tasklets(sdfg)}
+    assert "in[" not in bodies["comp1"], bodies["comp1"]
+    assert "x" in bodies["comp1"], "the connector reading `in` must stay classic"
+    assert "A" in bodies["comp1"], "the transient is still inlinable"
+    sdfg.validate()
+
+
+@readable_cpu_generator
+def test_the_writer_and_the_reader_of_a_transient_agree():
+    """A container is inlined in its reader only if its writer is inlined too, checked on the generated code."""
+
+    sdfg = keyword_named_input_sdfg()
+    code = [obj for obj in codegen.generate_code(sdfg) if obj.language == "cpp"][0].clean_code
+    body = code.split("_internal(")[1].split("DACE_EXPORTED")[0]
+    assert "A" in body, body
+    declares = [line for line in body.splitlines() if "A" in line and ("double A" in line or "A[" in line)]
+    assert declares, f"the transient A is used but never declared:\n{body}"
+
+
+@readable_cpu_generator
+def test_the_keyword_named_program_still_computes():
+    sdfg = keyword_named_input_sdfg()
+    out = np.array([0.0])
+    sdfg(**{"in": np.array([3.0]), "out": out})
+    assert out[0] == 8.0, out
+
+
+def argument_with_a_cpp_reader(transient: bool) -> tuple[dace.SDFG, dnodes.Tasklet]:
+    """``B = 2 * A`` in Python next to ``C = A`` in C++, and that Python tasklet."""
+    sdfg = dace.SDFG(f"cpp_reader_{transient}")
+    for name in "ABCD":
+        sdfg.add_array(name, [8], dace.complex128, transient=transient and name == "A")
+    first = sdfg.add_state()
+    first.add_mapped_tasklet(
+        "fill", {"i": "0:8"}, {"d": dace.Memlet("D[i]")}, "a = d", {"a": dace.Memlet("A[i]")}, external_edges=True
+    )
+    state = sdfg.add_state_after(first)
+    double, _, _ = state.add_mapped_tasklet(
+        "double", {"i": "0:8"}, {"a": dace.Memlet("A[i]")}, "b = 2 * a", {"b": dace.Memlet("B[i]")}, external_edges=True
+    )
+    state.add_mapped_tasklet(
+        "copy",
+        {"i": "0:8"},
+        {"a": dace.Memlet("A[i]")},
+        "c = a;",
+        {"c": dace.Memlet("C[i]")},
+        language=dace.Language.CPP,
+        external_edges=True,
+    )
+    return sdfg, double
+
+
+@readable_cpu_generator
+def test_a_cpp_reader_keeps_no_copy_of_an_argument_in_other_tasklets():
+    sdfg, double = argument_with_a_cpp_reader(transient=False)
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    assert "A[i]" in double.code.as_string, double.code.as_string
+
+
+@readable_cpu_generator
+def test_a_cpp_reader_keeps_a_transient_classic_everywhere():
+    sdfg, double = argument_with_a_cpp_reader(transient=True)
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    assert "A[" not in double.code.as_string, double.code.as_string
+
+
+@readable_cpu_generator
+def test_an_argument_inlined_next_to_a_cpp_reader_computes():
+    for transient in (False, True):
+        sdfg, _ = argument_with_a_cpp_reader(transient)
+        values = np.arange(8) + 1j
+        a, b, c = np.zeros(8, complex), np.zeros(8, complex), np.zeros(8, complex)
+        sdfg(D=values.copy(), B=b, C=c, **({} if transient else {"A": a}))
+        assert np.array_equal(b, 2 * values) and np.array_equal(c, values), (transient, b, c)
+
+
+@readable_cpu_generator
+def test_a_value_read_before_a_cpp_tasklet_overwrites_its_element_stays_the_old_one():
+    sdfg = dace.SDFG("old_value_next_to_cpp_writer")
+    sdfg.add_array("A", [8], dace.complex128)
+    sdfg.add_array("B", [8], dace.complex128)
+    sdfg.add_transient("old", [1], dace.complex128)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("overwrite", {"i": "0:8"})
+    keep = state.add_tasklet("keep", {"a"}, {"o"}, "o = a")
+    overwrite = state.add_tasklet("overwrite", {"o"}, {"a"}, "a = 10.0 * o;", language=dace.Language.CPP)
+    use = state.add_tasklet("use", {"o"}, {"b"}, "b = o")
+    old = state.add_access("old")
+    state.add_memlet_path(state.add_read("A"), entry, keep, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_edge(keep, "o", old, None, dace.Memlet("old[0]"))
+    state.add_edge(old, None, overwrite, "o", dace.Memlet("old[0]"))
+    state.add_edge(old, None, use, "o", dace.Memlet("old[0]"))
+    state.add_nedge(overwrite, use, dace.Memlet())
+    state.add_memlet_path(overwrite, exit_node, state.add_write("A"), src_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(use, exit_node, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
+    planned = copy.deepcopy(sdfg)
+    InlineTaskletConnectors().apply_pass(planned, {})
+    assert "A[i]" in next(t for t in tasklets(planned) if t.label == "keep").code.as_string
+    values = np.arange(8) + 1j
+    a, b = values.copy(), np.zeros(8, complex)
+    sdfg(A=a, B=b)
+    assert np.array_equal(b, values) and np.array_equal(a, 10 * values), (a, b)
+
+
+@readable_cpu_generator
+def test_a_read_after_a_dynamic_write_of_its_element_keeps_its_copy():
+    """A dynamic output stores where it is assigned, before ``o_y`` reads ``x_in``."""
+    sdfg = read_after_write_sdfg("inline_read_after_dynamic_write", "2 * i")
+    state = sdfg.start_state
+    rw = tasklets(sdfg)[0]
+    for edge in state.memlet_path(next(e for e in state.out_edges(rw) if e.src_conn == "o_x")):
+        edge.data.dynamic = True
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    assert "x_in" in rw.code.as_string
+
+    values = np.arange(10, dtype=np.float64)
+    x_inout, y = values.copy(), np.zeros(5)
+    sdfg(X=x_inout, Y=y, N=5)
+    assert np.array_equal(x_inout[0::2], values[0::2] + 1.0) and np.array_equal(y, values[0::2] * 2.0), (x_inout, y)
+
+
+if __name__ == "__main__":
+    test_elementwise_inlined_and_valid()
+    test_stencil_offsets()
+    test_idempotent()
+    test_wcr_output_not_inlined()
+    test_shadowed_connector_not_inlined()
+    test_a_container_named_like_a_python_keyword_is_not_inlined()
+    test_the_writer_and_the_reader_of_a_transient_agree()
+    test_the_keyword_named_program_still_computes()
+    test_a_read_of_an_element_another_output_writes_keeps_its_copy()
+    test_a_read_disjoint_from_another_outputs_write_is_inlined()
+    test_a_read_that_precedes_the_aliased_write_is_inlined()
+    test_a_read_after_the_aliased_write_inside_one_branch_keeps_its_copy()
+    test_a_cpp_reader_keeps_no_copy_of_an_argument_in_other_tasklets()
+    test_a_cpp_reader_keeps_a_transient_classic_everywhere()
+    test_an_argument_inlined_next_to_a_cpp_reader_computes()
+    test_a_value_read_before_a_cpp_tasklet_overwrites_its_element_stays_the_old_one()
+    test_a_read_after_a_dynamic_write_of_its_element_keeps_its_copy()
+    print("ok")

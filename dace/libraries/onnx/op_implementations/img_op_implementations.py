@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 import functools
 
@@ -105,29 +106,29 @@ class PureMaxPool2D(ONNXForward):
             outputs={"__Y": dace.pointer(Y.dtype)},
             code=f"""
             // Initialize output with minimum value
-            for (int b = 0; b < {batch_size}; b++) {{
-                for (int c = 0; c < {num_channels}; c++) {{
-                    for (int out_x = 0; out_x < {output_size_x}; out_x++) {{
-                        for (int out_y = 0; out_y < {output_size_y}; out_y++) {{
-                            __Y[b * {Y.strides[0]} + c * {Y.strides[1]} + out_x * {Y.strides[2]} + out_y * {Y.strides[3]}] = {dtypes.min_value(Y.dtype)};
+            for (int __px_b = 0; __px_b < {batch_size}; __px_b++) {{
+                for (int __px_c = 0; __px_c < {num_channels}; __px_c++) {{
+                    for (int __px_out_x = 0; __px_out_x < {output_size_x}; __px_out_x++) {{
+                        for (int __px_out_y = 0; __px_out_y < {output_size_y}; __px_out_y++) {{
+                            __Y[__px_b * {Y.strides[0]} + __px_c * {Y.strides[1]} + __px_out_x * {Y.strides[2]} + __px_out_y * {Y.strides[3]}] = {dtypes.min_value(Y.dtype)};
                         }}
                     }}
                 }}
             }}
 
             // Main max pooling computation
-            for (int b = 0; b < {batch_size}; b++) {{
-                for (int c = 0; c < {num_channels}; c++) {{
-                    for (int out_x = 0; out_x < {output_size_x}; out_x++) {{
-                        for (int out_y = 0; out_y < {output_size_y}; out_y++) {{
-                            for (int hx = 0; hx < {filter_hx}; hx++) {{
-                                for (int hy = 0; hy < {filter_hy}; hy++) {{
-                                    int sx = hx + out_x * {stride_x} - {pad_x};
-                                    int sy = hy + out_y * {stride_y} - {pad_y};
+            for (int __px_b = 0; __px_b < {batch_size}; __px_b++) {{
+                for (int __px_c = 0; __px_c < {num_channels}; __px_c++) {{
+                    for (int __px_out_x = 0; __px_out_x < {output_size_x}; __px_out_x++) {{
+                        for (int __px_out_y = 0; __px_out_y < {output_size_y}; __px_out_y++) {{
+                            for (int __px_hx = 0; __px_hx < {filter_hx}; __px_hx++) {{
+                                for (int __px_hy = 0; __px_hy < {filter_hy}; __px_hy++) {{
+                                    int __px_sx = __px_hx + __px_out_x * {stride_x} - {pad_x};
+                                    int __px_sy = __px_hy + __px_out_y * {stride_y} - {pad_y};
 
-                                    if (0 <= sx && sx < {input_size_x} && 0 <= sy && sy < {input_size_y}) {{
-                                        float input_val = __X[b * {X.strides[0]} + c * {X.strides[1]} + sx * {X.strides[2]} + sy * {X.strides[3]}];
-                                        float& output_val = __Y[b * {Y.strides[0]} + c * {Y.strides[1]} + out_x * {Y.strides[2]} + out_y * {Y.strides[3]}];
+                                    if (0 <= __px_sx && __px_sx < {input_size_x} && 0 <= __px_sy && __px_sy < {input_size_y}) {{
+                                        float input_val = __X[__px_b * {X.strides[0]} + __px_c * {X.strides[1]} + __px_sx * {X.strides[2]} + __px_sy * {X.strides[3]}];
+                                        float& output_val = __Y[__px_b * {Y.strides[0]} + __px_c * {Y.strides[1]} + __px_out_x * {Y.strides[2]} + __px_out_y * {Y.strides[3]}];
                                         output_val = max(output_val, input_val);
                                     }}
                                 }}
@@ -285,11 +286,11 @@ class PureConv2D(ONNXForward):
         {
             f'''
         // Initialize with bias
-        for (int b = 0; b < {batch_size}; b++) {{
-            for (int m = 0; m < {num_filters}; m++) {{
-                for (int out_x = 0; out_x < {output_size_x}; out_x++) {{
-                    for (int out_y = 0; out_y < {output_size_y}; out_y++) {{
-                        __Y[b * {Y.strides[0]} + m * {Y.strides[1]} + out_x * {Y.strides[2]} + out_y * {Y.strides[3]}] = __B[m];
+        for (int __px_b = 0; __px_b < {batch_size}; __px_b++) {{
+            for (int __px_m = 0; __px_m < {num_filters}; __px_m++) {{
+                for (int __px_out_x = 0; __px_out_x < {output_size_x}; __px_out_x++) {{
+                    for (int __px_out_y = 0; __px_out_y < {output_size_y}; __px_out_y++) {{
+                        __Y[__px_b * {Y.strides[0]} + __px_m * {Y.strides[1]} + __px_out_x * {Y.strides[2]} + __px_out_y * {Y.strides[3]}] = __B[__px_m];
                     }}
                 }}
             }}
@@ -298,11 +299,11 @@ class PureConv2D(ONNXForward):
             if B is not None
             else f'''
         // Zero-initialize output
-        for (int b = 0; b < {batch_size}; b++) {{
-            for (int m = 0; m < {num_filters}; m++) {{
-                for (int out_x = 0; out_x < {output_size_x}; out_x++) {{
-                    for (int out_y = 0; out_y < {output_size_y}; out_y++) {{
-                        __Y[b * {Y.strides[0]} + m * {Y.strides[1]} + out_x * {Y.strides[2]} + out_y * {Y.strides[3]}] = 0;
+        for (int __px_b = 0; __px_b < {batch_size}; __px_b++) {{
+            for (int __px_m = 0; __px_m < {num_filters}; __px_m++) {{
+                for (int __px_out_x = 0; __px_out_x < {output_size_x}; __px_out_x++) {{
+                    for (int __px_out_y = 0; __px_out_y < {output_size_y}; __px_out_y++) {{
+                        __Y[__px_b * {Y.strides[0]} + __px_m * {Y.strides[1]} + __px_out_x * {Y.strides[2]} + __px_out_y * {Y.strides[3]}] = 0;
                     }}
                 }}
             }}
@@ -311,38 +312,40 @@ class PureConv2D(ONNXForward):
         }
 
         // Main grouped convolution computation
-        for (int b = 0; b < {batch_size}; b++) {{
-            for (int g = 0; g < {groups}; g++) {{
+        for (int __px_b = 0; __px_b < {batch_size}; __px_b++) {{
+            for (int __px_g = 0; __px_g < {groups}; __px_g++) {{
                 // Each group processes a subset of input/output channels
-                int in_channel_start = g * {channels_per_group};
-                int out_channel_start = g * {filters_per_group};
+                int in_channel_start = __px_g * {channels_per_group};
+                int out_channel_start = __px_g * {filters_per_group};
 
-                for (int m = 0; m < {filters_per_group}; m++) {{
-                    int out_channel = out_channel_start + m;
+                for (int __px_m = 0; __px_m < {filters_per_group}; __px_m++) {{
+                    int out_channel = out_channel_start + __px_m;
 
-                    for (int out_x = 0; out_x < {output_size_x}; out_x++) {{
-                        for (int out_y = 0; out_y < {output_size_y}; out_y++) {{
+                    for (int __px_out_x = 0; __px_out_x < {output_size_x}; __px_out_x++) {{
+                        for (int __px_out_y = 0; __px_out_y < {output_size_y}; __px_out_y++) {{
                             // Only convolve with channels in the same group
-                            for (int c = 0; c < {channels_per_group}; c++) {{
-                                int in_channel = in_channel_start + c;
+                            for (int __px_c = 0; __px_c < {channels_per_group}; __px_c++) {{
+                                int in_channel = in_channel_start + __px_c;
 
-                                for (int hx = 0; hx < {filter_hx}; hx++) {{
-                                    for (int hy = 0; hy < {filter_hy}; hy++) {{
-                                        int sx = hx + out_x * {stride_x} - {pad_x};
-                                        int sy = hy + out_y * {stride_y} - {pad_y};
+                                for (int __px_hx = 0; __px_hx < {filter_hx}; __px_hx++) {{
+                                    for (int __px_hy = 0; __px_hy < {filter_hy}; __px_hy++) {{
+                                        int __px_sx = __px_hx + __px_out_x * {stride_x} - {pad_x};
+                                        int __px_sy = __px_hy + __px_out_y * {stride_y} - {pad_y};
 
-                                        if (0 <= sx && sx < {input_size_x} && 0 <= sy && sy < {input_size_y}) {{
+                                        if (0 <= __px_sx && __px_sx < {input_size_x} && 0 <= __px_sy && __px_sy < {
+            input_size_y
+        }) {{
                                             // Note: Weight tensor layout for grouped conv:
                                             // [num_filters, channels_per_group, filter_hx, filter_hy]
-                                            float filter = __W[out_channel * {W.strides[0]} + c * {
+                                            float filter = __W[out_channel * {W.strides[0]} + __px_c * {
             W.strides[1]
-        } + hx * {W.strides[2]} + hy * {W.strides[3]}];
-                                            float image = __X[b * {X.strides[0]} + in_channel * {X.strides[1]} + sx * {
-            X.strides[2]
-        } + sy * {X.strides[3]}];
-                                            __Y[b * {Y.strides[0]} + out_channel * {Y.strides[1]} + out_x * {
+        } + __px_hx * {W.strides[2]} + __px_hy * {W.strides[3]}];
+                                            float image = __X[__px_b * {X.strides[0]} + in_channel * {
+            X.strides[1]
+        } + __px_sx * {X.strides[2]} + __px_sy * {X.strides[3]}];
+                                            __Y[__px_b * {Y.strides[0]} + out_channel * {Y.strides[1]} + __px_out_x * {
             Y.strides[2]
-        } + out_y * {Y.strides[3]}] += filter * image;
+        } + __px_out_y * {Y.strides[3]}] += filter * image;
                                         }}
                                     }}
                                 }}

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``Cast``: the one ``CopyLibraryNode`` implementation that changes dtype."""
 
 import copy
@@ -18,6 +19,7 @@ from dace.libraries.standard.nodes.copy.expansions.tasklet import make_single_el
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.standard.nodes.copy.select import is_block_collective
 from dace.sdfg.scope import is_devicelevel_gpu
+from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -65,6 +67,9 @@ def staged_cast(node: CopyLibraryNode, parent_state: dace.SDFGState) -> dace.SDF
 
     # The inner copies' connectors are named like the wrapper's arrays, so they live one level down.
     inner = dace.SDFG(f"{ctx.sdfg.name}_cast")
+    ends = [ctx.sdfg.arrays[ctx.inp_name], ctx.sdfg.arrays[ctx.out_name]]
+    extents = [extent for end in ends for extent in (*end.shape, *end.strides)]
+    declare_parent_symbols(inner, parent_state.sdfg, [*extents, *shape], parent_state, node)
     inner.add_datadesc("src", copy.deepcopy(ctx.sdfg.arrays[ctx.inp_name]))
     inner.add_datadesc("dst", copy.deepcopy(ctx.sdfg.arrays[ctx.out_name]))
     _, stage = inner.add_transient("stage", shape, host.dtype, dtypes.StorageType.GPU_Global)

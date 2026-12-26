@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Helpers shared by the schedule-tree passes: what nodes read and write, cloning, loop headers."""
 
 import ast
@@ -198,7 +199,7 @@ def repository_of(root: tn.ScheduleTreeRoot) -> Repository:
     constants = {k: v for k, (_, v) in root.constants.items()}
     # The symbols of a tree may be given as symbol objects rather than types
     symbols = {name: s.dtype if isinstance(s, symbolic.symbol) else s for name, s in root.symbols.items()}
-    return Repository(constants, root.containers, symbols)
+    return Repository(constants, root.containers, symbols, root.facts)
 
 
 def iteration_spaces(

@@ -1,8 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 from collections.abc import Sequence
 
 import sympy as sp
+from ordered_set import OrderedSet
 
 # DaCe imports
 import dace
@@ -495,8 +497,10 @@ class BackwardPassGenerator:
 
                     bwd_edge = self._get_backward_state_edge(edge)
 
-                    # Add the condition to the edge
-                    bwd_edge.data.condition = CodeBlock(new_bwd_edge_condition)
+                    # Add the condition to the edge. The only way out of a backward state needs none,
+                    # and one on it would look like a branch that may end the program.
+                    bwd_condition = CodeBlock(new_bwd_edge_condition if len(edges_list) > 1 else "1")
+                    bwd_edge.data.condition = bwd_condition
 
                     # If there is a special case for the first iteration of the backward state
                     if forward_state in self.loop_states_view_map:
@@ -504,7 +508,7 @@ class BackwardPassGenerator:
                         bwd_loop_edge = self._get_backward_loop_state_edge(edge)
 
                         # Add the same condition to the edge
-                        bwd_loop_edge.data.condition = CodeBlock(new_bwd_edge_condition)
+                        bwd_loop_edge.data.condition = bwd_condition
 
                     # Add the forward condition to the list to update the conditions_map dict
                     if new_bwd_edge_condition != "1":
@@ -821,7 +825,7 @@ class BackwardPassGenerator:
         These are maps that won't have an output in the backward pass and thus can be skipped from the reversal process.
         Note that we do not remove the AccessNode that the no-input map writes to.
         This is because we might need to zero out the gradient of this node.
-        If no zeroing out is necessary, the node will be removed in the reverse_subgraph function cleanup at the end.
+        If no zeroing out is necessary, the node will be removed in the _reverse_subgraph function cleanup at the end.
         """
         for node in nodes_list.copy():  # Iterate over a copy of the list to avoid modification issues
             if isinstance(node, nodes.MapEntry) and len(node.in_connectors) == 0:
@@ -851,11 +855,9 @@ class BackwardPassGenerator:
         To calculate the gradients for a node x in ``required_gradients``, we need to sum up the gradient
         contributions from every node y where x is used as an input.
         """
-        backward_nodes: set[nodes.Node] = set()
-        given_gradients_all_states = set(self.given_gradients_data)
-
-        required_gradients_all_states = set(self.required_gradients_data)
-        given_gradients_all_states = given_gradients_all_states | required_gradients_all_states
+        backward_nodes: OrderedSet[nodes.Node] = OrderedSet()
+        given_gradients_all_states = OrderedSet(self.given_gradients_data)
+        given_gradients_all_states.update(self.required_gradients_data)
 
         # Do the backward BFS iteratively
         for state in reversed(self.state_order):
@@ -863,7 +865,7 @@ class BackwardPassGenerator:
                 node for node in state if isinstance(node, nodes.AccessNode) and node.data in given_gradients_all_states
             ]
 
-            backward_nodes = {n for e in state.edge_bfs(state_given_gradients, reverse=True) for n in [e.src, e.dst]}
+            backward_nodes = ad_utils.reverse_bfs_gradient_nodes(state, state_given_gradients)
             nodes_list = list(backward_nodes)
 
             # Clean up unwanted elements
@@ -896,9 +898,7 @@ class BackwardPassGenerator:
                 )
 
                 # Do reverse BFS starting from this new set of nodes
-                backward_nodes = {
-                    n for e in state.edge_bfs(state_given_gradients, reverse=True) for n in [e.src, e.dst]
-                }
+                backward_nodes = ad_utils.reverse_bfs_gradient_nodes(state, state_given_gradients)
 
                 view_nodes = list(backward_nodes)
                 self._remove_maps_without_input_connectors(nodes_list, state)
@@ -1312,7 +1312,7 @@ class BackwardPassGenerator:
                     for impl in impls:
                         if impl.forward_can_be_applied(node, parent_graph, self.sdfg):
                             # Configure the module-level expansion class
-                            ExpansionTemplate.environments = impl.environments if hasattr(impl, "environments") else []
+                            ExpansionTemplate.environments = impl.environments
                             ExpansionTemplate._impl = impl
                             ExpansionTemplate._match_node = xf.PatternNode(type(node))
                             ExpansionTemplate.apply_to(parent_graph.parent, verify=False, _match_node=node)
@@ -1323,17 +1323,10 @@ class BackwardPassGenerator:
                 # on to the next expansion. For now we will just apply the first one that matches, prioritizing ones that
                 # have "pure" in the name
                 if isinstance(node, nodes.LibraryNode) and not (ONNX_AVAILABLE and isinstance(node, ONNXOp)):
-                    # Try to select an expansion
-                    if hasattr(node, "implementations"):
-                        implementations = node.implementations
-
-                        pure_candidates = [name for name, _ in sorted(implementations.items()) if "pure" in name]
-                        if len(pure_candidates) > 0:
-                            expansion = pure_candidates[0]
-                        else:
-                            expansion = node.implementation
-                    else:
-                        expansion = node.implementation
+                    # Try to select an expansion. Every expandable library node declares
+                    # ``implementations``; @dace.library.node refuses to register one that does not.
+                    pure_candidates = [name for name in sorted(node.implementations) if "pure" in name]
+                    expansion = pure_candidates[0] if pure_candidates else node.implementation
 
                     node.implementation = expansion
                     node.expand(parent_graph)
@@ -1577,16 +1570,25 @@ class BackwardPassGenerator:
 
                 # Output names on the forward node
                 # (for which the gradient will be connected as an input on the reverse node)
+                # An empty memlet is an ordering edge: it carries no data and no connector, so it
+                # names no gradient. Without this it contributes ``None`` to the list, which the
+                # map reversal then feeds to ``invert_map_connector``.
                 given_gradients = [
-                    edge.src_conn for edge in subgraph.out_edges(node) if ad_utils.memlet_in_subgraph(edge, subgraph)
+                    edge.src_conn
+                    for edge in subgraph.out_edges(node)
+                    if not edge.data.is_empty() and ad_utils.memlet_in_subgraph(edge, subgraph)
                 ]
 
                 # Input names on the forward node that gradients should be generated for
                 # note that the edge for the conditional is not included
+                # An empty memlet is an ordering edge: it carries no data, so it has no gradient and
+                # no ``data`` to look the descriptor up by. Tested first -- it is a field read, and
+                # it guards the dict lookup that would otherwise raise ``KeyError: None``.
                 required_gradients = [
                     edge.dst_conn
                     for edge in subgraph.in_edges(node)
-                    if ad_utils.memlet_in_subgraph(edge, subgraph)
+                    if not edge.data.is_empty()
+                    and ad_utils.memlet_in_subgraph(edge, subgraph)
                     and self.sdfg.arrays[edge.data.data].dtype != dace.bool
                 ]
 
@@ -1649,6 +1651,11 @@ class BackwardPassGenerator:
 
                     # If there is an incoming edge, we need to zero-out the gradient
                     for edge in incoming_edges:
+                        # An ordering edge writes nothing, so it overwrites nothing and there is no
+                        # gradient to clear. It also has no subset to measure.
+                        if edge.data.is_empty():
+                            continue
+
                         # Check, if possible, if the written subset is not zero
                         write_size = edge.data.subset.num_elements()
 
@@ -1739,6 +1746,12 @@ class BackwardPassGenerator:
                     # Add an empty edge to skip the conditional block
                     backward_state.add_edge(conditional_zero_out_an, None, backward_node, None, Memlet())
                 # skip connecting edges for which we don't need to generate grads.
+                continue
+
+            # An ordering edge carries no data, so there is no gradient to route back along it and
+            # no ``data`` to look the descriptor up by. Checked after the conditional-block branch
+            # above, which owns the empty edges the backward pass itself inserts.
+            if edge.data.is_empty():
                 continue
 
             # Skip connecting boolean edges
@@ -2141,8 +2154,8 @@ class BackwardPassGenerator:
         """
 
         # (1)
-        if hasattr(self.dace_node_impl, "_reverse_" + type(node).__name__):
-            reverse_method = getattr(self.dace_node_impl, f"_reverse_{type(node).__name__}")
+        reverse_method = self.dace_node_impl.reverse_dispatch.get(type(node))
+        if reverse_method is not None:
             return reverse_method(state, backward_state, node, given_gradients, required_gradients)
 
         # (2)
@@ -2160,7 +2173,8 @@ class BackwardPassGenerator:
                 given_gradients=given_gradients,
                 required_gradients=required_gradients,
             )
-            if isinstance(backward_node, nodes.LibraryNode) and hasattr(node, "schedule"):
+            # ``schedule`` is a declared Property, so ask the node's schema rather than the instance.
+            if isinstance(backward_node, nodes.LibraryNode) and "schedule" in type(node).__properties__:
                 backward_node.schedule = node.schedule
             return backward_node, backward_result
 

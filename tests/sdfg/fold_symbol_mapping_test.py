@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for folding nested-SDFG symbol mappings."""
 
 import pytest
@@ -29,6 +30,34 @@ def test_fold_symbol_mapping_preserves_assumptions(assumption, registered):
     assert nested.arrays["B"].shape[0] == n
     assert nested.arrays["B"].strides[0] == n
     assert node.symbol_mapping["N"] == n
+
+
+def folded_symbol_with_parent_fact(reassigned: bool) -> dace.SDFG:
+    """The nested SDFG of ``inner_N -> N`` after folding, where the parent declares ``N`` positive."""
+    parent = dace.SDFG("parent")
+    parent.add_symbol("N", dace.int64, predicates=frozenset({dace.symbolic.Predicate.POSITIVE}))
+    parent.add_array("A", ["N"], dace.float64)
+    before, state = parent.add_state(is_start_block=True), parent.add_state()
+    parent.add_edge(before, state, dace.InterstateEdge(assignments={"N": "N - 1"} if reassigned else {}))
+    nested = dace.SDFG("nested")
+    nested.add_symbol("inner_N", dace.int64)
+    nested.add_array("B", ["inner_N"], dace.float64)
+    nested.add_state()
+    state.add_nested_sdfg(nested, set(), set(), {"inner_N": "N"})
+    assert dealias.fold_symbol_mapping(nested) == {"inner_N": "N"}
+    return nested
+
+
+def test_fold_symbol_mapping_keeps_the_parents_facts():
+    """The folded symbol carries the sign the parent declares for it."""
+    nested = folded_symbol_with_parent_fact(reassigned=False)
+    assert nested.symbol_repo.params.predicates["N"] == {dace.symbolic.Predicate.POSITIVE}
+
+
+def test_fold_symbol_mapping_drops_facts_of_a_reassigned_symbol():
+    """The parent's fact holds for the value on entry, not for the one an interstate edge assigns before the call."""
+    nested = folded_symbol_with_parent_fact(reassigned=True)
+    assert "N" not in nested.symbol_repo.params.predicates
 
 
 def test_fold_symbol_mapping_does_not_create_spurious_view():
@@ -62,4 +91,6 @@ if __name__ == "__main__":
     for registered in [True, False]:
         test_fold_symbol_mapping_preserves_assumptions("positive", registered)
         test_fold_symbol_mapping_preserves_assumptions("nonnegative", registered)
+    test_fold_symbol_mapping_keeps_the_parents_facts()
+    test_fold_symbol_mapping_drops_facts_of_a_reassigned_symbol()
     test_fold_symbol_mapping_does_not_create_spurious_view()

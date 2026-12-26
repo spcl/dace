@@ -1,8 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import dace
+from dace import symbolic
+from dace.libraries.standard.helper import free_parameters
 from dace.sdfg import dealias
+from dace.sdfg.utils import data_in_edges, data_out_edges
 
 
 @dace.library.expansion
@@ -27,9 +31,12 @@ class ExpandGearbox(dace.transformation.ExpandTransformation):
         state = sdfg.add_state(node.name)
         input_read = state.add_read(in_edge.dst_conn)
         output_write = state.add_write(out_edge.src_conn)
-        vec_it = f"_{node.name}_w"
+        size = symbolic.pystr_to_symbolic(node.size)
+        index, vec_it, elem_it = free_parameters(
+            [f"_{node.name}_{it}" for it in ("i", "w", "e")], [*sdfg.arrays.values(), size]
+        )
         entry, exit = state.add_map(
-            node.name, {f"_{node.name}_i": f"0:{node.size}", vec_it: f"0:{gear_factor}"}, schedule=node.schedule
+            node.name, {index: f"0:{node.size}", vec_it: f"0:{gear_factor}"}, schedule=node.schedule
         )
         buffer_name = f"{node.name}_buffer"
 
@@ -62,8 +69,6 @@ class ExpandGearbox(dace.transformation.ExpandTransformation):
             nested_sdfg.add_array(buffer_name_inner, (large_veclen,), dtype, storage=out_desc.storage, transient=False)
             buffer_read = write_state.add_read(buffer_name_inner)
             buffer_write = read_state.add_write(buffer_name_inner)
-
-            elem_it = f"_{node.name}_e"
 
             if is_pack:
                 # Unpack the input vector into individual elements
@@ -142,8 +147,8 @@ class ExpandGearbox(dace.transformation.ExpandTransformation):
 
             nested_sdfg_node = state.add_nested_sdfg(
                 nested_sdfg,
-                {f"_{in_edge.dst_conn}", f"{buffer_name}_inner"},
-                {f"_{out_edge.src_conn}", f"{buffer_name}_inner"},
+                {f"_{in_edge.dst_conn}": None, f"{buffer_name}_inner": None},
+                {f"_{out_edge.src_conn}": None, f"{buffer_name}_inner": None},
             )
             buffer_read = state.add_read(buffer_name)
             buffer_write = state.add_write(buffer_name)
@@ -185,8 +190,8 @@ class ExpandGearbox(dace.transformation.ExpandTransformation):
 
             tasklet = state.add_tasklet(
                 node.name,
-                {"val_in", "buffer_in"},
-                {"val_out", "buffer_out"},
+                {"val_in": None, "buffer_in": None},
+                {"val_out": None, "buffer_out": None},
                 f"""\
 wide = buffer_in
 wide[_{node.name}_w] = val_in
@@ -267,10 +272,10 @@ class Gearbox(dace.sdfg.nodes.LibraryNode):
                 raise ValueError(f"Invalid size parameter for {self}: {size}")
         except TypeError:
             pass  # Not a constant
-        in_edge = state.in_edges(self)
+        in_edge = data_in_edges(state, self)
         if len(in_edge) != 1:
             raise ValueError(f"Expected only one input edge, found {len(in_edge)} edges.")
-        out_edge = state.out_edges(self)
+        out_edge = data_out_edges(state, self)
         if len(out_edge) != 1:
             raise ValueError(f"Expected only one output edge, found {len(out_edge)} edges.")
         in_edge = in_edge[0]

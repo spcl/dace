@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loop-cursor analysis: :class:`AssignLoopCursors` attaches
 :class:`~dace.sdfg.memlet_access_policies.loop_cursor.LoopCursor` policies to leaf memlets.
 
@@ -46,10 +47,10 @@ from dace.subsets import Range
 from dace.transformation import gpu_helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.memlet_access_policies.helpers import (
     GlobalPath,
     base_offset,
-    enclosing_loops,
     flat_addressable_array,
     flat_length,
     inner_symbols,

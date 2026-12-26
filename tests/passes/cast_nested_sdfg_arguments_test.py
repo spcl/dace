@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``CastNestedSDFGArguments``: a nested SDFG handed a container of another dtype gets a converting copy."""
 
 import json

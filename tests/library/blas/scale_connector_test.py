@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A scale that is no real literal is data: it reaches a BLAS node through ``_alpha`` or ``_beta``."""
 
 import numpy as np
@@ -91,12 +92,19 @@ CASES = ("scal", "axpy", "ger", "symv", "symm", "syrk")
 @pytest.mark.parametrize(
     "name, implementation",
     [(name, "pure") for name in CASES]
-    + [pytest.param(name, "OpenBLAS", marks=pytest.mark.lapack) for name in CASES if name != "axpy"],
+    + [pytest.param(name, "OpenBLAS", marks=pytest.mark.lapack) for name in CASES if name not in ("axpy", "symv")],
 )
 def test_a_complex_scale_reaches_the_expansion(name, implementation):
     """``1j`` on a symbolic property turns into a symbol named ``I`` that nothing defines."""
     result, reference = run_case(name, implementation, ALPHA)
     np.testing.assert_allclose(result, reference)
+
+
+@pytest.mark.lapack
+def test_openblas_symv_refuses_a_complex_matrix():
+    """CBLAS has no complex ``?symv``; the pure case above computes it."""
+    with pytest.raises(NotImplementedError, match="cblas has no complex \\?symv"):
+        run_case("symv", "OpenBLAS", ALPHA)
 
 
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
@@ -181,9 +189,10 @@ def test_a_wired_scale_survives_a_json_round_trip():
 if __name__ == "__main__":
     for implementation in ("pure", "OpenBLAS"):
         for name in CASES:
-            if name != "axpy" or implementation == "pure":
+            if implementation == "pure" or name not in ("axpy", "symv"):
                 test_a_complex_scale_reaches_the_expansion(name, implementation)
         test_gemv_reads_wired_scales(implementation)
+    test_openblas_symv_refuses_a_complex_matrix()
     test_a_complex_scale_on_a_symbolic_property_is_refused()
     test_a_zero_scale_stays_zero()
     test_simplify_keeps_a_wired_symbol()

@@ -1,95 +1,72 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+import collections
 import copy
 import itertools
-from collections.abc import Iterable
-from typing import Any
+import warnings
+from collections.abc import Collection, Iterable
+from collections.abc import Set as AbstractSet
+from typing import (
+    Any,
+)
 
 from ordered_set import OrderedSet
 
 import dace
-from dace import data, dtypes, properties, subsets, symbolic, transformation
+from dace import data, properties, subsets, symbolic, transformation
+from dace import graphlib as nx
 from dace.sdfg import SDFG, SDFGState, dealias, graph, nodes, propagation
+from dace.sdfg.analysis import cfg as cfg_analysis
+from dace.sdfg.state import BreakBlock, ContinueBlock, ControlFlowRegion, LoopRegion, ReturnBlock, SymbolResolver
 from dace.sdfg.type_inference import infer_expr_type
+from dace.sdfg.utils import data_in_edges
 from dace.transformation.dataflow import map_fusion_helper as mfhelper
+
+
+def swept_range(sub: subsets.Range | None, ivar: str, lo, hi) -> subsets.Range | None:
+    """Box ``sub`` covers as ``ivar`` runs over ``[lo, hi]`` with affine bounds, or ``None``."""
+    if sub is None or lo is None or hi is None:
+        return None
+    itersym = symbolic.symbol(ivar)
+    ranges = []
+    for begin, end, step in sub.ndrange():
+        if step != 1:
+            return None
+        bounds = []
+        for bound, pick_low in ((begin, True), (end, False)):
+            expr = symbolic.pystr_to_symbolic(str(bound))
+            coeff = expr.diff(itersym)
+            if coeff.free_symbols or expr.diff(itersym, 2) != 0:
+                return None
+            low, high = (lo, hi) if coeff >= 0 else (hi, lo)
+            bounds.append(expr.subs(itersym, low if pick_low else high))
+        ranges.append((bounds[0], bounds[1], 1))
+    return subsets.Range(ranges)
 
 
 @properties.make_properties
 class MapFusionVertical(transformation.SingleStateTransformation):
-    """Implements the vertical Map fusion transformation.
+    """Fuse vertically adjacent Maps: ``MapExit -> AccessNode -> MapEntry``.
 
-    The transformation will match the pattern `MapExit -> (A) -> MapEntry`, i.e., two Maps that have
-    a linear dependency with one another.
-    From a high level perspective it will remove the MapExit node of the first and the MapEntry node
-    of the second Map. It will then rewire and modify the Memlets such that the data flow bypasses the
-    intermediate node. For this a new intermediate node will be created, which is much smaller because
-    it has no longer to store the whole output of the first Map, but only the data that is produced by
-    a single iteration of the first Map. The transformation will then remove the old intermediate.
-    Thus by merging the two Maps together the transformation will reduce the memory footprint. It is
-    important that it is not always possible to fully remove the intermediate node. For example the
-    data might be used somewhere else. In this case the intermediate will become an output of the Map.
+    The first Map's exit and the second Map's entry become one Map. Their iteration
+    spaces must match, each intermediate must be read and written pointwise without
+    read/write conflicts, and only data unused downstream may be removed; shared
+    intermediates are rebuilt after the fused Map. In-place updates stay on the
+    second Map's output. By default ``strict_dataflow`` preserves shape-1 dimensions
+    and refuses shared intermediates read further downstream; relaxed mode admits
+    more guarded ordering and safely separated or pointwise in-place updates.
+    ``only_inner_maps`` / ``only_toplevel_maps`` restrict scope depth, and the
+    ``require_*`` flags constrain accepted intermediates. If a pipeline supplies
+    ``FindSingleUseData``, shared-data decisions use that cache instead of a scan.
 
-    An example would be the following:
-    ```python
-    for i in range(N):
-        T[i] = foo(A[i])
-    for j in range(N):
-        B[j] = bar(T[j])
-    ```
-    which would be translated into:
-    ```python
-    for i in range(N):
-        temp: scalar = foo(A[i])
-        B[i] = bar(temp)
-    ```
-
-    The checks that two Maps can be fused are quite involved, however, they essentially check:
-    * If the two Maps cover the same iteration space, essentially have the same start, stop and
-        iteration , see `find_parameter_remapping()`.
-    * Furthermore, they verify if the new fused Map did not introduce read write conflict,
-        essentially it tests if the data is pointwise, i.e., what is read is also written,
-        see `has_read_write_dependency()`.
-    * Then it will examine the intermediate data. This will essentially test if the data that
-        is needed by a single iteration of the second Map is produced by a single iteration of
-        the first Map, see `partition_first_outputs()`.
-
-    By default `strict_dataflow` is enabled. In this mode the transformation is more conservative.
-    The main difference is, that it will not adjust the subsets of the intermediate, i.e., turning
-    an array with shape `(1, 1, 1, 1)` into a scalar. Furthermore, shared intermediates, see
-    `partition_first_outputs()` will only be created if the data is not referred downstream in
-    the dataflow.
-
-    In order to determine if an intermediate can be removed or has to be kept, it is in general
-    necessary to scan the whole SDFG, which is the default behaviour. There are two ways to
-    speed this up. The first way is to use the transformation inside a pipeline, which includes
-    the `FindSingleUseData` analysis pass, see note below. If the result of the pass is present
-    then the transformation will use it  to determine if a intermediate can be removed.
-    The second way is to specify `assume_always_shared`, which instruct the transformation to
-    assume that the intermediate is shared, i.e., will become an output of the fused Map.
-    The downside of this is, that dead dataflow, i.e., writes that are not needed, are generated.
-
-    :param only_inner_maps: Only match Maps that are internal, i.e., inside another Map.
-    :param only_toplevel_maps: Only consider Maps that are at the top.
-    :param strict_dataflow: Which dataflow mode should be used, see above.
-    :param assume_always_shared: Handle all intermediate nodes as if they were classified as
-        "shared", see `partition_first_outputs()` for more.
-    :param require_exclusive_intermediates: If `True` then the transformation will only apply
-        if all intermediates are "exclusive", i.e., can be removed, see `partition_first_outputs()`.
-    :param require_all_intermediates: If `True` then the transformation will only apply if
-        all outputs of the first Map are intermediate, i.e., are consumed by the second Map.
-    :param consolidate_edges_only_if_not_extending: If `True` the transformation will only
-        consolidate edges if this does not lead to an extension of the subset.
-    :param never_consolidate_edges: If `False`, the default, the function will never
-        try to consolidate the edges. Thus Maps might have multiple connectors that
-        goes to the same AccessNode.
-
-    :note: This transformation modifies more nodes than it matches.
-    :note: Because of [issue#1911](https://github.com/spcl/dace/issues/1911) the `can_be_applied()`
-        can not use the pipeline result and will thus scan the whole SDFG. The `FullMapFusion`
-        pass is not affected by this.
-    :note: `require_exclusive_intermediates` means that all intermediates, i.e., AccessNodes
-        connecting the first and second Maps, can be removed, outputs of the first Map that
-        are not consumed by the first Map are not considered. However, it means that also
-        non-transients are also affected. See `partition_first_outputs()`.
+    :param only_inner_maps: Only match Maps nested inside another Map.
+    :param only_toplevel_maps: Only match top-level Maps.
+    :param strict_dataflow: Conservatively refuse unhandled shared intermediates.
+    :param assume_always_shared: Treat every intermediate as shared.
+    :param require_exclusive_intermediates: Require all intermediates to be removable.
+    :param require_all_intermediates: Require every first-Map output to feed the second Map.
+    :param consolidate_edges_only_if_not_extending: Only reuse edges that do not widen subsets.
+    :param never_consolidate_edges: Always create fresh connectors.
     """
 
     first_map_exit = transformation.transformation.PatternNode(nodes.MapExit)
@@ -117,6 +94,13 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         desc="If `True` then the transformation will ensure a more stricter data flow.",
     )
 
+    relaxed_dataflow = properties.Property(
+        dtype=bool,
+        default=False,
+        category="Applicability",
+        desc="If `True` both Maps may update one container in place, and an ordering edge may join them, "
+        "whatever `strict_dataflow` says.",
+    )
     assume_always_shared = properties.Property(
         dtype=bool,
         default=False,
@@ -155,11 +139,19 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         desc="Only consolidate if this does not lead to an extension of the subset.",
     )
 
+    #: Set by a driving pass (`FuseMaps`): propagate the connectors a fusion changed instead of the whole Map scope, see
+    #:  `map_fusion_helper.propagate_connectors()`.
+    changed_connectors_only: bool = False
+    #: What the probes share while the SDFG is unchanged, replaced by the driving pass at every rewrite. `None` derives
+    #:  it per probe.
+    probe: mfhelper.FusionProbe | None = None
+
     def __init__(
         self,
         only_inner_maps: bool | None = None,
         only_toplevel_maps: bool | None = None,
         strict_dataflow: bool | None = None,
+        relaxed_dataflow: bool | None = None,
         assume_always_shared: bool | None = None,
         require_exclusive_intermediates: bool | None = None,
         require_all_intermediates: bool | None = None,
@@ -169,11 +161,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         **kwargs: Any,
     ) -> None:
 
-        # See comment in `is_shared_data()` for more information.
-        # NOTE: The sole reason why we allow to pass it as an (undocumented, kw-only argument)
-        #   is that we can specify it in `apply_to()` calls, were `require_exclusive_intermediates`
-        #   is `True`.
-        # NOTE: `_pipeline_result` will take precedence over this value.
+        # Undocumented `apply_to()` cache; pipeline results take precedence in `is_shared_data()`.
         self._single_use_data: dict[dace.SDFG, set[str]] | None = kwargs.pop("_single_use_data", None)
 
         super().__init__(**kwargs)
@@ -183,6 +171,8 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             self.only_inner_maps = only_inner_maps
         if strict_dataflow is not None:
             self.strict_dataflow = strict_dataflow
+        if relaxed_dataflow is not None:
+            self.relaxed_dataflow = relaxed_dataflow
         if assume_always_shared is not None:
             self.assume_always_shared = assume_always_shared
         if require_exclusive_intermediates is not None:
@@ -200,10 +190,74 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             raise ValueError(
                 "Specified `assume_always_shared` and `require_exclusive_intermediates` at the same time which is contradictory."
             )
+        # Configuration errors belong to the constructor, not `can_be_applied()`.
+        if self.only_inner_maps and self.only_toplevel_maps:
+            raise ValueError(
+                "Only one of `only_inner_maps` and `only_toplevel_maps` is allowed per MapFusionVertical instance."
+            )
 
     @classmethod
     def expressions(cls) -> Any:
         return [dace.sdfg.utils.node_path_graph(cls.first_map_exit, cls.array, cls.second_map_entry)]
+
+    @staticmethod
+    def tiled_producer_subset(
+        producer_edges: list[graph.MultiConnectorEdge[dace.Memlet]],
+        facts: symbolic.Facts,
+    ) -> subsets.Range | None:
+        """The per-iteration footprint several producer edges write into one intermediate.
+
+        The reduced intermediate must hold the bounding box of every producer's ``dst_subset``,
+        and only a tile (no holes or overlap) can be represented by that box. Non-``Range``
+        subsets and unequal total volumes are refused.
+
+        :param producer_edges: Edges entering the MapExit connector, at least one.
+        :param facts: Facts holding where the producers write.
+        :returns: The tiled bounding box, or ``None``.
+        """
+        subset: subsets.Range | None = None
+        volume = 0
+        for edge in producer_edges:
+            # Bounding-box sizing needs `Range`; a `SubsetUnion` has no box to tile.
+            if not isinstance(edge.data.dst_subset, subsets.Range):
+                return None
+            subset = (
+                edge.data.dst_subset
+                if subset is None
+                else subsets.bounding_box_union(subset, edge.data.dst_subset, facts)
+            )
+            volume += edge.data.dst_subset.num_elements()
+        if subset is None:
+            return None
+        if len(producer_edges) > 1 and symbolic.equal(volume, subset.num_elements()) is not True:
+            return None
+        return subset
+
+    @staticmethod
+    def ordering_sources_of_intermediates(
+        state: dace.SDFGState,
+        first_map_exit: nodes.MapExit,
+        intermediates: Iterable[graph.MultiConnectorEdge[dace.Memlet]],
+    ) -> OrderedSet[nodes.Node]:
+        """Sources of ordering-only edges keeping an intermediate before the second Map.
+
+        Empty memlets are happens-before edges. Fusing turns the intermediate into an output
+        of the fused Map, reversing that path, so ``apply()`` re-anchors these sources on the
+        surviving entry. ``first_map_exit`` itself is ignored.
+
+        :param state: State holding both Maps.
+        :param first_map_exit: Exit of the producer Map.
+        :param intermediates: Exclusive and shared intermediate edges.
+        :returns: Ordering-edge sources in insertion order.
+        """
+        sources: OrderedSet[nodes.Node] = OrderedSet()
+        for edge in intermediates:
+            if not isinstance(edge.dst, nodes.AccessNode):
+                continue
+            for iedge in state.in_edges(edge.dst):
+                if iedge.src is not first_map_exit and iedge.data is not None and iedge.data.is_empty():
+                    sources.add(iedge.src)
+        return sources
 
     def can_be_applied(
         self,
@@ -212,26 +266,56 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         sdfg: dace.SDFG,
         permissive: bool = False,
     ) -> bool:
-        """Tests if the matched Maps can be merged serially.
+        """Safety net around :meth:`can_be_applied_impl`.
 
-        The two Maps are mergeable iff:
-        * Checks general requirements, see `can_topologically_be_fused()`.
-        * Tests if there are read write dependencies.
-        * Tests if the decomposition exists.
+        Matching must refuse malformed or half-rewritten graphs without raising; structural
+        probes can still hit cycle or missing-symbol errors. The caught refusal is warned so
+        swallowed defects stay visible. ``apply()`` is intentionally unwrapped.
         """
-        # NOTE: The after this point it is not legal to access the matched nodes
+        try:
+            return self.can_be_applied_impl(graph, expr_index, sdfg, permissive)
+        except (
+            ValueError,
+            RuntimeError,
+            KeyError,
+            StopIteration,
+            TypeError,
+            AttributeError,
+            AssertionError,
+        ) as exception:
+            warnings.warn(
+                f"MapFusionVertical.can_be_applied() refused a malformed match: {type(exception).__name__}: {exception}"
+            )
+            return False
+
+    def can_be_applied_impl(
+        self,
+        graph: dace.SDFGState,
+        expr_index: int,
+        sdfg: dace.SDFG,
+        permissive: bool = False,
+    ) -> bool:
+        """Whether the matched Maps are structurally fusible and dependency-free."""
+        # Matched nodes cannot be accessed after this point.
         first_map_exit: nodes.MapExit = self.first_map_exit
-        first_map_entry: nodes.MapEntry = graph.entry_node(first_map_exit)
         second_map_entry: nodes.MapEntry = self.second_map_entry
-        second_map_exit: nodes.MapExit = graph.exit_node(second_map_entry)
+        if not isinstance(first_map_exit, nodes.MapExit) or not isinstance(second_map_entry, nodes.MapEntry):
+            return False
+        if not isinstance(self.array, nodes.AccessNode):
+            return False
 
-        assert isinstance(first_map_exit, nodes.MapExit)
-        assert isinstance(second_map_entry, nodes.MapEntry)
-        assert isinstance(self.array, nodes.AccessNode)
+        # A prior rewrite in the same round may have removed matched nodes; refuse if scope lacks them.
+        # Read the cached dict without copying it per probe.
+        scope = graph._scope_dict_toparent_cached
+        if scope is None:
+            scope = graph.scope_dict()
+        if first_map_exit not in scope or second_map_entry not in scope or self.array not in scope:
+            return False
+        first_map_entry: nodes.MapEntry = scope[first_map_exit]
+        if not isinstance(first_map_entry, nodes.MapEntry):
+            return False
 
-        # Check the structural properties of the Maps. The function will return
-        #  the `dict` that describes how the parameters must be renamed (for caching)
-        #  or `None` if the maps can not be structurally fused.
+        # Structural check first (cheap refusal); it returns the parameter-renaming map or None.
         param_repl = mfhelper.can_topologically_be_fused(
             first_map_entry=first_map_entry,
             second_map_entry=second_map_entry,
@@ -239,59 +323,76 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             sdfg=sdfg,
             only_inner_maps=self.only_inner_maps,
             only_toplevel_maps=self.only_toplevel_maps,
+            scope=scope,
+            # Distinguish axes over one range by how both Maps index the intermediate.
+            preferred=mfhelper.intermediate_index_pairs(graph, first_map_exit, self.array, second_map_entry),
         )
         if param_repl is None:
             return False
 
-        # To ensures that the `{src,dst}_subset` are properly set, run initialization.
-        #  See [issue 1708](https://github.com/spcl/dace/issues/1703)
-        #  We have put it here to postpone this rather expensive function calls as much as
-        #  possible, but now we have to look at the Memlets.
-        # NOTE: Technically we would have to rerun this also in the `apply()` method, but
-        #   we do not do it, because we assume that it was called directly after
-        #   `can_be_applied()` has been called.
-        for map_entry, map_exit in [(first_map_entry, first_map_exit), (second_map_entry, second_map_exit)]:
-            inner_subgraph = graph.scope_subgraph(map_entry)
-            for edge in inner_subgraph.edges():
-                edge.data.try_initialize(sdfg, graph, edge)
-            for iedge in graph.in_edges(map_entry):
-                iedge.data.try_initialize(sdfg, graph, iedge)
-            for oedge in graph.out_edges(map_exit):
-                oedge.data.try_initialize(sdfg, graph, oedge)
+        second_map_exit: nodes.MapExit | None = mfhelper.safe_exit_node(graph, second_map_entry)
+        if second_map_exit is None:
+            return False
 
-        # Tests if there are read write dependencies that are caused by the bodies
-        #  of the Maps, such as referring to the same data. Note that this tests are
-        #  different from the ones performed by `has_read_write_dependency()`, which
-        #  only checks the data dependencies that go through the scope nodes.
+        # Whole IN_x/OUT_x connector groups are moved; a missing connector edge would split the rewrite.
+        if not all(
+            mfhelper.scope_connectors_are_sound(graph, scope_node)
+            for scope_node in (first_map_entry, first_map_exit, second_map_entry, second_map_exit)
+        ):
+            return False
+
+        # Initialize {@src,dst}_subset before reading subsets.
+        probe = mfhelper.FusionProbe() if self.probe is None else self.probe
+        for map_entry, map_exit in [(first_map_entry, first_map_exit), (second_map_entry, second_map_exit)]:
+            # Missing descriptors make initialization and later desc() calls unsafe.
+            if not probe.scope_data_is_known(graph, sdfg, map_entry, map_exit):
+                return False
+            probe.initialize_boundary(graph, sdfg, map_entry, map_exit)
+
+        # Dependencies inside the Map bodies; scope-boundary dependencies follow separately.
         if self.has_inner_read_write_dependency(
             first_map_entry=first_map_entry,
             second_map_entry=second_map_entry,
             state=graph,
             sdfg=sdfg,
+            param_repl=param_repl,
+            symbols=probe.symbols,
         ):
             return False
 
-        # Tests for read write conflicts of the two maps, this is only checking
-        #  the data that goes through the scope nodes. `has_inner_read_write_dependency()`
-        #  if used to check if there are internal dependencies.
+        # Data dependencies through the scope nodes; subsets share the first Map's facts.
+        symbols = probe.symbols
         if self.has_read_write_dependency(
             first_map_entry=first_map_entry,
             second_map_entry=second_map_entry,
             param_repl=param_repl,
             state=graph,
             sdfg=sdfg,
+            symbols=symbols,
         ):
             return False
 
-        # Two maps can be serially fused if the node decomposition exists and
-        #  at least one of the intermediate output sets is not empty. The state
-        #  of the pure outputs is irrelevant for serial Map fusion.
+        # Fusion runs at the second Map's position; an earlier read must not pass a later write.
+        if mfhelper.read_overtaken_by_write(graph, first_map_entry, first_map_exit, second_map_entry, probe):
+            return False
+
+        # Require a non-empty intermediate partition.
+        in_place = self.in_place_intermediates(
+            graph,
+            sdfg,
+            first_map_entry,
+            second_map_exit,
+            {e.dst.data for e in graph.out_edges(first_map_exit) if isinstance(e.dst, nodes.AccessNode)},
+            symbols.facts_at(graph, first_map_exit),
+        )
         output_partition = self.partition_first_outputs(
             state=graph,
             sdfg=sdfg,
             first_map_exit=first_map_exit,
             second_map_entry=second_map_entry,
             param_repl=param_repl,
+            probe=probe,
+            in_place=in_place,
         )
         if output_partition is None:
             return False
@@ -299,14 +400,125 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         if not (exclusive_outputs or shared_outputs):
             return False
 
+        # InOut intermediates are split in `apply()` so renaming leaves valid output-only connectors;
+        # split only when every inner access is a pure read or pure write. In-place intermediates keep their name.
+        intermediate_names = {
+            e.dst.data for e in (exclusive_outputs | shared_outputs) if isinstance(e.dst, nodes.AccessNode)
+        } - in_place
+        if intermediate_names:
+            for inner in mfhelper.scope_contents(graph, first_map_entry):
+                if not isinstance(inner, nodes.NestedSDFG):
+                    continue
+                for name in self.inout_connectors_into(graph, inner, intermediate_names):
+                    if not self._inout_split_is_safe(inner, name):
+                        return False
+
+        # Re-anchoring an intermediate's ordering edges on the fused entry (see `apply`) works only
+        #  while the source is not itself downstream of the Map: the edge would close a cycle, which
+        #  says the ordering and the fusion cannot both hold.
+        for src in self.ordering_sources_of_intermediates(graph, first_map_exit, exclusive_outputs | shared_outputs):
+            if probe.reaches(graph, first_map_entry, src):
+                return False
+
         return True
+
+    @staticmethod
+    def inout_connectors_into(
+        graph: dace.SDFGState, nsdfg: nodes.NestedSDFG, intermediate_names: set[str]
+    ) -> list[str]:
+        """InOut connectors of ``nsdfg`` whose output path reaches a container in ``intermediate_names``.
+        Match by the path's sink container, not by connector name."""
+        inout_conns = set(nsdfg.in_connectors) & set(nsdfg.out_connectors)
+        found: set[str] = set()
+        for edge in graph.out_edges(nsdfg):
+            if edge.src_conn not in inout_conns:
+                continue
+            sink = graph.memlet_path(edge)[-1].dst
+            if isinstance(sink, nodes.AccessNode) and sink.data in intermediate_names:
+                found.add(edge.src_conn)
+        return sorted(found)
+
+    @staticmethod
+    def _inout_split_is_safe(nsdfg: nodes.NestedSDFG, name: str) -> bool:
+        """Whether every inner access is a pure read source or pure write sink and no read can
+        run after a write; mixed access modes are refused."""
+        inner_sdfg = nsdfg.sdfg
+        if inner_sdfg is None:
+            return False
+        reading_states, writing_states = OrderedSet(), OrderedSet()
+        for state in inner_sdfg.states():
+            for n in state.nodes():
+                if not isinstance(n, nodes.AccessNode) or n.data != name:
+                    continue
+                in_d, out_d = state.in_degree(n), state.out_degree(n)
+                if not ((in_d == 0 and out_d > 0) or (in_d > 0 and out_d == 0)):
+                    return False
+                (writing_states if in_d else reading_states).add(state)
+        if not writing_states:
+            return True
+        from dace.transformation.passes.analysis import StateReachability  # Avoid import loop
+
+        # Splitting binds reads to the incoming value; a read reachable after a write (later state
+        # or next loop trip) would see stale data.
+        after = StateReachability().apply_pass(inner_sdfg, {})[inner_sdfg.cfg_id]
+        return not any(read in after.get(write, ()) for write in writing_states for read in reading_states)
+
+    @staticmethod
+    def _split_inout_for_intermediate(
+        graph: dace.SDFGState,
+        sdfg: dace.SDFG,
+        first_map_entry: nodes.MapEntry,
+        intermediate_names: set[str],
+    ) -> None:
+        """Split an InOut connector writing an intermediate into input plus fresh read-side buffer.
+
+        Inner read accesses and their outgoing memlets rename to a fresh array; the outer
+        NestedSDFG drops the old connector, adds the fresh input connector and redirects its
+        incoming edge. The original connector becomes output-only for standard renaming.
+        """
+        first_scope = graph.scope_subgraph(first_map_entry, include_entry=False, include_exit=False)
+        for inner in list(first_scope.nodes()):
+            if not isinstance(inner, nodes.NestedSDFG):
+                continue
+            for orig in MapFusionVertical.inout_connectors_into(graph, inner, intermediate_names):
+                inner_sdfg = inner.sdfg
+                if inner_sdfg is None or orig not in inner_sdfg.arrays:
+                    continue
+                # 1. Fresh inner array.
+                new_name = f"__map_fusion_split_{orig}"
+                while new_name in inner_sdfg.arrays:
+                    new_name += "_"
+                new_desc = copy.deepcopy(inner_sdfg.arrays[orig])
+                inner_sdfg._arrays[new_name] = new_desc
+                # 2. Rename inner read-side accesses + their out-edge memlets.
+                for st in inner_sdfg.states():
+                    for n in list(st.nodes()):
+                        if not isinstance(n, nodes.AccessNode) or n.data != orig:
+                            continue
+                        if st.in_degree(n) > 0:
+                            continue
+                        n.data = new_name
+                        # The whole memlet path, through the scopes below the access node too
+                        for e in st.out_edges(n):
+                            for tree_edge in st.memlet_tree(e):
+                                if tree_edge.data.data == orig:
+                                    tree_edge.data.data = new_name
+                # 3. Replace the InOut input connector on the NestedSDFG node.
+                in_type = inner.in_connectors.get(orig)
+                inner.remove_in_connector(orig)
+                inner.add_in_connector(new_name, in_type)
+                # 4. Redirect the outer edge feeding the old input connector.
+                for e in list(graph.in_edges(inner)):
+                    if e.dst_conn == orig:
+                        graph.add_edge(e.src, e.src_conn, inner, new_name, e.data)
+                        graph.remove_edge(e)
 
     def apply(
         self,
         graph: dace.SDFGState | dace.SDFG,
         sdfg: dace.SDFG,
     ) -> None:
-        # NOTE: The after this point it is not legal to access the matched nodes
+        # Matched nodes cannot be accessed after this point.
         first_map_exit: nodes.MapExit = self.first_map_exit
         second_map_entry: nodes.MapEntry = self.second_map_entry
         assert isinstance(first_map_exit, nodes.MapExit)
@@ -314,39 +526,102 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         assert isinstance(self.array, nodes.AccessNode)
         assert not (self.assume_always_shared and self.require_exclusive_intermediates)
 
-        # As in [issue 1708](https://github.com/spcl/dace/issues/1703) we should here
-        #  also initialize the edges. However, for performance reasons we do not do
-        #  it instead we hope that `can_be_applied()` was called immediately before.
-
         second_map_exit: nodes.MapExit = graph.exit_node(self.second_map_entry)
         first_map_entry: nodes.MapEntry = graph.entry_node(self.first_map_exit)
+        # The pairing `can_be_applied()` judged, read off the graph it saw
+        preferred = mfhelper.intermediate_index_pairs(graph, first_map_exit, self.array, second_map_entry)
 
-        # We have to get the scope_dict before we start mutating the graph.
+        # Rewriting offsets subsets throughout the memlet trees; initialize scope boundaries first.
+        for map_entry in (first_map_entry, second_map_entry):
+            for edge in mfhelper.scope_edges(graph, map_entry, mfhelper.scope_contents(graph, map_entry)):
+                edge.data.try_initialize(sdfg, graph, edge)
+
+        # Snapshot the scope mapping before mutating the graph.
         scope_dict: dict = graph.scope_dict().copy()
 
-        # Before we do anything we perform the renaming.
+        # Rename the second Map's parameters to the first Map's before partitioning.
         mfhelper.rename_map_parameters(
             first_map=first_map_exit.map,
             second_map=second_map_entry.map,
             second_map_entry=second_map_entry,
             state=graph,
+            preferred=preferred,
         )
 
-        # Now compute the partition. Because we have already renamed the parameters
-        #  of the second Map, there is no need to perform any renaming, thus we can
-        #  pass an empty `dict`.
+        # Parameters are already renamed, so partitioning needs no further remapping.
+        probe = mfhelper.FusionProbe() if self.probe is None else self.probe
+        facts = probe.symbols.facts_at(graph, first_map_exit)
+        in_place = self.in_place_intermediates(
+            graph,
+            sdfg,
+            first_map_entry,
+            second_map_exit,
+            {e.dst.data for e in graph.out_edges(first_map_exit) if isinstance(e.dst, nodes.AccessNode)},
+            facts,
+        )
         output_partition = self.partition_first_outputs(
             state=graph,
             sdfg=sdfg,
             first_map_exit=first_map_exit,
             second_map_entry=second_map_entry,
             param_repl=dict(),
+            probe=probe,
+            in_place=in_place,
         )
         assert output_partition is not None  # Make MyPy happy.
         pure_outputs, exclusive_outputs, shared_outputs = output_partition
         assert (not self.require_exclusive_intermediates) or (len(shared_outputs) == 0)
 
-        # Now perform the actual rewiring, we handle each partition separately.
+        # See `partition_first_outputs()`: moved behind the fused Map it would close a cycle
+        ordered: set[str] = set()
+        enclosing_entry = graph.entry_node(first_map_entry)
+        second_writes = {e.data.data for e in graph.out_edges(second_map_exit) if not e.data.is_empty()}
+        waiting = [e.dst for e in graph.out_edges(second_map_exit) if e.data.is_empty()]
+        for edge in list(pure_outputs):
+            into_second = [e for e in graph.out_edges(edge.dst) if e.dst is second_map_entry]
+            if (
+                edge.data.is_empty()
+                and isinstance(edge.dst, nodes.AccessNode)
+                and into_second
+                and all(e.data.is_empty() for e in into_second)
+                and edge.dst.data not in second_writes
+            ):
+                # The node itself stays after the fused Map: a source node would read the container's earlier value
+                for ordering in into_second:
+                    graph.remove_edge(ordering)
+                graph.remove_edge(edge)
+                pure_outputs.remove(edge)
+                graph.add_nedge(second_map_exit, edge.dst, dace.Memlet())
+            elif edge.data.is_empty() and into_second:
+                # The node's other readers ran after the first Map: they stay after the fused one
+                for reader in OrderedSet(e.dst for e in graph.out_edges(edge.dst)) - {second_map_entry}:
+                    graph.add_nedge(second_map_exit, reader, dace.Memlet())
+                graph.remove_edge(edge)
+                pure_outputs.remove(edge)
+                # A node the first Map alone ordered stays in the scope both Maps share.
+                if enclosing_entry is not None and graph.in_degree(edge.dst) == 0:
+                    graph.add_nedge(enclosing_entry, edge.dst, dace.Memlet())
+            for ordering in graph.edges_between(edge.dst, second_map_entry) if not edge.data.is_empty() else ():
+                graph.remove_edge(ordering)
+                ordered.add(edge.dst.data)
+
+        # Also before the rewiring: the reads of the first Map the second Map's writes must stay behind
+        anti_dependences = mfhelper.anti_dependences(graph, first_map_entry, second_map_exit)
+
+        # Capture ordering dependencies before rewiring removes their edges.
+        ordering_sources = self.ordering_sources_of_intermediates(
+            graph, first_map_exit, exclusive_outputs | shared_outputs
+        )
+
+        # Split InOut intermediates first so they survive standard renaming; in-place intermediates keep their name.
+        intermediate_names = {
+            e.dst.data for e in (exclusive_outputs | shared_outputs) if isinstance(e.dst, nodes.AccessNode)
+        } - in_place
+        if intermediate_names:
+            self._split_inout_for_intermediate(graph, sdfg, first_map_entry, intermediate_names)
+
+        # Rewire each partition separately.
+        rebuilt: list[str] = []
         if len(exclusive_outputs) != 0:
             self.handle_intermediate_set(
                 intermediate_outputs=exclusive_outputs,
@@ -356,6 +631,8 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 second_map_entry=second_map_entry,
                 second_map_exit=second_map_exit,
                 is_exclusive_set=True,
+                facts=facts,
+                in_place=in_place,
             )
         if len(shared_outputs) != 0:
             self.handle_intermediate_set(
@@ -366,26 +643,25 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 second_map_entry=second_map_entry,
                 second_map_exit=second_map_exit,
                 is_exclusive_set=False,
+                facts=facts,
+                in_place=in_place,
+                rebuilt=rebuilt,
             )
 
         assert pure_outputs == set(graph.out_edges(first_map_exit))
-        if len(pure_outputs) != 0:
-            mfhelper.relocate_nodes(
-                from_node=first_map_exit,
-                to_node=second_map_exit,
-                state=graph,
-                sdfg=sdfg,
-                scope_dict=scope_dict,
-                never_consolidate_edges=self.never_consolidate_edges,
-                consolidate_edges_only_if_not_extending=self.consolidate_edges_only_if_not_extending,
-            )
-
-        # Now move the input of the second Map, that has no connection to the first
-        #  Map, to the first Map. This is needed because we will later delete the
-        #  exit of the first Map (which we have essentially handled above). Now
-        #  we must handle the input of the second Map (that has no connection to the
-        #  first Map) to the input of the first Map.
+        # Always relocate: empty IN-edges are ordering dependencies not covered by `pure_outputs`.
         mfhelper.relocate_nodes(
+            from_node=first_map_exit,
+            to_node=second_map_exit,
+            state=graph,
+            sdfg=sdfg,
+            scope_dict=scope_dict,
+            never_consolidate_edges=self.never_consolidate_edges,
+            consolidate_edges_only_if_not_extending=self.consolidate_edges_only_if_not_extending,
+        )
+
+        # Move the second Map's independent inputs to the first Map before deleting its entry.
+        reused = mfhelper.relocate_nodes(
             from_node=second_map_entry,
             to_node=first_map_entry,
             state=graph,
@@ -395,12 +671,12 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             consolidate_edges_only_if_not_extending=self.consolidate_edges_only_if_not_extending,
         )
 
+        mfhelper.keep_class_line(second_map_entry, first_map_entry)
         for node_to_remove in [first_map_exit, second_map_entry]:
             assert graph.degree(node_to_remove) == 0
             graph.remove_node(node_to_remove)
 
-        # This will ensure that regardless in which order a set of fusable Maps are
-        #  processed the label of the final Map will always be the same.
+        # Order-independent label: keep the lexicographically smaller Map label.
         first_map_label = first_map_exit.map.label
         second_map_label = second_map_entry.map.label
         if second_map_label < first_map_label:
@@ -409,11 +685,24 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         # Now turn the second output node into the output node of the first Map.
         second_map_exit.map = first_map_entry.map
 
-        # If we have "consolidated" edges, i.e., reused existing edges, then the set
-        #  of that might have expanded, thus we have to propagate them. However,
-        #  in case we never consolidated, i.e., all edges were preserved, then we
-        #  can skip that step.
-        if not self.never_consolidate_edges:
+        mfhelper.keep_anti_dependences(graph, anti_dependences)
+        self.join_in_place_outputs(graph, second_map_exit, in_place | ordered)
+        for node in OrderedSet(e.dst for e in shared_outputs if e.dst.data not in in_place):
+            self.join_ordered_reads(graph, second_map_exit, node, waiting)
+        # The fused body now accesses them through nodes of its own: the analysis no longer holds for them.
+        self.forget_single_use(sdfg, in_place)
+
+        # Re-anchor ordering edges removed before rewiring.
+        already_ordered = OrderedSet(iedge.src for iedge in graph.in_edges(first_map_entry) if iedge.data.is_empty())
+        for src in ordering_sources:
+            if src not in already_ordered:
+                graph.add_edge(src, None, first_map_entry, None, dace.Memlet())
+
+        # Propagate only connectors reused by consolidation; otherwise propagate the whole scope.
+        if self.changed_connectors_only:
+            mfhelper.propagate_connectors(graph, first_map_entry, reused)
+            mfhelper.propagate_connectors(graph, second_map_exit, rebuilt)
+        elif not self.never_consolidate_edges:
             propagation.propagate_memlets_map_scope(sdfg, graph, first_map_entry)
 
     def partition_first_outputs(
@@ -423,6 +712,8 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         first_map_exit: nodes.MapExit,
         second_map_entry: nodes.MapEntry,
         param_repl: dict[str, str],
+        probe: mfhelper.FusionProbe | None = None,
+        in_place: AbstractSet[str] = frozenset(),
     ) -> (
         tuple[
             OrderedSet[graph.MultiConnectorEdge[dace.Memlet]],
@@ -431,168 +722,184 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         ]
         | None
     ):
-        """Partition the output edges of `first_map_exit` for serial Map fusion.
+        """Partition first-Map output edges into pure, exclusive, and shared intermediates.
 
-        The output edges of the first Map are partitioned into three distinct sets,
-        defined as follows:
-        * Pure Output Set `P`:
-            These edges exits the first Map and does not enter the second Map. These
-            outputs will be simply be moved to the output of the second Map.
-        * Exclusive Intermediate Set `E`:
-            Edges in this set leaves the first MapExit, enters an access node, from
-            where a Memlet then leads immediately to the second Map. The memory
-            referenced by this access node is not used anywhere else, thus it can
-            be removed.
-        * Shared Intermediate Set `S`:
-            These edges are very similar to the one in `E` except that they
-            are used somewhere else, thus they can not be removed and have to be
-            recreated as output of the second Map.
+        Pure outputs do not reach the second Map and move to its exit. Exclusive
+        intermediates feed only the second Map and can be removed; shared intermediates
+        are used elsewhere and are rebuilt after the fused Map. ``strict_dataflow``
+        controls shape-1 dimensions and downstream-read checks. Returns ``None`` when no
+        decomposition exists.
 
-        If strict data flow mode is enabled the function is rather strict if an
-        output can be added to either intermediate set and might fail to compute
-        the partition, even if it would exist.
-
-        :return: If such a decomposition exists the function will return the three sets
-            mentioned above in the same order. In case the decomposition does not exist,
-            i.e., the maps can not be fused the function returns `None`.
-
-        :param state: The in which the two maps are located.
-        :param sdfg: The full SDFG in which we operate.
-        :param first_map_exit: The exit node of the first Map.
-        :param second_map_entry: The entry node of the second Map.
-        :param param_repl: Use this Map to rename the parameter of the second Map, such
-            that they match the one of the first Map.
-
-        :note: The output of this function is affected by the value of `self.assume_always_shared`,
-            `require_all_intermediates` and by `self.require_exclusive_intermediates`.
+        :param state: State holding both Maps.
+        :param sdfg: Enclosing SDFG.
+        :param first_map_exit: First Map's exit node.
+        :param second_map_entry: Second Map's entry node.
+        :param param_repl: Renaming of the second Map's parameters to the first Map's.
+        :param probe: Shared probe for unchanged-state facts, if any.
+        :param in_place: Intermediate names kept in place by the fused Map.
         """
-        # The three outputs set.
         pure_outputs: set[graph.MultiConnectorEdge[dace.Memlet]] = OrderedSet()
         exclusive_outputs: set[graph.MultiConnectorEdge[dace.Memlet]] = OrderedSet()
         shared_outputs: set[graph.MultiConnectorEdge[dace.Memlet]] = OrderedSet()
 
-        # Set of intermediate nodes that we have already processed.
-        processed_inter_nodes: set[nodes.Node] = set()
+        processed_inter_nodes: OrderedSet[nodes.Node] = OrderedSet()
 
-        # Now scan all output edges of the first exit and classify them
+        # Producer and renamed consumer subsets use the first Map's parameters.
+        probe = mfhelper.FusionProbe() if probe is None else probe
+        facts = probe.symbols.facts_at(state, first_map_exit)
+
         for out_edge in state.out_edges(first_map_exit):
             intermediate_node: nodes.Node = out_edge.dst
 
-            # We already processed the node, this should indicate that we should
-            #  run simplify again, or we should start implementing this case.
-            # TODO(phimuell): Handle this case, already partially handled here.
-            if intermediate_node in processed_inter_nodes:
-                return None
+            # Multiple exits to one node are classified independently, grouped later into one reduced intermediate.
             processed_inter_nodes.add(intermediate_node)
 
-            # If the second Map is not reachable from the intermediate node, then
-            #  the output is pure and we can end here.
-            if not mfhelper.is_node_reachable_from(
-                graph=state,
-                begin=intermediate_node,
-                end=second_map_entry,
-            ):
-                if self.require_all_intermediates:  # We do not allow pure output nodes.
+            # No path to the second Map: the output is pure.
+            if not probe.reaches(state, intermediate_node, second_map_entry):
+                if self.require_all_intermediates:
                     return None
                 pure_outputs.add(out_edge)
                 continue
 
-            # We require that there is only one edge between the MapExit of the
-            #  top Map and the intermediate. We allow that the intermediate has
-            #  multiple incoming edges. We assume that there is no write conflicts.
-            # TODO(phimuell): Lift this restriction to allow multiple edges from
-            #   `first_map_exit`. It is important that this is different, but related
-            #   from the check bellow where we check the `IN_*` connectors.
+            # Relaxed: a node only ordering the second Map, which does not touch the container in its body,
+            # relays no data; the fused Map performs both accesses and `apply()` drops the ordering edges.
+            if (
+                self.relaxed_dataflow
+                and not self.require_all_intermediates
+                and isinstance(intermediate_node, nodes.AccessNode)
+                and not out_edge.data.is_empty()
+                and all(
+                    e.dst is second_map_entry and e.data.is_empty()
+                    for e in state.out_edges(intermediate_node)
+                    if e.dst is second_map_entry or probe.reaches(state, e.dst, second_map_entry)
+                )
+                and not any(
+                    isinstance(n, nodes.AccessNode) and n.data == intermediate_node.data
+                    for n in mfhelper.scope_contents(state, second_map_entry)
+                )
+            ):
+                pure_outputs.add(out_edge)
+                continue
+
+            # Only writers fed by `first_map_exit` may join; other writes would race the pieces.
             for intermediate_node_iedge in state.in_edges(intermediate_node):
-                if intermediate_node_iedge is out_edge:
+                if intermediate_node_iedge is out_edge or intermediate_node_iedge.src is first_map_exit:
                     continue
-                if intermediate_node_iedge.src is first_map_exit:
-                    return None
-                if mfhelper.is_node_reachable_from(
-                    graph=state,
-                    begin=first_map_exit,
-                    end=intermediate_node_iedge.src,
-                ):
+                if probe.reaches(state, first_map_exit, intermediate_node_iedge.src):
                     return None
 
-            # The following tests are _after_ we have determined if we have a pure
-            #  output node, because this allows us to handle more exotic pure node
-            #  cases, as handling them is essentially rerouting an edge, whereas
-            #  handling intermediate nodes is much more complicated.
-
-            # Empty Memlets are only allowed if they are in `\mathbb{P}`, which
-            #  is also the only place they really make sense (for a MapExit).
-            #  Thus if we now found an empty Memlet we reject it.
+            # Empty Memlets only make sense as pure outputs (MapExit); otherwise reject.
+            # Relaxed: ordering the first Map before the second's readers matches the fused order,
+            # provided no other reader reaches the second Map and `apply()` can re-anchor the rest.
             if out_edge.data.is_empty():
+                readers = [e.dst for e in state.out_edges(intermediate_node)]
+                if (
+                    self.relaxed_dataflow
+                    and any(reader is second_map_entry for reader in readers)
+                    and all(e.data.is_empty() for e in state.edges_between(first_map_exit, intermediate_node))
+                    and not any(
+                        reader is not second_map_entry and probe.reaches(state, reader, second_map_entry)
+                        for reader in readers
+                    )
+                ):
+                    pure_outputs.add(out_edge)
+                    continue
                 return None
 
-            # For us an intermediate node must always be an access node, because
-            #  everything else we do not know how to handle. It is important that
-            #  we do not test for non transient data here, because they can be
-            #  handled has shared intermediates.
+            # AccessNode-only, because consumers are reused as intermediates.
             if not isinstance(intermediate_node, nodes.AccessNode):
                 return None
             intermediate_desc: dace.data.Data = intermediate_node.desc(sdfg)
             if self.is_view(intermediate_desc, sdfg):
                 return None
-
-            # It can happen that multiple edges converges at the `IN_` connector
-            #  of the first MapExit, but there is only one edge leaving the exit.
-            #  This is complicate to handle, so for now we ignore it.
-            # TODO(phimuell): Handle this case properly.
-            #   To handle this we need to associate a consumer edge (the outgoing edges
-            #   of the second Map) with exactly one producer.
-            producer_edges: list[graph.MultiConnectorEdge[dace.Memlet]] = list(
-                state.in_edges_by_connector(first_map_exit, "IN_" + out_edge.src_conn[4:])
-            )
-            if len(producer_edges) > 1:
+            # Reduction handles Scalar/Array only; reject Stream/Structure/View before apply().
+            if not isinstance(intermediate_desc, (data.Scalar, data.Array)):
                 return None
 
-            # Maps a producer subset to the reduced intermediate shape. This is needed
-            #  to avoid it to recompute it again later.
-            reduced_intermediate_shape_cache: dict[subsets.Subset, tuple[int, ...]] = {}
+            # A data edge without a connector has no `IN_`/`OUT_` pair to follow into the scope.
+            if out_edge.src_conn is None or not out_edge.src_conn.startswith("OUT_"):
+                return None
 
-            # Now check the constraints we have on the producers.
-            #   - The source of the producer can not be a view (we do not handle this)
-            #   - The edge shall also not be a reduction edge.
-            #   - Defined location to where they write.
-            #   - No dynamic Melets.
-            #  Furthermore, we will also extract the subsets, i.e., the location they
-            #  modify inside the intermediate array.
-            #  Since we do not allow for WCR, we do not check if the producer subsets intersects.
+            # Collect all exits to this intermediate and their producers; together they must tile
+            # the reduced intermediate, and all consumers are checked against the whole group.
+            producer_edges: list[graph.MultiConnectorEdge[dace.Memlet]] = [
+                pedge
+                for oedge in state.out_edges(first_map_exit)
+                if oedge.dst is intermediate_node and oedge.src_conn is not None and oedge.src_conn.startswith("OUT_")
+                for pedge in state.in_edges_by_connector(first_map_exit, "IN_" + oedge.src_conn[4:])
+            ]
+            if not producer_edges:
+                return None
+            # In-place intermediates are not reduced; non-tiling pieces are rebuilt one by one.
+            reduced = intermediate_node.data not in in_place
+            group_subset = self.tiled_producer_subset(producer_edges, facts)
+            if group_subset is None and reduced:
+                return None
+
+            # Shape apply() will build from the whole group.
+            if group_subset is not None:
+                raw_inter_shape, reduced_inter_shape, squeezed_dims = self.compute_reduced_intermediate(
+                    producer_subset=group_subset, inter_desc=intermediate_desc
+                )
+
+            # Refuse new symbolically sized intermediates unless explicitly allowed.
+            if (
+                reduced
+                and isinstance(intermediate_desc, dace.data.Array)
+                and not self.allow_intermediates_with_symbolic_size
+            ):
+                if not all(str(dim).isdigit() for dim in reduced_inter_shape):
+                    return None
+
+            # NestedSDFG producers and their exit edges, used by the shared-mode coverage check.
+            nsdfg_producer_leaves: list[tuple[nodes.NestedSDFG, graph.MultiConnectorEdge[dace.Memlet]]] = []
+
+            # Producer constraints: no views, no WCR/Split-off reductions, no dynamic memlets,
+            # and reductions must have an admissible shape; collect written subsets for tiling.
             producer_subsets: list[subsets.Subset] = []
             for producer_edge in producer_edges:
                 if producer_edge.data.is_empty():
                     continue
                 if isinstance(producer_edge.src, nodes.AccessNode) and self.is_view(producer_edge.src, sdfg):
                     return None
-                if producer_edge.data.dynamic:
-                    # TODO(phimuell): Find out if this restriction could be lifted, but it is unlikely.
+                # Reductions and folds onto prior output are handled by fusion passes that own those shapes.
+                from dace.transformation.passes.analysis import analysis  # Avoid import loop
+
+                if analysis.resolved_at_leaf(producer_edge):
                     return None
-                if producer_edge.data.wcr is not None:
+                # Conditional producers are only safe when the consumer runs under the same guard.
+                if writes_conditionally(state, producer_edge) and not self.guarded_alike(
+                    state, producer_edge, second_map_entry
+                ):
                     return None
-                if producer_edge.data.dst_subset is None:
+                # Reduced sizing requires a Range subset.
+                if not isinstance(producer_edge.data.dst_subset, subsets.Range):
                     return None
 
-                _, reduced_inter_shape, _ = self.compute_reduced_intermediate(
+                raw_inter_shape, reduced_inter_shape, squeezed_dims = self.compute_reduced_intermediate(
                     producer_subset=producer_edge.data.dst_subset, inter_desc=intermediate_desc
                 )
 
                 # If the fused Map would create a new intermediate with symbolic size,
                 #  dynamic memory allocation may be required. Prevent this unless the
                 #  user explicitly opted in via `allow_intermediates_with_symbolic_size`.
-                if isinstance(intermediate_desc, dace.data.Array) and not self.allow_intermediates_with_symbolic_size:
+                if (
+                    reduced
+                    and isinstance(intermediate_desc, dace.data.Array)
+                    and not self.allow_intermediates_with_symbolic_size
+                ):
                     if not all(str(dim).isdigit() for dim in reduced_inter_shape):
                         return None
 
-                # If we reduce the intermediate node then we also change the underlying
-                #  memory layout, i.e. the strides. This change is not captured by the
-                #  data dependency checks. Thus we have to check them separately here.
+                # Reducing changes strides not captured by dependency checks; validate NestedSDFG use.
                 for final_producer_edge in state.memlet_tree(producer_edge).leaves():
-                    assert not final_producer_edge.data.is_empty()
+                    if final_producer_edge.data.is_empty():
+                        continue
+                    # Write-tree leaves orient producer -> MapExit; `.src` is the writer.
                     final_producer = final_producer_edge.src
                     if isinstance(final_producer, nodes.NestedSDFG):
-                        if not self._check_if_nested_sdfg_can_be_handled(
+                        final_producer_edge.data.try_initialize(sdfg, state, final_producer_edge)
+                        if reduced and not self._check_if_nested_sdfg_can_be_handled(
                             state=state,
                             sdfg=sdfg,
                             nsdfg=final_producer,
@@ -601,88 +908,87 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                             outer_edge=final_producer_edge,
                         ):
                             return None
+                        if reduced and self._nsdfg_producer_carries_intermediate(
+                            final_producer, final_producer_edge, intermediate_node, first_map_exit, sdfg
+                        ):
+                            return None
+                        nsdfg_producer_leaves.append((final_producer, final_producer_edge))
 
                 producer_subsets.append(producer_edge.data.dst_subset)
-                assert producer_subsets[-1] not in reduced_intermediate_shape_cache
-                reduced_intermediate_shape_cache[producer_subsets[-1]] = reduced_inter_shape
 
             # Check if the producer do not intersect
             if len(producer_subsets) == 1:
                 pass
             elif len(producer_subsets) == 2:
-                if producer_subsets[0].intersects(producer_subsets[1]):
+                if producer_subsets[0].intersects(producer_subsets[1], facts) is not symbolic.Truth.FALSE:
                     return None
             else:
                 for i, psbs1 in enumerate(producer_subsets):
                     for j, psbs2 in enumerate(producer_subsets):
-                        if i < j and psbs1.intersects(psbs2):
+                        if i < j and psbs1.intersects(psbs2, facts) is not symbolic.Truth.FALSE:
                             return None
 
-            # We now determine the consumers of the intermediate node. For this, we
-            #  look at the edges that leave the node and enter the second Map.
-            #  This means that we ignore the actual consumer, who are inside the
-            #  second Map scope. Instead we are only looking at the subset that the
-            #  second Map consumes. Note that we allow the second Map to be found
-            #  multiple times.
+            # Consumers are the edges leaving the intermediate into the second Map.
             found_second_map = False
             for intermediate_consumer_edge in state.out_edges(intermediate_node):
-                # If the second MapEntry is not immediately reachable from the intermediate
-                #  node, then ensure that there is no path that goes to it. Needed to
-                #  prevent cycles.
+                # A path to the second Map elsewhere would form a cycle.
                 if intermediate_consumer_edge.dst is not second_map_entry:
-                    if mfhelper.is_node_reachable_from(
-                        graph=state, begin=intermediate_consumer_edge.dst, end=second_map_entry
-                    ):
+                    if probe.reaches(state, intermediate_consumer_edge.dst, second_map_entry):
                         return None
+                    continue
+
+                # Ordering edge: no connector, and the data edge beside it already sequences the Maps.
+                if intermediate_consumer_edge.data.is_empty():
                     continue
                 found_second_map = True
 
-                # The output of the top Map can not define a dynamic Map range in the
-                #  second Map.
-                if not intermediate_consumer_edge.dst_conn.startswith("IN_"):
+                # A dynamic Map range needs a connector a consumer subset can follow.
+                if intermediate_consumer_edge.dst_conn is None or not intermediate_consumer_edge.dst_conn.startswith(
+                    "IN_"
+                ):
                     return None
 
-                # Now we look at all edges that leave the second MapEntry, i.e., the
-                #  edges that feed the data to the actual consumers and define what is
-                #  read inside the Map scope.
-                # NOTE1: The subset still uses the old iteration variables.
-                # NOTE2: In case of consumer Memlet we explicitly allow dynamic Memlets.
-                #   This is different compared to the producer Memlet, where we do not
-                #   allow such Memlets. This guarantees that the data is always present,
-                #   even if it might not be read.
+                # Consumer subsets still use the second Map's parameters; dynamic memlets are allowed
+                # here so data is considered present even if not read.
                 has_found_a_consumer = False
                 for inner_consumer_edge in state.out_edges_by_connector(
                     second_map_entry, "OUT_" + intermediate_consumer_edge.dst_conn[3:]
                 ):
-                    assert not inner_consumer_edge.data.is_empty()
+                    # An empty Memlet on a data connector is a shape the rewrite can not express.
+                    if inner_consumer_edge.data.is_empty():
+                        return None
                     consumer_subset = inner_consumer_edge.data.src_subset
-                    if consumer_subset is None:
+                    # Consumer offset computation needs a Range subset.
+                    if not isinstance(consumer_subset, subsets.Range):
                         return None
 
-                    # The consumer still uses the original symbols of the second Map, so we must rename them.
+                    # Express consumer subsets in the first Map's parameters.
                     if param_repl:
                         consumer_subset = copy.deepcopy(consumer_subset)
                         symbolic.safe_replace(mapping=param_repl, replace_callback=consumer_subset.replace)
 
-                    # Now we are checking if a single iteration of the first (top) Map
-                    #  can satisfy all data requirements of the second (bottom) Map.
-                    #  For this we look if the producer covers the consumer. It is
-                    #  important that a consumer must be covered by exactly one producer.
+                    # Every consumed element must be covered by one producer iteration.
                     prospective_producers = [
                         producer_subset
                         for producer_subset in producer_subsets
-                        if producer_subset.covers(consumer_subset)
+                        if producer_subset.covers(consumer_subset, facts)
                     ]
-                    if len(prospective_producers) != 1:
+                    # In place, uncovered elements stay valid when no other iteration writes them.
+                    if len(prospective_producers) != 1 and not (
+                        intermediate_node.data in in_place
+                        and all(e.src is first_map_exit for e in state.in_edges(intermediate_node))
+                        and self.other_iterations_miss(
+                            first_map_exit.map, list(producer_subsets), [consumer_subset], facts
+                        )
+                    ):
                         return None
-                    prospective_producer = prospective_producers[0]
-                    reduced_inter_shape = reduced_intermediate_shape_cache[prospective_producer]
 
-                    # As for the producer we have to check if the reduction of the memory
-                    #  layout of the intermediate can be handled.
+                    # Shrinking under a View or NestedSDFG requires adjusted strides and rank.
                     for final_consumer_edge in state.memlet_tree(inner_consumer_edge).leaves():
                         final_consumer = final_consumer_edge.dst
-                        if isinstance(final_consumer, nodes.NestedSDFG):
+                        if isinstance(final_consumer, nodes.AccessNode) and self.is_view(final_consumer, sdfg):
+                            return None
+                        if reduced and isinstance(final_consumer, nodes.NestedSDFG):
                             if not self._check_if_nested_sdfg_can_be_handled(
                                 state=state,
                                 sdfg=sdfg,
@@ -694,42 +1000,113 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                                 return None
 
                     has_found_a_consumer = True
-            assert found_second_map, f"Found '{intermediate_node}' which looked like a pure node, but is not one."
-            assert has_found_a_consumer
 
-            # After we have ensured coverage, we have to decide if the intermediate
-            #  node can be removed (`\mathbb{E}`) or has to be restored (`\mathbb{S}`).
-            #  Note that "removed" here means that it is reconstructed by a new
-            #  output of the second Map.
+                # A dead IN_x has no consumer subset to reroute.
+                if not has_found_a_consumer:
+                    return None
+            # Ordering edges alone do not feed the second Map.
+            if not found_second_map:
+                return None
+
+            # Decide whether the intermediate is exclusive/removable or shared/rebuilt.
             if self.is_shared_data(data=intermediate_node, state=state, sdfg=sdfg):
-                # We found a non exclusive intermediate, but we only exclusive ones were
-                #  requested. Thus the decomposition does not exist.
                 if self.require_exclusive_intermediates:
                     return None
 
-                # The intermediate data is used somewhere else, either in this or another state.
-                # NOTE: If the intermediate is shared, then we will turn it into a
-                #   sink node attached to the combined MapExit. Technically this
-                #   should be enough, even if the same data appears again in the
-                #   dataflow down streams. However, some DaCe transformations,
-                #   I am looking at you `auto_optimizer()` do not like that. Thus
-                #   if the intermediate is used further down in the same datadflow,
-                #   then we consider that the maps can not be fused. But we only
-                #   do this in the strict data flow mode.
-                if self.strict_dataflow:
+                # Strict mode refuses shared intermediates read past the fused Map; relaxed mode
+                # validates accesses per iteration instead.
+                if self.strict_dataflow and reduced:
                     if self._is_data_accessed_downstream(
                         data=intermediate_node.data,
                         graph=state,
                         begin=intermediate_node,  # is ignored itself.
+                        avoid=second_map_entry if self.relaxed_dataflow else None,
                     ):
                         return None
+
+                # Rebuilding reuses the pre-exit memlet verbatim, so it must name the intermediate.
+                if producer_edges[0].data.data != intermediate_node.data:
+                    return None
+
+                # Shared intermediates are privatized and written back. A NestedSDFG producer's
+                # connector claim may be widened beyond what its body defines; copying back
+                # undefined buffer elements would corrupt shared data, so require real coverage.
+                for nsdfg_producer, producer_leaf_edge in nsdfg_producer_leaves:
+                    if reduced and not self._nsdfg_producer_fully_defines_intermediate(
+                        nsdfg=nsdfg_producer,
+                        producer_leaf_edge=producer_leaf_edge,
+                        intermediate_node=intermediate_node,
+                        first_map_exit=first_map_exit,
+                        sdfg=sdfg,
+                    ):
+                        return None
+
                 shared_outputs.add(out_edge)
             else:
                 # The intermediate can be removed, as it is not used anywhere else.
                 exclusive_outputs.add(out_edge)
 
-        assert len(processed_inter_nodes) == sum(len(x) for x in [pure_outputs, exclusive_outputs, shared_outputs])
+        assert set(processed_inter_nodes) == {e.dst for e in (pure_outputs | exclusive_outputs | shared_outputs)}
         return (pure_outputs, exclusive_outputs, shared_outputs)
+
+    @staticmethod
+    def _in_a_cycle(state: dace.SDFGState) -> bool:
+        """Whether control flow in the SDFG of `state` can run `state` again, through a loop region or a back edge."""
+        block = state
+        while not isinstance(block, SDFG):
+            region = block.parent_graph
+            if isinstance(region, LoopRegion):
+                return True
+            if any(nx.has_path(region.nx, successor, block) for successor in region.successors(block)):
+                return True
+            block = region
+        return False
+
+    def _reduce_producer_tree(
+        self,
+        state: dace.SDFGState,
+        new_pre_exit_edge: graph.MultiConnectorEdge[dace.Memlet],
+        inter_name: str,
+        inter_desc: data.Data,
+        new_inter_name: str,
+        new_inter_desc: data.Data,
+        producer_offset: subsets.Range,
+        squeezed_dims: list[int],
+        is_scalar: bool,
+    ) -> None:
+        """Retarget one producer's memlet tree onto the reduced intermediate (offsets, squeezed dims, nested strides)."""
+        for producer_tree in state.memlet_tree(new_pre_exit_edge).traverse_children(include_self=False):
+            producer_edge = producer_tree.edge
+
+            # Ignore empty edges
+            if producer_edge.data.is_empty():
+                continue
+
+            # Preserve memlet direction: change `.data` only when it names the old intermediate.
+            if producer_edge.data.data == inter_name:
+                producer_edge.data.data = new_inter_name
+
+            # Regardless of the intrinsic direction of the Memlet, the subset we care about
+            #  is always `dst_subset`.
+            if is_scalar:
+                producer_edge.data.dst_subset = "0"
+            elif producer_edge.data.dst_subset is not None:
+                # Shift the write subset into the smaller intermediate.
+                producer_edge.data.dst_subset.offset(producer_offset, negative=True)
+                producer_edge.data.dst_subset.pop(squeezed_dims)
+
+            # A nested SDFG below the MapExit addresses the old intermediate like the one at it: its
+            #  accesses move to the reduced container's origin, not only its strides.
+            if isinstance(producer_edge.src, nodes.NestedSDFG):
+                self._updated_inner_strides_of_nested_sdfg(
+                    nsdfg=producer_edge.src,
+                    reduced_intermediate_desc=new_inter_desc,
+                    inner_data=producer_edge.src_conn,
+                    outer_edge=producer_edge,
+                    old_intermediate_desc=inter_desc,
+                    offset=producer_offset,
+                    squeezed_dims=squeezed_dims,
+                )
 
     def handle_intermediate_set(
         self,
@@ -740,192 +1117,188 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         second_map_entry: nodes.MapEntry,
         second_map_exit: nodes.MapExit,
         is_exclusive_set: bool,
+        facts: symbolic.Facts,
+        in_place: AbstractSet[str] = frozenset(),
+        rebuilt: list[str] | None = None,
     ) -> None:
-        """This function handles the intermediate sets.
-
-        The function is able to handle both the shared and exclusive intermediate
-        output set, see `partition_first_outputs()`. The main difference is that
-        in exclusive mode the intermediate nodes will be fully removed from
-        the SDFG. While in shared mode the intermediate node will be preserved.
-        The function assumes that the parameter renaming was already done.
-
-        :param intermediate_outputs: The set of outputs, that should be processed.
-        :param state: The state in which the Map is processed.
-        :param sdfg: The SDFG that should be optimized.
-        :param first_map_exit: The exit of the first/top Map.
-        :param second_map_entry: The entry of the second Map.
-        :param second_map_exit: The exit of the second Map.
-        :param is_exclusive_set: If `True` `intermediate_outputs` is the exclusive set.
-
-        :note: Before the transformation the `state` does not have to be valid and
-            after this function has run the state is (most likely) invalid.
-        """
+        """Rewrite one intermediate group: remove exclusive nodes, rebuild shared ones after the second Map.
+        Parameter renaming must already be complete; the state may be temporarily invalid during rewriting."""
 
         map_params = first_map_exit.map.params.copy()
 
-        # Now we will iterate over all intermediate edges and process them.
-        #  If not stated otherwise the comments assume that we run in exclusive mode.
+        # Group by intermediate node so multiple exit pieces share one reduced intermediate.
+        grouped: dict[nodes.AccessNode, list[graph.MultiConnectorEdge[dace.Memlet]]] = {}
         for out_edge in intermediate_outputs:
-            # This is the intermediate node that, that we want to get rid of.
-            #  In shared mode we want to recreate it after the second Map.
-            inter_node: nodes.AccessNode = out_edge.dst
+            grouped.setdefault(out_edge.dst, []).append(out_edge)
+
+        # Now we will iterate over all intermediate nodes and process them.
+        #  If not stated otherwise the comments assume that we run in exclusive mode.
+        for inter_node, out_edges in grouped.items():
+            # In shared mode recreate the intermediate after the second Map.
+            out_edge = out_edges[0]
             inter_name = inter_node.data
             inter_desc = inter_node.desc(sdfg)
 
-            # Now we will determine the shape of the new intermediate. This size of
-            #  this temporary is given by the Memlet that goes into the first MapExit.
-            pre_exit_edges = list(state.in_edges_by_connector(first_map_exit, "IN_" + out_edge.src_conn[4:]))
-            if len(pre_exit_edges) != 1:
+            # Size the new intermediate from the first Map's writes.
+            pre_exit_edges = [
+                e
+                for oedge in out_edges
+                for e in state.in_edges_by_connector(first_map_exit, "IN_" + oedge.src_conn[4:])
+            ]
+            is_in_place = inter_name in in_place
+            producer_subset = self.tiled_producer_subset(pre_exit_edges, facts)
+            if producer_subset is None and not is_in_place:
                 raise NotImplementedError
-            pre_exit_edge = pre_exit_edges[0]
-
-            (new_inter_shape_raw, new_inter_shape, squeezed_dims) = self.compute_reduced_intermediate(
-                producer_subset=pre_exit_edge.data.dst_subset,
-                inter_desc=inter_desc,
-            )
-
-            # This is the name of the new "intermediate" node that we will create.
-            #  It will only have the shape `new_inter_shape` which is basically its
-            #  output within one Map iteration.
-            # NOTE: For exclusive intermediate data there is no name collision, but
-            #   for shared intermediate there _might_ be a name collision if the
-            #   intermediate could be used in another MapFusionVertical operation.
-            new_inter_name: str = f"__map_fusion_{inter_name}"
-
-            # Now generate the intermediate data container.
-            if len(new_inter_shape) == 0:
-                assert pre_exit_edge.data.subset.num_elements() == 1
-                is_scalar = True
-                new_inter_name, new_inter_desc = sdfg.add_scalar(
-                    new_inter_name,
-                    dtype=inter_desc.dtype,
-                    transient=True,
-                    find_new_name=True,
-                )
-
+            if is_in_place:
+                new_inter_name, new_inter_desc, is_scalar = inter_name, inter_desc, False
+                # An in-place intermediate already held in a node avoids a copy onto itself;
+                # otherwise create a node so multiple pieces stay ordered.
+                held = [
+                    e.src for e in pre_exit_edges if isinstance(e.src, nodes.AccessNode) and e.src.data == inter_name
+                ]
+                if len(pre_exit_edges) == 1 and held:
+                    new_inter_node = held[0]
+                else:
+                    new_inter_node = state.add_access(inter_name, copy.copy(inter_node.debuginfo))
             else:
-                is_scalar = False
-                new_inter_name, new_inter_desc = sdfg.add_transient(
-                    new_inter_name,
-                    shape=new_inter_shape,
-                    dtype=inter_desc.dtype,
-                    find_new_name=True,
-                )
-            # We reuse the old debug information.
-            new_inter_node: nodes.AccessNode = state.add_access(new_inter_name, copy.copy(inter_node.debuginfo))
-            new_inter_desc: data.Data = sdfg.arrays[new_inter_name]
-
-            # Get the subset that defined into which part of the old intermediate
-            #  the old output edge wrote to. We need that to adjust the producer
-            #  Memlets, since they now write into the new (smaller) intermediate.
-            producer_offset = self.compute_offset_subset(
-                original_subset=pre_exit_edge.data.dst_subset,
-                intermediate_desc=inter_desc,
-                map_params=map_params,
-                producer_offset=None,
-            )
-
-            # Memlets have a lot of additional informations, to ensure that we get
-            #  all of them, we have to do it this way. The main reason for this is
-            #  to handle the case were the "Memlet reverse direction", i.e., `data`
-            #  refers to the other end of the connection than before.
-            assert pre_exit_edge.data.dst_subset is not None
-            new_pre_exit_memlet_src_subset = copy.deepcopy(pre_exit_edge.data.src_subset)
-            new_pre_exit_memlet_dst_subset = subsets.Range.from_array(new_inter_desc)
-
-            new_pre_exit_memlet = copy.deepcopy(pre_exit_edge.data)
-            new_pre_exit_memlet.data = new_inter_name
-
-            new_pre_exit_edge = state.add_edge(
-                pre_exit_edge.src,
-                pre_exit_edge.src_conn,
-                new_inter_node,
-                None,
-                new_pre_exit_memlet,
-            )
-
-            # We can update `{src, dst}_subset` only after we have inserted the
-            #  edge, this is because the direction of the Memlet might change.
-            new_pre_exit_edge.data.src_subset = new_pre_exit_memlet_src_subset
-            new_pre_exit_edge.data.dst_subset = new_pre_exit_memlet_dst_subset
-
-            # Modify the strides of the mapped data of the nested SDFG.
-            if isinstance(new_pre_exit_edge.src, nodes.NestedSDFG):
-                self._updated_inner_strides_of_nested_sdfg(
-                    nsdfg=new_pre_exit_edge.src,
-                    reduced_intermediate_desc=new_inter_desc,
-                    inner_data=new_pre_exit_edge.src_conn,
-                    outer_edge=new_pre_exit_edge,
-                    old_intermediate_desc=inter_desc,
-                    offset=producer_offset,
-                    squeezed_dims=squeezed_dims,
+                (new_inter_shape_raw, new_inter_shape, squeezed_dims) = self.compute_reduced_intermediate(
+                    producer_subset=producer_subset,
+                    inter_desc=inter_desc,
                 )
 
-            # We now handle the MemletTree defined by this edge.
-            #  The newly created edge, only handled the last collection step.
-            for producer_tree in state.memlet_tree(new_pre_exit_edge).traverse_children(include_self=False):
-                producer_edge = producer_tree.edge
+                # Reduced intermediate stores one Map iteration; find_new_name handles collisions.
+                new_inter_name: str = f"__map_fusion_{inter_name}"
 
-                # Ignore empty edges
-                if producer_edge.data.is_empty():
+                # Create scalar or array transient for the reduced intermediate.
+                if len(new_inter_shape) == 0:
+                    assert producer_subset.num_elements() == 1
+                    is_scalar = True
+                    new_inter_name, new_inter_desc = sdfg.add_scalar(
+                        new_inter_name,
+                        dtype=inter_desc.dtype,
+                        transient=True,
+                        find_new_name=True,
+                    )
+
+                else:
+                    is_scalar = False
+                    new_inter_name, new_inter_desc = sdfg.add_transient(
+                        new_inter_name,
+                        shape=new_inter_shape,
+                        dtype=inter_desc.dtype,
+                        find_new_name=True,
+                    )
+                # We reuse the old debug information.
+                new_inter_node: nodes.AccessNode = state.add_access(new_inter_name, copy.copy(inter_node.debuginfo))
+                new_inter_desc: data.Data = sdfg.arrays[new_inter_name]
+
+                # Offset producers from the old write origin into the smaller intermediate.
+                producer_offset = self.compute_offset_subset(
+                    original_subset=producer_subset,
+                    intermediate_desc=inter_desc,
+                    map_params=map_params,
+                    producer_offset=None,
+                )
+
+            # Each producer keeps its own piece of the reduced intermediate; with a single one
+            #  that piece is the whole of it.
+            for pre_exit_edge in pre_exit_edges:
+                if is_in_place:
+                    if pre_exit_edge.src in held:
+                        # Already in the container: the node all pieces end in only has to come after it
+                        if pre_exit_edge.src is not new_inter_node and not state.edges_between(
+                            pre_exit_edge.src, new_inter_node
+                        ):
+                            state.add_nedge(pre_exit_edge.src, new_inter_node, dace.Memlet())
+                    else:
+                        state.add_edge(
+                            pre_exit_edge.src,
+                            pre_exit_edge.src_conn,
+                            new_inter_node,
+                            None,
+                            copy.deepcopy(pre_exit_edge.data),
+                        )
                     continue
+                # Keep all memlet attributes and reverse orientation: update subsets only after insertion.
+                assert pre_exit_edge.data.dst_subset is not None
+                new_pre_exit_memlet_src_subset = copy.deepcopy(pre_exit_edge.data.src_subset)
+                # From a node of the intermediate itself the memlet names the elements once, for both sides
+                source = pre_exit_edge.src
+                if new_pre_exit_memlet_src_subset is None and isinstance(source, nodes.AccessNode):
+                    if source.data == inter_name:
+                        new_pre_exit_memlet_src_subset = copy.deepcopy(pre_exit_edge.data.dst_subset)
+                if len(pre_exit_edges) == 1:
+                    new_pre_exit_memlet_dst_subset = subsets.Range.from_array(new_inter_desc)
+                else:
+                    new_pre_exit_memlet_dst_subset = copy.deepcopy(pre_exit_edge.data.dst_subset)
+                    new_pre_exit_memlet_dst_subset.offset(producer_offset, negative=True)
+                    new_pre_exit_memlet_dst_subset.pop(squeezed_dims)
 
-                # In order to preserve the intrinsic direction of Memlets we only have to change
-                #  the `.data` attribute of the producer Memlet if it refers to the old intermediate.
-                #  If it refers to something different we keep it. Note that this case can only
-                #  occur if the producer is an AccessNode.
-                if producer_edge.data.data == inter_name:
-                    producer_edge.data.data = new_inter_name
+                new_pre_exit_memlet = copy.deepcopy(pre_exit_edge.data)
+                new_pre_exit_memlet.data = new_inter_name
 
-                # Regardless of the intrinsic direction of the Memlet, the subset we care about
-                #  is always `dst_subset`.
-                if is_scalar:
-                    producer_edge.data.dst_subset = "0"
-                elif producer_edge.data.dst_subset is not None:
-                    # Since we now write into a smaller memory patch, we must
-                    #  compensate for that. We do this by substracting where the write
-                    #  originally had begun.
-                    producer_edge.data.dst_subset.offset(producer_offset, negative=True)
-                    producer_edge.data.dst_subset.pop(squeezed_dims)
+                new_pre_exit_edge = state.add_edge(
+                    pre_exit_edge.src,
+                    pre_exit_edge.src_conn,
+                    new_inter_node,
+                    None,
+                    new_pre_exit_memlet,
+                )
+
+                # We can update `{src, dst}_subset` only after we have inserted the
+                #  edge, this is because the direction of the Memlet might change.
+                new_pre_exit_edge.data.src_subset = new_pre_exit_memlet_src_subset
+                new_pre_exit_edge.data.dst_subset = new_pre_exit_memlet_dst_subset
 
                 # Modify the strides of the mapped data of the nested SDFG.
-                if isinstance(producer_edge.src, nodes.NestedSDFG):
+                if isinstance(new_pre_exit_edge.src, nodes.NestedSDFG):
                     self._updated_inner_strides_of_nested_sdfg(
-                        nsdfg=producer_edge.src,
+                        nsdfg=new_pre_exit_edge.src,
                         reduced_intermediate_desc=new_inter_desc,
-                        inner_data=producer_edge.src_conn,
-                        outer_edge=producer_edge,
+                        inner_data=new_pre_exit_edge.src_conn,
+                        outer_edge=new_pre_exit_edge,
                         old_intermediate_desc=inter_desc,
                         offset=producer_offset,
                         squeezed_dims=squeezed_dims,
                     )
 
-            # Now after we have handled the input of the new intermediate node,
-            #  we must handle its output. For this we have to "inject" the newly
-            #  created intermediate into the second Map. We do this by finding
-            #  the input connectors on the MapEntry, such that we know where we
-            #  have to reroute inside the Map.
-            # NOTE: Assumes that Map (if connected is the direct neighbour).
+                self._reduce_producer_tree(
+                    state=state,
+                    new_pre_exit_edge=new_pre_exit_edge,
+                    inter_name=inter_name,
+                    inter_desc=inter_desc,
+                    new_inter_name=new_inter_name,
+                    new_inter_desc=new_inter_desc,
+                    producer_offset=producer_offset,
+                    squeezed_dims=squeezed_dims,
+                    is_scalar=is_scalar,
+                )
+
+            # Reroute the second Map to consume the new intermediate instead of the old one.
             conn_names: OrderedSet[str] = OrderedSet()
-            for inter_node_out_edge in state.out_edges(inter_node):
+            for inter_node_out_edge in list(state.out_edges(inter_node)):
                 if inter_node_out_edge.dst == second_map_entry:
+                    # Empty edge would become a self-loop when fused.
+                    if inter_node_out_edge.data.is_empty():
+                        state.remove_edge(inter_node_out_edge)
+                        continue
                     assert inter_node_out_edge.dst_conn.startswith("IN_")
                     conn_names.add(inter_node_out_edge.dst_conn)
                 else:
-                    # If we found another target than the second MapEntry from the
-                    #  intermediate node it means that the node _must_ survive,
-                    #  i.e., we are not in exclusive mode.
+                    # Another consumer means the intermediate is shared, not exclusive.
                     assert not is_exclusive_set
 
-            # Now we will reroute the connections inside the second Map, i.e.,
-            #  instead of consuming the old intermediate node, they will now
-            #  consume the new intermediate node.
             for in_conn_name in conn_names:
                 out_conn_name = "OUT_" + in_conn_name[3:]
 
                 for inner_edge in state.out_edges_by_connector(second_map_entry, out_conn_name):
-                    # As for the producer side, we now read from a smaller array,
-                    #  So we must offset them, we use the original edge for this.
+                    if is_in_place:
+                        state.remove_edge(inner_edge)
+                        state.add_edge(
+                            new_inter_node, None, inner_edge.dst, inner_edge.dst_conn, copy.deepcopy(inner_edge.data)
+                        )
+                        continue
+                    # Offset consumer subsets by the same origin shift into the smaller intermediate.
                     assert inner_edge.data.src_subset is not None
                     consumer_offset = self.compute_offset_subset(
                         original_subset=inner_edge.data.src_subset,
@@ -934,14 +1307,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                         producer_offset=producer_offset,
                     )
 
-                    # Now create the memlet for the new consumer. To make sure that we get all attributes
-                    #  of the Memlet we make a deep copy of it. There is a tricky part here, we have to
-                    #  access `src_subset` however, this is only correctly set once it is put inside the
-                    #  SDFG. Furthermore, we have to make sure that the Memlet does not change its direction.
-                    #  i.e., that the association of `subset` and `other_subset` does not change. For this
-                    #  reason we only modify `.data` attribute of the Memlet if its name refers to the old
-                    #  intermediate. Furthermore, to play it safe, we only access the subset, `src_subset`
-                    #  after we have inserted it to the SDFG.
+                    # Preserve memlet attributes and orientation; update data/subset only after insertion.
                     new_inner_memlet = copy.deepcopy(inner_edge.data)
                     if inner_edge.data.data == inter_name:
                         new_inner_memlet.data = new_inter_name
@@ -961,7 +1327,6 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                     if is_scalar:
                         new_inner_memlet.subset = "0"
                     elif new_inner_memlet.src_subset is not None:
-                        # TODO(phimuell): Figuring out if `src_subset` is None is an error.
                         new_inner_memlet.src_subset.offset(consumer_offset, negative=True)
                         new_inner_memlet.src_subset.pop(squeezed_dims)
 
@@ -985,10 +1350,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                         if consumer_edge.data.is_empty():
                             continue
 
-                        # We only modify the data if the Memlet refers to the old intermediate data.
-                        #  We can not do this unconditionally, because it might change the intrinsic
-                        #  direction of a Memlet and then `src_subset` would at the next `try_initialize`
-                        #  be wrong. Note that this case only occurs if the destination is an AccessNode.
+                        # Only rename memlets referring to the old intermediate to preserve direction.
                         if consumer_edge.data.data == inter_name:
                             consumer_edge.data.data = new_inter_name
 
@@ -996,7 +1358,6 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                         if is_scalar:
                             consumer_edge.data.src_subset = "0"
                         elif consumer_edge.data.src_subset is not None:
-                            # TODO(phimuell): Figuring out if `src_subset` is None is an error.
                             consumer_edge.data.src_subset.offset(consumer_offset, negative=True)
                             consumer_edge.data.src_subset.pop(squeezed_dims)
 
@@ -1012,89 +1373,78 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                                 squeezed_dims=squeezed_dims,
                             )
 
-                # The edge that leaves the second MapEntry was already deleted. We now delete
-                #  the edges that connected the intermediate node with the second MapEntry.
+                # Remove the old intermediate's connection to the second Map.
                 for edge in list(state.in_edges_by_connector(second_map_entry, in_conn_name)):
                     assert edge.src == inter_node
                     state.remove_edge(edge)
                 second_map_entry.remove_in_connector(in_conn_name)
                 second_map_entry.remove_out_connector(out_conn_name)
 
-            if is_exclusive_set:
-                # In exclusive mode the old intermediate node is no longer needed.
-                #  This will also remove `out_edge` from the SDFG.
-                assert state.degree(inter_node) == 1
-                state.remove_edge_and_connectors(out_edge)
+            if is_exclusive_set and not is_in_place:
+                # Exclusive: remove the now-unused old intermediate node and data descriptor.
+                assert state.degree(inter_node) == len(out_edges)
+                for oedge in out_edges:
+                    state.remove_edge_and_connectors(oedge)
                 state.remove_node(inter_node)
 
-                state.remove_edge(pre_exit_edge)
-                first_map_exit.remove_in_connector(pre_exit_edge.dst_conn)
-                first_map_exit.remove_out_connector(out_edge.src_conn)
-                del sdfg.arrays[inter_name]
+                for pre_exit_edge in pre_exit_edges:
+                    state.remove_edge(pre_exit_edge)
+                    first_map_exit.remove_in_connector(pre_exit_edge.dst_conn)
+                for oedge in out_edges:
+                    first_map_exit.remove_out_connector(oedge.src_conn)
+                sdfg.remove_data(inter_name, validate=False)
 
             else:
-                # TODO(phimuell): Lift this restriction
-                assert pre_exit_edge.data.data == inter_name
+                # Shared: rebuild the intermediate after the second Map, restoring the tiled box
+                # (or each piece when fused in place).
+                assert all(e.data.data == inter_name for e in pre_exit_edges)
+                for pre_exit_edge in pre_exit_edges:
+                    state.remove_edge(pre_exit_edge)
+                    first_map_exit.remove_in_connector(pre_exit_edge.dst_conn)
 
-                # This is the shared mode, so we have to recreate the intermediate
-                #  node, but this time it is at the exit of the second Map.
-                state.remove_edge(pre_exit_edge)
-                first_map_exit.remove_in_connector(pre_exit_edge.dst_conn)
-
-                # This is the Memlet that goes from the Map internal intermediate
-                #  temporary node to the Map output. This will essentially restore
-                #  or preserve the output for the intermediate node. It is important
-                #  that we use the data that `preExitEdge` was used.
-                final_pre_exit_memlet = copy.deepcopy(pre_exit_edge.data)
-                final_pre_exit_memlet.other_subset = subsets.Range.from_array(new_inter_desc)
-
-                new_pre_exit_conn = second_map_exit.next_connector()
-                state.add_edge(
-                    new_inter_node,
-                    None,
-                    second_map_exit,
-                    "IN_" + new_pre_exit_conn,
-                    final_pre_exit_memlet,
+                pieces = (
+                    [producer_subset] if producer_subset is not None else [e.data.dst_subset for e in pre_exit_edges]
                 )
-                state.add_edge(
-                    second_map_exit,
-                    "OUT_" + new_pre_exit_conn,
-                    inter_node,
-                    out_edge.dst_conn,
-                    copy.deepcopy(out_edge.data),
-                )
-                second_map_exit.add_in_connector("IN_" + new_pre_exit_conn)
-                second_map_exit.add_out_connector("OUT_" + new_pre_exit_conn)
+                for piece in pieces:
+                    final_pre_exit_memlet = copy.deepcopy(pre_exit_edges[0].data)
+                    final_pre_exit_memlet.subset = copy.deepcopy(piece)
+                    final_pre_exit_memlet.other_subset = (
+                        copy.deepcopy(piece) if is_in_place else subsets.Range.from_array(new_inter_desc)
+                    )
 
-                first_map_exit.remove_out_connector(out_edge.src_conn)
-                state.remove_edge(out_edge)
+                    new_pre_exit_conn = second_map_exit.next_connector()
+                    state.add_edge(
+                        new_inter_node,
+                        None,
+                        second_map_exit,
+                        "IN_" + new_pre_exit_conn,
+                        final_pre_exit_memlet,
+                    )
+                    state.add_edge(
+                        second_map_exit,
+                        "OUT_" + new_pre_exit_conn,
+                        inter_node,
+                        out_edge.dst_conn,
+                        copy.deepcopy(out_edge.data),
+                    )
+                    second_map_exit.add_in_connector("IN_" + new_pre_exit_conn)
+                    second_map_exit.add_out_connector("OUT_" + new_pre_exit_conn)
+                    if rebuilt is not None:
+                        rebuilt.append(new_pre_exit_conn)
+
+                for oedge in out_edges:
+                    first_map_exit.remove_out_connector(oedge.src_conn)
+                    state.remove_edge(oedge)
 
     def compute_reduced_intermediate(
         self,
         producer_subset: subsets.Range,
         inter_desc: dace.data.Data,
     ) -> tuple[tuple[dace.symbolic.SymbolicType, ...], tuple[dace.symbolic.SymbolicType, ...], list[int]]:
-        """Compute the size of the new (reduced) intermediate.
-
-        `MapFusionVertical` does not only fuses Map, but, depending on the situation, also
-        eliminates intermediate arrays between the two maps. To transmit data between
-        the two maps a new, but much smaller intermediate is needed.
-
-        :return: The function returns a tuple with three values with the following meaning:
-            * The raw shape of the reduced intermediate.
-            * The cleared shape of the reduced intermediate, essentially the raw shape
-                with all shape 1 dimensions removed.
-            * Indexes of the squeezed dimensions, i.e., the dimensions that were removed
-                from the raw shape to get the cleared shape.
-
-        :param producer_subset: The subset that was used to write into the intermediate.
-        :param inter_desc: The data descriptor for the intermediate.
-        """
+        """Return (raw shape, squeezed shape, squeezed dimension indices) for a reduced intermediate."""
         assert producer_subset is not None
 
-        # Over approximation will leave us with some unneeded size one dimensions.
-        #  If they are removed some dace transformations (especially auto optimization)
-        #  will have problems.
+        # Over-approximate shape first; keep shape-1 dimensions in strict mode.
         new_inter_shape_raw = symbolic.overapproximate(producer_subset.size())
         inter_shape = inter_desc.shape
         if not self.strict_dataflow:
@@ -1120,22 +1470,10 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         map_params: list[str],
         producer_offset: subsets.Range | None,
     ) -> subsets.Range:
-        """Computes the memlet to correct read and writes of the intermediate.
+        """Offset that maps subsets from the original intermediate to the reduced one.
 
-        This is the value that must be substracted from the memlets to adjust, i.e
-        (`memlet_to_adjust(correction, negative=True)`). If `producer_offset` is
-        `None` then the function computes the correction that should be applied to
-        the producer memlets, i.e., the memlets of the tree converging at
-        `intermediate_node`. If `producer_offset` is given, it should be the output
-        of the previous call to this function, with `producer_offset=None`. In this
-        case the function computes the correction for the consumer side, i.e., the
-        memlet tree that originates at `intermediate_desc`.
-
-        :param original_subset: The original subset that was used to write into the
-            intermediate, must be renamed to the final Map parameter.
-        :param intermediate_desc: The original intermediate data descriptor.
-        :param map_params: The parameter of the final Map.
-        :param producer_offset: The correction that was applied to the producer side.
+        With ``producer_offset=None`` this is the producer correction; with a prior producer
+        offset it returns the consumer correction, accounting for over-approximated dimensions.
         """
         assert not isinstance(intermediate_desc, data.View)
         final_offset: subsets.Range = None
@@ -1159,14 +1497,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             raise TypeError(f"Does not know how to compute the subset offset for '{type(intermediate_desc).__name__}'.")
 
         if producer_offset is not None:
-            # Here we are correcting some parts that over approximate (which partially
-            #  does under approximate) might screw up. Consider two maps, the first
-            #  Map only writes the subset `[:, 2:6]`, thus the new intermediate will
-            #  have shape `(1, 4)`. Now also imagine that the second Map only reads
-            #  the elements `[:, 3]`. From this we see that we can only correct the
-            #  consumer side if we also take the producer side into consideration!
-            #  See also the `transformations/mapfusion_test.py::test_offset_correction_*`
-            #  tests for more.
+            # Combine producer and over-approximation shift so crops line up on both sides.
             final_offset.offset(
                 final_offset.offset_new(
                     producer_offset,
@@ -1182,57 +1513,120 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         second_map_entry: nodes.MapEntry,
         state: dace.SDFGState,
         sdfg: SDFG,
+        param_repl: dict[str, str] | None = None,
+        symbols: SymbolResolver | None = None,
     ) -> bool:
-        """This function tests if there are dependency inside the Maps.
+        """Whether the Map bodies conflict: shared accessed data, non-transient accesses, or unsafe overlap.
 
-        The function will scan and anaysize the body of the two Maps and look for
-        inconsistencies. To detect them the function will scan the body of the maps
-        and examine the all AccessNodes and apply the following rules:
-        * If an AccessNode refers to a View, it is ignored. Because the source is
-            either on the outside, in which case `has_read_write_dependency()`
-            takes care of it, or the data source is inside the Map body itself.
-        * An inconsistency is detected, if in each bodies there exists an AccessNode
-            that refer to the same data.
-        * An inconsistency is detected, if there exists an AccessNode that refers
-            to non transient data. This is an implementation detail and could be
-            lifted.
-
-        Note that some of the restrictions of this function could be relaxed by
-        performing more analysis.
-
-        :return: The function returns `True` if an inconsistency has been found.
-
-        :param first_map_entry: The entry node of the first Map.
-        :param second_map_entry: The entry node of the second Map.
-        :param state: The state on which we operate.
-        :param sdfg: The SDFG on which we operate.
+        Views are resolved outside this check. Non-transient data common to both bodies is
+        refused unless each access stays inside its own Map's boundary; transient common
+        data is allowed only when iterations access disjoint elements.
         """
-        first_map_body = state.scope_subgraph(first_map_entry, False, False)
-        second_map_body = state.scope_subgraph(second_map_entry, False, False)
+        first_map_body = mfhelper.scope_contents(state, first_map_entry)
+        second_map_body = mfhelper.scope_contents(state, second_map_entry)
 
-        # Find the data that is internally referenced. Because of the first rule above,
-        #  we filter all views above.
+        # Views are handled by scope-boundary checks; compare body AccessNode containers.
         first_map_body_data, second_map_body_data = [
-            {
-                dnode.data
-                for dnode in map_body.nodes()
-                if isinstance(dnode, nodes.AccessNode) and not self.is_view(dnode, sdfg)
-            }
+            {dnode.data for dnode in map_body if isinstance(dnode, nodes.AccessNode) and not self.is_view(dnode, sdfg)}
             for map_body in [first_map_body, second_map_body]
         ]
 
-        # If there is data that is referenced in both, then we consider this as an error
-        #  this is the second rule above.
-        if not first_map_body_data.isdisjoint(second_map_body_data):
-            return True
+        facts = (SymbolResolver() if symbols is None else symbols).facts_at(state, state.exit_node(first_map_entry))
+        # Global data touched only at its own Map boundary is checked by has_read_write_dependency().
+        first_seen, second_seen = (
+            OrderedSet(
+                name
+                for name in body_data
+                if not sdfg.arrays[name].transient and self.accessed_within_boundary(name, entry, body, state, facts)
+            )
+            for entry, body, body_data in (
+                (first_map_entry, first_map_body, first_map_body_data),
+                (second_map_entry, second_map_body, second_map_body_data),
+            )
+        )
 
-        # We consider it as a problem if any Map refers to non-transient data.
-        #  This is an implementation detail and could be dropped if we do further
-        #  analysis.
-        if any(not sdfg.arrays[data].transient for data in first_map_body_data.union(second_map_body_data)):
+        # Common body data must be apart in every iteration when it may be shared.
+        common = (first_map_body_data & second_map_body_data) - (first_seen & second_seen)
+        if common:
+            if param_repl is None:
+                return True
+            for name in common:
+                accesses = [
+                    access
+                    for body, repl in ((first_map_body, None), (second_map_body, param_repl))
+                    for access in self.body_accesses(name, body, state, repl)
+                ]
+                if any(a is None for a in accesses) or not self.apart_in_every_iteration(
+                    first_map_entry.map, accesses, facts
+                ):
+                    return True
+
+        # Non-transient data touched inside a body is forbidden.
+        if any(
+            not sdfg.arrays[data].transient
+            for data in (first_map_body_data - first_seen) | (second_map_body_data - second_seen)
+        ):
             return True
 
         return False
+
+    @staticmethod
+    def accessed_within_boundary(
+        name: str, entry: nodes.MapEntry, body: list[nodes.Node], state: SDFGState, facts: symbolic.Facts
+    ) -> bool:
+        """Whether every access to ``name`` inside ``entry``'s body is written through to its exit, at a subset one
+        edge into the exit writes in the same iteration; reads may also be ones an edge out of the entry reads."""
+        exit_node = state.exit_node(entry)
+        writes = [e.data.get_dst_subset(e, state) for e in state.in_edges(exit_node) if e.data.data == name]
+        reads = [e.data.get_src_subset(e, state) for e in state.out_edges(entry) if e.data.data == name]
+        if not writes or any(s is None for s in writes + reads):
+            return False
+        inner_reads, inner_writes = MapFusionVertical.body_accesses(name, body, state, None)
+        if inner_reads is None or inner_writes is None:
+            return False
+        return all(any(w.covers(s, facts) for w in writes) for s in inner_writes) and all(
+            any(b.covers(s, facts) for b in writes + reads) for s in inner_reads
+        )
+
+    @staticmethod
+    def body_accesses(
+        name: str, body: Iterable[nodes.Node], state: SDFGState, param_repl: dict[str, str] | None
+    ) -> tuple[list[subsets.Subset] | None, list[subsets.Subset] | None]:
+        """Subsets of ``name`` read then written by ``body`` with ``param_repl``; ``None`` if undescribable."""
+        found: tuple[list[subsets.Subset], list[subsets.Subset]] = ([], [])
+        for node in body:
+            if not isinstance(node, nodes.AccessNode) or node.data != name:
+                continue
+            found[0].extend(e.data.get_src_subset(e, state) for e in state.out_edges(node) if not e.data.is_empty())
+            found[1].extend(e.data.get_dst_subset(e, state) for e in state.in_edges(node) if not e.data.is_empty())
+        if param_repl:
+            found = copy.deepcopy(found)
+            for subset in (s for side in found for s in side if s is not None):
+                symbolic.safe_replace(param_repl, subset.replace)
+        return tuple(None if any(s is None for s in side) else side for side in found)
+
+    @staticmethod
+    def written_disjointly(
+        name: str,
+        first_map_exit: nodes.MapExit,
+        second_map_exit: nodes.MapExit,
+        state: SDFGState,
+        facts: symbolic.Facts,
+    ) -> bool:
+        """Whether everything ``first_map_exit`` writes to ``name`` provably misses everything ``second_map_exit`` writes."""
+        sides = [
+            [e for e in state.out_edges(exit_node) if e.data.data == name]
+            for exit_node in (first_map_exit, second_map_exit)
+        ]
+        # Written through a View, the edges name the View: nothing here compares them.
+        if not all(sides):
+            return False
+        first, second = ([e.data.dst_subset or e.data.subset for e in side] for side in sides)
+        return all(
+            a is not None and b is not None and subsets.intersects(a, b, facts) is symbolic.Truth.FALSE
+            for a in first
+            for b in second
+        )
 
     def has_read_write_dependency(
         self,
@@ -1241,225 +1635,413 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         param_repl: dict[str, str],
         state: dace.SDFGState,
         sdfg: SDFG,
+        symbols: SymbolResolver | None = None,
     ) -> bool:
-        """Test if there is a read write dependency between the two maps to be fused.
+        """Whether data dependencies through scope boundaries forbid fusing the two Maps.
 
-        The function checks three different things.
-        * The function will make sure that there is no read write dependency between
-            the input and output of the fused maps. For that it will inspect the
-            respective subsets of the inputs of the MapEntry of the first and the
-            outputs of the MapExit node of the second Map.
-        * The second part partially checks the intermediate nodes, it mostly ensures
-            that there are not views and that they are not used as output of the
-            combined Map. Note that it is allowed that an intermediate node is also
-            an input to the first Map.
-        * In case an intermediate node, is also used as input node of the first Map,
-            it is forbidden that the data is used as output of the second Map, the
-            function will do additional checks. This is needed as the partition function
-            only checks the data consumption of the second Map can be satisfied by the
-            data production of the first Map, it ignores any potential reads made by
-            the first Map's MapEntry.
-
-        :return: `True` if there is a conflict between the maps that can not be handled.
-            If there is no conflict or if the conflict can be handled `False` is returned.
-
-        :param first_map_entry: The entry node of the first Map.
-        :param second_map_entry: The entry node of the second Map.
-        :param param_repl: Dict that describes how to rename the parameters of the second Map.
-        :param state: The state on which we operate.
-        :param sdfg: The SDFG on which we operate.
+        Refuses shared writes except provably disjoint or in-place pointwise accesses, View
+        and WCR exchanges, and accesses to non-transient data that are not pointwise.
         """
-        first_map_exit: nodes.MapExit = state.exit_node(first_map_entry)
-        second_map_exit: nodes.MapExit = state.exit_node(second_map_entry)
+        first_map_exit: nodes.MapExit | None = mfhelper.safe_exit_node(state, first_map_entry)
+        second_map_exit: nodes.MapExit | None = mfhelper.safe_exit_node(state, second_map_entry)
+        if first_map_exit is None or second_map_exit is None:
+            return True
+        # Every subset compared is written in the first Map's parameters
+        facts = (SymbolResolver() if symbols is None else symbols).facts_at(state, first_map_exit)
 
-        # Get the read and write sets of the different maps, note that Views
-        #  are not resolved yet.
+        # Scope-boundary read/write access sets; views are resolved independently below.
         access_sets: list[dict[str, nodes.AccessNode]] = []
+        # The container each access resolves to, Views followed, and the ones a scope node reaches more than once.
+        resolved_sets: list[set[str]] = []
+        repeated: list[set[str]] = []
         for scope_node in [first_map_entry, first_map_exit, second_map_entry, second_map_exit]:
             access_set: set[nodes.AccessNode] = self.get_access_set(scope_node, state)
             access_sets.append({node.data: node for node in access_set})
-            # If two different access nodes of the same scoping node refers to the
-            #  same data, then we consider this as a dependency we can not handle.
-            #  It is only a problem for the intermediate nodes and might be possible
-            #  to handle, but doing so is hard, so we just forbid it.
-            if len(access_set) != len(access_sets[-1]):
-                return True
+            resolved_names: list[str] = []
+            for node in access_set:
+                tracked = self.track_view(node, state, sdfg) if self.is_view(node, sdfg) else node
+                # A broken view chain hides what the access really touches.
+                if tracked is None:
+                    return True
+                resolved_names.append(tracked.data)
+            resolved_sets.append(set(resolved_names))
+            repeated.append({name for name, count in collections.Counter(resolved_names).items() if count > 1})
         read_map_1, write_map_1, read_map_2, write_map_2 = access_sets
-
-        # It might be possible that there are views, so we have to resolve them.
-        #  We also already get the name of the data container.
-        #  Note that `len(real_read_map_1) <= len(read_map_1)` holds because of Views.
-        resolved_sets: list[set[str]] = []
-        for unresolved_set in [read_map_1, write_map_1, read_map_2, write_map_2]:
-            resolved_sets.append(
-                {
-                    self.track_view(node, state, sdfg).data if self.is_view(node, sdfg) else node.data
-                    for node in unresolved_set.values()
-                }
-            )
-            # If the resolved and unresolved names do not have the same length.
-            #  Then different views point to the same location, which we forbid
-            if len(unresolved_set) != len(resolved_sets[-1]):
-                return False
+        # A read through the enclosing scope names no AccessNode, so nothing would route the first Map's value to it:
+        #  fused, it runs in no order with the write
+        if any(
+            isinstance(e.src, nodes.EntryNode) and not e.data.is_empty() and e.data.data in resolved_sets[1]
+            for e in state.in_edges(second_map_entry)
+        ):
+            return True
+        # Multiple accesses to one container from a single scope node are unanalyzable here.
+        written_twice = repeated[1] | repeated[3]
+        reads = resolved_sets[0] | resolved_sets[2]
+        if written_twice & reads or (repeated[0] | repeated[2]) & (resolved_sets[1] | resolved_sets[3]):
+            return True
         real_read_map_1, real_write_map_1, real_read_map_2, real_write_map_2 = resolved_sets
 
-        # We do not allow that the first and second Map each write to the same data.
-        #  This essentially ensures that an intermediate can not be used as output of
-        #  the second Map at the same time. It is actually stronger as it does not
-        #  take their role into account.
-        if not real_write_map_1.isdisjoint(real_write_map_2):
-            return True
+        # Both Maps writing the same data is refused, except disjoint writes of unread data
+        # or relaxed in-place updates whose other accesses miss each iteration.
+        for name in real_write_map_1 & real_write_map_2:
+            if (
+                name not in real_read_map_1
+                and name not in real_read_map_2
+                and self.written_disjointly(name, first_map_exit, second_map_exit, state, facts)
+            ):
+                continue
+            if (
+                not self.relaxed_dataflow
+                or name in written_twice
+                or any(self.is_view(s[name], sdfg) for s in access_sets if name in s)
+                or any(
+                    e.data.data == name and e.data.wcr
+                    for x in (first_map_exit, second_map_exit)
+                    for e in state.out_edges(x)
+                )
+                # A write copied in at the exit happens after the fused body; only reads routed through the
+                # second entry can see it, so refuse unless the second Map does not read this name.
+                or (
+                    name not in real_read_map_2
+                    and any(
+                        isinstance(e.src, nodes.AccessNode)
+                        and e.src.data != name
+                        and state.memlet_path(e)[-1].dst.data == name
+                        for e in state.in_edges(first_map_exit)
+                        if not e.data.is_empty()
+                    )
+                )
+            ):
+                return True
+            accesses = self.map_accesses(name, access_sets, first_map_entry, second_map_entry, param_repl, state)
+            touched = accesses and accesses[0] + accesses[1] + accesses[2] + accesses[3]
+            if accesses is None or not self.other_iterations_miss(
+                first_map_entry.map, accesses[1] + accesses[3], touched, facts
+            ):
+                return True
 
-        # These are the names (unresolved) and the access nodes of the data that is used
-        #  to transmit information between the maps. The partition function ensures that
-        #  these nodes are directly connected to the two maps.
+        # Data exchanged from first Map to second Map must pair AccessNodes one-to-one.
         exchange_names: set[str] = set(write_map_1.keys()).intersection(read_map_2.keys())
         exchange_nodes: set[nodes.AccessNode] = set(write_map_1.values()).intersection(read_map_2.values())
 
-        # If the number are different then a data is accessed through different
-        #  AccessNodes. We could analyse this, but we will consider this as a data race.
+        # A read of the node ahead of the first Map's write exchanges nothing if that write misses it.
+        apart = [n for n in exchange_names if self.relaxed_dataflow and write_map_1[n] is not read_map_2[n]]
+        for name in apart:
+            if self.is_view(write_map_1[name], sdfg) or self.is_view(read_map_2[name], sdfg):
+                continue
+            accesses = self.map_accesses(name, access_sets, first_map_entry, second_map_entry, param_repl, state)
+            if accesses is not None and self.apart_in_every_iteration(first_map_entry.map, accesses, facts):
+                exchange_names.remove(name)
+
+        # Different AccessNodes for one exchanged name are treated as a race.
         if len(exchange_names) != len(exchange_nodes):
             return True
         assert all(exchange_node.data in exchange_names for exchange_node in exchange_nodes)
 
-        # For simplicity we assume that the nodes used for exchange are not views.
         if any(self.is_view(exchange_node, sdfg) for exchange_node in exchange_nodes):
             return True
 
-        # This is the names of the node that are used as input of the first Map and
-        #  as output of the second Map. We have to ensure that there is no data
-        #  dependency between these nodes.
-        # NOTE: This set is not required to be empty. It might look as this would
-        #   create a data race, but it is save. The reason is because all data has
-        #   to pass through the intermediate we create, this will separate the reads
-        #   from the writes.
+        # Names read by the first Map and written by the second; data passes through the
+        # fused intermediate, separating reads and writes.
         fused_inout_data_names: set[str] = set(read_map_1.keys()).intersection(write_map_2.keys())
 
-        # If a data container is used as input and output then it can not be a view (simplicity)
+        # Unresolved/View names can hide dependencies; exchanges may not also be outputs
+        # outside relaxed in-place mode.
+        if not (real_read_map_1 & real_write_map_2) <= fused_inout_data_names:
+            return True
+
         if any(self.is_view(read_map_1[name], sdfg) for name in fused_inout_data_names):
             return True
 
-        # A data container can not be used as output (of the second as well as the
-        #  combined Map) and as intermediate. If we would allow that the Map would
-        #  have two output nodes one the original one and the second is the created
-        #  node that is created because the intermediate is shared.
-        # TODO(phimuell): Handle this case.
-        if not fused_inout_data_names.isdisjoint(exchange_names):
+        if not self.relaxed_dataflow and not fused_inout_data_names.isdisjoint(exchange_names):
             return True
 
-        # While it is forbidden that a data container, used as intermediate, is also
-        #  used as output of the second Map. It is allowed that the data container
-        #  is used as intermediate and as input of the first Map. The partition only
-        #  checks that the data dependencies are mean, i.e., what is read by the second
-        #  Map is also computed (written to the intermediate) it does not take into
-        #  account the first Map's read to the data container.
-        #  To make an example: The partition function will make sure that if the
-        #  second Map reads index `i` from the intermediate that the first Map writes
-        #  to that index. But it will not care if the first Map reads (through its
-        #  MapEntry) index `i + 1`. In order to be valid me must ensure that the first
-        #  Map's reads and writes to the intermediate are pointwise.
-        #  Note that we only have to make this check if it is also an intermediate node.
-        #  Because if it is not read by the second Map it is not a problem as the node
-        #  will end up as an pure output node anyway.
+        # First-Map reads and writes to an intermediate must be pointwise; otherwise check
+        # whether the second Map's reads reach another iteration's write.
         read_write_map_1 = set(read_map_1.keys()).intersection(write_map_1.keys())
         datas_to_inspect = read_write_map_1.intersection(exchange_names)
         for data_to_inspect in datas_to_inspect:
-            # Now get all subsets of the data container that the first Map reads
-            #  from or writes to and check if they are pointwise.
-            all_subsets: list[subsets.Subset] = []
-            all_subsets.extend(
-                self.find_subsets(
-                    node=read_map_1[data_to_inspect],
-                    scope_node=first_map_entry,
-                    state=state,
-                    sdfg=sdfg,
-                    param_repl=None,
-                )
+            read_subsets = self.find_subsets(
+                node=read_map_1[data_to_inspect],
+                scope_node=first_map_entry,
+                state=state,
+                sdfg=sdfg,
+                param_repl=None,
             )
-            all_subsets.extend(
-                self.find_subsets(
-                    node=write_map_1[data_to_inspect],
-                    scope_node=first_map_exit,
-                    state=state,
-                    sdfg=sdfg,
-                    param_repl=None,
-                )
+            write_subsets = self.find_subsets(
+                node=write_map_1[data_to_inspect],
+                scope_node=first_map_exit,
+                state=state,
+                sdfg=sdfg,
+                param_repl=None,
             )
-            if not self.test_if_subsets_are_point_wise(all_subsets):
+            # Undescribable subsets leave pointwise safety unproven.
+            if read_subsets is None or write_subsets is None:
                 return True
-            del all_subsets
-
-        # If there is no intersection between the input and output data, then we can
-        #  we have nothing to check.
-        if len(fused_inout_data_names) == 0:
-            return False
-
-        # Now we inspect if there is a read write dependency, between data that is
-        #  used as input and output of the fused Map. There is no problem is they
-        #  are pointwise, i.e., in each iteration the same locations are accessed.
-        #  Essentially they all boil down to `a += 1`.
-        for inout_data_name in fused_inout_data_names:
-            all_subsets = []
-            # The subsets that define reading are given by the first MapEntry node
-            all_subsets.extend(
-                self.find_subsets(
-                    node=read_map_1[inout_data_name],
-                    scope_node=first_map_entry,
-                    state=state,
-                    sdfg=sdfg,
-                    param_repl=None,
-                )
-            )
-            #  While the subsets defining writing are given by the second MapExit
-            #  node, there we also have to apply renaming.
-            all_subsets.extend(
-                self.find_subsets(
-                    node=write_map_2[inout_data_name],
-                    scope_node=second_map_exit,
+            all_subsets: list[subsets.Subset] = read_subsets + write_subsets
+            if not self.test_if_subsets_are_point_wise(all_subsets, facts, first_map_entry.map.params):
+                # Pointwise failure is allowed only if in-place fusion separates iterations.
+                second_reads = self.find_subsets(
+                    node=read_map_2[data_to_inspect],
+                    scope_node=second_map_entry,
                     state=state,
                     sdfg=sdfg,
                     param_repl=param_repl,
                 )
+                if second_reads is None or not self.other_iterations_miss(
+                    first_map_entry.map, write_subsets, read_subsets + second_reads, facts
+                ):
+                    return True
+            del all_subsets
+
+        if len(fused_inout_data_names) == 0:
+            return False
+
+        # Input/output names must access the same locations per iteration (e.g. a += 1),
+        # or no other iteration may write what the current reads.
+        for inout_data_name in fused_inout_data_names:
+            read_subsets = self.find_subsets(
+                node=read_map_1[inout_data_name],
+                scope_node=first_map_entry,
+                state=state,
+                sdfg=sdfg,
+                param_repl=None,
             )
-            # Now we can test if these subsets are point wise
-            if not self.test_if_subsets_are_point_wise(all_subsets):
+            # Writes come from the second MapExit and need parameter renaming.
+            write_subsets = self.find_subsets(
+                node=write_map_2[inout_data_name],
+                scope_node=second_map_exit,
+                state=state,
+                sdfg=sdfg,
+                param_repl=param_repl,
+            )
+            if read_subsets is None or write_subsets is None:
+                return True
+            all_subsets = read_subsets + write_subsets
+            # Require pointwise subsets or that no other iteration writes the same elements.
+            if not self.test_if_subsets_are_point_wise(
+                all_subsets, facts, first_map_entry.map.params
+            ) and not self.other_iterations_miss(first_map_entry.map, write_subsets, read_subsets, facts):
                 return True
             del all_subsets
 
         # No read write dependency was found.
         return False
 
-    def test_if_subsets_are_point_wise(self, subsets_to_check: list[subsets.Subset]) -> bool:
-        """Point wise means that they are all the same.
+    @staticmethod
+    def join_ordered_reads(
+        state: SDFGState, map_exit: nodes.MapExit, rebuilt: nodes.AccessNode, waiting: list[nodes.Node]
+    ) -> None:
+        """Move the reads of ``rebuilt``'s data that only waited for the second Map (``waiting``) onto ``rebuilt``: the
+        fused Map writes it, so the dataflow orders them, and the next fusion sees one container through one node."""
+        for node in waiting:
+            if (
+                isinstance(node, nodes.AccessNode)
+                and node.data == rebuilt.data
+                and all(e.src is map_exit and e.data.is_empty() for e in state.in_edges(node))
+            ):
+                for edge in state.out_edges(node):
+                    state.add_edge(rebuilt, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
+                state.detach_node(node)
 
-        If a series of subsets are point wise it means that all Memlets, access
-        the same data. This is an important property because the whole Map fusion
-        is build upon this.
-        If the subsets originates from different maps, then they must have been
-        renamed.
+    @staticmethod
+    def join_in_place_outputs(state: SDFGState, map_exit: nodes.MapExit, names: AbstractSet[str]) -> None:
+        """Give an intermediate fused in place one output node: the node rebuilt behind the fused Map and that of the
+        second Map's write, which would make the next fusion see one container through two nodes."""
+        seen: dict[str, nodes.AccessNode] = {}
+        for edge in list(state.out_edges(map_exit)):
+            other = edge.dst
+            if not isinstance(other, nodes.AccessNode) or other.data not in names:
+                continue
+            keep = seen.setdefault(other.data, other)
+            if keep is other or other not in state.nodes():
+                continue
+            if mfhelper.is_node_reachable_from(state, keep, other) or mfhelper.is_node_reachable_from(
+                state, other, keep
+            ):
+                continue
+            for in_edge in state.in_edges(other):
+                state.add_edge(in_edge.src, in_edge.src_conn, keep, in_edge.dst_conn, in_edge.data)
+            for out_edge in state.out_edges(other):
+                state.add_edge(keep, out_edge.src_conn, out_edge.dst, out_edge.dst_conn, out_edge.data)
+            state.remove_node(other)
+            # The rebuilt write of what the second Map overwrites anyway copies an element onto itself
+            into_exit = [e for e in state.in_edges(map_exit) if e.data.data == other.data]
+            written = [e.data.subset for e in into_exit if not isinstance(e.src, nodes.AccessNode)]
+            for inner in into_exit:
+                if (
+                    isinstance(inner.src, nodes.AccessNode)
+                    and inner.src.data == other.data
+                    and inner.data.subset in written
+                ):
+                    for outer in state.out_edges_by_connector(map_exit, "OUT_" + inner.dst_conn[3:]):
+                        state.remove_edge(outer)
+                    map_exit.remove_out_connector("OUT_" + inner.dst_conn[3:])
+                    state.remove_edge(inner)
+                    map_exit.remove_in_connector(inner.dst_conn)
 
-        :param subsets_to_check: The list of subsets that should be checked.
-        """
-        assert len(subsets_to_check) > 1
+    def map_accesses(
+        self,
+        name: str,
+        access_sets: list[dict[str, nodes.AccessNode]],
+        first_map_entry: nodes.MapEntry,
+        second_map_entry: nodes.MapEntry,
+        param_repl: dict[str, str],
+        state: SDFGState,
+    ) -> list[list[subsets.Subset]] | None:
+        """What the first Map reads and writes of ``name``, then the second, all in the first Map's parameters; None
+        for an access no subset describes."""
+        sdfg = state.sdfg
+        scopes = (
+            first_map_entry,
+            state.exit_node(first_map_entry),
+            second_map_entry,
+            state.exit_node(second_map_entry),
+        )
+        accesses: list[list[subsets.Subset]] = []
+        for index, (scope_node, access_set) in enumerate(zip(scopes, access_sets)):
+            found: list[subsets.Subset] | None = []
+            if name in access_set:
+                repl = param_repl if index >= 2 else None
+                found = self.find_subsets(access_set[name], scope_node, state, sdfg, repl)
+            if found is None:
+                return None
+            accesses.append(found)
+        return accesses
 
-        # We will check everything against the master subset.
+    def apart_in_every_iteration(
+        self, first_map: nodes.Map, accesses: list[list[subsets.Subset]], facts: symbolic.Facts
+    ) -> bool:
+        """Whether, of the ``accesses`` of :meth:`map_accesses`, the writes of one Map miss all the other Map touches,
+        in this iteration and the others."""
+        reads_1, writes_1, reads_2, writes_2 = accesses
+        for writes, touched in ((writes_1, reads_2 + writes_2), (writes_2, reads_1 + writes_1)):
+            if not self.other_iterations_miss(first_map, writes, touched, facts):
+                return False
+            if any(a.intersects(b, facts) is not symbolic.Truth.FALSE for a in writes for b in touched):
+                return False
+        return True
+
+    @staticmethod
+    def other_iterations_miss(
+        first_map: nodes.Map, writes: list[subsets.Subset], reads: list[subsets.Subset], facts: symbolic.Facts
+    ) -> bool:
+        """Whether ``writes``, swept over every iteration of ``first_map`` other than the current one, intersect none
+        of ``reads`` of the current one. An iteration is another one if some parameter differs: that parameter is swept
+        below and above its current value, the others over their whole range."""
+        if any(not isinstance(subset, subsets.Range) for subset in writes + reads):
+            return False
+        params = [(param, begin, end) for param, (begin, end, step) in zip(first_map.params, first_map.range)]
+        if any(step != 1 for _, _, step in first_map.range):
+            return False
+        # The sweep of one parameter below cannot see another's bound that names it
+        if first_map.range.free_symbols & set(first_map.params):
+            return False
+
+        # The text of each single-index dimension, printed once for all the pairs below
+        texts = {id(s): [str(b) if b == e else None for b, e, _ in s.ranges] for s in writes + reads}
+
+        def indexed_by(write: subsets.Range, read: subsets.Range, param: str) -> bool:
+            # One index both name, one to one in ``param`` alone: the cheap answer for all but offset accesses
+            for (begin, _, _), text, read_text in zip(write.ranges, texts[id(write)], texts[id(read)]):
+                if text is not None and text == read_text:
+                    names = {symbol.name: symbol for symbol in begin.free_symbols}
+                    if param in names and names.keys().isdisjoint(set(first_map.params) - {param}):
+                        return abs(begin.diff(names[param])) == 1
+            return False
+
+        for param, begin, end in params:
+            here = symbolic.symbol(param)
+            for write in writes:
+                left = [read for read in reads if not indexed_by(write, read, param)]
+                if not left:
+                    continue
+                for lo, hi in ((begin, here - 1), (here + 1, end)):
+                    swept = swept_range(write, param, lo, hi)
+                    for other, other_begin, other_end in params:
+                        if other != param:
+                            swept = swept_range(swept, other, other_begin, other_end)
+                    if swept is None:
+                        return False
+                    if any(swept.intersects(read, facts) is not symbolic.Truth.FALSE for read in left):
+                        return False
+        return True
+
+    def in_place_intermediates(
+        self,
+        state: SDFGState,
+        sdfg: SDFG,
+        first_map_entry: nodes.MapEntry,
+        second_map_exit: nodes.MapExit,
+        names: set[str],
+        facts: symbolic.Facts,
+    ) -> set[str]:
+        """The intermediates of ``names`` the first Map reads and writes other than point-wise, or the second Map writes
+        as well (a buffer's write-back would undo that write), or writes conditionally (what it skips keeps its value,
+        which a buffer would not hold): they are fused in place, see ``has_read_write_dependency()``."""
+        first_map_exit = state.exit_node(first_map_entry)
+        reads = {node.data: node for node in self.get_access_set(first_map_entry, state)}
+        writes = {node.data: node for node in self.get_access_set(first_map_exit, state)}
+        # A write may leave through enclosing scope exits before it reaches its access node
+        written = (state.memlet_path(e)[-1].dst for e in state.out_edges(second_map_exit) if not e.data.is_empty())
+        in_place = {node.data for node in written if isinstance(node, nodes.AccessNode)} & names
+        for name in names & reads.keys() & writes.keys():
+            accessed = [
+                self.find_subsets(node=node, scope_node=scope_node, state=state, sdfg=sdfg, param_repl=None)
+                for node, scope_node in ((reads[name], first_map_entry), (writes[name], first_map_exit))
+            ]
+            if None in accessed or not self.test_if_subsets_are_point_wise(
+                accessed[0] + accessed[1], facts, first_map_entry.map.params
+            ):
+                in_place.add(name)
+        for edge in state.out_edges(first_map_exit):
+            if edge.src_conn is None or not isinstance(edge.dst, nodes.AccessNode) or edge.dst.data in in_place:
+                continue
+            producers = list(state.in_edges_by_connector(first_map_exit, "IN_" + edge.src_conn[4:]))
+            # If this Map is the only writer and nothing else keeps the element alive, reading a skipped one is undefined
+            if any(p.data.dynamic for p in producers) and (
+                self.is_shared_data(edge.dst, state, sdfg)
+                or not edge.dst.desc(sdfg).lifetime.is_automatic
+                or self._in_a_cycle(state)
+            ):
+                in_place.add(edge.dst.data)
+        return in_place
+
+    def test_if_subsets_are_point_wise(
+        self, subsets_to_check: list[subsets.Subset], facts: symbolic.Facts, params: Collection[str]
+    ) -> bool:
+        """Whether all subsets describe the same pointwise access, with iteration-following subsets required
+        when parameters are present, and at least two subsets present."""
+        # Fewer than two subsets means not both sides were observed; pointwise safety is unproven.
+        if len(subsets_to_check) < 2:
+            return False
+
+        # Symmetric cover: compare every subset against the first.
         master_subset = subsets_to_check[0]
         for ssidx in range(1, len(subsets_to_check)):
             subset = subsets_to_check[ssidx]
-            # The original code used `Range.offset` here, but that one had trouble
-            #  for `r1 = 'j, 0:10'` and `r2 = 'j, 0`. The solution would be to test
-            #  symmetrically, i.e., `r1 - r2` and `r2 - r1`. However, if we would
-            #  have `r2_1 = 'j, 0:10'` it consider it as failing, which is not
-            #  what we want. Thus we will use symmetric cover.
-            if not master_subset.covers(subset):
+            if not master_subset.covers(subset, facts):
                 return False
-            if not subset.covers(master_subset):
+            if not subset.covers(master_subset, facts):
                 return False
 
-        # All subsets are equal to the master subset, thus they are equal to each other.
-        #  This means that the data accesses, described by this transformation is
-        #  point wise
+        # Equal non-single subsets not following any parameter overlap every iteration.
+        if isinstance(master_subset, subsets.Range):
+            single_element = all(begin == end for begin, end, step in master_subset.ranges)
+            if not single_element and {str(symbol) for symbol in master_subset.free_symbols}.isdisjoint(params):
+                return False
+
         return True
+
+    def forget_single_use(self, sdfg: SDFG, names: AbstractSet[str]) -> None:
+        """Stop the cached `FindSingleUseData` result from calling ``names`` single use."""
+        # Function-local import, see `is_shared_data()`.
+        from dace.transformation.passes.analysis import FindSingleUseData
+
+        cached = (self._pipeline_results or {}).get(FindSingleUseData.__name__)
+        for single_use in (cached, self._single_use_data):
+            if single_use is not None and sdfg in single_use:
+                single_use[sdfg] -= set(names)
 
     def is_shared_data(
         self,
@@ -1467,39 +2049,19 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         state: dace.SDFGState,
         sdfg: dace.SDFG,
     ) -> bool:
-        """Tests if `data` is shared data, i.e., it can not be removed from the SDFG.
+        """Whether ``data`` is shared (used elsewhere and thus must survive fusion).
 
-        The function returns `True` is `data` refers to shared data and `False` otherwise.
-        The process to determine this is as follows:
-        1) If `assume_always_shared` is `True` the function will return `True` immediately.
-        2) If the AccessNode `data` has more than one outgoing edge or more than one incoming edge
-            it is classified as shared.
-        3) If `data` refers to non transient memory it is classified as shared.
-        4) If `FindSingleUseData` is in the pipeline it will be used. I.e., it will check if `data`
-            is in the set and return `True` or `False` otherwise.
-        5) The function will perform a scan of the SDFG.
-
-        :param data: The transient that should be checked.
-        :param state: The state in which the fusion is performed.
-        :param sdfg: The SDFG in which we want to perform the fusing.
+        Order: ``assume_always_shared``; non-transient data; multiple source/destination
+        nodes in this state; then a covering ``FindSingleUseData`` cache, else a full scan.
+        The degree check precedes the cache because the analysis ignores within-state reuse.
         """
-
-        # Do not perform a scan just pretend that it is shared.
         if self.assume_always_shared:
             return True
 
-        # Non transient data must be reconstructed anyways, so it is by definition shared.
         if not data.desc(sdfg).transient:
             return True
 
-        # If the data is used (read/write) by more than one entity then it is shared (in this
-        #  state) and we do not have to scan the whole SDFG.
-        # NOTE: We cannot use `state.{in, out}_degree(data) > 1` because we allow
-        #   multiple connections between the intermediates and the Maps, thus we have to
-        #   look at all adjacent nodes.
-        # NOTE: We have to do these checks before we consult the pipeline results or perform a
-        #   scan, because the `FindSingleUseData` pass and the scan, ignore the degree, and we
-        #   need to check for "shared data" within the state separately.
+        # Multiple source or destination nodes in this state mean shared data; check before cache.
         unique_sources = {iedge.src for iedge in state.in_edges(data)}
         if len(unique_sources) > 1:
             return True
@@ -1507,27 +2069,21 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         if len(unique_destinations) > 1:
             return True
 
-        # NOTE: Actually, if this transformation is run inside a pipeline, which specified
-        #   `FindSingelUseData` as a dependent pass, it should read the cached data through
-        #   `self._pipeline_results`. However, this member is only set during the `apply()`
-        #   function but not during `can_be_applied()`, see [issue#1911](https://github.com/spcl/dace/issues/1911).
-        #   Since we also need the information during `can_be_applied()`, we would still scan the
-        #   SDFG. To avoid that the special member `_single_use_data` was introduced, which
-        #   allows to specify this from the outside. This is not nice, because it gives the
-        #   transformation state and every parent transformation must do that.
-        # TODO(phimuell): Change this once the issue is resolved.
+        # Pipeline results are installed before can_be_applied(); _single_use_data is for apply_to().
+        # Local import avoids the transformation package import cycle.
+        from dace.transformation.passes.analysis import FindSingleUseData
+
+        single_use_data_key = FindSingleUseData.__name__
         single_use_data = None
-        if self._pipeline_results is not None and "FindSingelUseData" in self._pipeline_results:
-            single_use_data = self._pipeline_results["FindSingelUseData"]
+        if self._pipeline_results is not None and single_use_data_key in self._pipeline_results:
+            single_use_data = self._pipeline_results[single_use_data_key]
         elif self._single_use_data is not None:
             single_use_data = self._single_use_data
 
-        # If the single use data is present use it.
-        if single_use_data is not None:
-            assert sdfg in single_use_data
+        if single_use_data is not None and sdfg in single_use_data:
             return data.data not in single_use_data[sdfg]
 
-        # We have to perform the scan.
+        # A cache built before this SDFG exists misses it; scan instead of asserting.
         return self._scan_sdfg_if_data_is_shared(data=data, state=state, sdfg=sdfg)
 
     def _scan_sdfg_if_data_is_shared(
@@ -1536,44 +2092,28 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         state: dace.SDFGState,
         sdfg: dace.SDFG,
     ) -> bool:
-        """Scans `sdfg` to determine if `data` is shared.
-
-        Note that it is not safe to use this function directly, instead the `is_shared_data()`
-        should be used. The function will scan the entire SDFG and looks if it found another
-        AccessNode that refers to the same data as `data`.
-
-        :param data: The AccessNode that should checked if it is shared.
-        :param sdfg: The SDFG for which the set of shared data should be computed.
-        """
-
-        # These checks ensure that this function is not called directly.
+        """Scan ``sdfg`` for another reference to ``data`` beyond this access node and state."""
+        # Caller guarantees these invariants before scanning.
         assert data.desc(sdfg).transient
         assert len({iedge.src for iedge in state.in_edges(data)}) <= 1
         assert len({oedge.dst for oedge in state.out_edges(data)}) <= 1
 
-        # Scan all states to see if another AccessNode is found that refers to the same data.
         data_name: str = data.data
         for state in sdfg.states():
             for dnode in state.data_nodes():
                 if dnode.data == data_name:
-                    # We found an AccessNode referring to the data to check. This indicates
-                    #  only shared if the node is not `data`.
                     if dnode is not data:
                         return True
 
-        # Test if the data is referenced in the interstate edges.
+        # Interstate edges and control-flow conditions also reference data.
         for edge in sdfg.edges():
             if data_name in edge.data.free_symbols:
-                # The data is used in the inter state edges. So it is shared.
                 return True
 
-        # Test if the data is referenced inside a control flow, such as a conditional
-        #  block or loop condition.
         for cfr in sdfg.all_control_flow_regions():
             if data_name in cfr.used_symbols(all_symbols=True, with_contents=False):
                 return True
 
-        # The `data` is not used anywhere else, thus `data` is not shared.
         return False
 
     def _is_data_accessed_downstream(
@@ -1581,66 +2121,51 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         data: str,
         graph: dace.SDFGState,
         begin: nodes.Node,
+        avoid: nodes.Node | None = None,
     ) -> bool:
-        """Tests if there is an AccessNode for `data` downstream of `begin`.
+        """Whether an AccessNode for ``data`` is reachable downstream of ``begin`` (excluding ``begin``). With ``avoid``,
+        one only counts if it is written and every path to it passes ``avoid``."""
 
-        Essentially, this function starts a DFS at `begin` and checks every
-        AccessNode that is reachable from it. If it finds such a node it will
-        check if it refers to `data` and if so, it will return `True`.
-        If no such node is found it will return `False`.
-        Note that the node `begin` will be ignored.
+        def reached(skip: nodes.Node | None, first_only: bool) -> list[nodes.AccessNode]:
+            # Track visited nodes to avoid exponential blowup from visiting
+            # the same node multiple times via different paths in the DAG.
+            to_visit: list[nodes.Node] = [edge.dst for edge in graph.out_edges(begin)]
+            visited: set[nodes.Node] = set()
+            found: list[nodes.AccessNode] = []
+            while len(to_visit) > 0:
+                node = to_visit.pop()
+                if node in visited or node is skip:
+                    continue
+                visited.add(node)
+                if isinstance(node, nodes.AccessNode) and node.data == data:
+                    if first_only:
+                        return [node]
+                    found.append(node)
+                to_visit.extend(edge.dst for edge in graph.out_edges(node))
+            return found
 
-        :param data: The name of the data to look for.
-        :param graph: The graph to explore.
-        :param begin: The node to start exploration; The node itself is ignored.
-        """
-
-        def next_nodes(node: nodes.Node) -> Iterable[nodes.Node]:
-            return (edge.dst for edge in graph.out_edges(node))
-
-        # Track visited nodes to avoid exponential blowup from visiting
-        # the same node multiple times via different paths in the DAG.
-        to_visit: list[nodes.Node] = list(next_nodes(begin))
-        visited: set[nodes.Node] = set()
-        while len(to_visit) > 0:
-            node = to_visit.pop()
-            if node in visited:
-                continue
-            visited.add(node)
-            if isinstance(node, nodes.AccessNode) and node.data == data:
-                return True
-            to_visit.extend(next_nodes(node))
-
-        return False
+        if avoid is None:
+            return bool(reached(None, first_only=True))
+        around = {id(node) for node in reached(avoid, first_only=False)}
+        return any(id(node) not in around and data_in_edges(graph, node) for node in reached(None, first_only=False))
 
     def get_access_set(
         self,
         scope_node: nodes.MapEntry | nodes.MapExit,
         state: SDFGState,
     ) -> set[nodes.AccessNode]:
-        """Computes the access set of a "scope node".
-
-        If `scope_node` is a `MapEntry` it will operate on the set of incoming edges
-        and if it is an `MapExit` on the set of outgoing edges. The function will
-        then determine all access nodes that have a connection through these edges
-        to the scope nodes, edges that does not lead to access nodes or are empty are ignored.
-        The function returns a set that contains all access nodes that were found.
-        It is important that this set will also contain views.
-
-        :param scope_node: The scope node that should be evaluated.
-        :param state: The state in which we operate.
-        """
+        """AccessNodes connected to ``scope_node`` through non-empty data edges (views included)."""
         if isinstance(scope_node, nodes.MapEntry):
             get_edges = lambda node: state.in_edges(node)  # noqa: E731 [lambda-assignment]
             other_node = lambda e: e.src  # noqa: E731 [lambda-assignment]
         else:
             get_edges = lambda node: state.out_edges(node)  # noqa: E731 [lambda-assignment]
             other_node = lambda e: e.dst  # noqa: E731 [lambda-assignment]
-        # An empty Memlet only orders the node against the scope, it accesses nothing
+        # Ordering edges are not data accesses and would otherwise report undescribable subsets.
         access_set: set[nodes.AccessNode] = {
-            other_node(edge)
-            for edge in get_edges(scope_node)
-            if not (edge.data.is_empty() or not isinstance(other_node(edge), nodes.AccessNode))
+            node
+            for node, edge in ((other_node(e), e) for e in get_edges(scope_node))
+            if isinstance(node, nodes.AccessNode) and not edge.data.is_empty()
         }
 
         return access_set
@@ -1652,30 +2177,26 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         state: dace.SDFGState,
         sdfg: SDFG,
         param_repl: dict[str, str] | None,
-    ) -> list[subsets.Subset]:
-        """Finds all subsets that access `node` within `scope_node`.
-
-        The function will not start a search for all consumer/producers.
-        Instead it will locate the edges which is immediately inside the
-        Map scope.
-
-        :param node: The access node that should be examined.
-        :param scope_node: We are only interested in data that flows through this node.
-        :param state: The state in which we operate.
-        :param sdfg: The SDFG object.
-        :param param_repl: `dict` that describes the parameter renaming that should be
-            performed. Can be `None` to skip the processing.
-        """
-        # Is the node used for reading or for writing.
-        #  This influences how we have to proceed.
+    ) -> list[subsets.Subset] | None:
+        """Subsets accessing ``node`` through ``scope_node``; empty if only ordering/dynamic
+        edges reach it, or ``None`` if an access has no describable subset."""
+        # Only connector-bound edges describe data; ordering and dynamic-range edges carry no subset.
         if isinstance(scope_node, nodes.MapEntry):
-            outer_edges_to_inspect = [e for e in state.in_edges(scope_node) if e.src == node and not e.data.is_empty()]
+            outer_edges_to_inspect = [
+                e
+                for e in state.in_edges(scope_node)
+                if e.src == node and e.dst_conn is not None and e.dst_conn.startswith("IN_")
+            ]
             get_subset = lambda e: e.data.src_subset  # noqa: E731 [lambda-assignment]
             get_inner_edges = (  # noqa: E731 [lambda-assignment]
                 lambda e: state.out_edges_by_connector(scope_node, "OUT_" + e.dst_conn[3:])
             )
         else:
-            outer_edges_to_inspect = [e for e in state.out_edges(scope_node) if e.dst == node and not e.data.is_empty()]
+            outer_edges_to_inspect = [
+                e
+                for e in state.out_edges(scope_node)
+                if e.dst == node and e.src_conn is not None and e.src_conn.startswith("OUT_")
+            ]
             get_subset = lambda e: e.data.dst_subset  # noqa: E731 [lambda-assignment]
             get_inner_edges = (  # noqa: E731 [lambda-assignment]
                 lambda e: state.in_edges_by_connector(scope_node, "IN_" + e.src_conn[4:])
@@ -1684,11 +2205,13 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         found_subsets: list[subsets.Subset] = []
         for edge in outer_edges_to_inspect:
             found_subsets.extend(get_subset(e) for e in get_inner_edges(edge))
-        assert len(found_subsets) > 0, "Could not find any subsets."
-        assert not any(subset is None for subset in found_subsets)
+        # A blanked Memlet on a real connector describes an access with no subset. Dropping it
+        #  would hide that access, so report "unanalyzable" instead.
+        if any(subset is None for subset in found_subsets):
+            return None
 
-        found_subsets = copy.deepcopy(found_subsets)
         if param_repl:
+            found_subsets = copy.deepcopy(found_subsets)
             for subset in found_subsets:
                 # Replace happens in place
                 symbolic.safe_replace(param_repl, subset.replace)
@@ -1709,25 +2232,14 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         view: nodes.AccessNode,
         state: dace.SDFGState,
         sdfg: SDFG,
-    ) -> nodes.AccessNode:
-        """Find the original data of a View.
-
-        Given the View `view`, the function will trace the view back to the original
-        access node. For convenience, if `view` is not a `View` the argument will be
-        returned.
-
-        :param view: The view that should be traced.
-        :param state: The state in which we operate.
-        :param sdfg: The SDFG on which we operate.
-        """
-
-        # Test if it is a view at all, if not return the passed node as source.
+    ) -> nodes.AccessNode | None:
+        """Resolve a View to its defining AccessNode, returning non-views unchanged; ``None`` if broken."""
         if not self.is_view(view, sdfg):
             return view
 
-        # This is the node that defines the view.
-        defining_node = dace.sdfg.utils.get_last_view_node(state, view)
-        assert isinstance(defining_node, nodes.AccessNode)
+        defining_node = mfhelper.resolve_view_source(state, view)
+        if not isinstance(defining_node, nodes.AccessNode):
+            return None
         assert not self.is_view(defining_node, sdfg)
         return defining_node
 
@@ -1740,47 +2252,32 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         reduced_intermediate_shape: tuple[int, ...],
         outer_edge: graph.MultiConnectorEdge[dace.Memlet],
     ) -> bool:
-        """Check if the nested SDFG can be handled.
-
-        If the intermediate is consumed by the nested SDFG, then it might be needed,
-        to modify the strides of the inner data. This function is called to check
-        if `_modify_mapped_data_descriptor_in_nested_sdfg()` can handle this.
-
-        :param state: The state in which we operate.
-        :param sdfg: The SDFG on which we operate.
-        :param nsdfg: The nested SDFG object that we should examine.
-        :param intermediate: The intermediate node.
-        :param reduced_intermediate_shape: Shape of the intermediate when it is reduced.
-        :param outer_edge: The (final) edge that connects the intermediate with the nested SDFG.
-        """
+        """Whether a reduced intermediate can be passed through ``nsdfg`` and its List/View accesses adjusted."""
         is_incomming_edge = outer_edge.dst is nsdfg
         assert (is_incomming_edge) or (outer_edge.src is nsdfg)
 
         inner_sdfg = nsdfg.sdfg
         inner_data = outer_edge.dst_conn if is_incomming_edge else outer_edge.src_conn
-        assert inner_data in inner_sdfg.arrays
+        # A connector with no matching inner array is a shape we can not reason about.
+        if inner_sdfg is None or inner_data not in inner_sdfg.arrays:
+            return False
         inner_desc = inner_sdfg.arrays[inner_data]
 
-        # `inner_data` is a connector on the side of `outer_edge`; the same connector on the other side means the
-        #  nested SDFG reads and writes the data in place, which is not handled.
-        if inner_data in (nsdfg.out_connectors if is_incomming_edge else nsdfg.in_connectors):
+        # Connectors carry the inner name; write-side InOut connectors are split before renaming.
+        if is_incomming_edge and inner_data in nsdfg.out_connectors:
             return False
 
-        # The inner data is an array or a scalar.
         if not isinstance(inner_desc, (data.Array, data.Scalar)):
             return False
 
-        # If the inner data is a scalar, then there is no issue with mapping of strides
-        #  thus it is naturally handled. The same holds if the inner array has shape `(1,)`.
+        # Scalars and (1,) arrays need no stride remapping.
         if isinstance(inner_desc, data.Scalar):
             return True
         if len(inner_desc.shape) == 1 and inner_desc.shape[0] == 1:
             return True
 
         if inner_desc.is_equivalent(intermediate.desc(sdfg)):
-            # The connector is the intermediate itself and is reduced with it (see ``dealias.reduce_connector``),
-            # which also restates the views of it whose rank matches the reduced intermediate, with or without its
-            # degenerate dimensions (depending on `strict_dataflow`). A view of a single element has no strides.
+            # Views must have a rank compatible with the reduced intermediate (or be singleton).
             allowed_view_ranks = {len(reduced_intermediate_shape), sum(1 for s in reduced_intermediate_shape if s != 1)}
             for inner_state in inner_sdfg.states():
                 for inner_node in inner_state.data_nodes():
@@ -1800,20 +2297,15 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                             return False
             return True
 
-        # We do not allow nested handling, i.e. the data can not be passed to another
-        #  nested SDFG. Otherwise it would become too complicated. Thus we now check
-        #  if the data is passed further down, by inspecting all nested SDFG.
-        # TODO(phimuell): Implement recursive handling.
+        # No deeper nested-SDFG passing; inner data and views must be used in the outer's direction.
         for inner_state in inner_sdfg.states():
             for inner_node in inner_state.nodes():
                 if isinstance(inner_node, nodes.AccessNode) and inner_node.data == inner_data:
-                    # Test if the data is only used in the way indicated by the outer usage.
                     if is_incomming_edge and inner_state.in_degree(inner_node) != 0:
                         return False
                     elif (not is_incomming_edge) and inner_state.out_degree(inner_node) != 0:
                         return False
 
-                    # Test if the data is not used by views, because we also would have to modify them.
                     edges_to_inspect = itertools.chain(
                         inner_state.in_edges(inner_node), inner_state.out_edges(inner_node)
                     )
@@ -1826,9 +2318,6 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                             return False
 
                 elif isinstance(inner_node, nodes.NestedSDFG):
-                    # Test if the data is not passed further into nested SDFG.
-                    # TODO(phimuell): Probably only one kind of edge needs to be tests, this is
-                    #   implied by the AccessNode test above.
                     edges_to_inspect = itertools.chain(
                         inner_state.in_edges(inner_node), inner_state.out_edges(inner_node)
                     )
@@ -1836,32 +2325,21 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                         if inner_edge.data.data == inner_data:
                             return False
 
-        # In certain cases we actually allow an adjustment of the inner descriptor, this adjustment
-        #  is done by `_updated_inner_strides_of_nested_sdfg()`.
-
-        # A case that we allow is that that whole reduced intermediate is passed into the nested
-        #  SDFG. This sounds simple to check but it is not.
+        # Reduced intermediate passed whole: accept matching static shapes or mapped symbolic shapes.
         if len(inner_desc.shape) != len(reduced_intermediate_shape):
             pass
         elif len(nsdfg.symbol_mapping) == 0:
-            # If there is no symbol mapping involved we require that the shapes of the inner and
-            #  the outer descriptor matches exactly and that the inner shape does not have any
-            #  symbols. This is to avoid issues with symbol aliasing.
             if not all(str(s).isdigit() for s in inner_desc.shape):
                 return False
             if reduced_intermediate_shape == inner_desc.shape:
                 return True
         else:
-            # In case there is a symbol mapping, we can not simply compare, but must consider
-            #  symbol remapping. Furthermore, all symbols in the shape must come from the mapping,
-            #  this is also to avoid aliasing.  For simplicity we do the check by rewriting the
-            #  shape of the inner data descriptor in terms of outer symbols. This is for simplicity only.
+            # Every inner shape symbol must come from the mapping to avoid aliasing; compare in outer symbols.
             free_symb_inner_shape = set()
             for s in inner_desc.shape:
                 if isinstance(s, symbolic.sympy.Basic):
                     free_symb_inner_shape |= set(map(str, s.free_symbols))
 
-            # Symbols not supplied by the outside are used.
             if not free_symb_inner_shape.issubset(map(str, nsdfg.symbol_mapping.keys())):
                 return False
 
@@ -1877,8 +2355,219 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             if list(reduced_intermediate_shape) == inner_replaced_shape:
                 return True
 
-        # There is no reason for us to allow it.
         return False
+
+    @staticmethod
+    def guarded_alike(
+        state: SDFGState, producer_edge: graph.MultiConnectorEdge[dace.Memlet], second_map_entry: nodes.MapEntry
+    ) -> bool:
+        """Whether a conditional producer write and its second-Map consumers share a provably equal guard.
+
+        Both sides must be single-branch guarded nested SDFGs with one state, no interstate
+        assignments, and symbol-only condition independent of Map parameters.
+        """
+        from dace.transformation.interstate import move_loop_invariant_if_up
+        from dace.transformation.interstate.move_if_into_map import single_meaningful_state
+        from dace.transformation.passes.canonicalize.guards import (
+            resolve_through_mapping,
+            single_meaningful_conditional,
+        )
+
+        def guard(nsdfg: nodes.Node, params: list[str]) -> tuple[str, SDFGState] | None:
+            if not isinstance(nsdfg, nodes.NestedSDFG) or any(e.data.assignments for e in nsdfg.sdfg.edges()):
+                return None
+            block = single_meaningful_conditional(nsdfg.sdfg)
+            if block is None or len(block.branches) != 1 or block.branches[0][0] is None:
+                return None
+            body = single_meaningful_state(block.branches[0][1])
+            condition, free = resolve_through_mapping(block.branches[0][0], nsdfg.symbol_mapping)
+            if body is None or free & (set(nsdfg.in_connectors) | set(params)):
+                return None
+            return condition, body
+
+        # Fused in place, the write reaches the Map exit through an access node inside the Map
+        writer = producer_edge
+        while isinstance(writer.src, nodes.AccessNode) and state.in_degree(writer.src) == 1:
+            writer = state.in_edges(writer.src)[0]
+        if not isinstance(writer.src, nodes.NestedSDFG):
+            return False
+        producer = guard(writer.src, state.entry_node(writer.src).map.params)
+        if producer is None:
+            return False
+        written = [e for n in producer[1].data_nodes() if n.data == writer.src_conn for e in producer[1].in_edges(n)]
+        if not written or any(e.data.dynamic for e in written):
+            return False
+        intermediate = state.memlet_path(producer_edge)[-1].dst
+        for edge in state.out_edges(intermediate):
+            if edge.dst is not second_map_entry or edge.dst_conn is None:
+                continue
+            for inner in state.out_edges_by_connector(second_map_entry, "OUT_" + edge.dst_conn[3:]):
+                consumer = guard(inner.dst, second_map_entry.map.params)
+                if consumer is None or not move_loop_invariant_if_up.guards_equal(producer[0], consumer[0]):
+                    return False
+        return True
+
+    @staticmethod
+    def _nsdfg_producer_carries_intermediate(
+        nsdfg: nodes.NestedSDFG,
+        producer_leaf_edge: graph.MultiConnectorEdge[dace.Memlet],
+        intermediate_node: nodes.AccessNode,
+        first_map_exit: nodes.MapExit,
+        sdfg: SDFG,
+    ) -> bool:
+        """Whether a NestedSDFG producer carries the whole intermediate across iterations in place, so
+        fusion would expose an intermediate recurrence to the consumer."""
+        if producer_leaf_edge.src_conn not in nsdfg.in_connectors:
+            return False
+        if (first_map_exit.map.range.num_elements() == 1) == True:
+            return False
+        claimed = producer_leaf_edge.data.dst_subset
+        if claimed is None:
+            return True
+        full_range = subsets.Range.from_array(intermediate_node.desc(sdfg))
+        # Undecided counts as carrying: only a claim provably narrower than the array is let through.
+        if claimed.dims() != full_range.dims():
+            return True
+        # A moving fixed window is not the whole array across iterations (singleton handled above).
+        params = set(first_map_exit.map.params)
+        for cb, ce, _ in claimed:
+            begin = symbolic.pystr_to_symbolic(cb)
+            moves = any(
+                str(p) in params and (slope := begin.diff(p)).is_number and slope != 0 for p in begin.free_symbols
+            )
+            if moves and params.isdisjoint(map(str, symbolic.pystr_to_symbolic(ce - cb).free_symbols)):
+                return False
+        facts = sdfg.facts()
+        for claimed_range, full_dim in zip(claimed, full_range):
+            (cb, ce), (fb, fe) = claimed_range[:2], full_dim[:2]
+            # Narrower than the array: starts inside it, ends inside it, or spans fewer elements
+            if (
+                symbolic.provably_le(fb + 1, cb, facts)
+                or symbolic.provably_le(ce + 1, fe, facts)
+                or symbolic.provably_le(ce - cb + 1, fe - fb, facts)
+            ):
+                return False
+        return True
+
+    def _nsdfg_producer_fully_defines_intermediate(
+        self,
+        nsdfg: nodes.NestedSDFG,
+        producer_leaf_edge: graph.MultiConnectorEdge[dace.Memlet],
+        intermediate_node: nodes.AccessNode,
+        first_map_exit: nodes.MapExit,
+        sdfg: SDFG,
+    ) -> bool:
+        """Whether a NestedSDFG producer's body fully defines the element range its connector claims.
+
+        Connector claims may be conservatively widened, so shared-mode privatized buffers must
+        not copy back undefined elements. At least one unconditional inner write, after symbol
+        translation, must provably cover the claim; undecidable subsets and extra symbols refuse.
+        """
+        intermediate_desc = intermediate_node.desc(sdfg)
+        claimed = producer_leaf_edge.data.dst_subset
+        if claimed is None:
+            return False
+        inner_sdfg = nsdfg.sdfg
+        inner_data = producer_leaf_edge.src_conn
+        if inner_sdfg is None or inner_data not in inner_sdfg.arrays:
+            return False
+        # Another shape has other coordinates, unless it holds a one-element claim whole.
+        holds_claim = not inner_sdfg.arrays[inner_data].is_equivalent(intermediate_desc)
+        if holds_claim and claimed.num_elements() != 1:
+            return False
+
+        # Symbols a translated inner write may legitimately reference.
+        allowed_symbols = (
+            set(map(str, sdfg.symbols)) | set(map(str, first_map_exit.map.params)) | set(map(str, claimed.free_symbols))
+        )
+
+        for inner_state in self._unconditionally_executed_states(inner_sdfg):
+            for inner_node in inner_state.nodes():
+                if not (isinstance(inner_node, nodes.AccessNode) and inner_node.data == inner_data):
+                    continue
+                for inner_edge in inner_state.in_edges(inner_node):
+                    if inner_edge.data.is_empty():
+                        continue
+                    # A View's binding edge names the window it aliases, not what is written through it.
+                    if isinstance(inner_edge.src, nodes.AccessNode) and isinstance(
+                        inner_edge.src.desc(inner_sdfg), data.View
+                    ):
+                        continue
+                    if inner_edge.data.data == inner_data:
+                        write_subset = inner_edge.data.dst_subset
+                    else:
+                        write_subset = inner_edge.data.other_subset
+                    if write_subset is None:
+                        # Missing subsets prove no coverage (copy shape may come from subset/offset zero).
+                        continue
+                    if holds_claim:
+                        return True
+                    write_subset = copy.deepcopy(write_subset)
+                    symbolic.safe_replace(mapping=nsdfg.symbol_mapping, replace_callback=write_subset.replace)
+                    if not set(map(str, write_subset.free_symbols)).issubset(allowed_symbols):
+                        return False
+                    if self._subset_definitely_covers(write_subset, claimed, sdfg.facts()):
+                        return True
+        return False
+
+    @staticmethod
+    def _subset_definitely_covers(outer: subsets.Subset, inner: subsets.Subset, facts: symbolic.Facts) -> bool:
+        """Whether two equal-rank Range subsets definitely cover, avoiding truthy ``ValueError`` returns."""
+        if not (isinstance(outer, subsets.Range) and isinstance(inner, subsets.Range)):
+            return False
+        if outer.dims() != inner.dims():
+            return False
+        return outer.covers(inner, facts)
+
+    @staticmethod
+    def _unconditionally_executed_states(inner_sdfg: SDFG) -> list[SDFGState]:
+        """States every execution of ``inner_sdfg`` reaches; ``ReturnBlock`` anywhere disqualifies the SDFG."""
+        if any(isinstance(block, ReturnBlock) for block in inner_sdfg.all_control_flow_blocks()):
+            return []
+        return MapFusionVertical.always_reached_states(inner_sdfg)
+
+    @staticmethod
+    def always_reached_states(region: ControlFlowRegion) -> list[SDFGState]:
+        """The states of ``region`` that every pass through it reaches, entering the loops that run at least once."""
+        root_blocks = region.nodes()
+        if len(root_blocks) == 1:
+            reached = root_blocks
+        else:
+            sinks = [block for block in root_blocks if region.out_degree(block) == 0]
+            if len(sinks) == 0:
+                return []
+            all_dominators = cfg_analysis.all_dominators(region)
+            reached = [
+                block for block in root_blocks if all(block is sink or block in all_dominators[sink] for sink in sinks)
+            ]
+        states: list[SDFGState] = []
+        for block in reached:
+            if isinstance(block, SDFGState):
+                states.append(block)
+            elif isinstance(block, LoopRegion) and MapFusionVertical.runs_at_least_once(block):
+                states += MapFusionVertical.always_reached_states(block)
+        return states
+
+    @staticmethod
+    def runs_at_least_once(loop: LoopRegion) -> bool:
+        """Whether ``loop`` provably runs at least once: constant positive-stride bounds and no break/continue."""
+        from dace.transformation.passes.analysis import loop_analysis  # Avoid import cycle
+
+        if any(isinstance(block, (BreakBlock, ContinueBlock)) for block in loop.all_control_flow_blocks()):
+            return False
+        bounds = [
+            symbolic.simplify(bound)
+            for bound in (
+                loop_analysis.get_init_assignment(loop),
+                loop_analysis.get_loop_end(loop),
+                loop_analysis.get_loop_stride(loop),
+            )
+            if bound is not None
+        ]
+        if len(bounds) != 3 or not all(bound.is_Integer for bound in bounds):
+            return False
+        begin, end, stride = (int(bound) for bound in bounds)
+        return stride > 0 and begin <= end
 
     def _updated_inner_strides_of_nested_sdfg(
         self,
@@ -1904,21 +2593,13 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             )
             return
 
-        # NOTE: The current implementation of this function assumes that there is no
-        #   recursive propagation of the change in strides needed.
-
-        # Check if we have the simple cases, i.e. there is nothing to do.
+        # Non-recursive: only remap this nested SDFG's descriptor.
         if isinstance(inner_desc, data.Scalar):
             return
         elif isinstance(inner_desc, data.Array) and inner_desc.shape == (1,):
             return
 
-        # We now compute the new strides and shape of the inner data descriptor. Since we already
-        #  know that the inner data and what is passed from the outside is the same, we use this
-        #  information. We will simply set strides/shape to what it is on the outside. To avoid
-        #  side effects we will create new unique symbols such that there is no clash.
-        #  This function will return the new strides/shape but it will update the symbol mapping
-        #  and the symbol registry of the mapped SDFG.
+        # Express inner shape/strides through fresh unique symbols mapped to outer values.
         def compute_new_shape_or_stride(inner_values, outer_values, pattern):
             new_inner_values: list[int] = []
             for i, (inner_value, outer_value) in enumerate(zip(inner_values, outer_values)):
@@ -1931,14 +2612,13 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                     nsdfg.symbol_mapping[new_inner_value_sym] = outer_value
                     new_inner_values.append(symbolic.pystr_to_symbolic(new_inner_value_sym))
 
-                    # Now we need the type of the new symbol.
+                    # New symbols are added to the nested SDFG and mapped to the outer values.
                     if str(outer_value) in outer_sdfg.symbols:
-                        # The symbol is known in the parent SDFG, so use that type.
                         new_inner_value_type = outer_sdfg.symbols[str(outer_value)]
                     else:
-                        # NOTE: This code is copied from `SDFGState.add_nested_sdfg()`, according
-                        #   to the description this is not a very good implementation.
-                        new_inner_value_type = infer_expr_type(outer_value, outer_sdfg.symbols) or dtypes.typeclass(int)
+                        new_inner_value_type = (
+                            infer_expr_type(outer_value, outer_sdfg.symbols) or symbolic.DEFAULT_SYMBOL_TYPE
+                        )
                     inner_sdfg.add_symbol(new_inner_value_sym, new_inner_value_type)
             return new_inner_values
 
@@ -1954,10 +2634,20 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             pattern="shape",
         )
 
-        # NOTE: This will also update dependent quantities such as the total size. However,
-        #   because the inner data is not allocated (since it is passed from the outside),
-        #   this should not be a problem.
+        # Update dependent sizes/strides; inner data is external, not allocated.
         inner_desc.set_shape(
             new_shape=tuple(new_inner_shape),
             strides=tuple(new_inner_strides),
         )
+
+
+def writes_conditionally(state: SDFGState, edge: graph.MultiConnectorEdge) -> bool:
+    """Whether a write may be skipped at run time; a copy from an AccessNode is conditional
+    only if a write into that node is."""
+    src = edge.src
+    if not edge.data.dynamic:
+        return False
+    if not isinstance(src, nodes.AccessNode):
+        return True
+    writes = data_in_edges(state, src)
+    return not writes or any(e.data.dynamic for e in writes)

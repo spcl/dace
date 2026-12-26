@@ -1,4 +1,5 @@
 # Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Example of a 7x7 stencil that dynamically generates custom boundary conditions executed in parallel."""
 
 import numpy as np
@@ -77,7 +78,7 @@ sdfg.fill_scope_connectors()
 # Validate the correctness of the SDFG
 sdfg.validate()
 
-# NOTE: If GPUTransformSDFG is applied, boundary kernels will run on separate streams.
+# NOTE: If the SDFG is offloaded, boundary kernels will run on separate streams.
 if __name__ == "__main__":
     H, W = 24, 24
 

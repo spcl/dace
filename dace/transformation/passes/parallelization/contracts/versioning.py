@@ -1,0 +1,3428 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""
+Version loops that are parallel only under a premise.
+
+A qualifying loop becomes ``if check: fast_version else: original``, with one run-time
+check hoisted out of unchanged enclosing loops and shared per container. Each premise kind
+has one contract row and pass; rewrites read facts rather than re-deriving them.
+"""
+
+import ast
+import copy
+from collections import Counter
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from functools import cached_property
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+
+import sympy
+from ordered_set import OrderedSet
+
+import dace
+from dace import SDFG, InterstateEdge, Memlet, data, dtypes, properties, subsets, symbolic
+from dace import graphlib as nx
+from dace.cpf_lowering import LoopClass
+from dace.frontend.operations import detect_reduction_type
+from dace.libraries.blas.nodes.matmul import MatMul
+from dace.libraries.fft.nodes.fft import FFT, IFFT
+from dace.libraries.linalg.nodes.transpose import Transpose
+from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
+from dace.properties import CodeBlock
+from dace.sdfg import nodes
+from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state
+from dace.sdfg.state import (
+    BreakBlock,
+    ConditionalBlock,
+    ContinueBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    ReturnBlock,
+    SDFGState,
+    SymbolResolver,
+    block_writes,
+    is_written,
+)
+from dace.sdfg.tasklet_utils import RenameNames, tasklet_assignment
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.wcr_conversion import read_only_outward
+from dace.transformation.interstate import loop_to_map
+from dace.transformation.interstate.condition_fusion import ConditionFusion
+from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
+from dace.transformation.passes.analysis import array_facts, loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import innermost_loop
+from dace.transformation.passes.canonicalize.guard_values import guard_source, scalar_loads
+from dace.transformation.passes.canonicalize.idiom_recognition.find_first import split_conjunction
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
+from dace.transformation.passes.canonicalize.violation_count import count_violations
+from dace.transformation.passes.loop_specialization import (
+    SPECIALIZATION_FALLBACK_PIN,
+    accumulation,
+    body_assignments,
+    evaluate_before,
+    invariant_host,
+    label_arm,
+    specialize_loop_under_condition,
+)
+from dace.transformation.passes.loop_to_reduce import only_read_modify_written
+from dace.transformation.passes.parallelization.contracts.covered_reads import covered_reads, prepare
+from dace.transformation.passes.parallelization.contracts.under_constraint import (
+    CarriedDistance,
+    attached,
+    carried_distance,
+    drop_block,
+    guarded_by,
+    invariant_branch_storing,
+    lift_zero_stride_reduction,
+    nondecreasing_check,
+    pointer_check_host,
+    segment_write,
+    strided_targets,
+    symbolic_stride_condition,
+    zero_stride_symbol,
+)
+from dace.transformation.transformation import explicit_cf_compatible
+
+if TYPE_CHECKING:
+    from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
+
+#: A fact about a container the dependence check may assume, with its container.
+Fact = array_facts.Fact
+#: The premise kinds (:class:`dace.symbolic_facts.FactKind`).
+FactKind = array_facts.FactKind
+
+
+CaseT = TypeVar("CaseT")
+
+
+@dataclass(frozen=True)
+class ContractContext:
+    """State shared by one versioning walk: probe session and per-loop cases."""
+
+    session: "ProbeSession"
+    cases: dict[LoopRegion, Any] = field(default_factory=dict)
+
+    def case(self, loop: LoopRegion, compute: Callable[[], CaseT]) -> CaseT:
+        """``compute()`` for ``loop``, once per walk."""
+        if loop not in self.cases:
+            self.cases[loop] = compute()
+        return self.cases[loop]
+
+
+@dataclass(frozen=True)
+class Contract:
+    """
+    One premise under which a loop versions.
+
+    ``hypothesis`` returns assumed ``(container, fact)`` pairs (``None``: no case; ``[]``:
+    O(1)-check case alone). ``check`` returns the run-time condition, or ``None`` for
+    declared-only lifting. ``rewrite`` lifts the true-branch clone into the fast arm.
+    """
+
+    #: What the row versions.
+    name: str
+    #: Extra facts the dependence check may assume.
+    hypothesis: Callable[[LoopRegion, ContractContext], list[Fact] | None]
+    #: The run-time test for the assumed facts, or ``None`` when declared only.
+    check: Callable[[LoopRegion, ContractContext], str | None] | None
+    #: The fast arm: lift the true-branch clone.
+    rewrite: Callable[[LoopRegion, ContractContext], bool]
+    #: The class lines of the versioned arms, or ``None`` for the generic guarded/fallback wording.
+    labels: Callable[[LoopRegion, ContractContext], tuple[str, str] | None] | None = None
+    #: Pin the fallback sequential.
+    pin: bool = False
+    #: Step after specialization on the emitted conditional and its condition.
+    finalize: Callable[[ConditionalBlock, str, ContractContext], None] | None = None
+    #: Lift a loop in place when its premise is declared, with no check; ``None`` when the row has no declared form.
+    declared: Callable[[LoopRegion], bool] | None = None
+
+
+#: The refusals a segment fact can settle: stores of two iterations that may meet.
+WRITE_REFUSALS = (Refusal.NON_UNIQUE_WRITE, Refusal.DYNAMIC_WRITE, Refusal.OVERLAPPING_WRITES)
+
+
+def assumption_host(loop: LoopRegion, tables: set[str], names: set[str]) -> ControlFlowBlock:
+    """Outermost block around ``loop`` before which facts about ``tables`` can be checked once."""
+    host: ControlFlowBlock = loop
+    region = loop.parent_graph
+    while isinstance(region, LoopRegion):
+        if any(block_writes(region, table) for table in tables) or names & (
+            {region.loop_variable} | array_facts.assigned_in(region).keys()
+        ):
+            break
+        host, region = region, region.parent_graph
+    return host
+
+
+def fact_names(fact: symbolic.Premise) -> set[str]:
+    """The symbol names a fact about a container reads."""
+    names = {str(x) for bound in (fact.lo, fact.hi, fact.width) if bound is not None for x in bound.free_symbols}
+    return names - {fact.element}
+
+
+def spelling(value: Any) -> str:
+    """The spelling of a symbolic fact bound for sharing keys and checked-fact comparison (``""`` when open)."""
+    return "" if value is None else symbolic.symstr(value)
+
+
+def add_segment_check(sdfg: SDFG, host: ControlFlowBlock, table: str, fact: symbolic.Premise) -> str:
+    """Insert a parallel overlap-count check for ``table`` before ``host``; return its condition."""
+    count = sdfg.find_new_symbol(f"{table}_overlaps")
+    index = f"{count}_c"
+    count_violations(
+        sdfg,
+        host,
+        count,
+        table,
+        {index: f"{fact.lo}:{fact.hi}"},
+        (index, f"{index} + 1"),
+        f"__hi < __lo + ({fact.width})",
+        f"the adjacent segments of width {fact.width} that overlap into {count}; the loop after it branches on {count}",
+    )
+    return f"({count} == 0) and (({fact.width}) >= 0)"
+
+
+def assume_in_arm(region: ControlFlowRegion, table: str, fact: symbolic.Premise) -> None:
+    """Record ``fact``, which the arm's check established, on nested SDFGs in the arm that take the whole ``table``."""
+    checked = symbolic.Premise(
+        fact.kind, fact.lo, fact.hi, width=fact.width, source=symbolic.PremiseSource.CHECKED, origin="runtime check"
+    )
+    for state in array_facts.states_of(region):
+        for node in state.nodes():
+            if not isinstance(node, nodes.NestedSDFG):
+                continue
+            inner = node.sdfg
+            edges = [e for e in state.in_edges(node) if e.dst_conn and e.data.data == table]
+            if len(edges) != 1 or edges[0].dst_conn not in inner.arrays or inner.arrays[edges[0].dst_conn].transient:
+                continue
+            outer = state.sdfg.arrays[table]
+            if edges[0].data.subset.num_elements() != outer.total_size:
+                continue
+            if any(str(node.symbol_mapping.get(n, "")) != n for n in checked.names()):
+                continue
+            inner.premise_repo.add(edges[0].dst_conn, checked)
+
+
+class FootprintCase(NamedTuple):
+    container: str
+    condition: str
+
+
+class SegmentCase(NamedTuple):
+    container: str
+    table: str
+    fact: symbolic.Premise
+
+
+def segment_case(loop: LoopRegion, context: ContractContext) -> SegmentCase | None:
+    """``(container, index table, proven fact)`` for a disjoint segment write, else ``None``."""
+    sdfg = loop.sdfg
+    refusal = refusal_of(loop, context, WRITE_REFUSALS)
+    # A front end that already emits WCR for ``+=`` leaves no refusal: the loop maps with atomics, yet a
+    # segment fact still buys an owner-computes fast arm. The premise, not the refusal, is what versions.
+    names = (
+        [refusal.container]
+        if refusal is not None
+        else [name for name in sorted(loop.read_and_write_sets()[1]) if name in sdfg.arrays]
+    )
+    parallel = context.session.verdict(loop).accepted
+    for name in names:
+        # The plain stores of a loop that maps are proven already: a check on them would test nothing
+        if parallel and not any(
+            wcr is not None
+            for state, edge in array_facts.write_edges(loop, name)
+            for _, _, wcr, _ in array_facts.stored_accesses(state, edge)
+        ):
+            continue
+        contract = frozenset({name})
+        if not context.session.verdict(loop, contract, contract).accepted:
+            continue
+        hypotheses = array_facts.segment_hypotheses(sdfg, loop, name)
+        tabled = next(
+            (
+                (table, fact)
+                for table, fact in hypotheses
+                if array_facts.conflict_free_under_facts(sdfg, loop, name, assumed=[(table, fact)])
+            ),
+            None,
+        )
+        # Segments the program declares or proves need no check
+        if tabled is not None and not any(
+            same_segments(known, tabled[1]) for known in array_facts.facts_at(sdfg, loop, [tabled[0]])
+        ):
+            return SegmentCase(name, tabled[0], tabled[1])
+    return None
+
+
+def refusal_of(loop: LoopRegion, context: ContractContext, kinds: tuple[Refusal, ...]) -> LoopRefusal | None:
+    """The refusal of ``loop`` as it stands when it is of one of ``kinds`` and names its container, else ``None``."""
+    verdict = context.session.verdict(loop)
+    refusal = verdict.refusal
+    if verdict.accepted or refusal is None or refusal.container is None or refusal.kind not in kinds:
+        return None
+    return refusal
+
+
+def footprint_case(loop: LoopRegion, context: ContractContext) -> FootprintCase | None:
+    """``(container, O(1) separation condition)`` for disjoint read/write hulls, else ``None``."""
+    refusal = refusal_of(loop, context, (Refusal.CARRIED_DEPENDENCE,))
+    if refusal is None:
+        return None
+    name = refusal.container
+    if not context.session.verdict(loop, reads=frozenset({name})).accepted:
+        return None
+    condition = separation(loop, name, context.session.resolver)
+    if condition is None:
+        return None
+    return FootprintCase(name, condition)
+
+
+def disjoint_case(loop: LoopRegion, context: ContractContext) -> FootprintCase | SegmentCase | None:
+    """The footprints case ``(container, condition)`` first, else the segment case ``(container, table, fact)``."""
+    return context.case(loop, lambda: footprint_case(loop, context) or segment_case(loop, context))
+
+
+def same_segments(known: symbolic.Premise, fact: symbolic.Premise) -> bool:
+    """Whether ``known`` states what ``fact`` does: the kind, the range and the width."""
+    return known.kind is fact.kind and all(
+        spelling(got) == spelling(want)
+        for got, want in ((known.lo, fact.lo), (known.hi, fact.hi), (known.width, fact.width))
+    )
+
+
+def checked_segment(loop: LoopRegion, table: str, fact: symbolic.Premise) -> bool:
+    """Whether a dominating segment check established ``fact`` about ``table``."""
+
+    checked = array_facts.checked_fact(loop, table)
+    return checked is not None and same_segments(checked, fact)
+
+
+@explicit_cf_compatible
+def disjoint_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact] | None:
+    """Assumed disjoint-segment facts, ``[]`` for the O(1) footprint check, or ``None``."""
+    cased = disjoint_case(loop, context)
+    if cased is None:
+        return None
+    return [] if isinstance(cased, FootprintCase) else [(cased.table, cased.fact)]
+
+
+@explicit_cf_compatible
+def disjoint_check(loop: LoopRegion, context: ContractContext) -> str | None:
+    """Run-time conflict-free condition for ``loop``, or ``None`` if neither case applies."""
+    cased = disjoint_case(loop, context)
+    if cased is None:
+        return None
+    if isinstance(cased, FootprintCase):
+        return cased.condition
+    host = assumption_host(loop, {cased.table}, fact_names(cased.fact))
+    return add_segment_check(loop.sdfg, host, cased.table, cased.fact)
+
+
+@explicit_cf_compatible
+def disjoint_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
+    """Lift the true-branch clone with segment or footprint conflicts waived."""
+    # avoid an import cycle
+    from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
+
+    sdfg = par_loop.sdfg
+    # Pin the lift to the checked fact the true arm established.
+    for name in sorted(par_loop.read_and_write_sets()[1]):
+        for table, fact in array_facts.segment_hypotheses(sdfg, par_loop, name):
+            if not checked_segment(par_loop, table, fact):
+                continue
+            if array_facts.conflict_free_under_facts(sdfg, par_loop, name, assumed=[(table, fact)]) is None:
+                continue
+            contract = frozenset({name})
+            if not parallelize_loop(sdfg, par_loop, contract_arrays=contract, contract_reads=contract, propagate=False):
+                return False
+            assume_in_arm(par_loop.parent_graph, table, fact)
+            return True
+    cased = footprint_case(par_loop, context)
+    if cased is None:
+        return False
+    name = cased.container
+    labels = [region.label for region in par_loop.all_control_flow_regions() if isinstance(region, LoopRegion)]
+    # Outermost first: an inner loop lifts inside the map the outer one became
+    if not parallelize_loop(sdfg, par_loop, contract_reads=frozenset({name}), propagate=False):
+        return False
+    for label in labels[1:]:
+        region = next(
+            (
+                region
+                for region in par_loop.all_control_flow_regions(recursive=True)
+                if isinstance(region, LoopRegion) and region.label == label
+            ),
+            None,
+        )
+        if region is not None and region.loop_variable:
+            parallelize_loop(region.sdfg, region, contract_reads=frozenset({name}), propagate=False)
+    return True
+
+
+#: Disjoint-segment writes version on a segment check; disjoint read/write hulls on an O(1) check.
+DISJOINT_SEGMENTS_ROW = Contract(
+    name="disjoint_segments",
+    hypothesis=disjoint_hypothesis,
+    check=disjoint_check,
+    rewrite=disjoint_rewrite,
+)
+
+
+#: Why the corner loop of an interchanged nest stays a loop.
+PINNED_BY = (
+    "InjectiveColumnScatters: each pass of this loop scatters through one column of {idx}, whose entries are "
+    "distinct, so its inner map stores without atomics; two passes may meet, so they run in order"
+)
+
+
+def corner_nest(outer: LoopRegion) -> LoopRegion | None:
+    """Return the independent short inner loop that may run outside after an interchange."""
+    blocks = outer.nodes()
+    if len(blocks) != 1 or not isinstance(blocks[0], LoopRegion) or not blocks[0].loop_variable:
+        return None
+    inner = blocks[0]
+    if inner.loop_condition is None or outer.loop_condition is None:
+        return None
+    header = {*inner.init_statement.get_free_symbols(), *inner.loop_condition.get_free_symbols()}
+    if outer.loop_variable in header | inner.update_statement.get_free_symbols():
+        return None
+    start, end = loop_analysis.get_init_assignment(inner), loop_analysis.get_loop_end(inner)
+    if start is None or end is None or loop_analysis.get_loop_stride(inner) != 1:
+        return None
+    if not symbolic.is_small_extent(end - start + 1, inner.sdfg.facts()):
+        return None
+    return inner
+
+
+def interchange(outer: LoopRegion, inner: LoopRegion) -> None:
+    """Swap the headers of the perfect nest ``outer``/``inner``; the body stays where it is."""
+    outer.loop_variable, inner.loop_variable = inner.loop_variable, outer.loop_variable
+    outer.init_statement, inner.init_statement = inner.init_statement, outer.init_statement
+    outer.loop_condition, inner.loop_condition = inner.loop_condition, outer.loop_condition
+    outer.update_statement, inner.update_statement = inner.update_statement, outer.update_statement
+    outer.inverted, inner.inverted = inner.inverted, outer.inverted
+    outer.update_before_condition, inner.update_before_condition = (
+        inner.update_before_condition,
+        outer.update_before_condition,
+    )
+
+
+def scattered(outer: LoopRegion) -> str | None:
+    """Return the one WCR container whose commuting reduction makes interchange legal."""
+    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+    from dace.transformation.passes.parallelization.parallelize_loops import rescuing_wcr
+
+    names = rescuing_wcr(
+        outer, lambda r: r.kind is Refusal.NON_UNIQUE_WRITE and only_read_modify_written(outer, r.container)
+    )
+    return next(iter(names)) if names is not None and len(names) == 1 else None
+
+
+def column_tables(sdfg: SDFG, loop: LoopRegion) -> list[str]:
+    """The two-dimensional integer inputs ``loop`` reads that nothing writes: the candidate ``idx``."""
+    reads = loop.read_and_write_sets()[0]
+    return [
+        name
+        for name in sorted(reads)
+        if (desc := sdfg.arrays.get(name)) is not None
+        and not desc.transient
+        and len(desc.shape) == 2
+        and desc.dtype in dtypes.INTEGER_TYPES
+        and read_only_outward(sdfg, name)
+    ]
+
+
+def increasing_columns_check(sdfg: SDFG, before: ControlFlowBlock, idx: str) -> str:
+    """Count non-increasing column pairs before ``before``; return the count symbol."""
+    rows, cols = sdfg.arrays[idx].shape
+    count = sdfg.find_new_symbol(f"{idx}_column_repeats")
+    # One flat dimension: a GPU grid caps its y extent at 65535, below a row count of size L
+    flat = f"{count}_k"
+    row, col = f"{flat} // {cols}", f"{flat} % {cols}"
+    return count_violations(
+        sdfg,
+        before,
+        count,
+        idx,
+        {flat: f"0:({rows} - 1) * {cols}"},
+        (f"{row}, {col}", f"{row} + 1, {col}"),
+        "__hi <= __lo",
+        f"into {count} the positions where a column of {idx} does not increase; the corner loops after it branch on "
+        f"{count}",
+    )
+
+
+def fold_into_previous(conditional: ConditionalBlock) -> None:
+    """Join equal-check neighboring conditionals arm by arm, keeping their nests fusable."""
+    region = conditional.parent_graph
+    edges = region.in_edges(conditional)
+    if len(edges) != 1 or not isinstance(edges[0].src, ConditionalBlock):
+        return
+    link, previous = edges[0].data, edges[0].src
+    if region.out_degree(previous) != 1 or not link.is_unconditional() or link.assignments:
+        return
+    if len(previous.branches) != 2 or len(conditional.branches) != 2:
+        return
+    (check, parallel), (otherwise, fallback) = previous.branches
+    (next_check, next_parallel), (next_otherwise, next_fallback) = conditional.branches
+    if otherwise is not None or next_otherwise is not None:
+        return
+    if not ConditionFusion.conditions_are_equal(check, next_check):
+        return
+    if len(parallel.sink_nodes()) != 1 or len(fallback.sink_nodes()) != 1:
+        return
+    ConditionFusion.splice_after(parallel, next_parallel, InterstateEdge())
+    ConditionFusion.splice_after(fallback, next_fallback, InterstateEdge())
+    for edge in region.out_edges(conditional):
+        region.add_edge(previous, edge.dst, edge.data)
+    region.remove_node(conditional)
+
+
+def pin_corner_loop(outer: LoopRegion, idx: str) -> None:
+    """Pin the corner loop outside, with the premise that lets its element map store without atomics."""
+    outer.pinned_by = PINNED_BY.format(idx=idx)
+
+
+def column_declared(loop: LoopRegion) -> bool:
+    """Map and pin a declared conflict-free corner nest; return whether it mapped."""
+    inner = corner_nest(loop)
+    if inner is None or scattered(loop) is None:
+        return False
+    interchange(loop, inner)
+    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+    from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
+
+    if not parallelize_loop(loop.sdfg, inner, propagate=False):
+        interchange(loop, inner)
+        return False
+    pin_corner_loop(loop, ", ".join(column_tables(loop.sdfg, loop)))
+    return True
+
+
+def column_guarded(loop: LoopRegion, inner: LoopRegion, name: str) -> str | None:
+    """First table whose injective columns prove the interchanged ``inner`` conflict-free, else ``None``."""
+    # avoid an import cycle
+    from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
+
+    probes = ProbeSession()
+    for idx in column_tables(loop.sdfg, loop):
+        if array_facts.conflict_free_under_facts(loop.sdfg, inner, name, assumed=[(idx, COLUMN_CHECKED)]) is None:
+            continue
+        if probes.verdict(inner, frozenset({name})).accepted:
+            return idx
+    return None
+
+
+#: The premise a column check establishes at run time.
+COLUMN_CHECKED = symbolic.Premise(
+    FactKind.DISTINCT,
+    group=symbolic.DistinctGroup.COLUMN,
+    source=symbolic.PremiseSource.CHECKED,
+    origin="runtime check",
+)
+
+
+def column_table(loop: LoopRegion, context: ContractContext) -> str | None:
+    """The table whose injective columns make the corner scatter of ``loop`` conflict-free, once per walk."""
+
+    def compute() -> str | None:
+        inner = corner_nest(loop)
+        if inner is None or scattered(loop) is None:
+            return None
+        # The element loop maps only inside the corner loop: probe it interchanged, then swap back.
+        interchange(loop, inner)
+        try:
+            name = scattered(loop)
+            return None if name is None else column_guarded(loop, inner, name)
+        finally:
+            interchange(loop, inner)
+
+    return context.case(loop, compute)
+
+
+def column_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact] | None:
+    """Return the column-injective premise for a corner scatter, if one is provable."""
+    idx = column_table(loop, context)
+    return None if idx is None else [(idx, COLUMN_CHECKED)]
+
+
+def column_check(loop: LoopRegion, context: ContractContext) -> str | None:
+    """Build the column-increase check for the table selected by :func:`column_hypothesis`."""
+    idx = column_table(loop, context)
+    if idx is None:
+        return None
+    host = assumption_host(loop, {idx}, set())
+    return f"{increasing_columns_check(loop.sdfg, host, idx)} == 0"
+
+
+def column_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
+    """Interchange, parallelize and pin the true-branch corner clone; return whether it lifted."""
+    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+    from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
+
+    owner = par_loop.sdfg
+    inner = corner_nest(par_loop)
+    if inner is None:
+        return False
+    name = scattered(par_loop)
+    if name is None:
+        return False
+    interchange(par_loop, inner)
+    idx = column_guarded(par_loop, inner, name)
+    if idx is None:
+        interchange(par_loop, inner)
+        return False
+    if not parallelize_loop(owner, inner, contract_arrays=frozenset({name}), propagate=False):
+        return False
+    pin_corner_loop(par_loop, idx)
+    # The element body runs only on this arm, where the check held: there it assumes the columns distinct
+    for state in par_loop.nodes():
+        for node in state.nodes() if isinstance(state, SDFGState) else ():
+            if isinstance(node, nodes.NestedSDFG) and idx in node.in_connectors:
+                node.sdfg.premise_repo.add(idx, COLUMN_CHECKED)
+    return True
+
+
+#: Corner scatters version on increasing index columns; declared facts map without a check.
+COLUMN_INJECTIVE_ROW = Contract(
+    name="injective_columns",
+    hypothesis=column_hypothesis,
+    check=column_check,
+    rewrite=column_rewrite,
+    declared=column_declared,
+)
+
+#: What a lifted segment loop is: accesses to written arrays stay in ``[var]``/``[pointer[var], pointer[var + 1])``.
+SEGMENT_HINT = (
+    "parallel -- segment-confined: iteration {var} accesses the arrays the loop writes only at [{var}] or inside "
+    "[{pointer}[{var}], {pointer}[{var} + 1]), and the checks before the loop found {checked}"
+)
+
+#: The in-order arm: what failed, and why the order then matters.
+SEGMENT_FALLBACK = (
+    "sequential -- a check before the loop found one of {checked} violated: iterations may touch each other's "
+    "segments, so this arm keeps the order"
+)
+
+
+def checked_facts(var: str, proof: "Proof", declared: frozenset[str] = frozenset()) -> str:
+    """Every data fact the entry checks of ``proof`` test; the ``declared`` pointers' order is assumed, not checked."""
+    checked = [
+        f"{pointer} is nondecreasing" + (" (declared)" if pointer in declared else "")
+        for pointer in sorted(OrderedSet([proof.pointer, *proof.secondary]))
+    ]
+    checked += [
+        f"{array}[{rows}[{var}] .. {rows}[{var} + 1]] lies inside the segment"
+        for array, rows in sorted(proof.index_facts)
+    ]
+    checked += [
+        f"the {array} entries of each member's {rows} row lie inside the segment"
+        for array, rows in sorted(proof.csr_facts)
+    ]
+    return ", ".join(checked)
+
+
+def load(text: str) -> tuple[str, str] | None:
+    """``(array, index)`` of an assignment value that is one subscript load ``A[index]``, else ``None``."""
+    try:
+        expr = ast.parse(text.strip(), mode="eval").body
+    except SyntaxError:
+        return None
+    if isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Name) and not isinstance(expr.slice, ast.Tuple):
+        return expr.value.id, ast.unparse(expr.slice)
+    return None
+
+
+def without(expr, name: str) -> str | None:
+    """``expr - name`` as text (subtracting the symbol ``expr`` holds, so it cancels), else ``None``."""
+    symbol = next((s for s in expr.free_symbols if str(s) == name), None)
+    return None if symbol is None else str(symbolic.simplify(expr - symbol))
+
+
+def offset_from(index: str, var: str) -> int | None:
+    """``k`` when ``index`` is ``var + k``, else ``None`` (also for a comparison value, which has no difference)."""
+    try:
+        return int(symbolic.simplify(symbolic.pystr_to_symbolic(index) - symbolic.pystr_to_symbolic(var)))
+    except (TypeError, ValueError):
+        return None
+
+
+class WorklistWrite(NamedTuple):
+    """A write ``array[base + n]`` (or ``array[base + j]``, ``j < n``) with ``n`` the bounding counter."""
+
+    state: SDFGState
+    edge: Any
+    array: str
+    counter: str
+    index: Any
+
+
+class Range(NamedTuple):
+    """An inner loop's iteration range, classified."""
+
+    kind: str  # "segment", "row", "worklist", or "other"
+    source: str  # the pointer array (segment / row), or the bounding counter (worklist)
+    member: str | None  # the member a row range belongs to
+
+
+class Proof(NamedTuple):
+    """What the entry guard checks for a confined loop."""
+
+    pointer: str  # the component pointer array: iteration c owns pointer[c] .. pointer[c + 1]
+    secondary: set[str]  # further pointer arrays whose segments index arrays are read over
+    index_facts: set[tuple[str, str]]  # (A, Q): A[Q[c] : Q[c + 1]] lies in the component
+    csr_facts: set[tuple[str, str]]  # (A, R): A[R[s] : R[s + 1]] lies in the component for every member s
+
+
+class SegmentLoop:
+    """The analysis of one candidate loop; :meth:`prove` returns the :class:`Proof` or ``None``."""
+
+    def __init__(self, sdfg: SDFG, loop: LoopRegion):
+        self.sdfg, self.loop, self.var = sdfg, loop, loop.loop_variable
+        self.assignments: dict[str, list[str]] = {}
+        self.assigned_in: dict[str, list[ControlFlowRegion]] = {}
+        for edge in loop.all_interstate_edges():
+            for name, value in edge.data.assignments.items():
+                self.assignments.setdefault(name, []).append(value)
+                self.assigned_in.setdefault(name, []).append(edge.src.parent_graph)
+
+    def resolve(self, expr, region: ControlFlowRegion):
+        """``expr`` with symbols bound once in ``region`` to load-free expressions substituted."""
+        for symbol in list(expr.free_symbols):
+            name = str(symbol)
+            values = self.assignments.get(name, [])
+            if len(values) != 1 or self.assigned_in[name][0] is not region or load(values[0]) is not None:
+                continue
+            if "[" in values[0]:
+                continue
+            expr = expr.subs(symbol, symbolic.pystr_to_symbolic(values[0]))
+        return symbolic.simplify(expr)
+
+    # --- symbols --------------------------------------------------------------------------------------------
+
+    def pointer_binding(self, symbol: str) -> tuple[str, int] | None:
+        """``(P, k)`` when ``symbol`` is bound once, to ``P[var + k]``."""
+        values = self.assignments.get(symbol, [])
+        if len(values) != 1 or (loaded := load(values[0])) is None:
+            return None
+        offset = offset_from(loaded[1], self.var)
+        return (loaded[0], offset) if offset in (0, 1) else None
+
+    def counters(self) -> set[str]:
+        """Symbols every assignment of which is ``0`` or ``itself + 1``."""
+        return {
+            name
+            for name, values in self.assignments.items()
+            if all(v.strip() in ("0", "(0)") or offset_from(v, name) == 1 for v in values)
+            and any(offset_from(v, name) == 1 for v in values)
+        }
+
+    def closed_form_counter(self, name: str, counters: set[str]) -> str | None:
+        """Counter ``C`` when ``name`` is assigned only ``0`` or a closed trip count over ``C``."""
+        found: str | None = None
+        for value in self.assignments.get(name, []):
+            try:
+                expr = symbolic.pystr_to_symbolic(value)
+            except Exception:
+                return None
+            if symbolic.simplify(expr) == 0:
+                continue
+            gains = [symbolic.simplify(expr - symbolic.pystr_to_symbolic(name)), symbolic.simplify(expr)]
+            counter = None
+            for gain in gains:
+                if isinstance(gain, sympy.Max):
+                    args = [str(arg) for arg in gain.args if arg != 0]
+                    if len(args) == 1 and args[0] in counters:
+                        counter = args[0]
+                elif str(gain) in counters:
+                    counter = str(gain)
+                if counter is not None:
+                    break
+            if counter is None or (found is not None and found != counter):
+                return None
+            found = counter
+        return found
+
+    def ranges(self, members: set[str], counters: set[str]) -> dict[str, Range]:
+        """Every inner loop's variable, with its range classified."""
+        classified = {}
+        for region in self.loop.all_control_flow_regions():
+            if region is self.loop or not isinstance(region, LoopRegion):
+                continue
+            start = loop_analysis.get_init_assignment(region)
+            end = loop_analysis.get_loop_end(region)
+            stride = loop_analysis.get_loop_stride(region)
+            kind = Range("other", "", None)
+            if start is not None and end is not None and stride == 1:
+                low = str(start)
+                count = self.resolve(symbolic.simplify(end + 1), region.parent_graph)
+                # A loop from 0 is empty either way: the closed form of a counter guards its own zero-trip case
+                if low == "0" and isinstance(count, sympy.Max) and 0 in count.args:
+                    count = sympy.Max(*(arg for arg in count.args if arg != 0))
+                high = str(count)
+                low_ptr, high_ptr = self.pointer_binding(low), self.pointer_binding(high)
+                if low_ptr and high_ptr and low_ptr[0] == high_ptr[0] and (low_ptr[1], high_ptr[1]) == (0, 1):
+                    kind = Range("segment", low_ptr[0], None)
+                elif low == "0" and high in counters:
+                    kind = Range("worklist", high, None)
+                elif low == "0" and (closed := self.closed_form_counter(high, counters)) is not None:
+                    kind = Range("worklist", closed, None)
+                else:
+                    row = self.row_range(low, high, members)
+                    if row is not None:
+                        kind = Range("row", *row)
+            classified[region.loop_variable] = kind
+        return classified
+
+    def row_range(self, low: str, high: str, members: set[str]) -> tuple[str, str] | None:
+        """``(R, m)`` when ``low`` is bound to ``R[m]`` and ``high`` to ``R[m + 1]`` for a member ``m``."""
+        lows, highs = self.assignments.get(low, []), self.assignments.get(high, [])
+        if len(lows) != 1 or len(highs) != 1:
+            return None
+        lo, hi = load(lows[0]), load(highs[0])
+        if lo is None or hi is None or lo[0] != hi[0] or lo[1] not in members:
+            return None
+        return (lo[0], lo[1]) if offset_from(hi[1], lo[1]) == 1 else None
+
+    # --- containers -----------------------------------------------------------------------------------------
+
+    def states(self) -> list[SDFGState]:
+        return [b for b in self.loop.all_control_flow_blocks() if isinstance(b, SDFGState)]
+
+    def worklist_writes(self, counters: set[str], ranges: dict[str, "Range"]) -> list[WorklistWrite]:
+        """Every write ``W[base + n]`` for a counter ``n`` (or ``W[base + j]``, ``j`` below ``n``)."""
+        found = []
+        for state in self.states():
+            for edge in state.edges():
+                if not isinstance(edge.dst, nodes.AccessNode) or edge.data.is_empty():
+                    continue
+                written = edge.data.get_dst_subset(edge, state)
+                if written is None or len(written) != 1 or written.num_elements() != 1:
+                    continue
+                index = self.resolve(written[0][0], state.parent_graph)
+                for symbol in map(str, index.free_symbols):
+                    binding = self.pointer_binding(symbol)
+                    if not binding or binding[1] != 0:
+                        continue
+                    rest = without(index, symbol)
+                    if rest in counters:
+                        found.append(WorklistWrite(state, edge, edge.dst.data, rest, index))
+                    elif rest in ranges and ranges[rest].kind == "worklist":
+                        found.append(WorklistWrite(state, edge, edge.dst.data, ranges[rest].source, index))
+        return found
+
+    # --- the proof ------------------------------------------------------------------------------------------
+
+    def prove(self) -> Proof | None:
+        if loop_analysis.get_init_assignment(self.loop) != 0 or loop_analysis.get_loop_stride(self.loop) != 1:
+            return None
+        if any(isinstance(n, nodes.NestedSDFG) for state in self.states() for n in state.nodes()):
+            return None
+        counters = self.counters()
+        worklist_writes = self.worklist_writes(counters, self.ranges(set(), counters))
+        pointer = self.worklist_pointer(worklist_writes)
+        if pointer is None:
+            return None
+        worklists = {write.array for write in worklist_writes}
+        base_symbols = {s for s in self.assignments if self.pointer_binding(s) == (pointer, 0)}
+        members, index_facts, csr_facts = self.member_symbols(counters, worklists, base_symbols)
+        ranges = self.ranges(members, counters)
+
+        if not self.accesses_confined(members, counters, worklists, base_symbols, ranges):
+            return None
+        if not self.worklists_store_members(worklist_writes, members):
+            return None
+        bounded = self.bounded_counters(counters, ranges, members)
+        if any(write.counter not in bounded for write in worklist_writes):
+            return None
+        return Proof(pointer, {fact[1] for fact in index_facts}, index_facts, csr_facts)
+
+    def worklist_pointer(self, worklist_writes) -> str | None:
+        """The one pointer array every worklist write is indexed from, at offset 0."""
+        bases = {
+            binding[0]
+            for write in worklist_writes
+            for symbol in map(str, write.index.free_symbols)
+            if (binding := self.pointer_binding(symbol)) and binding[1] == 0
+        }
+        return bases.pop() if len(bases) == 1 else None
+
+    def member_symbols(self, counters, worklists, base_symbols) -> tuple[set[str], set, set]:
+        """The symbols loaded from the segment, as a fixed point over their loads, with the index and CSR facts."""
+        members: set[str] = set()
+        index_facts: set[tuple[str, str]] = set()
+        csr_facts: set[tuple[str, str]] = set()
+        changed = True
+        while changed:
+            changed = False
+            ranges = self.ranges(members, counters)
+            for name, values in self.assignments.items():
+                if name in members or len(values) != 1 or (loaded := load(values[0])) is None:
+                    continue
+                array, index = loaded
+                kind = ranges.get(index)
+                if kind and kind.kind == "segment":
+                    index_facts.add((array, kind.source))
+                elif kind and kind.kind == "row":
+                    csr_facts.add((array, kind.source))
+                elif array in worklists and any(
+                    (rest := without(symbolic.pystr_to_symbolic(index), base)) in ranges
+                    and ranges[rest].kind == "worklist"
+                    for base in base_symbols
+                ):
+                    pass
+                else:
+                    continue
+                members.add(name)
+                changed = True
+        return members, index_facts, csr_facts
+
+    def accesses_confined(self, members, counters, worklists, base_symbols, ranges) -> bool:
+        """Whether every access to a container the loop writes is confined to the iteration's segment."""
+        written = {node.data for state in self.states() for node in state.data_nodes() if is_written(state, node)}
+        for state in self.states():
+            for edge in state.edges():
+                if edge.data.is_empty():
+                    continue
+                if isinstance(edge.src, nodes.AccessNode) and isinstance(edge.dst, nodes.AccessNode):
+                    accesses = [
+                        (edge.src.data, edge.data.get_src_subset(edge, state)),
+                        (edge.dst.data, edge.data.get_dst_subset(edge, state)),
+                    ]
+                else:
+                    accesses = [(edge.data.data, edge.data.subset)]
+                for name, subset in accesses:
+                    if name is None or name not in written:
+                        continue
+                    desc = self.sdfg.arrays[name]
+                    if desc.transient and desc.total_size == 1:
+                        if any(
+                            n.data == name
+                            for st in self.sdfg.states()
+                            if st not in self.states()
+                            for n in st.data_nodes()
+                        ):
+                            return False
+                        continue
+                    if subset is None or len(subset) != 1 or subset.num_elements() != 1:
+                        return False
+                    index = self.resolve(subset[0][0], state.parent_graph)
+                    text = str(index)
+                    if text in members or text == self.var:
+                        continue
+                    if name in worklists and any(
+                        without(index, base) in counters
+                        or ranges.get(without(index, base) or "", Range("", "", None)).kind == "worklist"
+                        for base in base_symbols
+                    ):
+                        continue
+                    return False
+        return True
+
+    def worklists_store_members(self, worklist_writes, members) -> bool:
+        """Whether every worklist write stores a member: a tasklet ``out = x`` for a member symbol ``x``."""
+        for write in worklist_writes:
+            tasklet = write.edge.src
+            if not isinstance(tasklet, nodes.Tasklet) or write.state.in_degree(tasklet) > 0:
+                return False
+            assign = tasklet_assignment(tasklet)
+            if assign is None or not isinstance(assign.value, ast.Name):
+                return False
+            if assign.value.id not in members:
+                return False
+        return True
+
+    def bounded_counters(self, counters, ranges, members) -> set[str]:
+        """The counters that provably stay below the segment's width."""
+        bounded = {n for n in counters if self.deduplicated(n, members)}
+        changed = True
+        while changed:
+            changed = False
+            for counter in counters - bounded:
+                if self.one_per_trip(counter, ranges, bounded):
+                    bounded.add(counter)
+                    changed = True
+        return bounded
+
+    def increments(self, counter: str):
+        return [
+            edge
+            for edge in self.loop.all_interstate_edges()
+            if offset_from(edge.data.assignments.get(counter, "_"), counter) == 1
+        ]
+
+    def deduplicated(self, counter: str, members: set[str]) -> bool:
+        """Every increment of ``counter`` sits behind ``flag[x] == 0`` and sets ``flag[x]`` with no clear between reset and increment."""
+        flags = set()
+        for edge in self.increments(counter):
+            arm = edge.src.parent_graph
+            block = arm.parent_graph if arm is not None else None
+            if not isinstance(block, ConditionalBlock):
+                return False
+            condition = next((c for c, branch in block.branches if branch is arm), None)
+            flag = self.cleared_flag_test(block, condition, members)
+            if flag is None or not self.arm_sets(arm, flag, members):
+                return False
+            flags.add(flag)
+        for flag in flags:
+            if not self.clears_precede_resets(counter, flag):
+                return False
+        return True
+
+    def cleared_flag_test(self, block: ConditionalBlock, condition, members) -> str | None:
+        """The flag array ``F`` when ``condition`` is ``F[x] == 0`` for a member ``x``, the load read through the
+        scalar a state fills from ``F[x]``."""
+        if condition is None:
+            return None
+        try:
+            expr = ast.parse(condition.as_string, mode="eval").body
+            scalars = {n.id: guard_source(self.sdfg, n.id, block) for n in ast.walk(expr) if isinstance(n, ast.Name)}
+            expr = ast.parse(
+                ast.unparse(RenameNames({k: v for k, v in scalars.items() if v}).visit(expr)), mode="eval"
+            ).body
+        except SyntaxError:
+            return None
+        if not isinstance(expr, ast.Compare) or [type(op) for op in expr.ops] != [ast.Eq]:
+            return None
+        if not isinstance(expr.left, ast.Subscript) or not isinstance(expr.comparators[0], ast.Constant):
+            return None
+        if expr.comparators[0].value != 0 or not isinstance(expr.left.value, ast.Name):
+            return None
+        return expr.left.value.id if ast.unparse(expr.left.slice) in members else None
+
+    def arm_sets(self, arm: ControlFlowRegion, flag: str, members: set[str]) -> bool:
+        """Whether ``arm`` writes a nonzero constant to ``flag[x]`` for a member ``x``."""
+        for state in (b for b in arm.all_control_flow_blocks() if isinstance(b, SDFGState)):
+            for edge in state.edges():
+                if edge.data.data != flag or not isinstance(edge.dst, nodes.AccessNode):
+                    continue
+                if str(edge.data.subset[0][0]) not in members or not isinstance(edge.src, nodes.Tasklet):
+                    continue
+                value = constant_written(edge.src)
+                if value is not None and value != 0:
+                    return True
+        return False
+
+    def flag_clears(self, flag: str) -> list[SDFGState]:
+        """The states that write zero to ``flag``."""
+        return [
+            state
+            for state in self.states()
+            for edge in state.edges()
+            if edge.data.data == flag
+            and isinstance(edge.dst, nodes.AccessNode)
+            and isinstance(edge.src, nodes.Tasklet)
+            and constant_written(edge.src) == 0
+        ]
+
+    def clears_precede_resets(self, counter: str, flag: str | None) -> bool:
+        """In the nearest region holding both, every increment follows a reset with no ``flag`` clear between."""
+        resets = [
+            e
+            for e in self.loop.all_interstate_edges()
+            if counter in e.data.assignments and e.data.assignments[counter].strip() in ("0", "(0)")
+        ]
+        clears = self.flag_clears(flag) if flag is not None else []
+        for increment in self.increments(counter):
+            region, reset, block = None, None, increment.src.parent_graph
+            while block is not None and reset is None:
+                own = [e for e in resets if e in block.edges()]
+                if own:
+                    region, reset = block, own[0]
+                block = block.parent_graph
+            if region is None:
+                return False
+            order = sequential_order(region)
+            if order is None:
+                return False
+            start = order[top_block(reset.dst, region)]
+            here = order[top_block(increment.src, region)]
+            if here < start:
+                return False
+            for clear in clears:
+                parent = clear.parent_graph
+                while parent is not None and parent is not region:
+                    parent = parent.parent_graph
+                if parent is region:
+                    position = order[top_block(clear, region)]
+                    if start <= position <= here:
+                        return False
+        return True
+
+    def one_per_trip(self, counter: str, ranges, bounded: set[str]) -> bool:
+        """All increments sit once per trip in one bounded worklist loop, after a reset of the counter."""
+        increments = self.increments(counter)
+        if not increments:
+            return False
+        loops = {innermost_loop(edge.src) for edge in increments}
+        if len(loops) != 1:
+            return False
+        loop = loops.pop()
+        if loop is None or loop is self.loop:
+            return False
+        kind = ranges.get(loop.loop_variable)
+        if kind is None or kind.kind != "worklist" or kind.source not in bounded:
+            return False
+        # One increment per trip: no increment inside a loop nested in this one, and no path through two of them.
+        if len(increments) != 1 or innermost_loop(increments[0].src) is not loop:
+            return False
+        return self.clears_precede_resets(counter, None)
+
+
+def constant_written(tasklet: nodes.Tasklet) -> int | None:
+    """The integer constant a one-assignment tasklet writes, else ``None``."""
+    try:
+        body = ast.parse(tasklet.code.as_string).body
+    except SyntaxError:
+        return None
+    if len(body) == 1 and isinstance(body[0], ast.Assign) and isinstance(body[0].value, ast.Constant):
+        value = body[0].value.value
+        return int(value) if isinstance(value, (int, float, bool)) else None
+    return None
+
+
+def top_block(block, region: ControlFlowRegion):
+    """The block of ``region``'s own graph that contains ``block``."""
+    while block.parent_graph is not region:
+        block = block.parent_graph
+    return block
+
+
+def sequential_order(region: ControlFlowRegion) -> dict | None:
+    """Each block's position in ``region``'s one path from start to end; ``None`` when its graph branches."""
+    order = {}
+    block = region.start_block
+    while block is not None:
+        if block in order:
+            return None
+        order[block] = len(order)
+        successors = region.successors(block)
+        if len(successors) > 1:
+            return None
+        block = successors[0] if successors else None
+    return order if len(order) == region.number_of_nodes() else None
+
+
+def declared_monotone(loop: LoopRegion, proof: Proof) -> frozenset[str]:
+    """Pointers of ``proof`` declared nondecreasing over ``[0, n]``, ``n`` the trip count of ``loop``."""
+    count = loop_analysis.get_loop_end(loop) + 1
+    found = []
+    for pointer in sorted({proof.pointer} | proof.secondary):
+        for fact in array_facts.declared_facts(loop, pointer):
+            if fact.kind is not symbolic.FactKind.ORDER or fact.width != 0 or fact.lo is None or fact.hi is None:
+                continue
+            hi, n = symbolic.equalize_symbols_across(fact.hi, count)
+            if symbolic.simplify(fact.lo) == 0 and symbolic.simplify(hi - n).is_nonnegative:
+                found.append(pointer)
+                break
+    return frozenset(found)
+
+
+def add_entry_guard(sdfg: SDFG, loop: LoopRegion, proof: Proof, declared: frozenset[str] = frozenset()) -> str | None:
+    """Prepend check loops for non-declared proof facts; return the violation symbol or ``None``."""
+    parent = loop.parent_graph
+    count = str(symbolic.simplify(loop_analysis.get_loop_end(loop) + 1))
+    flag, _ = sdfg.add_scalar("__seg_violation", dtypes.int64, transient=True, find_new_name=True)
+
+    taken: set[str] = set()
+
+    def fresh(base: str) -> str:
+        # Iterators of the guard loops: bound by their loops, so reserved here rather than declared
+        name, index = sdfg.find_new_symbol(base), 0
+        while name in taken:
+            name, index = sdfg.find_new_symbol(f"{base}_{index}"), index + 1
+        taken.add(name)
+        return name
+
+    def guard_state(region: ControlFlowRegion, label: str, condition: str, reads: dict[str, str]) -> SDFGState:
+        state = region.add_state(label, is_start_block=region.number_of_nodes() == 0)
+        check = state.add_tasklet(
+            f"check_{label}",
+            {**dict.fromkeys(reads), "__seen": None},
+            {"__flag": None},
+            f"__flag = 1 if (__seen != 0 or ({condition})) else 0",
+        )
+        for connector, element in reads.items():
+            array = element.split("[", 1)[0]
+            state.add_edge(state.add_read(array), None, check, connector, Memlet(element))
+        state.add_edge(state.add_read(flag), None, check, "__seen", Memlet(f"{flag}[0]"))
+        state.add_edge(check, "__flag", state.add_write(flag), None, Memlet(f"{flag}[0]"))
+        return state
+
+    def component_loop(label: str) -> tuple[LoopRegion, str]:
+        var = fresh(f"__seg_{label}")
+        region = LoopRegion(f"seg_check_{label}", f"{var} < {count}", var, f"{var} = 0", f"{var} = {var} + 1")
+        return region, var
+
+    checks: list[ControlFlowRegion | SDFGState] = []
+    for pointer in sorted(({proof.pointer} | proof.secondary) - declared):
+        region, c = component_loop(f"monotone_{pointer}")
+        guard_state(region, "monotone", "__lo > __hi", {"__lo": f"{pointer}[{c}]", "__hi": f"{pointer}[{c} + 1]"})
+        checks.append(region)
+    for array, secondary in sorted(proof.index_facts):
+        region, c = component_loop(f"index_{array}")
+        low, high, first, last = fresh("__seg_lo"), fresh("__seg_hi"), fresh("__seg_first"), fresh("__seg_last")
+        entry = region.add_state("bind", is_start_block=True)
+        k = fresh("__seg_k")
+        inner = LoopRegion(f"seg_check_{array}_k", f"{k} < {last}", k, f"{k} = {first}", f"{k} = {k} + 1")
+        region.add_node(inner)
+        region.add_edge(
+            entry,
+            inner,
+            InterstateEdge(
+                assignments={
+                    low: f"{proof.pointer}[{c}]",
+                    high: f"{proof.pointer}[{c} + 1]",
+                    first: f"{secondary}[{c}]",
+                    last: f"{secondary}[{c} + 1]",
+                }
+            ),
+        )
+        guard_state(inner, "member", f"__x < {low} or __x >= {high}", {"__x": f"{array}[{k}]"})
+        checks.append(region)
+    for array, rows in sorted(proof.csr_facts):
+        region, c = component_loop(f"csr_{array}")
+        low, high = fresh("__seg_lo"), fresh("__seg_hi")
+        entry = region.add_state("bind", is_start_block=True)
+        s = fresh("__seg_s")
+        members = LoopRegion(f"seg_check_{array}_s", f"{s} < {high}", s, f"{s} = {low}", f"{s} = {s} + 1")
+        region.add_node(members)
+        region.add_edge(
+            entry,
+            members,
+            InterstateEdge(assignments={low: f"{proof.pointer}[{c}]", high: f"{proof.pointer}[{c} + 1]"}),
+        )
+        first, last, e = fresh("__seg_first"), fresh("__seg_last"), fresh("__seg_e")
+        row_entry = members.add_state("bind_row", is_start_block=True)
+        edges = LoopRegion(f"seg_check_{array}_e", f"{e} < {last}", e, f"{e} = {first}", f"{e} = {e} + 1")
+        members.add_node(edges)
+        members.add_edge(
+            row_entry, edges, InterstateEdge(assignments={first: f"{rows}[{s}]", last: f"{rows}[{s} + 1]"})
+        )
+        guard_state(edges, "member", f"__x < {low} or __x >= {high}", {"__x": f"{array}[{e}]"})
+        checks.append(region)
+
+    if not checks:
+        sdfg.remove_data(flag)
+        return None
+    # The flag starts clear; the checks follow, then the loop.
+    clear = SDFGState(f"seg_check_clear_{loop.label}", sdfg=sdfg)
+    reset = clear.add_tasklet("clear_violation", {}, {"__flag": None}, "__flag = 0")
+    clear.add_edge(reset, "__flag", clear.add_write(flag), None, Memlet(f"{flag}[0]"))
+    checks.insert(0, clear)
+    predecessors = list(parent.in_edges(loop))
+    # Before the first check joins ``parent``: with two source blocks the start block is ambiguous.
+    was_start = parent.start_block is loop
+    previous = None
+    for region in checks:
+        parent.add_node(region)
+        if previous is None:
+            for edge in predecessors:
+                parent.add_edge(edge.src, region, copy.deepcopy(edge.data))
+                parent.remove_edge(edge)
+            if was_start:
+                parent.start_block = parent.node_id(region)
+        else:
+            parent.add_edge(previous, region, InterstateEdge())
+        previous = region
+    violation = sdfg.find_new_symbol("__seg_violations")
+    sdfg.add_symbol(violation, dtypes.int64)
+    parent.add_edge(previous, loop, InterstateEdge(assignments={violation: flag}))
+    return violation
+
+
+def segment_confined_case(loop: LoopRegion) -> tuple[Proof, frozenset[str]] | None:
+    """``(proof, declared pointers)`` when ``loop`` is top-level and segment-confined; ``None`` otherwise."""
+    if loop.sdfg.parent_sdfg is not None:
+        return None
+    proof = SegmentLoop(loop.sdfg, loop).prove()
+    return (proof, declared_monotone(loop, proof)) if proof is not None else None
+
+
+def confined_case(loop: LoopRegion, context: ContractContext) -> tuple[Proof, frozenset[str]] | None:
+    return context.case(loop, lambda: segment_confined_case(loop))
+
+
+def segment_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact] | None:
+    """``[]`` when segment-confined behind run-time checks, ``None`` otherwise (all-declared lift in ``apply_pass``)."""
+    cased = confined_case(loop, context)
+    if cased is None:
+        return None
+    proof, declared = cased
+    needed = bool((({proof.pointer} | proof.secondary) - declared) or proof.index_facts or proof.csr_facts)
+    return [] if needed else None
+
+
+def segment_check(loop: LoopRegion, context: ContractContext) -> str | None:
+    """Build the entry guard before ``loop`` for its confinement proof; return the violation condition."""
+    cased = confined_case(loop, context)
+    if cased is None:
+        return None
+    proof, declared = cased
+    violation = add_entry_guard(loop.sdfg, loop, proof, declared)
+    return f"{violation} == 0" if violation is not None else None
+
+
+def segment_labels(loop: LoopRegion, context: ContractContext) -> tuple[str, str] | None:
+    """The segment hint and fallback lines for ``loop``'s arms; ``None`` when it is not segment-confined."""
+    cased = confined_case(loop, context)
+    var = loop.loop_variable
+    if cased is None or var is None:
+        return None
+    proof, declared = cased
+    checked = checked_facts(var, proof, declared)
+    return (
+        SEGMENT_HINT.format(var=var, pointer=proof.pointer, checked=checked),
+        SEGMENT_FALLBACK.format(checked=checked),
+    )
+
+
+def segment_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
+    """Lift the clone proven; pin the fallback sequential."""
+    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+    from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
+
+    conditional = par_loop.parent_graph.parent_graph
+    if isinstance(conditional, ConditionalBlock) and len(conditional.branches) == 2:
+        fallback = conditional.branches[1][1].nodes()[0]
+        if isinstance(fallback, LoopRegion):
+            fallback.pinned_by = SPECIALIZATION_FALLBACK_PIN
+    return parallelize_loop(par_loop.sdfg, par_loop, proven=True, propagate=False)
+
+
+def segment_declared(loop: LoopRegion) -> bool:
+    """Lift an all-declared segment-confined loop in place, hinting its new map; return whether it lifted."""
+    cased = segment_confined_case(loop)
+    if cased is None:
+        return False
+    proof, declared = cased
+    if (({proof.pointer} | proof.secondary) - declared) or proof.index_facts or proof.csr_facts:
+        return False
+    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+    from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
+
+    var = loop.loop_variable or ""
+    sdfg = loop.sdfg
+    before = OrderedSet(id(node) for node, parent in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry))
+    if not parallelize_loop(sdfg, loop, proven=True, propagate=False):
+        return False
+    # The map this lift made, and only it; a note an earlier pass left on it stays below the class line.
+    hint = SEGMENT_HINT.format(var=var, pointer=proof.pointer, checked=checked_facts(var, proof, declared))
+    for node, parent in sdfg.all_nodes_recursive():
+        if isinstance(node, nodes.MapEntry) and id(node) not in before and var in node.map.params:
+            label_arm(node, hint)
+    return True
+
+
+#: Segment-confined loops version on the entry guard checking their pointer, index and CSR facts.
+SEGMENT_CONFINED_ROW = Contract(
+    name="segment_confined",
+    hypothesis=segment_hypothesis,
+    check=segment_check,
+    rewrite=segment_rewrite,
+    labels=segment_labels,
+    declared=segment_declared,
+)
+
+
+#: The evidence a cut loop carries: the premise and where it comes from.
+CUT_HINT = (
+    "loop bound from a zero tail: every iteration adds a multiple of {weight}, and {array} is zero from its first "
+    "zero on ({provenance}), so the iterations from the first zero are no-ops; found once by binary search"
+)
+
+#: The first index of ``__a[0:__n]`` holding zero (``__n`` when none does): the zeros are a suffix.
+SEARCH = """
+__l = 0
+__h = __n
+while __l < __h:
+    __m = (__l + __h) // 2
+    if __a[__m] == 0:
+        __h = __m
+    else:
+        __l = __m + 1
+__k = __l
+"""
+
+#: Calls whose result is zero when their one argument is.
+ZERO_PRESERVING = {"conj", "real", "imag", "abs", "complex128", "complex64", "float64", "float32"}
+#: Library nodes that are zero when one input is (bilinear) or when their one input is (linear).
+BILINEAR = (MatMul,)
+LINEAR = (FFT, IFFT, TensorTranspose, Transpose)
+
+
+class Value(NamedTuple):
+    """Zero-weight value knowledge: ``zero``, ``same`` element, ``held`` temporary element, or ``other``."""
+
+    kind: str
+    array: str = ""
+    point: tuple[Any, ...] = ()
+    at: tuple[Any, ...] = ()
+
+
+ZERO = Value("zero")
+OTHER = Value("other")
+
+
+class Weight(NamedTuple):
+    """The read ``array[rows..., var + offset]`` of the loop's weight."""
+
+    array: str
+    rows: tuple[Any, ...]
+    offset: Any
+
+
+def point_of(subset: subsets.Subset | None) -> tuple[Any, ...] | None:
+    """The one element ``subset`` names, else ``None``."""
+    if subset is None or any(not symbolic.equal_valued(rng[1] - rng[0], 0) for rng in subset.ndrange()):
+        return None
+    return tuple(rng[0] for rng in subset.ndrange())
+
+
+def same_point(first: tuple[Any, ...] | None, second: tuple[Any, ...]) -> bool:
+    """Whether the points ``first`` and ``second`` name the same element."""
+    return (
+        first is not None
+        and len(first) == len(second)
+        and all(symbolic.equal_valued(a - b, 0) for a, b in zip(first, second))
+    )
+
+
+def expression_value(node: ast.expr, env: dict[str, Value]) -> Value:
+    """The :class:`Value` of a tasklet expression over ``env``."""
+    if isinstance(node, ast.Constant):
+        return ZERO if node.value == 0 else OTHER
+    if isinstance(node, ast.Name):
+        return env.get(node.id, OTHER)
+    if isinstance(node, ast.UnaryOp):
+        inner = expression_value(node.operand, env)
+        return inner if isinstance(node.op, ast.UAdd) or inner == ZERO else OTHER
+    if isinstance(node, ast.BinOp):
+        left, right = expression_value(node.left, env), expression_value(node.right, env)
+        if isinstance(node.op, ast.Mult):
+            return ZERO if ZERO in (left, right) else OTHER
+        if isinstance(node.op, ast.Div):
+            return ZERO if left == ZERO else OTHER
+        if isinstance(node.op, (ast.Add, ast.Sub)):
+            if left == ZERO and right == ZERO:
+                return ZERO
+            # D + 0 and D - 0 are D, and 0 + D is D
+            if right == ZERO and left.kind == "same":
+                return left
+            if left == ZERO and right.kind == "same" and isinstance(node.op, ast.Add):
+                return right
+        return OTHER
+    if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords:
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+        return ZERO if name in ZERO_PRESERVING and expression_value(node.args[0], env) == ZERO else OTHER
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+        return ZERO if env.get(node.value.id, OTHER) == ZERO else OTHER
+    return OTHER
+
+
+def tasklet_values(code: str, env: dict[str, Value]) -> dict[str, Value]:
+    """Values of names assigned by ``code``, evaluated statement by statement."""
+    env = dict(env)
+    for statement in ast.parse(code).body:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target = statement.targets[0]
+            target = target.value if isinstance(target, ast.Subscript) else target
+            if isinstance(target, ast.Name):
+                env[target.id] = expression_value(statement.value, env)
+                continue
+        return {}
+    return env
+
+
+def join(values: list[Value]) -> Value:
+    """The one :class:`Value` every entry of ``values`` is, else ``other``."""
+    return values[0] if values and all(v == values[0] for v in values) and values[0].kind != "other" else OTHER
+
+
+def bounded(subset: subsets.Subset) -> subsets.Subset:
+    """``subset`` with every index of the form ``x mod c`` widened to the whole of ``0 .. c - 1``."""
+    ranges = []
+    for begin, end, step in subset.ndrange():
+        if begin == end and isinstance(begin, sympy.Mod) and begin.args[1].is_Integer and begin.args[1] > 0:
+            begin, end = 0, begin.args[1] - 1
+        ranges.append((begin, end, step))
+    return subsets.Range(ranges)
+
+
+def is_sum(edge: MultiConnectorEdge[Memlet]) -> bool:
+    """Whether the memlet of ``edge`` is a sum WCR."""
+    return edge.data.wcr is not None and detect_reduction_type(edge.data.wcr) == dtypes.ReductionType.Sum
+
+
+class ZeroTailProof:
+    """Whether an iteration of ``loop`` with ``weight`` zero leaves every container read after the loop unchanged."""
+
+    def __init__(self, loop: LoopRegion, weight: Weight) -> None:
+        self.loop, self.weight, self.sdfg = loop, weight, loop.sdfg
+        self.states = list(loop.states())
+        var = symbolic.pystr_to_symbolic(loop.loop_variable)
+        self.bound = {
+            symbolic.pystr_to_symbolic(k): symbolic.pystr_to_symbolic(v) for k, v in body_assignments(loop).items()
+        }
+        self.read_point = (*weight.rows, var + weight.offset)
+        self.members: dict[str, set[str]] = {}
+        self.root: dict[str, str] = {}
+        for state in self.states:
+            for edge in state.edges():
+                if "views" in (edge.src_conn, edge.dst_conn) and isinstance(edge.src, nodes.AccessNode):
+                    self.merge(edge.src.data, edge.dst.data)
+        written = {
+            self.name_root(dn.data) for state in self.states for dn in state.data_nodes() if is_written(state, dn)
+        }
+        self.written = written
+        self.persistent = {
+            r
+            for r in written
+            if not self.sdfg.arrays[r].transient
+            or loop_analysis.read_outside(self.sdfg, loop, set(), self.members.get(r, {r}))
+        }
+        self.values: dict[str, Value] = {}
+        self.memo: dict[tuple[int, int], dict[str, Value]] = {}
+
+    def resolve(self, point: tuple[Any, ...]) -> tuple[Any, ...]:
+        """``point`` with the symbols the body binds replaced by their values."""
+        for depth in range(4):
+            point = tuple(sympy.sympify(p).subs(self.bound) for p in point)
+        return point
+
+    def point(self, subset: subsets.Subset | None) -> tuple[Any, ...] | None:
+        found = point_of(subset)
+        return None if found is None else self.resolve(found)
+
+    def merge(self, first: str, second: str) -> None:
+        a, b = self.name_root(first), self.name_root(second)
+        if a != b:
+            self.members.setdefault(a, {a}).update(self.members.pop(b, {b}))
+            for name in self.members[a]:
+                self.root[name] = a
+
+    def name_root(self, name: str) -> str:
+        return self.root.get(name, name)
+
+    def read_value(self, state: SDFGState, path: list[MultiConnectorEdge[Memlet]]) -> Value:
+        """The value an access node delivers along ``path``."""
+        last = path[-1]
+        subset = last.data.get_src_subset(last, state) if isinstance(last.src, nodes.AccessNode) else last.data.subset
+        root = self.name_root(path[0].src.data)
+        point = self.point(subset)
+        if root == self.weight.array and same_point(point, self.read_point):
+            return ZERO
+        if root in self.persistent:
+            return OTHER if point is None else Value("same", root, point)
+        return self.values.get(root, ZERO) if root in self.written else OTHER
+
+    def source_value(self, state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> Value:
+        """The value delivered along ``edge``, into a node of ``state``."""
+        path = state.memlet_path(edge)
+        src = path[0].src
+        if isinstance(src, nodes.AccessNode):
+            return self.read_value(state, path)
+        if isinstance(src, (nodes.Tasklet, nodes.LibraryNode)):
+            return self.node_values(state, src).get(path[0].src_conn, OTHER)
+        return OTHER
+
+    def node_values(self, state: SDFGState, node: nodes.Node) -> dict[str, Value]:
+        key = (id(state), id(node))
+        if key not in self.memo:
+            self.memo[key] = {}
+            ins = {e.dst_conn: self.source_value(state, e) for e in state.in_edges(node) if not e.data.is_empty()}
+            if isinstance(node, nodes.Tasklet) and node.language == dtypes.Language.Python:
+                found = tasklet_values(node.code.as_string, ins)
+                self.memo[key] = {c: found.get(c, OTHER) for c in node.out_connectors}
+            elif isinstance(node, nodes.LibraryNode):
+                zero = (
+                    ZERO in ins.values()
+                    if isinstance(node, BILINEAR)
+                    else bool(ins) and all(v == ZERO for v in ins.values())
+                    if isinstance(node, LINEAR)
+                    else False
+                )
+                self.memo[key] = dict.fromkeys(node.out_connectors, ZERO if zero else OTHER)
+        return self.memo[key]
+
+    def stores(self):
+        """``(state, node, path, value)`` of every store into a container of the loop."""
+        for state in self.states:
+            for dn in state.data_nodes():
+                for edge in state.in_edges(dn):
+                    if edge.data.is_empty() or "views" in (edge.src_conn, edge.dst_conn):
+                        continue
+                    path = state.memlet_path(edge)
+                    src = path[0].src
+                    if isinstance(src, nodes.AccessNode):
+                        value = self.read_value(state, path)
+                    else:
+                        value = self.node_values(state, src).get(path[0].src_conn, OTHER)
+                    yield state, dn, path, value
+
+    def written_subset(self, state: SDFGState, path: list[MultiConnectorEdge[Memlet]]) -> subsets.Subset | None:
+        first = path[0]
+        return first.data.get_dst_subset(first, state) if isinstance(first.dst, nodes.AccessNode) else first.data.subset
+
+    def stored_value(self, state: SDFGState, path: list[MultiConnectorEdge[Memlet]], value: Value) -> Value:
+        """The value a store leaves in a private container."""
+        if is_sum(path[0]):
+            return ZERO if value == ZERO else OTHER
+        if value.kind == "same" and not isinstance(path[0].src, nodes.AccessNode):
+            point = self.point(self.written_subset(state, path))
+            return OTHER if point is None else Value("held", value.array, value.point, point)
+        return value if value == ZERO else OTHER
+
+    def identity(
+        self, state: SDFGState, dn: nodes.AccessNode, path: list[MultiConnectorEdge[Memlet]], value: Value
+    ) -> bool:
+        """Whether the store leaves its element of the persistent container as it was."""
+        root = self.name_root(dn.data)
+        if is_sum(path[0]):
+            return value == ZERO
+        target = self.written_subset(state, path)
+        if value.kind == "same" and not isinstance(path[0].src, nodes.AccessNode):
+            return value.array == root and same_point(self.point(target), value.point)
+        if value.kind == "held" and isinstance(path[0].src, nodes.AccessNode) and value.array == root:
+            element = self.copied_element(state, path, value.at)
+            return element is not None and same_point(self.resolve(element), value.point)
+        return False
+
+    def copied_element(self, state: SDFGState, path: list[MultiConnectorEdge[Memlet]], at: tuple[Any, ...]):
+        """Destination element of copy ``path`` from temporary element ``at``, else ``None``."""
+        first = path[0]
+        source = first.data.get_src_subset(first, state)
+        if source is None:
+            source = subsets.Range.from_array(self.sdfg.arrays[first.src.data])
+        src, dst = source.ndrange(), self.written_subset(state, path).ndrange()
+        free_src = [k for k, (b, e, st) in enumerate(src) if not symbolic.equal_valued(e - b, 0)]
+        free_dst = [k for k, (b, e, st) in enumerate(dst) if not symbolic.equal_valued(e - b, 0)]
+        pinned = [k for k in range(len(src)) if k not in free_src]
+        if len(src) != len(at) or len(free_src) != len(free_dst):
+            return None
+        if any(not symbolic.equal_valued(at[k] - src[k][0], 0) for k in pinned):
+            return None
+        element = [rng[0] for rng in dst]
+        for sk, dk in zip(free_src, free_dst):
+            element[dk] = dst[dk][0] + at[sk] - src[sk][0]
+        return tuple(element)
+
+    def settle(self) -> None:
+        """Lower :attr:`values` to the greatest fixpoint: every private container's value joins its stores'."""
+        for rounds in range(8):
+            self.memo.clear()
+            found: dict[str, list[Value]] = {}
+            for state, dn, path, value in self.stores():
+                root = self.name_root(dn.data)
+                if root not in self.persistent:
+                    found.setdefault(root, []).append(self.stored_value(state, path, value))
+            new = {root: join(values) for root, values in found.items()}
+            if new == self.values:
+                return
+            self.values = {r: v if r not in self.values or self.values[r] == v else OTHER for r, v in new.items()}
+        self.values = dict.fromkeys(self.values, OTHER)
+
+    def seal(self) -> None:
+        """Nothing is known of a private container no store was seen to fill."""
+        for root in self.written - self.persistent:
+            self.values.setdefault(root, OTHER)
+
+    def accessed(self, root: str, facts: symbolic.Facts):
+        """``(state, node, subset, is_store)`` accesses to ``root``; view accesses cover all of ``root``."""
+        whole = subsets.Range.from_array(self.sdfg.arrays[root])
+        for state in self.states:
+            for dn in state.data_nodes():
+                if self.name_root(dn.data) != root:
+                    continue
+                full = subsets.Range.from_array(self.sdfg.arrays[dn.data])
+                spans = dn.data == root or any(
+                    "views" in (e.src_conn, e.dst_conn)
+                    and root in (e.src.data, e.dst.data)
+                    and e.data.subset is not None
+                    and e.data.subset.covers_precise(whole, facts)
+                    for e in state.all_edges(dn)
+                )
+                for edge in state.out_edges(dn):
+                    if not edge.data.is_empty() and "views" not in (edge.src_conn, edge.dst_conn):
+                        read = edge.data.get_src_subset(edge, state) or full
+                        yield state, dn, bounded(read) if dn.data == root else whole, False
+                for edge in state.in_edges(dn):
+                    if not edge.data.is_empty() and "views" not in (edge.src_conn, edge.dst_conn):
+                        if edge.data.wcr is None and not edge.data.dynamic:
+                            stored = edge.data.get_dst_subset(edge, state) or full
+                            if dn.data == root:
+                                yield state, dn, stored, True
+                            elif spans and stored.covers_precise(full, facts):
+                                yield state, dn, whole, True
+
+    def ancestry(self, state: SDFGState) -> list[Any]:
+        """``state`` and every block that contains it, up to the loop."""
+        chain: list[Any] = [state]
+        while chain[-1] is not self.loop:
+            chain.append(chain[-1].parent_graph)
+        return chain
+
+    def dominates(self, write: SDFGState, read: SDFGState, write_node, read_node) -> bool:
+        """Whether ``write`` runs before ``read`` on every path through an iteration."""
+        chain = self.ancestry(read)
+        region = write.parent_graph
+        if not any(block is region for block in chain):
+            return False
+        block = chain[[b is region for b in chain].index(True) - 1]
+        if block is write:
+            return nx.has_path(write.nx, write_node, read_node)
+        idom = nx.immediate_dominators(region.nx, region.start_block)
+        while block is not region.start_block:
+            block = idom[block]
+            if block is write:
+                return True
+        return write is region.start_block
+
+    @cached_property
+    def facts(self) -> symbolic.Facts:
+        """The symbol facts at the loop, the same for every container :meth:`covered` asks about."""
+        return SymbolResolver().facts_at(self.loop)
+
+    def covered(self, root: str) -> bool:
+        """Whether every element ``root`` reads was stored earlier on every path in the same iteration."""
+        facts = self.facts
+        events = list(self.accessed(root, facts))
+        stores = [e for e in events if e[3]]
+        for state, dn, subset, is_store in events:
+            if is_store:
+                continue
+            if not any(
+                self.dominates(ws, state, wn, dn) and w_subset.covers_precise(subset, facts)
+                for ws, wn, w_subset, w_store in stores
+            ):
+                return False
+        return True
+
+    def holds(self) -> bool:
+        if any(len(self.members.get(r, {r})) > 1 for r in self.persistent):
+            return False
+        self.settle()
+        self.seal()
+        if any(v.kind != "other" and not self.covered(r) for r, v in self.values.items()):
+            return False
+        self.memo.clear()
+        return all(
+            self.identity(state, dn, path, value)
+            for state, dn, path, value in self.stores()
+            if self.name_root(dn.data) in self.persistent
+        )
+
+
+def weight_candidates(loop: LoopRegion) -> list[Weight]:
+    """The reads ``A[rows..., var + c]`` of an array the loop does not write, with ``rows`` and ``c`` invariant."""
+    sdfg = loop.sdfg
+    var = symbolic.pystr_to_symbolic(loop.loop_variable)
+    written = loop_analysis.written_names(loop)
+    mapping = {symbolic.pystr_to_symbolic(k): symbolic.pystr_to_symbolic(v) for k, v in body_assignments(loop).items()}
+    invariant = set(sdfg.symbols) - written - {loop.loop_variable}
+    found: dict[tuple[str, str], Weight] = {}
+    for state in loop.states():
+        for dn in state.data_nodes():
+            desc = sdfg.arrays[dn.data]
+            if dn.data in written or desc.transient or not isinstance(desc, data.Array) or not desc.shape:
+                continue
+            for edge in state.out_edges(dn):
+                if edge.data.is_empty():
+                    continue
+                point = point_of(state.memlet_path(edge)[-1].data.subset)
+                if point is None:
+                    continue
+                point = tuple(sympy.sympify(p).subs(mapping) for p in point)
+                offset = sympy.simplify(point[-1] - var)
+                names = {str(s) for p in (*point[:-1], offset) for s in p.free_symbols}
+                if names <= invariant:
+                    found.setdefault((dn.data, str(point)), Weight(dn.data, tuple(point[:-1]), offset))
+    return list(found.values())
+
+
+def heavy(loop: LoopRegion) -> bool:
+    """Whether ``loop``'s body holds a loop, map or library node, and nothing that jumps or nests an SDFG."""
+    blocks = list(loop.all_control_flow_blocks())
+    if any(isinstance(b, (BreakBlock, ContinueBlock, ReturnBlock)) for b in blocks):
+        return False
+    held = [n for b in blocks if isinstance(b, SDFGState) for n in b.nodes()]
+    if any(isinstance(n, nodes.NestedSDFG) for n in held):
+        return False
+    return any(isinstance(b, LoopRegion) for b in blocks) or any(
+        isinstance(n, (nodes.MapEntry, nodes.LibraryNode)) for n in held
+    )
+
+
+def zero_weighted(loop: LoopRegion) -> Weight | None:
+    """Weight whose zero makes every iteration a no-op, else ``None``."""
+    sdfg = loop.sdfg
+    var = loop.loop_variable
+    if not var or loop_analysis.get_loop_stride(loop) != 1 or not heavy(loop):
+        return None
+    if loop_analysis.get_init_assignment(loop) is None or loop_analysis.get_loop_end(loop) is None:
+        return None
+    # Skipped iterations no longer bind the symbols the body assigns, nor leave the loop variable at its exit value
+    symbols = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments} | {var}
+    if loop_analysis.read_outside(sdfg, loop, symbols, set()):
+        return None
+    for weight in weight_candidates(loop):
+        if ZeroTailProof(loop, weight).holds():
+            return weight
+    return None
+
+
+def premise(loop: LoopRegion, weight: Weight) -> bool:
+    """Whether a ``ZERO_TAIL`` fact on entry to ``loop`` covers the last axis of the weight array."""
+    shape = loop.sdfg.arrays[weight.array].shape
+    return any(
+        fact.kind is symbolic.FactKind.ZERO_TAIL
+        and fact.lo is not None
+        and fact.hi is not None
+        and symbolic.equal_valued(fact.lo, 0)
+        and symbolic.equal_valued(fact.hi, shape[-1] - 1)
+        for fact in array_facts.facts_at(loop.sdfg, loop, [weight.array])
+    )
+
+
+def cut_loop(loop: LoopRegion, weight: Weight, provenance: str) -> None:
+    """Search the first zero of the weight before ``loop`` and stop ``loop`` there."""
+    sdfg = loop.sdfg
+    region: ControlFlowRegion = loop.parent_graph
+    var = loop.loop_variable
+    low = symbolic.symstr(loop_analysis.get_init_assignment(loop))
+    high = symbolic.symstr(loop_analysis.get_loop_end(loop) + 1)
+    shift = symbolic.symstr(weight.offset)
+    rows = "".join(f"{symbolic.symstr(r)}, " for r in weight.rows)
+    found = sdfg.add_array(f"{weight.array}_tail", [1], dtypes.int64, transient=True, find_new_name=True)[0]
+    tail = sdfg.find_new_symbol(f"{var}_tail")
+    sdfg.add_symbol(tail, dtypes.int64)
+    search = region.add_state_before(
+        loop,
+        f"{weight.array}_tail_search",
+        is_start_block=region.start_block is loop,
+        assignments={tail: f"{low} + {found}[0]"},
+    )
+    tasklet = search.add_tasklet(
+        f"{weight.array}_tail_search", {"__a": None}, {"__k": dtypes.int64}, f"__n = {high} - ({low})\n{SEARCH}"
+    )
+    window = Memlet(f"{weight.array}[{rows}({low}) + ({shift}):({high}) + ({shift})]")
+    search.add_edge(search.add_read(weight.array), None, tasklet, "__a", window)
+    search.add_edge(tasklet, "__k", search.add_write(found), None, Memlet(f"{found}[0]"))
+    loop.loop_condition = CodeBlock(f"{var} < {tail}")
+    loop.specialization_hint = CUT_HINT.format(
+        weight=f"{weight.array}[{rows}{var} + ({shift})]", array=weight.array, provenance=provenance
+    )
+
+
+def tail_case(loop: LoopRegion) -> Weight | None:
+    """Weight whose declared zero tail cuts ``loop``, else ``None``."""
+    owner: SDFG | None = loop.sdfg
+    while owner is not None:
+        if any(fact.kind is FactKind.ZERO_TAIL for name in owner.arrays for fact in owner.premise_repo.get(name)):
+            break
+        owner = owner.parent_sdfg
+    else:
+        return None
+    weight = zero_weighted(loop)
+    if weight is None or not premise(loop, weight):
+        return None
+    return weight
+
+
+def tail_declared(loop: LoopRegion) -> bool:
+    """Cut ``loop`` in place on its declared zero tail, without a check; return whether it cut."""
+    weight = tail_case(loop)
+    if weight is None:
+        return False
+    cut_loop(loop, weight, "declared")
+    return True
+
+
+#: What a lifted row loop is, for a CPF reader: the premise and where it comes from.
+LEVEL_HINT = (
+    "parallel -- level-scheduled: the rows {order}[{var}] of one level of {levels} depend only on rows of earlier "
+    "levels in the CSR pattern ({indptr}, {indices}), so {target} is written once per row and read only at rows "
+    "already final; schedule {provenance}"
+)
+
+
+class Schedule(NamedTuple):
+    """The arrays of one level-scheduled row loop."""
+
+    levels: str  # P: level l holds the rows order[levels[l] .. levels[l + 1]]
+    order: str  # Q: the rows, level by level
+    indptr: str  # R: the CSR row pointers of the dependence pattern
+    indices: str  # J: its column indices
+    target: str  # W: written at the row, read at the row's columns
+
+
+def subscript(expr: Any) -> tuple[str, Any] | None:
+    """``(A, index)`` when ``expr`` is the one-dimensional load ``A[index]``."""
+    if isinstance(expr, symbolic.Subscript) and len(expr.args) == 2:
+        return str(expr.args[0]), expr.args[1]
+    return None
+
+
+def resolve(expr: Any, layers: list[dict[str, Any]]) -> Any | None:
+    """``expr`` with the bindings of each layer, innermost first, substituted to a fixpoint."""
+    for bindings in layers:
+        expr = array_facts.bound_expression(expr, bindings, Counter(dict.fromkeys(bindings, 1)))
+        if expr is None:
+            return None
+    return expr
+
+
+class LevelLoop:
+    """The analysis of one candidate row loop; :meth:`prove` returns the :class:`Schedule` or ``None``."""
+
+    def __init__(self, loop: LoopRegion):
+        self.loop = loop
+        self.var = loop.loop_variable
+        self.bindings, assigned = array_facts.loop_bindings(loop)
+        # A name assigned twice has no one value: leave it out, so expressions naming it do not resolve
+        self.bindings = {k: v for k, v in self.bindings.items() if assigned[k] == 1}
+
+    def segment(self) -> tuple[str, str] | None:
+        """``(P, Q)`` when the loop runs over ``[P[e], P[e + 1])`` with unit step and binds a row ``Q[var]``."""
+        bounds = array_facts.resolved_range(self.loop)
+        if bounds is None or bounds[2] != 1:
+            return None
+        low, high = subscript(bounds[0]), subscript(bounds[1] + 1)
+        if low is None or high is None or low[0] != high[0] or not same(high[1], low[1] + 1):
+            return None
+        if self.var in {str(s) for s in low[1].free_symbols}:
+            return None
+        orders = [
+            loaded[0]
+            for value in self.bindings.values()
+            if (loaded := subscript(value)) is not None and same(loaded[1], symbolic.symbol(self.var))
+        ]
+        return (low[0], orders[0]) if len(orders) == 1 else None
+
+    def iterators(self, state: SDFGState, entry: nodes.MapEntry | None) -> dict[str, tuple[Any, Any]]:
+        """Every inner loop's and the map's iterator around an access, with its inclusive range in the loop's names."""
+        found: dict[str, tuple[Any, Any]] = {}
+        region = state.parent_graph
+        while region is not None and region is not self.loop:
+            if isinstance(region, LoopRegion) and loop_analysis.get_loop_stride(region) == 1:
+                start, end = loop_analysis.get_init_assignment(region), loop_analysis.get_loop_end(region)
+                if start is not None and end is not None:
+                    found[region.loop_variable] = (start, end)
+            region = region.parent_graph
+        if entry is not None:
+            for param, (begin, end, step) in zip(entry.map.params, entry.map.range):
+                if step == 1:
+                    found[param] = (begin, end)
+        return found
+
+    def classify(self, index: Any, iterators: dict[str, tuple[Any, Any]], order: str) -> tuple[str, str] | str | None:
+        """``"own"`` for ``Q[var]``, ``(R, J)`` for a column read, else ``None``."""
+        row = symbolic.pystr_to_symbolic(f"{order}[{self.var}]")
+        if same(index, row):
+            return "own"
+        loaded = subscript(index)
+        if loaded is None or not isinstance(loaded[1], sympy.Symbol) or str(loaded[1]) not in iterators:
+            return None
+        begin, end = (resolve(b, [self.bindings]) for b in iterators[str(loaded[1])])
+        first, last = subscript(begin), subscript(None if end is None else end + 1)
+        if first is None or last is None or first[0] != last[0]:
+            return None
+        if not same(first[1], row) or not same(last[1], row + 1):
+            return None
+        return (first[0], loaded[0])
+
+    def accesses(self, target: str, order: str) -> OrderedSet | None:
+        """The CSR patterns ``(R, J)`` of ``target``'s reads, when its writes are at its row, reads at row/columns."""
+        arrays = self.loop.sdfg.arrays
+        if any(m.data == target for e in self.loop.all_interstate_edges() for m in e.data.get_read_memlets(arrays)):
+            return None
+        patterns: OrderedSet = OrderedSet()
+        states = [b for b in self.loop.all_control_flow_blocks() if isinstance(b, SDFGState)]
+        for block in [self.loop, *self.loop.all_control_flow_blocks()]:
+            if not isinstance(block, SDFGState) and any(m.data == target for m in block.get_meta_read_memlets()):
+                return None
+        for state in states:
+            for node in state.data_nodes():
+                if node.data != target:
+                    continue
+                for edge in state.in_edges(node):
+                    if edge.data.is_empty():
+                        continue
+                    subset = edge.data.get_dst_subset(edge, state)
+                    if isinstance(edge.src, (nodes.MapExit, nodes.NestedSDFG)) or subset is None or len(subset) != 1:
+                        return None
+                    index = resolve(subset[0][0], [self.bindings])
+                    if subset.num_elements() != 1 or index is None or self.classify(index, {}, order) != "own":
+                        return None
+                for edge in state.out_edges(node):
+                    if edge.data.is_empty():
+                        continue
+                    found = self.reads(state, edge, order)
+                    if found is None:
+                        return None
+                    patterns |= found
+        return patterns
+
+    def reads(self, state: SDFGState, edge: Any, order: str) -> OrderedSet | None:
+        """The patterns of the reads behind ``edge``: a direct read, or one map scope over one nested SDFG."""
+        from dace.transformation.interstate.loop_to_map import nested_bindings  # avoid an import loop
+
+        if not isinstance(edge.dst, (nodes.MapEntry, nodes.NestedSDFG)):
+            return self.read_at(edge.data.get_src_subset(edge, state), self.iterators(state, None), [], order)
+        if not isinstance(edge.dst, nodes.MapEntry) or not edge.dst_conn or not edge.dst_conn.startswith("IN_"):
+            return None
+        entry = edge.dst
+        found: OrderedSet = OrderedSet()
+        for inner in state.out_edges_by_connector(entry, "OUT_" + edge.dst_conn[len("IN_") :]):
+            nested = inner.dst
+            # Indices inside are absolute only when the nested SDFG receives the whole array
+            whole = array_facts.covers_whole(inner.data.subset, state.sdfg.arrays[edge.data.data])
+            if not isinstance(nested, nodes.NestedSDFG) or inner.data.is_empty() or not whole:
+                return None
+            layers = [
+                nested_bindings(state, nested),
+                {
+                    name: symbolic.pystr_to_symbolic(str(value))
+                    for name, value in nested.symbol_mapping.items()
+                    if str(value) != name
+                },
+            ]
+            iterators = self.iterators(state, entry)
+            for block in nested.sdfg.all_control_flow_blocks():
+                if not isinstance(block, SDFGState):
+                    if any(m.data == inner.dst_conn for m in block.get_meta_read_memlets()):
+                        return None
+                    continue
+                for node in block.data_nodes():
+                    if node.data != inner.dst_conn:
+                        continue
+                    if any(not e.data.is_empty() for e in block.in_edges(node)):
+                        return None
+                    for read in block.out_edges(node):
+                        if read.data.is_empty():
+                            continue
+                        if isinstance(read.dst, (nodes.MapEntry, nodes.NestedSDFG)):
+                            return None
+                        patterns = self.read_at(read.data.get_src_subset(read, block), iterators, layers, order)
+                        if patterns is None:
+                            return None
+                        found |= patterns
+        return found
+
+    def read_at(
+        self, subset: Any, iterators: dict[str, tuple[Any, Any]], layers: list[dict[str, Any]], order: str
+    ) -> OrderedSet | None:
+        if subset is None or len(subset) != 1 or subset.num_elements() != 1:
+            return None
+        index = resolve(subset[0][0], [*layers, self.bindings])
+        kind = None if index is None else self.classify(index, iterators, order)
+        if kind is None:
+            return None
+        return OrderedSet() if kind == "own" else OrderedSet([kind])
+
+    def prove(self, target: str) -> Schedule | None:
+        found = self.segment()
+        if found is None:
+            return None
+        levels, order = found
+        patterns = self.accesses(target, order)
+        if patterns is None or len(patterns) != 1:
+            return None
+        indptr, indices = next(iter(patterns))
+        named = (levels, order, indptr, indices)
+        sdfg = self.loop.sdfg
+        if target in named or any(n not in sdfg.arrays or len(sdfg.arrays[n].shape) != 1 for n in named):
+            return None
+        return Schedule(levels, order, indptr, indices, target)
+
+
+def level_declared(loop: LoopRegion, schedule: Schedule, resolver: SymbolResolver) -> bool:
+    """Whether the program declares ``schedule`` valid: ``order``/``levels`` and ``indices``/``indptr`` carry the
+    program's only two ``LEVEL_SCHEDULE`` facts."""
+    kind = symbolic.FactKind.LEVEL_SCHEDULE
+    order = [f.segments for f in resolver.data_facts_at(loop, schedule.order) if f.kind is kind]
+    indices = [f.segments for f in resolver.data_facts_at(loop, schedule.indices) if f.kind is kind]
+    sdfg = loop.sdfg
+    every = [f for name in sdfg.arrays for f in sdfg.premises(name) if f.kind is kind]
+    return order == [schedule.levels] and indices == [schedule.indptr] and len(every) == 2
+
+
+def anchor_of(loop: LoopRegion, schedule: Schedule) -> ControlFlowBlock:
+    """The outermost block around ``loop`` writing none of the schedule's arrays; the guard runs before it."""
+    names = (schedule.levels, schedule.order, schedule.indptr, schedule.indices)
+    anchor: ControlFlowBlock = loop
+    region = loop.parent_graph
+    while isinstance(region, LoopRegion) and not any(block_writes(region, n) for n in names):
+        anchor, region = region, region.parent_graph
+    return anchor
+
+
+#: Minimum average rows per nonempty level to amortize a doall barrier or GPU launch.
+ROWS_PER_LEVEL = 512
+
+
+def add_level_check(
+    sdfg: SDFG, anchor: ControlFlowBlock, schedule: Schedule, validity: bool
+) -> tuple[str, list[LoopRegion]]:
+    """Splice before ``anchor`` the checks the row doall runs under; return the condition and check loops.
+    First the O(levels) cut-off (rows average at least :data:`ROWS_PER_LEVEL` a nonempty level); with
+    ``validity``, only when it holds, the O(nnz) validity check. A failed check runs the sequential arm."""
+    levels, order, indptr, indices = schedule.levels, schedule.order, schedule.indptr, schedule.indices
+    rows = symbolic.simplify(sdfg.arrays[indptr].shape[0] - 1)
+    count = symbolic.simplify(sdfg.arrays[levels].shape[0] - 1)
+    taken: OrderedSet = OrderedSet()
+
+    def fresh(base: str) -> str:
+        name, index = sdfg.find_new_symbol(base), 0
+        while name in taken:
+            name, index = sdfg.find_new_symbol(f"{base}_{index}"), index + 1
+        taken.add(name)
+        return name
+
+    def array(size: Any) -> str:
+        return sdfg.add_transient(sdfg.temp_data_name(), (size,), dtypes.int64, find_new_name=True)[0]
+
+    def counted(parent: ControlFlowRegion, label: str, var: str, first: str, end: str) -> LoopRegion:
+        loop = LoopRegion(label, f"{var} < {end}", var, f"{var} = {first}", f"{var} = {var} + 1")
+        parent.add_node(loop, is_start_block=parent.number_of_nodes() == 0)
+        return loop
+
+    def compute(
+        state: SDFGState,
+        label: str,
+        code: str,
+        reads: dict[str, str],
+        writes: dict[str, str],
+        sums: tuple = (),
+        dynamic: bool = False,
+    ) -> None:
+        """A tasklet ``code`` reading/writing one element each; ``sums`` connectors add (reduction), ``dynamic``
+        ones only when written."""
+        tasklet = state.add_tasklet(label, dict.fromkeys(reads), dict.fromkeys(writes), code)
+        for connector, element in reads.items():
+            state.add_edge(state.add_read(element.split("[", 1)[0]), None, tasklet, connector, Memlet(element))
+        for connector, element in writes.items():
+            memlet = Memlet(element, dynamic=dynamic)
+            if connector in sums:
+                with_wcr(memlet, "+")
+            state.add_edge(tasklet, connector, state.add_write(element.split("[", 1)[0]), None, memlet)
+
+    def count_if(state: SDFGState, label: str, total: str, condition: str, reads: dict[str, str]) -> None:
+        # Adds only on a hit: an atomic add of 0 per nonzero, all into one element, cost most of the check
+        code = f"if {condition}:\n    __add = 1"
+        compute(state, label, code, reads, {"__add": f"{total}[0]"}, ("__add",), dynamic=True)
+
+    def bound_loop(
+        parent: ControlFlowRegion, label: str, var: str, pointer: str, segment: str
+    ) -> tuple[SDFGState, LoopRegion]:
+        """``for var in [pointer[segment], pointer[segment + 1])``, bounds bound on the entry edge."""
+        first, last = fresh("__lvl_first"), fresh("__lvl_last")
+        bind = parent.add_state(f"{label}_bind", is_start_block=parent.number_of_nodes() == 0)
+        loop = LoopRegion(label, f"{var} < {last}", var, f"{var} = {first}", f"{var} = {var} + 1")
+        parent.add_node(loop)
+        assignments = {first: f"{pointer}[{segment}]", last: f"{pointer}[{segment} + 1]"}
+        parent.add_edge(bind, loop, InterstateEdge(assignments=assignments))
+        return bind, loop
+
+    check = ControlFlowRegion("level_schedule_check", sdfg=sdfg)
+    nonempty, bad = array(1), array(1)
+    start = check.add_state("lvl_check_start", is_start_block=True)
+    compute(start, "lvl_zero", "__a = 0\n__b = 0", {}, {"__a": f"{nonempty}[0]", "__b": f"{bad}[0]"})
+    # The cut-off: how many levels hold a row
+    lv = fresh("__lvl_l")
+    occupied = counted(check, "lvl_check_occupied", lv, "0", str(count))
+    count_if(
+        occupied.add_state("occupied", is_start_block=True),
+        "lvl_occupied",
+        nonempty,
+        "__hi > __lo",
+        {"__lo": f"{levels}[{lv}]", "__hi": f"{levels}[{lv} + 1]"},
+    )
+    found = {fresh("__lvl_nonempty"): f"{nonempty}[0]"}
+    scheduled = fresh("__lvl_rows")
+    found[scheduled] = f"{levels}[{count}] - {levels}[0]"
+    cutoff = f"{scheduled} >= {ROWS_PER_LEVEL} * {list(found)[0]}"
+    positions: dict[str, str] = {}
+    if validity:
+        validate = ControlFlowRegion("lvl_check_valid_body", sdfg=sdfg)
+        # The O(nnz) check runs only when the O(levels) cut-off admits the doall
+        branch = ConditionalBlock("lvl_check_valid", sdfg=sdfg, parent=check)
+        branch.add_branch(cutoff, validate)
+        check.add_node(branch)
+        check.add_edge(occupied, branch, InterstateEdge(assignments=dict(found)))
+        level, owner = array(rows), array(rows)
+        # A level pointer that falls lets two levels claim one position
+        monotone = occupied.start_block
+        count_if(monotone, "lvl_falls", bad, "__hi < __lo", {"__lo": f"{levels}[{lv}]", "__hi": f"{levels}[{lv} + 1]"})
+        # Every row starts in no level
+        i = fresh("__lvl_i")
+        clear = counted(validate, "lvl_check_clear", i, "0", str(rows))
+        compute(
+            clear.add_state("clear", is_start_block=True), "lvl_clear", "__out = -1", {}, {"__out": f"{level}[{i}]"}
+        )
+        # Each position learns its level: contiguous stores, no atomics
+        lv, t = fresh("__lvl_l"), fresh("__lvl_t")
+        spread = counted(validate, "lvl_check_spread", lv, "0", str(count))
+        members = bound_loop(spread, "lvl_check_members", t, levels, lv)[1]
+        compute(
+            members.add_state("spread", is_start_block=True),
+            "lvl_spread",
+            f"__out = {lv}",
+            {},
+            {"__out": f"{owner}[{t}]"},
+        )
+        # Each scheduled row gets the level of its position, over the positions so the work balances
+        first, last, t, row = fresh("__lvl_p0"), fresh("__lvl_p1"), fresh("__lvl_t"), fresh("__lvl_row")
+        assign = counted(validate, "lvl_check_assign", t, first, last)
+        bind = assign.add_state("bind", is_start_block=True)
+        mark = assign.add_state("mark")
+        assign.add_edge(bind, mark, InterstateEdge(assignments={row: f"{order}[{t}]"}))
+        compute(mark, "lvl_mark", "__out = __lv", {"__lv": f"{owner}[{t}]"}, {"__out": f"{level}[{row}]"})
+        # A row in two levels disagrees on one position; a duplicate in one level is idempotent.
+        t, r, k, col = fresh("__lvl_t"), fresh("__lvl_r"), fresh("__lvl_k"), fresh("__lvl_col")
+        depend = counted(validate, "lvl_check_depend", t, first, last)
+        bind = depend.add_state("bind", is_start_block=True)
+        once = depend.add_state("once")
+        depend.add_edge(bind, once, InterstateEdge(assignments={r: f"{order}[{t}]"}))
+        count_if(once, "lvl_once", bad, "__got != __own", {"__got": f"{level}[{r}]", "__own": f"{owner}[{t}]"})
+        entry, nonzeros = bound_loop(depend, "lvl_check_nonzeros", k, indptr, r)
+        depend.add_edge(once, entry, InterstateEdge())
+        bind = nonzeros.add_state("bind", is_start_block=True)
+        earlier = nonzeros.add_state("earlier")
+        nonzeros.add_edge(bind, earlier, InterstateEdge(assignments={col: f"{indices}[{k}]"}))
+        # Every dependence of a scheduled row lies in an earlier level (an unscheduled one, -1, too)
+        count_if(
+            earlier,
+            "lvl_earlier",
+            bad,
+            f"{col} != {r} and __dep >= __own",
+            {"__own": f"{owner}[{t}]", "__dep": f"{level}[{col}]"},
+        )
+        validate.add_edge(clear, spread, InterstateEdge())
+        positions = {first: f"{levels}[0]", last: f"{levels}[{count}]"}
+        validate.add_edge(spread, assign, InterstateEdge(assignments=positions))
+        validate.add_edge(assign, depend, InterstateEdge())
+    check.add_edge(start, occupied, InterstateEdge())
+
+    parent = anchor.parent_graph
+    was_start = parent.start_block is anchor
+    incoming = list(parent.in_edges(anchor))
+    parent.add_node(check, is_start_block=was_start)
+    for edge in incoming:
+        parent.add_edge(edge.src, check, edge.data)
+        parent.remove_edge(edge)
+    nbad = fresh("__lvl_bad")
+    after = {nbad: f"{bad}[0]"} if validity else found
+    for name in {**found, **after, **positions}:
+        sdfg.add_symbol(name, dtypes.int64)
+    parent.add_edge(check, anchor, InterstateEdge(assignments=after))
+    loops = [occupied, *([clear, spread, assign, depend] if validity else [])]
+    return (f"{cutoff} and {nbad} == 0" if validity else cutoff), loops
+
+
+#: The check loops whose stores race only on a schedule the check rejects
+PROVEN_CHECKS = ("lvl_check_spread", "lvl_check_assign")
+
+
+def lift_checks(occupied: LoopRegion, *validity: LoopRegion) -> None:
+    """Make the check loops doalls (a GPU kernel each). The position/level stores race only on schedules the
+    counts flag, so the doall never runs."""
+    from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
+
+    sdfg = occupied.sdfg
+    for loop in (occupied, *validity):
+        parallelize_loop(sdfg, loop, proven=loop.label in PROVEN_CHECKS, propagate=False)
+
+
+def skip_when_empty(loop: LoopRegion) -> None:
+    """Run ``loop`` only when its range is not empty (an empty level's doall still costs its barrier)."""
+    start, end = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
+    parent = loop.parent_graph
+    branch = ConditionalBlock(f"{loop.label}_nonempty", sdfg=loop.sdfg, parent=parent)
+    body = ControlFlowRegion(f"{loop.label}_nonempty_body", sdfg=loop.sdfg)
+    branch.add_branch(f"({start}) <= ({end})", body)
+    was_start = parent.start_block is loop
+    incoming, outgoing = list(parent.in_edges(loop)), list(parent.out_edges(loop))
+    parent.add_node(branch, is_start_block=was_start)
+    for edge in incoming:
+        parent.add_edge(edge.src, branch, edge.data)
+    for edge in outgoing:
+        parent.add_edge(branch, edge.dst, edge.data)
+    parent.remove_node(loop)
+    body.add_node(loop, is_start_block=True)
+
+
+def level_case(loop: LoopRegion, context: ContractContext) -> tuple[Schedule, bool] | None:
+    """``(schedule, validity)`` for a level-scheduled row loop, else ``None``."""
+    if loop.sdfg.parent_sdfg is not None:  # the top-level SDFG only
+        return None
+    analysis = LevelLoop(loop)
+    if analysis.segment() is None:
+        return None
+    verdict = context.session.verdict(loop)
+    if verdict.accepted or verdict.refusal is None:
+        return None
+    target = verdict.refusal.container
+    schedule = analysis.prove(target) if target else None
+    if schedule is None:
+        return None
+    if not context.session.verdict(loop, frozenset({target}), frozenset({target})).accepted:
+        return None
+    validity = not level_declared(loop, schedule, context.session.resolver)
+    return schedule, validity
+
+
+def level_candidate(block: LoopRegion, context: ContractContext) -> tuple[LoopRegion, Schedule, bool] | None:
+    """``(row, schedule, validity)`` anchored by ``block``, else ``None``."""
+    for region in block.all_control_flow_regions():
+        if not isinstance(region, LoopRegion):
+            continue
+        cased = level_case(region, context)
+        if cased is None:
+            continue
+        schedule, validity = cased
+        if anchor_of(region, schedule) is block:
+            return region, schedule, validity
+    return None
+
+
+def level_hypothesis(block: LoopRegion, context: ContractContext) -> list[Fact] | None:
+    """``[]`` when ``block`` anchors a level-scheduled row loop, else ``None``."""
+    return [] if context.case(block, lambda: level_candidate(block, context)) is not None else None
+
+
+def level_check(block: LoopRegion, context: ContractContext) -> str | None:
+    """Build and lift the level check before ``block``; return its condition (cut-off alone if declared)."""
+    found = context.case(block, lambda: level_candidate(block, context))
+    if found is None:
+        return None
+    row, schedule, validity = found
+    del row
+    condition, loops = add_level_check(block.sdfg, block, schedule, validity)
+    lift_checks(*loops)
+    return condition
+
+
+def level_rewrite(par_anchor: LoopRegion, context: ContractContext) -> bool:
+    """Lift the row clone in the true-branch anchor clone as a doall, hint its maps, pin the fallback clone."""
+    # avoid an import cycle
+    from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
+
+    # The framework pins nothing, so pin the anchor clone in the sibling arm.
+    conditional = par_anchor.parent_graph.parent_graph
+    if isinstance(conditional, ConditionalBlock) and len(conditional.branches) == 2:
+        fallback = conditional.branches[1][1].nodes()[0]
+        if isinstance(fallback, LoopRegion):
+            fallback.pinned_by = SPECIALIZATION_FALLBACK_PIN
+    owner = par_anchor.sdfg
+    found = level_candidate(par_anchor, context)
+    if found is None:
+        return False
+    par_row, schedule, validity = found
+    var = par_row.loop_variable
+    provenance = "checked once before the level loop" if validity else "declared"
+    hint = LEVEL_HINT.format(var=var, provenance=provenance, **schedule._asdict())
+    before = OrderedSet(id(n) for n, parent in owner.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+    skip_when_empty(par_row)
+    if not parallelize_loop(owner, par_row, proven=True, propagate=False):
+        return False
+    for node, parent in owner.all_nodes_recursive():
+        if isinstance(node, nodes.MapEntry) and id(node) not in before and var in node.map.params:
+            node.specialization_hint = "\n".join(h for h in (hint, node.specialization_hint) if h)
+    return True
+
+
+#: Level-scheduled row loops version on the cut-off and, undeclared, the validity check before their anchor.
+LEVEL_SCHEDULE_ROW = Contract(
+    name="level_scheduled",
+    hypothesis=level_hypothesis,
+    check=level_check,
+    rewrite=level_rewrite,
+)
+
+
+HINT = (
+    LoopClass.PARALLEL.prefix + "gather -- {provenance} symmetric adjacency of {tables}: the scatter into {target} "
+    "is the owner-computes gather over the same table, each entity summing its neighbours' addends, no atomics"
+)
+
+
+class AdjacencyScatter(NamedTuple):
+    """One sum ``target[nbr(k, e), r] += addend[e, r]`` in ``state``, over the slot loop and the entity loops."""
+
+    state: SDFGState
+    slot: LoopRegion
+    #: The entity loops, outermost first: one per coordinate of an entity.
+    entity: list[LoopRegion]
+    #: The read and the write of the target element.
+    target: list[MultiConnectorEdge[Memlet]]
+    addend: MultiConnectorEdge[Memlet]
+    #: Per coordinate: the target dimension holding the neighbour's coordinate, the addend dimension holding the
+    #: entity's, the symbol the neighbour's coordinate is loaded into, and the table it is loaded from.
+    target_dims: list[int]
+    addend_dims: list[int]
+    symbols: list[str]
+    tables: list[str]
+    #: The row copies of the tables the neighbours are loaded from (empty when they are loaded from the tables).
+    rows: list[str]
+
+
+def same(a: symbolic.SymbolicType, b: symbolic.SymbolicType) -> bool:
+    """Whether the two extents are the same expression."""
+    return symbolic.pystr_to_symbolic(f"({a}) - ({b})").expand() == 0
+
+
+def zero_based(loop: LoopRegion) -> symbolic.SymbolicType | None:
+    """The trip count of ``loop`` when it runs its variable from 0 by 1, else None."""
+    first, last = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
+    if first is None or last is None or first != 0 or loop_analysis.get_loop_stride(loop) != 1:
+        return None
+    return last + 1
+
+
+def points(memlet: Memlet) -> list[str] | None:
+    """The index of each dimension of a single-element memlet, else None."""
+    if memlet.subset is None or memlet.subset.num_elements() != 1:
+        return None
+    return [symbolic.symstr(r[0]) for r in memlet.subset.ndrange()]
+
+
+def row_table(slot: LoopRegion, name: str, extents: list[symbolic.SymbolicType]) -> str | None:
+    """Table ``T`` whose row ``name`` is copied in the slot body and written nowhere else, else ``None``."""
+    sdfg = slot.sdfg
+    writers = [
+        (state, node)
+        for state in sdfg.states()
+        for node in state.data_nodes()
+        if node.data == name and is_written(state, node)
+    ]
+    if len(writers) != 1 or writers[0][0].parent_graph is not slot:
+        return None
+    state, node = writers[0]
+    edges = state.in_edges(node)
+    if len(edges) != 1 or not isinstance(edges[0].src, nodes.AccessNode) or edges[0].data.wcr is not None:
+        return None
+    copy = edges[0].data
+    table = edges[0].src.data
+    source = copy.subset if copy.data == table else copy.other_subset
+    if source is None:
+        return None
+    rows = source.ndrange()
+    full = [lo == 0 and same(hi + 1, extent) and step == 1 for (lo, hi, step), extent in zip(rows[1:], extents)]
+    if len(rows) != len(extents) + 1 or not all(full) or str(rows[0][0]) != slot.loop_variable:
+        return None
+    return table
+
+
+def entity_loops(state: SDFGState, count: int) -> tuple[list[LoopRegion], LoopRegion] | None:
+    """Nested entity loops around ``state``, outermost first, and the enclosing slot loop."""
+    loops = []
+    block = state
+    for depth in range(count):
+        region = block.parent_graph
+        if not isinstance(region, LoopRegion) or not region.loop_variable:
+            return None
+        if loops and region.nodes() != [loops[-1]]:
+            return None
+        loops.append(region)
+        block = region
+    inner = loops[0]
+    others = [b for b in inner.nodes() if b is not state]
+    if len(others) != 1 or not isinstance(others[0], SDFGState) or others[0].nodes():
+        return None
+    slot = loops[-1].parent_graph
+    if not isinstance(slot, LoopRegion) or not slot.loop_variable:
+        return None
+    return loops[::-1], slot
+
+
+def adjacency_scatter(state: SDFGState, count: int) -> AdjacencyScatter | None:
+    """The :class:`AdjacencyScatter` of ``state`` over ``count`` entity coordinates, else None."""
+    found = entity_loops(state, count)
+    if found is None:
+        return None
+    entity, slot = found
+    sdfg = state.sdfg
+    tasklets = [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]
+    if len(tasklets) != 1 or len(state.nodes()) != 4:
+        return None
+    tasklet = tasklets[0]
+    outs = state.out_edges(tasklet)
+    if len(outs) != 1 or not isinstance(outs[0].dst, nodes.AccessNode) or outs[0].data.wcr is not None:
+        return None
+    write = outs[0]
+    target = write.dst.data
+    desc = sdfg.arrays[target]
+    if desc.transient or not isinstance(desc, data.Array) or accumulation(tasklet, state, write) != "a sum":
+        return None
+    reads = [e for e in state.in_edges(tasklet) if e.data.data == target]
+    others = [e for e in state.in_edges(tasklet) if e.data.data != target]
+    if len(reads) != 1 or len(others) != 1 or str(reads[0].data.subset) != str(write.data.subset):
+        return None
+    addend = others[0]
+    assignments = {}
+    for edge in entity[-1].in_edges(state):
+        assignments.update(edge.data.assignments)
+    variables = [loop.loop_variable for loop in entity]
+    extents = [zero_based(loop) for loop in entity]
+    degree = zero_based(slot)
+    at, of = points(write.data), points(addend.data)
+    if at is None or of is None or degree is None or any(e is None for e in extents):
+        return None
+    symbols = [i for i in at if i in assignments]
+    if len(symbols) != count or len(set(symbols)) != count:
+        return None
+    tables, rows = [], []
+    for name in symbols:
+        try:
+            expr = ast.parse(assignments[name], mode="eval").body
+        except SyntaxError:
+            return None
+        if not isinstance(expr, ast.Subscript) or not isinstance(expr.value, ast.Name):
+            return None
+        index = expr.slice.elts if isinstance(expr.slice, ast.Tuple) else [expr.slice]
+        array, index = expr.value.id, [ast.unparse(i) for i in index]
+        if index == [slot.loop_variable, *variables]:
+            tables.append(array)
+        elif index == variables and sdfg.arrays[array].transient:
+            tables.append(row_table(slot, array, extents))
+            rows.append(array)
+        else:
+            return None
+    if set(assignments) != set(symbols):
+        return None
+    target_dims = [at.index(s) for s in symbols]
+    if any(v not in of for v in variables):
+        return None
+    addend_dims = [of.index(v) for v in variables]
+    match = AdjacencyScatter(
+        state, slot, entity, [reads[0], write], addend, target_dims, addend_dims, symbols, tables, rows
+    )
+    return match if consistent(match, degree, extents) else None
+
+
+def consistent(match: AdjacencyScatter, degree: symbolic.SymbolicType, extents: list) -> bool:
+    """Whether scatter tables, target and addend share the entity set, with slot-invariant addend and target."""
+    sdfg = match.state.sdfg
+    loop_names = {match.slot.loop_variable, *(loop.loop_variable for loop in match.entity), *match.symbols}
+    written = loop_analysis.written_names(sdfg)
+    for table in match.tables:
+        desc = sdfg.arrays.get(table) if table is not None else None
+        if desc is None or desc.transient or table in written or desc.dtype not in dtypes.INTEGER_TYPES:
+            return False
+        if len(desc.shape) != len(extents) + 1 or not same(desc.shape[0], degree):
+            return False
+        if not all(same(s, e) for s, e in zip(desc.shape[1:], extents)):
+            return False
+    shapes = [sdfg.arrays[e.data.data].shape for e in (match.target[1], match.addend)]
+    for shape, dims in zip(shapes, (match.target_dims, match.addend_dims)):
+        if not all(same(shape[d], e) for d, e in zip(dims, extents)):
+            return False
+    for edge, dims in ((match.target[1], match.target_dims), (match.addend, match.addend_dims)):
+        rest = [r[0] for d, r in enumerate(edge.data.subset.ndrange()) if d not in dims]
+        if any(loop_names.intersection(symbolic.free_symbol_names([r])) for r in rest):
+            return False
+    target, addend = match.target[1].data.data, match.addend.data.data
+    accesses = [n for s in match.slot.states() for n in s.data_nodes() if n.data == target]
+    if len(accesses) != 2 or addend == target or addend in match.tables:
+        return False
+    return movable(match)
+
+
+def movable(match: AdjacencyScatter) -> bool:
+    """Whether the slot loop can move innermost with only copy states between it and the entity loops."""
+    slot, sdfg = match.slot, match.state.sdfg
+    loops = [slot, *match.entity]
+    if any(loop.inverted for loop in loops) or len({l.update_before_condition for l in loops}) > 1:
+        return False
+    copies = [b for b in slot.nodes() if b is not match.entity[0]]
+    if len(copies) > 1 or any(not isinstance(b, SDFGState) or b is not slot.start_block for b in copies):
+        return False
+    inside = {id(s) for s in slot.states()}
+    for state in copies:
+        edges = state.edges()
+        if any(not isinstance(n, nodes.AccessNode) for n in state.nodes()):
+            return False
+        if any(not isinstance(e.src, nodes.AccessNode) or state.in_degree(e.src) > 0 for e in edges):
+            return False
+        for edge in edges:
+            name = edge.dst.data
+            if name in match.rows:
+                continue
+            if not sdfg.arrays[name].transient or slot.loop_variable in edge.data.free_symbols:
+                return False
+            if edge.src.data in loop_analysis.written_names(slot):
+                return False
+            outside = [s for s in sdfg.states() if id(s) not in inside and any(n.data == name for n in s.data_nodes())]
+            if outside:
+                return False
+    written = loop_analysis.written_names(match.entity[0])
+    return match.addend.data.data not in written
+
+
+def declared(sdfg: SDFG, tables: list[str]) -> bool:
+    """Whether ``tables`` (block table first) are declared a symmetric adjacency."""
+    blocks = tables[0] if len(tables) == 2 else None
+    return any(
+        f.kind is symbolic.FactKind.SYMMETRIC_ADJACENCY and f.segments == blocks for f in sdfg.premises(tables[-1])
+    )
+
+
+def swap(match: AdjacencyScatter) -> None:
+    """Swap to per-entity stores reading neighbour addends with the slot loop innermost."""
+    slot, sdfg = match.slot, match.state.sdfg
+    variables = [loop.loop_variable for loop in match.entity]
+    for edge, dims, values in (
+        *((e, match.target_dims, variables) for e in match.target),
+        (match.addend, match.addend_dims, match.symbols),
+    ):
+        index = points(edge.data)
+        for d, v in zip(dims, values):
+            index[d] = v
+        edge.data = Memlet(f"{edge.data.data}[{', '.join(index)}]")
+    # The neighbours come straight from the tables, whose row copies go
+    for edge in match.entity[-1].in_edges(match.state):
+        for name, table in zip(match.symbols, match.tables):
+            edge.data.assignments[name] = f"{table}[{', '.join([slot.loop_variable, *variables])}]"
+    region = slot.parent_graph
+    addend = match.addend.data.data
+    for state in [b for b in slot.nodes() if b is not match.entity[0]]:
+        # A whole copy the addend is read from is read at its source instead: the copy cannot follow the indirect
+        # read into a perfect nest, and would keep the entity loops apart from the loop around them
+        for edge in [e for e in state.edges() if e.dst.data == addend]:
+            element = None
+            source = edge.data.subset if edge.data.data == edge.src.data else edge.data.other_subset
+            if source is not None:
+                ranges = source.ndrange()
+                ranged = [d for d, r in enumerate(ranges) if r[0] != r[1]]
+                at = points(match.addend.data)
+                if (
+                    len(ranged) == len(at)
+                    and all(ranges[d][2] == 1 for d in ranged)
+                    and all(same(ranges[d][1] - ranges[d][0] + 1, e) for d, e in zip(ranged, sdfg.arrays[addend].shape))
+                ):
+                    index = [symbolic.symstr(r[0]) for r in ranges]
+                    for d, i in zip(ranged, at):
+                        index[d] = f"({index[d]}) + ({i})"
+                    element = f"{edge.src.data}[{', '.join(index)}]"
+            if element is not None:
+                match.addend.src.data = edge.src.data
+                match.addend.data = Memlet(element)
+                state.remove_node(edge.dst)
+        for node in [n for n in state.data_nodes() if n.data in match.rows]:
+            state.remove_node(node)
+        for node in [n for n in state.data_nodes() if state.degree(n) == 0]:
+            state.remove_node(node)
+        slot.remove_node(state)
+        slot.start_block = slot.node_id(match.entity[0])
+        if not state.nodes():
+            continue
+        # The other copies do not change with the slot: they run once, before the loops
+        was_start = region.start_block is slot
+        region.add_node(state)
+        for edge in list(region.in_edges(slot)):
+            region.remove_edge(edge)
+            region.add_edge(edge.src, state, edge.data)
+        region.add_edge(state, slot, dace.InterstateEdge())
+        if was_start:
+            region.start_block = region.node_id(state)
+    # Rotate the headers: the slot loop takes the outer entity loop's, ..., the innermost entity loop the slot's
+    loops = [slot, *match.entity]
+    headers = [(l.loop_variable, l.init_statement, l.loop_condition, l.update_statement) for l in loops]
+    for loop, header in zip(loops, headers[1:] + headers[:1]):
+        loop.loop_variable, loop.init_statement, loop.loop_condition, loop.update_statement = header
+
+
+def blocked_check_sdfg(degree, blocks, nproma, btype: dtypes.typeclass, itype: dtypes.typeclass) -> SDFG:
+    """Add invalid neighbour slots to ``bad[0]``; caller zeroes it outside the nest so the zero is not a WCR update."""
+
+    def check(bad: dace.int64[1], blk: btype[degree, blocks, nproma], idx: itype[degree, blocks, nproma]):
+        for b, p in dace.map[0:blocks, 0:nproma]:
+            miss = 0
+            for k in range(degree):
+                fb = blk[k, b, p]
+                fp = idx[k, b, p]
+                if fb < 0 or fb >= blocks or fp < 0 or fp >= nproma:
+                    miss = miss + 1
+                else:
+                    there = 0
+                    back = 0
+                    for m in range(degree):
+                        if blk[m, b, p] == fb and idx[m, b, p] == fp:
+                            there = there + 1
+                        if blk[m, fb, fp] == b and idx[m, fb, fp] == p:
+                            back = back + 1
+                    if there != back:
+                        miss = miss + 1
+            bad[0] += miss
+
+    return dace.program(check).to_sdfg(simplify=True)
+
+
+def flat_check_sdfg(degree, count, itype: dtypes.typeclass) -> SDFG:
+    """:func:`blocked_check_sdfg` of a table over one entity coordinate."""
+
+    def check(bad: dace.int64[1], idx: itype[degree, count]):
+        for e in dace.map[0:count]:
+            miss = 0
+            for k in range(degree):
+                f = idx[k, e]
+                if f < 0 or f >= count:
+                    miss = miss + 1
+                else:
+                    there = 0
+                    back = 0
+                    for m in range(degree):
+                        if idx[m, e] == f:
+                            there = there + 1
+                        if idx[m, f] == e:
+                            back = back + 1
+                    if there != back:
+                        miss = miss + 1
+            bad[0] += miss
+
+    return dace.program(check).to_sdfg(simplify=True)
+
+
+def guard_host(match: AdjacencyScatter) -> LoopRegion:
+    """Outermost loop around the slot loop that preserves tables and extents for the symmetry check."""
+    sdfg = match.state.sdfg
+    bounds = symbolic.free_symbol_names(list(sdfg.arrays[match.tables[-1]].shape))
+    hosts = [pointer_check_host(match.slot, table, bounds) for table in match.tables]
+    host = match.slot
+    while host not in hosts:
+        host = host.parent_graph
+    return host
+
+
+def symmetry_guard(match: AdjacencyScatter) -> tuple[str, LoopRegion]:
+    """Symmetric-adjacency condition and outermost loop before which it is computed once."""
+    sdfg = match.state.sdfg
+    shape = sdfg.arrays[match.tables[-1]].shape
+    host = guard_host(match)
+    region: ControlFlowRegion = host.parent_graph
+    count = sdfg.find_new_symbol(f"{match.tables[-1]}_asymmetric")
+    sdfg.add_symbol(count, dtypes.int64)
+    total = sdfg.add_array(f"{count}_total", [1], dtypes.int64, transient=True, find_new_name=True)[0]
+    state = region.add_state_before(
+        host, f"{count}_check", is_start_block=region.start_block is host, assignments={count: f"{total}[0]"}
+    )
+    span = ", ".join(f"0:{symbolic.symstr(s)}" for s in shape)
+    tables = {name: f"{table}[{span}]" for name, table in zip(("blk", "idx")[-len(match.tables) :], match.tables)}
+    types = [sdfg.arrays[t].dtype for t in match.tables]
+    inner = blocked_check_sdfg(*shape, *types) if len(match.tables) == 2 else flat_check_sdfg(*shape, *types)
+    for entry in [n for n, parent in inner.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]:
+        entry.specialization_hint = (
+            f"runtime check: one pass over the neighbour tables {', '.join(match.tables)} (O(entities * degree^2)) "
+            f"counts the slots out of range or listed a different number of times in the two directions into {count}"
+        )
+    zero = region.add_state_before(state, f"{count}_zero", is_start_block=region.start_block is state)
+    seed = zero.add_tasklet("zero", {}, {f"{count}_seed"}, f"{count}_seed = 0")
+    zero.add_edge(seed, f"{count}_seed", zero.add_write(total), None, Memlet(f"{total}[0]"))
+    node = state.add_nested_sdfg(inner, dict.fromkeys(tables), dict.fromkeys({"bad": f"{total}[0]"}))
+    for conn, bind in tables.items():
+        state.add_edge(state.add_read(bind.split("[")[0]), None, node, conn, Memlet(bind))
+    for conn, bind in {"bad": f"{total}[0]"}.items():
+        state.add_edge(node, conn, state.add_write(bind.split("[")[0]), None, Memlet(bind))
+    return f"{count} == 0", host
+
+
+def symmetric_case(loop: LoopRegion, sdfg: SDFG) -> AdjacencyScatter | None:
+    """The undeclared scatter in ``loop`` whose symmetry check is computed before ``loop`` itself, else ``None``."""
+    for state in list(loop.states()):
+        match = adjacency_scatter(state, 2) or adjacency_scatter(state, 1)
+        if match is not None and guard_host(match) is loop and not declared(sdfg, match.tables):
+            return match
+    return None
+
+
+def adjacency_case(loop: LoopRegion, context: ContractContext) -> AdjacencyScatter | None:
+    return context.case(loop, lambda: symmetric_case(loop, loop.sdfg))
+
+
+def symmetric_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact] | None:
+    """``[]`` when ``loop`` hosts an undeclared symmetric scatter (the hoisted check justifies the gather alone)."""
+    return [] if adjacency_case(loop, context) is not None else None
+
+
+def symmetric_check(loop: LoopRegion, context: ContractContext) -> str | None:
+    """The symmetry condition checked before ``loop``; ``None`` when ``loop`` hosts no guarded scatter."""
+    match = adjacency_case(loop, context)
+    return symmetry_guard(match)[0] if match is not None else None
+
+
+def symmetric_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
+    """Gather the clone's scatters through the checked tables; return whether it gathered."""
+    del context
+    found = [
+        m for s in list(par_loop.states()) if (m := adjacency_scatter(s, 2) or adjacency_scatter(s, 1)) is not None
+    ]
+    if not found:
+        raise ValueError(f"{par_loop.label}: the copy lost its neighbour scatter")
+    tables = found[0].tables
+    hint = HINT.format(provenance="guarded", tables=", ".join(tables), target=found[0].target[1].data.data)
+    for match in found:
+        if match.tables == tables:
+            swap(match)
+            match.entity[0].specialization_hint = hint
+    return True
+
+
+def symmetric_declared(loop: LoopRegion) -> bool:
+    """Gather in place each declared scatter whose slot loop is ``loop``; return whether one gathered."""
+    done = False
+    for state in list(loop.states()):
+        match = adjacency_scatter(state, 2) or adjacency_scatter(state, 1)
+        if match is not None and match.slot is loop and declared(loop.sdfg, match.tables):
+            hint = HINT.format(provenance="declared", tables=", ".join(match.tables), target=match.target[1].data.data)
+            swap(match)
+            match.entity[0].specialization_hint = hint
+            done = True
+    return done
+
+
+#: Scatters through a symmetric neighbour table gather on a hoisted O(entities * degree^2) symmetry check;
+#: declared ones gather in place (``symmetric_declared``).
+SYMMETRIC_ADJACENCY_ROW = Contract(
+    name="symmetric_adjacency",
+    hypothesis=symmetric_hypothesis,
+    check=symmetric_check,
+    rewrite=symmetric_rewrite,
+    declared=symmetric_declared,
+)
+
+
+def constraint_owner(sdfg: SDFG) -> SDFG:
+    """The top-level SDFG above ``sdfg``: the owner lifts and the reduction run under."""
+    owner = sdfg
+    while owner.parent_sdfg is not None:
+        owner = owner.parent_sdfg
+    return owner
+
+
+def carried_case(loop: LoopRegion, context: ContractContext) -> CarriedDistance | None:
+    """The loop's carried distance when versioning on it makes it parallel."""
+    verdict = context.session.verdict(loop)
+    if verdict.accepted and not loop.pinned_by:
+        return None
+    if verdict.refusal is not None and verdict.refusal.kind not in (
+        Refusal.CARRIED_DEPENDENCE,
+        Refusal.PINNED,
+        Refusal.OVERLAPPING_WRITES,
+        # A map's edge holds the hull of two writes a distance apart, which reads as one non-unique write
+        Refusal.NON_UNIQUE_WRITE,
+    ):
+        return None
+    distance = carried_distance(loop)
+    if distance is None or (loop.pinned_by and guarded_by(loop, distance.condition)):
+        return None
+    # The write is one-to-one and the check rules out the read meeting another iteration's write
+    accepted = context.session.verdict(
+        loop, frozenset({distance.array}), frozenset({distance.array}), ignore_pin=True
+    ).accepted
+    return distance if accepted else None
+
+
+def pointer_fact(loop: LoopRegion, pointer: str) -> tuple[Fact, str, str]:
+    """``(fact, lo, high)``: ``pointer`` nondecreasing on the descendant count's range."""
+    first, last = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
+    low, high = symbolic.symstr(first), symbolic.symstr(last + 1)
+    fact = (
+        pointer,
+        symbolic.Premise(
+            FactKind.ORDER,
+            symbolic.pystr_to_symbolic(low),
+            symbolic.pystr_to_symbolic(high),
+            source=symbolic.PremiseSource.CHECKED,
+            origin="runtime check",
+        ),
+    )
+    return fact, low, high
+
+
+def pointer_case(loop: LoopRegion, context: ContractContext) -> tuple[str, frozenset[str]] | None:
+    """``(pointer, targets)`` when the loop writes only ``pointer[n] .. pointer[n + 1]`` per iteration."""
+    verdict = context.session.verdict(loop)
+    if verdict.accepted or (
+        verdict.refusal is not None
+        and verdict.refusal.kind not in (Refusal.NON_UNIQUE_WRITE, Refusal.OVERLAPPING_WRITES)
+    ):
+        return None
+    segments = segment_write(loop, loop.sdfg)
+    if segments is None:
+        return None
+    pointer, targets = segments
+    if not context.session.verdict(loop, frozenset(targets)).accepted:
+        return None
+    return pointer, frozenset(targets)
+
+
+def works_without(loop: LoopRegion, branch: ConditionalBlock) -> bool:
+    """Whether an iteration of ``loop`` still does work where the test of the one-branch ``branch`` is false: a state
+    outside every branch whose test includes that one does more than load scalars."""
+    absent = set(split_conjunction(branch.branches[0][0].as_string))
+
+    def runs(region: ControlFlowRegion) -> bool:
+        for block in region.nodes():
+            if isinstance(block, ConditionalBlock):
+                if any(
+                    (test is None or not absent <= set(split_conjunction(test.as_string))) and runs(arm)
+                    for test, arm in block.branches
+                ):
+                    return True
+            elif isinstance(block, ControlFlowRegion):
+                if runs(block):
+                    return True
+            elif isinstance(block, SDFGState) and block.number_of_nodes():
+                if scalar_loads(block, block.sdfg) is None:
+                    return True
+        return False
+
+    return runs(loop)
+
+
+def invariant_case(loop: LoopRegion, context: ContractContext) -> tuple[int, str] | None:
+    """``(position, condition)`` of the one-branch conditional storing what kept ``loop`` a loop. ``None`` where the
+    version without that branch gains nothing: a reduction maps the loop with the branch in it, or no other work is
+    left in the loop. ``None`` too for a scratch buffer of the loop: it passes no value on, so the proof of its privacy
+    lifts the loop with the branch in it, and a version now would pin the loop before the form allows that proof."""
+    # Cheap structural filter first: a loop without a one-branch conditional is never a candidate
+    if not any(
+        isinstance(block, ConditionalBlock) and len(block.branches) == 1 for block in loop.all_control_flow_blocks()
+    ):
+        return None
+    refusal = refusal_of(loop, context, (Refusal.NON_UNIQUE_WRITE,))
+    if refusal is None:
+        return None
+    found = invariant_branch_storing(loop, refusal.container)
+    if found is None:
+        return None
+    lift_context = context.session.bind(loop_to_map.LoopLift(), loop.sdfg).lift_context
+    unused, scratch = loop_to_map.split_loop_containers(loop.sdfg, OrderedSet(loop.states()), lift_context)
+    if refusal.container in scratch:
+        return None
+    contract = frozenset({refusal.container})
+    if not context.session.verdict(loop, contract, contract).accepted:
+        return None
+    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+    from dace.transformation.passes.parallelization.parallelize_loops import all_convertible, rescuing_reductions
+
+    reduced = rescuing_reductions(loop, context.session, refusal)
+    if reduced and all_convertible(loop, reduced):
+        return None
+    if not works_without(loop, list(loop.all_control_flow_blocks())[found[0]]):
+        return None
+    return found
+
+
+def stride_case(loop: LoopRegion, context: ContractContext) -> tuple[str, frozenset[str]] | None:
+    """``(condition, targets)`` for a symbolic-stride injective write blocker, else ``None``."""
+    verdict = context.session.verdict(loop)
+    if verdict.accepted or verdict.refusal is None or verdict.refusal.kind is not Refusal.NON_UNIQUE_WRITE:
+        return None
+    condition = symbolic_stride_condition(loop, loop.sdfg)
+    if condition is None:
+        return None
+    targets = frozenset(strided_targets(loop, loop.sdfg))
+    if not context.session.verdict(loop, targets).accepted:
+        return None
+    return condition, targets
+
+
+@dataclass(frozen=True)
+class ConstraintCase:
+    """Constraint versioning sub-case and its data."""
+
+    kind: str
+    distance: CarriedDistance | None = None
+    pointer: str | None = None
+    targets: frozenset[str] = frozenset()
+    position: int = -1
+    condition: str = ""
+
+
+def first_constraint_case(loop: LoopRegion, context: ContractContext) -> ConstraintCase | None:
+    """The first sub-case that holds, in order: carried, pointer segment, invariant branch, symbolic stride, scratch
+    read where the iteration stored it."""
+    distance = carried_case(loop, context)
+    if distance is not None:
+        return ConstraintCase("carried", distance=distance)
+    segments = pointer_case(loop, context)
+    if segments is not None:
+        return ConstraintCase("segment", pointer=segments[0], targets=segments[1])
+    found = invariant_case(loop, context)
+    if found is not None:
+        return ConstraintCase("invariant", position=found[0], condition=found[1])
+    strided = stride_case(loop, context)
+    if strided is not None:
+        return ConstraintCase("stride", condition=strided[0], targets=strided[1])
+    stored = covered_reads(loop, context.session)
+    if stored is not None:
+        return ConstraintCase("stored", condition=stored[0], targets=stored[1])
+    return None
+
+
+def constraint_case(loop: LoopRegion, context: ContractContext) -> ConstraintCase | None:
+    """:func:`first_constraint_case`, once per walk."""
+    return context.case(loop, lambda: first_constraint_case(loop, context))
+
+
+def constraint_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact] | None:
+    """``[(pointer, ORDER)]`` for a pointer-segment loop, ``[]`` for the O(1)-check sub-cases."""
+    case = constraint_case(loop, context)
+    if case is None:
+        return None
+    if case.kind == "segment" and case.pointer is not None:
+        fact, low, high = pointer_fact(loop, case.pointer)
+        del low, high
+        return [fact]
+    return []
+
+
+def constraint_check(loop: LoopRegion, context: ContractContext) -> str | None:
+    """Condition of the chosen constraint sub-case."""
+    sdfg = loop.sdfg
+    case = constraint_case(loop, context)
+    if case is None:
+        return None
+    if case.kind == "carried":
+        assert case.distance is not None
+        host = invariant_host(loop, case.distance.condition)
+        if host is None:
+            return case.distance.condition
+        return evaluate_before(host, f"{case.distance.array}_independent", case.distance.condition)
+    if case.kind == "segment" and case.pointer is not None:
+        fact, low, high = pointer_fact(loop, case.pointer)
+        host = assumption_host(loop, {case.pointer}, fact_names(fact[1]))
+        return f"{nondecreasing_check(sdfg, host, case.pointer, low, high)} == 0"
+    if case.kind == "invariant":
+        return f"not ({case.condition})"
+    return case.condition
+
+
+def constraint_labels(loop: LoopRegion, context: ContractContext) -> tuple[str, str] | None:
+    """The carried distance's and the pointer segment's class lines; ``None`` (generic wording) otherwise."""
+    case = constraint_case(loop, context)
+    if case is not None and case.distance is not None:
+        distance = case.distance
+        host = invariant_host(loop, distance.condition)
+        flag = None
+        if host is not None:
+            # The flag ``constraint_check`` saved before the host loop, found by its assignment value
+            for edge in loop.sdfg.all_interstate_edges(recursive=True):
+                for name, value in edge.data.assignments.items():
+                    if value == distance.condition:
+                        flag = name
+                        break
+                if flag is not None:
+                    break
+        return distance.labels(flag, host if flag is not None else None)
+    if case.kind == "segment" and case.pointer is not None:
+        pointer = case.pointer
+        fact, low, high = pointer_fact(loop, pointer)
+        del low, high
+        host = assumption_host(loop, {pointer}, fact_names(fact[1]))
+        counts = sorted(
+            name
+            for name in loop.sdfg.symbols
+            if name == f"{pointer}_descents" or name.startswith(f"{pointer}_descents_")
+        )
+        count = counts[0] if counts else f"{pointer}_descents"
+        where = "" if host is loop else f", checked once before the {host.loop_variable} loop"
+        written = ", ".join(sorted(case.targets))
+        return (
+            f"parallel -- the runtime check found {pointer} non-decreasing ({count} == 0{where}), so the ranges "
+            f"{pointer}[n] .. {pointer}[n + 1] of different iterations n are disjoint: each iteration writes its own "
+            f"elements of {written}",
+            f"sequential -- the runtime check found {pointer} decreasing ({count} > 0{where}): two iterations' ranges "
+            f"of {written} may overlap and the later write must win, so this arm keeps the order",
+        )
+    return None
+
+
+def constraint_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
+    """Lift the clone proven; an invariant-branch clone first drops the branch it runs without."""
+    if carried_distance(par_loop) is None and segment_write(par_loop, par_loop.sdfg) is None:
+        found = invariant_case(par_loop, context)
+        if found is not None:
+            drop_block(list(par_loop.all_control_flow_blocks())[found[0]])
+    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+    from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
+
+    return parallelize_loop(constraint_owner(par_loop.sdfg), par_loop, proven=True, propagate=False)
+
+
+def constraint_finalize(conditional: ConditionalBlock, condition: str, context: ContractContext) -> None:
+    """Lift the resulting zero-stride fallback to a parallel reduction."""
+    if zero_stride_symbol(condition) is not None:
+        lift_zero_stride_reduction(conditional, condition, constraint_owner(conditional.sdfg))
+
+
+#: Loops parallel only under an algebraic constraint (a symbolic stride, a carried distance, a monotone
+#: pointer, or an invariant storing branch) version on that constraint; see ``constraint_case``.
+CONSTRAINT_ROW = Contract(
+    name="constraint",
+    hypothesis=constraint_hypothesis,
+    check=constraint_check,
+    rewrite=constraint_rewrite,
+    labels=constraint_labels,
+    pin=True,
+    finalize=constraint_finalize,
+)
+
+
+def nest_bounds(loop: LoopRegion) -> list[tuple[str, Any, Any]] | None:
+    """``(name, lo, hi)`` iterator bounds of ``loop`` and inner loops/maps, innermost first, else ``None``."""
+    bounds = []
+    for region in [loop, *(r for r in loop.all_control_flow_regions() if isinstance(r, LoopRegion))]:
+        if not region.loop_variable:
+            return None
+        start, end = loop_analysis.get_init_assignment(region), loop_analysis.get_loop_end(region)
+        step = loop_analysis.get_loop_stride(region)
+        if start is None or end is None or step is None or not sympy.sympify(step).is_positive:
+            return None
+        bounds.append((region.loop_variable, start, end))
+    for state in array_facts.states_of(loop):
+        for node in state.nodes():
+            if isinstance(node, nodes.MapEntry):
+                for param, (lo, hi, step) in zip(node.map.params, node.map.range):
+                    if not sympy.sympify(step).is_positive:
+                        return None
+                    bounds.append((param, lo, hi))
+    return list(reversed(bounds))
+
+
+def footprints(
+    loop: LoopRegion, name: str, resolver: SymbolResolver
+) -> tuple[list[subsets.Subset], list[subsets.Subset]] | None:
+    """Subsets ``loop`` writes/reads of ``name``, including accesses inside nested SDFGs, or ``None``."""
+    stores, loads = [], []
+    for state in array_facts.states_of(loop):
+        for node in state.data_nodes():
+            if node.data != name:
+                continue
+            for edge in state.in_edges(node):
+                if not edge.data.is_empty():
+                    exact = loop_to_map.exact_accesses(state, edge, resolver)
+                    stores += [edge.data.get_dst_subset(edge, state)] if exact is None else [a.subset for a in exact]
+            for edge in state.out_edges(node):
+                if not edge.data.is_empty():
+                    loads += loop_to_map.read_subsets(state, edge, None, resolver)
+    if any(s is None for s in stores + loads):
+        return None
+    return stores, loads
+
+
+def overlap_forced(read: tuple[Any, Any], written: tuple[Any, Any], facts: symbolic.Facts) -> bool:
+    """Whether the read hull meets the write hull whenever the nest writes two elements."""
+    span = written[1] - written[0]
+    return all(
+        symbolic.provably_nonnegative(gap, facts) or symbolic.provably_nonnegative(gap - span + 1, facts)
+        for gap in (written[1] - read[0], read[1] - written[0])
+    )
+
+
+def separation(loop: LoopRegion, name: str, resolver: SymbolResolver) -> str | None:
+    """
+    Condition separating every read hull from every write hull of a 1-D container while
+    keeping the iteration's own update; ``None`` when not bounded or when hulls can meet.
+    """
+    if len(loop.sdfg.arrays[name].shape) != 1:
+        return None
+    bounds, found = nest_bounds(loop), footprints(loop, name, resolver)
+    if bounds is None or found is None or not found[0]:
+        return None
+    heads = {n: symbolic.pystr_to_symbolic(v) for n, v in loop_to_map.invariant_heads(loop).items()}
+    inner = {n for n, unused, unused2 in bounds}
+    assigned = {n for e in loop.all_interstate_edges() for n in e.data.assignments}
+    facts = resolver.facts_at(loop)
+    last = sympy.sympify(loop.sdfg.arrays[name].shape[0]) - 1
+
+    def whole(box: tuple[Any, Any]) -> bool:
+        """Whether ``box`` covers the container, which leaves no element apart from it: a check could never hold."""
+        return symbolic.provably_nonnegative(-box[0], facts) and symbolic.provably_nonnegative(box[1] - last, facts)
+
+    def hull(subset: subsets.Subset) -> tuple[Any, Any] | None:
+        box = loop_to_map.swept_hull(subset, bounds, facts) if subset.dims() == 1 else None
+        if box is None:
+            return None
+        ((lo, hi, unused),) = box.ndrange()
+        lo, hi = (
+            sympy.sympify(b).xreplace({x: heads[str(x)] for x in sympy.sympify(b).free_symbols if str(x) in heads})
+            for b in (lo, hi)
+        )
+        names = {str(x) for x in lo.free_symbols | hi.free_symbols}
+        return None if names & (inner | assigned) else (lo, hi)
+
+    stores, loads = found
+    clauses = []
+    for load in loads:
+        if any(load == store for store in stores):
+            continue
+        read = hull(load)
+        for store in stores:
+            written = hull(store)
+            if read is None or written is None or whole(read) or overlap_forced(read, written, facts):
+                return None
+            clauses.append(
+                f"(({symbolic.symstr(written[1])}) < ({symbolic.symstr(read[0])}) or "
+                f"({symbolic.symstr(read[1])}) < ({symbolic.symstr(written[0])}))"
+            )
+    return " and ".join(clauses) or None
+
+
+def rewrite_callback(
+    rewrite: Callable[[LoopRegion, ContractContext], bool], context: ContractContext
+) -> Callable[[LoopRegion, ControlFlowRegion, SDFG], None]:
+    """The :func:`specialize_loop_under_condition` callback running a row's ``rewrite`` on the true-branch clone,
+    with the session's analysis of the versioned SDFG dropped first."""
+
+    def parallelize(par_loop: LoopRegion, par_region: ControlFlowRegion, owner: SDFG) -> None:
+        del par_region
+        context.session.forget(owner)
+        rewrite(par_loop, context)
+
+    return parallelize
+
+
+def lift_declared(
+    sdfg: SDFG, declared: Callable[[LoopRegion], bool], among: Callable[[LoopRegion], bool] | None = None
+) -> list[LoopRegion]:
+    """Lift in place, without a check, every sequential loop of ``sdfg`` (that ``among`` admits) that ``declared``
+    lifts; return those loops."""
+    lifted: list[LoopRegion] = []
+    for sd in sdfg.all_sdfgs_recursive():
+        for region in list(sd.all_control_flow_regions()):
+            if not (isinstance(region, LoopRegion) and region.loop_variable and not region.pinned_by):
+                continue
+            if attached(region, sd) and (among is None or among(region)) and declared(region):
+                lifted.append(region)
+    return lifted
+
+
+def check_key(contract: Contract, assumed: list[Fact]) -> tuple[str, str]:
+    """What identifies a hoisted check: the row and the facts it tests."""
+    return (
+        contract.name,
+        ";".join(
+            f"{table}:{fact.kind}:{fact.group}:{spelling(fact.lo)}:{spelling(fact.hi)}:{spelling(fact.width)}"
+            for table, fact in assumed
+        ),
+    )
+
+
+def ruled_out(loop: LoopRegion, condition: str) -> bool:
+    """Whether ``loop`` runs only where ``condition`` failed: it sits in an arm behind one that tests it."""
+    spelled = CodeBlock(condition).as_string  # as a branch stores it
+    region: ControlFlowRegion = loop
+    while not isinstance(region, SDFG):
+        parent = region.parent_graph
+        if isinstance(parent, ConditionalBlock):
+            for test, arm in parent.branches:
+                if arm is region:
+                    break
+                if test is not None and test.as_string == spelled:
+                    return True
+        region = parent
+    return False
+
+
+def version_loops(
+    sdfg: SDFG,
+    contract: Contract,
+    context: ContractContext,
+    settled: Sequence[LoopRegion] = (),
+    among: Callable[[LoopRegion], bool] | None = None,
+) -> int:
+    """
+    Version loops proven parallel under ``contract``; share hoisted checks per container and
+    return how many loops were versioned; ``settled`` loops a declared lift already handled are skipped, and so are
+    those ``among`` does not admit.
+    """
+    versioned = 0
+    # Nests an earlier versioning kept behind the check of this contract. Their inner loops get no check of their own.
+    originals: set[LoopRegion] = set()
+    # (contract, facts) -> emitted checks with dominating hosts, shared per container.
+    checks: dict[tuple[str, str], list[tuple[ControlFlowBlock, str]]] = {}
+    for sd in sdfg.all_sdfgs_recursive():
+        for region in list(sd.all_control_flow_regions()):
+            if not (isinstance(region, LoopRegion) and region.loop_variable):
+                continue
+            loop = region
+            # A loop inside a loop versioned above sits in the copy left behind, no longer in the SDFG
+            if not attached(loop, sd) or any(loop is s for s in settled):
+                continue
+            # A pinned fallback reaches only the constraint row (its carried distance re-versions it).
+            if loop.pinned_by and contract is not CONSTRAINT_ROW:
+                continue
+            if among is not None and not among(loop):
+                continue
+            if any(outer in originals for outer in loop_analysis.enclosing_loops(loop)):
+                continue
+            assumed = contract.hypothesis(loop, context)
+            if assumed is None or contract.check is None:
+                continue
+            key = host = condition = None
+            if assumed:
+                key = check_key(contract, assumed)
+                names = set().union(*(fact_names(fact) for unused, fact in assumed))
+                host = assumption_host(loop, {table for table, unused in assumed}, names)
+                condition = next((known for known_host, known in checks.get(key, []) if known_host is host), None)
+            if condition is None:
+                condition = contract.check(loop, context)
+                # A check adds its states and containers to the graph, built or not
+                context.session.forget(sdfg)
+                if condition is None:
+                    continue
+                # The original nest an earlier versioning kept: the same check fails there
+                if ruled_out(loop, condition):
+                    originals.add(loop)
+                    continue
+                if key is not None:
+                    checks.setdefault(key, []).append((host, condition))
+            labels = None if contract.labels is None else contract.labels(loop, context)
+            conditional = specialize_loop_under_condition(
+                loop,
+                condition,
+                rewrite_callback(contract.rewrite, context),
+                loop.sdfg,
+                pin=contract.pin,
+                premise=assumed[0] if assumed else None,
+                labels=labels,
+            )
+            context.session.forget(sdfg)
+            if contract.finalize is not None:
+                contract.finalize(conditional, condition, context)
+            # Nests sharing one check stay adjacent, and fusable, on both arms.
+            fold_into_previous(conditional)
+            versioned += 1
+    return versioned
+
+
+@properties.make_properties
+@explicit_cf_compatible
+class PremisePass(ppl.Pass):
+    """Base of the passes that version loops under one premise kind: its contract row, behind its run-time check."""
+
+    CATEGORY: str = "Parallelization"
+
+    #: The contract row the pass versions under.
+    contract: Contract
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Everything
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
+        return set()
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """:returns: how many loops were versioned or lifted, or ``None`` if none were."""
+        # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+        from dace.transformation.passes.parallelization.parallelize_loops import probes_of
+
+        return self.version(sdfg, probes_of(pipeline_results)) or None
+
+    def version(self, sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool] | None = None) -> int:
+        """Version or lift the loops of ``sdfg`` (those ``among`` admits, when given) that are parallel under the
+        premise; return how many."""
+        context = ContractContext(session)
+        # Declared nests need no check: the row's declared lift runs first, and the session forgets what it changed.
+        lifted = [] if self.contract.declared is None else lift_declared(sdfg, self.contract.declared, among)
+        if lifted:
+            session.forget(sdfg)
+        # A declared lift is final: a lifted loop keeps its premise, so the checked walk must not version it again
+        return len(lifted) + version_loops(sdfg, self.contract, context, settled=lifted, among=among)
+
+
+@properties.make_properties
+class VersionUnderDisjointPremises(PremisePass):
+    """Version nests that read one part of an array and write another on a disjointness check."""
+
+    contract = DISJOINT_SEGMENTS_ROW
+
+
+@properties.make_properties
+class VersionUnderColumnPremises(PremisePass):
+    """Interchange corner nests whose scatter is injective per column, on a column check (declared ones in place)."""
+
+    contract = COLUMN_INJECTIVE_ROW
+
+    def version(self, sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool] | None = None) -> int:
+        versioned = super().version(sdfg, session, among)
+        if versioned:
+            # Once for all lifts: a propagation walks the whole program
+            propagate_memlets_sdfg(sdfg)
+            session.forget(sdfg)
+        return versioned
+
+
+@properties.make_properties
+class VersionUnderSegmentPremises(PremisePass):
+    """Lift segment-confined loops behind the entry guard checking their pointer, index and CSR facts."""
+
+    contract = SEGMENT_CONFINED_ROW
+
+
+@properties.make_properties
+class VersionUnderTailPremises(PremisePass):
+    """Stop each loop whose iterations add a multiple of a weight at the first zero of that weight, found by binary
+    search, when the weight is declared to end in zeros."""
+
+    def version(self, sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool] | None = None) -> int:
+        cut = len(lift_declared(sdfg, tail_declared, among))
+        if cut:
+            session.forget(sdfg)
+        return cut
+
+
+@properties.make_properties
+class VersionUnderLevelPremises(PremisePass):
+    """Lift row loops on a level-schedule check (a declared schedule needs none)."""
+
+    contract = LEVEL_SCHEDULE_ROW
+
+
+@properties.make_properties
+class VersionUnderSymmetricPremises(PremisePass):
+    """Gather scatters through symmetric neighbour tables, on a symmetry check (declared ones in place)."""
+
+    contract = SYMMETRIC_ADJACENCY_ROW
+
+
+@properties.make_properties
+class VersionUnderConstraintPremises(PremisePass):
+    """Version loops that are parallel only under an algebraic constraint (carried distance, stride, pointer)."""
+
+    contract = CONSTRAINT_ROW
+
+    def version(self, sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool] | None = None) -> int:
+        # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+        from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
+
+        owner = constraint_owner(sdfg)
+        known = OrderedSet(node for node, unused in owner.all_nodes_recursive())
+        lifted = 0
+        for loop in prepare(sdfg, session, among or (lambda loop: True)):
+            # The exact form can be all the proof missed
+            if session.verdict(loop).accepted:
+                lifted += parallelize_loop(constraint_owner(loop.sdfg), loop, propagate=False)
+                session.forget(sdfg)
+        versioned = lifted + super().version(sdfg, session, among)
+        if versioned:
+            # Once for all lifts, and only the states that hold something new, with all that is nested in them
+            for state in owner.states():
+                if any(node not in known for node in state.nodes()) or any(
+                    node not in known
+                    for outer in state.nodes()
+                    if isinstance(outer, nodes.NestedSDFG)
+                    for node, unused in outer.sdfg.all_nodes_recursive()
+                ):
+                    propagate_memlets_state(owner, state)
+            session.forget(sdfg)
+        return versioned

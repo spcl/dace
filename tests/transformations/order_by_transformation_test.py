@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from typing import Any
 from unittest import mock
 
@@ -86,8 +87,9 @@ def test_order_by_transformation() -> None:
     # Ordered: per transformation, one enumeration per application plus the final empty one, and
     #  since something was applied, one more round of empty enumerations.
     assert enumerations_ordered == len(applied_ordered) + 2 * len(_TRANSFORMATIONS)
-    # Unordered: one enumeration per application, plus the final empty one.
-    assert enumerations_unordered == len(applied_unordered) + 1
+    # Unordered: one enumeration per application, plus the empty one that skips the refused matches, plus the final
+    #  empty one that asks them again.
+    assert enumerations_unordered == len(applied_unordered) + 2
 
 
 def test_apply_first_match_per_transformation() -> None:

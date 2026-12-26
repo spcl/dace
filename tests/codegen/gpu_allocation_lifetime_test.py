@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests allocation lifetimes of transients that GPU kernels use."""
 
 import itertools
@@ -63,7 +64,6 @@ def _kernel(kind: str, storage: StorageType, lifetime: AllocationLifetime, name:
         body.add_nedge(block_entry, write, dace.Memlet())
         body.add_memlet_path(read, block_exit, body.add_access("A"), src_conn="out", memlet=dace.Memlet("A[i]"))
     else:
-        nested.add_symbol("t", dace.int64)
         loop = LoopRegion("loop", "t < 3", "t", "t = 0", "t = t + 1")
         nested.add_node(loop, is_start_block=True)
         body = loop.add_state("body", is_start_block=True)
@@ -113,7 +113,10 @@ def test_global_memory_outside_of_kernel(lifetime):
     """All iterations use the same element, so an allocation outside of the kernel needs memory for every iteration."""
     host, device, messages = _generate(_kernel("flat", StorageType.GPU_Global, LIFETIMES[lifetime], "global_memory"))
     is_outside = lifetime in ("state", "region", "sdfg")
-    assert bool(re.search(r"cudaMalloc\(\(void\*\*\)&tmp, 64 \* sizeof\(double\)\)", host + device)) == is_outside
+    assert (
+        bool(re.search(r"cudaMalloc\(\(void\*\*\)&(__state->__\d+_)?tmp, 64 \* sizeof\(double\)\)", host + device))
+        == is_outside
+    )
     assert bool(re.search(ARRAY_DECLARATION, device)) != is_outside
     assert not messages
 
@@ -131,7 +134,7 @@ def test_device_function(kind, lifetime, storage):
     ]
     assert function >= 0
     assert "tmp = nullptr" not in device
-    in_loop = "for (t = 0" in device[function:declaration]
+    in_loop = bool(re.search(r"for \((int )?t = 0", device[function:declaration]))
     assert in_loop == (kind == "loop" and lifetime in ("scope", "state", "region"))
     if kind == "two states":
         assert any("tmp" in message for message in messages) == (lifetime in ("scope", "state", "region"))

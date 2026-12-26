@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Reusing the memory of transients whose live ranges do not overlap, and moving small transients to the stack."""
 
 import copy
@@ -399,6 +400,11 @@ def reuse_transients(stree: tn.ScheduleTreeScope, trust_reads: bool = False) -> 
             continue
         if desc.lifetime in (dtypes.AllocationLifetime.Global, dtypes.AllocationLifetime.External):
             continue
+        if (desc.lifetime.is_scope or desc.lifetime.is_region) and desc.lifetime not in (
+            dtypes.AllocationLifetime.State,
+            dtypes.AllocationLifetime.SDFG,
+        ):
+            continue  # An explicit level of the caller: a slot shared with others would move it
         segments, exposed = liveness.segments(name_uses)
         if exposed or not segments:
             continue  # Read before written: its value may come from outside (or a previous call)

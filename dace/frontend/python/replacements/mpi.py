@@ -1,14 +1,17 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import itertools
 from collections.abc import Sequence
 from numbers import Integral, Number
-from typing import Union
+from typing import Any, Union
 
 import sympy as sp
 
 import dace
 from dace import dtypes, symbolic
 from dace.frontend.common import op_repository as oprepo
+from dace.frontend.python import preprocessing
+from dace.frontend.python.common import StringLiteral
 from dace.frontend.python.replacements.utils import ProgramVisitor
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState
@@ -187,7 +190,13 @@ def _bcast(
     if isinstance(root, str) and root in sdfg.arrays.keys():
         root_node = state.add_read(root)
     else:
-        root_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        root_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         root_node = state.add_access(root_name)
         root_tasklet = state.add_tasklet("_set_root_", {}, {"__out"}, f"__out = {root}")
         state.add_edge(root_tasklet, "__out", root_node, None, Memlet.simple(root_name, "0"))
@@ -228,8 +237,14 @@ def _pgrid_bcast(
 
 
 def _mpi4py_to_MPI(MPI, op):
+    if isinstance(op, StringLiteral):
+        return str(op)
+    if not isinstance(op, MPI.Op):
+        return op
     if op is MPI.SUM:
         return "MPI_SUM"
+    elif op is MPI.PROD:
+        return "MPI_PROD"
     elif op is MPI.MAX:
         return "MPI_MAX"
     elif op is MPI.MIN:
@@ -244,33 +259,70 @@ def _Reduce(
     sdfg: SDFG,
     state: SDFGState,
     buffer: str,
-    op: str,
+    recvbuf_or_op=None,
+    op=None,
     root: str | sp.Expr | Number = 0,
     grid: str = None,
 ):
+    """``Reduce(buffer, op, root)`` reduces in place. mpi4py's ``Reduce(sendbuf, recvbuf, op, root)`` reduces
+    ``sendbuf`` into ``recvbuf``; ``MPI.IN_PLACE`` as ``sendbuf`` reduces ``recvbuf`` in place."""
+
+    from mpi4py import MPI
 
     from dace.frontend.python.replacements.array_creation_dace import _define_local_scalar
     from dace.libraries.comm.nodes.reduce import Reduce
 
-    libnode = Reduce("_Reduce_", op)
-    desc = sdfg.arrays[buffer]
+    if isinstance(recvbuf_or_op, str) and recvbuf_or_op in sdfg.arrays:
+        out_name = recvbuf_or_op
+        if buffer is MPI.IN_PLACE:
+            buffer = out_name
+    else:
+        out_name = buffer
+        op = recvbuf_or_op if op is None else op
+    libnode = Reduce("_Reduce_", _mpi4py_to_MPI(MPI, "MPI_SUM" if op is None else op))
     in_buffer = state.add_read(buffer)
-    out_buffer = state.add_write(buffer)
+    out_buffer = state.add_write(out_name)
     if isinstance(root, str) and root in sdfg.arrays.keys():
         root_node = state.add_read(root)
     else:
-        root_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        root_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         root_node = state.add_access(root_name)
         root_tasklet = state.add_tasklet("_set_root_", {}, {"__out"}, f"__out = {root}")
         state.add_edge(root_tasklet, "__out", root_node, None, Memlet.simple(root_name, "0"))
     if grid:
         libnode.add_in_connector("_grid")
         state.add_edge(state.add_read(grid), None, libnode, "_grid", Memlet(data=grid))
-    state.add_edge(in_buffer, None, libnode, "_inbuffer", Memlet.from_array(buffer, desc))
+    state.add_edge(in_buffer, None, libnode, "_inbuffer", Memlet.from_array(buffer, sdfg.arrays[buffer]))
     state.add_edge(root_node, None, libnode, "_root", Memlet.simple(root_node.data, "0"))
-    state.add_edge(libnode, "_outbuffer", out_buffer, None, Memlet.from_array(buffer, desc))
+    state.add_edge(libnode, "_outbuffer", out_buffer, None, Memlet.from_array(out_name, sdfg.arrays[out_name]))
 
     return None
+
+
+@oprepo.replaces_method("Intracomm", "Reduce")
+def intracomm_reduce(
+    pv: ProgramVisitor,
+    sdfg: SDFG,
+    state: SDFGState,
+    icomm: str,
+    sendbuf: str,
+    recvbuf: str,
+    op=None,
+    root: str | sp.Expr | Number = 0,
+):
+    """Equivalent to `dace.comm.Reduce(sendbuf, recvbuf, op, root)`."""
+
+    from mpi4py import MPI
+
+    if pv.globals[icomm] != MPI.COMM_WORLD:
+        raise ValueError("Only the mpi4py.MPI.COMM_WORLD Intracomm is supported in DaCe Python programs.")
+    return _Reduce(pv, sdfg, state, sendbuf, recvbuf, op, root)
 
 
 @oprepo.replaces("mpi4py.MPI.COMM_WORLD.Alltoall")
@@ -322,8 +374,7 @@ def _allreduce(
 
     from dace.libraries.comm.nodes.allreduce import Allreduce
 
-    if isinstance(op, MPI.Op):
-        op = _mpi4py_to_MPI(MPI, op)
+    op = _mpi4py_to_MPI(MPI, op)
     if inp_buffer != MPI.IN_PLACE:
         raise ValueError("DaCe currently supports in-place Allreduce only.")
     libnode = Allreduce("_Allreduce_", op)
@@ -383,7 +434,13 @@ def _scatter(
     if isinstance(root, str) and root in sdfg.arrays.keys():
         root_node = state.add_read(root)
     else:
-        root_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        root_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         root_node = state.add_access(root_name)
         root_tasklet = state.add_tasklet("_set_root_", {}, {"__out"}, f"__out = {root}")
         state.add_edge(root_tasklet, "__out", root_node, None, Memlet.simple(root_name, "0"))
@@ -416,7 +473,13 @@ def _gather(
     if isinstance(root, str) and root in sdfg.arrays.keys():
         root_node = state.add_read(root)
     else:
-        root_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        root_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         root_node = state.add_access(root_name)
         root_tasklet = state.add_tasklet("_set_root_", {}, {"__out"}, f"__out = {root}")
         state.add_edge(root_tasklet, "__out", root_node, None, Memlet.simple(root_name, "0"))
@@ -465,7 +528,13 @@ def _send(
         dst_name = dst
         dst_node = state.add_read(dst_name)
     else:
-        dst_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        dst_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         dst_node = state.add_access(dst_name)
         dst_tasklet = state.add_tasklet("_set_dst_", {}, {"__out"}, f"__out = {dst}")
         state.add_edge(dst_tasklet, "__out", dst_node, None, Memlet.simple(dst_name, "0"))
@@ -478,7 +547,13 @@ def _send(
         tag_name = tag
         tag_node = state.add_read(tag)
     else:
-        tag_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        tag_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         tag_node = state.add_access(tag_name)
         tag_tasklet = state.add_tasklet("_set_tag_", {}, {"__out"}, f"__out = {tag}")
         state.add_edge(tag_tasklet, "__out", tag_node, None, Memlet.simple(tag_name, "0"))
@@ -594,7 +669,13 @@ def _isend(
         dst_name = dst
         dst_node = state.add_read(dst_name)
     else:
-        dst_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        dst_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         dst_node = state.add_access(dst_name)
         dst_tasklet = state.add_tasklet("_set_dst_", {}, {"__out"}, f"__out = {dst}")
         state.add_edge(dst_tasklet, "__out", dst_node, None, Memlet.simple(dst_name, "0"))
@@ -607,7 +688,13 @@ def _isend(
         tag_name = tag
         tag_node = state.add_read(tag)
     else:
-        tag_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        tag_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         tag_node = state.add_access(tag_name)
         tag_tasklet = state.add_tasklet("_set_tag_", {}, {"__out"}, f"__out = {tag}")
         state.add_edge(tag_tasklet, "__out", tag_node, None, Memlet.simple(tag_name, "0"))
@@ -717,7 +804,13 @@ def _recv(
         src_name = src
         src_node = state.add_read(src_name)
     else:
-        src_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        src_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         src_node = state.add_access(src_name)
         src_tasklet = state.add_tasklet("_set_src_", {}, {"__out"}, f"__out = {src}")
         state.add_edge(src_tasklet, "__out", src_node, None, Memlet.simple(src_name, "0"))
@@ -730,7 +823,13 @@ def _recv(
         tag_name = tag
         tag_node = state.add_read(tag)
     else:
-        tag_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        tag_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         tag_node = state.add_access(tag_name)
         tag_tasklet = state.add_tasklet("_set_tag_", {}, {"__out"}, f"__out = {tag}")
         state.add_edge(tag_tasklet, "__out", tag_node, None, Memlet.simple(tag_name, "0"))
@@ -845,7 +944,13 @@ def _irecv(
         src_name = src
         src_node = state.add_read(src_name)
     else:
-        src_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        src_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         src_node = state.add_access(src_name)
         src_tasklet = state.add_tasklet("_set_src_", {}, {"__out"}, f"__out = {src}")
         state.add_edge(src_tasklet, "__out", src_node, None, Memlet.simple(src_name, "0"))
@@ -858,7 +963,13 @@ def _irecv(
         tag_name = tag
         tag_node = state.add_read(tag)
     else:
-        tag_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        tag_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         tag_node = state.add_access(tag_name)
         tag_tasklet = state.add_tasklet("_set_tag_", {}, {"__out"}, f"__out = {tag}")
         state.add_edge(tag_tasklet, "__out", tag_node, None, Memlet.simple(tag_name, "0"))
@@ -1490,9 +1601,9 @@ def _distr_matmult(
         a_bsizes_node = state.add_read(a_bsizes_name)
 
     b_bsizes_range = None
-    if isinstance(a_block_sizes, (list, tuple)):
-        if isinstance(a_block_sizes[0], str):
-            b_bsizes_name, b_sizes_range = b_block_sizes
+    if isinstance(b_block_sizes, (list, tuple)):
+        if isinstance(b_block_sizes[0], str):
+            b_bsizes_name, b_bsizes_range = b_block_sizes
             b_bsizes_desc = sdfg.arrays[b_bsizes_name]
             b_bsizes_node = state.add_read(b_bsizes_name)
         else:
@@ -1566,3 +1677,12 @@ def _distr_matmult(
     state.add_edge(tasklet, "_c", cnode, None, Memlet.from_array(*out))
 
     return out[0]
+
+
+def is_mpi_comm(value: Any) -> bool:
+    """Whether ``ProgramVisitor.defined_dict`` adds ``value``, a global, as an MPI communicator."""
+    if value is None or not preprocessing.mpi4py_is_usable():
+        return False
+    from mpi4py import MPI  # Optional dependency
+
+    return isinstance(value, MPI.Comm)

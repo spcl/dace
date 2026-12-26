@@ -64,7 +64,23 @@ def test_an_all_slice_unit_subscript_stays_2d():
     assert np.allclose(out, a[1:2, 1:2])
 
 
+@dace.program
+def index_squeezes_axis(x: dace.float64[N, 3]):
+    col = x[:, 1]  # an integer index squeezes the axis: (N,)
+    return np.sum(col)
+
+
+# Reproducer: Fix symbol promotion and squeezing in the frontend (992d8f0ad5)
+def test_integer_index_squeezes_axis():
+    n = 6
+    rng = np.random.default_rng(3)
+    x = rng.random((n, 3))
+    got = np.asarray(index_squeezes_axis(x.copy()))
+    assert np.allclose(got, np.sum(x[:, 1]))
+
+
 if __name__ == "__main__":
     test_unit_dim_transposes()
     test_a_length1_slice_keeps_its_axis()
     test_an_all_slice_unit_subscript_stays_2d()
+    test_integer_index_squeezes_axis()

@@ -41,7 +41,7 @@ class CacheLineTracker:
             ).subs(mapping)
 
         # divide by L to get the cache line id
-        return self.start_lines[name] + symbolic.int_floor(one_d_index * arr.dtype.bytes, self.L)
+        return self.start_lines[name] + symbolic.py_floor(one_d_index * arr.dtype.bytes, self.L)
 
 
 class Node:

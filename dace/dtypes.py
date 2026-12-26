@@ -1,15 +1,18 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A module that contains various DaCe type definitions."""
 
 import builtins
 import ctypes
 import inspect
 import json
+import keyword
 import re
+import types
 from collections import OrderedDict
 from dataclasses import dataclass
-from enum import Enum, auto
-from functools import wraps
+from enum import Enum, auto, nonmember
+from functools import lru_cache, wraps
 from typing import TYPE_CHECKING, Any, Union
 
 import ml_dtypes
@@ -35,6 +38,7 @@ class StorageType(ExtensibleAttributeEnum):
 
     Default = auto()  #: Scope-default storage location
 
+    @nonmember  # the metaclass makes it a member
     @dataclass(frozen=True)
     class Register:
         """
@@ -53,6 +57,7 @@ class StorageType(ExtensibleAttributeEnum):
     CPU_ThreadLocal = auto()  #: Thread-local host memory
     GPU_Global = auto()  #: GPU global memory
 
+    @nonmember  # the metaclass makes it a member
     @dataclass(frozen=True)
     class GPU_Shared:
         """
@@ -189,6 +194,7 @@ class AllocationLifetime(ExtensibleAttributeEnum):
     #: Other data is allocated as rarely as possible, such that loops can carry its contents.
     Automatic = auto()
 
+    @nonmember  # the metaclass makes it a member
     @dataclass(frozen=True)
     class Scope:
         """
@@ -199,6 +205,7 @@ class AllocationLifetime(ExtensibleAttributeEnum):
 
         levels_up: int  #: The dataflow scope, from the innermost scope (0) to the state (-1)
 
+    @nonmember  # the metaclass makes it a member
     @dataclass(frozen=True)
     class Region:
         """
@@ -446,6 +453,10 @@ class typeclass:
         3. Enabling extensions such as `dace.struct` and `dace.vector`
     """
 
+    #: Class-level default so `to_string`/`to_json` stay defined for the subclasses that build
+    #: themselves without `typeclass.__init__` (`struct`, `pointer`, `vector`).
+    typename: str | None = None
+
     def __init__(self, wrapped_type, typename=None):
         # Convert python basic types
         if isinstance(wrapped_type, str):
@@ -567,6 +578,8 @@ def max_value(dtype: typeclass):
         return numpy.iinfo(nptype).max
     elif numpy.issubdtype(nptype, numpy.floating):
         return numpy.finfo(nptype).max
+    elif dtype in FLOAT_TYPES:
+        return ml_dtypes.finfo(nptype).max
 
     raise TypeError(f'Unsupported type "{dtype}" for maximum')
 
@@ -580,6 +593,8 @@ def min_value(dtype: typeclass):
         return numpy.iinfo(nptype).min
     elif numpy.issubdtype(nptype, numpy.floating):
         return numpy.finfo(nptype).min
+    elif dtype in FLOAT_TYPES:
+        return ml_dtypes.finfo(nptype).min
 
     raise TypeError(f'Unsupported type "{dtype}" for minimum')
 
@@ -603,10 +618,19 @@ def reduction_identity(dtype: typeclass, red: ReductionType) -> Any:
         ReductionType.Logical_Or: lambda x: x(False),
         ReductionType.Bitwise_And: lambda x: ~x(0),
         ReductionType.Bitwise_Or: lambda x: x(0),
+        ReductionType.Bitwise_Xor: lambda x: x(0),
     }
     if red not in _VALUE_GENERATORS:
         return None
     return _VALUE_GENERATORS[red](dtype)
+
+
+def symbol_type_of_scalar(dtype: typeclass) -> typeclass:
+    """The type of a symbol that takes a scalar's value. An unsigned integer of at most 32 bits widens to ``int64``,
+    which holds every such value: a symbol meets signed loop bounds in ``Min``/``Max``, which refuse a mixed-sign pair."""
+    if dtype in (uint8, uint16, uint32):
+        return int64
+    return dtype
 
 
 def result_type_of(lhs, *rhs):
@@ -615,7 +639,12 @@ def result_type_of(lhs, *rhs):
     according to C semantics.
     """
     if len(rhs) == 0:
-        rhs = None
+        # The largest among one type is that type. Extracting here mirrors what the two-operand
+        # path does below, so a lone symbol or Data answers its dtype rather than itself.
+        from dace.data import Data
+        from dace.symbolic import is_symbol_leaf
+
+        return lhs.dtype if (is_symbol_leaf(lhs) or isinstance(lhs, Data)) else lhs
     elif len(rhs) > 1:
         result = lhs
         for r in rhs:
@@ -626,9 +655,16 @@ def result_type_of(lhs, *rhs):
 
     # Extract the type if symbolic or data
     from dace.data import Data
+    from dace.symbolic import is_symbol_leaf
 
-    lhs = lhs.dtype if (type(lhs).__name__ == "symbol" or isinstance(lhs, Data)) else lhs
-    rhs = rhs.dtype if (type(rhs).__name__ == "symbol" or isinstance(rhs, Data)) else rhs
+    def type_of(operand: Any) -> Any:
+        if type(operand).__name__ == "symbol":
+            return operand.declaration.dtype  # A user's symbol object: the type it was declared with
+        if is_symbol_leaf(operand) or isinstance(operand, Data):
+            return operand.dtype  # A native backend's symbol carries its type
+        return operand
+
+    lhs, rhs = type_of(lhs), type_of(rhs)
 
     if lhs == rhs:
         return lhs  # Types are the same, return either
@@ -653,6 +689,16 @@ def result_type_of(lhs, *rhs):
     # Extract data sizes (seems the type itself doesn't expose this)
     size_lhs = lhs_(0).itemsize
     size_rhs = rhs_(0).itemsize
+    # ``bool`` is NumPy's lowest-rank numeric operand: ``result_type(bool, X) == X`` for
+    # any numeric X, int OR float (e.g. ``np.bool_(True) * np.int32(3)`` is ``int32(3)``).
+    # ``bool`` is NOT ``issubdtype(_, integer)``, so without this the float-precedence
+    # fallthrough below treats it as the winning "float-like" side and returns ``bool`` --
+    # truncating ``bool * int`` to 0/1 (the nussinov fp_factor ``c*t + (1-c)*e`` miscompile).
+    # The both-bool case already returned above (``lhs == rhs``).
+    if numpy.issubdtype(lhs_, numpy.bool_):
+        return rhs
+    if numpy.issubdtype(rhs_, numpy.bool_):
+        return lhs
     # Both are integers
     if numpy.issubdtype(lhs_, numpy.integer) and numpy.issubdtype(rhs_, numpy.integer):
         # If one byte width is larger, use it
@@ -851,6 +897,9 @@ class struct(typeclass):
         # self._data = fields_and_types
         self.type = ctypes.Structure
         self.name = name
+        # `ctypes.Structure` is the same wrapped type for every struct, so the struct's own name is
+        # the only string that identifies it.
+        self.typename = name
         # TODO: Assuming no alignment! Get from ctypes
         # self.bytes = sum(t.bytes for t in fields_and_types.values())
         self.ctype = name
@@ -1398,38 +1447,49 @@ else:
 _bool = bool
 
 
+@lru_cache(maxsize=1, typed=True)
+def _dtype_to_typeclass_map() -> types.MappingProxyType:
+    """Built once. It was rebuilt -- 24 entries, 4 fresh `typeclass` objects -- on every call, which
+    measured 35.5k calls / 1.17s in one CloudSC load and 41% of every `symbol()` construction.
+    Handed out read-only, so the shared instance cannot be poisoned by a caller.
+    """
+    return types.MappingProxyType(
+        {
+            _bool: typeclass(_bool),
+            int: typeclass(int),
+            float: typeclass(float),
+            complex: typeclass(complex),
+            numpy.bool_: bool_,
+            numpy.int8: int8,
+            numpy.int16: int16,
+            numpy.int32: int32,
+            numpy.int64: int64,
+            numpy.intc: int32,
+            numpy.uint8: uint8,
+            numpy.uint16: uint16,
+            numpy.uint32: uint32,
+            numpy.uint64: uint64,
+            numpy.uintc: uint32,
+            numpy.float16: float16,
+            ml_dtypes.bfloat16: bfloat16,
+            ml_dtypes.float8_e4m3fn: float8_e4m3fn,
+            ml_dtypes.float8_e5m2: float8_e5m2,
+            numpy.float32: float32,
+            numpy.float64: float64,
+            numpy.complex64: complex64,
+            numpy.complex128: complex128,
+            # FIXME
+            numpy.longlong: int64,
+            numpy.ulonglong: uint64,
+        }
+    )
+
+
 def dtype_to_typeclass(dtype=None):
-    DTYPE_TO_TYPECLASS = {
-        _bool: typeclass(_bool),
-        int: typeclass(int),
-        float: typeclass(float),
-        complex: typeclass(complex),
-        numpy.bool_: bool_,
-        numpy.int8: int8,
-        numpy.int16: int16,
-        numpy.int32: int32,
-        numpy.int64: int64,
-        numpy.intc: int32,
-        numpy.uint8: uint8,
-        numpy.uint16: uint16,
-        numpy.uint32: uint32,
-        numpy.uint64: uint64,
-        numpy.uintc: uint32,
-        numpy.float16: float16,
-        ml_dtypes.bfloat16: bfloat16,
-        ml_dtypes.float8_e4m3fn: float8_e4m3fn,
-        ml_dtypes.float8_e5m2: float8_e5m2,
-        numpy.float32: float32,
-        numpy.float64: float64,
-        numpy.complex64: complex64,
-        numpy.complex128: complex128,
-        # FIXME
-        numpy.longlong: int64,
-        numpy.ulonglong: uint64,
-    }
+    mapping = _dtype_to_typeclass_map()
     if dtype is None:
-        return DTYPE_TO_TYPECLASS
-    return DTYPE_TO_TYPECLASS[dtype]
+        return mapping
+    return mapping[dtype]
 
 
 FLOAT_TYPES = {float64, float32, float16, bfloat16, float8_e4m3fn, float8_e5m2}
@@ -1707,6 +1767,34 @@ def deduplicate(iterable):
 
 
 namere = re.compile(r"^[a-zA-Z_][a-zA-Z_0-9]*$")
+
+
+#: Names the generated module binds or imports, which no SDFG name may shadow.
+PYTHON_RESERVED_NAMES = frozenset(
+    {*dir(builtins), *keyword.kwlist, "np", "numpy", "cupy", "math", "dace", "tl", "triton", "ct"}
+)
+#: Keywords of C and C++ and the library names a rendered unit may call.
+C_RESERVED_NAMES = frozenset(
+    "auto break case char const continue default do double else enum extern float for goto if inline int long "
+    "register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while "
+    "bool true false alignas alignof and asm catch class constexpr delete explicit export friend mutable namespace "
+    "new noexcept not operator or private protected public template this throw try typeid typename using virtual "
+    "xor nullptr NULL abs fabs min max fmin fmax sqrt cbrt exp exp2 log log2 log10 pow sin cos tan asin acos atan "
+    "atan2 sinh cosh tanh floor ceil round trunc fmod isnan isinf INFINITY NAN assert printf malloc calloc free "
+    "memcpy memset abort exit main std dace omp I".split()
+)
+
+
+#: The keywords of C++20, which no declaration in the generated code can have as its name.
+CXX_RESERVED_NAMES = frozenset(
+    "alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t char32_t class compl "
+    "concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete "
+    "do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable "
+    "namespace new noexcept not not_eq nullptr operator or or_eq private protected public register reinterpret_cast "
+    "requires return short signed sizeof static static_assert static_cast struct switch template this "
+    "thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor "
+    "xor_eq".split()
+)
 
 
 def validate_name(name):

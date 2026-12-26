@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests automatic differentiation when a nested SDFG inside a map needs an output for its backward pass."""
 
 import numpy as np
@@ -52,8 +53,8 @@ def _nested_squares(size, *, overwrite_b=False, reuse_slot=False, b_read_index=N
 
     total = sdfg.add_state_after(body, "sum_c")
     reduce = total.add_reduce("lambda x, y: x + y", axes=None, identity=0.0)
-    total.add_edge(total.add_read("C"), None, reduce, None, sdfg.make_array_memlet("C"))
-    total.add_edge(reduce, None, total.add_write("loss"), None, dace.Memlet("loss[0]"))
+    total.add_edge(total.add_read("C"), None, reduce, "_in", sdfg.make_array_memlet("C"))
+    total.add_edge(reduce, "_out", total.add_write("loss"), None, dace.Memlet("loss[0]"))
     if overwrite_b:
         overwrite = sdfg.add_state_after(total, "overwrite_b")
         overwrite.add_edge(overwrite.add_read("C"), None, overwrite.add_write("B"), None, sdfg.make_array_memlet("C"))
@@ -131,8 +132,8 @@ def test_nested_output_in_2d_nested_map():
 
     total = sdfg.add_state_after(body, "sum_c")
     reduce = total.add_reduce("lambda x, y: x + y", axes=None, identity=0.0)
-    total.add_edge(total.add_read("C"), None, reduce, None, sdfg.make_array_memlet("C"))
-    total.add_edge(reduce, None, total.add_write("loss"), None, dace.Memlet("loss[0]"))
+    total.add_edge(total.add_read("C"), None, reduce, "_in", sdfg.make_array_memlet("C"))
+    total.add_edge(reduce, "_out", total.add_write("loss"), None, dace.Memlet("loss[0]"))
     sdfg.validate()
 
     add_backward_pass(sdfg, inputs=["A"], outputs=["loss"], simplify=False)
@@ -186,8 +187,8 @@ def test_nested_output_with_symbolic_affine_index():
 
     total = sdfg.add_state_after(body, "sum_c")
     reduce = total.add_reduce("lambda x, y: x + y", axes=None, identity=0.0)
-    total.add_edge(total.add_read("C"), None, reduce, None, sdfg.make_array_memlet("C"))
-    total.add_edge(reduce, None, total.add_write("loss"), None, dace.Memlet("loss[0]"))
+    total.add_edge(total.add_read("C"), None, reduce, "_in", sdfg.make_array_memlet("C"))
+    total.add_edge(reduce, "_out", total.add_write("loss"), None, dace.Memlet("loss[0]"))
     sdfg.validate()
 
     add_backward_pass(sdfg, inputs=["A"], outputs=["loss"], simplify=False)
@@ -242,8 +243,8 @@ def test_nested_output_in_loop_stored():
 
     accum = loop.add_state_after(body, "accum_step")
     reduce_step = accum.add_reduce("lambda x, y: x + y", axes=None, identity=0.0)
-    accum.add_edge(accum.add_read("C"), None, reduce_step, None, sdfg.make_array_memlet("C"))
-    accum.add_edge(reduce_step, None, accum.add_write("step_loss"), None, dace.Memlet("step_loss[t]"))
+    accum.add_edge(accum.add_read("C"), None, reduce_step, "_in", sdfg.make_array_memlet("C"))
+    accum.add_edge(reduce_step, "_out", accum.add_write("step_loss"), None, dace.Memlet("step_loss[t]"))
 
     bump = loop.add_state_after(accum, "bump_a")
     bump.add_mapped_tasklet(
@@ -257,8 +258,8 @@ def test_nested_output_in_loop_stored():
 
     total = sdfg.add_state_after(loop, "sum_steps")
     reduce_all = total.add_reduce("lambda x, y: x + y", axes=None, identity=0.0)
-    total.add_edge(total.add_read("step_loss"), None, reduce_all, None, sdfg.make_array_memlet("step_loss"))
-    total.add_edge(reduce_all, None, total.add_write("loss"), None, dace.Memlet("loss[0]"))
+    total.add_edge(total.add_read("step_loss"), None, reduce_all, "_in", sdfg.make_array_memlet("step_loss"))
+    total.add_edge(reduce_all, "_out", total.add_write("loss"), None, dace.Memlet("loss[0]"))
     sdfg.validate()
 
     add_backward_pass(sdfg, inputs=["A"], outputs=["loss"], simplify=False)
@@ -315,8 +316,8 @@ def test_nested_inout_output_used_in_map_backward():
 
     total = sdfg.add_state_after(body, "sum_c")
     reduce = total.add_reduce("lambda x, y: x + y", axes=None, identity=0.0)
-    total.add_edge(total.add_read("C"), None, reduce, None, sdfg.make_array_memlet("C"))
-    total.add_edge(reduce, None, total.add_write("loss"), None, dace.Memlet("loss[0]"))
+    total.add_edge(total.add_read("C"), None, reduce, "_in", sdfg.make_array_memlet("C"))
+    total.add_edge(reduce, "_out", total.add_write("loss"), None, dace.Memlet("loss[0]"))
     sdfg.validate()
 
     add_backward_pass(sdfg, inputs=["A"], outputs=["loss"], simplify=False)
@@ -383,8 +384,8 @@ def test_coupled_2d_nested_output_in_map_rejected():
 
     total = sdfg.add_state_after(body, "sum_c")
     reduce = total.add_reduce("lambda x, y: x + y", axes=None, identity=0.0)
-    total.add_edge(total.add_read("C"), None, reduce, None, sdfg.make_array_memlet("C"))
-    total.add_edge(reduce, None, total.add_write("loss"), None, dace.Memlet("loss[0]"))
+    total.add_edge(total.add_read("C"), None, reduce, "_in", sdfg.make_array_memlet("C"))
+    total.add_edge(reduce, "_out", total.add_write("loss"), None, dace.Memlet("loss[0]"))
     sdfg.validate()
 
     with pytest.raises(AutoDiffException, match="map iterations may overwrite"):

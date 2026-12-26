@@ -1,4 +1,5 @@
 // Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef __DACE_SERIALIZATION_H
 #define __DACE_SERIALIZATION_H
 
@@ -69,14 +70,18 @@ namespace dace {
 
                 // Try to create directories
                 if (!create_directory(build_folder.c_str())) {
-                    printf("WARNING: Could not create directory '%s' for data instrumentation. Skipping saves.\n",
-                           build_folder.c_str());
+                    printf(
+                        "WARNING: Could not create directory '%s' for data "
+                        "instrumentation. Skipping saves.\n",
+                        build_folder.c_str());
                     this->enable = false;
                     return;
                 }
                 if (!create_directory(this->folder.c_str())) {
-                    printf("WARNING: Could not create directory '%s' for data instrumentation. Skipping saves.\n",
-                           this->folder.c_str());
+                    printf(
+                        "WARNING: Could not create directory '%s' for data "
+                        "instrumentation. Skipping saves.\n",
+                        this->folder.c_str());
                     this->enable = false;
                 }
             }
@@ -106,7 +111,10 @@ namespace dace {
             // Try to create directory for symbol versions
             if (!create_directory(ss.str().c_str())) {
                 if (version == 0)  // Only print the first time
-                    printf("WARNING: Could not create directory '%s' for data instrumentation.\n", ss.str().c_str());
+                    printf(
+                        "WARNING: Could not create directory '%s' for data "
+                        "instrumentation.\n",
+                        ss.str().c_str());
                 return;
             }
 
@@ -142,7 +150,8 @@ namespace dace {
         template <typename T, typename... Args>
         void save(const T *buffer, size_t size, const std::string &arrayname, const std::string &filename,
                   Args... shape_stride) {
-            // NOTE: The "shape_stride" parameter is two concatenated tuples of shape, strides
+            // NOTE: The "shape_stride" parameter is two concatenated tuples of shape,
+            // strides
             if (!this->enable)
                 return;
             std::lock_guard<std::mutex> guard(this->_mutex);
@@ -161,7 +170,10 @@ namespace dace {
             // Try to create directory for array versions
             if (!create_directory(ss.str().c_str())) {
                 if (version == 0)  // Only print the first time
-                    printf("WARNING: Could not create directory '%s' for data instrumentation.\n", ss.str().c_str());
+                    printf(
+                        "WARNING: Could not create directory '%s' for data "
+                        "instrumentation.\n",
+                        ss.str().c_str());
                 return;
             }
 

@@ -1,8 +1,10 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 import pytest
 
 import dace
+from dace.codegen.cppunparse import tasklet_connector_memlets, unparse_tasklet_code
 
 
 def test_integer_power():
@@ -67,7 +69,54 @@ def test_pow_with_implicit_casting():
 
 
 @pytest.mark.gpu
+def test_bitwise_call_spelling_lowers_to_operators():
+    """A bitwise operator written as a CALL must reach C++ as the operator.
+
+    ``dace.symbolic`` models every Python bitwise operator as a function -- ``a & b`` parses to
+    ``__bitwise_and`` -- so a producer that renders a tasklet body with ``str()`` instead of
+    ``symstr`` keeps the call spelling. C++ has no such function, and the body reached the
+    compiler as a call to an undeclared name::
+
+        error: '__bitwise_and' was not declared in this scope
+
+    Runs the kernel as well as reading the emitted text: an operator that lowered to the WRONG
+    operator would satisfy the text assertions below and still compute the wrong answer.
+    """
+    sdfg = dace.SDFG("bitwise_call_spelling")
+    sdfg.add_array("A", (8,), dace.int64)
+    sdfg.add_array("B", (8,), dace.int64)
+    state = sdfg.add_state()
+
+    read = state.add_read("A")
+    write = state.add_write("B")
+    tasklet = state.add_tasklet(
+        name="crc_step",
+        inputs={"_in"},
+        outputs={"_out"},
+        # The three shapes the crc16 corpus kernel produces: a shift, a xor and a mask.
+        code="_out = __bitwise_or(__bitwise_xor(__right_shift(_in, 1), 33800), __bitwise_and(_in, 1))",
+    )
+    entry, exit_ = state.add_map("m", {"i": "0:8"})
+    state.add_memlet_path(read, entry, tasklet, dst_conn="_in", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(tasklet, exit_, write, src_conn="_out", memlet=dace.Memlet("B[i]"))
+    sdfg.validate()
+
+    code = sdfg.generate_code()[0].clean_code
+    assert "__bitwise" not in code, f"a bitwise call reached C++ unlowered:\n{code}"
+    assert "__right_shift" not in code, f"a shift call reached C++ unlowered:\n{code}"
+
+    a = np.arange(1, 9, dtype=np.int64)
+    b = np.zeros(8, dtype=np.int64)
+    sdfg(A=a, B=b)
+    assert np.array_equal(b, ((a >> 1) ^ 33800) | (a & 1))
+
+
+@pytest.mark.gpu
 def test_tasklets_with_same_local_name():
+    # A GPU_Device map over GPU_Global data, compiled: it needs nvcc, so it belongs to the GPU
+    # selection. Unmarked it also ran in the CPU matrix, where cmake failed to find a CUDA
+    # toolkit -- and, sharing the ``tester`` build directory with the other SDFGs of that name on
+    # the same xdist worker, left its .cu in the file list for whichever test compiled there next.
     sdfg = dace.SDFG("tester")
     sdfg.add_array("A", [4], dace.float32, dace.StorageType.GPU_Global)
     state = sdfg.add_state()
@@ -153,7 +202,8 @@ c = dace.complex64(product.imag + row[0].real, product.real)
         {"c": dace.Memlet("C[i]")},
         external_edges=True,
     )
-    assert "a.real()" in sdfg.generate_code()[0].clean_code
+    # The CPU code generator inlines connector ``a`` as its access ``A[A_idx(i)]``
+    assert "A[A_idx(i)].real()" in sdfg.generate_code()[0].clean_code
 
     rng = np.random.default_rng(42)
     a = rng.random(20) + 1j * rng.random(20)
@@ -164,6 +214,42 @@ c = dace.complex64(product.imag + row[0].real, product.real)
     assert np.allclose(c, product.imag + b[0].real + 1j * product.real)
 
 
+def one_tasklet_sdfg(language: dace.Language, code: str) -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.Tasklet]:
+    sdfg = dace.SDFG("unparse_accesses_" + language.name.lower())
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("B", [8], dace.float64)
+    state = sdfg.add_state()
+    tasklet = state.add_tasklet("t", {"a"}, {"b"}, code, language=language)
+    state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[3]"))
+    state.add_edge(tasklet, "b", state.add_write("B"), None, dace.Memlet("B[2]"))
+    return sdfg, state, tasklet
+
+
+def test_tasklet_connector_memlets_map_each_connector_to_its_memlet():
+    sdfg, state, tasklet = one_tasklet_sdfg(dace.Language.Python, "b = a + 1")
+    reads, writes = tasklet_connector_memlets(state, tasklet)
+    assert list(reads) == ["a"] and reads["a"].data == "A"
+    assert list(writes) == ["b"] and writes["b"].data == "B"
+
+
+def test_unparse_python_tasklet_with_accesses():
+    sdfg, state, tasklet = one_tasklet_sdfg(dace.Language.Python, "b = a * 2.0 + abs(a)")
+    lines = unparse_tasklet_code(tasklet, {"a": "A[3]", "b": "B[2]"})
+    assert lines == ["B[2] = ((A[3] * 2.0) + abs(A[3]));"]
+
+
+def test_unparse_cpp_tasklet_keeps_literals():
+    sdfg, state, tasklet = one_tasklet_sdfg(dace.Language.CPP, "b = a; printf(\"a %d\", 1); char c = 'a';")
+    (line,) = unparse_tasklet_code(tasklet, {"a": "A[3]", "b": "B[2]"})
+    assert line == "B[2] = A[3]; printf(\"a %d\", 1); char c = 'a';"
+
+
+def test_unparse_refuses_other_languages():
+    sdfg, state, tasklet = one_tasklet_sdfg(dace.Language.MLIR, "b = a")
+    with pytest.raises(ValueError, match="only Python and C"):
+        unparse_tasklet_code(tasklet, {})
+
+
 if __name__ == "__main__":
     test_integer_power()
     test_integer_power_constant()
@@ -172,3 +258,7 @@ if __name__ == "__main__":
     test_tasklets_with_same_local_name()
     test_a_method_called_on_an_expression()
     test_complex_parts()
+    test_tasklet_connector_memlets_map_each_connector_to_its_memlet()
+    test_unparse_python_tasklet_with_accesses()
+    test_unparse_cpp_tasklet_keeps_literals()
+    test_unparse_refuses_other_languages()

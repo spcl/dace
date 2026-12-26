@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 import warnings
 from collections import defaultdict
@@ -15,7 +16,7 @@ from dace.sdfg import nodes, propagation
 from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import names_read, names_written
-from dace.sdfg.sdfg import SDFG, ControlFlowRegion, InterstateEdge
+from dace.sdfg.sdfg import SDFG, ControlFlowRegion, InterstateEdge, scope_bound_names
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -404,6 +405,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             update_expr=node.loop.update_statement,
             unroll=node.loop.unroll,
             unroll_factor=node.loop.unroll_factor,
+            pipeline_depth=node.loop.pipeline_depth,
             inverted=node.loop.inverted,
             update_before_condition=node.loop.update_before_condition,
         )
@@ -411,7 +413,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         memlets = loop_region.get_meta_read_memlets(self._ctx.root.containers, include_scalars=True)
         self._ensure_data_descriptors(memlets, sdfg)
 
-        cf_region.add_node(loop_region, ensure_unique_name=True, reset_cfg_list=False)
+        cf_region.add_node(loop_region, ensure_unique_name=True)
         prefix = self._loop_state_name_prefix(node)
         loop_state = loop_region.add_state(f"{prefix}_loop_state_{id(node)}", is_start_block=True)
 
@@ -463,7 +465,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         cf_region = before_state.parent_graph
 
         conditional_block = ConditionalBlock(f"if_scope_{id(node)}")
-        cf_region.add_node(conditional_block, reset_cfg_list=False)
+        cf_region.add_node(conditional_block)
         _insert_and_split_assignments(
             before_state,
             conditional_block,
@@ -471,7 +473,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         )
 
         if_body = ControlFlowRegion("if_body", sdfg=sdfg)
-        conditional_block.add_branch(node.condition, if_body, reset_cfg_list=False)
+        conditional_block.add_branch(node.condition, if_body)
 
         memlets = conditional_block.get_meta_read_memlets(self._ctx.root.containers, include_scalars=True)
         self._ensure_data_descriptors(memlets, sdfg)
@@ -545,7 +547,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         :param block: The exit block to add.
         """
         cf_region = self._current_state.parent_graph
-        cf_region.add_node(block, ensure_unique_name=True, reset_cfg_list=False)
+        cf_region.add_node(block, ensure_unique_name=True)
         _insert_and_split_assignments(self._current_state, block, assignments=self._pending_interstate_assignments())
         self._current_state = _insert_and_split_assignments(block, label=f"after_{block.label}")
 
@@ -561,7 +563,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         merge_state = self._pop_state("merge_state")
 
         elif_body = ControlFlowRegion("elif_body", sdfg=sdfg)
-        conditional_block.add_branch(node.condition, elif_body, reset_cfg_list=False)
+        conditional_block.add_branch(node.condition, elif_body)
 
         memlets = conditional_block.get_meta_read_memlets(self._ctx.root.containers, include_scalars=True)
         self._ensure_data_descriptors(memlets, sdfg)
@@ -579,7 +581,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         conditional_block: ConditionalBlock = self._pop_state("if_scope")
 
         else_body = ControlFlowRegion("else_body", sdfg=sdfg)
-        conditional_block.add_branch(None, else_body, reset_cfg_list=False)
+        conditional_block.add_branch(None, else_body)
 
         else_state = else_body.add_state("else_state", is_start_block=True)
         self._current_state = else_state
@@ -1005,7 +1007,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                         dst_conn=in_connector_name,
                         memlet=edges[0].data,
                     )
-                    self._current_state.remove_node(access_node)  # edge is remove automatically
+                    self._current_state.remove_node(access_node)
                 else:
                     self._current_state.add_memlet_path(
                         access_node, map_exit, dst_conn=in_connector_name, memlet=memlet
@@ -1448,7 +1450,12 @@ def from_schedule_tree(
         result._arrays[key] = copy.deepcopy(container)
     result.constants_prop = copy.deepcopy(stree.constants)
     result.callback_mapping = copy.deepcopy(stree.callback_mapping)
-    result.symbols = copy.deepcopy(stree.symbols)
+    for name, dtype in stree.symbols.items():
+        if not isinstance(dtype, dtypes.typeclass):
+            raise TypeError(f'Symbol "{name}" of the schedule tree has no type')
+        result.add_symbol(name, dtype)
+    for relation in stree.facts.relations:
+        result.add_symbol_relation(relation)
     for code, tree_code in (
         (result.global_code, stree.global_code),
         (result.init_code, stree.init_code),
@@ -1479,7 +1486,11 @@ def from_schedule_tree(
     )
     converter.visit(stree, sdfg=result)
     converter.connect_barriers()
-    result.reset_cfg_list()  # Regions are added without updating the list each time (quadratic in their number)
+
+    # A tree declares its loop counters and map parameters among its symbols; in the SDFG the scope binds them.
+    for nested_sdfg in result.all_sdfgs_recursive():
+        for name in sorted(scope_bound_names(nested_sdfg) & nested_sdfg.symbols.keys()):
+            nested_sdfg.remove_symbol(name)
 
     # Containers that only nested SDFGs allocate do not exist in the top-level SDFG
     accessed = {node.root_data for state in result.states() for node in state.data_nodes()}
@@ -1992,8 +2003,8 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
     :param scope: The scope to insert state boundaries in.
     :param views: Views defined before this scope, mapping view names to memlets on the viewed containers.
     """
-    reads: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict()
-    writes: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict()
+    reads: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict(facts=scope.tree_facts())
+    writes: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict(facts=scope.tree_facts())
     parents: dict[int, set[int]] = defaultdict(set)
     boundaries_to_insert: list[int] = []
     views = dict(views) if views is not None else {}

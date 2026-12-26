@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 import pytest
 
@@ -137,42 +138,6 @@ def test_nested_multiple_targets():
 
 
 @dace.program
-def starred_target(a: dace.float32[1]):
-    b, *c, d, e = a, 2 * a, 3 * a, 4 * a, 5 * a, 6 * a
-    return b, c, d, e
-
-
-@pytest.mark.skip("Syntax is not yet supported")
-def test_starred_target():
-    a = np.zeros((1,), dtype=np.float32)
-    a[0] = np.pi
-    b, c, d, e = starred_target(a=a)
-    assert b[0] == np.float32(np.pi)
-    assert c[0] == np.float32(2) * np.float32(np.pi)
-    assert c[1] == np.float32(3) * np.float32(np.pi)
-    assert c[2] == np.float32(4) * np.float32(np.pi)
-    assert d[0] == np.float32(5) * np.float32(np.pi)
-    assert e[0] == np.float32(6) * np.float32(np.pi)
-
-
-mystruct = dace.struct("mystruct", a=dace.int32, b=dace.float32)
-
-
-@dace.program
-def attribute_reference(a: mystruct[1]):
-    a.a[0] = 5
-    a.b[0] = 6
-
-
-@pytest.mark.skip("Syntax is not yet supported")
-def test_attribute_reference():
-    a = np.ndarray((1,), dtype=np.dtype(mystruct.as_ctypes()))
-    attribute_reference(a=a)
-    assert a[0]["a"] == np.int32(5)
-    assert a[0]["b"] == np.float32(6)
-
-
-@dace.program
 def ann_assign_supported_type():
     a: dace.uint16 = 5
     return a
@@ -238,6 +203,91 @@ def test_augassign_to_compiletime_scalar():
         obj.method()
 
 
+def test_scalar_assignment_copies():
+
+    @dace.program
+    def plain(out: dace.float64[2]):
+        a = 1.0
+        b = a
+        b += 1.0
+        out[0] = a
+        out[1] = b
+
+    sdfg = plain.to_sdfg(simplify=False)
+    assert "a" in sdfg.arrays and "b" in sdfg.arrays
+    assert sdfg.arrays["a"] is not sdfg.arrays["b"]
+
+    out = np.zeros((2,), dtype=np.float64)
+    plain(out=out)
+    assert np.allclose(out, [1.0, 2.0])
+
+
+def test_scalar_chained_assignment_copies():
+
+    @dace.program
+    def chained(a: dace.float64[8], out: dace.float64[1]):
+        tmp = 0.0
+        s0 = tmp
+        s1 = tmp
+        for i in range(4):
+            s0 += a[2 * i]
+            s1 += a[2 * i + 1]
+        out[0] = s0 + s1
+
+    sdfg = chained.to_sdfg(simplify=False)
+    assert {"tmp", "s0", "s1"}.issubset(sdfg.arrays.keys())
+
+    a = np.arange(1.0, 9.0)
+    out = np.zeros((1,), dtype=np.float64)
+    chained(a=a, out=out)
+    assert np.allclose(out[0], a.sum())
+
+
+def test_scalar_assignment_branch_dispatch():
+
+    @dace.program
+    def branches(out: dace.float64[6]):
+        rp0 = 10.0
+        rp1 = 20.0
+        rp2 = 30.0
+        for idir in range(3):
+            if idir == 0:
+                pc = rp0
+            elif idir == 1:
+                pc = rp1
+            else:
+                pc = rp2
+            out[idir] = pc
+        out[3] = rp0
+        out[4] = rp1
+        out[5] = rp2
+
+    sdfg = branches.to_sdfg(simplify=False)
+    assert {"rp0", "rp1", "rp2", "pc"}.issubset(sdfg.arrays.keys())
+
+    out = np.zeros((6,), dtype=np.float64)
+    branches(out=out)
+    assert np.allclose(out, [10.0, 20.0, 30.0, 10.0, 20.0, 30.0])
+
+
+def test_array_assignment_aliases():
+
+    @dace.program
+    def aliasing(out: dace.float64[4]):
+        a = np.zeros((4,), dtype=np.float64)
+        b = a
+        b[0] = 1.0
+        out[:] = a
+
+    sdfg = aliasing.to_sdfg(simplify=False)
+    # Both names share a single container, as they do in NumPy
+    assert len([n for n, desc in sdfg.arrays.items() if desc.transient]) == 1
+
+    out = np.ones((4,), dtype=np.float64)
+    aliasing(out=out)
+    assert np.allclose(out, [1.0, 0.0, 0.0, 0.0])
+
+
 def test_slice_assignment_converts_the_element_type():
     """``out[0] = x`` with a float32 ``x`` and a float64 ``out`` stores the converted values, as numpy does, also
     without simplification (a plain copy cannot convert)."""
@@ -265,9 +315,6 @@ if __name__ == "__main__":
     test_multiple_targets_unpacking_invalid()
     test_nested_multiple_targets()
 
-    # test_starred_target()
-    # test_attribute_reference()
-
     test_ann_assign_supported_type()
     test_assignment_to_nonexistent_variable()
 
@@ -275,4 +322,9 @@ if __name__ == "__main__":
 
     test_assign_to_compiletime_scalar()
     test_augassign_to_compiletime_scalar()
+
+    test_scalar_assignment_copies()
+    test_scalar_chained_assignment_copies()
+    test_scalar_assignment_branch_dispatch()
+    test_array_assignment_aliases()
     test_slice_assignment_converts_the_element_type()
