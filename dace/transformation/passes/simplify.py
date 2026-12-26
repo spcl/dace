@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import warnings
 from dataclasses import dataclass
 from typing import Any
@@ -22,6 +23,7 @@ from dace.transformation.passes.scalar_to_symbol import ScalarToSymbolPromotion
 from dace.transformation.passes.simplification.continue_to_condition import ContinueToCondition
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.passes.simplification.prune_empty_conditional_branches import PruneEmptyConditionalBranches
+from dace.transformation.passes.simplification.truncate_integer_divisions import TruncateIntegerDivisions
 from dace.transformation.passes.simplify_induction_variables import SimplifyInductionVariables
 from dace.transformation.passes.symbol_propagation import SymbolPropagation
 
@@ -29,6 +31,7 @@ SIMPLIFY_PASSES = [
     InlineSDFGs,
     InlineControlFlowRegions,
     ScalarToSymbolPromotion,
+    TruncateIntegerDivisions,
     ControlFlowRaising,
     FuseStates,
     OptionalArrayInference,

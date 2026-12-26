@@ -178,6 +178,79 @@ def condition_types(sdfg, symbols: dict[str, dtypes.typeclass] | None = None) ->
     return types
 
 
+class TruncatingIntegerDivision(ast.NodeTransformer):
+    """Spells a tasklet's ``a / b`` on two integers as the truncation C computes.
+
+    A tasklet's ``/`` on integers is C's, which truncates toward zero; an interstate assignment reads ``/`` as true
+    division, so a promoted ``nb = (n + 255) / 256`` became the fraction ``n/256 + 255/256`` once a pass parsed it
+    (vexx's block count turned a loop bound into ``ngm/256 + 511/256``). The dividend minus its C remainder is an exact
+    multiple of the divisor, where flooring and truncating agree.
+    """
+
+    def __init__(self, types: dict[str, dtypes.typeclass]) -> None:
+        self.types = types
+
+    def is_integer(self, node: ast.expr) -> bool:
+        dtype = infer_expr_type(dace.frontend.python.astutils.unparse(node), self.types)
+        return isinstance(dtype, dtypes.typeclass) and np.issubdtype(dtype.type, np.integer)
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.expr:
+        self.generic_visit(node)
+        if not (isinstance(node.op, ast.Div) and self.is_integer(node.left) and self.is_integer(node.right)):
+            return node
+        remainder = ast.Call(func=ast.Name(id="CMod", ctx=ast.Load()), args=[node.left, node.right], keywords=[])
+        exact = ast.BinOp(left=node.left, op=ast.Sub(), right=remainder)
+        call = ast.Call(func=ast.Name(id="int_floor", ctx=ast.Load()), args=[exact, node.right], keywords=[])
+        return ast.copy_location(call, node)
+
+
+def truncate_integer_divisions(code: str, types: dict[str, dtypes.typeclass]) -> str:
+    """``code`` (a Python expression) with every ``/`` between two integers spelled as C's truncation."""
+    return dace.frontend.python.astutils.unparse(
+        TruncatingIntegerDivision(types).visit(ast.parse(code, mode="eval")).body
+    )
+
+
+def header_types(sdfg) -> dict[str, dtypes.typeclass]:
+    """:func:`condition_types` without asking a loop for its bounds, which reads its header through this. A loop
+    variable has the type of its initial value, and a floating-point one if its condition reads such a value."""
+    from dace.sdfg.state import LoopRegion  # Avoid import loop: the SDFG classes infer types
+
+    types = {**sdfg.symbols, **{name: desc.dtype for name, desc in sdfg.arrays.items()}}
+    for region in sdfg.all_control_flow_regions():
+        if not isinstance(region, LoopRegion) or region.init_statement is None:
+            continue
+        variable = region.loop_variable
+        if not variable or variable in types:
+            continue
+        inferred = infer_types(region.init_statement.as_string, types).get(variable)
+        condition = ast.walk(ast.parse(region.loop_condition.as_string))
+        if any(
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, float)
+            or isinstance(node, ast.Name)
+            and node.id in types
+            and types[node.id] in dtypes.FLOAT_TYPES
+            for node in condition
+        ):
+            inferred = dtypes.float64
+        if inferred is not None:
+            types[variable] = inferred
+    return types
+
+
+def truncated_code(code: str, sdfg) -> str:
+    """``code`` of a condition or loop header in ``sdfg`` with the ``/`` between two integers spelled as the truncation
+    the generated code computes. A pass that reads the code as a symbolic expression reads this: SymPy's ``/`` is exact.
+    """
+    if "/" not in code:
+        return code
+    tree = ast.parse(code)
+    before = dace.frontend.python.astutils.unparse(tree)
+    rewritten = dace.frontend.python.astutils.unparse(TruncatingIntegerDivision(header_types(sdfg)).visit(tree))
+    return code if rewritten == before else rewritten
+
+
 class CommonMinMaxType(ast.NodeTransformer):
     """Gives the arguments of a ``min`` or ``max`` that mixes floating-point and integer, or signed and unsigned, values
     their common type, which the C++ runtime asks for."""
