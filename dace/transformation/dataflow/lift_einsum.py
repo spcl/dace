@@ -1,11 +1,11 @@
 # Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
 
 import ast
-from typing import Dict
 
 import sympy
 
 from dace import SDFG, SDFGState, dtypes, nodes, symbolic
+from dace import data as dt
 from dace.frontend.operations import detect_reduction_type
 from dace.frontend.python import astutils
 from dace.sdfg import utils as sdutil
@@ -18,7 +18,8 @@ class LiftEinsum(xf.SingleStateTransformation):
     Detects a tensor operation that can be represented by an Einstein-notation sum (einsum, e.g., matrix
     multiplication) and replaces the pattern with an ``Einsum`` library node.
     """
-    EINSUM_CHARS = 'ijklmnopqrstuvwxyzabcdefgh'
+
+    EINSUM_CHARS = "ijklmnopqrstuvwxyzabcdefgh"
 
     map_entry = xf.PatternNode(nodes.MapEntry)
     tasklet = xf.PatternNode(nodes.Tasklet)
@@ -45,9 +46,12 @@ class LiftEinsum(xf.SingleStateTransformation):
                 return False
             if memlet.volume != 1 or memlet.subset.num_elements() != 1:
                 return False
-            ind = set(str(rb) for rb, _, _ in memlet.subset.ndrange())
+            # Streams are pushed to and popped from, not indexed
+            if isinstance(sdfg.arrays[memlet.data], dt.Stream):
+                return False
+            ind = {str(rb) for rb, _, _ in memlet.subset.ndrange()}
             unique_chars |= ind
-            if any(i != '0' and i not in self.map_entry.map.params for i in ind):
+            if any(i != "0" and i not in self.map_entry.map.params for i in ind):
                 return False
 
             # Keep track of input/output indices for WCR check
@@ -59,6 +63,8 @@ class LiftEinsum(xf.SingleStateTransformation):
         if len(input_chars) == 0:
             return False
 
+        # Constant indices ("0") are not einsum characters. Without any map parameter, there is no einsum to lift.
+        unique_chars.discard("0")
         # If there are too many characters for an einsum expression, fail
         if len(unique_chars) == 0 or len(unique_chars) > len(self.EINSUM_CHARS):
             return False
@@ -104,17 +110,17 @@ class LiftEinsum(xf.SingleStateTransformation):
         return True
 
     def apply(self, state: SDFGState, sdfg: SDFG):
-        import dace.libraries.blas as blas
+        from dace.libraries import blas
 
         map_exit = state.exit_node(self.map_entry)
 
         scope = state.scope_subgraph(self.map_entry)
-        einsum = blas.Einsum('einsum')
+        einsum = blas.Einsum("einsum")
 
         connector_product = 1  # Needed to compute alpha (input) coefficient
 
         # Map connectors from tasklet to library node
-        connectors: Dict[str, str] = {}
+        connectors: dict[str, str] = {}
         in_edges = []
         out_edge = None
         for e in state.in_edges(self.tasklet):
@@ -135,20 +141,20 @@ class LiftEinsum(xf.SingleStateTransformation):
         einsum.alpha = symexpr / connector_product
 
         # Collect einsum string from sorted memlets
-        param_mapping: Dict[str, str] = {}
+        param_mapping: dict[str, str] = {}
         # letter_to_range: Dict[str, subsets.Range] = {}
         einsum_inputs = []
-        einsum_output = ''
-        for e in (in_edges + [out_edge]):
+        einsum_output = ""
+        for e in in_edges + [out_edge]:
             # Create parameter mapping
             ind = [str(rb) for rb, _, _ in e.data.subset.ndrange()]
-            expr = ''
+            expr = ""
             for i in ind:
-                if i != '0' and i not in param_mapping:
+                if i != "0" and i not in param_mapping:
                     param_mapping[i] = self.EINSUM_CHARS[len(param_mapping)]
                     # pind = self.map_entry.map.params.index(i)
                     # letter_to_range[i] = subsets.Range(self.map_entry.map.range[pind])
-                expr += '' if i == '0' else param_mapping[i]
+                expr += "" if i == "0" else param_mapping[i]
             if e is out_edge:
                 einsum_output = expr
             else:

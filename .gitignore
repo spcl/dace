@@ -150,12 +150,6 @@ perf.json
 perf*.csv
 /dace/frontend/octave/parsetab.py
 
-# Xilinx
-xilinx_vcu1525_*
-sdaccel_profile_*
-sdaccel_timeline_*
-.run/
-
 # NVIDIA
 *.nvprof
 out.sdfg
@@ -192,3 +186,11 @@ _build/
 
 .*cache/
 /doc/source/config_schema.rst
+
+# Ignoring the test junk
+_all_tests/
+
+
+# Ignore downloaded ONNX models
+/*.onnx
+/*.bin

@@ -1,10 +1,10 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
-import dace
-import pytest
 import numpy as np
+import pytest
 
-from dace.dtypes import StorageType, DeviceType, ScheduleType
+import dace
 from dace import dtypes
+from dace.dtypes import ScheduleType, StorageType
 
 try:
     import cupy
@@ -14,6 +14,7 @@ except (ImportError, ModuleNotFoundError):
 
 @pytest.mark.gpu
 def test_storage():
+
     @dace.program
     def add(X: dace.float32[32, 32] @ StorageType.GPU_Global):
         return X + 1
@@ -29,7 +30,7 @@ def test_storage():
 @pytest.mark.gpu
 def test_schedule():
     Seq = ScheduleType.Sequential
-    N = dace.symbol('N')
+    N = dace.symbol("N")
 
     @dace.program
     def add2(X: dace.float32[32, 32] @ StorageType.GPU_Global):
@@ -49,6 +50,7 @@ def test_schedule():
 
 @pytest.mark.gpu
 def test_pythonmode():
+
     def runs_on_gpu(a: dace.float64[20] @ StorageType.GPU_Global, b: dace.float64[20] @ StorageType.GPU_Global):
         # This map will become a GPU kernel
         for i in dace.map[0:20] @ ScheduleType.GPU_Device:
@@ -61,7 +63,7 @@ def test_pythonmode():
 
 
 def test_inline_storage_hint():
-    N = dace.symbol('N')
+    N = dace.symbol("N")
 
     @dace.program
     def tester():
@@ -69,14 +71,14 @@ def test_inline_storage_hint():
         return b + 1
 
     sdfg = tester.to_sdfg(simplify=False)
-    assert sdfg.arrays['b'].storage == StorageType.CPU_ThreadLocal
+    assert sdfg.arrays["b"].storage == StorageType.CPU_ThreadLocal
 
     b = tester(N=10)
     assert np.allclose(b, 2)
 
 
 def test_annotated_storage_hint():
-    N = dace.symbol('N')
+    N = dace.symbol("N")
 
     @dace.program
     def tester():
@@ -84,7 +86,7 @@ def test_annotated_storage_hint():
         return b + 1
 
     sdfg = tester.to_sdfg(simplify=False)
-    assert sdfg.arrays['b'].storage == StorageType.CPU_ThreadLocal
+    assert sdfg.arrays["b"].storage == StorageType.CPU_ThreadLocal
 
     b = tester(N=10)
     assert np.allclose(b, 2)

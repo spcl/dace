@@ -14,6 +14,7 @@ class ArrayWrapper:
 
 
 def test_array_interface_input():
+
     @dace.program
     def simple_program(A: dace.float64[3, 3, 3]):
         A += 1

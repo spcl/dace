@@ -1,29 +1,14 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
+import warnings
 from functools import reduce
 from operator import mul
-from typing import Dict, Collection
 
-import dace
-from dace import SDFG, Memlet
+from dace import SDFG, Memlet, dtypes, symbol
+from dace.codegen import codegen
 from dace.codegen.targets import cpp
-from dace.sdfg.state import SDFGState
+from dace.codegen.targets.cpu import _use_aligned_operator_new
 from dace.subsets import Range
-from dace.transformation.dataflow import RedundantArray
-
-
-def _add_map_with_connectors(st: SDFGState, name: str, ndrange: Dict[str, str],
-                             en_conn_bases: Collection[str] = None, ex_conn_bases: Collection[str] = None):
-    en, ex = st.add_map(name, ndrange)
-    if en_conn_bases:
-        for c in en_conn_bases:
-            en.add_in_connector(f"IN_{c}")
-            en.add_out_connector(f"OUT_{c}")
-    if ex_conn_bases:
-        for c in ex_conn_bases:
-            ex.add_in_connector(f"IN_{c}")
-            ex.add_out_connector(f"OUT_{c}")
-    return en, ex
 
 
 def test_reshape_strides_multidim_array_all_dims_unit():
@@ -163,59 +148,84 @@ def test_reshape_strides_from_strided_and_offset_range():
     assert strides == [6, 2, 1]
 
 
-def redundant_array_crashes_codegen_test_original_graph():
-    g = SDFG('prog')
-    g.add_array('A', (5, 5), dace.float32)
-    g.add_array('b', (1,), dace.float32, transient=True)
-    g.add_array('c', (5, 5), dace.float32, transient=True)
+def test_arrays_bigger_than_max_stack_size_get_deallocated():
+    # Setup SDFG with array A that is too big to be allocated on the stack.
+    sdfg = SDFG("test")
+    array_a_alignment = 128
+    _, a_desc = sdfg.add_array(
+        name="A",
+        shape=(10000,),
+        dtype=dtypes.float64,
+        storage=dtypes.StorageType.Register,
+        transient=True,
+        alignment=array_a_alignment,
+    )
+    state = sdfg.add_state("state", is_start_block=True)
+    read = state.add_access("A")
+    tasklet = state.add_tasklet("dummy", {"a"}, {}, "a = 1")
+    state.add_memlet_path(read, tasklet, dst_conn="a", memlet=Memlet("A[0]"))
 
-    st0 = g.add_state('st0', is_start_block=True)
-    st = st0
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        # Generate code for the program by traversing the SDFG state by state
+        program_objects = codegen.generate_code(sdfg)
 
-    # Make a single map that copies A[i, j] to a transient "scalar" b, then copies that out to a transient array
-    # c[i, j], then finally back to A[i, j] again.
-    A = st.add_access('A')
-    en, ex = _add_map_with_connectors(st, 'm0', {'i': '0:1', 'j': '0:1'}, ['A'], ['A'])
-    st.add_edge(A, None, en, 'IN_A', Memlet(expr='A[0:1, 0:1]'))
-    b = st.add_access('b')
-    st.add_edge(en, 'OUT_A', b, None, Memlet(expr='A[i, j] -> b[0]'))
-    c = st.add_access('c')
-    st.add_nedge(b, c, Memlet(expr='b[0] -> c[i, j]'))
-    st.add_edge(c, None, ex, 'IN_A', Memlet(expr='c[i, j] -> A[i, j]'))
-    A = st.add_access('A')
-    st.add_edge(ex, 'OUT_A', A, None, Memlet(expr='A[0:1, 0:1]'))
-    st0.fill_scope_connectors()
+        # Assert that we get the expected warning message
+        assert w
+        assert any("was allocated on the heap instead of" in str(warn.message) for warn in w)
 
-    g.validate()
-    g.compile()
-    return g
-
-
-def test_redundant_array_does_not_crash_codegen_but_produces_bad_graph_now():
-    """
-    This test demonstrates the bug in CPP Codegen that the [PR](https://github.com/spcl/dace/pull/1692) fixes.
-    """
-    g = redundant_array_crashes_codegen_test_original_graph()
-    g.apply_transformations(RedundantArray)
-    g.validate()
-    g.compile()
-
-    # NOTE: The produced graph still has bug. So, let's test for its existence.
-    assert len(g.states()) == 1
-    st = g.states()[0]
-    assert len(st.source_nodes()) == 1
-    src = st.source_nodes()[0]
-    assert len(st.out_edges(src)) == 1
-    e = st.out_edges(src)[0]
-    # This is the wrong part. These symbols are not available in this scope.
-    assert e.data.free_symbols == {'i', 'j'}
+        # In code, assert that we allocate _and_ deallocate on the heap
+        code = program_objects[0].clean_code
+        # Consult the active cpp_standard: C++ >= 17 emits the aligned
+        # new/delete forms, earlier standards the plain ones.
+        if _use_aligned_operator_new(a_desc):
+            assert f"A = dace::aligned_new_array<double>(10000, {array_a_alignment})" in code, (
+                "A is allocated on the heap."
+            )
+            assert f"dace::aligned_delete_array(A, {array_a_alignment})" in code, "A is deallocated from the heap."
+        else:
+            assert "A = new double" in code, "A is allocated on the heap."
+            assert "delete[] A" in code, "A is deallocated from the heap."
 
 
-if __name__ == '__main__':
+def test_at_multiplies_the_coordinate_by_the_array_stride():
+    # A strided range: the offset is coordinate * array stride, with no rational division to cancel.
+    assert Range([(0, 19, 2)]).at([1], [4]) == 8
+
+
+def test_pointer_argument_keeps_a_decimal_literal():
+    # The dot-to-arrow rewrite for struct members must not reach a decimal literal in the index
+    # expression a pointer argument carries: `&A[(0.5 * j)]` became `&A[(0->5 * j)]`.
+    N = symbol("N")
+    nsdfg = SDFG("inner")
+    nsdfg.add_array("a", [1], dtypes.float64)
+    nstate = nsdfg.add_state()
+    tasklet = nstate.add_tasklet("z", {}, {"o"}, "o = 1.0")
+    nstate.add_edge(tasklet, "o", nstate.add_write("a"), None, Memlet("a[0]"))
+
+    sdfg = SDFG("pointer_decimal")
+    sdfg.add_symbol("N", dtypes.int64)
+    sdfg.add_array("A", [N], dtypes.float64)
+    state = sdfg.add_state()
+    entry, exit = state.add_map("m", dict(j="0:N"))
+    nsdfg_node = state.add_nested_sdfg(nsdfg, {}, {"a"}, symbol_mapping=dict(N="N", j="j"))
+    state.add_nedge(entry, nsdfg_node, Memlet())
+    state.add_memlet_path(nsdfg_node, exit, state.add_write("A"), src_conn="a", memlet=Memlet("A[0.5*j]"))
+    nsdfg_node.integrate_into_parent()
+
+    code = codegen.generate_code(sdfg)[0].clean_code
+    assert "&A[(0.5 * j)]" in code
+    assert "0->5" not in code
+
+
+if __name__ == "__main__":
     test_reshape_strides_multidim_array_all_dims_unit()
     test_reshape_strides_multidim_array_some_dims_unit()
     test_reshape_strides_multidim_array_different_shape()
     test_reshape_strides_from_strided_range()
     test_reshape_strides_from_strided_and_offset_range()
 
-    test_redundant_array_does_not_crash_codegen_but_produces_bad_graph_now()
+    test_arrays_bigger_than_max_stack_size_get_deallocated()
+
+    test_at_multiplies_the_coordinate_by_the_array_stride()
+    test_pointer_argument_keeps_a_decimal_literal()

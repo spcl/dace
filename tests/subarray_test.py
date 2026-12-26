@@ -1,12 +1,14 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
-import dace as dp
 import numpy as np
 
-W = dp.symbol('W')
+import dace as dp
+
+W = dp.symbol("W")
 
 
 @dp.program
 def subarray(A, B):
+
     @dp.map(_[0:W])
     def subarrays(i):
         a << A[:, i, i, i]

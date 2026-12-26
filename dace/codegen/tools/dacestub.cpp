@@ -4,18 +4,18 @@
  **/
 
 #ifdef _WIN32
-    #include <windows.h>
-    #define DACE_EXPORTED extern "C" __declspec(dllexport)
+#include <windows.h>
+#define DACE_EXPORTED extern "C" __declspec(dllexport)
 #else
-    #include <dlfcn.h>
-    #define DACE_EXPORTED extern "C"
+#include <dlfcn.h>
+#define DACE_EXPORTED extern "C"
 #endif
 
 // Workaround (see unload_library)
 #include <omp.h>
 
 // Loads a library and returns a handle to it, or NULL if there was an error
-// NOTE: On Windows, path must be given as a Unicode string (UTF-16, or 
+// NOTE: On Windows, path must be given as a Unicode string (UTF-16, or
 //       ctypes.c_wchar_p)
 DACE_EXPORTED void *load_library(const char *filename) {
     if (!filename)
@@ -24,7 +24,7 @@ DACE_EXPORTED void *load_library(const char *filename) {
     void *hLibrary = nullptr;
 
 #ifdef _WIN32
-    hLibrary = (void *)LoadLibraryW((const wchar_t*)filename);
+    hLibrary = (void *)LoadLibraryW((const wchar_t *)filename);
 #else
     hLibrary = dlopen(filename, RTLD_LOCAL | RTLD_NOW);
 #endif
@@ -40,7 +40,7 @@ DACE_EXPORTED int is_library_loaded(const char *filename) {
     void *hLibrary = nullptr;
 
 #ifdef _WIN32
-    hLibrary = (void *)GetModuleHandleW((const wchar_t*)filename);
+    hLibrary = (void *)GetModuleHandleW((const wchar_t *)filename);
 #else
     hLibrary = dlopen(filename, RTLD_LOCAL | RTLD_NOW | RTLD_NOLOAD);
 #endif
@@ -67,12 +67,12 @@ DACE_EXPORTED void *get_symbol(void *hLibrary, const char *symbol) {
 }
 
 // Loads a library and returns a handle to it, or NULL if there was an error
-// NOTE: On Windows, path must be given as a Unicode string (UTF-16, or 
+// NOTE: On Windows, path must be given as a Unicode string (UTF-16, or
 //       ctypes.c_wchar_p)
 DACE_EXPORTED void unload_library(void *hLibrary) {
     if (!hLibrary)
         return;
-    
+
     // Workaround so that OpenMP does not go ballistic when calling dlclose()
     omp_get_max_threads();
 
@@ -82,5 +82,3 @@ DACE_EXPORTED void unload_library(void *hLibrary) {
     dlclose(hLibrary);
 #endif
 }
-
-

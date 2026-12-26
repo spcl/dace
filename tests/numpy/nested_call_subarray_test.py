@@ -1,8 +1,9 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
-import dace
 import numpy as np
 
-N = dace.symbol('N')
+import dace
+
+N = dace.symbol("N")
 
 
 @dace.program
@@ -19,6 +20,7 @@ def nested_call_subarray_prog(a: dace.float32[2], b: dace.float32[2]):
 
 
 def test_ncs_local_program():
+
     @dace.program
     def dace_softmax_localprog(X_in: dace.float32[N], X_out: dace.float32[N]):
         tmp_max = dace.reduce(lambda a, b: a + b, X_in, identity=0)
@@ -43,6 +45,7 @@ def test_nested_sa_call():
 
 
 def test_nested_selfcopy_slice():
+
     @dace.program
     def nested(q, i, j):
         q[3 + j, 4 + i, 0:3] = q[3 - i + 1, 4 + j, 0:3]
@@ -62,7 +65,7 @@ def test_nested_selfcopy_slice():
     assert np.allclose(q, ref)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     test_nested_sa_call()
     test_ncs_local_program()
     test_nested_selfcopy_slice()

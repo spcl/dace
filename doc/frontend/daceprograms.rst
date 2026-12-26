@@ -6,7 +6,7 @@ an existing Python function or method for parsing.
 
 We support a large subset of the Python language, geared towards scientific computing and high-performance applications.
 This includes standard Python code (loops, functions, context managers, etc.), but also native support for NumPy arrays
-and (most) functions. 
+and (most) functions.
 
 .. note::
     For more examples, see the `Getting Started <https://nbviewer.org/github/spcl/dace/blob/main/tutorials/getting_started.ipynb>`_
@@ -34,9 +34,9 @@ You can use :func:`~dace.frontend.python.interface.program` either as a decorato
 
 
 The Python frontend will then try to parse the entire function, including internal function calls, so you only need to
-annotate the top-level function. What it can parse is converted to our :ref:`data-centric intermediate representation <sdfg>`, 
+annotate the top-level function. What it can parse is converted to our :ref:`data-centric intermediate representation <sdfg>`,
 and what it cannot parse will be encapsulated (best-effort) as callbacks to the Python interpreter. Callbacks are useful
-because they allow programs to use the full power of the Python ecosystem. For example, if you wish to read a file, 
+because they allow programs to use the full power of the Python ecosystem. For example, if you wish to read a file,
 compute something expensive and plot the result during computation, you can!
 
 .. code-block:: python
@@ -87,7 +87,7 @@ To ease performance programming and give users control over parallelism, we exte
 functions. Note that outside of a ``@dace.program``, these constructs will run sequentially with the Python interpreter
 and can be directly debugged.
 
-The first generator is the multidimensional :class:`~dace.frontend.python.interface.map` construct (see the 
+The first generator is the multidimensional :class:`~dace.frontend.python.interface.map` construct (see the
 :ref:`IR <sdfg-map>` for a definition), which enables parallel iteration over arbitrary ranges::
 
     for i, j in dace.map[0:N, 0:M]:
@@ -98,7 +98,7 @@ Another form of iteration is the dynamic producer/consumer construct :class:`~da
 
 .. code-block:: python
 
-    for value in dace.consume(S, 4):  # 4-threaded consumption of stream ``S``
+    for value, pe in dace.consume(S, 4):  # 4-threaded consumption of stream ``S``; ``pe`` is the thread
         print(value)
 
 
@@ -122,7 +122,7 @@ engine (powered by `SymPy <https://www.sympy.org>`_) that can perform checks and
 it can raise issues if the wrong sizes are used in an operation:
 
 .. code-block:: python
-    
+
     @dace.program
     def func(A: dace.float64[N, K], B: dace.float64[M, K]):
         C = A @ B    # NOT OK - will raise "DaceSyntaxError: Matrix dimension mismatch K != M"
@@ -181,7 +181,7 @@ It is also possible to annotate the storage location of an array or where a map 
     import cupy
 
     @dace
-    def runs_on_gpu(a: dace.float64[20] @ StorageType.GPU_Global, 
+    def runs_on_gpu(a: dace.float64[20] @ StorageType.GPU_Global,
                     b: dace.float64[20] @ StorageType.GPU_Global):
         # This map will become a GPU kernel
         for i in dace.map[0:20] @ ScheduleType.GPU_Device:
@@ -202,7 +202,8 @@ Defining a :class:`~dace.symbolic.symbol` in the Python frontend is straightforw
 
 .. code-block:: python
 
-    N = dace.symbol('N')
+    # Declare N as positive so symbolic analysis can simplify bounds better
+    N = dace.symbol('N', positive=True)
 
 
 Symbols can then be used anywhere in DaCe programs:
@@ -222,7 +223,7 @@ have hints have to be given explicitly, as keyword arguments. For example:
 
 .. code-block:: python
 
-    T = dace.symbol('T')
+    T = dace.symbol('T', positive=True)
 
     @dace.program
     def func2(x: dace.float64[20]):
@@ -241,19 +242,19 @@ Typeclasses
 The typeclasses that can be used as element types for data containers are versatile, and can be used for performance
 and compatibility with other codes:
 
-    * Base types such as :pycode:`dace.uint8` (see :class:`~dace.dtypes.Typeclasses` for a full list)
+    * Base types such as :pycode:`dace.uint8` (see :class:`~dace.dtypes.typeclass` for a full list)
     * Native :class:`~dace.dtypes.vector` types (vectors of vectors also supported)
 
         * Example: :pycode:`dace.vector(dtype, vector_length)`
-    
+
     * Compound :class:`~dace.dtypes.struct` types
 
         * Example: :pycode:`dace.struct(x=dace.float64, y=dace.float64, mass=dace.float16)`
-    
+
     * Callbacks to native code via :class:`~dace.dtypes.callback`
-    
+
         * Example: :pycode:`dace.callback(return_type, *arg_types)`
-    
+
     * Interoperability with libraries via the :class:`~dace.dtypes.pointer` and :class:`~dace.dtypes.opaque` types
 
         * Example: :pycode:`dace.pointer(dace.opaque('MPI_Request'))`
@@ -264,8 +265,8 @@ Closure (arguments, fields, and globals)
 
 Python functions can also use variables defined out of their scope. Those (among other things) define the *closure* of the function.
 DaCe natively supports closures, and works differently depending on the type of external variable used. Once the function
-is compiled, **scalars and constants are assumed to be compile-time constants**, whereas arrays are given to the function 
-as implicit arguments. This emulates the natural behavior of Python functions and their interaction with globals (which 
+is compiled, **scalars and constants are assumed to be compile-time constants**, whereas arrays are given to the function
+as implicit arguments. This emulates the natural behavior of Python functions and their interaction with globals (which
 is read-only unless the ``global`` or ``nonlocal`` keywords are used).
 
 The following example demonstrates how it all works together:
@@ -297,7 +298,7 @@ The following example demonstrates how it all works together:
     b = 100
     sdfg(__g_a=a)
     print(a)
-    # Prints [11., 11., ..., 11.], because ``a`` is an array and 
+    # Prints [11., 11., ..., 11.], because ``a`` is an array and
     # ``b`` is treated as a compile-time constant
 
 
@@ -332,7 +333,7 @@ a pattern that is common in scientific computing applications:
 
         # Its fields are used as data containers
         state.positions += forces(state.dt)
-        
+
 
 A commonly recurring example of compile-time arguments is in object-oriented programming. ``self`` in DaCe methods is
 always considered a compile-time argument, which allows the fields of the object to be given and used as part of the
@@ -344,7 +345,7 @@ Explicit Dataflow Mode
 ----------------------
 
 .. warning::
-    This mode provides a low-level syntax for fine-grained control of the generated SDFG, use sparingly as it can 
+    This mode provides a low-level syntax for fine-grained control of the generated SDFG, use sparingly as it can
     disrupt optimizations (e.g., if the tasklets are too large).
 
 
@@ -355,7 +356,7 @@ tutorial.
 Memlets
 ~~~~~~~
 
-:ref:`sdfg-memlet` are a unit of data movement. We can explicitly define them in Python code using a shift operator 
+:ref:`sdfg-memlet` are a unit of data movement. We can explicitly define them in Python code using a shift operator
 between a local variable (left-hand side) and an array, or between two arbitrary arrays. The full syntax is as follows
 (gray elements are optional):
 
@@ -416,9 +417,68 @@ and a write-conflicted memlet:
 
                 c = a * b  # We store the multiplication in c, which triggers an
                            # addition due to conflict resolution
-                
+
                 # One output, at index "i,j", write-conflict resolution is summation
                 c >> C(1, lambda a, b: a + b)[i, j]
+
+Atomic Updates
+~~~~~~~~~~~~~~
+
+With a dynamic memlet (a volume of ``-1``), every assignment to a write-conflict resolved connector is an atomic update,
+after which the connector holds the old value of the data. A tasklet can thus fetch and update a value in one step, for
+example to append to a list from many threads:
+
+.. code-block:: python
+
+    @dace.program
+    def append_positive(values: dace.float64[N], result: dace.float64[N], count: dace.int64[1]):
+        for i in dace.map[0:N]:
+            with dace.tasklet:
+                v << values[i]
+                c >> count(-1, lambda a, b: a + b)[0]  # Dynamic: zero or one update
+                out >> result(-1)[:]
+
+                if v > 0:
+                    slot = c = 1  # Claims a unique slot: the old value of the counter
+                    out[slot] = v
+
+An update whose old value is read orders memory accesses around it (it is *acquire-release*): for example, the tasklet
+that brings a counter down to zero sees everything the other tasklets wrote before decrementing it. See the
+write-conflict resolution part of :ref:`sdfg-memlet` for the exact guarantee.
+
+Outside of tasklets, ``dace.atomic`` makes the same updates as functions of one element, which return its old value
+(as ``numba.cuda.atomic``): ``add``, ``sub``, ``prod``, ``min``, ``max``, the bitwise ``and_``, ``or_`` and ``xor``, and
+``exch`` (exchange), as well as ``custom``, which updates with a lambda of the old and the new value. Each takes the
+array, the index of the element and the value; the index and the value are scalars, constants or symbolic expressions:
+
+.. code-block:: python
+
+    @dace.program
+    def append_positive(values: dace.float64[N], result: dace.float64[N], count: dace.int64[1]):
+        for i in dace.map[0:N]:
+            if values[i] > 0:
+                slot = dace.atomic.add(count, 0, 1)
+                result[slot] = values[i]
+
+    @dace.program
+    def last_arrivers(groups: dace.int32[N], left: dace.int32[G], last: dace.int32[N]):
+        for i in dace.map[0:N]:
+            if dace.atomic.add(left, groups[i], -1) == 1:  # The last update of its group
+                last[i] = 1
+
+    @dace.program
+    def running_maximum(values: dace.float32[N], peak: dace.float32[1], before: dace.float32[N]):
+        for i in dace.map[0:N]:
+            before[i] = dace.atomic.max(peak, 0, values[i])
+
+    @dace.program
+    def scaled_sums(values: dace.float64[N], sums: dace.float64[2]):
+        for i in dace.map[0:N]:
+            dace.atomic.custom(lambda a, b: a + 2 * b, sums, i % 2, values[i])
+
+These updates are acquire-release as well. Updates that the target has an atomic instruction for use it (on GPUs, for
+example, integer minimum and maximum); others become compare-and-swap loops, as do lambdas that are not a known
+reduction. Outside of programs, the functions update the array in plain Python.
 
 .. _calling_sdfgs:
 
@@ -426,7 +486,7 @@ Calling SDFGs Directly
 ----------------------
 
 If you want to call SDFGs from a ``@dace.program`` you can do so directly. This is useful when you have a custom implementation
-or when you want to use another frontend (for example, in a :ref:`domain-specific language <dsl>`). Example:
+or when you want to use another frontend (for example, in a domain-specific language). Example:
 
 .. code-block:: python
 

@@ -1,42 +1,45 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Helper functions for C++ code generation.
 NOTE: The C++ code generator is currently located in cpu.py.
 """
+
 import ast
 import copy
 import functools
 import itertools
 import math
 import numbers
-import sys
+import re
 import warnings
+from io import StringIO
+from typing import IO, TYPE_CHECKING, Optional
 
 import sympy as sp
-from six import StringIO
-from typing import IO, TYPE_CHECKING, List, Optional, Tuple, Union
 
 import dace
-from dace import data, subsets, symbolic, dtypes, memlet as mmlt, nodes
+from dace import data, dtypes, subsets, symbolic
+from dace import memlet as mmlt
 from dace.codegen import common, cppunparse
-from dace.codegen.common import (sym2cpp, find_incoming_edges, codeblock_to_cpp)
-from dace.codegen.dispatcher import DefinedType
+from dace.codegen.common import codeblock_to_cpp, find_incoming_edges, sym2cpp
+from dace.codegen.dispatcher import DefinedType, VariableType
 from dace.codegen.prettycode import CodeIOStream
 from dace.config import Config
-from dace.frontend import operations
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import ExtNodeTransformer, rname, unparse
-from dace.sdfg import nodes, graph as gr, utils, propagation
 from dace.properties import LambdaProperty
-from dace.sdfg import SDFG, is_devicelevel_gpu, SDFGState
-from dace.codegen.targets import fpga
+from dace.sdfg import SDFG, SDFGState, is_devicelevel_gpu, nodes, propagation
+from dace.sdfg import graph as gr
+from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 
 if TYPE_CHECKING:
     from dace.codegen.dispatcher import TargetDispatcher
+    from dace.codegen.target import TargetCodeGenerator
+    from dace.codegen.targets.framecode import DaCeCodeGenerator
 
 
-def mangle_dace_state_struct_name(sdfg: Union[SDFG, str]) -> str:
+def mangle_dace_state_struct_name(sdfg: SDFG | str) -> str:
     """This function creates a unique type name for the `SDFG`'s state `struct`.
 
     The function uses the `compiler.codegen_state_struct_suffix`
@@ -60,17 +63,12 @@ def copy_expr(
     is_write=None,  # Otherwise it's a read
     offset=None,
     relative_offset=True,
-    packed_types=False,
+    name_override=None,
 ):
     data_desc = sdfg.arrays[data_name]
-    # NOTE: Are there any cases where a mix of '.' and '->' is needed when traversing nested structs?
-    # TODO: Study this when changing Structures to be (optionally?) non-pointers.
-    tokens = data_name.split('.')
-    if len(tokens) > 1 and tokens[0] in sdfg.arrays and isinstance(sdfg.arrays[tokens[0]], data.Structure):
-        name = data_name.replace('.', '->')
-    else:
-        name = data_name
     ptrname = ptr(data_name, data_desc, sdfg, dispatcher.frame)
+    if name_override is not None:
+        ptrname = name_override
     if relative_offset:
         s = memlet.subset
         o = offset
@@ -78,7 +76,7 @@ def copy_expr(
         if offset is None:
             s = None
         elif not isinstance(offset, subsets.Subset):
-            s = subsets.Indices(offset)
+            s = subsets.Range.from_indices(offset)
         else:
             s = offset
         o = None
@@ -88,12 +86,16 @@ def copy_expr(
         offset_cppstr = "0"
     dt = ""
 
-    is_global = data_desc.lifetime in (dtypes.AllocationLifetime.Global, dtypes.AllocationLifetime.Persistent,
-                                       dtypes.AllocationLifetime.External)
+    is_global = data_desc.lifetime.outlives_sdfg
     defined_types = None
     # Non-free symbol dependent Arrays due to their shape
-    dependent_shape = (isinstance(data_desc, data.Array) and not isinstance(data_desc, data.View) and any(
-        str(s) not in dispatcher.frame.symbols_and_constants(sdfg) for s in dispatcher.frame.free_symbols(data_desc)))
+    dependent_shape = (
+        isinstance(data_desc, data.Array)
+        and not isinstance(data_desc, data.View)
+        and any(
+            str(s) not in dispatcher.frame.symbols_and_constants(sdfg) for s in dispatcher.frame.free_symbols(data_desc)
+        )
+    )
     try:
         # NOTE: It is hard to get access to the view-edge here, so always check
         # the declared-arrays dictionary for Views.
@@ -104,58 +106,39 @@ def copy_expr(
     if not defined_types:
         defined_types = dispatcher.defined_vars.get(ptrname, is_global=is_global)
     def_type, _ = defined_types
-    if fpga.is_fpga_array(data_desc):
-        # get conf flag
-        decouple_array_interfaces = Config.get_bool("compiler", "xilinx", "decouple_array_interfaces")
-
-        # TODO: Study structures on FPGAs. Should probably use 'name' instead of 'data_name' here.
-        expr = fpga.fpga_ptr(
-            data_name,
-            data_desc,
-            sdfg,
-            s,
-            is_write,
-            dispatcher,
-            0,
-            def_type == DefinedType.ArrayInterface
-            # If this is a view, it has already been renamed
-            and not isinstance(data_desc, data.View),
-            decouple_array_interfaces=decouple_array_interfaces)
+    if name_override is not None:
+        expr = name_override
     else:
-        expr = ptr(name, data_desc, sdfg, dispatcher.frame)
+        expr = ptr(data_name, data_desc, sdfg, dispatcher.frame)
 
     add_offset = offset_cppstr != "0"
 
-    if def_type in [DefinedType.Pointer, DefinedType.ArrayInterface]:
-        return "{}{}{}".format(dt, expr, " + {}".format(offset_cppstr) if add_offset else "")
-
+    if def_type in [DefinedType.Pointer, DefinedType.Object]:
+        return "{}{}{}".format(dt, expr, f" + {offset_cppstr}" if add_offset else "")
     elif def_type == DefinedType.StreamArray:
-        return "{}[{}]".format(expr, offset_cppstr)
-
-    elif def_type == DefinedType.FPGA_ShiftRegister:
-        return expr
-
-    elif def_type in [DefinedType.Scalar, DefinedType.Stream, DefinedType.Object]:
-
+        return f"{expr}[{offset_cppstr}]"
+    elif def_type in [DefinedType.Scalar, DefinedType.Stream]:
         if add_offset:
-            raise TypeError("Tried to offset address of scalar {}: {}".format(data_name, offset_cppstr))
+            raise TypeError(f"Tried to offset address of scalar {data_name}: {offset_cppstr}")
 
         if def_type == DefinedType.Scalar:
-            return "{}&{}".format(dt, expr)
+            return f"{dt}&{expr}"
         else:
             return data_name
     else:
-        raise NotImplementedError("copy_expr not implemented "
-                                  "for connector type: {}".format(def_type))
+        return expr
 
 
-def memlet_copy_to_absolute_strides(dispatcher: 'TargetDispatcher',
-                                    sdfg: SDFG,
-                                    state: SDFGState,
-                                    edge: gr.MultiConnectorEdge[mmlt.Memlet],
-                                    src_node: nodes.AccessNode,
-                                    dst_node: nodes.AccessNode,
-                                    packed_types: bool = False):
+def memlet_copy_to_absolute_strides(
+    dispatcher: "TargetDispatcher",
+    sdfg: SDFG,
+    state: SDFGState,
+    edge: gr.MultiConnectorEdge[mmlt.Memlet],
+    src_node: nodes.AccessNode,
+    dst_node: nodes.AccessNode,
+    src_name_override: str | None = None,
+    dst_name_override: str | None = None,
+):
     memlet = edge.data
     copy_shape = memlet.subset.size_exact()
     src_nodedesc = src_node.desc(sdfg)
@@ -168,22 +151,26 @@ def memlet_copy_to_absolute_strides(dispatcher: 'TargetDispatcher',
     is_src_write = not memlet._is_data_src
 
     if dispatcher is not None:
-        src_expr = copy_expr(dispatcher,
-                             sdfg,
-                             src_node.data,
-                             memlet,
-                             is_write=is_src_write,
-                             offset=src_subset,
-                             relative_offset=False,
-                             packed_types=packed_types)
-        dst_expr = copy_expr(dispatcher,
-                             sdfg,
-                             dst_node.data,
-                             memlet,
-                             is_write=(not is_src_write),
-                             offset=dst_subset,
-                             relative_offset=False,
-                             packed_types=packed_types)
+        src_expr = copy_expr(
+            dispatcher,
+            sdfg,
+            src_node.data,
+            memlet,
+            is_write=is_src_write,
+            offset=src_subset,
+            relative_offset=False,
+            name_override=src_name_override,
+        )
+        dst_expr = copy_expr(
+            dispatcher,
+            sdfg,
+            dst_node.data,
+            memlet,
+            is_write=(not is_src_write),
+            offset=dst_subset,
+            relative_offset=False,
+            name_override=dst_name_override,
+        )
     if src_subset is None:
         src_subset = subsets.Range.from_array(src_nodedesc)
     if dst_subset is None:
@@ -209,14 +196,14 @@ def memlet_copy_to_absolute_strides(dispatcher: 'TargetDispatcher',
         # If other_subset is defined, reduce its dimensionality by
         # removing the "empty" dimensions (size = 1) and filter the
         # corresponding strides out
-        src_strides = ([stride
-                        for stride, s in zip(src_strides, src_subset.size()) if s != 1] + src_strides[len(src_subset):]
-                       )  # Include tiles
+        src_strides = [stride for stride, s in zip(src_strides, src_subset.size()) if s != 1] + src_strides[
+            len(src_subset) :
+        ]  # Include tiles
         if not src_strides:
             src_strides = [1]
-        dst_strides = ([stride
-                        for stride, s in zip(dst_strides, dst_subset.size()) if s != 1] + dst_strides[len(dst_subset):]
-                       )  # Include tiles
+        dst_strides = [stride for stride, s in zip(dst_strides, dst_subset.size()) if s != 1] + dst_strides[
+            len(dst_subset) :
+        ]  # Include tiles
         if not dst_strides:
             dst_strides = [1]
         copy_shape = [s for s in copy_shape if s != 1]
@@ -234,195 +221,187 @@ def memlet_copy_to_absolute_strides(dispatcher: 'TargetDispatcher',
     return copy_shape, src_strides, dst_strides, src_expr, dst_expr
 
 
-def ptr(name: str, desc: data.Data, sdfg: SDFG = None, framecode=None) -> str:
+def is_cuda_codegen_in_device(framecode) -> bool:
     """
-    Returns a string that points to the data based on its name and descriptor.
+    Check the state of the CUDA code generator, whether it is inside device code.
+    """
+    from dace.codegen.targets.cuda import CUDACodeGen
 
-    :param name: Data name.
+    if framecode is None:
+        cuda_codegen_in_device = False
+    else:
+        for codegen in framecode.targets:
+            if isinstance(codegen, CUDACodeGen):
+                cuda_codegen_in_device = codegen._in_device_code
+                break
+        else:
+            cuda_codegen_in_device = False
+    return cuda_codegen_in_device
+
+
+def member_access(expr: str, struct: data.Structure, member: str) -> str:
+    """
+    Returns a C++ expression that accesses a member of a structure.
+
+    :param expr: The C++ expression of the structure.
+    :param struct: The data descriptor of the structure.
+    :param member: The name of the member.
+    :return: A C++ expression of the member.
+    """
+    operator = "->" if isinstance(struct.dtype, dtypes.pointer) else "."
+    return f"{expr}{operator}{member}"
+
+
+def ptr(name: str, desc: data.Data, sdfg: SDFG = None, framecode: "DaCeCodeGenerator" = None) -> str:
+    """
+    Returns a string that points to the data based on its name and descriptor. This is also the name with which the
+    data is registered in the code generator (see ``DefinedMemlets``).
+
+    :param name: Data name. Members of structures are separated by dots.
     :param desc: Data descriptor.
-    :return: C-compatible name that can be used to access the data.
+    :param sdfg: SDFG in which the data resides.
+    :param framecode: Frame-code generator object.
+    :return: C++ expression that can be used to access the data.
     """
-    from dace.codegen.targets.framecode import DaCeCodeGenerator  # Avoid import loop
-    framecode: DaCeCodeGenerator = framecode
+    root, *members = name.split(".")
+    if members and root in sdfg.arrays and isinstance(sdfg.arrays[root], data.Structure):
+        struct = sdfg.arrays[root]
+        expr = ptr(root, struct, sdfg, framecode)
+        for member in members:
+            expr = member_access(expr, struct, member)
+            struct = struct.members[member]
+        return expr
 
-    if '.' in name:
-        root = name.split('.')[0]
-        if root in sdfg.arrays and isinstance(sdfg.arrays[root], data.Structure):
-            name = name.replace('.', '->')
-            name = name.replace('->->->', '...')  # Special case
+    if isinstance(desc, data.DistributedDescriptor):  # Skip CFG ID mangling for distributed descriptors
+        name = desc.name
+        if desc.transient and desc.lifetime.outlives_call and not is_cuda_codegen_in_device(framecode):
+            return f"__state->{name}"
+        return name
+
+    # The names of global variables are used as they are, inside and outside the generated code
+    if desc.lifetime is dtypes.AllocationLifetime.Global:
+        return name
 
     # Special case: If memory is persistent and defined in this SDFG, add state
     # struct to name
-    if (desc.transient and desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External)):
-        from dace.codegen.targets.cuda import CUDACodeGen  # Avoid import loop
-
+    if desc.transient and desc.lifetime.outlives_call:
         if desc.storage == dtypes.StorageType.CPU_ThreadLocal:  # Use unambiguous name for thread-local arrays
-            return f'__{sdfg.cfg_id}_{name}'
-        elif not CUDACodeGen._in_device_code:  # GPU kernels cannot access state
-            return f'__state->__{sdfg.cfg_id}_{name}'
+            return f"__{sdfg.cfg_id}_{name}"
+        elif not is_cuda_codegen_in_device(framecode):  # GPU kernels cannot access state
+            # The program function may hold the pointer in a local constant
+            pointer = framecode.function_pointers.get((sdfg, name)) if framecode is not None else None
+            if pointer is not None:
+                return pointer
+            return f"__state->__{sdfg.cfg_id}_{name}"
         elif (sdfg, name) in framecode.where_allocated and framecode.where_allocated[(sdfg, name)] is not sdfg:
-            return f'__{sdfg.cfg_id}_{name}'
-    elif (desc.transient and sdfg is not None and framecode is not None and (sdfg, name) in framecode.where_allocated
-          and framecode.where_allocated[(sdfg, name)] is not sdfg):
+            return f"__{sdfg.cfg_id}_{name}"
+    elif (
+        desc.transient
+        and sdfg is not None
+        and framecode is not None
+        and (sdfg, name) in framecode.where_allocated
+        and framecode.where_allocated[(sdfg, name)] is not sdfg
+    ):
         # Array allocated for another SDFG, use unambiguous name
-        return f'__{sdfg.cfg_id}_{name}'
+        return f"__{sdfg.cfg_id}_{name}"
 
     return name
 
 
-def get_abs_base_type_and_ptr_count(dtype: dtypes.typeclass) -> Tuple[dtypes.typeclass, int]:
-    base_type = dtype
-    ptr_count = 0
-    while isinstance(base_type, (dace.pointer, dace.fixedlenarray)):
-        ptr_count += 1
-        base_type = base_type.base_type
-
-    return base_type, ptr_count
-
-
-def emit_memlet_reference(dispatcher: 'TargetDispatcher',
-                          sdfg: SDFG,
-                          memlet: mmlt.Memlet,
-                          pointer_name: str,
-                          conntype: dtypes.typeclass,
-                          ancestor: int = 1,
-                          is_write: bool = None,
-                          device_code: bool = False,
-                          decouple_array_interfaces: bool = False) -> Tuple[dtypes.typeclass, str, str]:
+def emit_memlet_reference(
+    dispatcher: "TargetDispatcher",
+    sdfg: SDFG,
+    memlet: mmlt.Memlet,
+    pointer_name: str,
+    conntype: dtypes.typeclass,
+    codegen: "TargetCodeGenerator",
+    ancestor: int = 1,
+    is_write: bool = None,
+    use_offset: bool = False,
+    const_read_only_array: bool = False,
+) -> tuple[VariableType, str, str]:
     """
-    Returns a tuple of three strings with a definition of a reference to an
-    existing memlet. Used in nested SDFG arguments.
+    Defines a reference to an existing memlet. Used in nested SDFG arguments and views.
 
-    :param device_code: boolean flag indicating whether we are in the process of generating FPGA device code
-    :param decouple_array_interfaces: boolean flag, used for Xilinx FPGA code generation. It indicates whether or not
-        we are generating code by decoupling reads/write from memory.
-    :return: A tuple of the form (type, name, value).
+    :return: A tuple of the form (type, name, value), where the value is a C++ expression.
     """
     desc = sdfg.arrays[memlet.data]
-    typedef = conntype
-    offset = cpp_offset_expr(desc, memlet.subset)
-    offset_expr = '[' + offset + ']'
+    dtype = conntype
+    offset = cpp_offset_expr(desc, memlet.subset) if use_offset else "0"
+    offset_expr = "[" + offset + "]"
     is_scalar = not isinstance(conntype, dtypes.pointer)
-    ptrname = ptr(memlet.data, desc, sdfg, dispatcher.frame)
-    ref = ''
+    ptrname = codegen.ptr(memlet.data, desc, sdfg, subset=memlet.subset, ancestor=ancestor, is_write=is_write)
+    reference = False
 
     # Get defined type (pointer, stream etc.) and change the type definition
     # accordingly.
-    defined_types = None
-    try:
-        if (isinstance(desc, data.Array) and not isinstance(desc, data.View) and any(
-                str(s) not in dispatcher.frame.symbols_and_constants(sdfg)
-                for s in dispatcher.frame.free_symbols(desc))):
-            defined_types: Tuple[DefinedType, dtypes.typeclass] = dispatcher.declared_arrays.get(ptrname, ancestor)
-    except KeyError:
-        pass
-    if not defined_types:
-        defined_types: Tuple[DefinedType, dtypes.typeclass] = dispatcher.defined_vars.get(ptrname, ancestor)
-    defined_type, defined_ctype = defined_types
+    definitions = dispatcher.defined_vars
+    if (
+        isinstance(desc, data.Array)
+        and not isinstance(desc, data.View)
+        and any(str(s) not in dispatcher.frame.symbols_and_constants(sdfg) for s in dispatcher.frame.free_symbols(desc))
+        and dispatcher.declared_arrays.has(ptrname, ancestor)
+    ):
+        definitions = dispatcher.declared_arrays
+    defined_type, defined_dtype = definitions.get(ptrname, ancestor)
+    # Data that cannot be written through the original variable cannot be written through the reference either
+    read_only = definitions.is_read_only(ptrname, ancestor)
 
-    if fpga.is_fpga_array(desc):
+    datadef = ptrname
+    expr_dtype = desc.dtype  # The type of the referenced expression
 
-        datadef = fpga.fpga_ptr(memlet.data,
-                                desc,
-                                sdfg,
-                                memlet.subset,
-                                is_write,
-                                dispatcher,
-                                ancestor,
-                                defined_type == DefinedType.ArrayInterface,
-                                decouple_array_interfaces=decouple_array_interfaces)
-
-    else:
-        datadef = ptr(memlet.data, desc, sdfg, dispatcher.frame)
-
-    def make_const(expr: dtypes.typeclass) -> dtypes.typeclass:
-        # check whether const has already been added before
-        if getattr(expr, 'const', False):
-            expr.const = True
-        return expr
-
-    if (defined_type == DefinedType.Pointer
-            or (defined_type == DefinedType.ArrayInterface and isinstance(desc, data.View))):
-        if not is_scalar and desc.dtype == conntype.base_type:
-            # Cast potential consts
-            typedef = defined_ctype
-
+    if defined_type == DefinedType.Pointer:
+        expr_dtype = defined_dtype.base_type
         if is_scalar:
             defined_type = DefinedType.Scalar
-            if is_write is False:
-                typedef = make_const(typedef)
-            ref = '&'
-        else:
-            # constexpr arrays
-            if memlet.data in dispatcher.frame.symbols_and_constants(sdfg):
-                ref = '*'
-                typedef = make_const(typedef)
-
-    elif defined_type == DefinedType.ArrayInterface:
-        base_ctype = conntype.base_type
-        typedef = dtypes.pointer(base_ctype)
-        is_scalar = False
+            read_only = read_only or is_write is False
+            reference = True
+        # constexpr arrays
+        elif memlet.data in dispatcher.frame.symbols_and_constants(sdfg):
+            read_only = True
+        elif is_write is False and const_read_only_array:
+            # ``is_write`` is a direction at one node, not "never written in the callee".
+            read_only = True
     elif defined_type == DefinedType.Scalar:
-        typedef = defined_ctype if is_scalar else dtypes.pointer(defined_ctype)
+        dtype = defined_dtype if is_scalar else dtypes.pointer(defined_dtype)
         if is_write is False and not isinstance(desc, data.Structure):
-            typedef = make_const(typedef)
-        ref = '&' if is_scalar else ''
+            read_only = True
+        reference = is_scalar
         defined_type = DefinedType.Scalar if is_scalar else DefinedType.Pointer
-        offset_expr = ''
+        offset_expr = ""
     elif defined_type in (DefinedType.Stream, DefinedType.Object):
-        typedef = defined_ctype
-        ref = '&'
-        offset_expr = ''
+        dtype = defined_dtype
+        reference = True
+        offset_expr = ""
         if not is_scalar:
             conntype = conntype.base_type
             is_scalar = True
     elif defined_type == DefinedType.StreamArray:
         # Stream array to stream (reference)
-        if memlet.subset.num_elements() == 1:
-            ref = '&'
-            typedef = defined_ctype
+        if use_offset and memlet.subset.num_elements() == 1:
+            reference = True
+            dtype = defined_dtype
             is_scalar = True  # Avoid "&" in expression below
             conntype = conntype.base_type  # Avoid vector-esque casts
             defined_type = DefinedType.Stream
         else:
             # Stream array to stream array (pointer)
-            ref = ''
-            typedef = defined_ctype
+            dtype = defined_dtype
             defined_type = DefinedType.StreamArray
-    elif defined_type == DefinedType.FPGA_ShiftRegister:
-        ref = '&' if is_scalar else ''
-        defined_type = DefinedType.Pointer
     else:
-        raise TypeError('Unsupported memlet type "%s"' % defined_type.name)
+        raise TypeError(f'Unsupported memlet type "{defined_type.name}"')
 
-    if (not device_code and defined_type != DefinedType.ArrayInterface and desc.storage == dace.StorageType.FPGA_Global
-            and not isinstance(desc, dace.data.Scalar)):
-        # This is a device buffer accessed on the host.
-        # Can not be accessed with offset different than zero. Check this if we can:
-        if (isinstance(offset, int) and int(offset) != 0) or (isinstance(offset, str) and offset.isnumeric()
-                                                              and int(offset) != 0):
-            raise TypeError("Can not offset device buffers from host code ({}, offset {})".format(datadef, offset))
-        # Device buffers are passed by reference
-        expr = datadef
-        ref = '&'
-    else:
-        # Cast as necessary
-        expr = make_ptr_vector_cast(datadef + offset_expr, defined_ctype, conntype, is_scalar, defined_type)
+    # Cast as necessary
+    expr = codegen.make_ptr_vector_cast(datadef + offset_expr, expr_dtype, conntype, is_scalar, defined_type)
 
     # Register defined variable
-    dispatcher.defined_vars.add(pointer_name, defined_type, typedef, allow_shadowing=True)
+    dispatcher.defined_vars.add(pointer_name, defined_type, dtype, allow_shadowing=True, read_only=read_only)
 
-    # NOTE: `expr` may only be a name or a sequence of names and dots. The latter indicates nested data and structures.
-    # NOTE: Since structures are implemented as pointers, we replace dots with arrows.
-    # TODO: if not byval
-    expr = expr.replace('.', '->')
-    expr = expr.replace('->->->', '...')  # Special case
-
-    return (typedef, ref + pointer_name, expr)
+    return VariableType(dtype, read_only, reference), pointer_name, expr
 
 
 def reshape_strides(subset, strides, original_strides, copy_shape):
-    """ Helper function that reshapes a shape to the given strides. """
+    """Helper function that reshapes a shape to the given strides."""
     # TODO(later): Address original strides in the computation of the
     #              result strides.
     original_copy_shape = subset.size()
@@ -432,7 +411,7 @@ def reshape_strides(subset, strides, original_strides, copy_shape):
     reduced_tile_sizes += [1] * (dims - len(reduced_tile_sizes))  # Pad the remainder with 1s to maintain dimensions.
 
     reshaped_copy = copy_shape + [ts for ts in subset.tile_sizes if ts != 1]
-    reshaped_copy[:len(copy_shape)] = [s // ts for s, ts in zip(copy_shape, reduced_tile_sizes)]
+    reshaped_copy[: len(copy_shape)] = [s // ts for s, ts in zip(copy_shape, reduced_tile_sizes)]
 
     new_strides = [0] * len(reshaped_copy)
     elements_remaining = functools.reduce(sp.Mul, copy_shape, 1)
@@ -441,7 +420,7 @@ def reshape_strides(subset, strides, original_strides, copy_shape):
         new_strides[i] = elements_remaining / reshaped_copy[i]
         elements_remaining = new_strides[i]
         if reduced_tile_sizes[i] != 1:
-            new_strides[dims + tiledim] = (elements_remaining / reshaped_copy[dims + tiledim])
+            new_strides[dims + tiledim] = elements_remaining / reshaped_copy[dims + tiledim]
             elements_remaining = new_strides[dims + tiledim]
             tiledim += 1
 
@@ -453,8 +432,16 @@ def _is_c_contiguous(shape, strides):
     Returns True if the strides represent a non-padded, C-contiguous (last
     dimension contiguous) array.
     """
-    computed_strides = tuple(data._prod(shape[i + 1:]) for i in range(len(shape)))
+    computed_strides = tuple(data._prod(shape[i + 1 :]) for i in range(len(shape)))
     return tuple(strides) == computed_strides
+
+
+def _is_contiguous_run(subset: subsets.Subset, strides: list[symbolic.SymbolicType]) -> bool:
+    """Whether ``subset``, addressed with the given absolute (step-including) strides, is one uninterrupted run of
+    memory (see :func:`dace.subsets.contiguous_run_length`)."""
+    if not isinstance(subset, subsets.Range) or any((ts == 1) != True for ts in subset.tile_sizes):
+        return False
+    return subsets.contiguous_run_length(subset.size(), strides[: subset.dims()]) is not None
 
 
 def ndcopy_to_strided_copy(
@@ -467,15 +454,15 @@ def ndcopy_to_strided_copy(
     src_subset,
     dst_subset,
 ):
-    """ Detects situations where an N-dimensional copy can be degenerated into
-        a (faster) 1D copy or 2D strided copy. Returns new copy
-        dimensions and offsets to emulate the requested copy.
+    """Detects situations where an N-dimensional copy can be degenerated into
+    a (faster) 1D copy or 2D strided copy. Returns new copy
+    dimensions and offsets to emulate the requested copy.
 
-        :return: a 3-tuple: copy_shape, src_strides, dst_strides
+    :return: a 3-tuple: copy_shape, src_strides, dst_strides
     """
 
     # Cannot degenerate tiled copies
-    if any(ts != 1 for ts in subset.tile_sizes):
+    if isinstance(subset, subsets.Range) and any(ts != 1 for ts in subset.tile_sizes):
         return None
 
     # If the copy is contiguous, the difference between the first and last
@@ -493,24 +480,35 @@ def ndcopy_to_strided_copy(
     src_copylen = symbolic.pystr_to_symbolic(src_copylen).simplify()
     dst_copylen = symbolic.pystr_to_symbolic(dst_copylen).simplify()
 
+    # Whether each side is one run of memory (then its span is the run). Comparing the span with the volume is not
+    # enough: overlapping strides can match the volume without being contiguous.
+    src_contiguous = _is_contiguous_run(src_subset, src_strides)
+    dst_contiguous = _is_contiguous_run(dst_subset, dst_strides)
+
     # Detect 1D copies. The first condition is the general one, whereas the
     # second one applies when the arrays are completely equivalent in strides
     # and shapes to the copy. The second condition is there because sometimes
     # the symbolic math engine fails to produce the same expressions for both
     # arrays.
-    if (tuple(src_strides) == tuple(dst_strides)
-            and ((src_copylen == copy_length and dst_copylen == copy_length) or
-                 (tuple(src_shape) == tuple(copy_shape) and tuple(dst_shape) == tuple(copy_shape)))):
+    if tuple(src_strides) == tuple(dst_strides) and (
+        (src_contiguous and dst_contiguous)
+        or (tuple(src_shape) == tuple(copy_shape) and tuple(dst_shape) == tuple(copy_shape))
+    ):
         # Emit 1D copy of the whole array
         return [src_copylen], [1], [1]
-    # Another case of non-strided 1D copy: all indices match and copy length
-    # matches pointer difference, as well as match in contiguity and padding
-    elif (first_src_index == first_dst_index and last_src_index == last_dst_index and copy_length == src_copylen
-          and _is_c_contiguous(src_shape, src_strides) and _is_c_contiguous(dst_shape, dst_strides)):
+    # Another case of non-strided 1D copy: all indices match and the source is
+    # one run, as well as match in contiguity and padding
+    elif (
+        first_src_index == first_dst_index
+        and last_src_index == last_dst_index
+        and src_contiguous
+        and _is_c_contiguous(src_shape, src_strides)
+        and _is_c_contiguous(dst_shape, dst_strides)
+    ):
         # Emit 1D copy of the whole array
         return [src_copylen], [1], [1]
     # 1D strided copy
-    elif (sum([0 if c == 1 else 1 for c in copy_shape]) == 1 and len(src_subset) == len(dst_subset)):
+    elif sum([0 if c == 1 else 1 for c in copy_shape]) == 1 and len(src_subset) == len(dst_subset):
         # Find the copied dimension:
         # In copy shape
         copydim = next(i for i, c in enumerate(copy_shape) if c != 1)
@@ -520,30 +518,14 @@ def ndcopy_to_strided_copy(
         if copy_shape == src_copy_shape:
             srcdim = copydim
         else:
-            try:
-                srcdim = next(i for i, c in enumerate(src_copy_shape) if c != 1)
-            except StopIteration:
-                # NOTE: This is the old stride computation code for FPGA
-                # compatibility
-                if len(copy_shape) == len(src_shape):
-                    srcdim = copydim
-                else:
-                    srcdim = next(i for i, c in enumerate(src_shape) if c != 1)
+            srcdim = next(i for i, c in enumerate(src_copy_shape) if c != 1)
 
         # In destination strides
         dst_copy_shape = dst_subset.size_exact()
         if copy_shape == dst_copy_shape:
             dstdim = copydim
         else:
-            try:
-                dstdim = next(i for i, c in enumerate(dst_copy_shape) if c != 1)
-            except StopIteration:
-                # NOTE: This is the old stride computation code for FPGA
-                # compatibility
-                if len(copy_shape) == len(dst_shape):
-                    dstdim = copydim
-                else:
-                    dstdim = next(i for i, c in enumerate(dst_shape) if c != 1)
+            dstdim = next(i for i, c in enumerate(dst_copy_shape) if c != 1)
 
         # Return new copy
         return [copy_shape[copydim]], [src_strides[srcdim]], [dst_strides[dstdim]]
@@ -551,22 +533,20 @@ def ndcopy_to_strided_copy(
         return None
 
 
-def cpp_offset_expr(d: data.Data, subset_in: subsets.Subset, offset=None, packed_veclen=1, indices=None):
-    """ Creates a C++ expression that can be added to a pointer in order
-        to offset it to the beginning of the given subset and offset.
+def cpp_offset_expr(d: data.Data, subset_in: subsets.Subset, offset=None, packed_veclen=1, indices=None) -> str:
+    """Creates a C++ expression that can be added to a pointer in order
+    to offset it to the beginning of the given subset and offset.
 
-        :param d: The data structure to use for sizes/strides.
-        :param subset_in: The subset to offset by.
-        :param offset: An additional list of offsets or a Subset object
-        :param packed_veclen: If packed types are targeted, specifies the
-                              vector length that the final offset should be
-                              divided by.
-        :param indices: A tuple of indices to use for expression.
-        :return: A string in C++ syntax with the correct offset
+    :param d: The data structure to use for sizes/strides.
+    :param subset_in: The subset to offset by.
+    :param offset: An additional list of offsets or a Subset object
+    :param packed_veclen: If packed types are targeted, specifies the
+                          vector length that the final offset should be
+                          divided by.
+    :param indices: A tuple of indices to use for expression.
+    :param codegen: Optional code generator to adjust subset.
+    :return: A string in C++ syntax with the correct offset
     """
-    if fpga.is_multibank_array_with_distributed_index(d):
-        subset_in = fpga.modify_distributed_subset(subset_in, 0)
-
     # Offset according to parameters, then offset according to array
     if offset is not None:
         subset = subset_in.offset_new(offset, False)
@@ -584,142 +564,111 @@ def cpp_offset_expr(d: data.Data, subset_in: subsets.Subset, offset=None, packed
     return sym2cpp(index)
 
 
-def cpp_array_expr(sdfg,
-                   memlet,
-                   with_brackets=True,
-                   offset=None,
-                   relative_offset=True,
-                   packed_veclen=1,
-                   use_other_subset=False,
-                   indices=None,
-                   referenced_array=None,
-                   codegen=None):
-    """ Converts an Indices/Range object to a C++ array access string. """
+def cpp_array_expr(
+    sdfg,
+    memlet,
+    with_brackets=True,
+    offset=None,
+    relative_offset=True,
+    packed_veclen=1,
+    use_other_subset=False,
+    indices=None,
+    referenced_array=None,
+    codegen: Optional["TargetCodeGenerator"] = None,
+    framecode: Optional["DaCeCodeGenerator"] = None,
+):
+    """Converts a Range object to a C++ array access string."""
     subset = memlet.subset if not use_other_subset else memlet.other_subset
-    s = subset if relative_offset else subsets.Indices(offset)
+    s = subset if relative_offset else subsets.Range.from_indices(offset)
     o = offset if relative_offset else None
-    desc = (sdfg.arrays[memlet.data] if referenced_array is None else referenced_array)
+    desc = sdfg.arrays[memlet.data] if referenced_array is None else referenced_array
     offset_cppstr = cpp_offset_expr(desc, s, o, packed_veclen, indices=indices)
 
-    # NOTE: Are there any cases where a mix of '.' and '->' is needed when traversing nested structs?
-    # TODO: Study this when changing Structures to be (optionally?) non-pointers.
-    tokens = memlet.data.split('.')
-    if len(tokens) > 1 and tokens[0] in sdfg.arrays and isinstance(sdfg.arrays[tokens[0]], data.Structure):
-        name = memlet.data.replace('.', '->')
-    else:
-        name = memlet.data
-
     if with_brackets:
-        if fpga.is_fpga_array(desc):
-            # get conf flag
-            decouple_array_interfaces = Config.get_bool("compiler", "xilinx", "decouple_array_interfaces")
-            # TODO: Study structures on FPGAs. Should probably use 'name' instead of 'memlet.data' here.
-            ptrname = fpga.fpga_ptr(memlet.data,
-                                    desc,
-                                    sdfg,
-                                    subset,
-                                    decouple_array_interfaces=decouple_array_interfaces)
+        if codegen is not None:
+            ptrname = codegen.ptr(memlet.data, desc, sdfg, memlet.subset)
         else:
-            ptrname = ptr(name, desc, sdfg, codegen)
-        return "%s[%s]" % (ptrname, offset_cppstr)
+            ptrname = ptr(memlet.data, desc, sdfg, framecode=framecode)
+        return f"{ptrname}[{offset_cppstr}]"
     else:
         return offset_cppstr
 
 
-def make_ptr_vector_cast(dst_expr: str, dst_dtype: dtypes.typeclass, src_dtype: dtypes.typeclass, is_scalar: bool,
-                         defined_type: DefinedType):
+def make_ptr_vector_cast(dst_expr, dst_dtype, src_dtype, is_scalar, defined_type):
     """
-    If there is a type mismatch, cast pointer type. Used mostly in vector types.
+    Converts an expression to another type, by taking its address if a pointer to it is requested, or by casting the
+    pointer otherwise. Casts are used mostly in vector types.
+
+    :param dst_expr: The C++ expression to convert, which must have an address.
+    :param dst_dtype: The type of ``dst_expr``.
+    :param src_dtype: The requested type.
+    :param is_scalar: True if a value is requested, False if a pointer is.
+    :param defined_type: How the data in ``dst_expr`` is defined.
+    :return: The converted C++ expression.
     """
-    src_base, src_ptrs = get_abs_base_type_and_ptr_count(src_dtype)
-    dst_base, dst_ptrs = get_abs_base_type_and_ptr_count(dst_dtype)
-    dst_ptrs -= dst_expr.count('[')  # Count dereferences
-
-    if src_base != dst_base:
-        if is_scalar:
-            dst_expr = '*(%s)(&%s)' % (dtypes.pointer(src_dtype).as_arg(''), dst_expr)
-        elif src_dtype.base_type != dst_dtype:
-            dst_expr = '(%s)(&%s)' % (src_dtype.as_arg(''), dst_expr)
-        elif defined_type in [DefinedType.Pointer, DefinedType.ArrayInterface]:
-            if dst_expr.endswith('[0]'):  # Skip expressions of the kind "&x[0]"
-                dst_expr = dst_expr[:-3]
-            else:
-                dst_expr = '&' + dst_expr
-    elif src_ptrs < dst_ptrs:
-        dst_expr = '*' * (dst_ptrs - src_ptrs) + dst_expr
-    elif dst_ptrs < src_ptrs:
-        if dst_expr.endswith('[0]'):  # Skip expressions of the kind "&x[0]"
-            dst_expr = dst_expr[:-3]
-            dst_ptrs += 1
-
-        dst_expr = '&' * (src_ptrs - dst_ptrs) + dst_expr
-
+    if src_dtype == dst_dtype:
+        return dst_expr
+    if is_scalar:
+        return f"*({dtypes.pointer(src_dtype).ctype})(&{dst_expr})"
+    if src_dtype.base_type != dst_dtype:
+        return f"({src_dtype.ctype})(&{dst_expr})"
+    if defined_type == DefinedType.Pointer:
+        return f"&{dst_expr}"
     return dst_expr
 
 
-def cpp_ptr_expr(sdfg,
-                 memlet,
-                 defined_type,
-                 offset=None,
-                 relative_offset=True,
-                 use_other_subset=False,
-                 indices=None,
-                 is_write=None,
-                 codegen=None,
-                 decouple_array_interface=False):
-    """ Converts a memlet to a C++ pointer expression. """
+def cpp_ptr_expr(
+    sdfg,
+    memlet,
+    defined_type,
+    offset=None,
+    relative_offset=True,
+    use_other_subset=False,
+    indices=None,
+    codegen: "TargetCodeGenerator" = None,
+):
+    """Converts a memlet to a C++ pointer expression."""
     subset = memlet.subset if not use_other_subset else memlet.other_subset
-    s = subset if relative_offset else subsets.Indices(offset)
+    s = subset if relative_offset else subsets.Range.from_indices(offset)
     o = offset if relative_offset else None
     desc = sdfg.arrays[memlet.data]
     if isinstance(indices, str):
         offset_cppstr = indices
     else:
         offset_cppstr = cpp_offset_expr(desc, s, o, indices=indices)
-    if fpga.is_fpga_array(desc):
-        dname = fpga.fpga_ptr(memlet.data,
-                              desc,
-                              sdfg,
-                              s,
-                              is_write,
-                              None,
-                              None,
-                              defined_type == DefinedType.ArrayInterface,
-                              decouple_array_interfaces=decouple_array_interface)
-    else:
-        dname = ptr(memlet.data, desc, sdfg, codegen)
+    dname = codegen.ptr(memlet.data, desc, sdfg, memlet.subset)
 
     if defined_type == DefinedType.Scalar:
-        dname = '&' + dname
+        dname = "&" + dname
 
-    if offset_cppstr == '0':
+    if offset_cppstr == "0":
         return dname
     else:
-        return '%s + %s' % (dname, offset_cppstr)
+        return f"{dname} + {offset_cppstr}"
 
 
 def _check_range_conflicts(subset, a, itersym, b, step):
     found = False
     if isinstance(step, symbolic.SymExpr):
         step = step.approx
-    for rb, re, _ in subset.ndrange():
+    for rb, rend, _ in subset.ndrange():
         m = rb.match(a * itersym + b)
         if m is None:
             continue
         if (m[a] >= 1) != True:
             continue
-        if re != rb:
+        if rend != rb:
             if isinstance(rb, symbolic.SymExpr):
                 rb = rb.approx
-            if isinstance(re, symbolic.SymExpr):
-                re = re.approx
+            if isinstance(rend, symbolic.SymExpr):
+                rend = rend.approx
 
             # If False or indeterminate, the range may
             # overlap across iterations
-            if ((re - rb) >= m[a] * step) != False:
+            if ((rend - rb) >= m[a] * step) != False:
                 continue
 
-            m = re.match(a * itersym + b)
+            m = rend.match(a * itersym + b)
             if m is None:
                 continue
             if (m[a] >= 1) != True:
@@ -732,8 +681,8 @@ def _check_range_conflicts(subset, a, itersym, b, step):
 def _check_map_conflicts(map, edge):
     for itervar, (_, _, mapskip) in zip(map.params, map.range):
         itersym = symbolic.pystr_to_symbolic(itervar)
-        a = sp.Wild('a', exclude=[itersym])
-        b = sp.Wild('b', exclude=[itersym])
+        a = sp.Wild("a", exclude=[itersym])
+        b = sp.Wild("b", exclude=[itersym])
         if not _check_range_conflicts(edge.data.subset, a, itersym, b, mapskip):
             return False
     # If matches all map params, good to go
@@ -769,8 +718,8 @@ def write_conflicted_map_params(map, edge):
     result = []
     for itervar, (_, _, mapskip) in zip(map.params, map.range):
         itersym = symbolic.pystr_to_symbolic(itervar)
-        a = sp.Wild('a', exclude=[itersym])
-        b = sp.Wild('b', exclude=[itersym])
+        a = sp.Wild("a", exclude=[itersym])
+        b = sp.Wild("b", exclude=[itersym])
         if not _check_range_conflicts(edge.data.subset, a, itersym, b, mapskip):
             result.append(itervar)
 
@@ -782,7 +731,7 @@ def is_write_conflicted(dfg, edge, datanode=None, sdfg_schedule=None):
     Detects whether a write-conflict-resolving edge can be emitted without
     using atomics or critical sections.
     """
-    return (is_write_conflicted_with_reason(dfg, edge, datanode, sdfg_schedule) is not None)
+    return is_write_conflicted_with_reason(dfg, edge, datanode, sdfg_schedule) is not None
 
 
 def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None):
@@ -790,7 +739,7 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
     Detects whether a write-conflict-resolving edge can be emitted without
     using atomics or critical sections, returning the node or SDFG that caused
     the decision.
-    
+
     :return: None if the conflict is nonatomic, otherwise returns the scope entry
              node or SDFG that caused the decision to be made.
     """
@@ -805,9 +754,10 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
         in_edges = find_incoming_edges(datanode, dfg)
         if len(in_edges) != 1:
             return dfg
-        if (isinstance(in_edges[0].src, nodes.ExitNode)
-                and (in_edges[0].src.map.schedule == dtypes.ScheduleType.Sequential
-                     or in_edges[0].src.map.schedule == dtypes.ScheduleType.Snitch)):
+        if isinstance(in_edges[0].src, nodes.ExitNode) and (
+            in_edges[0].src.map.schedule == dtypes.ScheduleType.Sequential
+            or in_edges[0].src.map.schedule == dtypes.ScheduleType.Snitch
+        ):
             return None
         return dfg
     elif isinstance(dfg, gr.SubgraphView):
@@ -819,8 +769,10 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
     while edge is not None:
         path = dfg.memlet_path(edge)
         for e in path:
-            if (isinstance(e.dst, nodes.ExitNode) and (e.dst.map.schedule != dtypes.ScheduleType.Sequential
-                                                       and e.dst.map.schedule != dtypes.ScheduleType.Snitch)):
+            if isinstance(e.dst, nodes.ExitNode) and (
+                e.dst.map.schedule != dtypes.ScheduleType.Sequential
+                and e.dst.map.schedule != dtypes.ScheduleType.Snitch
+            ):
                 if not _check_neighbor_conflicts(dfg, e):
                     return e.dst
                 if _check_map_conflicts(e.dst.map, e):
@@ -830,16 +782,19 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
                 # print('SEQ: Map is conflicted')
                 return dfg.entry_node(e.dst)
             # Should never happen (no such thing as write-conflicting reads)
-            if (isinstance(e.src, nodes.EntryNode) and e.src.map.schedule != dtypes.ScheduleType.Sequential):
-                warnings.warn('Unexpected WCR path to have write-conflicting reads')
+            if isinstance(e.src, nodes.EntryNode) and e.src.map.schedule != dtypes.ScheduleType.Sequential:
+                warnings.warn("Unexpected WCR path to have write-conflicting reads")
                 return e.src
 
         sdfg = dfg.parent
         dst = path[-1].dst
         # Unexpected case
         if not isinstance(dst, nodes.AccessNode):
-            warnings.warn('Unexpected WCR path to not end in access node')
+            warnings.warn("Unexpected WCR path to not end in access node")
             return dst
+
+        # Writes through views conflict on the viewed container
+        dst = sdutil.get_last_view_node(dfg, dst) or dst
 
         if dfg.in_degree(dst) > 0:
             for x, y in itertools.combinations(dfg.in_edges(dst), 2):
@@ -865,7 +820,6 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
 
 
 class LambdaToFunction(ast.NodeTransformer):
-
     def visit_Lambda(self, node: ast.Lambda):
         newbody = [ast.Return(value=node.body)]
         newnode = ast.FunctionDef(name="_anonymous", args=node.args, body=newbody, decorator_list=[])
@@ -874,8 +828,8 @@ class LambdaToFunction(ast.NodeTransformer):
 
 
 def unparse_cr_split(sdfg, wcr_ast):
-    """ Parses various types of WCR functions, returning a 2-tuple of body (in
-        C++), and a list of arguments. """
+    """Parses various types of WCR functions, returning a 2-tuple of body (in
+    C++), and a list of arguments."""
     if isinstance(wcr_ast, ast.Lambda):
         # Convert the lambda expression into a function that we can parse
         funcdef = LambdaToFunction().visit(wcr_ast)
@@ -897,26 +851,29 @@ def unparse_cr_split(sdfg, wcr_ast):
 
 
 def unparse_cr(sdfg, wcr_ast, dtype):
-    """ Outputs a C++ version of a conflict resolution lambda. """
+    """Outputs a C++ version of a conflict resolution lambda."""
     body_cpp, args = unparse_cr_split(sdfg, wcr_ast)
 
-    ctype = 'auto' if dtype is None else dtype.ctype
+    ctype = "auto" if dtype is None else dtype.ctype
 
     # Construct a C++ lambda function out of a function
-    return '[] (%s) { %s }' % (', '.join('const %s& %s' % (ctype, a) for a in args), body_cpp)
+    return "[] ({}) {{ {} }}".format(", ".join(f"const {ctype}& {a}" for a in args), body_cpp)
 
 
 def connected_to_gpu_memory(node: nodes.Node, state: SDFGState, sdfg: SDFG):
+    # Both ends of the path count: a host tasklet that only WRITES GPU memory needs the stream just
+    # as much as one that reads it. Same rule as the stream-retention walk in ``cuda.py``.
     for e in state.all_edges(node):
         path = state.memlet_path(e)
-        if ((isinstance(path[0].src, nodes.AccessNode)
-             and path[0].src.desc(sdfg).storage is dtypes.StorageType.GPU_Global)):
-            return True
+        for endpoint in (path[0].src, path[-1].dst):
+            if isinstance(endpoint, nodes.AccessNode) and endpoint.desc(sdfg).storage is dtypes.StorageType.GPU_Global:
+                return True
     return False
 
 
-def unparse_tasklet(sdfg, cfg, state_id, dfg, node, function_stream, callsite_stream, locals, ldepth, toplevel_schedule,
-                    codegen):
+def unparse_tasklet(
+    sdfg, cfg, state_id, dfg, node, function_stream, callsite_stream, locals, ldepth, toplevel_schedule, codegen
+):
 
     if node.label is None or node.label == "":
         return ""
@@ -945,26 +902,26 @@ def unparse_tasklet(sdfg, cfg, state_id, dfg, node, function_stream, callsite_st
         # If this code runs on the host and is associated with a GPU stream,
         # set the stream to a local variable.
         max_streams = int(Config.get("compiler", "cuda", "max_concurrent_streams"))
-        if not is_devicelevel_gpu(sdfg, state_dfg, node) and (hasattr(node, "_cuda_stream")
-                                                              or connected_to_gpu_memory(node, state_dfg, sdfg)):
+        if not is_devicelevel_gpu(sdfg, state_dfg, node) and (
+            hasattr(node, "_cuda_stream") or connected_to_gpu_memory(node, state_dfg, sdfg)
+        ):
             if max_streams >= 0:
                 callsite_stream.write(
-                    'int __dace_current_stream_id = %d;\n%sStream_t __dace_current_stream = __state->gpu_context->streams[__dace_current_stream_id];'
-                    % (node._cuda_stream, common.get_gpu_backend()),
+                    f"{common.get_gpu_backend()}Stream_t __dace_current_stream = {common.gpu_stream_expr(node._cuda_stream)};",
                     cfg,
                     state_id,
                     node,
                 )
             else:
                 callsite_stream.write(
-                    '%sStream_t __dace_current_stream = nullptr;' % common.get_gpu_backend(),
+                    f"{common.get_gpu_backend()}Stream_t __dace_current_stream = nullptr;",
                     cfg,
                     state_id,
                     node,
                 )
 
         if node.language != dtypes.Language.CPP and node.language != dtypes.Language.MLIR:
-            raise ValueError("Only Python, C++ or MLIR code supported in CPU codegen, got: {}".format(node.language))
+            raise ValueError(f"Only Python, C++ or MLIR code supported in CPU codegen, got: {node.language}")
 
         if node.language == dtypes.Language.MLIR:
             # Inline import because mlir.utils depends on pyMLIR which may not be installed
@@ -995,8 +952,9 @@ def unparse_tasklet(sdfg, cfg, state_id, dfg, node, function_stream, callsite_st
             mlir_out_name = mlir_out[0]
 
             # MLIR tools such as mlir-opt and mlir-translate as well as the LLVM compiler "lc" will be required to compile the MLIR tasklet
-            function_stream.write('extern "C" ' + mlir_out_type + ' mlir_entry' + mlir_func_uid + '(' + mlir_in_typed +
-                                  ');\n\n')
+            function_stream.write(
+                'extern "C" ' + mlir_out_type + " mlir_entry" + mlir_func_uid + "(" + mlir_in_typed + ");\n\n"
+            )
             callsite_stream.write(mlir_out_name + " = mlir_entry" + mlir_func_uid + "(" + mlir_in_untyped + ");")
 
         if node.language == dtypes.Language.CPP:
@@ -1005,11 +963,24 @@ def unparse_tasklet(sdfg, cfg, state_id, dfg, node, function_stream, callsite_st
         if not is_devicelevel_gpu(sdfg, state_dfg, node) and hasattr(node, "_cuda_stream"):
             # Get GPU codegen
             from dace.codegen.targets import cuda  # Avoid import loop
+
             try:
                 gpu_codegen = next(cg for cg in codegen._dispatcher.used_targets if isinstance(cg, cuda.CUDACodeGen))
             except StopIteration:
                 return
-            synchronize_streams(sdfg, cfg, state_dfg, state_id, node, node, callsite_stream, gpu_codegen)
+            # The tasklet's own code names the stream through the local defined above, so the
+            # synchronization it may need must name the same expression.
+            synchronize_streams(
+                sdfg,
+                cfg,
+                state_dfg,
+                state_id,
+                node,
+                node,
+                callsite_stream,
+                gpu_codegen,
+                stream_expr="__dace_current_stream",
+            )
         return
 
     body = node.code.code
@@ -1036,25 +1007,55 @@ def unparse_tasklet(sdfg, cfg, state_id, dfg, node, function_stream, callsite_st
             memlets[vconn] = (memlet, False, None, conntype)
 
     # To prevent variables-redefinition, build dictionary with all the previously defined symbols
-    defined_symbols = state_dfg.symbols_defined_at(node)
+    frame = codegen.get_framecode_generator()
+    if frame is not None:
+        defined_symbols = frame.symbols_defined_at(state_dfg, node)
+    else:
+        defined_symbols = state_dfg.symbols_defined_at(node)
 
-    defined_symbols.update({
-        k: v.dtype if hasattr(v, 'dtype') else dtypes.typeclass(type(v))
-        for k, v in sdfg.constants.items()
-    })
+    defined_symbols.update(
+        {k: v.dtype if hasattr(v, "dtype") else dtypes.typeclass(type(v)) for k, v in sdfg.constants.items()}
+    )
 
     for connector, (memlet, _, _, conntype) in memlets.items():
         if connector is not None:
             defined_symbols.update({connector: conntype})
 
-    callsite_stream.write("// Tasklet code (%s)\n" % node.label, cfg, state_id, node)
+    callsite_stream.write(f"// Tasklet code ({node.label})\n", cfg, state_id, node)
+    # Struct initializers only apply to calls of the SDFG's struct types or explicitly marked ones
+    structs = frame.struct_types(sdfg) if frame is not None else StructInitializer.struct_types(sdfg)
+    struct_initializer = None
+    if structs or any(
+        isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id.startswith("__DACESTRUCT_")
+        for stmt in body
+        for n in ast.walk(stmt)
+    ):
+        struct_initializer = StructInitializer(sdfg, structs)
+    # The outputs with a write-conflict resolution that the tasklet reads: their old value (see DaCeKeywordRemover)
+    wcr_outputs = {conn for conn, (_, _, wcr, _) in memlets.items() if conn is not None and wcr is not None}
+    indexed_stores = {
+        node.value
+        for stmt in body
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
+    }
+    old_value_reads = {
+        node.id
+        for stmt in body
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Load)
+        and node.id in wcr_outputs
+        and node not in indexed_stores
+    }
     for stmt in body:
         stmt = copy.deepcopy(stmt)
-        rk = StructInitializer(sdfg).visit(stmt)
+        if struct_initializer is not None:
+            struct_initializer.visit(stmt)
         if isinstance(stmt, ast.Expr):
-            rk = DaCeKeywordRemover(sdfg, memlets, sdfg.constants, codegen).visit_TopLevelExpr(stmt)
+            rk = DaCeKeywordRemover(sdfg, memlets, sdfg.constants, codegen, old_value_reads).visit_TopLevelExpr(stmt)
         else:
-            rk = DaCeKeywordRemover(sdfg, memlets, sdfg.constants, codegen).visit(stmt)
+            rk = DaCeKeywordRemover(sdfg, memlets, sdfg.constants, codegen, old_value_reads).visit(stmt)
 
         if rk is not None:
             # Unparse to C++ and add 'auto' declarations if locals not declared
@@ -1064,7 +1065,7 @@ def unparse_tasklet(sdfg, cfg, state_id, dfg, node, function_stream, callsite_st
 
 
 def shape_to_strides(shape):
-    """ Constructs strides from shape (for objects with no special strides). """
+    """Constructs strides from shape (for objects with no special strides)."""
     strides = []
     curstride = 1
     for s in reversed(shape):
@@ -1080,10 +1081,12 @@ class InterstateEdgeUnparser(cppunparse.CPPUnparser):
     inter-state edge code generation.
     """
 
-    def __init__(self, sdfg: SDFG, tree: ast.AST, file: IO[str], defined_symbols=None, codegen=None):
+    def __init__(self, sdfg: SDFG, tree: ast.AST, file: IO[str], defined_symbols=None, framecode=None):
         self.sdfg = sdfg
-        self.codegen = codegen
-        super().__init__(tree, 0, cppunparse.CPPLocals(), file, expr_semicolon=False, defined_symbols=defined_symbols)
+        self.framecode = framecode
+        # The SDFG's symbol types, so an operator can follow its operands' types (e.g. ``%`` on a ``double``)
+        symbols = {**sdfg.symbols, **(defined_symbols or {})}
+        super().__init__(tree, 0, cppunparse.CPPLocals(), file, expr_semicolon=False, defined_symbols=symbols)
 
     def _Name(self, t: ast.Name):
         if t.id not in self.sdfg.arrays:
@@ -1091,54 +1094,58 @@ class InterstateEdgeUnparser(cppunparse.CPPUnparser):
 
         # Replace values with their code-generated names (for example, persistent arrays)
         desc = self.sdfg.arrays[t.id]
-        self.write(ptr(t.id, desc, self.sdfg, self.codegen))
+        ref = "" if not isinstance(desc, data.View) else "*"
+        self.write(ref + ptr(t.id, desc, self.sdfg, self.framecode))
 
     def _Attribute(self, t: ast.Attribute):
         from dace.frontend.python.astutils import rname
+
         name = rname(t)
         if name not in self.sdfg.arrays:
             return super()._Attribute(t)
 
         # Replace values with their code-generated names (for example, persistent arrays)
         desc = self.sdfg.arrays[name]
-        self.write(ptr(name, desc, self.sdfg, self.codegen))
+        self.write(ptr(name, desc, self.sdfg, self.framecode))
 
     def _Subscript(self, t: ast.Subscript):
         from dace.frontend.python.astutils import subscript_to_slice
+
         target, rng = subscript_to_slice(t, self.sdfg.arrays)
         rng = subsets.Range(rng)
         if rng.num_elements() != 1:
-            raise SyntaxError('Range subscripts disallowed in interstate edges')
+            raise SyntaxError("Range subscripts disallowed in interstate edges")
 
         memlet = mmlt.Memlet(data=target, subset=rng)
-
-        if target not in self.sdfg.arrays:
-            # This could be an FPGA array whose name has been mangled
-            unqualified = fpga.unqualify_fpga_array_name(self.sdfg, target)
-            desc = self.sdfg.arrays[unqualified]
-            self.write(cpp_array_expr(self.sdfg, memlet, referenced_array=desc, codegen=self.codegen))
-        else:
-            self.write(cpp_array_expr(self.sdfg, memlet, codegen=self.codegen))
+        self.write(cpp_array_expr(self.sdfg, memlet, framecode=self.framecode))
 
 
 class DaCeKeywordRemover(ExtNodeTransformer):
-    """ Removes memlets and other DaCe keywords from a Python AST, and
-        converts array accesses to C++ methods that can be generated.
+    """Removes memlets and other DaCe keywords from a Python AST, and
+    converts array accesses to C++ methods that can be generated.
 
-        Used for unparsing Python tasklets into C++ that uses the DaCe
-        runtime.
+    Used for unparsing Python tasklets into C++ that uses the DaCe
+    runtime.
 
-        :note: Assumes that the DaCe syntax is correct (as verified by the
-               Python frontend).
+    :note: Assumes that the DaCe syntax is correct (as verified by the
+           Python frontend).
     """
 
-    def __init__(self, sdfg, memlets, constants, codegen):
+    def __init__(self, sdfg, memlets, constants, codegen, old_value_reads: set[str] | None = None):
+        """
+        :param old_value_reads: The connectors of dynamic write-conflict resolution outputs that the tasklet reads.
+                                Assigning such a connector updates the data atomically and stores the old value in
+                                the connector, so reading it (or ``old = conn = value``) observes the update, which
+                                is then acquire-release.
+        """
         self.sdfg = sdfg
         self.memlets = memlets
         self.constants = constants
         self.codegen = codegen
+        self.old_value_reads = old_value_reads or set()
         self.allow_casts = True
-        self._decouple_array_interfaces = Config.get_bool("compiler", "xilinx", "decouple_array_interfaces")
+        self._slice_depth = 0
+        self._nested_subscripts: dict[str, str] = {}
 
     def visit_TopLevelExpr(self, node):
         # This is a DaCe shift, omit it
@@ -1157,15 +1164,35 @@ class DaCeKeywordRemover(ExtNodeTransformer):
 
         raise SyntaxError("Augmented assignments (e.g. +=) not allowed on " + "array memlets")
 
-    def _replace_assignment(self, newnode: ast.AST, node: ast.Assign) -> ast.AST:
+    def _replace_assignment(self, newnode: ast.Name, node: ast.Assign) -> ast.AST | list[ast.AST]:
         locfix = ast.copy_location(newnode, node.value)
         if len(node.targets) == 1:
             return locfix
-        # More than one target, i.e., x = y = z
-        return ast.copy_location(ast.Assign(targets=node.targets[:-1], value=locfix), node)
+        # More than one target, i.e., x = y = z: the other targets receive the value of the last assignment (the
+        # old value for a write-conflict resolution)
+        declarations, _, expression = newnode.id.rstrip(";").rpartition("\n")
+        assign = ast.copy_location(ast.Assign(targets=node.targets[:-1], value=ast.Name(id=expression)), node)
+        # The other targets may be connectors too (e.g., ``out[i, j] = conn[k] = value``)
+        rest = self.visit(assign)
+        rest = rest if isinstance(rest, list) else [rest]
+        if not declarations:
+            return rest if len(rest) > 1 else rest[0]
+        return [ast.copy_location(ast.Expr(value=ast.Name(id=declarations.rstrip(";"))), node)] + rest
+
+    @staticmethod
+    def _after_declarations(declarations: str, stmt: ast.AST) -> ast.AST | list[ast.AST]:
+        """Places the declarations that a write-conflict resolution needs (the lambda of a custom reduction)
+        before the statement that uses it."""
+        if not declarations:
+            return stmt
+        return [ast.copy_location(ast.Expr(value=ast.Name(id=declarations.rstrip(";"))), stmt), stmt]
 
     def _subscript_expr(self, slicenode: ast.AST, target: str) -> symbolic.SymbolicType:
-        visited_slice = self.visit(slicenode)
+        self._slice_depth += 1
+        try:
+            visited_slice = self.visit(slicenode)
+        finally:
+            self._slice_depth -= 1
 
         if isinstance(visited_slice, ast.Index):
             visited_slice = visited_slice.value
@@ -1197,24 +1224,28 @@ class DaCeKeywordRemover(ExtNodeTransformer):
             # - Soft-squeeze the slice (remove unit-modes) to match the treatment of the strides above.
             if target not in self.constants:
                 desc = self.sdfg.arrays[dname]
-                if isinstance(desc, data.Array) and data._prod(desc.shape) != 1:
-                    elts = [e for i, e in enumerate(visited_slice.elts) if desc.shape[i] != 1]
+                if sum(1 for s in desc.shape if s != 1) != len(visited_slice.elts):
+                    if isinstance(desc, data.Array) and data._prod(desc.shape) != 1:
+                        elts = [e for i, e in enumerate(visited_slice.elts) if desc.shape[i] != 1]
+                else:
+                    elts = visited_slice.elts
             else:
                 elts = visited_slice.elts
             if len(strides) != len(elts):
-                raise SyntaxError('Invalid number of dimensions in expression (expected %d, '
-                                  'got %d)' % (len(strides), len(elts)))
+                raise SyntaxError(
+                    "Invalid number of dimensions in expression (expected %d, got %d)" % (len(strides), len(elts))
+                )
 
             return sum(symbolic.pystr_to_symbolic(unparse(elt)) * s for elt, s in zip(elts, strides))
 
         if len(strides) != 1:
-            raise SyntaxError('Missing dimensions in expression (expected one, got %d)' % len(strides))
+            raise SyntaxError("Missing dimensions in expression (expected one, got %d)" % len(strides))
 
         try:
             return symbolic.pystr_to_symbolic(unparse(visited_slice)) * strides[0]
         except (TypeError, sp.SympifyError):
             # Fallback in case of .pop() or other C++ mannerisms
-            return f'({unparse(visited_slice)}) * {strides[0]}'
+            return f"({unparse(visited_slice)}) * {strides[0]}"
 
     def visit_Assign(self, node):
         target = rname(node.targets[-1])
@@ -1224,98 +1255,50 @@ class DaCeKeywordRemover(ExtNodeTransformer):
         memlet, nc, wcr, dtype = self.memlets[target]
         value = self.visit(astutils.copy_tree(node.value))
 
-        # Count dereferences in node.value and if types mismatch, prepend the
-        # correct number of references
-        if isinstance(value, ast.Name):
-            src_derefs = 0
-            cur_node = node.value
-            while isinstance(cur_node, ast.Subscript):
-                cur_node = cur_node.value
-                src_derefs += 1
-
-            target_derefs = 0
-            cur_node = node.targets[-1]
-            while isinstance(cur_node, ast.Subscript):
-                cur_node = cur_node.value
-                target_derefs += 1
-
-            source = rname(node.value)
-            if source in self.memlets:
-                src_dtype = self.memlets[source][3]
-                src_ptrs = 0
-                curdtype = src_dtype
-                while isinstance(curdtype, (dace.pointer, dace.fixedlenarray)):
-                    src_ptrs += 1
-                    curdtype = curdtype.base_type
-                target_ptrs = 0
-                curdtype = dtype
-                while isinstance(curdtype, (dace.pointer, dace.fixedlenarray)):
-                    target_ptrs += 1
-                    curdtype = curdtype.base_type
-
-                src_ptrs -= src_derefs
-                target_ptrs -= target_derefs
-                if src_ptrs > target_ptrs:
-                    value.id = '*' * (src_ptrs - target_ptrs) + value.id
-                    node.value = value
-                elif src_ptrs < target_ptrs:
-                    value.id = '&' * (target_ptrs - src_ptrs) + value.id
-                    node.value = value
-
         if not isinstance(node.targets[-1], ast.Subscript):
             # Dynamic accesses or streams -> every access counts
             try:
-                desc = (self.sdfg.arrays[memlet.data] if memlet and memlet.data else None)
+                desc = self.sdfg.arrays[memlet.data] if memlet and memlet.data else None
                 if memlet and memlet.data and (memlet.dynamic or isinstance(desc, data.Stream)):
                     ptrname = ptr(memlet.data, desc, self.sdfg, self.codegen._frame)
                     if wcr is not None:
-                        newnode = ast.Name(
-                            id=self.codegen.write_and_resolve_expr(self.sdfg,
-                                                                   memlet,
-                                                                   nc,
-                                                                   target,
-                                                                   cppunparse.cppunparse(value, expr_semicolon=False),
-                                                                   dtype=dtype))
-                        node.value = ast.copy_location(newnode, node.value)
-                        return node
+                        code = self.codegen.write_and_resolve_expr(
+                            self.sdfg,
+                            memlet,
+                            nc,
+                            target,
+                            cppunparse.cppunparse(value, expr_semicolon=False),
+                            dtype=dtype,
+                            acq_rel=len(node.targets) > 1 or target in self.old_value_reads,
+                        )
+                        # The connector receives the old value (and passes it on in ``old = conn = value``)
+                        declarations, _, expression = code.rpartition("\n")
+                        node.value = ast.copy_location(ast.Name(id=expression), node.value)
+                        return self._after_declarations(declarations, node)
                     elif isinstance(desc, data.Stream):
                         if desc.is_stream_array():
                             index = cpp_offset_expr(desc, memlet.subset)
                             target = f"{ptrname}[{index}]"
                         else:
                             target = ptrname
-                        newnode = ast.Name(id="%s.push(%s);" % (
-                            target,
-                            cppunparse.cppunparse(value, expr_semicolon=False),
-                        ))
+                        newnode = ast.Name(id=f"{target}.push({cppunparse.cppunparse(value, expr_semicolon=False)});")
                     else:
-                        var_type, ctypedef = self.codegen._dispatcher.defined_vars.get(ptrname)
+                        var_type, _ = self.codegen._dispatcher.defined_vars.get(ptrname)
                         if var_type == DefinedType.Scalar:
-                            newnode = ast.Name(id="%s = %s;" % (
-                                ptrname,
-                                cppunparse.cppunparse(value, expr_semicolon=False),
-                            ))
-                        elif (var_type != DefinedType.ArrayInterface or isinstance(desc, data.View)):
-                            newnode = ast.Name(id="%s = %s;" % (
-                                cpp_array_expr(self.sdfg, memlet, codegen=self.codegen._frame),
-                                cppunparse.cppunparse(value, expr_semicolon=False),
-                            ))
+                            newnode = ast.Name(id=f"{ptrname} = {cppunparse.cppunparse(value, expr_semicolon=False)};")
+                        elif isinstance(desc, data.View):
+                            newnode = ast.Name(
+                                id=f"{cpp_array_expr(self.sdfg, memlet, codegen=self.codegen)} = {cppunparse.cppunparse(value, expr_semicolon=False)};"
+                            )
                         else:
-                            array_interface_name = fpga.fpga_ptr(
-                                ptrname,
-                                desc,
-                                self.sdfg,
-                                memlet.dst_subset,
-                                True,
-                                None,
-                                None,
-                                True,
-                                decouple_array_interfaces=self._decouple_array_interfaces)
+                            array_interface_name = self.codegen.ptr(
+                                ptrname, desc, self.sdfg, memlet.dst_subset, True, None, None, True
+                            )
                             newnode = ast.Name(
                                 id=f"{array_interface_name}"
                                 f"[{cpp_array_expr(self.sdfg, memlet, with_brackets=False, codegen=self.codegen._frame)}]"
-                                f" = {cppunparse.cppunparse(value, expr_semicolon=False)};")
-
+                                f" = {cppunparse.cppunparse(value, expr_semicolon=False)};"
+                            )
                     return self._replace_assignment(newnode, node)
             except TypeError:  # cannot determine truth value of Relational
                 pass
@@ -1326,16 +1309,22 @@ class DaCeKeywordRemover(ExtNodeTransformer):
 
         if wcr is not None:
             newnode = ast.Name(
-                id=self.codegen.write_and_resolve_expr(self.sdfg,
-                                                       memlet,
-                                                       nc,
-                                                       target,
-                                                       cppunparse.cppunparse(value, expr_semicolon=False),
-                                                       indices=sym2cpp(subscript),
-                                                       dtype=dtype) + ';')
+                id=self.codegen.write_and_resolve_expr(
+                    self.sdfg,
+                    memlet,
+                    nc,
+                    target,
+                    cppunparse.cppunparse(value, expr_semicolon=False),
+                    indices=self._expand_nested(sym2cpp(subscript)),
+                    dtype=dtype,
+                    acq_rel=len(node.targets) > 1 or target in self.old_value_reads,
+                )
+                + ";"
+            )
         else:
-            newnode = ast.Name(id="%s[%s] = %s;" %
-                               (target, sym2cpp(subscript), cppunparse.cppunparse(value, expr_semicolon=False)))
+            newnode = ast.Name(
+                id=f"{target}[{self._expand_nested(sym2cpp(subscript))}] = {cppunparse.cppunparse(value, expr_semicolon=False)};"
+            )
 
         return self._replace_assignment(newnode, node)
 
@@ -1350,14 +1339,27 @@ class DaCeKeywordRemover(ExtNodeTransformer):
         # subscript), as otherwise the visitor will recursively descend into
         # the new expression and modify it erroneously.
         defined = set(self.memlets.keys()) | set(self.constants.keys())
-        newnode = ast.Name(id="%s[%s]" % (target, sym2cpp(subscript, defined)))
+        text = f"{target}[{self._expand_nested(sym2cpp(subscript, defined))}]"
+        if self._slice_depth > 0:
+            # Nested in another subscript's index: the text is already C++ (e.g., ``/`` is integer division), so hide
+            # it behind an opaque symbol that the enclosing index expression will not re-parse as Python
+            placeholder = f"__dace_nested_subscript_{len(self._nested_subscripts)}"
+            self._nested_subscripts[placeholder] = text
+            text = placeholder
+        newnode = ast.Name(id=text)
 
         return ast.copy_location(newnode, node)
 
+    def _expand_nested(self, cpp_text: str) -> str:
+        """Replaces opaque placeholders of nested subscripts with their generated C++ text."""
+        if not self._nested_subscripts:
+            return cpp_text
+        return re.sub(r"__dace_nested_subscript_\d+", lambda m: self._nested_subscripts[m.group(0)], cpp_text)
+
     def visit_Call(self, node: ast.Call):
-        funcname = rname(node.func)
-        if (funcname in self.sdfg.callback_mapping
-                or (funcname in self.sdfg.symbols and isinstance(self.sdfg.symbols[funcname], dtypes.callback))):
+        # A callback is a symbol, so only a bare name can be one; ``(a * b).real()`` calls a method of an expression
+        funcname = node.func.id if isinstance(node.func, ast.Name) else None
+        if funcname in self.sdfg.symbols and isinstance(self.sdfg.symbols[funcname], dtypes.callback):
             # Visit arguments without changing their types
             self.allow_casts = False
             result = self.generic_visit(node)
@@ -1379,14 +1381,12 @@ class DaCeKeywordRemover(ExtNodeTransformer):
             defined_type, _ = self.codegen._dispatcher.defined_vars.get(ptrname)
         except KeyError:
             defined_type = None
-        if (self.allow_casts and isinstance(dtype, dtypes.pointer) and memlet.subset.num_elements() == 1):
+        if self.allow_casts and isinstance(dtype, dtypes.pointer) and memlet.subset.num_elements() == 1:
             # Special case for pointer to pointer assignment
-            if memlet.data in self.sdfg.arrays:
-                desc = self.sdfg.arrays[memlet.data]
-                if desc.dtype == dtype or (getattr(desc, 'byval', False) and dtype == dtypes.pointer(desc.dtype)):
-                    return self.generic_visit(node)
+            if memlet.data in self.sdfg.arrays and self.sdfg.arrays[memlet.data].dtype == dtype:
+                return self.generic_visit(node)
             return ast.parse(f"{name}[0]").body[0].value
-        elif (self.allow_casts and (defined_type in (DefinedType.Stream, DefinedType.StreamArray)) and memlet.dynamic):
+        elif self.allow_casts and (defined_type in (DefinedType.Stream, DefinedType.StreamArray)) and memlet.dynamic:
             return ast.parse(f"{name}.pop()").body[0].value
         else:
             return self.generic_visit(node)
@@ -1414,14 +1414,14 @@ class DaCeKeywordRemover(ExtNodeTransformer):
         # Special case for integer powers
         if isinstance(node.op, ast.Pow):
             from dace.frontend.python import astutils
+
             try:
-                evaluated_node = astutils.evalnode(node.right, {**self.constants, 'dace': dace, 'math': math})
+                evaluated_node = astutils.evalnode(node.right, {**self.constants, "dace": dace, "math": math})
                 unparsed = symbolic.pystr_to_symbolic(evaluated_node)
                 evaluated_constant = symbolic.evaluate(unparsed, self.constants)
                 evaluated = symbolic.symstr(evaluated_constant, cpp_mode=True)
                 value = ast.parse(evaluated).body[0].value
-                if isinstance(evaluated_node, numbers.Number) and evaluated_node != (value.value if sys.version_info >=
-                                                                                     (3, 8) else value.n):
+                if isinstance(evaluated_node, numbers.Number) and evaluated_node != value.value:
                     raise TypeError
                 node.right = ast.parse(evaluated).body[0].value
             except (TypeError, AttributeError, NameError, KeyError, ValueError, SyntaxError):
@@ -1431,10 +1431,16 @@ class DaCeKeywordRemover(ExtNodeTransformer):
 
     # Replace default modules (e.g., math) with dace::math::
     def visit_Attribute(self, node):
+        # Only a dotted name names a module; ``(a * b).real`` is an attribute of an expression
+        base = node.value
+        while isinstance(base, ast.Attribute):
+            base = base.value
+        if not isinstance(base, ast.Name):
+            return self.generic_visit(node)
         attrname = rname(node)
-        module_name = attrname[:attrname.rfind(".")]
-        func_name = attrname[attrname.rfind(".") + 1:]
-        if module_name == 'dace' and isinstance(getattr(dace, func_name, False), dtypes.typeclass):
+        module_name = attrname[: attrname.rfind(".")]
+        func_name = attrname[attrname.rfind(".") + 1 :]
+        if module_name == "dace" and isinstance(getattr(dace, func_name, False), dtypes.typeclass):
             # A type definition
             dtype: dtypes.typeclass = getattr(dace, func_name)
             return ast.copy_location(ast.Name(id=dtype.ctype, ctx=ast.Load), node)
@@ -1445,49 +1451,70 @@ class DaCeKeywordRemover(ExtNodeTransformer):
 
 
 class StructInitializer(ExtNodeTransformer):
-    """ Replace struct creation calls with compound literal struct
-        initializers in tasklets. """
+    """Replace struct creation calls with compound literal struct
+    initializers in tasklets."""
 
-    def __init__(self, sdfg: SDFG):
-        self._structs = {}
+    def __init__(self, sdfg: SDFG, structs: dict[str, dtypes.struct] | None = None):
+        """
+        :param sdfg: The SDFG containing the code.
+        :param structs: The struct types of the data containers of ``sdfg`` by name (see ``struct_types``), if
+                        already known. Otherwise, they are collected on first use.
+        """
+        self._sdfg = sdfg
+        self._structs = structs
+
+    @staticmethod
+    def struct_types(sdfg: SDFG | None) -> dict[str, dtypes.struct]:
+        """Returns the struct types of the data containers of an SDFG, by name."""
+        structs = {}
         if sdfg is None:
-            return
-
-        # Find all struct types in SDFG
+            return structs
         for array in sdfg.arrays.values():
-            if array is None or not hasattr(array, "dtype"):
+            if array is None:
                 continue
             if isinstance(array.dtype, dace.dtypes.struct):
-                self._structs[array.dtype.name] = array.dtype
+                structs[array.dtype.name] = array.dtype
+        return structs
 
     def visit_Call(self, node):
-        if isinstance(node.func, ast.Name) and (node.func.id.startswith('__DACESTRUCT_')
-                                                or node.func.id in self._structs):
-            fields = ', '.join([
-                '.%s = %s' % (rname(arg.arg), cppunparse.pyexpr2cpp(arg.value))
-                for arg in sorted(node.keywords, key=lambda x: x.arg)
-            ])
+        if isinstance(node.func, ast.Name) and not node.func.id.startswith("__DACESTRUCT_") and self._structs is None:
+            self._structs = self.struct_types(self._sdfg)
+        if isinstance(node.func, ast.Name) and (
+            node.func.id.startswith("__DACESTRUCT_") or node.func.id in self._structs
+        ):
+            fields = ", ".join(
+                [
+                    f".{rname(arg.arg)} = {cppunparse.pyexpr2cpp(arg.value)}"
+                    for arg in sorted(node.keywords, key=lambda x: x.arg)
+                ]
+            )
 
             tname = node.func.id
-            if node.func.id.startswith('__DACESTRUCT_'):
-                tname = node.func.id[len('__DACESTRUCT_'):]
+            if node.func.id.startswith("__DACESTRUCT_"):
+                tname = node.func.id[len("__DACESTRUCT_") :]
 
-            return ast.copy_location(ast.Name(id="%s { %s }" % (tname, fields), ctx=ast.Load), node)
+            return ast.copy_location(ast.Name(id=f"{tname} {{ {fields} }}", ctx=ast.Load), node)
 
         return self.generic_visit(node)
 
 
 # TODO: This should be in the CUDA code generator. Add appropriate conditions to node dispatch predicate
-def presynchronize_streams(sdfg: SDFG, cfg: ControlFlowRegion, dfg: StateSubgraphView, state_id: int, node: nodes.Node,
-                           callsite_stream: CodeIOStream):
+def presynchronize_streams(
+    sdfg: SDFG,
+    cfg: ControlFlowRegion,
+    dfg: StateSubgraphView,
+    state_id: int,
+    node: nodes.Node,
+    callsite_stream: CodeIOStream,
+):
     state_dfg: SDFGState = cfg.nodes()[state_id]
     if hasattr(node, "_cuda_stream") or is_devicelevel_gpu(sdfg, state_dfg, node):
         return
     for e in state_dfg.in_edges(node):
-        if hasattr(e.src, "_cuda_stream") and e.src._cuda_stream != 'nullptr':
-            cudastream = "__state->gpu_context->streams[%d]" % e.src._cuda_stream
+        if hasattr(e.src, "_cuda_stream"):
+            cudastream = common.gpu_stream_expr(e.src._cuda_stream)
             callsite_stream.write(
-                "DACE_GPU_CHECK(%sStreamSynchronize(%s));" % (common.get_gpu_backend(), cudastream),
+                f"DACE_GPU_CHECK({common.get_gpu_backend()}StreamSynchronize({cudastream}));",
                 sdfg,
                 state_id,
                 [e.src, e.dst],
@@ -1495,13 +1522,15 @@ def presynchronize_streams(sdfg: SDFG, cfg: ControlFlowRegion, dfg: StateSubgrap
 
 
 # TODO: This should be in the CUDA code generator. Add appropriate conditions to node dispatch predicate
-def synchronize_streams(sdfg, cfg, dfg, state_id, node, scope_exit, callsite_stream, codegen):
+def synchronize_streams(sdfg, cfg, dfg, state_id, node, scope_exit, callsite_stream, codegen, stream_expr=None):
     # Post-kernel stream synchronization (with host or other streams)
     max_streams = int(Config.get("compiler", "cuda", "max_concurrent_streams"))
-    if max_streams >= 0:
-        cudastream = "__state->gpu_context->streams[%d]" % node._cuda_stream
+    if stream_expr is not None:
+        cudastream = stream_expr
+    elif max_streams >= 0:
+        cudastream = common.gpu_stream_expr(node._cuda_stream)
     else:  # Only default stream is used
-        cudastream = 'nullptr'
+        cudastream = "nullptr"
 
     ########################################################
     # Memory synchronization
@@ -1523,13 +1552,12 @@ def synchronize_streams(sdfg, cfg, dfg, state_id, node, scope_exit, callsite_str
             desc = sd.arrays[name]
             ptrname = ptr(name, desc, sd, codegen._frame)
             if isinstance(desc, data.Array) and desc.start_offset != 0:
-                ptrname = f'({ptrname} - {sym2cpp(desc.start_offset)})'
-            if Config.get_bool('compiler', 'cuda', 'syncdebug'):
-                callsite_stream.write(f'DACE_GPU_CHECK({backend}FreeAsync({ptrname}, {cudastream}));\n', cfg, state_id,
-                                      scope_exit)
-                callsite_stream.write(f'DACE_GPU_CHECK({backend}DeviceSynchronize());')
-            else:
-                callsite_stream.write(f'{backend}FreeAsync({ptrname}, {cudastream});\n', cfg, state_id, scope_exit)
+                ptrname = f"({ptrname} - {sym2cpp(desc.start_offset)})"
+            callsite_stream.write(
+                f"DACE_GPU_CHECK({backend}FreeAsync({ptrname}, {cudastream}));\n", cfg, state_id, scope_exit
+            )
+            if Config.get_bool("compiler", "cuda", "syncdebug"):
+                callsite_stream.write(f"DACE_GPU_CHECK({backend}DeviceSynchronize());")
             to_remove.add((sd, name))
 
     # Clear all released memory from tracking
@@ -1544,53 +1572,99 @@ def synchronize_streams(sdfg, cfg, dfg, state_id, node, scope_exit, callsite_str
     if max_streams >= 0 and hasattr(node, "_cuda_stream"):
         backend = common.get_gpu_backend()
 
+        synced_host = False
         for edge in dfg.out_edges(scope_exit):
+            # A host-located destination is read by plain host code as soon as the asynchronous
+            # work is issued -- a kernel launch packing a by-value argument counts -- and neither
+            # events nor consumer stream stamps order the host. Wait on the issuing stream once
+            # (copy-edge analog: ``_emit_copy`` in cuda.py).
+            hostnode = edge.dst
+            while (
+                isinstance(hostnode, nodes.AccessNode)
+                and hostnode.data is not None
+                and isinstance(sdfg.arrays[hostnode.data], data.View)
+            ):
+                hostnode = dfg.out_edges(hostnode)[0].dst
+            if (
+                isinstance(hostnode, nodes.AccessNode)
+                and hostnode.data is not None
+                and sdfg.arrays[hostnode.data].storage
+                not in (dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared)
+            ):
+                if not synced_host:
+                    callsite_stream.write(
+                        f"DACE_GPU_CHECK({backend}StreamSynchronize({cudastream}));",
+                        cfg,
+                        state_id,
+                        [edge.src, edge.dst],
+                    )
+                    synced_host = True
+                continue
 
-            if (isinstance(edge.dst, nodes.AccessNode) and hasattr(edge.dst, '_cuda_stream')
-                    and edge.dst._cuda_stream != node._cuda_stream):
-                callsite_stream.write(
-                    """DACE_GPU_CHECK({backend}EventRecord(__state->gpu_context->events[{ev}], {src_stream}));
-DACE_GPU_CHECK({backend}StreamWaitEvent(__state->gpu_context->streams[{dst_stream}], __state->gpu_context->events[{ev}], 0));"""
-                    .format(
-                        ev=edge._cuda_event if hasattr(edge, "_cuda_event") else 0,
-                        src_stream=cudastream,
-                        dst_stream=edge.dst._cuda_stream,
-                        backend=backend,
-                    ),
-                    cfg,
-                    state_id,
-                    [edge.src, edge.dst],
-                )
+            if (
+                isinstance(edge.dst, nodes.AccessNode)
+                and hasattr(edge.dst, "_cuda_stream")
+                and edge.dst._cuda_stream != node._cuda_stream
+            ):
+                # Stream assignment gives a cross-stream edge its own event. Event 0 belongs to some
+                # other edge, so recording into it when this edge has none breaks that edge's
+                # ordering instead of establishing this one -- let the host wait instead.
+                if hasattr(edge, "_cuda_event"):
+                    callsite_stream.write(
+                        f"""DACE_GPU_CHECK({backend}EventRecord(__state->gpu_context->events[{edge._cuda_event}], {cudastream}));
+DACE_GPU_CHECK({backend}StreamWaitEvent({common.gpu_stream_expr(edge.dst._cuda_stream)}, __state->gpu_context->events[{edge._cuda_event}], 0));""",
+                        cfg,
+                        state_id,
+                        [edge.src, edge.dst],
+                    )
+                else:
+                    callsite_stream.write(
+                        f"DACE_GPU_CHECK({backend}StreamSynchronize({cudastream}));",
+                        cfg,
+                        state_id,
+                        [edge.src, edge.dst],
+                    )
                 continue
 
             # If a view, get the relevant access node
             dstnode = edge.dst
-            while isinstance(sdfg.arrays[dstnode.data], data.View):
+            while (
+                isinstance(dstnode, dace.nodes.AccessNode)
+                and dstnode.data is not None
+                and isinstance(sdfg.arrays[dstnode.data], data.View)
+            ):
                 dstnode = dfg.out_edges(dstnode)[0].dst
 
             # We need the streams leading out of the output data
             for e in dfg.out_edges(dstnode):
                 if isinstance(e.dst, nodes.AccessNode):
                     continue
-                # If no stream at destination: synchronize stream with host.
+                # If no stream at destination: the consumer runs on the host, so wait for the stream.
                 if not hasattr(e.dst, "_cuda_stream"):
-                    pass
-                    # Done at destination
-
-                # If different stream at destination: record event and wait
-                # for it in target stream.
-                elif e.dst._cuda_stream != node._cuda_stream:
                     callsite_stream.write(
-                        """{backend}EventRecord(__state->gpu_context->events[{ev}], {src_stream});
-    {backend}StreamWaitEvent(__state->gpu_context->streams[{dst_stream}], __state->gpu_context->events[{ev}], 0);""".
-                        format(
-                            ev=e._cuda_event if hasattr(e, "_cuda_event") else 0,
-                            src_stream=cudastream,
-                            dst_stream=e.dst._cuda_stream,
-                            backend=backend,
-                        ),
+                        f"DACE_GPU_CHECK({backend}StreamSynchronize({cudastream}));",
                         cfg,
                         state_id,
                         [e.src, e.dst],
                     )
+
+                # If different stream at destination: record event and wait
+                # for it in target stream.
+                elif e.dst._cuda_stream != node._cuda_stream:
+                    # Same as above: without an event of its own there is nothing to record into.
+                    if hasattr(e, "_cuda_event"):
+                        callsite_stream.write(
+                            f"""DACE_GPU_CHECK({backend}EventRecord(__state->gpu_context->events[{e._cuda_event}], {cudastream}));
+DACE_GPU_CHECK({backend}StreamWaitEvent({common.gpu_stream_expr(e.dst._cuda_stream)}, __state->gpu_context->events[{e._cuda_event}], 0));""",
+                            cfg,
+                            state_id,
+                            [e.src, e.dst],
+                        )
+                    else:
+                        callsite_stream.write(
+                            f"DACE_GPU_CHECK({backend}StreamSynchronize({cudastream}));",
+                            cfg,
+                            state_id,
+                            [e.src, e.dst],
+                        )
                 # Otherwise, no synchronization necessary

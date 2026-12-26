@@ -1,14 +1,20 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
-import aenum
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+import copy
+import enum
 import json
-import numpy as np
+import pydoc
 import warnings
+from dataclasses import is_dataclass
+
+import numpy as np
+import sympy
+
 import dace.dtypes
-from dace import config
+from dace import attr_enum, config
+from dace.utils import until
 
 
-class SerializableObject(object):
-
+class SerializableObject:
     json_obj = {}
     typename = None
 
@@ -18,7 +24,7 @@ class SerializableObject(object):
 
     def to_json(self):
         retval = self.json_obj
-        retval['dace_unregistered'] = True
+        retval["dace_unregistered"] = True
         return retval
 
     @staticmethod
@@ -27,19 +33,19 @@ class SerializableObject(object):
 
 
 class NumpySerializer:
-    """ Helper class to load/store numpy arrays from JSON. """
+    """Helper class to load/store numpy arrays from JSON."""
 
     @staticmethod
     def from_json(json_obj, context=None):
         if json_obj is None:
             return None
-        if json_obj['type'] != 'ndarray':
-            raise TypeError('Object is not a numpy ndarray')
+        if json_obj["type"] != "ndarray":
+            raise TypeError("Object is not a numpy ndarray")
 
-        if 'dtype' in json_obj:
-            return np.array(json_obj['data'], dtype=json_obj['dtype'])
+        if "dtype" in json_obj:
+            return np.array(json_obj["data"], dtype=json_obj["dtype"])
 
-        return np.array(json_obj['data'])
+        return np.array(json_obj["data"])
 
     @staticmethod
     def to_json(obj):
@@ -51,7 +57,7 @@ class NumpySerializer:
         except KeyError:
             dtype_json = str(obj.dtype)
 
-        return {'type': 'ndarray', 'data': obj.tolist(), 'dtype': dtype_json}
+        return {"type": "ndarray", "data": obj.tolist(), "dtype": dtype_json}
 
 
 _DACE_SERIALIZE_TYPES = {
@@ -59,6 +65,7 @@ _DACE_SERIALIZE_TYPES = {
     "opaque": dace.dtypes.opaque,
     "pointer": dace.dtypes.pointer,
     "vector": dace.dtypes.vector,
+    "fixedlenarray": dace.dtypes.fixedlenarray,
     "callback": dace.dtypes.callback,
     "struct": dace.dtypes.struct,
     "ndarray": NumpySerializer,
@@ -66,13 +73,13 @@ _DACE_SERIALIZE_TYPES = {
     "string": dace.dtypes.string,
     "bool_": dace.dtypes.bool,
     "pyobject": dace.dtypes.pyobject,
-    "fixedlenarray": dace.dtypes.fixedlenarray,
     # All classes annotated with the make_properties decorator will register
     # themselves here.
 }
 
 
 def get_serializer(type_name):
+    type_name = until(type_name, ".")
     if type_name in _DACE_SERIALIZE_TYPES:
         return _DACE_SERIALIZE_TYPES[type_name]
 
@@ -81,8 +88,10 @@ def get_serializer(type_name):
     if type_name in basic_dtypes:
         return basic_dtypes[type_name]
 
-    raise KeyError(f'Serializer for type "{type_name}" was not found. Object type does not support serialization. '
-                   'Please implement serialization by decorating the class with ``@serializable``.')
+    raise KeyError(
+        f'Serializer for type "{type_name}" was not found. Object type does not support serialization. '
+        "Please implement serialization by decorating the class with ``@serializable``."
+    )
 
 
 # Decorator for objects that should be serializable, but don't call
@@ -106,7 +115,33 @@ def to_json(obj):
     elif isinstance(obj, np.ndarray):
         # Special case for external structures (numpy arrays)
         return NumpySerializer.to_json(obj)
-    elif isinstance(obj, aenum.Enum):
+    elif type(obj).__name__ == "SymExpr":
+        from dace import symbolic
+
+        return symbolic.serialize_symbolic(obj)
+    elif isinstance(obj, sympy.Basic):
+        from dace import symbolic
+
+        return symbolic.serialize_symbolic(obj)
+    elif is_dataclass(obj):
+        # Serialize dataclass as a dictionary
+        retval = {"type": type(obj).__name__}
+        for field in obj.__dataclass_fields__.values():
+            retval[field.name] = to_json(getattr(obj, field.name))
+        return retval
+    elif isinstance(obj, attr_enum.ExtensibleAttributeEnum):
+        if obj._is_template:
+            # Store the full dataclass representation for templates
+            return {"type": f"{obj.__class__.__name__}.{obj._name_}"}
+        elif is_dataclass(obj._value_):
+            # Store the full dataclass representation for instances
+            retval = to_json(obj._value_)
+            retval["type"] = f"{obj.__class__.__name__}.{obj._name_}"
+            return retval
+        else:
+            # Store just the name of this key
+            return obj._name_
+    elif isinstance(obj, enum.Enum):
         # Store just the name of this key
         return obj._name_
     else:
@@ -114,11 +149,37 @@ def to_json(obj):
         return str(obj)
 
 
+def _resolve_serializer(typename, obj):
+    """
+    Finds the class that can deserialize ``obj``. A type that is not registered yet, because its
+    module was not imported, is imported from the ``classpath`` field of ``obj`` if there is one
+    (as for library nodes).
+
+    :param typename: The value of the object's ``type`` field.
+    :param obj: The serialized object, consulted for a ``classpath`` fallback.
+    :return: The registered serializer.
+    :raises KeyError: If the type is unknown and no importable ``classpath`` names it.
+    """
+    try:
+        return get_serializer(typename)
+    except KeyError:
+        classpath = obj.get("classpath") if isinstance(obj, dict) else None
+        if not classpath:
+            raise
+        located = pydoc.locate(classpath)
+        if located is None:
+            raise
+        # Importing the module registered the type
+        return get_serializer(typename)
+
+
 def from_json(obj, context=None, known_type=None):
     if not isinstance(obj, dict):
         if known_type is not None:
             # For enums, resolve using the type if known
-            if issubclass(known_type, aenum.Enum) and isinstance(obj, str):
+            if issubclass(known_type, enum.Enum) and isinstance(obj, str):
+                return known_type[obj]
+            if issubclass(known_type, attr_enum.ExtensibleAttributeEnum) and isinstance(obj, str):
                 return known_type[obj]
             # If we can, convert from string
             if isinstance(obj, str):
@@ -130,20 +191,20 @@ def from_json(obj, context=None, known_type=None):
         return obj
     attr_type = None
     if "attributes" in obj:
-        tmp = obj['attributes']
+        tmp = obj["attributes"]
         if isinstance(tmp, dict):
             if "type" in tmp:
-                attr_type = tmp['type']
+                attr_type = tmp["type"]
         else:
             # The object was consumed previously
             try:
-                obj['type']
+                obj["type"]
             except KeyError:
                 return tmp
             # If a type is available, the parent element must also be parsed accordingly
 
     try:
-        t = obj['type']
+        t = obj["type"]
     except KeyError:
         t = attr_type
 
@@ -152,11 +213,20 @@ def from_json(obj, context=None, known_type=None):
 
     if t:
         try:
-            deserialized = get_serializer(t).from_json(obj, context=context)
+            serializer = _resolve_serializer(t, obj)
+            if is_dataclass(serializer):
+                # Special case for dataclasses
+                field_values = {}
+                for field in serializer.__dataclass_fields__.values():
+                    if field.name in obj:
+                        field_values[field.name] = from_json(obj[field.name], context, known_type=field.type)
+                deserialized = serializer(**field_values)
+            else:
+                deserialized = serializer.from_json(obj, context=context)
         except Exception as ex:
-            if config.Config.get_bool('testing', 'deserialize_exception'):
+            if config.Config.get_bool("testing", "deserialize_exception"):
                 raise
-            warnings.warn(f'Failed to deserialize element, {type(ex).__name__}: {ex}')
+            warnings.warn(f"Failed to deserialize element, {type(ex).__name__}: {ex}")
             deserialized = SerializableObject.from_json(obj, context=context, typename=t)
         return deserialized
 
@@ -169,8 +239,10 @@ def loads(*args, context=None, **kwargs):
     return from_json(loaded, context)
 
 
-def dumps(*args, **kwargs):
-    return json.dumps(*args, default=to_json, indent=2, **kwargs)
+def dumps(*args, readable=False, **kwargs):
+    if readable:
+        return json.dumps(*args, default=to_json, indent=2, **kwargs)
+    return json.dumps(*args, default=to_json, indent=None, separators=(",", ":"), **kwargs)
 
 
 def load(*args, context=None, **kwargs):
@@ -178,16 +250,22 @@ def load(*args, context=None, **kwargs):
     return from_json(loaded, context)
 
 
-def dump(*args, **kwargs):
-    return json.dump(*args, default=to_json, indent=2, **kwargs)
+def dump(*args, readable=False, **kwargs):
+    if readable:
+        return json.dump(*args, default=to_json, indent=2, **kwargs)
+    return json.dump(*args, default=to_json, indent=None, separators=(",", ":"), **kwargs)
 
 
 def all_properties_to_json(object_with_properties):
-    save_all_fields = config.Config.get_bool('testing', 'serialize_all_fields')
+    save_all_fields = config.Config.get_bool("testing", "serialize_all_fields")
     retdict = {}
     for x, v in object_with_properties.properties():
-        if not save_all_fields and v == x.default:  # Skip default fields
-            continue
+        if not save_all_fields:
+            is_default = v == x.default
+            if isinstance(is_default, np.ndarray):
+                is_default = np.all(is_default)
+            if is_default:  # Skip default fields
+                continue
         if not x.serialize_if(object_with_properties):
             continue
         retdict[x.attr_name] = x.to_json(v)
@@ -198,7 +276,7 @@ def all_properties_to_json(object_with_properties):
 def set_properties_from_json(object_with_properties, json_obj, context=None, ignore_properties=None):
     ignore_properties = ignore_properties or set()
     try:
-        attrs = json_obj['attributes']
+        attrs = json_obj["attributes"]
     except KeyError:
         attrs = json_obj
 
@@ -209,40 +287,46 @@ def set_properties_from_json(object_with_properties, json_obj, context=None, ign
         if prop_name in ignore_properties:
             continue
 
+        missing_prop = False
         try:
             val = attrs[prop_name]
             # Make sure we use all properties
             source_properties.remove(prop_name)
         except KeyError:
+            missing_prop = True
             # Allow a property to not be set if it has a default value
             # TODO: is this really the job of serialize?
             if prop.default is not None:
-                val = prop.default
+                # Prevent shared mutable defaults from being aliased across deserialized objects.
+                val = copy.deepcopy(prop.default)
             elif prop.allow_none:
                 val = None
             else:
-                raise KeyError("Missing property for object of type " + type(object_with_properties).__name__ + ": " +
-                               prop_name)
+                raise KeyError(
+                    "Missing property for object of type " + type(object_with_properties).__name__ + ": " + prop_name
+                )
 
-        if isinstance(val, dict):
-            val = prop.from_json(val, context)
-        else:
-            try:
+        if not missing_prop:
+            if isinstance(val, dict):
                 val = prop.from_json(val, context)
-            except TypeError as err:
-                # TODO: This seems to be called both from places where the
-                # dictionary has been fully deserialized, and on raw json
-                # objects. In the interest of time, we're not failing here, but
-                # should untangle this eventually
-                warnings.warn("Failed to parse object {}"
-                              " for property {} of type {}. Error was: {}".format(val, prop_name, prop, err))
-                raise
+            else:
+                try:
+                    val = prop.from_json(val, context)
+                except TypeError as err:
+                    # TODO: This seems to be called both from places where the
+                    # dictionary has been fully deserialized, and on raw json
+                    # objects. In the interest of time, we're not failing here, but
+                    # should untangle this eventually
+                    warnings.warn(
+                        f"Failed to parse object {val} for property {prop_name} of type {prop}. Error was: {err}"
+                    )
+                    raise
 
         setattr(object_with_properties, prop_name, val)
 
     remaining_properties = source_properties - ignore_properties
     # Ignore all metadata "properties" saved for editing
-    remaining_properties = set(prop for prop in remaining_properties if not prop.startswith('_meta'))
+    remaining_properties = {prop for prop in remaining_properties if not prop.startswith("_meta")}
     if len(remaining_properties) > 0:
         # TODO: elevate to error once #28 is fixed.
         warnings.warn("Unused properties: {}".format(", ".join(sorted(remaining_properties))))

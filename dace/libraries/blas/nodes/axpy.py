@@ -1,11 +1,13 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
-from dace.transformation.transformation import ExpandTransformation
-from dace.libraries.blas import environments
-from dace import (config, data as dt, dtypes, memlet as mm, SDFG, SDFGState, symbolic)
+from dace import SDFG, SDFGState
+from dace import data as dt
+from dace import memlet as mm
 from dace.frontend.common import op_repository as oprepo
+from dace.libraries.blas import blas_helpers
+from dace.transformation.transformation import ExpandTransformation
 
 
 @dace.library.expansion
@@ -22,8 +24,7 @@ class ExpandAxpyVectorized(ExpandTransformation):
         :param node: Node to expand.
         :param parent_state: State that the node is in.
         :param parent_sdfg: SDFG that the node is in.
-        :param schedule: The schedule to set on maps in the expansion. For FPGA
-                         expansion, this should be set to FPGA_Device.
+        :param schedule: The schedule to set on maps in the expansion.
         """
         node.validate(parent_sdfg, parent_state)
 
@@ -31,7 +32,7 @@ class ExpandAxpyVectorized(ExpandTransformation):
         y_outer = parent_sdfg.arrays[next(parent_state.in_edges_by_connector(node, "_y")).data.data]
         res_outer = parent_sdfg.arrays[next(parent_state.out_edges_by_connector(node, "_res")).data.data]
 
-        a = node.a
+        a, scale_inputs = blas_helpers.scale_term(node, "alpha", node.a)
         n = node.n / x_outer.dtype.veclen
 
         axpy_sdfg = dace.SDFG("axpy")
@@ -47,6 +48,7 @@ class ExpandAxpyVectorized(ExpandTransformation):
         axpy_sdfg.add_datadesc("_x", x_inner)
         axpy_sdfg.add_datadesc("_y", y_inner)
         axpy_sdfg.add_datadesc("_res", res_inner)
+        blas_helpers.add_scale_scalars(axpy_sdfg, node, parent_state, parent_sdfg)
 
         x_in = axpy_state.add_read("_x")
         y_in = axpy_state.add_read("_y")
@@ -54,55 +56,32 @@ class ExpandAxpyVectorized(ExpandTransformation):
 
         vec_map_entry, vec_map_exit = axpy_state.add_map("axpy", {"i": f"0:{n}"}, schedule=schedule)
 
-        axpy_tasklet = axpy_state.add_tasklet("axpy", ["x_conn", "y_conn"], ["z_conn"],
-                                              f"z_conn = {a} * x_conn + y_conn")
+        axpy_tasklet = axpy_state.add_tasklet(
+            "axpy", ["x_conn", "y_conn", *scale_inputs], ["z_conn"], f"z_conn = {a} * x_conn + y_conn"
+        )
 
         # Access container either as an array or as a stream
         index = "0" if isinstance(x_inner, dt.Stream) else "i"
-        axpy_state.add_memlet_path(x_in,
-                                   vec_map_entry,
-                                   axpy_tasklet,
-                                   dst_conn="x_conn",
-                                   memlet=dace.Memlet(f"_x[{index}]"))
+        axpy_state.add_memlet_path(
+            x_in, vec_map_entry, axpy_tasklet, dst_conn="x_conn", memlet=dace.Memlet(f"_x[{index}]")
+        )
 
         index = "0" if isinstance(y_inner, dt.Stream) else "i"
-        axpy_state.add_memlet_path(y_in,
-                                   vec_map_entry,
-                                   axpy_tasklet,
-                                   dst_conn="y_conn",
-                                   memlet=dace.Memlet(f"_y[{index}]"))
+        axpy_state.add_memlet_path(
+            y_in, vec_map_entry, axpy_tasklet, dst_conn="y_conn", memlet=dace.Memlet(f"_y[{index}]")
+        )
+
+        for connector, memlet in scale_inputs.items():
+            axpy_state.add_memlet_path(
+                axpy_state.add_read(memlet.data), vec_map_entry, axpy_tasklet, dst_conn=connector, memlet=memlet
+            )
 
         index = "0" if isinstance(res_inner, dt.Stream) else "i"
-        axpy_state.add_memlet_path(axpy_tasklet,
-                                   vec_map_exit,
-                                   z_out,
-                                   src_conn="z_conn",
-                                   memlet=dace.Memlet(f"_res[{index}]"))
+        axpy_state.add_memlet_path(
+            axpy_tasklet, vec_map_exit, z_out, src_conn="z_conn", memlet=dace.Memlet(f"_res[{index}]")
+        )
 
         return axpy_sdfg
-
-
-@dace.library.expansion
-class ExpandAxpyFpga(ExpandTransformation):
-    """
-    FPGA expansion which uses the generic implementation, but sets the map
-    schedule to be executed on FPGA.
-    """
-
-    environments = []
-
-    @staticmethod
-    def expansion(node, parent_state: SDFGState, parent_sdfg: SDFG, **kwargs):
-        """
-        :param node: Node to expand.
-        :param parent_state: State that the node is in.
-        :param parent_sdfg: SDFG that the node is in.
-        """
-        return ExpandAxpyVectorized.expansion(node,
-                                              parent_state,
-                                              parent_sdfg,
-                                              schedule=dace.ScheduleType.FPGA_Device,
-                                              **kwargs)
 
 
 @dace.library.node
@@ -116,30 +95,28 @@ class Axpy(dace.sdfg.nodes.LibraryNode):
     # Global properties
     implementations = {
         "pure": ExpandAxpyVectorized,
-        "fpga": ExpandAxpyFpga,
     }
     default_implementation = None
 
     # Object fields
-    a = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("a"))
-    n = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("n"))
+    a = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("a"), category="Semantics")
+    n = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("n"), category="Semantics")
 
     def __init__(self, name, a=None, n=None, *args, **kwargs):
         super().__init__(name, *args, inputs={"_x", "_y"}, outputs={"_res"}, **kwargs)
-        self.a = a or dace.symbolic.symbol("a")
+        self.a = dace.symbolic.symbol("a") if a is None else blas_helpers.real_scale(a)
         self.n = n or dace.symbolic.symbol("n")
 
     def compare(self, other):
 
-        if (self.veclen == other.veclen and self.implementation == other.implementation):
-
+        if self.veclen == other.veclen and self.implementation == other.implementation:
             return True
         else:
             return False
 
     def validate(self, sdfg, state):
 
-        in_edges = state.in_edges(self)
+        in_edges = blas_helpers.data_in_edges(self, state)
         if len(in_edges) != 2:
             raise ValueError("Expected exactly two inputs to axpy")
 
@@ -160,26 +137,27 @@ class Axpy(dace.sdfg.nodes.LibraryNode):
         if size != out_memlet.subset.size():
             raise ValueError("Output of axpy must have same size as input")
 
-        if (in_memlets[0].wcr is not None or in_memlets[1].wcr is not None or out_memlet.wcr is not None):
+        if in_memlets[0].wcr is not None or in_memlets[1].wcr is not None or out_memlet.wcr is not None:
             raise ValueError("WCR on axpy memlets not supported")
 
         return True
 
 
 # Numpy replacement
-@oprepo.replaces('dace.libraries.blas.axpy')
-@oprepo.replaces('dace.libraries.blas.Axpy')
-def axpy_libnode(pv: 'ProgramVisitor', sdfg: SDFG, state: SDFGState, a, x, y, result):
+@oprepo.replaces("dace.libraries.blas.axpy")
+@oprepo.replaces("dace.libraries.blas.Axpy")
+def axpy_libnode(pv: "ProgramVisitor", sdfg: SDFG, state: SDFGState, a, x, y, result):
     # Add nodes
     x_in, y_in = (state.add_read(name) for name in (x, y))
     res = state.add_write(result)
 
-    libnode = Axpy('axpy', a=a)
+    libnode = Axpy("axpy")
     state.add_node(libnode)
+    libnode.a = blas_helpers.connect_scale(sdfg, state, libnode, "alpha", a)
 
     # Connect nodes
-    state.add_edge(x_in, None, libnode, '_x', mm.Memlet(x))
-    state.add_edge(y_in, None, libnode, '_y', mm.Memlet(y))
-    state.add_edge(libnode, '_res', res, None, mm.Memlet(result))
+    state.add_edge(x_in, None, libnode, "_x", mm.Memlet(x))
+    state.add_edge(y_in, None, libnode, "_y", mm.Memlet(y))
+    state.add_edge(libnode, "_res", res, None, mm.Memlet(result))
 
     return []

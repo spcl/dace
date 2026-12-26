@@ -1,10 +1,10 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
-import dace
 import numpy as np
 import pytest
-from typing import Tuple
 
+import dace
 from dace.sdfg.validation import InvalidSDFGError
+
 
 def single_retval_sdfg() -> dace.SDFG:
 
@@ -21,11 +21,11 @@ def tuple_retval_sdfg() -> dace.SDFG:
 
     # This can not be used, as the frontend promotes the two scalars inside the tuple
     #  to arrays of length one.
-    #@dace.program(auto_optimize=False, recreate_sdfg=True)
-    #def testee(
+    # @dace.program(auto_optimize=False, recreate_sdfg=True)
+    # def testee(
     #    a: dace.float64,
     #    b: dace.float64,
-    #) -> Tuple[dace.float64, dace.float64]:
+    # ) -> Tuple[dace.float64, dace.float64]:
     #    return a + b, a - b
 
     sdfg = dace.SDFG("scalar_tuple_return")
@@ -39,25 +39,19 @@ def tuple_retval_sdfg() -> dace.SDFG:
 
     for iout, ops in enumerate(["+", "-"]):
         tskl = state.add_tasklet(
-                "work",
-                inputs={"__in0", "__in1"},
-                outputs={"__out"},
-                code=f"__out0 = __in0 {ops} __in1",
+            "work",
+            inputs={"__in0", "__in1"},
+            outputs={"__out"},
+            code=f"__out0 = __in0 {ops} __in1",
         )
         for isrc, src in enumerate(anames):
-            state.add_edge(
-                acnodes[src],
-                None,
-                tskl,
-                f"__in{isrc}",
-                dace.Memlet.simple(src, "0")
-            )
+            state.add_edge(acnodes[src], None, tskl, f"__in{isrc}", dace.Memlet.simple(src, "0"))
         state.add_edge(
-                tskl,
-                "__out",
-                state.add_write(f"__return_{iout}"),
-                None,
-                dace.Memlet.simple(f"__return_{iout}", "0"),
+            tskl,
+            "__out",
+            state.add_write(f"__return_{iout}"),
+            None,
+            dace.Memlet.simple(f"__return_{iout}", "0"),
         )
     return sdfg
 
@@ -79,11 +73,7 @@ def test_scalar_return():
 def test_scalar_return_tuple():
 
     sdfg = tuple_retval_sdfg()
-    assert all(
-        isinstance(desc, dace.data.Scalar)
-        for name, desc in sdfg.arrays.items()
-        if name.startswith("__return")
-    )
+    assert all(isinstance(desc, dace.data.Scalar) for name, desc in sdfg.arrays.items() if name.startswith("__return"))
 
     sdfg.validate()
     a, b = np.float64(23.9), np.float64(10.0)

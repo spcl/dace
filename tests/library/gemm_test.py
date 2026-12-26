@@ -1,25 +1,25 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
-import pytest
-import warnings
+# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
 import itertools
-import sys
-import dace
 import random
+import sys
+
 import numpy as np
-from dace.codegen.exceptions import CompilerConfigurationError, CompilationError
+import pytest
+
+import dace
 from dace.libraries.blas import Gemm
 
-M = dace.symbol('M')
-K = dace.symbol('K')
-N = dace.symbol('N')
-L = dace.symbol('L')
-O = dace.symbol('O')
+M = dace.symbol("M")
+K = dace.symbol("K")
+N = dace.symbol("N")
+L = dace.symbol("L")
+O = dace.symbol("O")
 
 
 @pytest.mark.parametrize(
-    ('implementation', ),
-    [('pure', ), pytest.param('MKL', marks=pytest.mark.mkl),
-     pytest.param('cuBLAS', marks=pytest.mark.gpu)])
+    ("implementation",),
+    [("pure",), pytest.param("MKL", marks=pytest.mark.mkl), pytest.param("cuBLAS", marks=pytest.mark.gpu)],
+)
 def test_gemm_no_c(implementation):
 
     Gemm.default_implementation = implementation
@@ -49,30 +49,66 @@ def create_gemm_sdfg(dtype, A_shape, B_shape, C_shape, Y_shape, transA, transB, 
     rB = state.add_read("B")
     wC = state.add_write("C")
 
-    libnode = Gemm('_Gemm_', transA=transA, transB=transB, alpha=alpha, beta=beta)
+    libnode = Gemm("_Gemm_", transA=transA, transB=transB, alpha=alpha, beta=beta)
     libnode.implementation = implementation
     state.add_node(libnode)
 
-    state.add_edge(rA, None, libnode, '_a', dace.Memlet.from_array(A, A_arr))
-    state.add_edge(rB, None, libnode, '_b', dace.Memlet.from_array(B, B_arr))
-    state.add_edge(libnode, '_c', wC, None, dace.Memlet.from_array(C, C_arr))
+    state.add_edge(rA, None, libnode, "_a", dace.Memlet.from_array(A, A_arr))
+    state.add_edge(rB, None, libnode, "_b", dace.Memlet.from_array(B, B_arr))
+    state.add_edge(libnode, "_c", wC, None, dace.Memlet.from_array(C, C_arr))
     if beta != 0.0:
-        rC = state.add_read('C')
-        state.add_edge(rC, None, libnode, '_cin', dace.Memlet.from_array(C, C_arr))
+        rC = state.add_read("C")
+        state.add_edge(rC, None, libnode, "_c", dace.Memlet.from_array(C, C_arr))
 
     return sdfg
 
 
-def run_test(implementation,
-             M=25,
-             N=24,
-             K=23,
-             complex=False,
-             transA=False,
-             transB=False,
-             alpha=1.0,
-             beta=1.0,
-             C_shape=["M", "N"]):
+_impls = ["pure", pytest.param("MKL", marks=pytest.mark.mkl), pytest.param("cuBLAS", marks=pytest.mark.gpu)]
+_param_grid_trans = dict(
+    transA=[True, False],
+    transB=[True, False],
+)
+_param_grid_scalars = dict(
+    alpha=[1.0, 0.0, random.random()],
+    beta=[1.0, 0.0, random.random()],
+)
+_param_grid_complex = dict(
+    complex=[True],
+    alpha=[random.random(), complex(random.random(), random.random())],
+    beta=[random.random(), complex(random.random(), random.random())],
+)
+
+_param_grid_broadcast_C = dict(
+    alpha=[random.random()],
+    beta=[random.random()],
+    C_shape=[None, ["M", "N"], ["M", 1], ["N"], [1, "N"]],
+)
+
+
+def params_generator(grid):
+    keys, values = zip(*grid.items())
+    for v in itertools.product(*values):
+        params = dict(zip(keys, v))
+        yield params
+
+
+_test_params = []
+for param_grid in [_param_grid_trans, _param_grid_scalars, _param_grid_complex, _param_grid_broadcast_C]:
+    for params in params_generator(param_grid):
+        print("Testing params:", params)
+        _test_params.append(params)
+
+
+def _do_test_gemm(implementation, params):
+    M = params.get("M", 25)
+    N = params.get("N", 24)
+    K = params.get("K", 23)
+    complex = params.get("complex", False)
+    transA = params.get("transA", False)
+    transB = params.get("transB", False)
+    alpha = params.get("alpha", 1.0)
+    beta = params.get("beta", 1.0)
+    C_shape = params.get("C_shape", ["M", "N"])
 
     if C_shape is not None:
         replace_map = dict(M=M, N=N)
@@ -80,8 +116,13 @@ def run_test(implementation,
 
     # unique name for sdfg
     C_str = "None" if C_shape is None else (str(C_shape[0]) if len(C_shape) == 1 else f"{C_shape[0]}_{C_shape[1]}")
-    sdfg_name = f"{implementation}_{M}_{N}_{K}_{complex}_{transA}_{transB}_{alpha}_{beta}_{C_str}".replace(
-        ".", "_dot_").replace("+", "_plus_").replace("-", "_minus_").replace("(", "").replace(")", "")
+    sdfg_name = (
+        f"{implementation}_{M}_{N}_{K}_{complex}_{transA}_{transB}_{alpha}_{beta}_{C_str}".replace(".", "_dot_")
+        .replace("+", "_plus_")
+        .replace("-", "_minus_")
+        .replace("(", "")
+        .replace(")", "")
+    )
 
     # shape of the transposed arrays
     A_shape = trans_A_shape = [M, K]
@@ -95,7 +136,7 @@ def run_test(implementation,
     if transB:
         B_shape = list(reversed(trans_B_shape))
 
-    print(f'Matrix multiplication {M}x{K}x{N} (alpha={alpha}, beta={beta})')
+    print(f"Matrix multiplication {M}x{K}x{N} (alpha={alpha}, beta={beta})")
 
     np_dtype = np.complex64 if complex else np.float32
 
@@ -118,8 +159,19 @@ def run_test(implementation,
 
     Y_regression = numpy_gemm(A, B, C, transA, transB, alpha, beta)
 
-    sdfg = create_gemm_sdfg(dace.complex64 if complex else dace.float32, A_shape, B_shape, C_shape, Y_shape, transA,
-                            transB, alpha, beta, implementation, sdfg_name)
+    sdfg = create_gemm_sdfg(
+        dace.complex64 if complex else dace.float32,
+        A_shape,
+        B_shape,
+        C_shape,
+        Y_shape,
+        transA,
+        transB,
+        alpha,
+        beta,
+        implementation,
+        sdfg_name,
+    )
 
     if C_shape is not None:
         Y[:] = C
@@ -132,48 +184,24 @@ def run_test(implementation,
     assert diff <= 1e-5
 
 
-@pytest.mark.parametrize(
-    ('implementation', ),
-    [('pure', ), pytest.param('MKL', marks=pytest.mark.mkl),
-     pytest.param('cuBLAS', marks=pytest.mark.gpu)])
-def test_library_gemm(implementation):
-    param_grid_trans = dict(
-        transA=[True, False],
-        transB=[True, False],
-    )
-    param_grid_scalars = dict(
-        alpha=[1.0, 0.0, random.random()],
-        beta=[1.0, 0.0, random.random()],
-    )
-    param_grid_complex = dict(
-        complex=[True],
-        alpha=[random.random(), complex(random.random(), random.random())],
-        beta=[random.random(), complex(random.random(), random.random())],
-    )
+@pytest.mark.parametrize("params", _test_params)
+def do_test_pure(params):
+    impl = "pure"
+    _do_test_gemm(impl, params)
 
-    param_grid_broadcast_C = dict(
-        alpha=[random.random()],
-        beta=[random.random()],
-        C_shape=[None, ["M", "N"], ["M", 1], ["N"], [1, "N"]],
-    )
 
-    param_grids = [param_grid_trans, param_grid_scalars, param_grid_complex, param_grid_broadcast_C]
+@pytest.mark.gpu
+@pytest.mark.parametrize("params", _test_params)
+def do_test_cuBLAS(params):
+    impl = "cuBLAS"
+    _do_test_gemm(impl, params)
 
-    def params_generator(grid):
-        keys, values = zip(*grid.items())
-        for v in itertools.product(*values):
-            params = dict(zip(keys, v))
-            yield params
 
-    print("Testing implementation {}...".format(implementation))
-    try:
-        for param_grid in param_grids:
-            for params in params_generator(param_grid):
-                print("Testing params:", params)
-                run_test(implementation, **params)
-    except (CompilerConfigurationError, CompilationError):
-        warnings.warn("Configuration/compilation failed, library missing or "
-                      "misconfigured, skipping test for {}.".format(implementation))
+@pytest.mark.mkl
+@pytest.mark.parametrize("params", _test_params)
+def do_test_mkl(params):
+    impl = "MKL"
+    _do_test_gemm(impl, params)
 
 
 def test_gemm_symbolic():
@@ -187,14 +215,15 @@ def test_gemm_symbolic():
     rB = state.add_read("B")
     wC = state.add_write("C")
 
-    libnode = Gemm('_Gemm_', transA=False, transB=False, alpha=1.0, beta=0.0)
-    state.add_node(libnode)
+    with pytest.warns(match="may not match"):
+        libnode = Gemm("_Gemm_", transA=False, transB=False, alpha=1.0, beta=0.0)
+        state.add_node(libnode)
 
-    state.add_edge(rA, None, libnode, '_a', dace.Memlet.from_array(A, A_arr))
-    state.add_edge(rB, None, libnode, '_b', dace.Memlet.from_array(B, B_arr))
-    state.add_edge(libnode, '_c', wC, None, dace.Memlet.from_array(C, C_arr))
+        state.add_edge(rA, None, libnode, "_a", dace.Memlet.from_array(A, A_arr))
+        state.add_edge(rB, None, libnode, "_b", dace.Memlet.from_array(B, B_arr))
+        state.add_edge(libnode, "_c", wC, None, dace.Memlet.from_array(C, C_arr))
 
-    sdfg.validate()
+        sdfg.validate()
 
 
 def test_gemm_symbolic_1():
@@ -208,22 +237,21 @@ def test_gemm_symbolic_1():
     rB = state.add_read("B")
     wC = state.add_write("C")
 
-    libnode = Gemm('_Gemm_', transA=False, transB=False, alpha=1.0, beta=0.0)
+    libnode = Gemm("_Gemm_", transA=False, transB=False, alpha=1.0, beta=0.0)
     state.add_node(libnode)
 
-    state.add_edge(rA, None, libnode, '_a', dace.Memlet.from_array(A, A_arr))
-    state.add_edge(rB, None, libnode, '_b', dace.Memlet.from_array(B, B_arr))
-    state.add_edge(libnode, '_c', wC, None, dace.Memlet.from_array(C, C_arr))
+    state.add_edge(rA, None, libnode, "_a", dace.Memlet.from_array(A, A_arr))
+    state.add_edge(rB, None, libnode, "_b", dace.Memlet.from_array(B, B_arr))
+    state.add_edge(libnode, "_c", wC, None, dace.Memlet.from_array(C, C_arr))
 
-    try:
+    with pytest.raises(dace.sdfg.InvalidSDFGError):
         sdfg.validate()
-    except dace.sdfg.InvalidSDFGError:
-        pass
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == 'gpu':
-        test_library_gemm('cuBLAS')
+    if len(sys.argv) > 1 and sys.argv[1] == "gpu":
+        for params in _test_params:
+            _do_test_gemm("cuBLAS", params)
     # test_library_gemm('pure')
     # test_library_gemm('MKL')
     test_gemm_symbolic()

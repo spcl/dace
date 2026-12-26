@@ -8,7 +8,7 @@ development and the code review process.
 
 We follow the [Google Python Style Guide](https://google.github.io/styleguide/pyguide.html), with a few notable exceptions:
 
-* **"Power Features"**: We like Python power features. We use them both externally (to make the Python/Numpy frontend easy to use) and internally. Use of any Python power feature that increases productivity is allowed. 
+* **"Power Features"**: We like Python power features. We use them both externally (to make the Python/Numpy frontend easy to use) and internally. Use of any Python power feature that increases productivity is allowed.
     * **Note on compatibility**: DaCe currently supports Python versions 3.6 and above, please make sure that the feature is supported in those versions, and if not ([dataclasses](https://docs.python.org/3/library/dataclasses.html) for example), please make sure to add a backwards-compatibility dependency. [Example](https://github.com/spcl/dace/blob/205d7c911a74e507d2fcbcc4b6cb5819b026648a/setup.py#L71)
 * **Type Hints**: New functions must include proper Python [typing information](https://docs.python.org/3/library/typing.html), in order to support type checking and smoother development.
 * **Importing classes and functions directly**: This is disallowed, with the exception of directly importing the following main graph components (which are heavily reused throughout the framework): `SDFG, SDFGState, Memlet, InterstateEdge`.
@@ -38,13 +38,43 @@ def example_function(param_a: str, *args: Optional[SDFG]) -> bool:
     ...
 ```
 
+For automatic styling, we rely on [pre-commit](https://pre-commit.com/) and use [ruff](https://docs.astral.sh/ruff/) as both the formatter (`ruff format`) and the linter (`ruff check`). Settings live in `ruff.toml`.
+**Please run `pre-commit` before making your pull request ready for review.**
 
-For automatic styling, we use the [yapf](https://github.com/google/yapf) file formatter.
-**Please run `yapf` before making your pull request ready for review.**
+```bash
+pre-commit run --all-files
+```
+
+Formatting will be evaluated as part of CI and you won't be able to merge unless formatting issues are resolved. `uv sync` will automatically install `pre-commit` and `ruff` as part of the `dev` dependency group. For contributors, we recommend to run
+
+```bash
+uv sync
+source .venv/bin/activate
+```
+
+to get an editable install with all dev dependencies. Add `--extra ml` for optional dace-ml support.
+
+One way to always ensure consistency with our coding standards is to install pre-commit hooks, which will check formatting issues of changed files before every commit. If you wish to do so, run
+
+```bash
+pre-commit install
+```
+
+to install the `git` hooks for this repository.
+
+### Bulk reformats and `git blame`
+
+Repository-wide reformats are listed in `.git-blame-ignore-revs`. GitHub applies that file
+automatically, so blame views on github.com already skip them. To get the same behavior
+locally, run once:
+
+```bash
+git config blame.ignoreRevsFile .git-blame-ignore-revs
+```
 
 ## Tests
 
-We use [pytest](https://www.pytest.org/) for our testing infrastructure. All tests under the `tests/` folder 
+We use [pytest](https://www.pytest.org/) for our testing infrastructure. All tests under the `tests/` folder
 (and any subfolders within) are automatically read and run. The files must be under the right subfolder
 based on the component being tested (e.g., `tests/sdfg/` for IR-related tests), and must have the right
 suffix: either `*_test.py` or `*_cudatest.py`. See [pytest.ini](https://github.com/spcl/dace/blob/main/pytest.ini)
@@ -61,7 +91,7 @@ and must also be commented out at the main section at the bottom of the file.
 Please refrain from adding new dependencies unless necessary. If they are necessary,
 indicate the reason in the pull request description. Prefer dependencies
 available in standard repositories (such as [PyPI](https://pypi.org/)) over git
-repositories. Add dependencies both to the [setup.py](setup.py) and [requirements.txt](requirements.txt) files.
+repositories.
 
 ## File Heading
 
@@ -86,4 +116,3 @@ Use Python docstrings for function/class/file documentation. Since we use [Sphin
 
 File documentation is mostly one or a few sentences documenting the purpose and elements
 in a file. If your file contains more than one class/function, which share a general theme that should be documented, include a docstring for the Python file containing a general explanation (and ideally an example of the topic). [Example](dace/codegen/control_flow.py)
-

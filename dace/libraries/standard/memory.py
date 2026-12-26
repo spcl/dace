@@ -13,7 +13,7 @@ def aligned_ndarray(arr, alignment=64):
     """
     Allocates a and returns a copy of ``arr`` as an ``alignment``-byte aligned
     array. Useful for aligned vectorized access.
-    
+
     Based on https://stackoverflow.com/a/20293172/6489142
     """
     if (arr.ctypes.data % alignment) == 0:
@@ -22,7 +22,7 @@ def aligned_ndarray(arr, alignment=64):
     extra = alignment // arr.itemsize
     buf = np.empty(arr.size + extra, dtype=arr.dtype)
     ofs = (-buf.ctypes.data % alignment) // arr.itemsize
-    result = buf[ofs:ofs + arr.size].reshape(arr.shape)
+    result = buf[ofs : ofs + arr.size].reshape(arr.shape)
     np.copyto(result, arr)
     assert (result.ctypes.data % alignment) == 0
     return result

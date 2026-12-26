@@ -1,14 +1,17 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
 
 import warnings
-import dace
+
 import pytest
 
+import dace
+
+
 def test_memlet_range_not_overlap_ranges():
-    sdfg = dace.SDFG('memlet_range_not_overlap_ranges')
+    sdfg = dace.SDFG("memlet_range_not_overlap_ranges")
     state = sdfg.add_state()
     N = dace.symbol("N", dtype=dace.int32)
-    sdfg.add_array("A", (N//2,), dace.int32)
+    sdfg.add_array("A", (N // 2,), dace.int32)
     A = state.add_access("A")
     sdfg.add_array("B", (N,), dace.int32)
     B = state.add_access("B")
@@ -20,7 +23,7 @@ def test_memlet_range_not_overlap_ranges():
         map_ranges={"k": "0:N//2"},
         external_edges=True,
         input_nodes={"A": A},
-        output_nodes={"B": B}
+        output_nodes={"B": B},
     )
     state.add_mapped_tasklet(
         name="second_tasklet",
@@ -30,7 +33,7 @@ def test_memlet_range_not_overlap_ranges():
         map_ranges={"k": "0:N//2"},
         external_edges=True,
         input_nodes={"A": A},
-        output_nodes={"B": B}
+        output_nodes={"B": B},
     )
 
     with warnings.catch_warnings():
@@ -40,7 +43,7 @@ def test_memlet_range_not_overlap_ranges():
 
 
 def test_memlet_range_write_write_overlap_ranges():
-    sdfg = dace.SDFG('memlet_range_overlap_ranges')
+    sdfg = dace.SDFG("memlet_range_overlap_ranges")
     state = sdfg.add_state()
     N = dace.symbol("N", dtype=dace.int32)
     sdfg.add_array("A", (N,), dace.int32)
@@ -55,7 +58,7 @@ def test_memlet_range_write_write_overlap_ranges():
         map_ranges={"k": "0:N"},
         external_edges=True,
         input_nodes={"A": A},
-        output_nodes={"B": B}
+        output_nodes={"B": B},
     )
     state.add_mapped_tasklet(
         name="second_tasklet",
@@ -65,15 +68,16 @@ def test_memlet_range_write_write_overlap_ranges():
         map_ranges={"k": "0:N"},
         external_edges=True,
         input_nodes={"A": A},
-        output_nodes={"B": B}
+        output_nodes={"B": B},
     )
 
     with pytest.warns(UserWarning):
         with dace.config.set_temporary("experimental.check_race_conditions", value=True):
             sdfg.validate()
 
+
 def test_memlet_range_write_read_overlap_ranges():
-    sdfg = dace.SDFG('memlet_range_write_read_overlap_ranges')
+    sdfg = dace.SDFG("memlet_range_write_read_overlap_ranges")
     state = sdfg.add_state()
     N = dace.symbol("N", dtype=dace.int32)
     sdfg.add_array("A", (N,), dace.int32)
@@ -91,7 +95,7 @@ def test_memlet_range_write_read_overlap_ranges():
         map_ranges={"k": "0:N"},
         external_edges=True,
         input_nodes={"A": A_read},
-        output_nodes={"B": B}
+        output_nodes={"B": B},
     )
     state.add_mapped_tasklet(
         name="second_tasklet",
@@ -101,15 +105,16 @@ def test_memlet_range_write_read_overlap_ranges():
         map_ranges={"k": "0:N"},
         external_edges=True,
         input_nodes={"C": C},
-        output_nodes={"A": A_write}
+        output_nodes={"A": A_write},
     )
 
     with pytest.warns(UserWarning):
-        with dace.config.set_temporary('experimental', 'check_race_conditions', value=True):
+        with dace.config.set_temporary("experimental", "check_race_conditions", value=True):
             sdfg.validate()
 
+
 def test_memlet_overlap_ranges_two_access_nodes():
-    sdfg = dace.SDFG('memlet_range_write_read_overlap_ranges')
+    sdfg = dace.SDFG("memlet_range_write_read_overlap_ranges")
     state = sdfg.add_state()
     N = dace.symbol("N", dtype=dace.int32)
     sdfg.add_array("A", (N,), dace.int32)
@@ -127,7 +132,7 @@ def test_memlet_overlap_ranges_two_access_nodes():
         map_ranges={"k": "0:N"},
         external_edges=True,
         input_nodes={"A": A1},
-        output_nodes={"B": B1}
+        output_nodes={"B": B1},
     )
     state.add_mapped_tasklet(
         name="second_tasklet",
@@ -137,20 +142,21 @@ def test_memlet_overlap_ranges_two_access_nodes():
         map_ranges={"k": "0:N"},
         external_edges=True,
         input_nodes={"A": A2},
-        output_nodes={"B": B2}
+        output_nodes={"B": B2},
     )
 
     with pytest.warns(UserWarning):
-        with dace.config.set_temporary('experimental', 'check_race_conditions', value=True):
+        with dace.config.set_temporary("experimental", "check_race_conditions", value=True):
             sdfg.validate()
 
+
 def test_memlet_overlap_symbolic_ranges():
-    sdfg = dace.SDFG('memlet_overlap_symbolic_ranges')
+    sdfg = dace.SDFG("memlet_overlap_symbolic_ranges")
     state = sdfg.add_state()
     N = dace.symbol("N", dtype=dace.int32)
-    sdfg.add_array("A", (2*N,), dace.int32)
+    sdfg.add_array("A", (2 * N,), dace.int32)
     A = state.add_access("A")
-    sdfg.add_array("B", (2*N,), dace.int32)
+    sdfg.add_array("B", (2 * N,), dace.int32)
     B = state.add_access("B")
 
     state.add_mapped_tasklet(
@@ -161,7 +167,7 @@ def test_memlet_overlap_symbolic_ranges():
         map_ranges={"k": "0:N"},
         external_edges=True,
         input_nodes={"A": A},
-        output_nodes={"B": B}
+        output_nodes={"B": B},
     )
     state.add_mapped_tasklet(
         name="second_tasklet",
@@ -171,15 +177,16 @@ def test_memlet_overlap_symbolic_ranges():
         map_ranges={"k": "0:2*N"},
         external_edges=True,
         input_nodes={"A": A},
-        output_nodes={"B": B}
+        output_nodes={"B": B},
     )
 
     with pytest.warns(UserWarning):
-        with dace.config.set_temporary('experimental', 'check_race_conditions', value=True):
+        with dace.config.set_temporary("experimental", "check_race_conditions", value=True):
             sdfg.validate()
 
+
 def test_constant_memlet_overlap():
-    sdfg = dace.SDFG('constant_memlet_overlap')
+    sdfg = dace.SDFG("constant_memlet_overlap")
     state = sdfg.add_state()
     sdfg.add_array("A", (12,), dace.int32)
     A = state.add_access("A")
@@ -194,7 +201,7 @@ def test_constant_memlet_overlap():
         map_ranges={"k": "3:10"},
         external_edges=True,
         input_nodes={"A": A},
-        output_nodes={"B": B}
+        output_nodes={"B": B},
     )
     state.add_mapped_tasklet(
         name="second_tasklet",
@@ -204,15 +211,16 @@ def test_constant_memlet_overlap():
         map_ranges={"k": "6:12"},
         external_edges=True,
         input_nodes={"A": A},
-        output_nodes={"B": B}
+        output_nodes={"B": B},
     )
 
     with pytest.warns(UserWarning):
-        with dace.config.set_temporary('experimental', 'check_race_conditions', value=True):
+        with dace.config.set_temporary("experimental", "check_race_conditions", value=True):
             sdfg.validate()
 
+
 def test_constant_memlet_almost_overlap():
-    sdfg = dace.SDFG('constant_memlet_almost_overlap')
+    sdfg = dace.SDFG("constant_memlet_almost_overlap")
     state = sdfg.add_state()
     sdfg.add_array("A", (20,), dace.int32)
     A = state.add_access("A")
@@ -227,7 +235,7 @@ def test_constant_memlet_almost_overlap():
         map_ranges={"k": "3:10"},
         external_edges=True,
         input_nodes={"A": A},
-        output_nodes={"B": B}
+        output_nodes={"B": B},
     )
     state.add_mapped_tasklet(
         name="second_tasklet",
@@ -237,16 +245,17 @@ def test_constant_memlet_almost_overlap():
         map_ranges={"k": "10:20"},
         external_edges=True,
         input_nodes={"A": A},
-        output_nodes={"B": B}
+        output_nodes={"B": B},
     )
 
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
-        with dace.config.set_temporary('experimental', 'check_race_conditions', value=True):
+        with dace.config.set_temporary("experimental", "check_race_conditions", value=True):
             sdfg.validate()
 
+
 def test_elementwise_map():
-    sdfg = dace.SDFG('elementwise_map')
+    sdfg = dace.SDFG("elementwise_map")
     state = sdfg.add_state()
     sdfg.add_array("A", (20,), dace.int32)
     A_read = state.add_read("A")
@@ -260,16 +269,17 @@ def test_elementwise_map():
         map_ranges={"k": "0:20"},
         external_edges=True,
         input_nodes={"A": A_read},
-        output_nodes={"A": A_write}
+        output_nodes={"A": A_write},
     )
 
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
-        with dace.config.set_temporary('experimental', 'check_race_conditions', value=True):
+        with dace.config.set_temporary("experimental", "check_race_conditions", value=True):
             sdfg.validate()
 
+
 def test_memlet_overlap_with_wcr():
-    sdfg = dace.SDFG('memlet_overlap_with_wcr')
+    sdfg = dace.SDFG("memlet_overlap_with_wcr")
     state = sdfg.add_state()
     sdfg.add_array("A", (20,), dace.int32)
     sdfg.add_array("B", (1,), dace.int32)
@@ -284,7 +294,7 @@ def test_memlet_overlap_with_wcr():
         map_ranges={"k": "0:20"},
         external_edges=True,
         input_nodes={"A": A},
-        output_nodes={"B": B}
+        output_nodes={"B": B},
     )
 
     state.add_mapped_tasklet(
@@ -295,16 +305,16 @@ def test_memlet_overlap_with_wcr():
         map_ranges={"k": "0:20"},
         external_edges=True,
         input_nodes={"A": A},
-        output_nodes={"B": B}
+        output_nodes={"B": B},
     )
 
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
-        with dace.config.set_temporary('experimental', 'check_race_conditions', value=True):
+        with dace.config.set_temporary("experimental", "check_race_conditions", value=True):
             sdfg.validate()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     test_memlet_range_not_overlap_ranges()
     test_memlet_range_write_write_overlap_ranges()
     test_memlet_range_write_read_overlap_ranges()

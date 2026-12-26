@@ -50,4 +50,4 @@ class AST_Comment(AST_Node):
     def __repr__(self):
         text = self.text
         text = text.encode("unicode_escape").decode("utf-8")
-        return "AST_Comment(\"" + text + "\")"
+        return 'AST_Comment("' + text + '")'

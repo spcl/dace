@@ -1,20 +1,17 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
-""" Inline multi-state SDFGs. """
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Inline multi-state SDFGs."""
 
-from copy import deepcopy as dc
 import itertools
-from typing import Dict, List
+from copy import deepcopy as dc
 
-from dace import Memlet, symbolic, dtypes, subsets
-from dace.sdfg import nodes
-from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg import InterstateEdge, SDFG, SDFGState
-from dace.sdfg import utils as sdutil, infer_types
-from dace.sdfg.replace import replace_datadesc_names, replace_properties_dict
-from dace.transformation import transformation, helpers
+from dace import Memlet, data, symbolic, utils
 from dace.properties import make_properties
-from dace import data
-from dace.sdfg.state import LoopRegion, ReturnBlock, StateSubgraphView
+from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias, nodes
+from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.replace import rename_clashing_tasklet_connectors, replace_datadesc_names, replace_properties_dict
+from dace.sdfg.state import LoopRegion, ReturnBlock
+from dace.transformation import helpers, transformation
 
 
 @make_properties
@@ -37,13 +34,17 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         return [sdutil.node_path_graph(cls.nested_sdfg)]
 
     @staticmethod
-    def _check_strides(inner_strides: List[symbolic.SymbolicType], outer_strides: List[symbolic.SymbolicType],
-                       memlet: Memlet, nested_sdfg: nodes.NestedSDFG) -> bool:
+    def _check_strides(
+        inner_strides: list[symbolic.SymbolicType],
+        outer_strides: list[symbolic.SymbolicType],
+        memlet: Memlet,
+        nested_sdfg: nodes.NestedSDFG,
+    ) -> bool:
         """
         Returns True if the strides of the inner array can be matched
         to the strides of the outer array upon inlining. Takes into
         consideration memlet (un)squeeze and nested SDFG symbol mapping.
-        
+
         :param inner_strides: The strides of the array inside the nested SDFG.
         :param outer_strides: The strides of the array in the external SDFG.
         :param nested_sdfg: Nested SDFG node with symbol mapping.
@@ -74,11 +75,18 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
 
         return all(istr == ostr for istr, ostr in zip(istrides, ostrides))
 
+    @staticmethod
+    def same_layout(outer_desc: data.Data, inner_desc: data.Data) -> bool:
+        # Same shape, strides and offset
+        return (
+            outer_desc.shape == inner_desc.shape
+            and outer_desc.strides == inner_desc.strides
+            and list(outer_desc.offset) == list(inner_desc.offset)
+        )
+
     def can_be_applied(self, state: SDFGState, expr_index, sdfg: SDFG, permissive=False):
         nested_sdfg = self.nested_sdfg
         if nested_sdfg.no_inline:
-            return False
-        if nested_sdfg.schedule == dtypes.ScheduleType.FPGA_Device:
             return False
 
         # Not nested in scope
@@ -96,18 +104,15 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
             if not isinstance(edge.src, nodes.AccessNode):
                 return False
 
-            if edge.data.subset != subsets.Range.from_array(sdfg.arrays[edge.data.data]):
-                return False
-
             outer_desc = sdfg.arrays[edge.data.data]
             if isinstance(outer_desc, data.View):
                 return False
 
             # We can not compare shapes directly, we have to consider the symbol map
             #  for that. Clone the descriptor because the operation is inplace.
-            inner_desc = dc(nested_sdfg.sdfg.arrays[edge.dst_conn])
+            inner_desc = nested_sdfg.sdfg.arrays[edge.dst_conn].clone()
             symbolic.safe_replace(nested_sdfg.symbol_mapping, lambda m: replace_properties_dict(inner_desc, m))
-            if (outer_desc.shape != inner_desc.shape or outer_desc.strides != inner_desc.strides):
+            if not self.same_layout(outer_desc, inner_desc):
                 return False
 
         for edge in state.out_edges(nested_sdfg):
@@ -117,17 +122,17 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
             if not isinstance(edge.dst, nodes.AccessNode):
                 return False
 
-            if edge.data.subset != subsets.Range.from_array(sdfg.arrays[edge.data.data]):
-                return False
-
             outer_desc = sdfg.arrays[edge.data.data]
             if isinstance(outer_desc, data.View):
                 return False
 
             inner_desc = nested_sdfg.sdfg.arrays[edge.src_conn].clone()
             symbolic.safe_replace(nested_sdfg.symbol_mapping, lambda m: replace_properties_dict(inner_desc, m))
-            if (outer_desc.shape != inner_desc.shape or outer_desc.strides != inner_desc.strides):
+            if not self.same_layout(outer_desc, inner_desc):
                 return False
+
+        if not helpers.isolate_nested_sdfg(state, nsdfg_node=nested_sdfg, test_if_applicable=True):
+            return False
 
         return True
 
@@ -141,10 +146,9 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
             if isinstance(blk, ReturnBlock):
                 has_return = True
         if has_return:
-            sdutil.inline_control_flow_regions(nsdfg, lower_returns=True)
-
-        if nsdfg_node.schedule != dtypes.ScheduleType.Default:
-            infer_types.set_default_schedule_and_storage_types(nsdfg, [nsdfg_node.schedule])
+            # Lowered returns end in `False` edges, which may lead to states that are now unreachable (e.g., the rest
+            # of a loop body). Removing them turns every return into a sink, which is reconnected below.
+            sdutil.inline_control_flow_regions(nsdfg, lower_returns=True, eliminate_dead_states=True)
 
         #######################################################
         # Collect and update top-level SDFG metadata
@@ -159,8 +163,8 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
 
         # Callbacks and other types
         sdfg._callback_mapping.update(nsdfg.callback_mapping)
-        sdfg._extra_dtypes.extend([dt for dt in nsdfg.extra_dtypes if dt not in sdfg.extra_dtypes])
-        sdfg._defs_to_skip.extend([dt for dt in nsdfg.defs_to_skip if dt not in sdfg.defs_to_skip])
+        sdfg.extra_dtypes.extend(dtype for dtype in nsdfg.extra_dtypes if dtype not in sdfg.extra_dtypes)
+        sdfg.defs_to_skip.extend(name for name in nsdfg.defs_to_skip if name not in sdfg.defs_to_skip)
 
         # Environments
         for nstate in nsdfg.states():
@@ -173,23 +177,17 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         for ise in sdfg.all_interstate_edges():
             outer_symbols.update(ise.data.new_symbols(sdfg, outer_symbols))
 
-        # Isolate nsdfg in a separate state
-        # 1. Push nsdfg node plus dependencies down into new state
-        nsdfg_state = helpers.state_fission_after(outer_state, nsdfg_node)
-        # 2. Push successors of nsdfg node into a later state
-        direct_subgraph = set()
-        direct_subgraph.add(nsdfg_node)
-        direct_subgraph.update(nsdfg_state.predecessors(nsdfg_node))
-        direct_subgraph.update(nsdfg_state.successors(nsdfg_node))
-        direct_subgraph = StateSubgraphView(nsdfg_state, direct_subgraph)
-        nsdfg_state = helpers.state_fission(direct_subgraph)
+        # Isolate the nested SDFG in a separate state.
+        predecessor_state, nsdfg_state, successor_state = helpers.isolate_nested_sdfg(
+            state=outer_state, nsdfg_node=nsdfg_node
+        )
 
         # Find original source/destination edges (there is only one edge per
         # connector, according to match)
-        inputs: Dict[str, MultiConnectorEdge] = {}
-        outputs: Dict[str, MultiConnectorEdge] = {}
-        input_set: Dict[str, str] = {}
-        output_set: Dict[str, str] = {}
+        inputs: dict[str, MultiConnectorEdge] = {}
+        outputs: dict[str, MultiConnectorEdge] = {}
+        input_set: dict[str, str] = {}
+        output_set: dict[str, str] = {}
         for e in nsdfg_state.in_edges(nsdfg_node):
             inputs[e.dst_conn] = e
             input_set[e.data.data] = e.dst_conn
@@ -197,9 +195,27 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
             outputs[e.src_conn] = e
             output_set[e.data.data] = e.src_conn
 
+        inner_assignments = set()
+        for e in nsdfg.all_interstate_edges():
+            inner_assignments |= e.data.assignments.keys()
+        for b in nsdfg.all_control_flow_blocks():
+            if isinstance(b, LoopRegion) and b.loop_variable:
+                inner_assignments.add(b.loop_variable)
+
         # Replace symbols using invocation symbol mapping
         # Two-step replacement (N -> __dacesym_N --> map[N]) to avoid clashes
-        symbolic.safe_replace(nsdfg_node.symbol_mapping, nsdfg.replace_dict)
+        # A symbol the nested SDFG assigns is not substituted but assigned its mapped value on entry
+        entry_assignments = {
+            str(k): symbolic.symstr(v) for k, v in nsdfg_node.symbol_mapping.items() if str(k) in inner_assignments
+        }
+        symbol_mapping = {k: v for k, v in nsdfg_node.symbol_mapping.items() if str(k) not in entry_assignments}
+        symbolic.safe_replace(symbol_mapping, nsdfg.replace_dict)
+
+        # The replacement restates the descriptors of this SDFG and the symbol mappings of the nested SDFGs within,
+        # but not the connector descriptors inside those. Symbol mapping entries that are not plain symbols (e.g.,
+        # ``{'M': 20}``) are kept on the node rather than folded, so an inner nested SDFG connected to ``X[M, K]`` still
+        # reads ``[M, K]`` while ``X`` became ``X[20, K]``. Integrating the nested SDFGs restates those connectors.
+        dealias.integrate_nested_sdfgs_within(nsdfg)
 
         #######################################################
         # Collect and modify interstate edges as necessary
@@ -208,62 +224,62 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         for e in sdfg.all_interstate_edges():
             outer_assignments |= e.data.assignments.keys()
         for b in sdfg.all_control_flow_blocks():
-            if isinstance(b, LoopRegion):
-                if b.loop_variable is not None:
-                    outer_assignments.add(b.loop_variable)
+            # Skips the empty loop variable of a while loop
+            if isinstance(b, LoopRegion) and b.loop_variable:
+                outer_assignments.add(b.loop_variable)
 
-        inner_assignments = set()
-        for e in nsdfg.all_interstate_edges():
-            inner_assignments |= e.data.assignments.keys()
-        for b in nsdfg.all_control_flow_blocks():
-            if isinstance(b, LoopRegion):
-                if b.loop_variable is not None:
-                    inner_assignments.add(b.loop_variable)
-
-        allnames = set(outer_symbols.keys()) | set(sdfg.arrays.keys())
+        # Outer loop variables are taken names, declared as symbols or not
+        allnames = set(outer_symbols.keys()) | set(sdfg.arrays.keys()) | outer_assignments
         assignments_to_replace = inner_assignments & (outer_assignments | allnames)
-        sym_replacements: Dict[str, str] = {}
+        sym_replacements: dict[str, str] = {}
         for assign in assignments_to_replace:
-            newname = data.find_new_name(assign, allnames)
+            newname = utils.find_new_name(assign, allnames)
             allnames.add(newname)
             outer_symbols[newname] = nsdfg.symbols.get(assign, None)
             sym_replacements[assign] = newname
+        # The parent declares every symbol the body assigns with the body's type; left undeclared, codegen infers it
+        # from the assigned expression and widens ``i = c ? 1 : i_in`` from ``int`` to ``int64_t``.
+        for assign in sorted(inner_assignments):
+            name = sym_replacements.get(assign, assign)
+            if assign in nsdfg.symbols and name not in sdfg.symbols and name not in sdfg.arrays:
+                sdfg.add_symbol(name, nsdfg.symbols[assign])
         nsdfg.replace_dict(sym_replacements)
 
         #######################################################
         # Collect and modify access nodes as necessary
 
+        rename_clashing_tasklet_connectors(nsdfg, set(sdfg.arrays) | set(outer_symbols) | set(sdfg.constants))
+
         # Mapping from nested transient name to top-level name
-        transients: Dict[str, str] = {}
+        transients: dict[str, str] = {}
 
         # All transients become transients of the parent (if data already
         # exists, find new name)
+        # New data names avoid the connector names of the code nodes of the parent and the nested SDFG
+        taken = set(sdfg.arrays) | set(outer_symbols) | set(sdfg.constants)
+        for block in itertools.chain(sdfg.states(), nsdfg.states()):
+            for node in block.nodes():
+                if isinstance(node, nodes.CodeNode) and not isinstance(node, (nodes.NestedSDFG, nodes.LibraryNode)):
+                    taken.update(node.in_connectors, node.out_connectors)
+        # Global variables keep their names
+        for name in nsdfg_node.unconnected_global_variables() & nsdfg.arrays.keys():
+            transients[name] = name
+            if name not in sdfg.arrays:
+                sdfg.add_datadesc(name, nsdfg.arrays[name])
         for nstate in nsdfg.states():
             for node in nstate.nodes():
                 if isinstance(node, nodes.AccessNode):
                     datadesc = nsdfg.arrays[node.data]
                     if node.data not in transients and datadesc.transient:
                         new_name = node.data
-                        if (new_name in sdfg.arrays or new_name in outer_symbols or new_name in sdfg.constants):
-                            new_name = f'{nsdfg.label}_{node.data}'
+                        if new_name in taken:
+                            new_name = f"{nsdfg.label}_{node.data}"
 
                         name = sdfg.add_datadesc(new_name, datadesc, find_new_name=True)
                         transients[node.data] = name
 
-            # All transients of edges between code nodes are also added to parent
-            for edge in nstate.edges():
-                if (isinstance(edge.src, nodes.CodeNode) and isinstance(edge.dst, nodes.CodeNode)):
-                    if edge.data.data is not None:
-                        datadesc = nsdfg.arrays[edge.data.data]
-                        if edge.data.data not in transients and datadesc.transient:
-                            new_name = edge.data.data
-                            if (new_name in sdfg.arrays or new_name in outer_symbols or new_name in sdfg.constants):
-                                new_name = f'{nsdfg.label}_{edge.data.data}'
-
-                            name = sdfg.add_datadesc(new_name, datadesc, find_new_name=True)
-                            transients[edge.data.data] = name
-
         # All constants (and associated transients) become constants of the parent
+        renamed_constants: dict[str, str] = {}
         for cstname, (csttype, cstval) in nsdfg.constants_prop.items():
             if cstname in sdfg.constants:
                 if cstname in transients:
@@ -271,15 +287,13 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
                 else:
                     newname = sdfg.find_new_constant(cstname)
                     transients[cstname] = newname
+                    renamed_constants[cstname] = newname
                 sdfg.constants_prop[newname] = (csttype, cstval)
             else:
                 sdfg.constants_prop[cstname] = (csttype, cstval)
-
-        # Add globals that do not exist in the parent SDFG as-is
-        for name, desc in nsdfg.arrays.items():
-            if desc.lifetime == dtypes.AllocationLifetime.Global:
-                if name not in sdfg.arrays:
-                    sdfg.add_datadesc(name, desc, find_new_name=False)
+        # Renames the constants in code and memlets
+        if renamed_constants:
+            nsdfg.replace_dict(renamed_constants)
 
         #######################################################
         # Replace data on inlined SDFG nodes/edges
@@ -291,13 +305,13 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
 
         symbolic.safe_replace(repldict, lambda m: replace_datadesc_names(nsdfg, m), value_as_string=True)
 
-        # Make unique names for states
-        statenames = set(s.label for s in sdfg.states())
-        for nstate in nsdfg.states():
-            if nstate.label in statenames:
-                newname = data.find_new_name(nstate.label, statenames)
-                statenames.add(newname)
-                nstate.label = newname
+        # Make unique names for all control-flow blocks
+        node_names = {cfr.label for cfr in sdfg.all_control_flow_blocks(recursive=True)}
+        for node in nsdfg.all_control_flow_blocks(recursive=True):
+            if node.label in node_names:
+                node_name = utils.find_new_name(node.label, node_names)
+                node.label = node_name
+            node_names.add(node.label)
 
         #######################################################
         # Add nested SDFG states into top-level SDFG
@@ -316,6 +330,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
 
         # Reconnect state machine
         for e in outer_state.parent_graph.in_edges(nsdfg_state):
+            e.data.assignments.update({sym_replacements.get(k, k): v for k, v in entry_assignments.items()})
             outer_state.parent_graph.add_edge(e.src, source, e.data)
         for e in outer_state.parent_graph.out_edges(nsdfg_state):
             for sink in sinks:
@@ -328,8 +343,6 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         # Modify start state as necessary
         if outer_start_state is nsdfg_state:
             outer_state.parent_graph.start_block = outer_state.parent_graph.node_id(source)
-
-        # TODO: Modify memlets by offsetting
 
         # Replace nested SDFG parents with new SDFG
         for nstate in nsdfg.states():

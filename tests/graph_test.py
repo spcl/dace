@@ -1,6 +1,8 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 import unittest
-from dace.sdfg.graph import *
+
+import dace
+from dace.sdfg.graph import Edge, OrderedDiGraph, OrderedMultiDiGraph
 
 
 class TestOrderedGraphs(unittest.TestCase):
@@ -105,12 +107,14 @@ class TestOrderedGraphs(unittest.TestCase):
         self.assertEqual(next(edge_bfs), e3)
         self.assertEqual(next(edge_bfs), e6)
         self.assertEqual(next(edge_bfs), e7)
-    
+
     def test_dfs_edges(self):
 
-        sdfg = dace.SDFG('test_dfs_edges')
-        before, _, _ = sdfg.add_loop(sdfg.add_state(), sdfg.add_state(), sdfg.add_state(), 'i', '0', 'i < 10', 'i + 1')
-        
+        sdfg = dace.SDFG("test_dfs_edges")
+        before, _, _ = sdfg.add_loop_state_machine(
+            sdfg.add_state(), sdfg.add_state(), sdfg.add_state(), "i", "0", "i < 10", "i + 1"
+        )
+
         visited_edges = list(sdfg.dfs_edges(before))
         assert len(visited_edges) == len(set(visited_edges))
         assert all(e in visited_edges for e in sdfg.edges())

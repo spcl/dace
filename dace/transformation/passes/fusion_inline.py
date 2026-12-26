@@ -4,11 +4,11 @@ Contains implementations of SDFG inlining and state fusion passes.
 """
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any
 
 from dace import SDFG, properties
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock, FunctionCallRegion, LoopRegion, NamedRegion
+from dace.sdfg.state import ConditionalBlock, FunctionCallRegion, LoopRegion, NamedRegion, UnstructuredControlFlow
 from dace.sdfg.utils import fuse_states, inline_control_flow_regions, inline_sdfgs
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.transformation import explicit_cf_compatible
@@ -22,13 +22,18 @@ class FuseStates(ppl.Pass):
     Fuses all possible states of an SDFG (and all sub-SDFGs).
     """
 
-    CATEGORY: str = 'Simplification'
+    CATEGORY: str = "Simplification"
 
-    permissive = properties.Property(dtype=bool, default=False, desc='If True, ignores some race condition checks.')
-    progress = properties.Property(dtype=bool,
-                                   default=None,
-                                   allow_none=True,
-                                   desc='Whether to print progress, or None for default (print after 5 seconds).')
+    permissive = properties.Property(
+        dtype=bool, default=False, category="Applicability", desc="If True, ignores some race condition checks."
+    )
+    progress = properties.Property(
+        dtype=bool,
+        default=None,
+        allow_none=True,
+        category="Diagnostics",
+        desc="Whether to print progress, or None for default (print after 5 seconds).",
+    )
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return modified & (ppl.Modifies.States | ppl.Modifies.InterstateEdges)
@@ -36,19 +41,19 @@ class FuseStates(ppl.Pass):
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.States
 
-    def apply_pass(self, sdfg: SDFG, _: Dict[str, Any]) -> Optional[int]:
+    def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """
         Fuses all possible states of an SDFG (and all sub-SDFGs).
 
         :param sdfg: The SDFG to transform.
-    
+
         :return: The total number of states fused, or None if did not apply.
         """
         fused = fuse_states(sdfg, self.permissive, self.progress)
         return fused or None
 
     def report(self, pass_retval: int) -> str:
-        return f'Fused {pass_retval} states.'
+        return f"Fused {pass_retval} states."
 
 
 @dataclass(unsafe_hash=True)
@@ -59,14 +64,21 @@ class InlineSDFGs(ppl.Pass):
     Inlines all possible nested SDFGs (and sub-SDFGs).
     """
 
-    CATEGORY: str = 'Simplification'
+    CATEGORY: str = "Simplification"
 
-    permissive = properties.Property(dtype=bool, default=False, desc='If True, ignores some checks on inlining.')
-    progress = properties.Property(dtype=bool,
-                                   default=None,
-                                   allow_none=True,
-                                   desc='Whether to print progress, or None for default (print after 5 seconds).')
-    multistate = properties.Property(dtype=bool, default=True, desc='If True, include multi-state inlining.')
+    permissive = properties.Property(
+        dtype=bool, default=False, category="Applicability", desc="If True, ignores some checks on inlining."
+    )
+    progress = properties.Property(
+        dtype=bool,
+        default=None,
+        allow_none=True,
+        category="Diagnostics",
+        desc="Whether to print progress, or None for default (print after 5 seconds).",
+    )
+    multistate = properties.Property(
+        dtype=bool, default=True, category="Applicability", desc="If True, include multi-state inlining."
+    )
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return modified & (ppl.Modifies.NestedSDFGs | ppl.Modifies.States)
@@ -74,29 +86,19 @@ class InlineSDFGs(ppl.Pass):
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.States | ppl.Modifies.NestedSDFGs
 
-    def apply_pass(self, sdfg: SDFG, _: Dict[str, Any]) -> Optional[int]:
+    def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """
         Inlines all possible nested SDFGs (and all sub-SDFGs).
-        
+
         :param sdfg: The SDFG to transform.
-    
+
         :return: The total number of states fused, or None if did not apply.
         """
         inlined = inline_sdfgs(sdfg, self.permissive, self.progress, self.multistate)
         return inlined or None
 
     def report(self, pass_retval: int) -> str:
-        return f'Inlined {pass_retval} SDFGs.'
-
-    def set_opts(self, opts):
-        opt_keys = [
-            'multistate',
-        ]
-
-        for k in opt_keys:
-            attr_k = InlineSDFGs.__name__ + '.' + k
-            if attr_k in opts:
-                setattr(self, k, opts[attr_k])
+        return f"Inlined {pass_retval} SDFGs."
 
 
 @dataclass(unsafe_hash=True)
@@ -107,20 +109,37 @@ class InlineControlFlowRegions(ppl.Pass):
     Inlines all control flow regions.
     """
 
-    CATEGORY: str = 'Simplification'
+    CATEGORY: str = "Simplification"
 
-    progress = properties.Property(dtype=bool,
-                                   default=None,
-                                   allow_none=True,
-                                   desc='Whether to print progress, or None for default (print after 5 seconds).')
+    progress = properties.Property(
+        dtype=bool,
+        default=None,
+        allow_none=True,
+        category="Diagnostics",
+        desc="Whether to print progress, or None for default (print after 5 seconds).",
+    )
 
-    no_inline_loops = properties.Property(dtype=bool, default=True, desc='Whether to prevent inlining loops.')
-    no_inline_conditional = properties.Property(dtype=bool, default=True,
-                                                desc='Whether to prevent inlining conditional blocks.')
-    no_inline_function_call_regions = properties.Property(dtype=bool, default=True,
-                                                          desc='Whether to prevent inlining function call regions.')
-    no_inline_named_regions = properties.Property(dtype=bool, default=True,
-                                                  desc='Whether to prevent inlining named control flow regions.')
+    no_inline_loops = properties.Property(
+        dtype=bool, default=True, category="Applicability", desc="Whether to prevent inlining loops."
+    )
+    no_inline_conditional = properties.Property(
+        dtype=bool, default=True, category="Applicability", desc="Whether to prevent inlining conditional blocks."
+    )
+    no_inline_function_call_regions = properties.Property(
+        dtype=bool, default=True, category="Applicability", desc="Whether to prevent inlining function call regions."
+    )
+    no_inline_named_regions = properties.Property(
+        dtype=bool,
+        default=True,
+        category="Applicability",
+        desc="Whether to prevent inlining named control flow regions.",
+    )
+    no_inline_unstructured = properties.Property(
+        dtype=bool,
+        default=True,
+        desc="Whether to prevent inlining regions of unstructured control flow. Since control flow raising lifts "
+        "unstructured control flow into such regions, inlining them prevents simplification from converging.",
+    )
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return modified & (ppl.Modifies.NestedSDFGs | ppl.Modifies.States)
@@ -128,12 +147,12 @@ class InlineControlFlowRegions(ppl.Pass):
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.States | ppl.Modifies.NestedSDFGs
 
-    def apply_pass(self, sdfg: SDFG, _: Dict[str, Any]) -> Optional[int]:
+    def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """
         Inlines all possible nested SDFGs (and all sub-SDFGs).
-        
+
         :param sdfg: The SDFG to transform.
-    
+
         :return: The total number of states fused, or None if did not apply.
         """
         ignore_region_types = []
@@ -145,6 +164,8 @@ class InlineControlFlowRegions(ppl.Pass):
             ignore_region_types.append(NamedRegion)
         if self.no_inline_function_call_regions:
             ignore_region_types.append(FunctionCallRegion)
+        if self.no_inline_unstructured:
+            ignore_region_types.append(UnstructuredControlFlow)
         if len(ignore_region_types) < 1:
             ignore_region_types = None
 
@@ -161,19 +182,7 @@ class InlineControlFlowRegions(ppl.Pass):
         return None
 
     def report(self, pass_retval: int) -> str:
-        return f'Inlined {pass_retval} regions.'
-
-    def set_opts(self, opts):
-        opt_keys = [
-            'no_inline_loops',
-            'no_inline_conditional',
-            'no_inline_function_call_regions',
-            'no_inline_named_regions',
-        ]
-
-        for k in opt_keys:
-            if k in opts:
-                setattr(self, k, opts[k])
+        return f"Inlined {pass_retval} regions."
 
 
 @dataclass(unsafe_hash=True)
@@ -184,7 +193,7 @@ class FixNestedSDFGReferences(ppl.Pass):
     Fixes nested SDFG references to parent state/SDFG/node
     """
 
-    CATEGORY: str = 'Cleanup'
+    CATEGORY: str = "Cleanup"
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return modified & (ppl.Modifies.States | ppl.Modifies.NestedSDFGs)
@@ -192,7 +201,7 @@ class FixNestedSDFGReferences(ppl.Pass):
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.NestedSDFGs
 
-    def apply_pass(self, sdfg: SDFG, _: Dict[str, Any]) -> Optional[int]:
+    def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         modified = 0
         for node, state in sdfg.all_nodes_recursive():
             if not isinstance(node, nodes.NestedSDFG) or node.sdfg is None:
@@ -214,4 +223,4 @@ class FixNestedSDFGReferences(ppl.Pass):
         return modified or None
 
     def report(self, pass_retval: int) -> str:
-        return f'Fixed {pass_retval} nested SDFG references.'
+        return f"Fixed {pass_retval} nested SDFG references."

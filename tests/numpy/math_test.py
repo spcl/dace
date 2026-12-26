@@ -1,10 +1,12 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
-import numpy as np
-import dace
-from common import compare_numpy_output
 import math
-from numpy import exp, sin, cos, sqrt, log, log10, conj, real, imag
+
+import numpy as np
 import pytest
+from common import compare_numpy_output
+from numpy import conj, cos, exp, imag, log, log10, real, sin, sqrt
+
+import dace
 
 M, N = 24, 24
 
@@ -86,6 +88,7 @@ class TestMathFuncs:
     @pytest.mark.parametrize("mathfunc", [abs, np.abs, np.sqrt])
     @pytest.mark.parametrize("arg", [0.7, np.random.randn(5, 5)])
     def test_func(self, mathfunc, arg):
+
         @dace.program
         def func(arg):
             return mathfunc(arg)
@@ -99,6 +102,7 @@ class TestMathFuncs:
 
     @pytest.mark.parametrize("mathfunc", [min, max])
     def test_func2_scalar(self, mathfunc):
+
         @dace.program
         def func(arg1, arg2):
             return mathfunc(arg1, arg2)
@@ -108,6 +112,7 @@ class TestMathFuncs:
 
     @pytest.mark.parametrize("mathfunc", [np.minimum, np.maximum])
     def test_func2_arr(self, mathfunc):
+
         @dace.program
         def func(arg1, arg2):
             return mathfunc(arg1, arg2)
@@ -119,6 +124,7 @@ class TestMathFuncs:
 
 
 def test_scalarret_cond_1():
+
     @dace.program
     def func(arg: dace.float64):
         n = math.floor(1.0 + arg)
@@ -132,6 +138,7 @@ def test_scalarret_cond_1():
 
 
 def test_scalarret_cond_2():
+
     @dace.program
     def func():
         n = math.floor(1.0 + 2.0)
@@ -145,6 +152,7 @@ def test_scalarret_cond_2():
 
 
 def test_scalarret_cond_3():
+
     @dace.program
     def func():
         cval = 2.5
@@ -158,7 +166,7 @@ def test_scalarret_cond_3():
     assert res == 0.0
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     test_exponent()
     test_sine()
     test_cosine()

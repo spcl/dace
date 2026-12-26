@@ -1,9 +1,10 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
-import pytest
-import dace
 import numpy as np
+import pytest
 
+import dace
 from dace.frontend.python.common import DaceSyntaxError
+
 
 @dace.program
 def for_loop():
@@ -17,7 +18,7 @@ def for_loop():
 def test_for_loop():
     A = for_loop()
     A_ref = np.array([0, 0, 2, 0, 4, 0, 6, 0, 8, 0], dtype=np.int32)
-    assert (np.array_equal(A, A_ref))
+    assert np.array_equal(A, A_ref)
 
 
 @dace.program
@@ -33,12 +34,14 @@ def for_loop_with_break_continue():
     return A
 
 
-@pytest.mark.skipif(dace.Config.get_bool('optimizer', 'automatic_simplification') == False,
-                    reason='Control flow detection issues through extraneous states, needs control flow detection fix')
+@pytest.mark.skipif(
+    dace.Config.get_bool("optimizer", "automatic_simplification") == False,
+    reason="Control flow detection issues through extraneous states, needs control flow detection fix",
+)
 def test_for_loop_with_break_continue():
     A = for_loop_with_break_continue()
     A_ref = np.array([0, 0, 2, 0, 4, 0, 6, 0, 8, 0], dtype=np.int32)
-    assert (np.array_equal(A, A_ref))
+    assert np.array_equal(A, A_ref)
 
 
 @dace.program
@@ -59,14 +62,16 @@ def nested_for_loop():
     return A
 
 
-@pytest.mark.skipif(dace.Config.get_bool('optimizer', 'automatic_simplification') == False,
-                    reason='Control flow detection issues through extraneous states, needs control flow detection fix')
+@pytest.mark.skipif(
+    dace.Config.get_bool("optimizer", "automatic_simplification") == False,
+    reason="Control flow detection issues through extraneous states, needs control flow detection fix",
+)
 def test_nested_for_loop():
     A = nested_for_loop()
     A_ref = np.zeros([10, 10], dtype=np.int32)
     for i in range(0, 10, 2):
         A_ref[i] = [0, 0, 2, 0, 4, 0, 6, 0, 8, 0]
-    assert (np.array_equal(A, A_ref))
+    assert np.array_equal(A, A_ref)
 
 
 @dace.program
@@ -74,7 +79,7 @@ def while_loop():
     A = dace.ndarray([10], dtype=dace.int32)
     A[:] = 0
     i = 0
-    while (i < 10):
+    while i < 10:
         A[i] = i
         i += 2
     return A
@@ -83,7 +88,7 @@ def while_loop():
 def test_while_loop():
     A = while_loop()
     A_ref = np.array([0, 0, 2, 0, 4, 0, 6, 0, 8, 0], dtype=np.int32)
-    assert (np.array_equal(A, A_ref))
+    assert np.array_equal(A, A_ref)
 
 
 @dace.program
@@ -104,7 +109,7 @@ def while_loop_with_break_continue():
 def test_while_loop_with_break_continue():
     A = while_loop_with_break_continue()
     A_ref = np.array([0, 0, 2, 0, 4, 0, 6, 0, 8, 0], dtype=np.int32)
-    assert (np.array_equal(A, A_ref))
+    assert np.array_equal(A, A_ref)
 
 
 @dace.program
@@ -134,7 +139,7 @@ def test_nested_while_loop():
     A_ref = np.zeros([10, 10], dtype=np.int32)
     for i in range(0, 10, 2):
         A_ref[i] = [0, 0, 2, 0, 4, 0, 6, 0, 8, 0]
-    assert (np.array_equal(A, A_ref))
+    assert np.array_equal(A, A_ref)
 
 
 @dace.program
@@ -157,14 +162,16 @@ def nested_for_while_loop():
     return A
 
 
-@pytest.mark.skipif(dace.Config.get_bool('optimizer', 'automatic_simplification') == False,
-                    reason='Control flow detection issues through extraneous states, needs control flow detection fix')
+@pytest.mark.skipif(
+    dace.Config.get_bool("optimizer", "automatic_simplification") == False,
+    reason="Control flow detection issues through extraneous states, needs control flow detection fix",
+)
 def test_nested_for_while_loop():
     A = nested_for_while_loop()
     A_ref = np.zeros([10, 10], dtype=np.int32)
     for i in range(0, 10, 2):
         A_ref[i] = [0, 0, 2, 0, 4, 0, 6, 0, 8, 0]
-    assert (np.array_equal(A, A_ref))
+    assert np.array_equal(A, A_ref)
 
 
 @dace.program
@@ -187,14 +194,16 @@ def nested_while_for_loop():
     return A
 
 
-@pytest.mark.skipif(dace.Config.get_bool('optimizer', 'automatic_simplification') == False,
-                    reason='Control flow detection issues through extraneous states, needs control flow detection fix')
+@pytest.mark.skipif(
+    dace.Config.get_bool("optimizer", "automatic_simplification") == False,
+    reason="Control flow detection issues through extraneous states, needs control flow detection fix",
+)
 def test_nested_while_for_loop():
     A = nested_while_for_loop()
     A_ref = np.zeros([10, 10], dtype=np.int32)
     for i in range(0, 10, 2):
         A_ref[i] = [0, 0, 2, 0, 4, 0, 6, 0, 8, 0]
-    assert (np.array_equal(A, A_ref))
+    assert np.array_equal(A, A_ref)
 
 
 @dace.program
@@ -211,12 +220,8 @@ def map_with_break_continue():
 
 
 def test_map_with_break_continue():
-    try:
+    with pytest.raises(DaceSyntaxError):
         map_with_break_continue()
-    except Exception as e:
-        if isinstance(e, DaceSyntaxError):
-            return 0
-    assert (False)
 
 
 @dace.program
@@ -234,7 +239,7 @@ def test_nested_map_for_loop():
         for j in range(10):
             ref[i, j] = i * 10 + j
     val = nested_map_for_loop()
-    assert (np.array_equal(val, ref))
+    assert np.array_equal(val, ref)
 
 
 @dace.program
@@ -254,7 +259,7 @@ def test_nested_map_for_for_loop():
             for k in range(10):
                 ref[i, j, k] = i * 100 + j * 10 + k
     val = nested_map_for_for_loop()
-    assert (np.array_equal(val, ref))
+    assert np.array_equal(val, ref)
 
 
 @dace.program
@@ -274,7 +279,7 @@ def test_nested_for_map_for_loop():
             for k in range(10):
                 ref[i, j, k] = i * 100 + j * 10 + k
     val = nested_for_map_for_loop()
-    assert (np.array_equal(val, ref))
+    assert np.array_equal(val, ref)
 
 
 @dace.program
@@ -297,7 +302,7 @@ def test_nested_map_for_loop_with_tasklet():
         for j in range(10):
             ref[i, j] = i * 10 + j
     val = nested_map_for_loop_with_tasklet()
-    assert (np.array_equal(val, ref))
+    assert np.array_equal(val, ref)
 
 
 @dace.program
@@ -322,7 +327,7 @@ def test_nested_map_for_for_loop_with_tasklet():
             for k in range(10):
                 ref[i, j, k] = i * 100 + j * 10 + k
     val = nested_map_for_for_loop_with_tasklet()
-    assert (np.array_equal(val, ref))
+    assert np.array_equal(val, ref)
 
 
 @dace.program
@@ -347,7 +352,7 @@ def test_nested_for_map_for_loop_with_tasklet():
             for k in range(10):
                 ref[i, j, k] = i * 100 + j * 10 + k
     val = nested_for_map_for_loop_with_tasklet()
-    assert (np.array_equal(val, ref))
+    assert np.array_equal(val, ref)
 
 
 @dace.program
@@ -366,7 +371,7 @@ def test_nested_map_for_loop_2():
         for j in range(10):
             ref[i, j] = 2 + i * 10 + j
     val = nested_map_for_loop_2(B)
-    assert (np.array_equal(val, ref))
+    assert np.array_equal(val, ref)
 
 
 @dace.program
@@ -391,7 +396,7 @@ def test_nested_map_for_loop_with_tasklet_2():
         for j in range(10):
             ref[i, j] = 2 + i * 10 + j
     val = nested_map_for_loop_with_tasklet_2(B)
-    assert (np.array_equal(val, ref))
+    assert np.array_equal(val, ref)
 
 
 @dace.program
@@ -409,11 +414,13 @@ def test_nested_map_with_symbol():
         for j in range(i, 10):
             ref[i, j] = i * 10 + j
     val = nested_map_with_symbol()
-    assert (np.array_equal(val, ref))
+    assert np.array_equal(val, ref)
 
 
-@pytest.mark.skipif(dace.Config.get_bool('optimizer', 'automatic_simplification') == False,
-                    reason='Control flow detection issues through extraneous states, needs control flow detection fix')
+@pytest.mark.skipif(
+    dace.Config.get_bool("optimizer", "automatic_simplification") == False,
+    reason="Control flow detection issues through extraneous states, needs control flow detection fix",
+)
 def test_for_else():
 
     @dace.program
@@ -499,6 +506,22 @@ def test_branch_in_while():
     assert len(sdfg.source_nodes()) == 1
 
 
+def test_for_with_field():
+    struct = dace.data.Structure({"data": dace.float64[20], "length": dace.int32}, name="MyStruct")
+
+    @dace.program
+    def for_with_field(S: struct):
+        for i in range(S.length):
+            S.data[i] = S.data[i] + 1.0
+
+    A = np.random.rand(20)
+    inp_struct = struct.make_argument(data=A, length=10)
+    expected = np.copy(A)
+    expected[:10] += 1.0
+    for_with_field(inp_struct)
+    assert np.allclose(A, expected)
+
+
 if __name__ == "__main__":
     test_for_loop()
     test_for_loop_with_break_continue()
@@ -522,3 +545,4 @@ if __name__ == "__main__":
     test_while_else()
     test_branch_in_for()
     test_branch_in_while()
+    test_for_with_field()

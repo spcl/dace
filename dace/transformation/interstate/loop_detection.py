@@ -1,20 +1,25 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
-""" Loop detection transformation """
+# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+"""Loop detection transformation"""
 
-import sympy as sp
+from collections.abc import Iterable
+from typing import AnyStr
+
 import networkx as nx
-from typing import AnyStr, Iterable, Optional, Tuple, List, Set
+import sympy as sp
 
-from dace import sdfg as sd, symbolic
-from dace.sdfg import graph as gr, utils as sdutil, InterstateEdge
-from dace.sdfg.state import ControlFlowRegion, ControlFlowBlock
+from dace import sdfg as sd
+from dace import symbolic
+from dace.sdfg import InterstateEdge
+from dace.sdfg import graph as gr
+from dace.sdfg import utils as sdutil
+from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
 from dace.transformation import transformation
 
 
 # NOTE: This class extends PatternTransformation directly in order to not show up in the matches
 @transformation.explicit_cf_compatible
 class DetectLoop(transformation.PatternTransformation):
-    """ Detects a for-loop construct from an SDFG. """
+    """Detects a for-loop construct from an SDFG."""
 
     # Always available
     loop_begin = transformation.PatternNode(ControlFlowBlock)
@@ -31,6 +36,9 @@ class DetectLoop(transformation.PatternTransformation):
 
     # Available for explicit-latch rotated loops
     loop_break = transformation.PatternNode(ControlFlowBlock)
+
+    break_edges: set[gr.Edge[InterstateEdge]] = set()
+    continue_edges: set[gr.Edge[InterstateEdge]] = set()
 
     @classmethod
     def expressions(cls):
@@ -113,11 +121,9 @@ class DetectLoop(transformation.PatternTransformation):
         """
         return self.loop_guard if self.expr_index <= 1 else self.loop_begin
 
-    def can_be_applied(self,
-                       graph: ControlFlowRegion,
-                       expr_index: int,
-                       sdfg: sd.SDFG,
-                       permissive: bool = False) -> bool:
+    def can_be_applied(
+        self, graph: ControlFlowRegion, expr_index: int, sdfg: sd.SDFG, permissive: bool = False
+    ) -> bool:
         if expr_index == 0:
             return self.detect_loop(graph, multistate_loop=False, accept_missing_itvar=permissive) is not None
         elif expr_index == 1:
@@ -129,16 +135,25 @@ class DetectLoop(transformation.PatternTransformation):
         elif expr_index == 4:
             return self.detect_self_loop(graph, accept_missing_itvar=permissive) is not None
         elif expr_index in (5, 7):
-            return self.detect_rotated_loop(graph, multistate_loop=True, accept_missing_itvar=permissive,
-                                            separate_latch=True) is not None
+            return (
+                self.detect_rotated_loop(
+                    graph, multistate_loop=True, accept_missing_itvar=permissive, separate_latch=True
+                )
+                is not None
+            )
         elif expr_index == 6:
-            return self.detect_rotated_loop(graph, multistate_loop=False, accept_missing_itvar=permissive,
-                                            separate_latch=True) is not None
+            return (
+                self.detect_rotated_loop(
+                    graph, multistate_loop=False, accept_missing_itvar=permissive, separate_latch=True
+                )
+                is not None
+            )
 
-        raise ValueError(f'Invalid expression index {expr_index}')
+        raise ValueError(f"Invalid expression index {expr_index}")
 
-    def detect_loop(self, graph: ControlFlowRegion, multistate_loop: bool,
-                    accept_missing_itvar: bool = False) -> Optional[str]:
+    def detect_loop(
+        self, graph: ControlFlowRegion, multistate_loop: bool, accept_missing_itvar: bool = False
+    ) -> str | None:
         """
         Detects a loop of the form:
 
@@ -168,7 +183,7 @@ class DetectLoop(transformation.PatternTransformation):
             return None
 
         # All incoming edges to the guard must set the same variable
-        itvar: Optional[Set[str]] = None
+        itvar: set[str] | None = None
         for iedge in guard_inedges:
             if itvar is None:
                 itvar = set(iedge.data.assignments.keys())
@@ -182,8 +197,18 @@ class DetectLoop(transformation.PatternTransformation):
             return None
 
         # All nodes inside loop must be dominated by loop guard
-        dominators = nx.dominance.immediate_dominators(graph.nx, graph.start_block)
-        loop_nodes = sdutil.dfs_conditional(graph, sources=[begin], condition=lambda _, child: child != guard)
+        dominators = sdutil.immediate_dominators(graph.nx, graph.start_block)
+        postdominators = sdutil.postdominators(graph, True)
+        loop_nodes = self.loop_body()
+        # If the exit state is in the loop nodes, this is not a valid loop
+        if self.exit_state in loop_nodes:
+            return None
+        elif any(self.exit_state not in postdominators[1][n] for n in loop_nodes):
+            # The loop exit must post-dominate all loop nodes
+            return None
+        elif nx.has_path(graph.nx, self.exit_state, guard):
+            # If there is a path from the exit state to the guard, this is not a valid loop
+            return None
         backedge = None
         for node in loop_nodes:
             for e in graph.out_edges(node):
@@ -211,16 +236,20 @@ class DetectLoop(transformation.PatternTransformation):
             if not accept_missing_itvar:
                 # Either no consistent iteration variable found, or too many consistent iteration variables found
                 return None
+            elif len(itvar) == 0:
+                return ""
             else:
-                if len(itvar) == 0:
-                    return ''
-                else:
-                    return None
+                return None
 
         return next(iter(itvar))
 
-    def detect_rotated_loop(self, graph: ControlFlowRegion, multistate_loop: bool,
-                            accept_missing_itvar: bool = False, separate_latch: bool = False) -> Optional[str]:
+    def detect_rotated_loop(
+        self,
+        graph: ControlFlowRegion,
+        multistate_loop: bool,
+        accept_missing_itvar: bool = False,
+        separate_latch: bool = False,
+    ) -> str | None:
         """
         Detects a loop of the form:
 
@@ -265,14 +294,18 @@ class DetectLoop(transformation.PatternTransformation):
             return None
 
         # All nodes inside loop must be dominated by loop start
-        dominators = nx.dominance.immediate_dominators(graph.nx, graph.start_block)
+        dominators = sdutil.immediate_dominators(graph.nx, graph.start_block)
         if begin is ltest:
             loop_nodes = [begin]
         else:
-            loop_nodes = list(sdutil.dfs_conditional(graph, sources=[begin], condition=lambda _, child: child != ltest))
+            loop_nodes = self.loop_body()
         loop_nodes.append(latch)
         if ltest is not latch and ltest is not begin:
             loop_nodes.append(ltest)
+        postdominators = sdutil.postdominators(graph, True)
+        if any(self.exit_state not in postdominators[1][n] for n in loop_nodes):
+            # The loop exit must post-dominate all loop nodes
+            return None
         backedge = None
         for node in loop_nodes:
             for e in graph.out_edges(node):
@@ -296,7 +329,7 @@ class DetectLoop(transformation.PatternTransformation):
 
         return rotated_loop_find_itvar(begin_inedges, latch_inedges, backedge, ltest, accept_missing_itvar)[0]
 
-    def detect_self_loop(self, graph: ControlFlowRegion, accept_missing_itvar: bool = False) -> Optional[str]:
+    def detect_self_loop(self, graph: ControlFlowRegion, accept_missing_itvar: bool = False) -> str | None:
         """
         Detects a loop of the form:
 
@@ -347,11 +380,10 @@ class DetectLoop(transformation.PatternTransformation):
             if not accept_missing_itvar:
                 # Either no consistent iteration variable found, or too many consistent iteration variables found
                 return None
+            elif len(itvar) == 0:
+                return ""
             else:
-                if len(itvar) == 0:
-                    return ''
-                else:
-                    return None
+                return None
 
         return next(iter(itvar))
 
@@ -362,10 +394,15 @@ class DetectLoop(transformation.PatternTransformation):
     # Functionality that provides loop metadata
 
     def loop_information(
-        self,
-        itervar: Optional[str] = None
-    ) -> Optional[Tuple[AnyStr, Tuple[symbolic.SymbolicType, symbolic.SymbolicType, symbolic.SymbolicType], Tuple[
-            List[sd.SDFGState], sd.SDFGState]]]:
+        self, itervar: str | None = None
+    ) -> (
+        tuple[
+            AnyStr,
+            tuple[symbolic.SymbolicType, symbolic.SymbolicType, symbolic.SymbolicType],
+            tuple[list[sd.SDFGState], sd.SDFGState],
+        ]
+        | None
+    ):
 
         entry = self.loop_begin
         if self.expr_index <= 1:
@@ -373,41 +410,74 @@ class DetectLoop(transformation.PatternTransformation):
             return find_for_loop(guard.parent_graph, guard, entry, itervar)
         elif self.expr_index in (2, 3, 5, 6, 7):
             latch = self.loop_latch
-            return find_rotated_for_loop(latch.parent_graph, latch, entry, itervar,
-                                         separate_latch=(self.expr_index in (5, 6, 7)))
+            return find_rotated_for_loop(
+                latch.parent_graph, latch, entry, itervar, separate_latch=(self.expr_index in (5, 6, 7))
+            )
         elif self.expr_index == 4:
             return find_rotated_for_loop(entry.parent_graph, entry, entry, itervar)
 
-        raise ValueError(f'Invalid expression index {self.expr_index}')
+        raise ValueError(f"Invalid expression index {self.expr_index}")
 
-    def loop_body(self) -> List[ControlFlowBlock]:
+    def _loop_body_dfs(self, terminator: ControlFlowBlock) -> Iterable[ControlFlowBlock]:
+        self.break_edges.clear()
+        visited = set()
+        start = self.loop_begin
+        graph = start.parent_graph
+        exit_state = self.exit_state
+        yield start
+        visited.add(start)
+        stack = [(start, iter(graph.successors(start)))]
+        while stack:
+            parent, children = stack[-1]
+            try:
+                child = next(children)
+                if child not in visited:
+                    visited.add(child)
+                    if child == exit_state:
+                        # If the exit state is reachable from the loop body, that counts as a break edge.
+                        for e in graph.edges_between(parent, child):
+                            self.break_edges.add(e)
+                    elif child != terminator:
+                        try:
+                            yield child
+                            stack.append((child, iter(graph.successors(child))))
+                        except sdutil.StopTraversal:
+                            pass
+                    else:
+                        # If we reached the terminator, we do not traverse further. All edges reaching the terminator
+                        # are marked as continue edges. If there is only one continue edge int the end, it can be
+                        # discarded (not actually a continue, simply the edge closing the loop).
+                        for e in graph.edges_between(parent, child):
+                            self.continue_edges.add(e)
+            except StopIteration:
+                stack.pop()
+
+    def loop_body(self) -> list[ControlFlowBlock]:
         """
         Returns a list of all control flow blocks (or states) contained in the loop.
         """
-        begin = self.loop_begin
-        graph = begin.parent_graph
         if self.expr_index in (0, 1):
             guard = self.loop_guard
-            return list(sdutil.dfs_conditional(graph, sources=[begin], condition=lambda _, child: child != guard))
+            return list(self._loop_body_dfs(guard))
         elif self.expr_index in (2, 3):
             latch = self.loop_latch
-            loop_nodes = list(sdutil.dfs_conditional(graph, sources=[begin], condition=lambda _, child: child != latch))
+            loop_nodes = list(self._loop_body_dfs(latch))
             loop_nodes += [latch]
             return loop_nodes
         elif self.expr_index == 4:
-            return [begin]
+            return [self.loop_begin]
         elif self.expr_index in (5, 7):
             ltest = self.loop_break
             latch = self.loop_latch
-            loop_nodes = list(sdutil.dfs_conditional(graph, sources=[begin], condition=lambda _, child: child != ltest))
+            loop_nodes = list(self._loop_body_dfs(ltest))
             loop_nodes += [ltest, latch]
             return loop_nodes
         elif self.expr_index == 6:
-            return [begin, self.loop_latch]
+            return [self.loop_begin, self.loop_latch]
 
         return []
 
-    def loop_meta_states(self) -> List[ControlFlowBlock]:
+    def loop_meta_states(self) -> list[ControlFlowBlock]:
         """
         Returns the non-body control-flow blocks of this loop (e.g., guard, latch).
         """
@@ -435,7 +505,7 @@ class DetectLoop(transformation.PatternTransformation):
         elif self.expr_index == 4:
             return next(e for e in graph.in_edges(begin) if e.src is not begin)
 
-        raise ValueError(f'Invalid expression index {self.expr_index}')
+        raise ValueError(f"Invalid expression index {self.expr_index}")
 
     def loop_exit_edge(self) -> gr.Edge[InterstateEdge]:
         """
@@ -456,7 +526,7 @@ class DetectLoop(transformation.PatternTransformation):
             ltest = self.loop_break
             return graph.edges_between(ltest, exitstate)[0]
 
-        raise ValueError(f'Invalid expression index {self.expr_index}')
+        raise ValueError(f"Invalid expression index {self.expr_index}")
 
     def loop_condition_edge(self) -> gr.Edge[InterstateEdge]:
         """
@@ -478,7 +548,7 @@ class DetectLoop(transformation.PatternTransformation):
             ltest = self.loop_break if self.expr_index in (5, 7) else self.loop_begin
             return graph.edges_between(ltest, latch)[0]
 
-        raise ValueError(f'Invalid expression index {self.expr_index}')
+        raise ValueError(f"Invalid expression index {self.expr_index}")
 
     def loop_increment_edge(self) -> gr.Edge[InterstateEdge]:
         """
@@ -491,20 +561,26 @@ class DetectLoop(transformation.PatternTransformation):
             body = self.loop_body()
             return next(e for e in graph.in_edges(guard) if e.src in body)
         elif self.expr_index in (2, 3, 5, 6, 7):
-            _, step_edge = rotated_loop_find_itvar(graph.in_edges(begin), graph.in_edges(self.loop_latch),
-                                                   graph.edges_between(self.loop_latch, begin)[0], self.loop_latch)
+            _, step_edge = rotated_loop_find_itvar(
+                graph.in_edges(begin),
+                graph.in_edges(self.loop_latch),
+                graph.edges_between(self.loop_latch, begin)[0],
+                self.loop_latch,
+            )
             return step_edge
         elif self.expr_index == 4:
             return graph.edges_between(begin, begin)[0]
 
-        raise ValueError(f'Invalid expression index {self.expr_index}')
+        raise ValueError(f"Invalid expression index {self.expr_index}")
 
 
-def rotated_loop_find_itvar(begin_inedges: List[gr.Edge[InterstateEdge]],
-                            latch_inedges: List[gr.Edge[InterstateEdge]],
-                            backedge: gr.Edge[InterstateEdge], latch: ControlFlowBlock,
-                            accept_missing_itvar: bool = False) -> Tuple[Optional[str],
-                                                                         Optional[gr.Edge[InterstateEdge]]]:
+def rotated_loop_find_itvar(
+    begin_inedges: list[gr.Edge[InterstateEdge]],
+    latch_inedges: list[gr.Edge[InterstateEdge]],
+    backedge: gr.Edge[InterstateEdge],
+    latch: ControlFlowBlock,
+    accept_missing_itvar: bool = False,
+) -> tuple[str | None, gr.Edge[InterstateEdge] | None]:
     # The iteration variable must be assigned (initialized) on all edges leading into the beginning block, which
     # are not the backedge. Gather all variabes for which that holds - they are all candidates for the iteration
     # variable (Phase 1). Said iteration variable must then be incremented:
@@ -563,11 +639,10 @@ def rotated_loop_find_itvar(begin_inedges: List[gr.Edge[InterstateEdge]],
         if not accept_missing_itvar:
             # Either no consistent iteration variable found, or too many consistent iteration variables found
             return None, None
+        elif len(filtered_candidates) == 0:
+            return "", None
         else:
-            if len(filtered_candidates) == 0:
-                return '', None
-            else:
-                return None, None
+            return None, None
     else:
         itvar = next(iter(filtered_candidates))
         if itvar in backedge_incremented:
@@ -578,15 +653,18 @@ def rotated_loop_find_itvar(begin_inedges: List[gr.Edge[InterstateEdge]],
 
 
 def find_for_loop(
-    graph: ControlFlowRegion,
-    guard: sd.SDFGState,
-    entry: sd.SDFGState,
-    itervar: Optional[str] = None
-) -> Optional[Tuple[AnyStr, Tuple[symbolic.SymbolicType, symbolic.SymbolicType, symbolic.SymbolicType], Tuple[
-        List[sd.SDFGState], sd.SDFGState]]]:
+    graph: ControlFlowRegion, guard: sd.SDFGState, entry: sd.SDFGState, itervar: str | None = None
+) -> (
+    tuple[
+        AnyStr,
+        tuple[symbolic.SymbolicType, symbolic.SymbolicType, symbolic.SymbolicType],
+        tuple[list[sd.SDFGState], sd.SDFGState],
+    ]
+    | None
+):
     """
     Finds loop range from state machine.
-    
+
     :param guard: State from which the outgoing edges detect whether to exit
                   the loop or not.
     :param entry: First state in the loop body.
@@ -632,23 +710,22 @@ def find_for_loop(
                 # More than one edge with the iteration variable as a free
                 # symbol, which is not legal. Invalid for loop.
                 return None
+        elif init_assignment is None:
+            init_assignment = assignment
+            init_edges.append(iedge)
+        elif init_assignment != assignment:
+            # More than one init assignment variations mean that this for
+            # loop is not valid.
+            return None
         else:
-            if init_assignment is None:
-                init_assignment = assignment
-                init_edges.append(iedge)
-            elif init_assignment != assignment:
-                # More than one init assignment variations mean that this for
-                # loop is not valid.
-                return None
-            else:
-                init_edges.append(iedge)
+            init_edges.append(iedge)
     if step_edge is None or len(init_edges) == 0 or init_assignment is None:
         # Less than two assignment variations, can't be a valid for loop.
         return None
 
     # Get the init expression and the stride.
     start = symbolic.pystr_to_symbolic(init_assignment)
-    stride = (symbolic.pystr_to_symbolic(step_edge.data.assignments[itervar]) - itersym)
+    stride = symbolic.pystr_to_symbolic(step_edge.data.assignments[itervar]) - itersym
 
     # Get a list of the last states before the loop and a reference to the last
     # loop state.
@@ -660,8 +737,8 @@ def find_for_loop(
     last_loop_state = step_edge.src
 
     # Find condition by matching expressions
-    end: Optional[symbolic.SymbolicType] = None
-    a = sp.Wild('a')
+    end: symbolic.SymbolicType | None = None
+    a = sp.Wild("a")
     match = condition.match(itersym < a)
     if match:
         end = match[a] - 1
@@ -692,13 +769,19 @@ def find_rotated_for_loop(
     graph: ControlFlowRegion,
     latch: sd.SDFGState,
     entry: sd.SDFGState,
-    itervar: Optional[str] = None,
+    itervar: str | None = None,
     separate_latch: bool = False,
-) -> Optional[Tuple[AnyStr, Tuple[symbolic.SymbolicType, symbolic.SymbolicType, symbolic.SymbolicType], Tuple[
-        List[sd.SDFGState], sd.SDFGState]]]:
+) -> (
+    tuple[
+        AnyStr,
+        tuple[symbolic.SymbolicType, symbolic.SymbolicType, symbolic.SymbolicType],
+        tuple[list[sd.SDFGState], sd.SDFGState],
+    ]
+    | None
+):
     """
     Finds rotated loop range from state machine.
-    
+
     :param latch: State from which the outgoing edges detect whether to reenter the loop or not.
     :param entry: First state in the loop body.
     :param itervar: An optional field that overrides the analyzed iteration variable.
@@ -751,13 +834,12 @@ def find_rotated_for_loop(
 
     if self_loop:
         step_edge = condition_edge
-    else:
-        if step_edge is None:
-            return None
+    elif step_edge is None:
+        return None
 
     # Get the init expression and the stride.
     start = symbolic.pystr_to_symbolic(init_assignment)
-    stride = (symbolic.pystr_to_symbolic(step_edge.data.assignments[itervar]) - itersym)
+    stride = symbolic.pystr_to_symbolic(step_edge.data.assignments[itervar]) - itersym
 
     # Get a list of the last states before the loop and a reference to the last
     # loop state.
@@ -769,8 +851,8 @@ def find_rotated_for_loop(
     last_loop_state = step_edge.src
 
     # Find condition by matching expressions
-    end: Optional[symbolic.SymbolicType] = None
-    a = sp.Wild('a')
+    end: symbolic.SymbolicType | None = None
+    a = sp.Wild("a")
     match = condition.match(itersym < a)
     if match:
         end = match[a] - 1

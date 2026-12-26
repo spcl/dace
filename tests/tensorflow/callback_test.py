@@ -1,12 +1,15 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
-import pytest
+from importlib.util import find_spec
+
 import numpy as np
+import pytest
 
 
 @pytest.mark.tensorflow
 def test_callback():
     import tensorflow as tf
-    from dace.frontend.tensorflow import TFSession
+
+    from dace.frontend.ml.tensorflow import TFSession
 
     input_image = tf.constant(0.69, tf.float64, [2, 2, 5, 5, 2])
     conv_filter = tf.constant(0.01, tf.float64, [1, 1, 1, 2, 2])
@@ -34,9 +37,6 @@ def test_callback():
         assert np.linalg.norm(output_dace - output_tf) < 1e-8
 
 
-if __name__ == '__main__':
-    try:
-        import tensorflow
+if __name__ == "__main__":
+    if find_spec("tensorflow"):
         test_callback()
-    except ImportError:
-        pass

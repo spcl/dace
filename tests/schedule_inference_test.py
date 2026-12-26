@@ -1,9 +1,10 @@
 import dace
-from dace.transformation.interstate import StateFusion
 from dace.sdfg import infer_types
+from dace.transformation.interstate import StateFusion
 
 
 def test_schedule_inference_simple():
+
     @dace.program
     def nested_call(A: dace.float64[3, 3]):
         return A + 1

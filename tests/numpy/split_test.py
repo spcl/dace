@@ -2,10 +2,12 @@
 """
 Tests variants of the numpy split array manipulation.
 """
-import dace
+
 import numpy as np
-from common import compare_numpy_output
 import pytest
+from common import compare_numpy_output
+
+import dace
 
 M = 9
 N = 20
@@ -33,7 +35,7 @@ def test_uneven_split_fail():
 
 def test_symbolic_split_fail():
     with pytest.raises(ValueError):
-        n = dace.symbol('n')
+        n = dace.symbol("n")
 
         @dace.program
         def tester():
@@ -86,7 +88,7 @@ def test_split_sequence_2():
 
 
 def test_split_sequence_symbolic():
-    n = dace.symbol('n')
+    n = dace.symbol("n")
 
     @dace.program
     def tester(arr: dace.float64[3 * n]):
@@ -127,20 +129,21 @@ def test_dsplit_4d():
     return a, b, c
 
 
-def test_compiletime_split():
+@pytest.mark.parametrize("out_idx", [0, 1])
+def test_compiletime_split(out_idx):
 
     @dace.program
     def tester(x, y, in_indices: dace.compiletime, out_index: dace.compiletime):
         x0, x1, x2, x3, x4, x5 = np.split(x[:, in_indices], 6, axis=1)
         factor = 1 / 12
         o = out_index
-        y[:, o:o + 1] = factor * (-(x1 + x2) + (x0 + x1) - (x0 + x4) + (x3 + x4) + (x2 + x5) - (x3 + x5))
+        y[:, o : o + 1] = factor * (-(x1 + x2) + (x0 + x1) - (x0 + x4) + (x3 + x4) + (x2 + x5) - (x3 + x5))
 
     x = np.random.rand(1000, 8)
     y = np.zeros_like(x)
-    tester(x, y, (1, 2, 3, 4, 5, 7), 0)
+    tester(x, y, (1, 2, 3, 4, 5, 7), out_idx)
     ref = np.zeros_like(y)
-    tester.f(x, ref, (1, 2, 3, 4, 5, 7), 0)
+    tester.f(x, ref, (1, 2, 3, 4, 5, 7), out_idx)
 
     assert np.allclose(y, ref)
 
@@ -158,4 +161,5 @@ if __name__ == "__main__":
     test_vsplit()
     test_hsplit()
     test_dsplit_4d()
-    test_compiletime_split()
+    test_compiletime_split(0)
+    test_compiletime_split(1)
