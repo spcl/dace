@@ -240,7 +240,7 @@ def classify_sdfg(sdfg: SDFG) -> NodeKind:
     lifetimes = {sdfg.arrays[name].lifetime for name in host_scratch_of_kernels(sdfg)}
     return (
         NodeKind.MIXED
-        if any(not (l.is_automatic or l is dtypes.AllocationLifetime.SDFG) for l in lifetimes)
+        if any(not (l.is_automatic or l == dtypes.AllocationLifetime.SDFG) for l in lifetimes)
         else NodeKind.GPU
     )
 
