@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Dead-store liveness changes no scope: the facts of nested SDFGs share one walk of their parent's scopes."""
+"""Dead-store liveness walks the scopes of a parent SDFG no more often for many nested SDFGs than for few."""
 
 from unittest import mock
 
