@@ -25,10 +25,10 @@ from dace.sdfg.tasklet_utils import single_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import CodeBlock
 
-#: Comparison ops produce ``bool`` regardless of operand dtype -- unify the operands but
-#: never cast the output (mirrors ``convert_tasklets_to_tile_ops._COMPARISON_BINOPS``).
 #: The two-operand calls that lower to a ``TileBinop``, so their operands share one dtype as an infix operator's do
 CALL_BINOPS = ("min", "max", "py_mod", "c_mod", "fmod")
+#: Comparison ops produce ``bool`` regardless of operand dtype -- unify the operands but
+#: never cast the output (mirrors ``convert_tasklets_to_tile_ops._COMPARISON_BINOPS``).
 _COMPARISON_AST: tuple[type[ast.cmpop], ...] = (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)
 
 
