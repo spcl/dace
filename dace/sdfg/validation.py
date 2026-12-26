@@ -848,6 +848,8 @@ def validate_state(
                     and state.out_degree(node) > 0
                     # Streams do not need to be initialized
                     and not isinstance(arr, dt.Stream)
+                    # Contents from previous calls or from the caller
+                    and not arr.lifetime.outlives_call
                 ):
                     if node.setzero == False:
                         warnings.warn(f'WARNING: Use of uninitialized transient "{node.data}" in state "{state.label}"')
