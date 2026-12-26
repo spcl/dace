@@ -27,6 +27,8 @@ from dace.transformation.helpers import CodeBlock
 
 #: Comparison ops produce ``bool`` regardless of operand dtype -- unify the operands but
 #: never cast the output (mirrors ``convert_tasklets_to_tile_ops._COMPARISON_BINOPS``).
+#: The two-operand calls that lower to a ``TileBinop``, so their operands share one dtype as an infix operator's do
+CALL_BINOPS = ("min", "max", "py_mod", "c_mod", "fmod")
 _COMPARISON_AST: tuple[type[ast.cmpop], ...] = (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)
 
 
@@ -151,6 +153,13 @@ def binop_operands(tasklet: nodes.Tasklet) -> tuple[str, str, str, bool] | None:
         # arithmetic binop, not a comparison, so a destination that is not bool still gets its
         # store cast; what differs is that the common dtype is fixed at bool rather than promoted.
         left, right, is_cmp = rhs.values[0], rhs.values[1], False
+    elif (
+        isinstance(rhs, ast.Call)
+        and isinstance(rhs.func, ast.Name)
+        and rhs.func.id in CALL_BINOPS
+        and len(rhs.args) == 2
+    ):
+        left, right, is_cmp = rhs.args[0], rhs.args[1], False
     else:
         return None
     if not (isinstance(left, ast.Name) and isinstance(right, ast.Name)):
