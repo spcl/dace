@@ -10,8 +10,10 @@ costs nothing and touches no element that the loop does not store itself::
     if (<the loop runs>) carried = x[0];
     for j: { carried = f(carried); x[j + 1] = carried; }
 
-The body has to be one state of tasklets and access nodes. Every write of the array is a plain store into one element,
-the same one within an iteration and another one in the next, and what the next iteration reads is that element.
+The body has to be one state of tasklets and access nodes, or a conditional with an ``else`` whose every branch is one
+such state and stores the same element: a scan that treats its first iteration apart. Every write of the array is a
+plain store into one element, the same one within an iteration and another one in the next, and what the next iteration
+reads is that element.
 """
 
 import copy
@@ -99,7 +101,7 @@ def find_carry(state: SDFGState, name: str, variable: str, stride: Any) -> Carry
                 reads.append(edge)
     # The value to keep is that of the write every other one comes before
     last = [edge for edge in writes if all(reaches(state, other.dst, edge.dst) for other in writes)]
-    if not reads or len(last) != 1:
+    if len(last) != 1:
         return None
     source = last[0].src
     scalar_source = isinstance(source, nodes.AccessNode) and isinstance(source.desc(state.sdfg), data.Scalar)
@@ -111,15 +113,34 @@ def find_carry(state: SDFGState, name: str, variable: str, stride: Any) -> Carry
     return Carry(name, stored, last[0], reads)
 
 
-def carry_in_scalar(loop: LoopRegion, state: SDFGState, carry: Carry, start: Any, stride: Any) -> None:
-    """Give ``loop`` a scalar that holds the element of ``carry``: loaded before the loop, read in place of the element,
-    and set with every store, which stores it."""
-    sdfg = loop.sdfg
-    dtype = sdfg.arrays[carry.name].dtype
-    scalar, _ = sdfg.add_scalar(
-        f"{carry.name}_carried", dtype, dtypes.StorageType.Register, transient=True, find_new_name=True
-    )
-    old, new = state.add_access(scalar), state.add_access(scalar)
+def body_states(body: Any) -> list[SDFGState] | None:
+    """The states one iteration picks from: ``body`` itself, or one for each branch of a conditional with an ``else``."""
+    if isinstance(body, SDFGState):
+        return [body]
+    if not isinstance(body, ConditionalBlock) or body.branches[-1][0] is not None:
+        return None
+    if any(len(branch.nodes()) != 1 or not isinstance(branch.nodes()[0], SDFGState) for _, branch in body.branches):
+        return None
+    return [branch.nodes()[0] for _, branch in body.branches]
+
+
+def branch_at(block: ConditionalBlock, variable: str, value: Any) -> int | None:
+    """The branch of ``block`` that runs where the loop ``variable`` is ``value``, if the conditions alone tell."""
+    for index, (condition, _) in enumerate(block.branches):
+        if condition is None:
+            return index
+        holds = at(symbolic.pystr_to_symbolic(condition.as_string), variable, value)
+        if holds == True:  # noqa: E712, a sympy boolean
+            return index
+        if holds != False:  # noqa: E712
+            return None
+    return None
+
+
+def rewire(state: SDFGState, scalar: str, carry: Carry) -> None:
+    """Read ``scalar`` in ``state`` in place of the element of ``carry``, and store the element through it."""
+    new = state.add_access(scalar)
+    old = state.add_access(scalar) if carry.reads else None
     for edge in carry.reads:
         memlet = Memlet(data=scalar, subset="0")
         if isinstance(edge.dst, nodes.AccessNode):
@@ -135,6 +156,10 @@ def carry_in_scalar(loop: LoopRegion, state: SDFGState, carry: Carry, start: Any
     state.add_edge(store.src, store.src_conn, new, None, Memlet(data=scalar, subset="0"))
     state.add_edge(new, None, store.dst, None, Memlet(data=carry.name, subset=copy.deepcopy(carry.stored)))
 
+
+def load_before(loop: LoopRegion, scalar: str, carry: Carry, start: Any, stride: Any) -> None:
+    """Load ``scalar`` ahead of ``loop`` with the element the first iteration reads."""
+    sdfg = loop.sdfg
     # An empty loop may name an element outside the array
     guard = ConditionalBlock(f"{loop.label}_carries")
     first = ControlFlowRegion(f"{loop.label}_first", sdfg=sdfg)
@@ -182,17 +207,19 @@ class CarryStoredElement(ppl.Pass):
         """Carry what the body of ``loop`` allows, one scalar per array."""
         blocks = loop.nodes()
         variable = loop.loop_variable
-        if loop.inverted or not variable or len(blocks) != 1 or not isinstance(blocks[0], SDFGState):
+        if loop.inverted or not variable or len(blocks) != 1:
             return 0
-        state = blocks[0]
-        if any(not isinstance(node, (nodes.Tasklet, nodes.AccessNode)) for node in state.nodes()):
+        states = body_states(blocks[0])
+        if states is None or any(
+            not isinstance(node, (nodes.Tasklet, nodes.AccessNode)) for state in states for node in state.nodes()
+        ):
             return 0
         start, stride = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_stride(loop)
         if start is None or stride is None or not stride.is_number or stride == 0:
             return 0
         arrays = loop.sdfg.arrays
         # A view, or an array that shares its memory, may name the same element under another name
-        names = OrderedSet(node.data for node in state.data_nodes())
+        names = OrderedSet(node.data for state in states for node in state.data_nodes())
         if any(isinstance(arrays[name], (data.View, data.Reference, data.Structure)) for name in names):
             return 0
         carried = 0
@@ -200,8 +227,25 @@ class CarryStoredElement(ppl.Pass):
             desc = arrays[name]
             if type(desc) is not data.Array or desc.may_alias or desc.total_size == 1:
                 continue
-            carry = find_carry(state, name, variable, stride)
-            if carry is not None:
-                carry_in_scalar(loop, state, carry, start, stride)
-                carried += 1
+            found = [find_carry(state, name, variable, stride) for state in states]
+            carries = [carry for carry in found if carry is not None]
+            if len(carries) != len(states) or not any(carry.reads for carry in carries):
+                continue
+            if not all(same_element(carry.stored, carries[0].stored) for carry in carries):
+                continue
+            # The element before the first store exists only if the first iteration reads it
+            loads = all(carry.reads for carry in carries)
+            if not loads:
+                first = branch_at(blocks[0], variable, start)
+                if first is None:
+                    continue
+                loads = bool(carries[first].reads)
+            scalar, _ = loop.sdfg.add_scalar(
+                f"{name}_carried", desc.dtype, dtypes.StorageType.Register, transient=True, find_new_name=True
+            )
+            for state, carry in zip(states, carries):
+                rewire(state, scalar, carry)
+            if loads:
+                load_before(loop, scalar, carries[0], start, stride)
+            carried += 1
         return carried

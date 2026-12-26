@@ -122,6 +122,68 @@ def test_the_cpu_target_carries_the_element() -> None:
     np.testing.assert_allclose(a, expected, rtol=1e-13)
 
 
+@dace.program
+def scan(a: dace.float64[N], s: dace.float64[N]):
+    for k in range(N):
+        if k == 0:
+            s[k] = 0.5 * a[k]
+        else:
+            s[k] = 0.5 * s[k - 1] + a[k]
+
+
+@dace.program
+def switched(a: dace.float64[N], s: dace.float64[N]):
+    for k in range(1, N):
+        if k % 3 == 0:
+            s[k] = 0.5 * s[k - 1] + a[k]
+        else:
+            s[k] = s[k - 1] - a[k]
+
+
+@pytest.mark.parametrize("n", [1, 2, 9])
+@pytest.mark.parametrize("program", [scan, switched])
+def test_a_scan_that_branches_reads_the_stored_element_from_a_scalar(program, n: int) -> None:
+    """column_scan_nproma_nlev waited for its own store: its first iteration is a branch of the body. ``scan`` has no
+    element before the first one, ``switched`` reads it in every branch."""
+    sdfg = program.to_sdfg(simplify=True)
+    assert CarryStoredElement().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert loops_reading(sdfg, "s") == 0
+    a = np.random.default_rng(0).random(n)
+    got = np.random.default_rng(1).random(n)
+    expected = got.copy()
+    for k in range(0 if program is scan else 1, n):
+        if program is scan:
+            expected[k] = 0.5 * a[k] if k == 0 else 0.5 * expected[k - 1] + a[k]
+        else:
+            expected[k] = 0.5 * expected[k - 1] + a[k] if k % 3 == 0 else expected[k - 1] - a[k]
+    sdfg(a=a, s=got, N=n)
+    np.testing.assert_allclose(got, expected, rtol=1e-14)
+
+
+@dace.program
+def restarted(a: dace.float64[N], s: dace.float64[N]):
+    for k in range(N):
+        if a[k] > 0.5:
+            s[k] = a[k]
+        else:
+            s[k] = s[k - 1] + a[k]
+
+
+@dace.program
+def only_sometimes(a: dace.float64[N], s: dace.float64[N]):
+    for k in range(1, N):
+        if a[k] > 0.5:
+            s[k] = s[k - 1] + a[k]
+
+
+@pytest.mark.parametrize("program", [restarted, only_sometimes])
+def test_a_branch_that_may_not_give_the_next_iteration_its_element_stays_in_memory(program) -> None:
+    """``restarted`` may or may not read an element before the first one, ``only_sometimes`` may store none."""
+    sdfg = program.to_sdfg(simplify=True)
+    assert CarryStoredElement().apply_pass(sdfg, {}) is None
+
+
 def test_an_element_folded_into_another_array_is_not_carried() -> None:
     """``s += x[i]`` as an edge from ``x`` to ``s``: read from the scalar, the edge stored the element and lost the sum."""
     sdfg = dace.SDFG("folded_element")
@@ -149,3 +211,8 @@ if __name__ == "__main__":
     for case in (two_apart, one_element, by_unknown_distance):
         test_another_element_than_the_last_stored_one_stays_in_memory(case)
     test_the_cpu_target_carries_the_element()
+    for size in (1, 2, 9):
+        for case in (scan, switched):
+            test_a_scan_that_branches_reads_the_stored_element_from_a_scalar(case, size)
+    for case in (restarted, only_sometimes):
+        test_a_branch_that_may_not_give_the_next_iteration_its_element_stays_in_memory(case)
