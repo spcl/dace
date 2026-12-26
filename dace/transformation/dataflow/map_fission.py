@@ -1320,7 +1320,9 @@ class MapFission(transformation.SingleStateTransformation):
             # Fill in memlet trees for border transients
             # NOTE: Memlet propagation should run to correct the outer edges
             # NOTE: Edges rewired outside the new Map scopes cannot refer to the map parameters
-            full_map_ranges = [(0, sz - 1, 1) for sz in mapsize]
+            # A transient's size may be the over-approximation of a clipped tile; the other side of a copy is bounded
+            # by the exact end of the map, and so is what the copy moves
+            full_map_ranges = [(0, sz - 1, 1) for sz in outer_map.range.size_exact()]
             # A copy between two access nodes of the body is no component: it leaves the new maps like the
             # border edges do, so it spans all iterations instead of naming the removed map's parameters
             lifted_nodes = set(top_access)

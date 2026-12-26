@@ -1,6 +1,6 @@
 # Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""A lowering that flattens or strides a map counts the iterations up to the exact end of its range, not the
+"""A transformation that flattens, strides or fissions a map counts the iterations up to the exact end of its range, not the
 approximation beside it (the ``32`` of a tile that ends at ``Min(N, 32)``)."""
 
 import numpy as np
@@ -9,6 +9,7 @@ import dace
 from dace import symbolic
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, stride_over_lanes
 from dace.subsets import Range
+from dace.transformation.dataflow import MapFission
 from dace.transformation.passes.megakernel.grid_stride import to_grid_stride
 
 SIZE, EXACT = 40, 5
@@ -70,3 +71,35 @@ def test_lanes_stop_at_the_exact_end() -> None:
 if __name__ == "__main__":
     test_a_grid_stride_stops_at_the_exact_end()
     test_lanes_stop_at_the_exact_end()
+
+
+# Reproducer (never remove): a copy lifted out of the fissioned maps spanned the approximate end of the map on its
+# transient side and the exact end on the other
+def test_a_copy_lifted_by_map_fission_stops_at_the_exact_end() -> None:
+    body = dace.SDFG("body")
+    body.add_symbol("i", dace.int64)
+    body.add_array("y", [SIZE], dace.float64)
+    body.add_array("x", [SIZE], dace.float64)
+    body.add_scalar("t", dace.float64, transient=True)
+    block = body.add_state(is_start_block=True)
+    copy, tasklet = block.add_access("t"), block.add_tasklet("twice", {"a"}, {"b"}, "b = 2 * a")
+    block.add_edge(block.add_read("y"), None, copy, None, dace.Memlet("y[i]", other_subset="0"))
+    block.add_edge(copy, None, tasklet, "a", dace.Memlet("t[0]"))
+    block.add_edge(tasklet, "b", block.add_write("x"), None, dace.Memlet("x[i]"))
+
+    sdfg = dace.SDFG("exact_fission")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("y", [SIZE], dace.float64)
+    sdfg.add_array("x", [SIZE], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    entry, leave = state.add_map("clamped", {"i": "0:32"})
+    entry.map.range = Range([(0, symbolic.SymExpr(symbolic.pystr_to_symbolic("Min(N, 32) - 1"), 31), 1)])
+    nested = state.add_nested_sdfg(body, {"y"}, {"x"}, {"i": "i"})
+    state.add_memlet_path(state.add_read("y"), entry, nested, dst_conn="y", memlet=dace.Memlet(f"y[0:{SIZE}]"))
+    state.add_memlet_path(nested, leave, state.add_write("x"), src_conn="x", memlet=dace.Memlet(f"x[0:{SIZE}]"))
+
+    assert sdfg.apply_transformations(MapFission) == 1
+    sdfg.validate()
+    y, x = np.arange(SIZE, dtype=np.float64), np.zeros(SIZE)
+    sdfg(y=y, x=x, N=EXACT)
+    np.testing.assert_array_equal(x, np.where(np.arange(SIZE) < EXACT, 2 * y, 0))
