@@ -12,6 +12,7 @@ import sympy
 
 import dace
 from dace import SDFG, properties, symbolic, transformation
+from dace.codegen import cppunparse
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import CodeBlock
@@ -36,7 +37,8 @@ def _rewrite_python_tasklet_bodies(sdfg: SDFG, rewrite: Callable[[str], str]) ->
 
 
 class PowerOperatorExpander(ast.NodeTransformer):
-    """Expands ``**`` and ``pow``/``math.pow`` calls into multiplications or exp/log."""
+    """Expands ``**`` and ``pow``/``math.pow`` calls of a literal exponent into what the scalar code generator writes:
+    a product for an integer, a square root for ``0.5`` and its reciprocal for ``-0.5``."""
 
     @staticmethod
     def _is_pow_call(call_node: ast.Call) -> bool:
@@ -56,6 +58,13 @@ class PowerOperatorExpander(ast.NodeTransformer):
         return False
 
     def _expand_pow(self, left: ast.AST, right: ast.AST, loc: ast.AST) -> ast.AST:
+        # A square root is exact and costs a fraction of ``pow``: a vectorized lane computes what a scalar one does.
+        power = cppunparse.numeric_power_value(right)
+        if power is not None and float(power) in (0.5, -0.5):
+            root = ast.Call(func=ast.Name(id="sqrt", ctx=ast.Load()), args=[left], keywords=[])
+            if power < 0:
+                root = ast.BinOp(left=ast.Constant(value=1.0), op=ast.Div(), right=root)
+            return ast.fix_missing_locations(ast.copy_location(root, loc))
         # Integer-like exponent -> unrolled multiplication.
         if isinstance(right, ast.Constant):
             val = right.value

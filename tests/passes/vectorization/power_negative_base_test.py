@@ -49,8 +49,10 @@ def test_expand_pow_non_literal_exponent_keeps_pow_not_exp_log():
 def test_expand_pow_literal_integer_exponent_still_unrolls():
     """A literal integer exponent keeps the fast unrolled-product path (``x*x``)."""
     assert expand_pow("__out = __in1 ** 2") == "__out = __in1 * __in1"
-    # A non-integer literal has no unrolled form: it stays ``**`` -> ``std::pow`` (= sqrt).
-    out = expand_pow("__out = __in1 ** 0.5")
+    # A half is a square root, as the scalar code generator writes it.
+    assert expand_pow("__out = __in1 ** 0.5") == "__out = sqrt(__in1)"
+    # Any other non-integer literal has no cheaper form: it stays ``**`` -> ``std::pow``.
+    out = expand_pow("__out = __in1 ** 1.5")
     assert "log" not in out and "exp" not in out and "**" in out, out
 
 
