@@ -27,6 +27,8 @@ from dace.transformation.helpers import CodeBlock
 
 #: Comparison ops produce ``bool`` regardless of operand dtype -- unify the operands but
 #: never cast the output (mirrors ``convert_tasklets_to_tile_ops._COMPARISON_BINOPS``).
+#: The two-operand calls that lower to a ``TileBinop``, so their operands share one dtype as an infix operator's do
+CALL_BINOPS = ("min", "max", "py_mod", "c_mod", "fmod")
 _COMPARISON_AST: tuple[type[ast.cmpop], ...] = (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)
 
 
@@ -151,6 +153,13 @@ def binop_operands(tasklet: nodes.Tasklet) -> tuple[str, str, str, bool] | None:
         # arithmetic binop, not a comparison, so a destination that is not bool still gets its
         # store cast; what differs is that the common dtype is fixed at bool rather than promoted.
         left, right, is_cmp = rhs.values[0], rhs.values[1], False
+    elif (
+        isinstance(rhs, ast.Call)
+        and isinstance(rhs.func, ast.Name)
+        and rhs.func.id in CALL_BINOPS
+        and len(rhs.args) == 2
+    ):
+        left, right, is_cmp = rhs.args[0], rhs.args[1], False
     else:
         return None
     if not (isinstance(left, ast.Name) and isinstance(right, ast.Name)):
@@ -228,11 +237,32 @@ class ResolveMixedDtypeBinops(ppl.Pass):
             return True
         if self.resolve_logical_operands(state, tasklet):
             return True
+        if self.resolve_complex_scalar_binop(state, tasklet):
+            return True
         if self.resolve_ite(state, tasklet):
             return True
         if self.resolve_masked_write(state, tasklet):
             return True
         return self._resolve_assign(state, tasklet)
+
+    def resolve_complex_scalar_binop(self, state: SDFGState, tasklet: nodes.Tasklet) -> bool:
+        """Cast the real operand of a complex operation with a literal or symbol (``1j * b``): the tile node
+        computes in its output type, and no real operand reaches a complex one without a cast."""
+        assign = single_assignment(tasklet.code.as_string)
+        if assign is None or not isinstance(assign.value, ast.BinOp) or len(tasklet.in_connectors) != 1:
+            return False
+        sdfg = state.sdfg
+        in_edges = [e for e in state.in_edges(tasklet) if e.data and e.data.data]
+        out_edges = [e for e in state.out_edges(tasklet) if e.data and e.data.data]
+        if len(in_edges) != 1 or len(out_edges) != 1:
+            return False
+        out_dt = required(sdfg.arrays[required(out_edges[0].data.data)]).dtype
+        in_dt = required(sdfg.arrays[required(in_edges[0].data.data)]).dtype
+        complex_types = (dtypes.complex64, dtypes.complex128)
+        if out_dt not in complex_types or in_dt in complex_types:
+            return False
+        self.insert_cast_edge(state, tasklet, in_edges[0], in_edges[0].dst_conn, out_dt, out_dt, is_output=False)
+        return True
 
     def resolve_logical_operands(self, state: SDFGState, tasklet: nodes.Tasklet) -> bool:
         """Cast every ``and``/``or`` operand to bool (bool in/bool out is the contract)."""

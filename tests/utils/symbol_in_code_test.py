@@ -25,6 +25,8 @@ basic_cases = [
     ("a = 2e+10 + b", {"a", "b"}),
     ("log(e) + e", {"log", "e"}),
     ("max(1e5, 2e-3)", {"max"}),
+    ("z = x + 1j * y", {"z", "x", "y"}),
+    ("1.5J + 0x1F + 0b1 + 2.f + 10ul + 1_000 + .5j + 1.e5 + x1j", {"x1j"}),
     ("my_var + _private + __dunder__", {"my_var", "_private", "__dunder__"}),
     ("camelCase + PascalCase + snake_case", {"camelCase", "PascalCase", "snake_case"}),
 ]

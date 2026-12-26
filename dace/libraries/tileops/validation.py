@@ -79,7 +79,7 @@ def promotion_ok(src: dace.dtypes.typeclass, dst: dace.dtypes.typeclass) -> bool
     """Whether a Tile operand of dtype ``src`` may be promoted to the output
     dtype ``dst`` before the op (a widening conversion).
 
-    Allowed (widening): same dtype; integer -> wider-or-equal integer; integer
+    Allowed (widening): same dtype; bool -> any number; integer -> wider-or-equal integer; integer
     -> float / double; float -> double; integer -> bool (truthiness cast,
     ``int != 0`` — well-defined in C++ for any integer operand, used by the
     merge-cond compound combine where a comparison result stored as int64
@@ -99,6 +99,8 @@ def promotion_ok(src: dace.dtypes.typeclass, dst: dace.dtypes.typeclass) -> bool
     d_flt = is_floating_dtype(dst)
     s_bool = src.type is np.bool_
     d_bool = dst.type is np.bool_
+    if s_bool and (d_int or d_flt):  # False and True are 0 and 1 in every number type
+        return True
     if s_int and d_flt:  # int -> float / double
         return True
     if s_int and d_int and dst.bytes >= src.bytes:  # integer widening

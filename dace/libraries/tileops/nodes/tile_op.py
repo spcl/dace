@@ -18,7 +18,10 @@ from dace.sdfg import nodes
 @functools.cache
 def expression_symbols(expression: str) -> frozenset[str]:
     """The names of the free symbols of the symbolic ``expression``."""
-    return frozenset(str(s) for s in symbolic.pystr_to_symbolic(expression).free_symbols)
+    names = {str(s) for s in symbolic.pystr_to_symbolic(expression).free_symbols}
+    if "I" not in symbolic.symbols_in_code(expression):
+        names.discard("I")  # the parser spells the imaginary unit of a complex literal (``1j``) like a symbol
+    return frozenset(names)
 
 
 @properties.make_properties
