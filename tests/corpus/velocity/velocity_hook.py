@@ -1,15 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The velocity-tendencies pipeline, as a dace-fortran e2e harness hook (``OCEAN_E2E_SDFG_HOOK``).
+"""The velocity-tendencies pipeline, as a dace-fortran e2e harness hook (its ``sdfg_hook``).
 
-The harness runs it on the freshly built SDFG in its child process: bake the configuration in ``VT_CONFIG``, drop
-the branches it decides, parallelize, offload when ``VT_DEVICE`` is ``gpu``, and re-snapshot the Fortran signature
+The harness runs it on the freshly built SDFG in its child process: bake the configuration ``values``, drop
+the branches it decides, parallelize, offload when ``device`` is ``gpu``, and re-snapshot the Fortran signature
 the binding is generated from.
 """
 
 import copy
-import json
-import os
 
 from dace import dtypes
 from dace.sdfg import SDFG, nodes
@@ -72,8 +70,8 @@ def pipeline(sdfg: SDFG, values: dict, device: str) -> None:
         print(f"VT_GPU host_maps={len(block_maps(parallel))} kernels={kernels(parallel)}", flush=True)
 
 
-def run(sdfg: SDFG) -> None:
+def run(sdfg: SDFG, values: dict[str, int], device: str) -> None:
     from dace_fortran.bindings.frozen_signature import refreeze
 
-    pipeline(sdfg, json.loads(os.environ["VT_CONFIG"]), os.environ.get("VT_DEVICE", "cpu"))
+    pipeline(sdfg, values, device)
     refreeze(sdfg)

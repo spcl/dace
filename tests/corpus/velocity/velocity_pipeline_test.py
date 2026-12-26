@@ -9,7 +9,6 @@ dace-fortran installed over this DaCe. The ``dace-fortran`` workflow provides bo
 """
 
 import importlib.util
-import json
 import os
 from pathlib import Path
 
@@ -96,9 +95,6 @@ def run_against_gfortran(lvn_only: int, istep: int, device: str, monkeypatch) ->
     # The harness child imports dace-fortran's ``tests`` package and this hook by name
     paths = [str(root), str(Path(__file__).resolve().parent), os.environ.get("PYTHONPATH", "")]
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(p for p in paths if p))
-    monkeypatch.setenv("OCEAN_E2E_SDFG_HOOK", "velocity_hook:run")
-    monkeypatch.setenv("VT_CONFIG", json.dumps(config(lvn_only, istep)))
-    monkeypatch.setenv("VT_DEVICE", device)
     # A random 8 x 8 block patch with locality-biased connectivity, 7 full levels
     patch = mesh.velocity_patch(refin_extent=harness._REFIN_CTRL_EXTENT)
     # nflatlev is a DO lower bound, so its BSS 0 would start jk at 0, out of bounds
@@ -108,6 +104,7 @@ def run_against_gfortran(lvn_only: int, istep: int, device: str, monkeypatch) ->
         ENTRY,
         seed=1001,
         scalar_overrides={"lvn_only": lvn_only, "istep": istep, "ldeepatmo": 0},
+        sdfg_hook=["velocity_hook:run", config(lvn_only, istep), device],
         **patch,
     )
     assert result["passed"], result["output"][-3500:]
