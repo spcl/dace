@@ -14,6 +14,7 @@ from dace.properties import Property
 from dace.sdfg.nodes import CodeBlock
 from dace.sdfg.replace import replace_in_codeblock
 from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.sdfg.type_inference import truncated_code
 from dace.symbolic import as_basic, as_expr, symstr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -258,7 +259,7 @@ class OffsetLoopsAndMaps(ppl.Pass):
                 if node.init_statement is None or node.loop_condition is None:
                     continue
                 # The begin expression matches apply offset
-                init_lhs, init_rhs = node.init_statement.as_string.split("=")
+                init_lhs, init_rhs = truncated_code(node.init_statement.as_string, node.sdfg).split("=")
                 if (
                     self.do_not_check_begin
                     or expr_from_str(init_rhs) == expr_from_str(self.begin_expr)
@@ -268,7 +269,8 @@ class OffsetLoopsAndMaps(ppl.Pass):
                     init_expr = expr_from_str(init_expr_str)
                     new_init_statement = symstr(init_expr)
                     node.init_statement = CodeBlock(f"{init_lhs} = {new_init_statement}")
-                    new_loop_condition = add_to_rhs(node.loop_condition.as_string, expr_from_str(self.offset_expr))
+                    condition = truncated_code(node.loop_condition.as_string, node.sdfg)
+                    new_loop_condition = add_to_rhs(condition, expr_from_str(self.offset_expr))
                     node.loop_condition = CodeBlock(new_loop_condition)
 
                     # Try normalize after update
@@ -383,14 +385,14 @@ class OffsetLoopsAndMaps(ppl.Pass):
                     and n.loop_condition.language == dace.dtypes.Language.Python
                 ):
                     old_condition = n.loop_condition.as_string
-                    expr = dace.symbolic.SymExpr(n.loop_condition.as_string)
+                    expr = dace.symbolic.SymExpr(truncated_code(old_condition, n.sdfg))
                     if isinstance(expr, sympy.core.relational.Relational) and isinstance(expr, sympy.LessThan):
                         lhs, rhs = expr.lhs, expr.rhs
                         n.loop_condition = CodeBlock(symstr(sympy.StrictLessThan(lhs, as_expr(rhs) + 1)))
 
                     # Simplify only the rhs do this by splitting the expression from "<" and ( with the number of opened ( from left
                     # Then simplify it and add back
-                    expr_str = self._split_expr_str_opt_rhs(n.loop_condition.as_string, " < ")
+                    expr_str = self._split_expr_str_opt_rhs(truncated_code(n.loop_condition.as_string, n.sdfg), " < ")
                     n.loop_condition = CodeBlock(expr_str)
                     if n.loop_condition.as_string != old_condition:
                         rewrites += 1
@@ -403,7 +405,7 @@ class OffsetLoopsAndMaps(ppl.Pass):
                 and n.init_statement.language == dace.dtypes.Language.Python
             ):
                 old_init = n.init_statement.as_string
-                expr_str = self._split_expr_str_opt_rhs(n.init_statement.as_string, " = ")
+                expr_str = self._split_expr_str_opt_rhs(truncated_code(old_init, n.sdfg), " = ")
                 n.init_statement = CodeBlock(expr_str)
                 if n.init_statement.as_string != old_init:
                     rewrites += 1

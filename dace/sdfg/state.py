@@ -4973,7 +4973,7 @@ class LoopRegion(ControlFlowRegion):
             self.update_statement = CodeBlock(f"{itervar} = {itervar} + 1")
 
         # Compute new condition
-        condition = symbolic.pystr_to_symbolic(self.loop_condition.as_string)
+        condition = loop_analysis.header_expression(self.loop_condition.as_string, self)
         itersym = symbolic.pystr_to_symbolic(itervar)
 
         # Find condition by matching expressions

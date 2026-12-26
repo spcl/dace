@@ -63,14 +63,14 @@ def read_outside(loop: LoopRegion, name: str, skip_body: bool = False) -> bool:
 
 def inlined_condition(loop: LoopRegion) -> tuple[sympy.Basic, str | None] | None:
     """``(condition, symbol)``: the loop condition with a condition symbol replaced by its body assignment."""
-    cond = symbolic.pystr_to_symbolic(loop.loop_condition.as_string)
+    cond = loop_analysis.header_expression(loop.loop_condition.as_string, loop)
     if not isinstance(cond, sympy.Symbol):
         return cond, None
     name = str(cond)
     edges = body_edges(loop, name)
     if len(edges) != 1 or read_outside(loop, name):
         return None
-    return symbolic.pystr_to_symbolic(edges[0].data.assignments[name]), name
+    return loop_analysis.header_expression(edges[0].data.assignments[name], loop), name
 
 
 def enters_as(loop: LoopRegion, cond_symbol: str, cond, name: str, start) -> bool:
@@ -79,7 +79,7 @@ def enters_as(loop: LoopRegion, cond_symbol: str, cond, name: str, start) -> boo
     if entry is None:
         return False
     at_start = {s: start for s in cond.free_symbols if str(s) == name}
-    value = symbolic.pystr_to_symbolic(entry.data.assignments[cond_symbol])
+    value = loop_analysis.header_expression(entry.data.assignments[cond_symbol], loop)
     return value.subs({s: start for s in value.free_symbols if str(s) == name}) == cond.subs(at_start)
 
 
@@ -144,7 +144,7 @@ def convert(loop: LoopRegion) -> bool:
         defining = start_edge(loop, name) if found is not None else None
         if defining is None:
             continue
-        start = symbolic.pystr_to_symbolic(defining.data.assignments[name])
+        start = loop_analysis.header_expression(defining.data.assignments[name], loop)
         if cond_symbol is not None and not enters_as(loop, cond_symbol, cond, name, start):
             continue
         bounded = solved_for(cond, name)
