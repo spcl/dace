@@ -1252,6 +1252,8 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 changing_sizes = {str(s) for s in desc.free_symbols} - (
                     set(fsyms[sdfg.cfg_id]) - reassigned[sdfg.cfg_id]
                 )
+                if register_of_literal_size(desc):
+                    changing_sizes = set()
                 states = dtypes.deduplicate([state for state, _ in access_instances[sdfg.cfg_id][name]])
                 block = None
                 if is_automatic:

@@ -1679,7 +1679,8 @@ def test_unstructured_loop_warns():
         sdfg.generate_code()
 
 
-def test_a_register_of_literal_size_shared_by_states_is_declared_once():
+@pytest.mark.parametrize("lifetime", [AllocationLifetime.Automatic, AllocationLifetime.SDFG])
+def test_a_register_of_literal_size_shared_by_states_is_declared_once(lifetime: AllocationLifetime):
     """``span = spans[0]; tmp[0:2 * span + 1] = a; b = tmp``, ``tmp`` five elements in registers: declared again in the
     block of the first state, it left the second one a null pointer (cp2k_grid_integrate's ``rel`` on the GPU)."""
     sdfg = dace.SDFG("literal_register_two_states")
@@ -1689,6 +1690,7 @@ def test_a_register_of_literal_size_shared_by_states_is_declared_once():
         sdfg.add_array(name, [5], dace.float64)
     sdfg.add_transient("tmp", ["2 * span + 1"], dace.float64, storage=dace.StorageType.Register)
     sdfg.arrays["tmp"].total_size = 5
+    sdfg.arrays["tmp"].lifetime = lifetime
     entry = sdfg.add_state("entry", is_start_block=True)
     fill = sdfg.add_state_after(entry, "fill", assignments={"span": "spans[0]"})
     drain = sdfg.add_state_after(fill, "drain")
@@ -1788,7 +1790,8 @@ if __name__ == "__main__":
     test_python_branch_in_loop_transient()
     test_python_branch_sized_transient_after_if_else()
     test_python_loop_counted_branch_transient()
-    test_a_register_of_literal_size_shared_by_states_is_declared_once()
+    for lifetime in (AllocationLifetime.Automatic, AllocationLifetime.SDFG):
+        test_a_register_of_literal_size_shared_by_states_is_declared_once(lifetime)
 
 
 @pytest.mark.parametrize("implementation", ("legacy", "experimental_readable"))
