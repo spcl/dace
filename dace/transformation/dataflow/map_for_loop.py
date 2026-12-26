@@ -104,34 +104,41 @@ def writes_scanned_segments(state: SDFGState, entry: nodes.MapEntry) -> bool:
         if not isinstance(node, nodes.NestedSDFG):
             continue
         sources = {e.dst_conn: state.memlet_path(e)[0].src for e in state.in_edges(node) if not e.data.is_empty()}
-        ranked = {c for c, src in sources.items() if isinstance(src, nodes.AccessNode) and unstated(src.data)}
-        if not ranked:
+        arrays = {c: src.data for c, src in sources.items() if isinstance(src, nodes.AccessNode)}
+        # What the body itself shows comes first: ``unstated`` walks the whole SDFG, once per map probed
+        if not writes_at_offsets_from(node, set(arrays)):
             continue
-        nested = list(node.sdfg.all_sdfgs_recursive())
-        reads = [
-            (name, {str(s) for s in symbolic.symbols_in_ast(ast.parse(value))})
-            for inner in nested
-            for edge in inner.all_interstate_edges()
-            for name, value in edge.data.assignments.items()
-        ] + [
-            (name, {str(s) for s in symbolic.pystr_to_symbolic(value).free_symbols})
-            for inner in nested[1:]
-            for name, value in inner.parent_nsdfg_node.symbol_mapping.items()
-        ]
-        # An inner counter adds its own rank to the outer one's: every symbol assigned from an offset is one
-        offsets: set[str] = set()
-        while grown := {name for name, used in reads if used & (ranked | offsets)} - offsets:
-            offsets |= grown
-        if any(
-            offsets & {str(s) for s in subset.free_symbols}
-            for inner in nested
-            for inner_state in inner.states()
-            for access in inner_state.data_nodes()
-            for edge in inner_state.in_edges(access)
-            if (subset := edge.data.get_dst_subset(edge, inner_state)) is not None
-        ):
+        ranked = {c for c, name in arrays.items() if unstated(name)}
+        if ranked and writes_at_offsets_from(node, ranked):
             return True
     return False
+
+
+def writes_at_offsets_from(node: nodes.NestedSDFG, connectors: set[str]) -> bool:
+    """Whether the body of ``node`` writes at an offset it assigns from what it reads through ``connectors``."""
+    nested = list(node.sdfg.all_sdfgs_recursive())
+    reads = [
+        (name, {str(s) for s in symbolic.symbols_in_ast(ast.parse(value))})
+        for inner in nested
+        for edge in inner.all_interstate_edges()
+        for name, value in edge.data.assignments.items()
+    ] + [
+        (name, {str(s) for s in symbolic.pystr_to_symbolic(value).free_symbols})
+        for inner in nested[1:]
+        for name, value in inner.parent_nsdfg_node.symbol_mapping.items()
+    ]
+    # An inner counter adds its own rank to the outer one's: every symbol assigned from an offset is one
+    offsets: set[str] = set()
+    while grown := {name for name, used in reads if used & (connectors | offsets)} - offsets:
+        offsets |= grown
+    return bool(offsets) and any(
+        offsets & {str(s) for s in subset.free_symbols}
+        for inner in nested
+        for inner_state in inner.states()
+        for access in inner_state.data_nodes()
+        for edge in inner_state.in_edges(access)
+        if (subset := edge.data.get_dst_subset(edge, inner_state)) is not None
+    )
 
 
 def proven_beyond_loops(state: SDFGState, entry: nodes.MapEntry) -> bool:
