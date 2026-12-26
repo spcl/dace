@@ -3045,6 +3045,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, gpu_launch_dim3({gdims}), g
                 if (
                     i >= 3
                     or (chiplet_count > 1 and i == 0)
+                    or grid_overruns(krange, i)
                     or ((dsym_end[i] < maxel) != False and not symbolic.is_multiple(dsym_end[i], self._block_dims[i]))
                     or (self._block_dims[i] > maxel) == True
                 ):
@@ -3060,29 +3061,25 @@ gpuError_t __err = {backend}{launch}((void*){kname}, gpu_launch_dim3({gdims}), g
                     if not has_dtbmap:
                         kernel_stream.write("{", cfg, state_id, scope_entry)
 
-        # The conditions above are only generated when no inner thread-block map handles them. The padding
-        # of the distributed dimension is introduced at grid level, so its condition is needed either way.
-        # It is not added to ``_kernel_grid_conditions`` because those are only re-emitted around grid
-        # synchronization, which requires nested device maps, and those disable the distribution.
-        emit_chiplet_condition = (
-            chiplet_count > 1
-            and has_tbmap
-            and not has_dtbmap
-            and node.map.schedule != dtypes.ScheduleType.GPU_Persistent
-        )
-        if emit_chiplet_condition:
-            kernel_stream.write(
-                f"if ({kernel_map.params[-1]} < {_topy(krange.max_element()[0] + 1)}) {{",
-                cfg,
-                state_id,
-                scope_entry,
-            )
+        # The conditions above are only generated when no inner thread-block map handles them. The blocks a chiplet
+        # padding or an over-approximated dimension adds to the grid are masked at grid level, so their conditions are
+        # needed either way. They are not added to ``_kernel_grid_conditions`` because those are only re-emitted around
+        # grid synchronization, which requires nested device maps.
+        end_conditions = []
+        if has_tbmap and not has_dtbmap and node.map.schedule != dtypes.ScheduleType.GPU_Persistent:
+            end_conditions = [
+                f"{v} < {_topy(maxel + 1)}"
+                for i, (v, maxel) in enumerate(zip(kernel_map.params[::-1], krange.max_element()))
+                if (chiplet_count > 1 and i == 0) or grid_overruns(krange, i)
+            ]
+        if end_conditions:
+            kernel_stream.write(f"if ({' && '.join(end_conditions)}) {{", cfg, state_id, scope_entry)
 
         self._dispatcher.dispatch_subgraph(
             sdfg, cfg, dfg_scope, state_id, function_stream, kernel_stream, skip_entry_node=True
         )
 
-        if emit_chiplet_condition:
+        if end_conditions:
             kernel_stream.write("}", cfg, state_id, node)
 
         if not has_tbmap and not has_dtbmap and node.map.schedule != dtypes.ScheduleType.GPU_Persistent:
@@ -3408,6 +3405,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, gpu_launch_dim3({gdims}), g
                         condition += f"{v} >= {_topy(minel)}"
                     if (
                         i >= 3
+                        or grid_overruns(device_map_range, i)
                         or (
                             (dsym_end[i] < maxel) != False
                             and not symbolic.is_multiple(dsym_end[i], self._block_dims[i])
@@ -3949,6 +3947,14 @@ def index_starts_at(index: sympy.Expr, begin: sympy.Expr) -> bool:
     names = frozenset(s.name for s in index.free_symbols if s.name.startswith(("__DAPB", "__DAPT")))
     from_zero = [symbolic.Relation(symbolic.RelationKind.LE, sympy.Integer(0), symbolic.symbol(name)) for name in names]
     return symbolic.provably_le(begin, index, symbolic.Facts(from_zero, names))
+
+
+def grid_overruns(rng: subsets.Range, dim: int) -> bool:
+    """
+    Whether a grid counts dimension ``dim`` of ``rng`` by an over-approximation, so it has threads past the exact end
+    that the kernel must mask: a bound is a ``SymExpr``, such as the end ``Min(N, 32) - 1`` of a clipped tile.
+    """
+    return any(isinstance(bound, symbolic.SymExpr) for bound in rng.ranges[dim])
 
 
 def _topy(arr):
