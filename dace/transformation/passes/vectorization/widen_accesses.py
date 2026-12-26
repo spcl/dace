@@ -671,7 +671,7 @@ class WidenAccesses(ppl.Pass):
             try:
                 return self._propagate_lane_dep(inner_sdfg, iter_vars, nt_lane_dep)
             except UnwidenableLaneBuffer as refusal:
-                if not split_constant_indexed_buffer(inner_sdfg, refusal.name):
+                if not split_constant_indexed_buffer(inner_sdfg, refusal.name, scopes=True):
                     raise
 
     @staticmethod
