@@ -6,21 +6,25 @@ Precondition for remainder-split and mask passes: one uniform body unit per map.
 Provably-divisible trips stay un-nested unless the masked-tail path needs a body.
 """
 
+import copy
 import warnings
 from typing import Any
 
+import numpy as np
 from ordered_set import OrderedSet
 
 import dace
 from dace import properties, symbolic
 from dace.optionals import required
 from dace.sdfg.graph import SubgraphView
+from dace.sdfg.utils import data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import nest_state_subgraph
 from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG
 from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNestedSDFGInputs
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR, accumulates_into
+from dace.transformation.passes.unique_names import sdfg_names
 from dace.transformation.passes.vectorization.lower_reduction_wcr import lower_reduction_wcr_in_body
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import (
     SCALAR_TAIL_MARKER,
@@ -37,6 +41,7 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
     map_body_wcr_violations,
     no_memlet_dim_mismatch,
 )
+from dace.utils import find_new_name
 
 
 def lane_collapsing_nest(body: dace.SDFG, lanes: OrderedSet[str]) -> dace.nodes.NestedSDFG | None:
@@ -61,6 +66,44 @@ def lane_collapsing_nest(body: dace.SDFG, lanes: OrderedSet[str]) -> dace.nodes.
                 ):
                     return node
     return None
+
+
+def pass_indexed_constants(state: dace.SDFGState, entry: dace.nodes.MapEntry, body: dace.nodes.NestedSDFG) -> None:
+    """Hand every constant array that ``body`` reads at a symbolic index in through a connector.
+
+    A constant is a transient with its values in ``constants_prop``, and the tile passes take a transient of the body
+    for a buffer of the lanes. As an input it is loaded, under the mask of the iterations, like any other array. The
+    connector has a name of its own, because the body declares each constant under the name it has."""
+    inner, outer = body.sdfg, state.sdfg
+    for name in [name for name, desc in inner.arrays.items() if desc.transient and name in inner.constants]:
+        nodes = [(inside, node) for inside in inner.states() for node in inside.data_nodes() if node.data == name]
+        reads = [
+            edge.data.get_src_subset(edge, inside) for inside, node in nodes for edge in data_out_edges(inside, node)
+        ]
+        if not any(subset is not None and subset.free_symbols for subset in reads):
+            continue
+        holder = inner
+        while name not in holder.constants_prop:
+            holder = holder.parent_sdfg
+        kind, values = holder.constants_prop[name]
+        table = name
+        if name not in outer.constants or not np.array_equal(outer.constants[name], values):
+            table = find_new_name(name, sdfg_names(outer))
+            outer.add_constant(table, values, copy.deepcopy(kind))
+        if table not in outer.arrays:
+            outer.add_datadesc(table, copy.deepcopy(inner.arrays[name]))
+        given = copy.deepcopy(inner.arrays[name])
+        given.transient = False
+        connector = inner.add_datadesc(f"{name}_table", given, find_new_name=True)
+        for inside, node in nodes:
+            for edge in inside.all_edges(node):
+                if edge.data.data == name:
+                    edge.data.data = connector
+            node.data = connector
+        read = state.add_access(table)
+        state.add_nedge(entry, read, dace.Memlet())
+        body.add_in_connector(connector)
+        state.add_edge(read, None, body, connector, dace.Memlet.from_array(table, outer.arrays[table]))
 
 
 @properties.make_properties
@@ -270,6 +313,7 @@ class NestInnermostMapBodyIntoNSDFG(ppl.Pass):
                     if id(n.map) not in unlifted:
                         lower_reduction_wcr_in_body(node.sdfg, tiled=not is_tail)
                     flattened += inlined
+                    pass_indexed_constants(g, n, node)
                     # The walker tiles around this nest, so it would run once per tile: the map stays scalar
                     tiled = OrderedSet(n.map.params[-self.tiled_dims :])
                     lanes = OrderedSet(

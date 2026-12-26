@@ -322,6 +322,7 @@ class Dot(dace.sdfg.nodes.LibraryNode):
     operand_subsets = "squeeze"
 
     expansions_overwrite_outputs = True
+    promoted_operands = ("_x", "_y")
     implementations = {
         "pure": ExpandDotPure,
         "pure_accumulate": ExpandDotPureAccumulate,
@@ -376,11 +377,6 @@ class Dot(dace.sdfg.nodes.LibraryNode):
         for e in state.out_edges(self):
             if e.src_conn == "_result":
                 desc_res = sdfg.arrays[e.data.data]
-
-        if desc_x.dtype != desc_y.dtype:
-            raise TypeError(f"Data types of input operands must be equal: {desc_x.dtype}, {desc_y.dtype}")
-        if desc_x.dtype.base_type != desc_res.dtype.base_type:
-            raise TypeError(f"Data types of input and output must be equal: {desc_x.dtype}, {desc_res.dtype}")
 
         # Squeeze input memlets
         squeezed1 = copy.deepcopy(in_memlets[0].subset)

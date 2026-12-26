@@ -592,6 +592,7 @@ class TensorDot(nodes.LibraryNode):
     operand_subsets = "squeeze"
 
     expansions_overwrite_outputs = True
+    promoted_operands = ("_left_tensor", "_right_tensor")
     implementations = {
         "pure": ExpandPure,
         "TTGT": ExpandTTGT,
@@ -661,8 +662,6 @@ class TensorDot(nodes.LibraryNode):
         if not out_tensor:
             raise ValueError("Missing the output tensor.")
 
-        if left_tensor.dtype != right_tensor.dtype or left_tensor.dtype != out_tensor.dtype:
-            raise TypeError("The datatype of the input and output tensors must match.")
         # TODO: Check disabled due to causing issues with CUDA + MPI. Revisit in the future.
         # if left_tensor.storage != right_tensor.storage or left_tensor.storage != out_tensor.storage:
         #     raise ValueError("The storage of the input and output tensors must match.")

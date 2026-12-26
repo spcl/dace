@@ -49,7 +49,6 @@ from dace.libraries.standard.block_reduce import (
 )
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import free_parameters
-from dace.sdfg import utils as sdutil
 from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.symbolic import equal, equal_valued, pystr_to_symbolic, symstr
 from dace.transformation.transformation import ExpandTransformation
@@ -1496,10 +1495,6 @@ class ExpandGemmPBLAS(ExpandTransformation):
         return _gemm_pblas.to_sdfg()
 
 
-#: The Gemm expansions that index the operands themselves, so each keeps its own element type.
-LOOP_IMPLEMENTATIONS = ("pure", "rowwise", "CUDA (block strided)")
-
-
 @dace.library.node
 class Gemm(dace.sdfg.nodes.LibraryNode):
     """Executes ``alpha * (A @ B) + beta * C``. ``C`` is the value that comes in on ``_c``, whichever container or subset
@@ -1512,6 +1507,7 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
     # Global properties
     expansions_overwrite_outputs = True
     prior_operand = "_c"
+    promoted_operands = ("_a", "_b")
     implementations = {
         "pure": ExpandGemmPure,
         "rowwise": ExpandGemmPureRowWise,
@@ -1659,19 +1655,6 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
         self.a_split = a_split
         self.b_split = b_split
         self.c_split = c_split
-
-    def expand(self, state_or_sdfg, state_or_impl=None, **kwargs) -> str:
-        # A BLAS call computes in one element type; see ``promote_operands``. The loop expansions
-        # read each operand in its own type and need no copy -- one inside a kernel could not
-        # even allocate it.
-        state = state_or_sdfg if isinstance(state_or_sdfg, SDFGState) else state_or_impl
-        impl = state_or_impl if isinstance(state_or_impl, str) else kwargs.get("implementation", self.implementation)
-        if (impl or dace.Config.get("library", "blas", "default_implementation")) not in LOOP_IMPLEMENTATIONS:
-            out_edge = next(e for e in state.out_edges(self) if e.src_conn == "_c")
-            before, after = list(state.predecessors(self)), list(state.successors(self))
-            blas_helpers.promote_operands(self, state, ("_a", "_b"), state.sdfg.arrays[out_edge.data.data].dtype)
-            sdutil.order_inserted_nodes(state, self, before, after)
-        return super().expand(state_or_sdfg, state_or_impl, **kwargs)
 
     def matrix_size(self, sdfg, connector: str, memlet) -> list:
         """The size of the matrix ``memlet`` moves on ``connector``: an N-D box splits into rows and columns where

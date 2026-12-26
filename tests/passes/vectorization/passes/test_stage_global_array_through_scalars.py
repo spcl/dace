@@ -39,9 +39,12 @@ import pytest
 
 import dace
 from dace import data as dt
+from dace.libraries.tileops.dispatch import detect_host_isa
+from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.stage_global_array_through_scalars import (
     StageGlobalArrayThroughScalars,
 )
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
 #: Symbolic map size used by the no-pattern (``add_mapped_tasklet``) fixture.
 N_SYM = dace.symbol("N")
@@ -930,6 +933,27 @@ def test_a_container_the_scalar_cannot_serve_stays_in_memory(access: str):
     sdfg = write_then(access)
     assert StageGlobalArrayThroughScalars().apply_pass(sdfg, {}) is None
     assert not _transient_scalars(sdfg)
+
+
+@pytest.mark.parametrize("through_exit", [False, True])
+def test_an_addition_behind_a_write_of_the_same_body_vectorizes(through_exit: bool):
+    """Reproducer (12-25): ``A[i] = b[i] + 1; C[i] = 2 A[i]; A[i] += 7``. The addition read ``A`` back from a node
+    outside of the map, which was no valid graph, or through the map entry, where nothing orders it with the write."""
+    sdfg = write_then("add")
+    if through_exit:
+        (state,) = sdfg.states()
+        store = next(n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet) and n.label == "store")
+        (inner,) = state.out_edges(store)
+        (outer,) = state.out_edges(inner.dst)
+        state.add_edge(store, "y", outer.dst, outer.dst_conn, copy.deepcopy(inner.data))
+        state.remove_node(inner.dst)
+        state.out_edges(outer.dst)[0].data.wcr = inner.data.wcr
+        sdfg.validate()
+    VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), target_isa=detect_host_isa(), validate=True)).apply_pass(sdfg, {})
+    A, b, C, D = numpy.full(16, 100.0), numpy.arange(8, dtype=numpy.float64), numpy.zeros(8), numpy.zeros(8)
+    sdfg(A=A, b=b, C=C, D=D, k=0)
+    assert numpy.array_equal(A[:8], b + 8)
+    assert numpy.array_equal(C, 2 * (b + 1))
 
 
 def test_a_later_write_of_the_same_element_is_the_one_that_reaches_the_array():

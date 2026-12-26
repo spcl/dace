@@ -12,6 +12,7 @@ import sympy
 from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, nodes, subsets, symbolic
+from dace import graphlib as nx
 from dace.frontend.python import astutils
 from dace.optionals import required
 from dace.sdfg import utils as sdutil
@@ -53,6 +54,33 @@ def read_back_access(state: SDFGState, written: nodes.AccessNode) -> nodes.Acces
             viewed = edge.dst if edge.src is written else edge.src
             state.add_edge(read_back_access(state, viewed), None, node, "views", copy.deepcopy(edge.data))
     return node
+
+
+def read_back_after(
+    state: SDFGState, written: nodes.AccessNode, increment: nodes.Node, entries: list[nodes.MapEntry]
+) -> tuple[nodes.AccessNode, list[nodes.MapEntry]]:
+    """The access node to read ``written``'s data back from once ``increment`` has run, and the maps of ``entries`` the
+    read passes. ``increment`` is the node whose value is added.
+
+    A body that stored the container before ``increment``, or that holds ``written`` itself, reads behind
+    ``increment`` in its own scope. Through the map entry the read would have no order with that store."""
+    read = read_back_access(state, written)
+    scope = state.scope_dict()
+    here = scope[increment]
+    stored = any(
+        isinstance(node, nodes.AccessNode)
+        and node.data == written.data
+        and scope[node] is here
+        and any(not edge.data.is_empty() for edge in state.in_edges(node))
+        for node in nx.ancestors(state.nx, increment)
+    )
+    if not stored and (here is None or scope[written] is not here):
+        return read, entries
+    first = read
+    while state.in_edges(first):  # A view reads through the access node of what it views
+        first = state.in_edges(first)[0].src
+    state.add_nedge(increment, first, Memlet())
+    return read, []
 
 
 def _enclosing_map_params(state: SDFGState, node: nodes.Node) -> list[str]:
@@ -1769,7 +1797,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
             edge = state.edges_between(self.tasklet, self.output)[0]
             code = wcr_augassign_body(edge.data.wcr)
             edge.data.wcr = None
-            in_access = read_back_access(state, self.output)
+            in_access, entries = read_back_after(state, self.output, self.tasklet, [])
             new_tasklet = state.add_tasklet("augassign", OrderedSet(("__in1", "__in2")), {"__out"}, f"__out = {code}")
             state.add_edge(in_access, None, new_tasklet, "__in1", copy.deepcopy(edge.data))
             connect_through_scalar(
@@ -1786,7 +1814,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
             code = wcr_augassign_body(edge.data.wcr)
             for e in state.memlet_path(edge):
                 e.data.wcr = None
-            in_access = read_back_access(state, self.output)
+            in_access, entries = read_back_after(state, self.output, self.tasklet, entries)
             new_tasklet = state.add_tasklet("augassign", OrderedSet(("__in1", "__in2")), {"__out"}, f"__out = {code}")
             state.add_memlet_path(in_access, *entries, new_tasklet, memlet=copy.deepcopy(edge.data), dst_conn="__in1")
             connect_through_scalar(
@@ -1804,7 +1832,6 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
             out_subset = m.get_dst_subset(edge, state)
             in_subset = m.get_src_subset(edge, state)
             dims = _multi_element_dims(out_subset) if out_subset is not None else []
-            read_back = read_back_access(state, self.output)
             new_tasklet = state.add_tasklet("augassign", OrderedSet(("__in1", "__in2")), {"__out"}, f"__out = {code}")
 
             if not dims:
@@ -1824,6 +1851,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
                 while scope is not None:
                     entries.insert(0, scope)
                     scope = state.entry_node(scope)
+                read_back, entries = read_back_after(state, self.output, self.inp, entries)
                 state.add_memlet_path(read_back, *entries, new_tasklet, memlet=_dst_memlet(), dst_conn="__in1")
                 state.add_edge(self.inp, edge.src_conn, new_tasklet, "__in2", in_memlet)
                 state.add_edge(new_tasklet, "__out", self.output, edge.dst_conn, _dst_memlet())
@@ -1848,6 +1876,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
                     in_memlet = Memlet(data=self.inp.data, subset=copy.deepcopy(in_subset))  # scalar/broadcast
                 else:
                     in_memlet = Memlet.from_array(self.inp.data, sdfg.arrays[self.inp.data])
+                read_back, entries = read_back_after(state, self.output, self.inp, [])
                 state.add_memlet_path(
                     read_back,
                     me,
@@ -1879,7 +1908,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
             code = wcr_augassign_body(edge.data.wcr)
             for e in state.memlet_path(edge):
                 e.data.wcr = None
-            in_access = read_back_access(state, self.output)
+            in_access, entries = read_back_after(state, self.output, self.inp, entries)
             new_tasklet = state.add_tasklet("augassign", OrderedSet(("__in1", "__in2")), {"__out"}, f"__out = {code}")
             state.add_memlet_path(in_access, *entries, new_tasklet, memlet=copy.deepcopy(edge.data), dst_conn="__in1")
             state.add_edge(

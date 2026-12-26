@@ -271,6 +271,26 @@ def promote_operands(node, state, connectors, dtype: dtypes.typeclass) -> None:
         state.remove_edge(edge)
 
 
+#: The implementations that index the operands themselves, so each operand keeps its own element type.
+LOOP_IMPLEMENTATIONS = ("pure", "pure_accumulate", "rowwise", "CUDA (block strided)")
+
+
+def promote_for_call(node, state, expansion: type) -> None:
+    """:func:`promote_operands` of ``node.promoted_operands`` to the type of the output, unless ``expansion`` is one of
+    the :data:`LOOP_IMPLEMENTATIONS`: those need no copy, and one inside a kernel could not allocate it.
+
+    :param node: The library node about to be expanded.
+    :param state: The state containing ``node``.
+    :param expansion: The expansion transformation about to run.
+    """
+    if expansion in [node.implementations.get(name) for name in LOOP_IMPLEMENTATIONS]:
+        return
+    out_edge = data_out_edges(node, state)[0]
+    before, after = list(state.predecessors(node)), list(state.successors(node))
+    promote_operands(node, state, node.promoted_operands, state.sdfg.arrays[out_edge.data.data].dtype)
+    sdutil.order_inserted_nodes(state, node, before, after)
+
+
 def add_copy(
     state: "dace.SDFGState", edge, name: str, subset: subsets.Range
 ) -> tuple[nodes.MapEntry, nodes.AccessNode]:

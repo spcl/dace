@@ -1188,6 +1188,7 @@ class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
 
     # Global properties
     expansions_overwrite_outputs = True
+    promoted_operands = ("_a", "_b")
     implementations = {
         "pure": ExpandBatchedMatMulPure,
         "rowwise": ExpandBatchedMatMulPureRowWise,
