@@ -2,6 +2,7 @@
 """Automatic optimization routines for SDFGs."""
 
 from collections.abc import Callable
+from typing import Any
 
 import sympy
 
@@ -298,7 +299,14 @@ def tile_wcrs(graph_or_subgraph: GraphViewType, validate_all: bool, prefer_parti
             continue
 
         # MapTiling -> AccumulateTransient / AccumulateStream
-        outer_mapentry = dataflow.MapTiling.apply_to(sdfg, dict(tile_sizes=(tile_size,)), map_entry=mapentry)
+        # Only tile the write-conflicted dimensions, such that the accumulated transient has no other dimensions. If the
+        # conflict is between different memlets of the same map, tile all dimensions
+        conflicts = set()
+        for wcr_edge, me in edges_to_consider:
+            if me is mapentry:
+                conflicts |= set(cpp.write_conflicted_map_params(mapentry, wcr_edge))
+        tile_sizes = [tile_size if not conflicts or p in conflicts else 1 for p in mapentry.map.params]
+        outer_mapentry = dataflow.MapTiling.apply_to(sdfg, dict(tile_sizes=tile_sizes), map_entry=mapentry)
 
         # Transform all outgoing WCR and stream edges
         mapexit = graph.exit_node(mapentry)
