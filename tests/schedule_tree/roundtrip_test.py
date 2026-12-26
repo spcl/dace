@@ -1340,6 +1340,65 @@ def test_edge_assignments_are_inside_the_condition():
     assert [type(n) for n in sdfg_to_tree._isedge_schedule_tree(unconditional)] == [tn.AssignNode, tn.GotoNode]
 
 
+def _add_exclusive_states(sdfg: dace.SDFG) -> None:
+    """
+    Adds a start state with conditional edges to two terminal states that write 1 and 2 to ``A[0]``.
+    """
+    start = sdfg.add_state("start", is_start_block=True)
+    for value, condition in ((1, "N > 0"), (2, "N <= 0")):
+        state = sdfg.add_state(f"write_{value}")
+        _write_tasklet(state, f"out = {value}", {}, "A[0]")
+        sdfg.add_edge(start, state, dace.InterstateEdge(condition))
+
+
+def test_general_block_sink_states_do_not_fall_through():
+    """
+    A terminal state in a general block ends the block instead of falling through to the next label.
+    """
+    sdfg = dace.SDFG("gblock_sink_states")
+    sdfg.add_symbol("N", dace.int32)
+    sdfg.add_array("A", [1], dace.float64)
+    _add_exclusive_states(sdfg)
+
+    (gblock,) = sdfg.as_schedule_tree().children
+    assert isinstance(gblock, tn.GBlock)
+    end_label = gblock.children[-1]
+    assert isinstance(end_label, tn.StateLabel) and end_label.name not in ("start", "write_1", "write_2")
+    # Every block but the last one ends with a jump to the end label
+    assert sum(isinstance(c, tn.GotoNode) and c.target == end_label.name for c in gblock.children) == 2
+
+    _roundtrip_and_compare(sdfg, tn.GBlock, dict(A=np.zeros(1), N=4), dict(A=np.zeros(1), N=-1))
+
+
+def test_general_blocks_in_equally_named_nested_sdfgs():
+    """
+    The end labels of general blocks are unique, even if the nested SDFGs that contain them have the same name.
+    """
+    sdfg = dace.SDFG("gblock_nested_sink_states")
+    sdfg.add_symbol("N", dace.int32)
+    for name in ("first", "second"):
+        sdfg.add_array(name, [1], dace.float64)
+        nested = dace.SDFG("nested")
+        nested.add_symbol("N", dace.int32)
+        nested.add_array("A", [1], dace.float64)
+        _add_exclusive_states(nested)
+        state = sdfg.add_state_after(sdfg.sink_nodes()[0], name) if sdfg.nodes() else sdfg.add_state(name)
+        # The second nested SDFG takes the opposite branch
+        mapping = {"N": "N" if name == "first" else "-N"}
+        node = state.add_nested_sdfg(nested, {}, {"A"}, mapping)
+        state.add_edge(node, "A", state.add_write(name), None, dace.Memlet(f"{name}[0]"))
+
+    labels = [n.name for n in sdfg.as_schedule_tree().preorder_traversal() if isinstance(n, tn.StateLabel)]
+    assert len(labels) == len(set(labels))
+    _roundtrip_and_compare(
+        sdfg,
+        tn.GBlock,
+        dict(first=np.zeros(1), second=np.zeros(1), N=4),
+        dict(first=np.zeros(1), second=np.zeros(1), N=-4),
+        simplify=False,
+    )
+
+
 if __name__ == "__main__":
     test_implicit_inline_and_constants()
     test_name_propagation()
@@ -1393,3 +1452,5 @@ if __name__ == "__main__":
     test_conditional_write_before_read_in_map()
     test_conditional_single_edge_ends_only_the_enclosing_region()
     test_edge_assignments_are_inside_the_condition()
+    test_general_block_sink_states_do_not_fall_through()
+    test_general_blocks_in_equally_named_nested_sdfgs()

@@ -637,6 +637,20 @@ def _bind_exits_to_label(scope: tn.ScheduleTreeScope, state: SDFGState, node: nd
     scope.add_child(tn.StateLabel(state=label))
 
 
+def _general_block_end_label(region: ControlFlowRegion) -> str:
+    """
+    Returns a unique label name for the end of a region that is converted to a general block.
+
+    The label is named after the start block of the region, since block labels are unique in the SDFG tree, whereas
+    several nested SDFGs can have the same name.
+
+    :param region: The region.
+    :return: A label name that does not clash with any control flow block label in the SDFG tree.
+    """
+    existing = {block.label for block in region.sdfg.root_sdfg.all_control_flow_blocks(recursive=True)}
+    return utils.find_new_name(f"__end_{region.start_block.label}", existing)
+
+
 def _edge_assignments(edge: gr.Edge[InterstateEdge]) -> list[tn.ScheduleTreeNode]:
     """Returns one assignment node for each symbol that an interstate edge assigns."""
     return [
@@ -700,15 +714,22 @@ def _block_schedule_tree(block: ControlFlowBlock, allocations: dict[int, list[st
             # This control flow graph contains multiple outgoing edges from a single node, which indicates
             # unstructured control flow. This is represented through a GBlock that wraps everything. Every block
             # starts with a label, followed by its contents and the gotos of its outgoing edges. The start block comes
-            # first, and falling off the end of a block exits the GBlock.
+            # first. If no outgoing edge is taken, the region ends, so all blocks but the last one jump to a label at
+            # the end instead of falling through to the next block.
             subnodes: list[tn.ScheduleTreeNode] = []
             start_block = block.start_block
-            for n in [start_block] + [n for n in block.nodes() if n is not start_block]:
+            blocks = [start_block] + [n for n in block.nodes() if n is not start_block]
+            end_label = _general_block_end_label(block)
+            for n in blocks:
                 subnodes.append(tn.StateLabel(state=n))
                 subnodes.extend(_block_schedule_tree(n, allocations))
+                oedges = block.out_edges(n)
                 # Conditional transitions come first, such that an unconditional transition does not shadow them
-                for oe in sorted(block.out_edges(n), key=lambda e: e.data.is_unconditional()):
+                for oe in sorted(oedges, key=lambda e: e.data.is_unconditional()):
                     subnodes.extend(_isedge_schedule_tree(oe))
+                if n is not blocks[-1] and not any(oe.data.is_unconditional() for oe in oedges):
+                    subnodes.append(tn.GotoNode(target=end_label))
+            subnodes.append(tn.StateLabel(state=end_label))  # Removed below if it is unused
             gblock = tn.GBlock(children=subnodes)
             children = [gblock]
         else:
