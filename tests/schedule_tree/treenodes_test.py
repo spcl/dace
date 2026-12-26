@@ -149,6 +149,14 @@ def test_scope_inputs_outputs() -> None:
     assert len(map_scope.output_memlets()) == 2
 
 
+def test_library_call_prints_memlet_sets_in_order() -> None:
+    memlets = {Memlet(f"{name}[0]") for name in ("d", "b", "a", "c")}
+    call = tn.LibraryCall(
+        node=nodes.LibraryNode("lib"), in_memlets=memlets, out_memlets={Memlet("z[0]"), Memlet("y[0]")}
+    )
+    assert call.as_string() == "y[0], z[0] = library LibraryNode[](a[0], b[0], c[0], d[0])"
+
+
 if __name__ == "__main__":
     test_schedule_tree_scope_children(tn.ScheduleTreeScope, tasklet)
     test_schedule_tree_scope_children(tn.ControlFlowScope, tasklet)
@@ -165,3 +173,4 @@ if __name__ == "__main__":
     test_dataflow_scope_children(tn.MapScope, tasklet)
     test_dataflow_scope_children(tn.ConsumeScope, tasklet)
     test_scope_inputs_outputs()
+    test_library_call_prints_memlet_sets_in_order()
