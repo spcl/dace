@@ -1,9 +1,10 @@
 # Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""A transformation that flattens, strides or fissions a map counts the iterations up to the exact end of its range, not the
+"""A transformation or code generator that flattens, strides, fissions or launches a map counts the iterations up to the exact end of its range, not the
 approximation beside it (the ``32`` of a tile that ends at ``Min(N, 32)``)."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace import symbolic
@@ -103,3 +104,37 @@ def test_a_copy_lifted_by_map_fission_stops_at_the_exact_end() -> None:
     y, x = np.arange(SIZE, dtype=np.float64), np.zeros(SIZE)
     sdfg(y=y, x=x, N=EXACT)
     np.testing.assert_array_equal(x, np.where(np.arange(SIZE) < EXACT, 2 * y, 0))
+
+
+# Reproducer (never remove): a kernel with a thread-block map ran the whole over-approximated grid, past the exact end
+@pytest.mark.gpu
+def test_a_kernel_masks_the_blocks_past_the_exact_end() -> None:
+    import cupy
+
+    # Four dimensions, so the third grid dimension is split again, over one clipped dimension and by another
+    shape = [SIZE, 3, 3, SIZE, 4]
+    sdfg = dace.SDFG("exact_kernel")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("out", shape, dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state(is_start_block=True)
+    end = symbolic.SymExpr(symbolic.pystr_to_symbolic("Min(N, 32) - 1"), 31)
+    entry, leave = state.add_map("clamped", dict.fromkeys("abcd", "0:3"), schedule=dace.ScheduleType.GPU_Device)
+    entry.map.range = Range([(0, end, 1), (0, 2, 1), (0, 2, 1), (0, end, 1)])
+    threads, threads_exit = state.add_map("threads", {"z": "0:4"}, schedule=dace.ScheduleType.GPU_ThreadBlock)
+    tasklet = state.add_tasklet("one", {}, {"o"}, "o = 1.0")
+    state.add_nedge(entry, threads, dace.Memlet())
+    state.add_nedge(threads, tasklet, dace.Memlet())
+    state.add_memlet_path(
+        tasklet,
+        threads_exit,
+        leave,
+        state.add_write("out"),
+        src_conn="o",
+        memlet=dace.Memlet("out[a, b, c, d, z]", wcr="lambda x, y: x + y"),
+    )
+
+    out = cupy.zeros(shape)
+    sdfg(out=out, N=EXACT)
+    expected = np.zeros(shape)
+    expected[:EXACT, :, :, :EXACT] = 1
+    np.testing.assert_array_equal(cupy.asnumpy(out), expected)

@@ -26,6 +26,7 @@ from dace.codegen.targets.cpp import (
 )
 from dace.codegen.targets.cuda import (
     forwarded_host_args,
+    grid_overruns,
     index_starts_at,
     nvcc_host_flags,
     prod,
@@ -854,6 +855,7 @@ def kernel_grid_conditions(
             i >= 3
             or (chiplets > 1 and i == 0)
             or folded_dim == i
+            or grid_overruns(krange, i)
             or ((dsym_end[i] < maxel) != False and not symbolic.is_multiple(dsym_end[i], block_dims[i]))
             or (block_dims[i] > maxel) == True
         ):
@@ -862,8 +864,15 @@ def kernel_grid_conditions(
     return conditions
 
 
-def chiplet_padding_condition(kernel_map: nodes.Map, dim: int = 0) -> str:
-    """Masks the blocks a chiplet padding or a grid fold adds beyond grid dimension ``dim`` of a kernel with a
-    thread-block map."""
-    maximum = subsets.Range(kernel_map.range[::-1]).max_element()[dim]
-    return "%s < %s" % (kernel_map.params[-dim - 1], c_topy(maximum + 1))
+def grid_end_conditions(kernel_map: nodes.Map, padded: int | None) -> list[str]:
+    """
+    Masks the blocks of a kernel with a thread-block map that lie past the end of the kernel map: the ones a chiplet
+    padding or a grid fold adds to grid dimension ``padded``, and the ones of a dimension the grid counts by an
+    over-approximation.
+    """
+    krange = subsets.Range(kernel_map.range[::-1])
+    return [
+        "%s < %s" % (v, c_topy(maximum + 1))
+        for i, (v, maximum) in enumerate(zip(kernel_map.params[::-1], krange.max_element()))
+        if i == padded or grid_overruns(krange, i)
+    ]

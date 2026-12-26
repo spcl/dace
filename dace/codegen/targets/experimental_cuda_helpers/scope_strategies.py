@@ -20,8 +20,8 @@ from dace.codegen.targets.experimental_cuda_helpers.block_reductions import (
     register_gpu_block_reduction,
 )
 from dace.codegen.targets.experimental_cuda_helpers.kernel_codegen import (
-    chiplet_padding_condition,
     flat_thread_id,
+    grid_end_conditions,
     kernel_grid_conditions,
     kernel_index_definitions,
     kernel_launch_qualifiers,
@@ -391,7 +391,7 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
                     if kernel_spec.chiplets > 1
                     else (kernel_spec.grid_folded.folded_dim if kernel_spec.grid_folded is not None else None)
                 )
-                conditions = [] if padded is None else [chiplet_padding_condition(kernel_spec.kernel_map, padded)]
+                conditions = grid_end_conditions(kernel_spec.kernel_map, padded)
             for condition in filter(None, conditions):
                 scope_manager.open(condition=condition)
 
