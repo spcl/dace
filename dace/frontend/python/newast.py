@@ -3570,14 +3570,14 @@ class ProgramVisitor(ExtNodeVisitor):
                 # A copy cannot convert: a tasklet casts each element, as numpy does
                 converts = self.sdfg.arrays[target_name].dtype != self.sdfg.arrays[op_name].dtype
                 if indirect_indices or boolarr or len(ssize) != len(osize) or unproven or op or converts:
-                    # NumPy strips leading size-1 axes off a stored value (``a[:, 0:1, :] = b`` with ``b`` of shape
-                    # ``(1, 1, n)``); the stripped axes are read at their start
+                    # The target is squeezed, so size-1 axes of the stored value beyond its rank are dropped, leading
+                    # ones first (``(1, 1, n)``, or ``(n, 1)`` into an ``(n, 1)`` target), and read at their start
                     op_size = op_subset.size()
-                    stripped = 0
-                    while len(op_size) - stripped > len(squeezed) and op_size[stripped] == 1:
-                        stripped += 1
+                    unit = [i for i, size in enumerate(op_size) if size == 1]
+                    dropped = set(unit[: max(0, len(op_size) - len(squeezed))])
+                    kept = [i for i in range(len(op_size)) if i not in dropped]
                     _, all_idx_tuples, _, _, inp_idx = broadcast_to(
-                        squeezed.size(), op_size[stripped:], self.sdfg.facts()
+                        squeezed.size(), [op_size[i] for i in kept], self.sdfg.facts()
                     )
 
                     idx = iter(i for i, _ in all_idx_tuples)
@@ -3589,7 +3589,7 @@ class ProgramVisitor(ExtNodeVisitor):
                     inp_idx = inp_idx.split(",")
                     # create a fake subset that would be the input subset broadcasted to the correct size
                     missing_dimensions = squeezed.ranges[: len(all_idx_tuples) - len(inp_idx)]
-                    op_dimensions = op_subset.ranges[stripped:]
+                    op_dimensions = [op_subset.ranges[i] for i in kept]
 
                     fake_subset = dace.subsets.Range(missing_dimensions + op_dimensions)
 
@@ -3606,15 +3606,9 @@ class ProgramVisitor(ExtNodeVisitor):
                     # since the inp_subset may be missing leading dimensions, we reverse-zip-reverse
                     idx_and_subset = reversed(list(zip(reversed(inp_idx), reversed(fake_subset))))
 
-                    inp_memlet = Memlet(
-                        "{a}[{s}]".format(
-                            a=op_name,
-                            s=",".join(
-                                [str(start) for start, _, _ in op_subset.ranges[:stripped]]
-                                + [f"{idx} + {s}" for idx, (s, _, _) in idx_and_subset]
-                            ),
-                        )
-                    )
+                    walked = iter([f"{idx} + {s}" for idx, (s, _, _) in idx_and_subset])
+                    reads = [str(rng[0]) if i in dropped else next(walked) for i, rng in enumerate(op_subset.ranges)]
+                    inp_memlet = Memlet(f"{op_name}[{','.join(reads)}]")
                     out_memlet = Memlet(f"{target_name}[{target_index}]")
                     map_range = {
                         "__i%d" % i: f"{start}:{end}+1:{step}" for i, (start, end, step) in enumerate(squeezed)

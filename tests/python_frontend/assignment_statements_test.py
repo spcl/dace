@@ -304,7 +304,20 @@ def test_slice_assignment_converts_the_element_type():
     assert not out[1].any()
 
 
+# Reproducer (never remove): an (n, 1) array assigned to one of another element type did not broadcast
+def test_assignment_converts_the_element_type_of_a_column():
+    @dace.program
+    def column(x: dace.float32[4, 1], out: dace.float64[4, 1]):
+        out[:] = x[:]
+
+    x = np.arange(4, dtype=np.float32).reshape(4, 1) / 7
+    out = np.zeros((4, 1), np.float64)
+    column(x=x, out=out)
+    assert np.array_equal(out, x.astype(np.float64))
+
+
 if __name__ == "__main__":
+    test_assignment_converts_the_element_type_of_a_column()
     test_single_target()
     test_single_target_parentheses()
     test_multiple_targets()
