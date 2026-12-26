@@ -89,8 +89,10 @@ def test_heap_transient_end_to_end():
     assert np.allclose(result, (p1 + p2) / 2.0 + 1.0)
 
 
-def test_heap_transient_with_destructor():
+def test_heap_transient_with_destructor(ctypes_interface):
     """A heap array of a type with a destructor compiles, and every element is destroyed."""
+    # ctypes pin: the live-count probe dlsyms the DACE_EXPORTED symbol through the
+    # ctypes wrapper's `_lib`; the SDFG itself (argument-free) would select nanobind.
     sdfg = dace.SDFG("aligned_alloc_destructor")
     sdfg.append_global_code("""
 struct counted {
@@ -114,4 +116,5 @@ if __name__ == "__main__":
     test_heap_allocation_aligned_new_cpp17()
     test_heap_allocation_plain_new_below_cpp17()
     test_heap_transient_end_to_end()
-    test_heap_transient_with_destructor()
+    # test_heap_transient_with_destructor()  # require pytest fixture
+    test_aligned_allocation_property()
