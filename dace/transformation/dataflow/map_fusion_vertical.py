@@ -1222,6 +1222,11 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 # Keep all memlet attributes and reverse orientation: update subsets only after insertion.
                 assert pre_exit_edge.data.dst_subset is not None
                 new_pre_exit_memlet_src_subset = copy.deepcopy(pre_exit_edge.data.src_subset)
+                # From a node of the intermediate itself the memlet names the elements once, for both sides
+                source = pre_exit_edge.src
+                if new_pre_exit_memlet_src_subset is None and isinstance(source, nodes.AccessNode):
+                    if source.data == inter_name:
+                        new_pre_exit_memlet_src_subset = copy.deepcopy(pre_exit_edge.data.dst_subset)
                 if len(pre_exit_edges) == 1:
                     new_pre_exit_memlet_dst_subset = subsets.Range.from_array(new_inter_desc)
                 else:

@@ -28,6 +28,7 @@ from dace.sdfg.state import (
     SDFGState,
     is_written,
 )
+from dace.sdfg.type_inference import truncated_code
 
 if TYPE_CHECKING:
     from dace.properties import CodeBlock
@@ -230,6 +231,15 @@ def fixed_iteration_space(loop: LoopRegion) -> bool:
     return loop_header_names(loop).isdisjoint(written := written_names(loop)) and loop.loop_variable not in written
 
 
+def header_expression(text: str, loop: LoopRegion) -> symbolic.SymbolicType | None:
+    """``text`` of ``loop``'s header as the generated code computes it, ``None`` where a ``/`` cannot be typed."""
+    if "/" in text:
+        if loop.sdfg is None:
+            return None
+        text = truncated_code(text, loop.sdfg)
+    return symbolic.pystr_to_symbolic(text)
+
+
 def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
     """
     Parse a loop region to identify the end value of the iteration variable under normal loop termination (no break).
@@ -238,7 +248,9 @@ def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
         return None
     end: symbolic.SymbolicType | None = None
     a = sympy.Wild("a")
-    condition = symbolic.pystr_to_symbolic(loop.loop_condition.as_string)
+    condition = header_expression(loop.loop_condition.as_string, loop)
+    if condition is None:
+        return None
     itersym = symbolic.pystr_to_symbolic(loop.loop_variable)
     match = condition.match(itersym < a)
     if match:
@@ -361,7 +373,7 @@ def get_init_assignment(loop: LoopRegion) -> symbolic.SymbolicType | None:
     Parse a loop region's init statement to identify the exact init assignment expression.
     """
     text = assignment_text(loop.init_statement, loop.loop_variable)
-    return None if text is None else symbolic.pystr_to_symbolic(text)
+    return None if text is None else header_expression(text, loop)
 
 
 def get_update_assignment(loop: LoopRegion) -> symbolic.SymbolicType | None:
@@ -369,7 +381,7 @@ def get_update_assignment(loop: LoopRegion) -> symbolic.SymbolicType | None:
     Parse a loop region's update statement to identify the exact update assignment expression.
     """
     text = assignment_text(loop.update_statement, loop.loop_variable)
-    return None if text is None else symbolic.pystr_to_symbolic(text)
+    return None if text is None else header_expression(text, loop)
 
 
 def loop_range(loop: LoopRegion) -> tuple[symbolic.SymbolicType, symbolic.SymbolicType, symbolic.SymbolicType] | None:
