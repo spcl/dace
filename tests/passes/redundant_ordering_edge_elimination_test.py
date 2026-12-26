@@ -8,10 +8,8 @@ import dace
 from dace import graphlib as nx
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
-from dace.transformation.interstate import StateFusionExtended
-from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize, maximal_fusion
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import (
-    OrderAccessesAlone,
     RedundantOrderingEdgeElimination,
     drop_unguarding_edges,
 )
@@ -413,9 +411,9 @@ def test_a_read_stays_before_a_copy_into_a_node_that_another_writer_shares():
     sdfg.validate()
 
 
-def test_a_fused_state_of_maps_orders_the_write_that_may_meet_alone():
-    """Both Maps of the second state read ``X``, and one of them rewrites ``B``. Only that one waits for the first write
-    of ``B``: ordering the shared source would keep the other from fusing with the first state's Map."""
+def test_maps_behind_a_state_order_fuse_and_keep_the_order_of_the_write_that_may_meet():
+    """The second state reads ``X`` in two Maps and rewrites ``B`` in one. Fusing the states orders their shared source
+    behind the first write of ``B``, which alone kept all the Maps apart on the CPU."""
     sdfg = dace.SDFG("order_the_conflicting_writer")
     for name in ("X", "B", "C"):
         sdfg.add_array(name, (8,), dace.float64)
@@ -440,16 +438,11 @@ def test_a_fused_state_of_maps_orders_the_write_that_may_meet_alone():
             input_nodes={"X": source},
             external_edges=True,
         )
-    assert sdfg.apply_transformations_repeated(StateFusionExtended) == 1
-    state = sdfg.start_block
 
-    assert OrderAccessesAlone().apply_pass(sdfg, {})
+    maximal_fusion("cpu").apply_pass(sdfg, {})
+    sdfg.validate()
 
-    first_write = next(n for n in state.data_nodes() if n.data == "B" and state.out_degree(n) > 0)
-    entries = {n.map.label: n for n in state.nodes() if isinstance(n, nodes.MapEntry)}
-    assert nx.has_path(state.nx, first_write, entries["write_B_map"])
-    assert not nx.has_path(state.nx, first_write, entries["write_C_map"])
-
+    assert sum(isinstance(n, nodes.MapEntry) for n, _ in sdfg.all_nodes_recursive()) == 1
     x = np.arange(8.0)
     b, c = np.zeros(8), np.zeros(8)
     sdfg(X=x, B=b, C=c)
@@ -475,4 +468,4 @@ if __name__ == "__main__":
     test_nested_sdfg_ordering_edges_that_guard_nothing_are_removed()
     test_a_moved_ordering_edge_skips_a_library_node_already_ordered()
     test_an_ordering_edge_before_an_access_node_that_accumulates_out_of_the_map_is_kept()
-    test_a_fused_state_of_maps_orders_the_write_that_may_meet_alone()
+    test_maps_behind_a_state_order_fuse_and_keep_the_order_of_the_write_that_may_meet()

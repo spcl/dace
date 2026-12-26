@@ -270,8 +270,8 @@ def holds_only_maps_over_arrays(state: SDFGState) -> bool:
 class OrderAccessesAlone(ppl.Pass):
     """Move the edges that order whole states onto the accesses that may meet, so that they block no map fusion.
 
-    Only in a state of Maps over arrays: the passes that read a carried scalar or peel a statement expect the order of
-    the states around a Tasklet, a nest or a transient scalar.
+    Only in a state of Maps over arrays: with a Tasklet, a nest, a library node or a transient scalar beside them, the
+    moved order changes which Maps fuse, and can leave more worksharing loops.
     """
 
     CATEGORY: str = "Canonicalization"

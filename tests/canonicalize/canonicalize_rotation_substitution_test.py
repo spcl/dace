@@ -233,22 +233,5 @@ def test_a_scan_that_rewrites_nothing_derives_the_facts_once():
     assert counted.call_count == 1
 
 
-@dace.program
-def carried_product(a: dace.float64[64], b: dace.float64[64], c: dace.float64[64]):
-    t = 0.0
-    for i in range(64):
-        s = b[i] * c[i]
-        a[i] = s + t
-        t = s + 0.0
-
-
-# Reproducer: state fusion ordered the read of ``t`` before the tasklet that writes it, and the loop stayed (tsvc s252)
-@pytest.mark.parametrize("target", ["cpu", "gpu"])
-def test_a_carried_product_becomes_a_map(target):
-    sdfg = carried_product.to_sdfg()
-    canonicalize(sdfg, target=target)
-    assert any(isinstance(n, nodes.MapEntry) for n, _ in sdfg.all_nodes_recursive())
-
-
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

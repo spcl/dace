@@ -664,8 +664,8 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             PatternApplyOnceEverywhere([SinkLoadIntoMap()]),
             PatternApplyOnceEverywhere([MapCollapse()], state_local=True),
             DetachDisjointReads(),
-            # The order a state fusion added blocks map fusion. The GPU keeps it: there one kernel per column would run
-            # the boundary statements on every thread.
+            # The order a state fusion added blocks map fusion. The GPU keeps it: a fused kernel runs the statements
+            # beside its inner Map on every thread of a block.
             *([OrderAccessesAlone()] if target == "cpu" else []),
             # Free tasklets blocking fusion distribute first.
             ppl.Pipeline([FuseScopes(partial_reduce_fusion=True)]),
