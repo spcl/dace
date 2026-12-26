@@ -158,6 +158,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
 )
 from dace.transformation.passes.vectorization.utils.mask_scaffold import thread_symbols_into_nsdfg
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
+    carried_selection_violations,
     jointly_indexed_violations,
     lane_varying_interstate_guard,
     map_body_wcr_violations,
@@ -510,7 +511,7 @@ class AssertNoNestedSDFGWCR(ppl.Pass):
 class AssertNoUnsplattableAccesses(ppl.Pass):
     """Vectorizer-entry guard: no tile map holds an access the tile window or a splat cannot express.
 
-    Nine shapes, each decided on the graph as it enters, before the remainder split and the tile passes mutate it:
+    Ten shapes, each decided on the graph as it enters, before the remainder split and the tile passes mutate it:
 
     * an array dim indexed JOINTLY by several tile iter-vars (``flat[N*i + j]`` under an ``(i, j)`` tile): its lane
       set is a strided box over one dim, which a per-dim tile window cannot express.
@@ -518,6 +519,7 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
       value everywhere.
     * a gather or scatter whose index is read through an index that is itself a gather (``B[nl[igk[i]]]``).
     * a reduction whose addend is the same on every lane (``q *= 0.99``): no tile-op fold expresses it.
+    * a conditional overwrite of an element all lanes share (``if c[i]: d = a[i]``): the last lane wins.
     * a gather or scatter of whole complex float pairs (``vc[i, i, 0:2]``): a pair tile moves as a window only.
     * a reduction by ``and``, ``or`` or ``^``: only ``+``, ``*``, ``min`` and ``max`` fold.
     * a tasklet that subscripts an array connector other than as the plain gather ``_o = _arr[_idx]``.
@@ -548,6 +550,7 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
             *jointly_indexed_violations(sdfg, self.widths),
             *nested_gather_violations(sdfg, self.widths),
             *pair_gather_violations(sdfg, self.widths),
+            *carried_selection_violations(sdfg, self.widths),
             *lane_id_const_assign_violations(sdfg, self.widths),
             *invariant_reduction_addend_violations(sdfg, self.widths),
             *unfoldable_reduction_violations(sdfg, self.widths),
