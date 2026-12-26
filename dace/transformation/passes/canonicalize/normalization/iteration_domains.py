@@ -17,6 +17,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion
+from dace.sdfg.type_inference import truncated_code
 from dace.symbolic import integral_index_expression, pystr_to_symbolic, symstr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -201,7 +202,7 @@ def rebase_loop(loop: LoopRegion, varying: dict[str, None]) -> int:
     if loop_analysis.body_writes(loop, start):
         return 0
     try:
-        new_condition = add_to_rhs(loop.loop_condition.as_string, -start)
+        new_condition = add_to_rhs(truncated_code(loop.loop_condition.as_string, loop.sdfg), -start)
     except (ValueError, SyntaxError, TypeError):
         return 0
 
