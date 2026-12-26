@@ -72,7 +72,8 @@ SOLVE_PROOFS = {"zqxn": 2, "zqlhs": 1}
 KERNEL_LOOPS = Counter({("jk", "klev - scal_ncldtop + 1"): 1, ("jk", "klev"): 1})
 
 #: Maps over the columns (a unit-step ``0:klon`` dimension) inside the level sweep after canonicalization.
-SWEEP_COLUMN_MAPS = 53
+#: The two clean-ups of small ``zqx`` (cloud water, then ice) into ``zsolqa`` are one map.
+SWEEP_COLUMN_MAPS = 52
 
 #: GPU kernels after the offload: the block kernel and the prologue the host launches before it (the tendency
 #: initializations over (nblocks, klev, klon), the pextra fill, the zero of the top flux level over (nblocks, klon),
