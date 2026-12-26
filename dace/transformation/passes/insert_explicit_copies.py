@@ -21,6 +21,18 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 
 
+def copy_instrumentation(state: SDFGState) -> dtypes.InstrumentationType:
+    """What a copy of ``state`` keeps of the state's instrumentation once it is a node. A provider that measures copy
+    edges (``on_copy_begin``) reads the setting off the state, so the node needs it to stay measured. For any other,
+    such as the timer, the node would be a new measurement inside the one of the state."""
+    from dace.codegen.instrumentation.provider import InstrumentationProvider  # Avoid import loop
+
+    provider = InstrumentationProvider.get_provider_mapping().get(state.instrument)
+    if provider is None or provider.on_copy_begin is InstrumentationProvider.on_copy_begin:
+        return dtypes.InstrumentationType.No_Instrumentation
+    return state.instrument
+
+
 def _derive_matching_dst_subset(src_subset: subsets.Range, dst_desc: data.Data) -> subsets.Range:
     """Derive the absent side of a copy memlet: the full array when volumes are not
     provably unequal, else ``src_subset``.
@@ -389,9 +401,7 @@ class InsertExplicitCopies(ppl.Pass):
 
             label = f"copy_{src_name}_to_{dst_name}"
             libnode = copy_node(state, label, src_node, src_desc, src_subset, dst_desc, dst_subset)
-            # Instrumentation providers decide a copy edge's instrumentation from the state it is in
-            # (``on_copy_begin``); as a node the copy needs its own setting to stay measured.
-            libnode.instrument = state.instrument
+            libnode.instrument = copy_instrumentation(state)
 
             state.remove_edge(edge)
             state.add_node(libnode)
@@ -540,7 +550,7 @@ class InsertExplicitCopies(ppl.Pass):
         ends = [(outer_desc, outer_subset), (inner_desc, inner_subset)]
         src, dst = ends if stage_in else ends[::-1]
         libnode = copy_node(state, label, inner_node, *src, *dst)
-        libnode.instrument = state.instrument
+        libnode.instrument = copy_instrumentation(state)
         state.add_node(libnode)
         if stage_in:
             map_node = edge.src

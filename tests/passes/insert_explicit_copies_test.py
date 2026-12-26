@@ -1615,6 +1615,29 @@ def test_lifted_copy_inherits_the_state_instrumentation():
     assert expanded[0].instrument == dace.InstrumentationType.GPU_TX_MARKERS
 
 
+@pytest.mark.parametrize("instrument", [dace.InstrumentationType.Timer, dace.InstrumentationType.GPU_Events])
+def test_a_timed_state_does_not_time_its_lifted_copies(instrument):
+    """No timer measures a copy edge, so the node it becomes adds none inside the measured state."""
+    sdfg = dace.SDFG("timed_state")
+    sdfg.add_array("A", [64, 8], dace.float64)
+    sdfg.add_array("B", [64, 8], dace.float64)
+    sdfg.add_array("C", [64, 8], dace.float64)
+    sdfg.add_transient("row", [8], dace.float64)
+    state = sdfg.add_state("main", is_start_block=True)
+    state.instrument = instrument
+    entry, exit_ = state.add_map("rows", {"i": "0:64"})
+    row, target = state.add_access("row"), state.add_access("B")
+    state.add_memlet_path(state.add_access("A"), entry, row, memlet=Memlet("A[i, 0:8] -> [0:8]"))
+    state.add_memlet_path(row, exit_, target, memlet=Memlet(data="B", subset="i, 0:8", other_subset="0:8"))
+    state.add_nedge(target, state.add_access("C"), Memlet("B[0:64, 0:8] -> [0:64, 0:8]"))
+
+    InsertExplicitCopies().apply_pass(sdfg, {})
+
+    lifted = [n for n in state.nodes() if isinstance(n, CopyLibraryNode)]
+    assert len(lifted) == 3
+    assert all(n.instrument == dace.InstrumentationType.No_Instrumentation for n in lifted)
+
+
 def test_a_stage_in_of_a_container_into_itself_is_not_a_copy():
     """``s -> MapEntry -> s`` names ONE container on both sides of the scope: nothing moves. Lifting it
     anyway emitted ``s = s;`` inside the kernel, which fails to compile once ``s`` is a ``const`` kernel
@@ -1854,6 +1877,8 @@ if __name__ == "__main__":
         test_no_copy_stays_implicit(build)
     test_zero_element_copy_is_not_lifted()
     test_lifted_copy_inherits_the_state_instrumentation()
+    test_a_timed_state_does_not_time_its_lifted_copies(dace.InstrumentationType.Timer)
+    test_a_timed_state_does_not_time_its_lifted_copies(dace.InstrumentationType.GPU_Events)
     for sdfg_name, src_name, src_storage, dst_name, dst_storage, size in [
         ("insert_cpu_gpu", "H", dace.StorageType.CPU_Heap, "G", dace.StorageType.GPU_Global, 64),
         ("insert_gpu_cpu", "G", dace.StorageType.GPU_Global, "H", dace.StorageType.CPU_Heap, 64),
