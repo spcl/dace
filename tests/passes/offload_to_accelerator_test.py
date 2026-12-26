@@ -2168,3 +2168,110 @@ def test_a_kernel_loading_single_elements_reads_the_argument_itself():
 
     assert "grid_host" not in sdfg.arrays
     sdfg.validate()
+
+
+def copies_off_the_device(sdfg: dace.SDFG) -> list[str]:
+    """The device containers some state copies to the host."""
+    return [
+        edge.src.data
+        for state in sdfg.states()
+        for edge in state.edges()
+        if isinstance(edge.src, nodes.AccessNode)
+        and isinstance(edge.dst, nodes.AccessNode)
+        and sdfg.arrays[edge.src.data].storage == dtypes.StorageType.GPU_Global
+        and sdfg.arrays[edge.dst.data].storage != dtypes.StorageType.GPU_Global
+    ]
+
+
+def test_a_peeled_iteration_beside_a_kernel_copies_no_array_to_the_host():
+    """``s = b[0] * c[0]; a[0] = s + 1`` beside a map over ``b`` and ``c`` (TSVC s252): ``a[0]`` needs a kernel
+    anyway, so ``s`` is computed there and not on the host from copies of ``b`` and ``c``."""
+    sdfg = dace.SDFG("peeled_iteration")
+    for name in ("a", "b", "c"):
+        sdfg.add_array(name, [20], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    state = sdfg.add_state()
+    b, c, a, s = state.add_read("b"), state.add_read("c"), state.add_write("a"), state.add_access("s")
+    first = state.add_tasklet("first", {"x", "y"}, {"o"}, "o = x * y")
+    state.add_edge(b, None, first, "x", dace.Memlet("b[0]"))
+    state.add_edge(c, None, first, "y", dace.Memlet("c[0]"))
+    state.add_edge(first, "o", s, None, dace.Memlet("s[0]"))
+    store = state.add_tasklet("store", {"x"}, {"o"}, "o = x + 1")
+    state.add_edge(s, None, store, "x", dace.Memlet("s[0]"))
+    state.add_edge(store, "o", a, None, dace.Memlet("a[0]"))
+    state.add_mapped_tasklet(
+        "rest",
+        {"i": "1:20"},
+        {"x": dace.Memlet("b[i]"), "y": dace.Memlet("c[i]")},
+        "o = x * y",
+        {"o": dace.Memlet("a[i]")},
+        input_nodes={"b": b, "c": c},
+        output_nodes={"a": a},
+        external_edges=True,
+    )
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    assert copies_off_the_device(sdfg) == []
+
+
+def test_a_start_value_a_kernel_accumulates_into_copies_no_array_to_the_host():
+    """``x = a[0]; x = max(x, a[i])`` over the rest (TSVC s314): ``x`` lives on the device, so its start value is a
+    device copy and not a load from a host copy of all of ``a``."""
+    sdfg = dace.SDFG("start_value")
+    sdfg.add_array("a", [20], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("result", [1], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_scalar("x", dace.float64, transient=True)
+    state = sdfg.add_state()
+    a, x = state.add_read("a"), state.add_access("x")
+    state.add_edge(a, None, x, None, dace.Memlet("a[0] -> [0]"))
+    entry, exit_node = state.add_map("rest", {"i": "1:20"})
+    take = state.add_tasklet("take", {"v"}, {"o"}, "o = v")
+    state.add_memlet_path(a, entry, take, dst_conn="v", memlet=dace.Memlet("a[i]"))
+    state.add_nedge(x, entry, dace.Memlet())
+    largest = state.add_access("x")
+    state.add_memlet_path(take, exit_node, largest, src_conn="o", memlet=dace.Memlet("x[0]", wcr="max"))
+    state.add_edge(largest, None, state.add_write("result"), None, dace.Memlet("x[0]"))
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    assert "a" not in copies_off_the_device(sdfg)
+
+
+@pytest.mark.parametrize("consumer", ("kernel", "tasklet"))
+def test_an_element_only_device_code_reads_copies_no_array_to_the_host(consumer):
+    """``x = b[19]`` read by a kernel (TSVC s353) or by a free tasklet that computes an array (TSVC s255) is a
+    device copy, not a load from a host copy of all of ``b``."""
+    sdfg = dace.SDFG("device_element")
+    for name in ("a", "b"):
+        sdfg.add_array(name, [20], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_scalar("x", dace.float64, transient=True)
+    state = sdfg.add_state()
+    x = state.add_access("x")
+    state.add_edge(state.add_read("b"), None, x, None, dace.Memlet("b[19]"))
+    if consumer == "kernel":
+        entry, exit_node = state.add_map("fill", {"i": "0:20"})
+        store = state.add_tasklet("store", {"v"}, {"o"}, "o = v")
+        state.add_memlet_path(x, entry, store, dst_conn="v", memlet=dace.Memlet("x[0]"))
+        state.add_memlet_path(store, exit_node, state.add_write("a"), src_conn="o", memlet=dace.Memlet("a[i]"))
+    else:
+        store = state.add_tasklet("store", {"v"}, {"o"}, "o = v + 1")
+        state.add_edge(x, None, store, "v", dace.Memlet("x[0]"))
+        first = state.add_access("a")
+        state.add_edge(store, "o", first, None, dace.Memlet("a[0]"))
+        state.add_mapped_tasklet(
+            "rest",
+            {"i": "1:20"},
+            {"v": dace.Memlet("b[i]")},
+            "o = v",
+            {"o": dace.Memlet("a[i]")},
+            output_nodes={"a": first},
+            external_edges=True,
+        )
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    assert copies_off_the_device(sdfg) == []

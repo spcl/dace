@@ -772,6 +772,8 @@ class OffloadToAccelerator(ppl.Pass):
         if isinstance(target, nodes.AccessNode):
             desc = sdfg.arrays[target.data]
             element = sdfg.arrays[source.data].total_size != 1 and desc.transient and desc.total_size == 1
+            # A value only device code takes is copied on the device: it is no reason to copy the argument to the host
+            element = element and not self.is_device_value(sdfg, target.data)
             return runs_on_every_path(state) if element and subset.num_elements() == 1 else None
         if not isinstance(target, nodes.NestedSDFG) or path[-1].dst_conn in target.out_connectors:
             return None
@@ -3399,7 +3401,8 @@ class OffloadToAccelerator(ppl.Pass):
         """Tasklets of ``state``'s top level that can run before it on the host, in dataflow order.
 
         Each reads data and writes only scalars no device code writes. Each input is a single element of a container
-        neither device code nor ``state`` writes, or a scalar an earlier such tasklet writes.
+        neither device code nor ``state`` writes, or a scalar an earlier such tasklet writes. A value that a tasklet
+        outside every map computes an array from stays where it is (:meth:`feeds_array_computation`).
         """
         written: dict[str, list[nodes.AccessNode]] = {}
         for node in state.data_nodes():
@@ -3433,9 +3436,58 @@ class OffloadToAccelerator(ppl.Pass):
                     and state.in_degree(edge.dst) == 1
                     for edge in writes
                 )
+                and not any(self.feeds_array_computation(sdfg, edge.data.data) for edge in writes)
             ):
                 found.add(node)
         return found
+
+    def feeds_array_computation(self, sdfg: SDFG, scalar: str) -> bool:
+        """Whether a tasklet outside every map computes an array element from ``scalar``, directly or through other
+        scalars. That tasklet becomes a kernel, so computing ``scalar`` beside it costs no launch, while on the host
+        it would cost a copy of every array ``scalar`` is computed from."""
+        pending, seen = [scalar], {scalar}
+        while pending:
+            name = pending.pop()
+            for state in sdfg.states():
+                top = state.scope_children()[None]
+                for edge in state.edges():
+                    reader = edge.dst
+                    if edge.data.data != name or reader not in top or not isinstance(reader, nodes.Tasklet):
+                        continue
+                    for written in (out.data.data for out in state.out_edges(reader) if not out.data.is_empty()):
+                        if not is_scalar(written, sdfg):
+                            return True
+                        if written not in seen:
+                            seen.add(written)
+                            pending.append(written)
+        return False
+
+    def is_device_value(self, sdfg: SDFG, scalar: str) -> bool:
+        """Whether device code writes ``scalar``, or is all that reads it: kernels, and tasklets outside every map
+        that compute an array from it and so become kernels. A branch, a range or a container copy reads it on the
+        host."""
+        if scalar in self.data_written_by_device_code(sdfg):
+            return True
+        if any(scalar in edge.data.used_arrays(sdfg.arrays) for edge in sdfg.all_interstate_edges()) or any(
+            memlet.data == scalar
+            for region in sdfg.all_control_flow_regions()
+            for memlet in region.get_meta_read_memlets()
+        ):
+            return False
+        readers = [
+            (state, edge)
+            for state in sdfg.states()
+            for node in state.data_nodes()
+            if node.data == scalar
+            for edge in state.out_edges(node)
+            if not edge.data.is_empty()
+        ]
+        computes = self.feeds_array_computation(sdfg, scalar)
+        return bool(readers) and all(
+            (isinstance(edge.dst, nodes.MapEntry) and has_GPU_schedule(edge.dst) and edge.dst_conn.startswith("IN_"))
+            or (computes and isinstance(edge.dst, nodes.Tasklet) and state.scope_dict()[edge.dst] is None)
+            for state, edge in readers
+        )
 
     def stage_host_pin_reads(self, sdfg: SDFG, state: SDFGState, scope_entry=None) -> None:
         """Route every single-element read of host-pinned data by host work to be wrapped through a scalar.
