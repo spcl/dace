@@ -619,6 +619,25 @@ class Tasklet(CodeNode):
 
         return self.code.get_free_symbols(symbols_to_ignore)
 
+    def as_assignment(self) -> tuple[str, ast.expr] | None:
+        """
+        Returns the target name and the value of a Python tasklet that consists of a single assignment to a name (e.g.,
+        an output connector), such as ``out = a + b``.
+
+        :return: ``(name, value)``, where ``value`` is the expression in the code of this tasklet (not a copy), or
+                 ``None`` if the tasklet contains anything else.
+        """
+        if self.code.language != dtypes.Language.Python or len(self.code.code) != 1:
+            return None
+        statement = self.code.code[0]
+        if (
+            not isinstance(statement, ast.Assign)
+            or len(statement.targets) != 1
+            or not isinstance(statement.targets[0], ast.Name)
+        ):
+            return None
+        return statement.targets[0].id, statement.value
+
     def has_side_effects(self, sdfg) -> bool:
         """
         Returns True if this tasklet may have other side effects (e.g., calling stateful libraries, communicating).
@@ -928,10 +947,21 @@ class NestedSDFG(CodeNode):
                 # to the external data descriptor connected to the connector.
                 edge = next(iter(state.edges_by_connector(self, conn)))
                 if not inner_desc.is_equivalent(sdfg.arrays[edge.data.data], symbol_mapping=replacements):
+                    from dace.transformation.passes.cast_nested_sdfg_arguments import (
+                        dtype_only_mismatch,  # Avoid import loop
+                    )
+
+                    hint = "If a reinterpretation or a subset is needed, use a view."
+                    if dtype_only_mismatch(inner_desc, sdfg.arrays[edge.data.data], self.symbol_mapping):
+                        hint = (
+                            "CastNestedSDFGArguments runs automatically when the call is integrated and before "
+                            "codegen; it could not rewrite this edge (e.g., a WCR memlet or an unsupported "
+                            "descriptor)."
+                        )
                     raise ValueError(
                         f'Connector "{conn}" was given but the internal data descriptor ({self.sdfg.arrays[conn]}) '
                         f'is not equivalent to the data descriptor connected to it ("{edge.data.data}", '
-                        f"{sdfg.arrays[edge.data.data]}). If a reinterpretation or a subset is needed, use a view."
+                        f"{sdfg.arrays[edge.data.data]}). {hint}"
                     )
 
             for dname, desc in self.sdfg.arrays.items():
@@ -1306,6 +1336,21 @@ class Map:
 
     gpu_force_syncthreads = Property(
         dtype=bool, category="Scheduling", desc="Force a call to the __syncthreads for the map", default=False
+    )
+
+    gpu_grid_strided = Property(
+        dtype=bool,
+        default=False,
+        category="Scheduling",
+        desc="Run the map in strides of the thread block (GPU_ThreadBlock: each thread loops over the iterations "
+        "``thread, thread + block size, ...``), or of the grid (GPU_Device: as many blocks as fit on the device at "
+        "once loop over the iterations), so that its range is independent of the block or grid size (it may be "
+        "larger, or depend on data). Lowered before code generation (see ``LowerStridedGPUMaps``), into a "
+        "GPU_Persistent map for a device map, which this property then sizes by occupancy.",
+        serialize_if=lambda m: (
+            m.schedule
+            in (dtypes.ScheduleType.GPU_Device, dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_Persistent)
+        ),
     )
 
     allow_chiplet_threadblock_distribution = Property(

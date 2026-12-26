@@ -1097,6 +1097,23 @@ class CodeBlock:
         return set()
 
     @property
+    def as_expression(self) -> ast.expr | None:
+        """
+        The AST of this code if it is a single Python expression (such as a condition or the value of an assignment).
+        The AST is not copied; use ``astutils.copy_tree`` before modifying it. ``None`` if the code is in another
+        language, empty, or consists of several statements or a statement that is not an expression.
+        """
+        if self.language != dace.dtypes.Language.Python or not self.code:
+            return None
+        statements = self.code if isinstance(self.code, list) else [self.code]
+        if len(statements) != 1:
+            return None
+        expression = statements[0]
+        if isinstance(expression, ast.Expr):
+            expression = expression.value
+        return expression if isinstance(expression, ast.expr) else None
+
+    @property
     def as_string(self) -> str:
         if isinstance(self.code, str) or self.code is None:
             return self.code

@@ -3,7 +3,7 @@
         "name": "Shallow water lagrangian dynamics on D-grid (D_SW) (on rank 0 only)",
         "archive": "8.1.3_c12_6ranks_standard.D_SW.tar.gz",
         "module": "D_SW",
-        "extra_args": "--which_rank=0"
+        "extra_args": "--which_rank=0 --with_tree_optimization"
     },
     {
         "name":"Riemann Solver on D-grid (RiemSolver3)",
