@@ -102,7 +102,8 @@ def test_frontend_batched_product_of_a_float64_value_and_float32_weights():
 
     x, w = operands([(2, 4, 5), (3, 5)], [np.float32, np.float32])
     out = np.zeros((2, 4, 3), np.float32)
-    scaled_product(x=x, w=w, out=out)
+    with dace.config.set_temporary("library", "blas", "default_implementation", value="OpenBLAS"):
+        scaled_product.to_sdfg()(x=x, w=w, out=out)
     np.testing.assert_allclose(out, (x / np.sqrt(2.0)) @ w.T, rtol=1e-5)
 
 
