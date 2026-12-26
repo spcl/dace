@@ -270,6 +270,25 @@ class ControlFlow:
         return order
 
 
+def differ_at_a_point(x, y) -> bool:
+    """Whether ``x`` and ``y``, read as :func:`~dace.symbolic.equal` compares them, are positive integers that differ
+    for one value of their symbols: no proof over those symbols' assumptions then shows them equal. ``False`` where no
+    value is picked, for a symbol assumed more than a sign from below or integrality."""
+    if not (isinstance(x, sympy.Basic) and isinstance(y, sympy.Basic)):
+        return False
+    pair = [symbolic.comparable(expr) for expr in (x, y)]
+    found = pair[0].free_symbols | pair[1].free_symbols
+    if any(
+        s.is_nonpositive or s.is_zero or s.is_even is not None or s.is_odd is not None or s.is_prime is not None
+        for s in found
+    ):
+        return False
+    # By name, as ``equal`` identifies symbols: large and distinct, so nested divisions stay positive and apart
+    values = {name: sympy.Integer(100003 * (i + 1) + i) for i, name in enumerate(sorted({s.name for s in found}))}
+    first, second = (expr.xreplace({s: values[s.name] for s in expr.free_symbols}) for expr in pair)
+    return all(v.is_Integer and v.is_positive for v in (first, second)) and first != second
+
+
 @dataclass(slots=True)
 class BufferSharing:
     """One SDFG's candidates, their live ranges, and the greedy grouping into shared buffers."""
@@ -705,9 +724,10 @@ class BufferSharing:
         return chosen
 
     def equal(self, x, y) -> bool:
-        """``symbolic.equal`` once per pair: few distinct extents recur across all candidates."""
+        """``symbolic.equal`` once per pair: few distinct extents recur across all candidates. Two extents that differ
+        at a point are not provably equal, and the solver can take seconds to give up on nested divisions."""
         if (x, y) not in self.equalities:
-            self.equalities[(x, y)] = symbolic.equal(x, y) is True
+            self.equalities[(x, y)] = not differ_at_a_point(x, y) and symbolic.equal(x, y) is True
         return self.equalities[(x, y)]
 
     def at_least(self, x, y) -> bool:

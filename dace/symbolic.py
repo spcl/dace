@@ -1709,6 +1709,9 @@ def as_integers(expr: sympy.Expr) -> sympy.Expr:
     return expr.xreplace(replacements) if replacements else expr
 
 
+# Cached: SymPy re-evaluates a division on every rebuild of an expression around it, so nested extents ask the same
+# quotients over and over. A pure function of immutable expressions, assumptions included: never invalidated.
+@lru_cache(maxsize=16384, typed=True)
 def integral_quotient(quotient: sympy.Expr) -> bool:
     """Whether a quotient of integer division operands is an integer: the operands are integers by definition."""
     if quotient.is_integer is True:
@@ -1755,6 +1758,8 @@ def top_level_symbols(expr: sympy.Basic) -> set[sympy.Symbol]:
     return found
 
 
+# Cached for the same reason as ``integral_quotient``: ``sympy.cancel`` of the remainder is the costly part.
+@lru_cache(maxsize=16384, typed=True)
 def split_divisible_terms(x, y) -> tuple[sympy.Basic, sympy.Basic] | None:
     """
     Split ``x`` as ``quotient * y + remainder`` when every divisible term can be extracted, else ``None``.
