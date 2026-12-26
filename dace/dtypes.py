@@ -1093,17 +1093,22 @@ class callback(typeclass):
     Looks like ``dace.callback([None, <some_native_type>], *types)``
     """
 
-    def __init__(self, return_types, *variadic_args, size_symbols: Sequence[str] = ()):
+    def __init__(self, return_types, *variadic_args, size_symbols: Sequence[str] = (), deferred: bool = False):
         """
         :param return_types: The type(s) that the callback returns.
         :param variadic_args: The types of the arguments.
         :param size_symbols: Names of the symbols that the last arguments contain. They are not passed on to the Python
                              function, but define the sizes of its array arguments. Not necessary for symbols that are
                              arguments of the program.
+        :param deferred: If True, a call only records the function and its arguments, which must be scalars, and
+                         ``CompiledSDFG`` calls the function after the program returns. The program only records the
+                         first call. The function raises an exception, and is not an argument of the generated code,
+                         which does not need Python to raise exceptions this way.
         """
         from dace import data
 
         self.size_symbols = list(size_symbols)
+        self.deferred = deferred
         if return_types is None:
             return_types = []
         elif not isinstance(return_types, (list, tuple, set)):
@@ -1331,7 +1336,7 @@ class callback(typeclass):
         return guarded_trampoline
 
     def __hash__(self):
-        return hash((*self.return_types, *self.input_types, *self.size_symbols))
+        return hash((*self.return_types, *self.input_types, *self.size_symbols, self.deferred))
 
     def to_json(self):
         result = {
@@ -1341,6 +1346,8 @@ class callback(typeclass):
         }
         if self.size_symbols:
             result["size_symbols"] = self.size_symbols
+        if self.deferred:
+            result["deferred"] = True
         return result
 
     @staticmethod
@@ -1356,6 +1363,7 @@ class callback(typeclass):
             [json_to_typeclass(rettype, context) if rettype else None for rettype in rettypes],
             *(dace.serialize.from_json(arg, context) for arg in json_obj["arguments"]),
             size_symbols=json_obj.get("size_symbols", ()),
+            deferred=json_obj.get("deferred", False),
         )
 
     def __str__(self):
@@ -1371,6 +1379,7 @@ class callback(typeclass):
             self.input_types == other.input_types
             and self.return_types == other.return_types
             and self.size_symbols == other.size_symbols
+            and self.deferred == other.deferred
         )
 
     def __ne__(self, other):

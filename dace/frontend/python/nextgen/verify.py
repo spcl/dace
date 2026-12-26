@@ -43,7 +43,7 @@ def verify_tree(root: tn.ScheduleTreeRoot, external_names: AbstractSet[str] = fr
             problems.extend(
                 f"{type(child).__name__}: inconsistent parent" for child in node.children if child.parent is not node
             )
-        if isinstance(node, tn.PythonCallbackNode) and not node.reason:
+        if isinstance(node, tn.PythonCodeNode) and not node.reason:
             problems.append(f"{where}: no reason for the callback")
         problems.extend(
             f'{where}: "{name}" is not a container'

@@ -234,7 +234,7 @@ rejected by ``DisallowedAssignmentChecker`` during preprocessing.
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
 If the condition is known at compile time, the ``assert`` is removed, or the DaCe program fails to compile with an
-``AssertionError``. Otherwise, the condition is compiled and a callback raises the error (see 7.8).
+``AssertionError``. Otherwise, the condition is compiled and the program raises the error (see 7.8).
 
 An assertion also states what is known about sizes and indices. After ``assert N > 7``, for example, ``A[N - 2]`` does
 not need a check for negative indices (see 6.3).
@@ -262,8 +262,14 @@ Unsupported
 7.8 The raise statement
 ^^^^^^^^^^^^^^^^^^^^^^^
 
-Callback. The program ends at this point, and the caller receives the exception. Maps cannot be left early, so that
+Supported. The program ends at this point, and the caller receives the exception. Maps cannot be left early, so that
 other iterations of a map still run.
+
+Raising an exception does not need a callback. The program stores the numbers, array elements, and sizes of arrays that
+the exception contains, and Python creates the exception after the program returned. The exception can have any class, and
+messages can use formatted strings and built-in functions. If an exception contains other values, such as an entire
+array, a callback raises it. Programs that are called from other languages report the first exception with
+``__dace_get_exception`` (see ``dace/runtime/include/dace/exception.h``).
 
 7.9 The break statement
 ^^^^^^^^^^^^^^^^^^^^^^^

@@ -55,6 +55,12 @@ _EXPLICIT_DATAFLOW = frozenset({"tasklet", "consume", "mapscope", "consumescope"
 def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     if statement.native is not None and iteration.collect_items(statement.native, state):
         return
+    if statement.always_raises:
+        from dace.frontend.python.nextgen.lowering.rules.raises import lower_raise  # Uses functions of this module
+
+        if lower_raise(statement, state):
+            _leave_program(state)
+            return
     _report_callback(statement, state)
     statements = [_check_length(_reconstitute_source(original, state)) for original in statement.originals]
     flow = name_flow(statements)
@@ -102,9 +108,16 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         state.emitter.root.callback_mapping[node.outlined_function_name] = node.outlined_function_name
         state.emitter.emit(node)
 
-    # The exception is raised once the program returns. Maps cannot be left early, and in inlined functions, the call
-    # rule moves the statements that must not run to other branches
-    if statement.always_raises and not state.emitter.in_dataflow_scope and not state.context.return_prefix:
+    if statement.always_raises:
+        _leave_program(state)
+
+
+def _leave_program(state: LoweringState) -> None:
+    """
+    Ends the program after an exception, which is raised once the program returns. Maps cannot be left early, and in
+    inlined functions, the call rule moves the statements that must not run to other branches.
+    """
+    if not state.emitter.in_dataflow_scope and not state.context.return_prefix:
         state.emitter.emit(tn.ReturnNode())
 
 
@@ -330,6 +343,8 @@ class _CallbackInputs:
             self.values[name] = ast.Constant(value=None)
         elif name in context.symbols:  # For example, the loop variable of a caller in an argument
             self.symbols[name] = name
+        elif name in context.constants:  # An object that ``_constant_reference`` added
+            pass
         elif name.startswith("__") or name in context.assigned_source_names:
             self._fail(f'uses "{name}", which has no value there')
 
@@ -458,7 +473,10 @@ def _report_callback(statement: OpaqueStmt, state: LoweringState) -> None:
     code = "; ".join(dict.fromkeys(describe_statement(original, sources) for original in originals))
     if statement.always_raises:
         subject = "for a statement that raises an exception"
-        advice = 'To skip such statements, set the configuration entry "frontend.raise_statements" to "ignore_all".'
+        advice = (
+            "To compile it, only use numbers, array elements and sizes of arrays in the exception. To skip such "
+            'statements, set the configuration entry "frontend.raise_statements" to "ignore_all".'
+        )
     elif statement.reason.startswith("[pyobject-propagation]"):
         advice = (
             "To compile it, declare the type of the object, for example with an annotation (a: dace.float64[20] = f(b)) "

@@ -1767,6 +1767,14 @@ class SDFG(ControlFlowRegion):
 
         return read_set, write_set
 
+    def is_deferred_callback(self, name: str) -> bool:
+        """
+        Whether a symbol is a callback that runs after the program returns, to raise an exception (see
+        :class:`dace.dtypes.callback`). These symbols are not arguments of the generated code.
+        """
+        symbol_type = self.symbols.get(name)
+        return isinstance(symbol_type, dtypes.callback) and symbol_type.deferred
+
     def arglist(self, scalars_only=False, free_symbols=None) -> dict[str, dt.Data]:
         """
         Returns an ordered dictionary of arguments (names and types) required
@@ -1797,7 +1805,13 @@ class SDFG(ControlFlowRegion):
 
         # Add global free symbols used in the generated code to scalar arguments
         free_symbols = free_symbols if free_symbols is not None else self.used_symbols(all_symbols=False)
-        scalar_args.update({k: dt.Scalar(self.symbols[k]) for k in free_symbols if not k.startswith("__dace")})
+        scalar_args.update(
+            {
+                k: dt.Scalar(self.symbols[k])
+                for k in free_symbols
+                if not k.startswith("__dace") and not self.is_deferred_callback(k)
+            }
+        )
 
         # Fill up ordered dictionary
         result = collections.OrderedDict()
@@ -1817,7 +1831,7 @@ class SDFG(ControlFlowRegion):
         return ", ".join(
             dt.Scalar(self.symbols[k]).as_arg(name=k, with_types=not for_call, for_call=for_call)
             for k in sorted(free_symbols)
-            if not k.startswith("__dace")
+            if not k.startswith("__dace") and not self.is_deferred_callback(k)
         )
 
     def signature_arglist(self, with_types=True, for_call=False, with_arrays=True, arglist=None) -> list[str]:

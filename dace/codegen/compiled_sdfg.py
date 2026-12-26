@@ -216,7 +216,7 @@ def _rebuild_callbacks(sdfg: "SDFG", arguments: dict[str, Any]) -> dict[str, Cal
     functions = {name: interpreter_callable(value) for name, value in arguments.items() if callable(value)}
     result = {}
     for name, source in sdfg.callback_sources.items():
-        environment = {**sdfg.constants, **arguments, **functions}
+        environment = {"numpy": np, **sdfg.constants, **arguments, **functions}
         try:
             callback = build_synthesized_callback(source, name, environment)
         except Exception:
@@ -227,6 +227,27 @@ def _rebuild_callbacks(sdfg: "SDFG", arguments: dict[str, Any]) -> dict[str, Cal
         if all(each in environment or hasattr(builtins, each) for each in names):
             result[name] = callback
     return result
+
+
+class ProgramException(ctypes.Structure):
+    """The exception that a program raised, with the layout of ``dace::ProgramException`` (``exception.h``)."""
+
+    _fields_ = [("name", ctypes.c_char_p), ("description", ctypes.c_char_p), ("arguments", ctypes.c_void_p)]
+    ARGUMENT_BYTES = 16
+
+
+class _CallbackErrors(list):
+    """
+    The exceptions that callbacks raised during a call, after which no other callbacks run. This is also the case after
+    the program itself raised an exception.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.program_exception: ProgramException | None = None
+
+    def __bool__(self) -> bool:
+        return len(self) > 0 or (self.program_exception is not None and self.program_exception.name is not None)
 
 
 class CompiledSDFG:
@@ -286,6 +307,11 @@ class CompiledSDFG:
         # the ``has_gpu_code`` heuristic below.
         self._gpu_last_error = self.get_exported_function("__dace_gpu_last_error", restype=ctypes.c_int)
 
+        # Only programs that can raise exceptions export this function
+        self._get_exception = self.get_exported_function(
+            "__dace_get_exception", restype=ctypes.POINTER(ProgramException)
+        )
+
         # Cache SDFG return values
         self._return_syms: dict[str, Any] = None
         # Contains the shape of the array or the name if the return array is passed as argument.
@@ -294,7 +320,7 @@ class CompiledSDFG:
         self._retarray_is_pyobject: list[bool] = []
         self._return_arrays: list[np.ndarray] = []
         self._callback_retval_references: list[Any] = []  # Avoids garbage-collecting callback return values
-        self._callback_errors: list[BaseException] = []  # Raised by callbacks during the current call
+        self._callback_errors = _CallbackErrors()  # Raised by callbacks during the current call
         self._argument_to_pyobject: dict[Any, Any] = {}  # Maps ctypes arguments back to original Python objects
 
         # If there are return values, the following is set to ``True`` only if it is a single value. Note that
@@ -486,6 +512,8 @@ class CompiledSDFG:
 
             self._libhandle = res
             self._initialized = True
+            if self._get_exception is not None:
+                self._callback_errors.program_exception = self._get_exception(self._libhandle).contents
 
     def initialize(self, *args, **kwargs):
         """
@@ -512,6 +540,7 @@ class CompiledSDFG:
         # ``fast_call`` unloads the library when a call fails, which leaves every cached function
         # pointer dangling, so an uninitialized handle must never be called through.
         if self._exit is not None and self._initialized is True:
+            self._callback_errors.program_exception = None  # Part of the state that is deleted
             res: int = self._exit(self._libhandle)
             self._initialized = False
             if res != 0:
@@ -669,11 +698,36 @@ with open(r"{temp_path}", "wb") as f:
                         f'An error was detected when calling "{self._sdfg.name}": {self._get_error_text(lasterror)}'
                     )
         except (RuntimeError, TypeError, UnboundLocalError, KeyError, cgx.DuplicateDLLError, ReferenceError):
+            self._callback_errors.program_exception = None
             self._lib.unload()
             self._initialized = False
             raise
-        if self._callback_errors:
+        # Callbacks do not run after an exception of the program, so that their exceptions are always the first
+        if len(self._callback_errors) > 0:
             raise self._callback_errors[0]
+        if self._callback_errors:
+            self._raise_program_exception(self._callback_errors.program_exception)
+
+    def _raise_program_exception(self, exception: ProgramException) -> None:
+        """
+        Raises the exception that the program recorded, by calling the function that creates it.
+
+        :raises RuntimeError: If the function does not exist, for example because the SDFG was loaded from a file and
+                              the exception has a class that is not built into Python.
+        """
+        name = exception.name.decode("utf-8")
+        function = self._sdfg.callback_objects.get(name) or _rebuild_callbacks(self._sdfg, {}).get(name)
+        types = (each.symbols.get(name) for each in self._sdfg.all_sdfgs_recursive())
+        callback_type = next((each for each in types if isinstance(each, dtypes.callback)), None)
+        if function is not None and callback_type is not None:
+            size = exception.ARGUMENT_BYTES
+            values = ctypes.string_at(exception.arguments, len(callback_type.input_types) * size)
+            arguments = [
+                np.frombuffer(values, each.dtype.type, count=1, offset=i * size).item()
+                for i, each in enumerate(callback_type.input_types)
+            ]
+            callback_type.get_trampoline(function, {}, None, None)(*arguments)
+        raise RuntimeError(f'"{self._sdfg.name}" raised an exception:\n{exception.description.decode("utf-8")}')
 
     def _own_returned_objects(self) -> None:
         """
@@ -743,7 +797,7 @@ with open(r"{temp_path}", "wb") as f:
         # argument; an explicitly passed value still wins. Read per call, so
         # assigning them after compilation still takes effect.
         callbacks = self._sdfg.callback_objects
-        if self._sdfg.callback_sources.keys() - callbacks.keys() - kwargs.keys():
+        if (self._sdfg.callback_sources.keys() - callbacks.keys() - kwargs.keys()) & typedict.keys():
             callbacks = {**_rebuild_callbacks(self._sdfg, kwargs), **callbacks}
         if len(kwargs) > 0 or callbacks:
             # Construct mapping from arguments to signature

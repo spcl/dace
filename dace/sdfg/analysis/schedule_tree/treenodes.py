@@ -732,7 +732,7 @@ class ScheduleTreeRoot(ScheduleTreeScope):
 
     def materialize_callbacks(self, force: bool = False) -> dict[str, Any]:
         """
-        Build the Python callables of this tree's :class:`PythonCallbackNode`\\ s
+        Build the Python callables of this tree's :class:`PythonCodeNode`\\ s
         from their outlined scaffolding and record them in
         :attr:`callback_objects`, ready to be passed as call arguments of the
         converted SDFG (``SDFG.callback_objects`` does exactly that).
@@ -750,7 +750,7 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         """
         namespace = {name: value for name, (_, value) in self.constants.items()}
         for node in self.preorder_traversal():
-            if not isinstance(node, PythonCallbackNode):
+            if not isinstance(node, PythonCodeNode):
                 continue
             name = node.outlined_function_name
             if name is None:
@@ -997,10 +997,9 @@ class AssignNode(ScheduleTreeNode):
 
 
 @dataclass
-class PythonCallbackNode(ContainerAccessNode):
+class PythonCodeNode(ContainerAccessNode):
     """
-    Python code that cannot be represented in the dataflow model and must be
-    executed via native Python callback at runtime.
+    Statements that run in Python.
 
     The code is the body of a function. The names it uses are its parameters and results, so that they do not depend on
     the names of the containers.
@@ -1043,14 +1042,6 @@ class PythonCallbackNode(ContainerAccessNode):
         # In contrast to ``astutils.unparse``, this supports all of Python, such as f-strings and ``match``
         return ast.unparse(definition)
 
-    def as_string(self, indent: int = 0):
-        return (
-            indent * INDENTATION
-            + f'python_callback "{self.reason}" {{\n'
-            + "\n".join((indent + 1) * INDENTATION + line for line in self.code.as_string.splitlines())
-            + f"\n{indent * INDENTATION}}}"
-        )
-
     @property
     def modified_arrays(self) -> list[str]:
         """The arrays that the callback may modify in place."""
@@ -1080,6 +1071,43 @@ class PythonCallbackNode(ContainerAccessNode):
 
     def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
         return True
+
+
+@dataclass
+class PythonCallbackNode(PythonCodeNode):
+    """
+    Python code that cannot be represented in the dataflow model and must be
+    executed via native Python callback at runtime.
+    """
+
+    def as_string(self, indent: int = 0):
+        return (
+            indent * INDENTATION
+            + f'python_callback "{self.reason}" {{\n'
+            + "\n".join((indent + 1) * INDENTATION + line for line in self.code.as_string.splitlines())
+            + f"\n{indent * INDENTATION}}}"
+        )
+
+
+@dataclass
+class RaiseNode(PythonCodeNode):
+    """
+    Raises an exception without a callback. The program only stores the values of the inputs, which are scalars and
+    symbols, and the Python code that creates the exception runs after the program returned.
+
+    The node does not leave the program, for which a :class:`ReturnNode` follows it, unless it is in a map.
+    """
+
+    description: str = ""  #: The original statement and its location, for programs that Python does not call
+
+    @property
+    def outlined_function_code(self) -> str:
+        definition = ast.parse(super().outlined_function_code)
+        definition.body[0].body.insert(0, ast.Expr(ast.Constant(self.description)))
+        return ast.unparse(definition)
+
+    def as_string(self, indent: int = 0):
+        return "\n".join(indent * INDENTATION + line for line in self.code.as_string.splitlines())
 
 
 @dataclass

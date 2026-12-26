@@ -116,10 +116,11 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
 
     # Python callbacks
 
-    def visit_PythonCallbackNode(self, node: tn.PythonCallbackNode, sdfg: SDFG) -> None:
+    def visit_PythonCallbackNode(self, node: tn.PythonCodeNode, sdfg: SDFG) -> None:
         """
         Converts a Python callback to a tasklet with side effects that calls a callback-typed symbol. The tasklets are
-        serialized through the ``__pystate`` container and by a state of their own.
+        serialized through the ``__pystate`` container and by a state of their own. Exceptions of the program are
+        callbacks as well, which run after the program returns.
         """
         name = node.outlined_function_name
         if name is None:
@@ -137,7 +138,9 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
         output_types = [containers[container] for container in node.output_names]
         written = list(dict.fromkeys(node.written_containers))
         return_type = output_types[0] if len(output_types) == 1 else (output_types or None)
-        callback_type = dtypes.callback(return_type, *input_types, size_symbols=size_symbols)
+        callback_type = dtypes.callback(
+            return_type, *input_types, size_symbols=size_symbols, deferred=isinstance(node, tn.RaiseNode)
+        )
         if name not in sdfg.symbols:
             sdfg.add_symbol(name, callback_type)
         sdfg.callback_mapping.setdefault(name, root.callback_mapping.get(name, name))
@@ -181,6 +184,8 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
             for connectors in self._dataflow_stack[-1][1].values():
                 connectors.discard(PYTHON_STATE)  # Every SDFG has its own
         self._start_new_state(sdfg)
+
+    visit_RaiseNode = visit_PythonCallbackNode
 
     # Replacement calls
 

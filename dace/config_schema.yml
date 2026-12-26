@@ -831,8 +831,8 @@ required:
                 description: >
                     Controls how the new Python frontend handles ``raise``
                     statements, and ``assert`` statements that cannot be
-                    checked during compilation. ``support`` raises the
-                    exception in a Python callback and leaves the program.
+                    checked during compilation. ``support`` leaves the
+                    program and raises the exception after it returned.
                     ``ignore_all`` skips these statements.
 
             runtime_negative_indices:

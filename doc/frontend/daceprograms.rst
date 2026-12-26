@@ -85,9 +85,9 @@ become a callback then raises a ``CallbackNotAllowedError`` during parsing, whic
         a += 1
         print(a)  # Error: needs a callback
 
-This also applies to the functions that the program calls, to ``raise`` statements (unless the configuration entry
-``frontend.raise_statements`` is set to ``ignore_all``), and to calls of the program from other programs that allow
-callbacks. ``@dace.method`` supports the same argument. Functions that the program declares explicitly, as symbols with
+This also applies to the functions that the program calls, and to calls of the program from other programs that allow
+callbacks. ``@dace.method`` supports the same argument. ``raise`` and ``assert`` statements are allowed, as they do not
+need a callback unless the exception contains an entire array or a Python object. Functions that the program declares explicitly, as symbols with
 the type :class:`~dace.dtypes.callback`, are still allowed.
 
 If you are using classes, methods need to use the ``@dace.method`` decorator (due to how Python function binding works).

@@ -1585,7 +1585,7 @@ def from_schedule_tree(
     result.callback_sources |= {
         node.outlined_function_name: node.outlined_function_code
         for node in stree.preorder_traversal()
-        if isinstance(node, tn.PythonCallbackNode)
+        if isinstance(node, tn.PythonCodeNode)
     }
     result.symbols = {
         name: symbol.dtype if isinstance(symbol, symbolic.symbol) else copy.deepcopy(symbol)
@@ -2163,6 +2163,7 @@ def _insert_state_boundaries_to_tree(
             return [tn.StateBoundaryNode(True), node]
 
         visit_PythonCallbackNode = visit_ReplacementCallNode
+        visit_RaiseNode = visit_ReplacementCallNode
 
     stree = ReplacementCallBoundaryInserter().visit(stree)
 

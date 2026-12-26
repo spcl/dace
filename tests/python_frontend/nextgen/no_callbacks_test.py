@@ -186,17 +186,16 @@ def test_unsupported_statement():
 
 
 def test_raise_statement():
+    """The caller of the program raises the exception, which does not need a callback."""
+
     @dace.program(no_callbacks=True)
     def program(A: dace.float64[20]):
         if A[0] < 0:
             raise ValueError("negative")
         A[:] = A + 1
 
-    with dace.config.set_temporary("frontend", "raise_statements", value="support"):
-        with pytest.raises(CallbackNotAllowedError, match="ValueError"):
-            program.to_sdfg()
-    with dace.config.set_temporary("frontend", "raise_statements", value="ignore_all"):
-        program.to_sdfg()
+    with pytest.raises(ValueError, match="negative"):
+        program(-np.ones(20))
 
 
 def test_callback_in_tasklet():

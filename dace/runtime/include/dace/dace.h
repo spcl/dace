@@ -24,6 +24,7 @@
 #include "copy.h"
 #include "alloc.h"
 #include "stream.h"
+#include "exception.h"
 #include "os.h"
 #include "perf/reporting.h"
 #include "comm.h"

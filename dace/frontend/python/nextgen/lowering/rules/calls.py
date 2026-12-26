@@ -1095,8 +1095,8 @@ def _reject_callbacks_of_sdfg(sdfg: Any, statement: ast.stmt, state: LoweringSta
     if program is None:
         return
     for name, symbol_type in sdfg.symbols.items():
-        # Callbacks that the user declared (``dace.callback``) are not in the mapping
-        if not isinstance(symbol_type, dtypes.callback) or name not in sdfg.callback_mapping:
+        # Callbacks that the user declared (``dace.callback``) are not in the mapping. Exceptions are not callbacks
+        if not isinstance(symbol_type, dtypes.callback) or symbol_type.deferred or name not in sdfg.callback_mapping:
             continue
         code = sdfg.callback_sources.get(name, sdfg.callback_mapping[name])
         state.emitter.reject_callback(

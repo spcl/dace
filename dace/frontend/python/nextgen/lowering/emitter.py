@@ -42,6 +42,7 @@ FRONTEND_LEGAL_NODES: frozenset[type[tn.ScheduleTreeNode]] = frozenset(
         tn.ContinueNode,
         tn.ReturnNode,
         tn.PythonCallbackNode,
+        tn.RaiseNode,
         tn.FunctionCallScope,
         tn.NamedRegionScope,
         tn.SDFGCallNode,

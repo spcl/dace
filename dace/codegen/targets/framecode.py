@@ -40,6 +40,11 @@ def _get_or_eval_sdfg_first_arg(func, sdfg):
     return func
 
 
+def _raises_exceptions(sdfg: SDFG) -> bool:
+    """Whether the program can raise exceptions (see ``dace.dtypes.callback``, ``deferred``)."""
+    return any(each.is_deferred_callback(name) for each in sdfg.all_sdfgs_recursive() for name in each.symbols)
+
+
 def constant_as_stored(desc: data.Array, value: Any) -> np.ndarray:
     """The elements of constant ``value`` in the order ``desc`` lays them out in memory.
 
@@ -137,6 +142,8 @@ class DaCeCodeGenerator:
             result = obj.used_symbols(all_symbols=False)
         else:
             result = obj.free_symbols
+        if isinstance(obj, SDFG):
+            result = {name for name in result if not obj.is_deferred_callback(name)}
         self.fsyms[k] = result
         return result
 
@@ -306,6 +313,9 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
             if config.Config.get_bool("instrumentation", "report_each_invocation"):
                 callsite_stream.write("__state->report.reset();", sdfg)
 
+        if _raises_exceptions(sdfg):
+            self.statestruct.append("dace::ProgramException exception;")
+
         self.generate_fileheader(sdfg, global_stream, "frame")
 
     def generate_footer(self, sdfg: SDFG, global_stream: CodeIOStream, callsite_stream: CodeIOStream):
@@ -357,11 +367,23 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
             )
             gpu_drain_call = "    __dace_gpu_drain_error(__state);\n"
 
+        exception_reset = ""
+        if _raises_exceptions(sdfg):
+            exception_reset = "    __state->exception.reset();\n"
+            callsite_stream.write(
+                f"""
+DACE_EXPORTED const dace::ProgramException *__dace_get_exception({mangle_dace_state_struct_name(fname)} *__state)
+{{
+    return &__state->exception;
+}}""",
+                sdfg,
+            )
+
         callsite_stream.write(
             f"""
 {gpu_drain_decl}DACE_EXPORTED void __program_{fname}({mangle_dace_state_struct_name(fname)} *__state{params_comma})
 {{
-{gpu_drain_call}    __program_{fname}_internal(__state{paramnames_comma});
+{gpu_drain_call}{exception_reset}    __program_{fname}_internal(__state{paramnames_comma});
 }}""",
             sdfg,
         )

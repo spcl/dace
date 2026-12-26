@@ -901,6 +901,12 @@ def connected_to_gpu_memory(node: nodes.Node, state: SDFGState, sdfg: SDFG):
     return False
 
 
+def _string_literal(text: str) -> str:
+    """Returns a C++ literal for any text."""
+    plain = (chr(byte) if 32 <= byte < 127 and chr(byte) not in '"\\?' else f"\\{byte:03o}" for byte in text.encode())
+    return f'"{"".join(plain)}"'
+
+
 def unparse_tasklet(
     sdfg, cfg, state_id, dfg, node, function_stream, callsite_stream, locals, ldepth, toplevel_schedule, codegen
 ):
@@ -1394,9 +1400,29 @@ class DaCeKeywordRemover(ExtNodeTransformer):
             self.allow_casts = False
             result = self.generic_visit(node)
             self.allow_casts = True
+            if self.sdfg.symbols[funcname].deferred:
+                return self._record_exception(result)
             return result
         else:
             return self.generic_visit(node)
+
+    def _record_exception(self, call: ast.Call) -> ast.Call:
+        """Converts the call of a deferred callback, whose arguments were already visited."""
+        name, sdfg = call.func.id, self.sdfg
+        arguments = [
+            ast.Call(func=ast.Name(id=f"static_cast<{each.dtype.ctype}>"), args=[value], keywords=[])
+            for each, value in zip(sdfg.symbols[name].input_types, call.args)
+        ]
+        # The top-level SDFG contains the functions
+        while sdfg.parent_sdfg is not None:
+            name = str(sdfg.parent_nsdfg_node.symbol_mapping.get(name, name))
+            sdfg = sdfg.parent_sdfg
+        # The documentation of the function contains the statement that raises the exception
+        source = ast.parse(sdfg.callback_sources.get(name, ""))
+        description = (ast.get_docstring(source.body[0]) if source.body else None) or name
+        texts = [ast.Name(id=_string_literal(each)) for each in (name, description)]
+        call = ast.Call(func=ast.Name(id="__state->exception.record"), args=[*texts, *arguments], keywords=[])
+        return ast.fix_missing_locations(call)
 
     def visit_Name(self, node: ast.Name):
         name = rname(node)
