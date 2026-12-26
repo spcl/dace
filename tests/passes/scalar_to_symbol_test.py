@@ -1004,6 +1004,27 @@ def test_symbol_indirection_leaves_no_trivial_tasklet(in_map, dtype):
         assert np.allclose(B[3], A[3].astype(dtype.type) + 1)
 
 
+def test_dynamic_symbol_indirection_becomes_a_copy():
+    """The memlet of an indirect write may be dynamic, but the copy that replaces the tasklet always writes."""
+    sdfg = dace.SDFG("dynamic_trivial_indirection")
+    sdfg.add_symbol("i", dace.int64)
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_array("B", [20], dace.float64)
+    state = sdfg.add_state()
+    tasklet = state.add_tasklet("copy", {"a"}, {"b"}, "b[i] = a")
+    state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[2]"))
+    state.add_edge(tasklet, "b", state.add_write("B"), None, dace.Memlet("B[0:20]", dynamic=True))
+    scalar_to_symbol.remove_symbol_indirection(sdfg)
+    sdfg.validate()
+    (edge,) = state.edges()
+    assert edge.data.data == "B" and not edge.data.dynamic
+
+    A = np.random.rand(20)
+    B = np.zeros([20])
+    sdfg(A=A, B=B, i=3)
+    assert B[3] == A[2] and np.count_nonzero(B) == 1
+
+
 def test_promoted_scalar_renames_symbolic_uses_in_nested_sdfg():
     """A promoted scalar that a nested SDFG takes as data, and passes by name (in the symbol mapping of an SDFG nested
     further) as a symbol: the mapping refers to the promoted symbol."""
