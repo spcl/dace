@@ -649,16 +649,16 @@ def _isedge_schedule_tree(edge: gr.Edge[InterstateEdge]) -> list[tn.ScheduleTree
     """
     Converts an interstate edge in unstructured control flow to assignments and a jump to its destination.
 
+    The assignments of a conditional edge only apply if the edge is taken, and its condition uses the values from before
+    the assignments. Both are therefore nested in the conditional scope.
+
     :param edge: The interstate edge.
     :return: A list of schedule tree nodes.
     """
-    result = _edge_assignments(edge)
-    goto_node = tn.GotoNode(target=edge.dst.label)
+    result = _edge_assignments(edge) + [tn.GotoNode(target=edge.dst.label)]
     if edge.data.is_unconditional():
-        result.append(goto_node)
-    else:
-        result.append(tn.StateIfScope(condition=edge.data.condition, children=[goto_node]))
-    return result
+        return result
+    return [tn.StateIfScope(condition=edge.data.condition, children=result)]
 
 
 def _structured_schedule_tree(

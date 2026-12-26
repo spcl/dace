@@ -11,6 +11,7 @@ import dace
 from dace import library
 from dace.properties import CodeBlock
 from dace.sdfg import dealias
+from dace.sdfg.analysis.schedule_tree import sdfg_to_tree
 from dace.sdfg.analysis.schedule_tree import tree_to_sdfg as t2s
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import BreakBlock, ConditionalBlock, LoopRegion, NamedRegion, ReturnBlock
@@ -1318,6 +1319,27 @@ def test_conditional_single_edge_ends_only_the_enclosing_region():
     _roundtrip_and_compare(sdfg, tn.IfScope, args)
 
 
+def test_edge_assignments_are_inside_the_condition():
+    """
+    In a general block, the assignments of a conditional edge only apply if the edge is taken, and its condition uses
+    the values from before the assignments. (The conversion of whole SDFGs splits such edges in advance.)
+    """
+    sdfg = dace.SDFG("edge_assignments")
+    sdfg.add_symbol("i", dace.int32)
+    sdfg.add_symbol("N", dace.int32)
+    src = sdfg.add_state("src", is_start_block=True)
+    dst = sdfg.add_state("dst")
+    conditional = sdfg.add_edge(src, dst, dace.InterstateEdge("i < N", {"i": "i + 1"}))
+    unconditional = sdfg.add_edge(dst, src, dace.InterstateEdge(assignments={"i": "0"}))
+
+    (state_if,) = sdfg_to_tree._isedge_schedule_tree(conditional)
+    assert isinstance(state_if, tn.StateIfScope)
+    assert [type(n) for n in state_if.children] == [tn.AssignNode, tn.GotoNode]
+    assert state_if.children[1].target == "dst"
+
+    assert [type(n) for n in sdfg_to_tree._isedge_schedule_tree(unconditional)] == [tn.AssignNode, tn.GotoNode]
+
+
 if __name__ == "__main__":
     test_implicit_inline_and_constants()
     test_name_propagation()
@@ -1370,3 +1392,4 @@ if __name__ == "__main__":
         test_roundtrip_empty_memlet_boundaries(name)
     test_conditional_write_before_read_in_map()
     test_conditional_single_edge_ends_only_the_enclosing_region()
+    test_edge_assignments_are_inside_the_condition()
