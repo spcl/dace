@@ -653,10 +653,7 @@ def _general_block_end_label(region: ControlFlowRegion) -> str:
 
 def _edge_assignments(edge: gr.Edge[InterstateEdge]) -> list[tn.ScheduleTreeNode]:
     """Returns one assignment node for each symbol that an interstate edge assigns."""
-    return [
-        tn.AssignNode(name=aname, value=CodeBlock(aval), edge=InterstateEdge(assignments={aname: aval}))
-        for aname, aval in edge.data.assignments.items()
-    ]
+    return [tn.AssignNode(name=aname, value=CodeBlock(aval)) for aname, aval in edge.data.assignments.items()]
 
 
 def _isedge_schedule_tree(edge: gr.Edge[InterstateEdge]) -> list[tn.ScheduleTreeNode]:

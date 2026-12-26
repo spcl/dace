@@ -414,8 +414,6 @@ def _rename_symbol(scope: tn.ScheduleTreeNode, old: str, new: str) -> None:
             node.memlet = renamed(node.memlet)
         elif isinstance(node, tn.AssignNode):
             node.value = rename_in_code(node.value, renames)
-            node.edge = copy.deepcopy(node.edge)
-            node.edge.replace_dict(renames)
         elif isinstance(node, (tn.IfScope, tn.ElifScope)):
             node.condition = rename_in_code(node.condition, renames)
         elif isinstance(node, tn.LoopScope):

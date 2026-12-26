@@ -111,13 +111,11 @@ def test_stree_constant_array_map_split_hand_built() -> None:
     back to a valid, correct SDFG."""
     from dace import data, subsets
     from dace.properties import CodeBlock
-    from dace.sdfg import InterstateEdge, nodes
+    from dace.sdfg import nodes
 
     tasklet = nodes.Tasklet("t", {"a"}, {"b"}, "b = a + 1")
     body = tn.TaskletNode(node=tasklet, in_memlets={"a": dace.Memlet("A[i]")}, out_memlets={"b": dace.Memlet("B[i]")})
-    assign = tn.AssignNode(
-        name="flag", value=CodeBlock("(cstarr[i] > 0)"), edge=InterstateEdge(assignments={"flag": "(cstarr[i] > 0)"})
-    )
+    assign = tn.AssignNode(name="flag", value=CodeBlock("(cstarr[i] > 0)"))
     guard = tn.IfScope(condition=CodeBlock("flag"), children=[body])
     entry = nodes.MapEntry(nodes.Map("m", ["i"], subsets.Range.from_string("0:8")))
     scope = tn.MapScope(node=entry, children=[assign, guard])
