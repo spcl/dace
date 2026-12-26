@@ -9,7 +9,8 @@ The canonical form fuses a zero fill with the reduction it seeds, reduced axes i
 With ``A`` stored by columns, ``j`` strides a whole column per step: one cache line per element, no SIMD (65536 x 512
 doubles on 64 cores: 171 ms against 4.3 ms). Split and collapsed, the fold is one map over ``(i, j)``, and
 :class:`~dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes.DecideCpuParallelAxes` walks the
-contiguous axis innermost, in stripes each thread owns or in a copy per thread::
+contiguous axis innermost, in stripes each thread owns (which take the fill back, each filling its own part) or in a
+copy per thread::
 
     map i: y[i] = 0
     map i, j: y[i] += A[i, j]
