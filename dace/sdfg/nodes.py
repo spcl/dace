@@ -1930,6 +1930,10 @@ class LibraryNode(CodeNode):
     #: expansion may update the output in place.
     prior_operand: str | None = None
 
+    #: The input connectors of the matrices and vectors a vendor routine reads in one element type, that of the output.
+    #: ``ExpandTransformation.apply`` converts an operand of another type before the call of such an expansion.
+    promoted_operands: tuple[str, ...] = ()
+
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         cls.host_or_device_connectors = cls.host_or_device_connectors | frozenset(cls.coefficient_properties)

@@ -219,6 +219,7 @@ class Axpy(dace.sdfg.nodes.LibraryNode):
     }
     default_implementation = None
     coefficient_properties = {"_alpha": "a"}
+    promoted_operands = ("_x", "_y")
 
     # Object fields
     a = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("a"), category="Semantics")

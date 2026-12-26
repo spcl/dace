@@ -140,6 +140,7 @@ class Ger(LibraryNode):
     }
     default_implementation = None
     coefficient_properties = {"_alpha": "alpha"}
+    promoted_operands = ("_x", "_y")
     matrix_connectors = ("_A", "_res")
 
     # Object fields

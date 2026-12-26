@@ -508,6 +508,7 @@ class Gemv(dace.sdfg.nodes.LibraryNode):
 
     expansions_overwrite_outputs = True
     prior_operand = "_y"
+    promoted_operands = ("_A", "_x")
     implementations = {
         "pure": ExpandGemvPure,
         "OpenBLAS": ExpandGemvOpenBLAS,

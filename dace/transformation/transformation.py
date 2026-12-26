@@ -909,6 +909,10 @@ class ExpandTransformation(PatternTransformation):
                 from dace.libraries.blas.blas_helpers import place_prior_operand  # Avoid import loop
 
                 place_prior_operand(node, state, in_output=not self.reads_prior_operand)
+            if node.promoted_operands:
+                from dace.libraries.blas.blas_helpers import promote_for_call  # Avoid import loop
+
+                promote_for_call(node, state, type(self))
         # Read while the node is still in place: the expansion is inferred as the nested SDFG it becomes.
         enclosing = infer_types.enclosing_schedules(state, node)
         # Expansions build their graphs from strings and descriptors over the node's symbols: parse and declare those
