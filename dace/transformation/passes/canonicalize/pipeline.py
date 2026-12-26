@@ -663,11 +663,12 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             PatternApplyOnceEverywhere([SinkLoadIntoMap()]),
             PatternApplyOnceEverywhere([MapCollapse()], state_local=True),
             DetachDisjointReads(),
-            # The order a state fusion added blocks map fusion. The GPU keeps it: a fused kernel runs the statements
-            # beside its inner Map on every thread of a block.
-            *([OrderAccessesAlone()] if target == "cpu" else []),
             # Free tasklets blocking fusion distribute first.
             ppl.Pipeline([FuseScopes(partial_reduce_fusion=True)]),
+            # The order a state fusion added keeps apart Maps that need none. Only after the fusion above: moving it first
+            # leaves two writes of one array ordered by an edge into the second Map, which then stays apart. The GPU
+            # keeps the order: a fused kernel runs the statements beside its inner Map on every thread of a block.
+            *([OrderAccessesAlone()] if target == "cpu" else []),
             # Expanded-reduce WCR nests MapCollapse refuses.
             PatternApplyOnceEverywhere([MapReduceFusion(), MapWCRFusion(), ReduceAbsorbsInit()]),
             *(unit for stage_label, unit in _inline_single_state(RECOMPOSE)),
