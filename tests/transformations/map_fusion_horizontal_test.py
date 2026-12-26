@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 from typing import Any
+from unittest.mock import patch
 
 import networkx as nx
 import numpy as np
@@ -996,6 +997,67 @@ def test_a_token_that_also_orders_a_third_node_keeps_that_order():
     assert token in state.predecessors(fused) and third in state.predecessors(token)
 
 
+# Reproducer (never remove): every refused pair of dependent maps walked the state again, so FuseMaps grew with the
+# cube of the map count (resnet101 and swin_transformer_v2 canonicalization).
+def test_refusing_dependent_maps_walks_the_state_once_per_map():
+    def edge_reads(maps: int) -> int:
+        sdfg = dace.SDFG(unique_name("chain"))
+        state = sdfg.add_state()
+        for k in range(maps + 1):
+            sdfg.add_array(f"a{k}", [8], dace.float64, transient=0 < k < maps)
+        access = state.add_access("a0")
+        for k in range(maps):
+            out = state.add_access(f"a{k + 1}")
+            # Reversed, so vertical fusion refuses and every pair reaches the horizontal test.
+            state.add_mapped_tasklet(
+                f"m{k}",
+                {"i": "0:8"},
+                {"x": dace.Memlet(f"a{k}[7 - i]")},
+                "y = x",
+                {"y": dace.Memlet(f"a{k + 1}[i]")},
+                external_edges=True,
+                input_nodes={f"a{k}": access},
+                output_nodes={f"a{k + 1}": out},
+            )
+            access = out
+        xform = dftrans.MapFusionHorizontal()
+        xform.probe = mfhelper.FusionProbe()
+        entries = [n for n in state.nodes() if isinstance(n, nodes.MapEntry)]
+        reads = 0
+        real_in, real_out = dace.SDFGState.in_edges, dace.SDFGState.out_edges
+
+        def counted(real):
+            def read(graph, node):
+                nonlocal reads
+                reads += 1
+                return real(graph, node)
+
+            return read
+
+        with (
+            patch.object(dace.SDFGState, "in_edges", counted(real_in)),
+            patch.object(dace.SDFGState, "out_edges", counted(real_out)),
+        ):
+            for index, first in enumerate(entries):
+                for second in entries[index + 1 :]:
+                    xform.setup_match(
+                        sdfg,
+                        0,
+                        0,
+                        {
+                            xform.__class__.first_parallel_map_entry: first,
+                            xform.__class__.second_parallel_map_entry: second,
+                        },
+                        0,
+                        override=True,
+                    )
+                    assert not xform.can_be_applied(state, 0, sdfg)
+        return reads
+
+    # Four times the pairs for twice the maps. A walk per pair would make it eight times.
+    assert edge_reads(32) < 5 * edge_reads(16)
+
+
 if __name__ == "__main__":
     test_horizontal_fusion_keeps_what_ordered_a_reused_read()
     test_horizontal_fusion_refuses_an_inner_shared_transient()
@@ -1028,3 +1090,4 @@ if __name__ == "__main__":
     test_ordered_reductions_by_one_operator_fuse_and_drop_the_token()
     test_ordered_reductions_by_two_operators_stay_apart()
     test_a_token_that_also_orders_a_third_node_keeps_that_order()
+    test_refusing_dependent_maps_walks_the_state_once_per_map()
