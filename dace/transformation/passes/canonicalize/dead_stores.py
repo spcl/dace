@@ -2080,6 +2080,36 @@ def remove_write(state: SDFGState, edge: Any) -> None:
     state.remove_nodes_from([n for n in state.data_nodes() if state.degree(n) == 0])
 
 
+def stores_into(sdfg: SDFG, name: str) -> bool:
+    return any(node.data == name and is_written(state, node) for state in sdfg.states() for node in state.data_nodes())
+
+
+def nested_outputs(sdfg: SDFG) -> list[tuple[SDFGState, nodes.NestedSDFG, str]]:
+    """The output connectors of nested SDFGs whose body stores into them, enclosing ones first."""
+    return [
+        (state, node, conn)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.NestedSDFG)
+        for conn in node.out_connectors
+        if stores_into(node.sdfg, conn)
+    ]
+
+
+def drop_vanished_outputs(outputs: list[tuple[SDFGState, nodes.NestedSDFG, str]]) -> int:
+    """Remove the outer write of every connector of ``outputs`` whose body no longer stores into it, inner ones first:
+    that can leave the enclosing body without a store."""
+    count = 0
+    for state, node, conn in reversed(outputs):
+        if node not in state.nodes() or conn not in node.out_connectors or stores_into(node.sdfg, conn):
+            continue
+        for edge in list(state.out_edges_by_connector(node, conn)):
+            remove_write(state, edge)
+        if conn not in node.in_connectors:
+            node.sdfg.arrays[conn].transient = True
+        count += 1
+    return count
+
+
 def affine_row_bounds(
     sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge[Memlet], axis: int, rows: Rows, bound: set[str]
 ) -> (
@@ -2277,7 +2307,8 @@ def nested_store_liveness(
                         subset[axis][0], subset[axis][1], rows, inner_facts
                     ):
                         found.append(Liveness(inner, edge, [], None))
-    guarded: dict[int, str] = {}
+    #: Per storing state the condition its stores are live under, ``None`` where no run of them is read
+    guarded: dict[int, str | None] = {}
     # The parameters of the maps around the nest: a write at one of them shrinks with its map instead
     # (shrink_map), so no guard restricts it. Guarding it first would lock the map's shape in and keep
     # fusion from joining it with its producers.
@@ -2294,15 +2325,18 @@ def nested_store_liveness(
         row = single_row_store_state(inner_state, inner, axis)
         if row is None:
             return found
+        if outside(row, row, rows, inner_facts):
+            guarded[id(inner_state)] = None
+            continue
         if {str(s) for s in symbolic.pystr_to_symbolic(str(row)).free_symbols} & enclosing:
             continue
         if at_least(row, rows[0], inner_facts) and at_least(rows[1], row, inner_facts):
             continue
         guarded[id(inner_state)] = f"(({rows[0]}) <= ({row})) and (({row}) <= ({rows[1]}))"
     for inner_state in inner_sdfg.states():
-        condition = guarded.get(id(inner_state))
-        if condition is None:
+        if id(inner_state) not in guarded:
             continue
+        condition = guarded[id(inner_state)]
         for node in inner_state.data_nodes():
             if node.data != inner:
                 continue
@@ -2310,7 +2344,9 @@ def nested_store_liveness(
                 if edge.data.is_empty():
                     continue
                 subset = edge.data.get_dst_subset(edge, inner_state)
-                if isinstance(subset, subsets.Range):
+                if condition is None:
+                    found.append(Liveness(inner, edge, [], None))
+                elif isinstance(subset, subsets.Range):
                     found.append(Liveness(inner, edge, [subset], condition))
                 elif isinstance(inner_desc, data.Array):
                     found.append(Liveness(inner, edge, [whole_of(inner_desc)], condition))
@@ -2778,6 +2814,7 @@ class EliminateDeadStores(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Rewrite every dead, shrinkable or guardable write, then drop the dataflow only they fed."""
         count = 0
+        outputs = nested_outputs(sdfg)
         while True:
             while True:
                 loop_stores: dict[int, tuple[dict[int, bool], dict[int, Range]]] = {}
@@ -2787,10 +2824,12 @@ class EliminateDeadStores(ppl.Pass):
                 if not made:
                     break
                 count += made
+            vanished = drop_vanished_outputs(outputs)
+            count += vanished
             result = ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
             dropped = (result or {}).get("DeadDataflowElimination") or 0
             count += sum(len(names) for names in dropped.values()) if isinstance(dropped, dict) else dropped
-            if not dropped:
+            if not dropped and not vanished:
                 return count or None
 
     def apply_one(
