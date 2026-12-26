@@ -200,6 +200,20 @@ class LaneTrace:
         return bool(edge.data.free_symbols & set(self.iter_vars)), False
 
 
+def conditional_index_symbols(sdfg: SDFG) -> set[str]:
+    """The symbols that an index of ``sdfg`` tests to choose between elements (``a[IfExpr(j > n - 1, n - 1, j)]``)."""
+    return {
+        str(symbol)
+        for state in sdfg.states()
+        for edge in state.edges()
+        for subset in (edge.data.subset, edge.data.other_subset)
+        if subset is not None
+        for rng in subset.ranges
+        for choice in symbolic.as_basic(rng[0]).atoms(symbolic.IfExpr)
+        for symbol in choice.free_symbols
+    }
+
+
 def computed_symbol_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, Map]]:
     """Every interstate assignment in an innermost tile map's body that reads a scalar computed per lane (``t = int(x[i])
     + lo``, ``j = t``, ``A[j]``), as ``(message, map)``: one symbol holds one value, and only an index that is a term
@@ -208,10 +222,18 @@ def computed_symbol_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[
         trace = LaneTrace(iter_vars)
         for nested in (n for n in map_body_nodes(state, entry) if isinstance(n, NestedSDFG)):
             for body in nested.sdfg.all_sdfgs_recursive():
+                selected = conditional_index_symbols(body)
                 for edge in body.all_interstate_edges():
                     for symbol, rhs in edge.data.assignments.items():
                         for name in sorted(symbolic.free_symbols_and_functions(rhs) & body.arrays.keys()):
-                            if trace.of(body, name)[1]:
+                            varies, computed = trace.of(body, name)
+                            if symbol in selected and varies:
+                                yield (
+                                    f"{body.name}: an index chooses between elements by a condition on ``{symbol}``, "
+                                    f"which varies per lane, and no index tile holds a choice",
+                                    entry.map,
+                                )
+                            if computed:
                                 yield (
                                     f"{body.name}: the symbol ``{symbol}`` takes ``{name}``, which a tasklet computes "
                                     f"per lane, and one symbol holds one value for every lane",

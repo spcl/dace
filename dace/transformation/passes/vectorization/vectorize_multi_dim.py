@@ -511,7 +511,7 @@ class AssertNoNestedSDFGWCR(ppl.Pass):
 class AssertNoUnsplattableAccesses(ppl.Pass):
     """Vectorizer-entry guard: no tile map holds an access the tile window or a splat cannot express.
 
-    Ten shapes, each decided on the graph as it enters, before the remainder split and the tile passes mutate it:
+    Eleven shapes, each decided on the graph as it enters, before the remainder split and the tile passes mutate it:
 
     * an array dim indexed JOINTLY by several tile iter-vars (``flat[N*i + j]`` under an ``(i, j)`` tile): its lane
       set is a strided box over one dim, which a per-dim tile window cannot express.
@@ -526,6 +526,7 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
     * a conditional that branch lowering left, whose guard reads data that varies per lane.
     * a tasklet no tile-op detector and no composite split recognizes (``_o = erf(_a)``).
     * an index or loop bound taken from a scalar a tasklet computes per lane (``j = int(x[i]) + 1``, ``A[j]``).
+    * an index chosen by a condition on per-lane data (``A[IfExpr(j > n - 1, n - 1, j)]``).
 
     The maps holding one stay scalar. Read-only except for that marking.
     """
