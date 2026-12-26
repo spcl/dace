@@ -280,7 +280,8 @@ class NormalizeMaskedWriteTasklets(ppl.Pass):
     def _normalize(self, state: SDFGState, tasklet: nd.Tasklet) -> bool:
         # Rewrite one masked-write bare-if tasklet's body in place.
         guarded = guarded_assignment(tasklet)
-        if guarded is None:
+        # An accumulation keeps its ``if``: its code is generated as ``acc = acc <op> value``, where ``IT`` has no form
+        if guarded is None or any(write.data.wcr is not None for write in state.out_edges(tasklet)):
             return False
         olds: dict[str, str] = {}
         for write in state.out_edges(tasklet):
