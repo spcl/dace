@@ -184,7 +184,7 @@ def flatten_collapsed_map(state: SDFGState, entry: nodes.MapEntry) -> nodes.MapE
     params = entry.map.params
     if len(params) < 2 or {str(s) for s in entry.map.range.free_symbols} & set(params):
         return entry
-    sizes = entry.map.range.size()
+    sizes = [symbolic.symstr(size) for size in entry.map.range.size_exact()]
     flat = f"flat_{'_'.join(params)}"
     points = []
     for axis, (begin, end, step) in enumerate(entry.map.range):
@@ -192,7 +192,7 @@ def flatten_collapsed_map(state: SDFGState, entry: nodes.MapEntry) -> nodes.MapE
         inner = symbolic.pystr_to_symbolic(" * ".join(f"({n})" for n in sizes[axis + 1 :]) or "1")
         index = f"py_floor({flat}, {inner})" if inner != 1 else flat
         index = index if axis == 0 else f"({index}) % ({sizes[axis]})"
-        point = symbolic.pystr_to_symbolic(f"({begin}) + ({step}) * ({index})")
+        point = symbolic.pystr_to_symbolic(f"({symbolic.symstr(begin)}) + ({step}) * ({index})")
         points.append((point, point, 1))
     total = " * ".join(f"({n})" for n in sizes)
     flat_entry, flat_exit = state.add_map(f"{entry.map.label}_flat", {flat: f"0:{total}"})

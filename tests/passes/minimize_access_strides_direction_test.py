@@ -78,8 +78,26 @@ def test_a_mixed_direction_map_is_left_alone():
     assert reverse_descending_maps(sdfg) is None, "a map with both directions was flipped"
 
 
+def test_a_range_end_with_an_approximation_is_reversed_by_its_exact_value():
+    """A tile's end is ``Min(N - 1, 9)`` with ``N - 1`` beside it; printed with both it was no expression."""
+    sdfg = dace.SDFG("reversed_tile")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [10], dace.float64)
+    sdfg.add_array("B", [10], dace.float64)
+    state = sdfg.add_state()
+    entry = state.add_mapped_tasklet(
+        "t", {"k": "0:N"}, {"a": dace.Memlet("A[9 - k]")}, "b = a", {"b": dace.Memlet("B[9 - k]")}, external_edges=True
+    )[1]
+    entry.map.range = dace.subsets.Range([(0, dace.symbolic.SymExpr("Min(N - 1, 9)", "N - 1"), 1)])
+    assert reverse_descending_maps(sdfg) == 1
+    a, b = np.arange(10.0), np.zeros(10)
+    sdfg(A=a, B=b, N=4)
+    assert np.array_equal(b, np.where(np.arange(10) >= 6, a, 0.0))
+
+
 if __name__ == "__main__":
     test_a_reversed_stream_is_re_expressed_forwards()
     test_the_result_is_unchanged()
     test_a_forward_map_is_left_alone()
     test_a_mixed_direction_map_is_left_alone()
+    test_a_range_end_with_an_approximation_is_reversed_by_its_exact_value()
