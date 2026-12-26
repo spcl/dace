@@ -272,7 +272,7 @@ def promote_operands(node, state, connectors, dtype: dtypes.typeclass) -> None:
 
 
 #: The implementations that index the operands themselves, so each operand keeps its own element type.
-LOOP_IMPLEMENTATIONS = ("pure", "rowwise", "CUDA (block strided)")
+LOOP_IMPLEMENTATIONS = ("pure", "pure_accumulate", "rowwise", "CUDA (block strided)")
 
 
 def promote_for_call(node, state, expansion: type) -> None:
