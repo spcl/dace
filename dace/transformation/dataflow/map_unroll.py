@@ -82,6 +82,8 @@ class MapUnroll(transformation.SingleStateTransformation):
         for t in index_tuples:
             suffix = "_" + "_".join(map(str, t))
             node_to_unrolled = {}
+            # A name of its own: ``x`` of iteration 0 is not the ``x_0`` another container may have already
+            unrolled_names = {}
             # One memo per unrolled iteration: the map's entry and exit share a single Map object, so
             # a per-node deepcopy would split that identity. Fresh for each `t` -- reusing it across
             # iterations would alias every copy onto the first one's nodes.
@@ -107,22 +109,23 @@ class MapUnroll(transformation.SingleStateTransformation):
                         # Fix the map bounds to only this iteration
                         unrolled_node.map.range = [(i, i, 1) for i in t]
                     if isinstance(node, nodes.AccessNode) and node.data in local_memories:
-                        unrolled_name = node.data + suffix
-                        if unrolled_name not in sdfg.arrays:
+                        if node.data not in unrolled_names:
                             unrolled_desc = copy.deepcopy(sdfg.arrays[node.data])
                             # A container of the scope may be sized by the parameters, which the copy has none of
                             sizes = {p: str(i) for p, i in zip(map_entry.map.params, t)}
                             replace_properties_dict(unrolled_desc, sizes, sdfg=sdfg)
-                            sdfg.add_datadesc(unrolled_name, unrolled_desc)
-                        unrolled_node.data = unrolled_name
+                            unrolled_names[node.data] = sdfg.add_datadesc(
+                                node.data + suffix, unrolled_desc, find_new_name=True
+                            )
+                        unrolled_node.data = unrolled_names[node.data]
                 state.add_node(unrolled_node)
                 node_to_unrolled[node] = unrolled_node
             for src, src_conn, dst, dst_conn, memlet in subgraph.edges():
                 src = node_to_unrolled[src]
                 dst = node_to_unrolled[dst]
                 memlet = copy.deepcopy(memlet)
-                if memlet.data in local_memories:
-                    memlet.data = memlet.data + suffix
+                if memlet.data in unrolled_names:
+                    memlet.data = unrolled_names[memlet.data]
                 state.add_edge(src, src_conn, dst, dst_conn, memlet)
 
             for edge in subgraph.all_edges_recursive():

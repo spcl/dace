@@ -183,6 +183,27 @@ def test_map_unroll_keeps_inputs_of_downstream_nodes():
     assert C[0] == 9
 
 
+def test_a_copy_does_not_take_the_name_of_another_container():
+    """``A_index`` of iteration 0 would be ``A_index_0``, which the map body has already."""
+
+    @dace.program
+    def diagonal(A: dace.float64[2, 2], out: dace.float64[2]):
+        for i in dace.map[0:2]:
+            out[i] = A[i, i] + A[1 - i, i] * 10
+
+    sdfg = diagonal.to_sdfg(simplify=True)
+    ((entry, _),) = [(n, s) for n, s in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    names = [name for name, desc in sdfg.arrays.items() if desc.transient]
+    assert any(f"{name}_{i}" in names for name in names for i in range(2)), "the names no longer collide"
+
+    MapUnroll.apply_to(sdfg, map_entry=entry)
+
+    sdfg.validate()
+    a, out = np.array([[1.0, 2.0], [3.0, 4.0]]), np.zeros(2)
+    sdfg(A=a, out=out)
+    assert np.array_equal(out, [31.0, 24.0])
+
+
 if __name__ == "__main__":
     test_map_unroll()
     test_gpu_map_declined_unless_permissive()
@@ -190,3 +211,4 @@ if __name__ == "__main__":
     test_an_array_the_map_shares_with_a_computation_beside_it_keeps_feeding_that_computation()
     test_unrolled_copies_of_a_multistate_body_are_inlined()
     test_map_unroll_keeps_inputs_of_downstream_nodes()
+    test_a_copy_does_not_take_the_name_of_another_container()
