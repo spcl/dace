@@ -56,7 +56,7 @@ def module(
     :param backward: Whether to enable the backward pass.
     :param inputs_to_skip: If provided, a list of inputs to skip computing gradients for
         (only relevant when the backward pass is enabled).
-    :param onnx_simplify: Whether to apply ONNX simplification using onnxsim.
+    :param onnx_simplify: Whether to fold constants and remove unused ONNX nodes before import.
     :param simplify: Whether to apply simplification transforms after conversion.
         This generally improves performance but can be slow.
     :param auto_optimize: Whether to apply automatic optimizations.

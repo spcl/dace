@@ -6,8 +6,8 @@ This module provides the ONNXModel class, which is the main entry point for
 importing ONNX models into DaCe. It handles the complete pipeline of:
 
 1. **Model Loading**: Loading ONNX models from files or protobuf objects
-2. **Model Simplification**: Applying onnx-simplifier for optimization
-3. **Shape Inference**: Computing tensor shapes symbolically or concretely
+2. **Shape Inference**: Computing tensor shapes symbolically or concretely
+3. **Model Simplification**: Folding constants and removing unused ONNX nodes
 4. **Graph Conversion**: Converting ONNX graph to DaCe SDFG
 5. **Weight Management**: Handling model parameters and initializers
 6. **Compilation**: Compiling the SDFG to executable code
@@ -48,6 +48,7 @@ Note:
 
 import collections
 import copy
+import math
 import tempfile
 from collections import OrderedDict
 from itertools import chain, repeat
@@ -80,15 +81,6 @@ try:
 except ImportError:
     SymbolicShapeInference = None
     ONNXRUNTIME_AVAILABLE = False
-
-# onnxsim is optional (only needed for model simplification)
-try:
-    import onnxsim
-
-    ONNXSIM_AVAILABLE = True
-except ImportError:
-    onnxsim = None
-    ONNXSIM_AVAILABLE = False
 
 import dace
 from dace import SDFG, SDFGState, config, dtypes, nodes
@@ -211,37 +203,35 @@ def infer_shapes_onnx_model(model: onnx.ModelProto, auto_merge: bool = False) ->
         return onnx.shape_inference.infer_shapes(model, check_type=False, strict_mode=False, data_prop=True)
 
 
-def simplify_onnx_model(model: onnx.ModelProto, auto_merge: bool) -> onnx.ModelProto:
+def simplify_onnx_model(model: onnx.ModelProto, auto_merge: bool = False) -> onnx.ModelProto:
+    """Fold constants and remove unused nodes before converting the ONNX graph to an SDFG.
+
+    The ``auto_merge`` argument is retained for compatibility. Shape inference handles it before this step.
     """
-    Simplify an ONNX model using onnx-simplifier.
+    try:
+        from onnxscript import ir, optimizer
+    except ImportError as e:
+        raise ImportError("onnxscript is required for model simplification. Install with: pip install dace[ml]") from e
 
-    This function applies various optimizations to the ONNX model including:
-    - Constant folding
-    - Dead code elimination
-    - Shape inference
-    - Operator fusion (except batch normalization)
+    # Allow folding slices of large constants such as BERT's 512 x 768 position embeddings.
+    max_elements = 512 * 1024
 
-    :param model: The ONNX model to simplify.
-    :param auto_merge: Whether to automatically merge nodes (passed to onnxsim).
-    :return: The simplified ONNX model.
-    :raises ImportError: If onnxsim is not installed.
-    :raises RuntimeError: If onnx-simplifier optimizations fail validation.
-
-    .. note::
-        Batch normalization fusion is skipped (skip_fuse_bn=True) to maintain
-        numerical accuracy and allow separate optimization strategies.
-    """
-    if not ONNXSIM_AVAILABLE:
-        raise ImportError("onnxsim is required for model simplification. Install with: pip install dace[ml]")
+    def should_fold(node: ir.Node) -> bool | None:
+        # ONNX Script skips ConstantOfShape by default. Only materialize bounded, constant shapes.
+        if node.op_type == "ConstantOfShape":
+            shape = node.inputs[0].const_value
+            return shape is not None and math.prod(shape.numpy().tolist()) <= max_elements
+        return None
 
     try:
-        model, check = onnxsim.simplify(model, skip_fuse_bn=True)
-        if not check:
-            raise RuntimeError("onnx-simplifier optimizations failed validation")
-        return model
+        # Both passes run in place. Keep the original model intact for the validation fallback.
+        model_ir = ir.from_proto(model)
+        optimizer.fold_constants(model_ir, input_size_limit=max_elements, should_fold=should_fold)
+        optimizer.remove_unused_nodes(model_ir)
+        simplified = ir.to_proto(model_ir)
+        onnx.checker.check_model(simplified)
+        return simplified
     except (onnx.checker.ValidationError, ValueError) as e:
-        # If simplification fails due to validation errors (e.g., missing shape info),
-        # return the original model
         if config.Config.get_bool("debugprint"):
             print(f"Warning: ONNX simplification failed with error: {e}. Continuing without simplification.")
         return model
@@ -301,7 +291,7 @@ class ONNXModel:
         :param model: the model to import.
         :param cuda: if ``True``, the model will be executed on the GPU.
         :param simplify: if ``True``, apply simplification transformations after all nodes have been expanded.
-        :param onnx_simplify: if True, run ONNX-level simplifications such as constant folding and shape inference.
+        :param onnx_simplify: if True, fold constants and remove unused ONNX nodes before import.
         :param auto_optimize: if ``True``, apply automatic optimizations before calling.
         :param storage: the storage type of the parameters, inputs and outputs. If None, will be set according to
                         ``cuda``.
@@ -321,7 +311,7 @@ class ONNXModel:
                 onnx.save(model, temp_shapes.name)
 
                 if onnx_simplify:
-                    model = simplify_onnx_model(model, auto_merge)
+                    model = simplify_onnx_model(model)
                     with tempfile.NamedTemporaryFile(suffix=".onnx", delete=True) as temp_simplified:
                         onnx.save(model, temp_simplified.name)
 
@@ -407,9 +397,13 @@ class ONNXModel:
                 if len(node.input) != 0 or len(node.output) != 1:
                     raise ValueError("Expected Constant node to have no inputs and exactly 1 output")
 
-                value_name = next(iter(op_attributes))
-
-                self._add_constant_tensor((node.output[0], op_attributes[value_name]), storage)
+                value_name, value = next(iter(op_attributes.items()))
+                # ONNX Script can emit scalar or list attributes instead of a tensor, e.g. for a folded Shape.
+                if value_name in ("value_int", "value_ints"):
+                    value = np.asarray(value, dtype=np.int64)
+                elif value_name in ("value_float", "value_floats"):
+                    value = np.asarray(value, dtype=np.float32)
+                self._add_constant_tensor((node.output[0], value), storage)
                 continue
 
             if node.HasField("name"):
@@ -554,24 +548,29 @@ class ONNXModel:
             self.inputs.remove(unclean_name)
             # note: inputs already have data-descriptors created for them, so
             # we skip the below code
-        elif len(shape) == 0:
-            # this is a scalar
-            self.sdfg.add_scalar(name, dtype, storage=storage)
         elif name not in self.sdfg.arrays:
-            self.sdfg.add_array(name, shape, dtype, storage=storage, transient=False)
+            if len(shape) == 0:
+                self.sdfg.add_scalar(name, dtype, storage=storage)
+            else:
+                self.sdfg.add_array(name, shape, dtype, storage=storage, transient=False)
         else:
             existing_arr = self.sdfg.arrays[name]
             if existing_arr.dtype != dtype:
                 raise ValueError(
                     f"Invalid ONNX model; found two values with name '{name}', but different dtypes ({existing_arr.dtype} and {dtype})"
                 )
-            if tuple(existing_arr.shape) != tuple(shape):
+            existing_shape = () if isinstance(existing_arr, dt.Scalar) else tuple(existing_arr.shape)
+            if existing_shape != tuple(shape):
                 raise ValueError(
-                    f"Invalid ONNX model; found two values with name '{name}', but different dimensions ({existing_arr.shape} and {shape})"
+                    f"Invalid ONNX model; found two values with name '{name}', but different dimensions ({existing_shape} and {shape})"
                 )
+            # A folded graph output is supplied as a weight, so the SDFG must accept it as an argument.
+            existing_arr.transient = False
 
         # we need to copy here because the weight_arr tensor is not writable
         self.weights[unclean_name] = torch.from_numpy(np_array.copy())
+        if self.save_transients is not None and unclean_name in self.outputs:
+            self.save_transients[name] = self.weights[unclean_name]
 
     def _add_value_info(self, value_info: onnx.ValueInfoProto, storage=dtypes.StorageType.Default):
         if not value_info.HasField("name"):

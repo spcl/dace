@@ -68,8 +68,8 @@ ONNX is an open standard for representing machine learning models, supported by 
 │  ┌──────────────────────────────────────────────────────┐   │
 │  │    ONNXModel (frontend/ml/onnx/importer.py)          │   │
 │  │  1. Load Model    → 4. Graph Construction            │   │
-│  │  2. Simplify      → 5. Weight Management             │   │
-│  │  3. Shape Infer   → 6. Compilation                   │   │
+│  │  2. Shape Infer   → 5. Weight Management             │   │
+│  │  3. Simplify      → 6. Compilation                   │   │
 │  └──────────────────┬───────────────────────────────────┘   │
 └─────────────────────┼───────────────────────────────────────┘
                       │
@@ -117,7 +117,7 @@ ONNXModel.__init__()
        ↓
 2. shape_inference.infer_shapes() → Compute shapes
        ↓
-3. onnxsim.simplify() (optional) → Optimize ONNX graph
+3. simplify_onnx_model() (optional) → Fold constants and remove unused nodes
        ↓
 4. Create SDFG structure
        ↓
@@ -272,7 +272,7 @@ class ONNXModel:
             cuda: Enable GPU execution
             apply_strict: Strict ONNX validation
             auto_optimize: Apply DaCe optimizations on first run
-            onnx_simplify: Apply onnx-simplifier before import
+            onnx_simplify: Fold constants and remove unused ONNX nodes before import
             infer_shapes: Run shape inference
             auto_merge: Auto-merge conflicting symbolic shapes
         """
@@ -485,11 +485,9 @@ Provides bidirectional conversion between ONNX, DaCe, NumPy, and PyTorch type sy
 ┌─────────────────────────────────────────────────────────┐
 │ Phase 3: ONNX-Level Optimization (optional)              │
 ├─────────────────────────────────────────────────────────┤
-│ 1. Apply onnxsim.simplify()                             │
-│    - Constant folding                                    │
-│    - Dead code elimination                               │
-│    - Operator fusion                                     │
-│ 2. Validate optimization preserves semantics            │
+│ 1. Fold constants with ONNX Script                      │
+│ 2. Remove unused nodes                                  │
+│ 3. Validate the simplified ONNX model                   │
 └──────────────────────┬──────────────────────────────────┘
                        ▼
 ┌─────────────────────────────────────────────────────────┐
