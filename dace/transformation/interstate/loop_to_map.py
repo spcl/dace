@@ -2135,26 +2135,38 @@ def trips_before(loop: LoopRegion, boxes: list[subsets.Range], last: Any, facts:
 
 
 def joined(boxes: list[subsets.Range]) -> list[subsets.Range]:
-    """``boxes`` and the boxes that adjacent ones form. An empty one of a pair only makes the joined box smaller than
-    what is stored."""
-    known = list({str(box): box for box in boxes}.values())
-    names = {str(box) for box in known}
-    for first in known:
-        for second in list(known):
-            if first is second or first.dims() != second.dims():
+    """``boxes`` and the boxes that adjacent ones form, without those a joined box is known to contain. An empty one of
+    a pair only makes the joined box smaller than what is stored."""
+    known: dict[tuple[str, ...], subsets.Range] = {}
+    contained: set[tuple[str, ...]] = set()
+    # By axis, the other axes of a box and its first index, or the index behind its last
+    starting: dict[tuple, list[tuple[str, ...]]] = defaultdict(list)
+    ending: dict[tuple, list[tuple[str, ...]]] = defaultdict(list)
+    waiting = list(boxes)
+    for box in waiting:  # Grows by the joined boxes
+        axes = tuple(str(axis) for axis in box.ranges)
+        if axes in known:
+            continue
+        known[axes] = box
+        for k, (low, high, step) in enumerate(box.ranges):
+            if step != 1:
                 continue
-            for low, high in ((first, second), (second, first)):
-                apart = [k for k, (a, b) in enumerate(zip(low.ranges, high.ranges)) if a != b]
-                if len(apart) != 1:
-                    continue
-                (a, b, step), (c, d, other) = low.ranges[apart[0]], high.ranges[apart[0]]
-                if step != 1 or other != 1 or symbolic.simplify(c - b) != 1:
-                    continue
-                box = subsets.Range([(a, d, 1) if k == apart[0] else axis for k, axis in enumerate(low.ranges)])
-                if str(box) not in names:
-                    names.add(str(box))
-                    known.append(box)
-    return known
+            others = (k, axes[:k], axes[k + 1 :])
+            first, behind = str(symbolic.simplify(low)), str(symbolic.simplify(high + 1))
+            pairs = [(axes, after) for after in starting[(*others, behind)]]
+            pairs += [(before, axes) for before in ending[(*others, first)]]
+            starting[(*others, first)].append(axes)
+            ending[(*others, behind)].append(axes)
+            for before, after in pairs:
+                (a, b, unused), (c, d, unused) = known[before].ranges[k], known[after].ranges[k]
+                axis = (a, d, 1)
+                wide = (*axes[:k], str(axis), *axes[k + 1 :])
+                waiting.append(subsets.Range([axis if n == k else other for n, other in enumerate(box.ranges)]))
+                # Each part lies in the joined box where the other one is no less than empty
+                for part, low_other, high_other in ((before, c, d), (after, a, b)):
+                    if part != wide and symbolic.simplify(high_other - low_other + 1).is_nonnegative:
+                        contained.add(part)
+    return [box for axes, box in known.items() if axes not in contained]
 
 
 def covers_read(boxes: list[subsets.Range], read: subsets.Subset, desc: dt.Data, facts: symbolic.Facts) -> bool:
@@ -2193,6 +2205,7 @@ class IterationStores:
         self.written = {n.data for state in loop.states() for n in state.data_nodes() if is_written(state, n)}
         self.runs: dict[tuple, list[subsets.Range]] = {}
         self.bound: dict[ControlFlowBlock, set[str]] = {}
+        self.unions: dict[tuple[str, ...], list[subsets.Range]] = {}
 
     def stored_in(self, block: ControlFlowBlock, name: str, conditions: frozenset[str]) -> list[subsets.Range]:
         """Boxes of ``name`` that every run of ``block`` stores where ``conditions`` are true."""
@@ -2263,7 +2276,12 @@ class IterationStores:
                 boxes += without_names(swept, body | reassigned)
             reassigned |= self.assigned_by(region)
             block = region
-        return joined(without_names(boxes, self.written))
+        boxes = without_names(boxes, self.written)
+        # Reads behind the same stores ask for the same boxes
+        key = tuple(str(box) for box in boxes)
+        if key not in self.unions:
+            self.unions[key] = joined(boxes)
+        return self.unions[key]
 
 
 def reaches(state: SDFGState, source: nodes.Node, target: nodes.Node) -> bool:

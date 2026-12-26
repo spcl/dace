@@ -77,7 +77,7 @@ from dace.transformation.passes.canonicalize.value_forwarding import ForwardValu
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
 from dace.transformation.passes.consolidate_edges import ConsolidateEdges
 from dace.transformation.passes.constant_propagation import ConstantPropagation
-from dace.transformation.passes.constant_tables import ConstantTables, read_constant_tables
+from dace.transformation.passes.constant_tables import ConstantTables
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 from dace.transformation.passes.dead_state_elimination import DeadStateElimination
@@ -159,10 +159,9 @@ class PropagateSymbols(ppl.Pass):
         return []
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> bool | None:
-        tables = read_constant_tables(sdfg)
         symbols = SymbolPropagation().apply_pass(sdfg, {})
         constants = ConstantPropagation().apply_pass(sdfg, {})
-        return True if tables or symbols is not None or constants is not None else None
+        return True if symbols is not None or constants is not None else None
 
 
 def symbol_phase() -> list[ppl.Pass]:
