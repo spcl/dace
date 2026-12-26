@@ -39,9 +39,11 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
     NodeKind,
+    block_host_reads_and_writes,
     classify_state_top_level,
     find_inner_gpu_consumers,
     fold_kinds,
+    host_scratch_of_kernels,
     in_scope_of,
     is_already_lowered_gpu_runtime_call,
     is_gpu_array_libnode,
@@ -306,33 +308,6 @@ def leaves_gpu_work(block, sync_states=frozenset(), synced_edges=None) -> bool:
                     return True
         return False
     return False
-
-
-def block_host_reads_and_writes(block, sdfg: SDFG) -> tuple[OrderedSet[str], OrderedSet[str]]:
-    """Arrays read or written by host code inside ``block`` (non-GPU states, interstate edges, and meta headers)."""
-    if isinstance(block, SDFGState):
-        if classify_state_top_level(block) == NodeKind.GPU:
-            return OrderedSet(), OrderedSet()
-        rs, ws = block.read_and_write_sets()
-        return OrderedSet(rs), OrderedSet(ws)
-    if isinstance(block, AbstractControlFlowRegion):
-        reads: OrderedSet[str] = OrderedSet()
-        writes: OrderedSet[str] = OrderedSet()
-        arrays = sdfg.arrays.keys()
-        for sub in [block, *block.all_control_flow_regions(recursive=True)]:
-            if sub.sdfg is not sdfg:
-                continue
-            for code in sub.get_meta_codeblocks():
-                reads |= {str(sym) for sym in code.get_free_symbols()} & arrays
-            for edge in sub.edges():
-                reads |= edge.data.read_symbols() & arrays
-        for state in block.states():
-            if classify_state_top_level(state) != NodeKind.GPU:
-                rs, ws = state.read_and_write_sets()
-                reads |= rs
-                writes |= ws
-        return reads, writes
-    return OrderedSet(), OrderedSet()
 
 
 def block_writes_gpu_accessed(block, gpu_accessed: OrderedSet) -> bool:
@@ -631,6 +606,11 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
         loops = [
             r for r in level.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion) and r.sdfg is level
         ]
+        # A host map around a nested level runs it again and again too, and its end frees its host scratch
+        node = level.parent_nsdfg_node
+        frees = node is not None and bool(host_scratch_of_kernels(level))
+        if frees or (node is not None and level.parent.entry_node(node) is not None):
+            loops.insert(0, level)
         for loop in reversed(loops):
             if not leaves_gpu_work(loop, sync_states | added):
                 continue
@@ -641,7 +621,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
                     gpu_accessed |= read_set
                     gpu_accessed |= write_set
             host_reads, host_writes = block_host_reads_and_writes(loop, level)
-            if not ((host_reads & gpu_written) or (host_writes & gpu_accessed)):
+            if not ((host_reads & gpu_written) or (host_writes & gpu_accessed) or (loop is level and frees)):
                 continue
             for sink in [block for block in loop.nodes() if loop.out_degree(block) == 0]:
                 if sink in sync_states or sink in added or isinstance(sink, (BreakBlock, ContinueBlock, ReturnBlock)):
