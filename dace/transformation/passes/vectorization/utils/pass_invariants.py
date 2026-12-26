@@ -31,7 +31,7 @@ from dace.subsets import as_range
 from dace.symbolic import as_expr
 from dace.transformation.dataflow.wcr_conversion import nested_connector_subset
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
-from dace.transformation.passes.vectorization.resolve_mixed_dtype_binops import ite_operands
+from dace.transformation.passes.vectorization.resolve_mixed_dtype_binops import ite_operands, masked_write_operand
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     NO_VECTORIZE_MARKER,
     TileWidthsState,
@@ -397,17 +397,18 @@ def carried_selection_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterato
         tasklet, state = access.edge.src, access.state
         if not (access.stored and isinstance(tasklet, Tasklet)):
             continue
-        blend = ite_operands(tasklet)
-        if blend is None or any(kind != PerDimKind.CONSTANT for kind in access.kinds()):
+        blend, masked = ite_operands(tasklet), masked_write_operand(tasklet)
+        if (blend is None and masked is None) or any(kind != PerDimKind.CONSTANT for kind in access.kinds()):
             continue
         outward = isinstance(access.edge.dst, MapExit) or any(
             isinstance(e.dst, MapExit) for e in state.out_edges(access.edge.dst)
         )
         if access.sdfg.arrays[access.name].transient and not outward:
             continue  # private to the iteration
-        arms = [e for e in state.in_edges(tasklet) if e.dst_conn in blend[1]]
-        kept = [e for e in arms if e.data.data == access.name]
-        if kept and not any(computed_from(state, e, access.name) for e in arms if e not in kept):
+        # ``IT(c, v)`` writes ``v`` or nothing; ``ITE(c, t, e)`` is conditional where one arm is the element itself
+        arms = [e for e in state.in_edges(tasklet) if e.dst_conn in (blend[1] if blend else masked[1:])]
+        taken = [e for e in arms if e.data.data != access.name]
+        if (masked or len(taken) < len(arms)) and not any(computed_from(state, e, access.name) for e in taken):
             yield f"{access} is overwritten by the last lane that takes the branch", access.entry.map
 
 
