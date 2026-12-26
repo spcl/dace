@@ -16,6 +16,7 @@ from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.loop_to_map import (
+    NameUses,
     assigned_ahead,
     certain_sweep,
     joined,
@@ -839,7 +840,7 @@ def test_an_ordering_edge_ahead_of_the_assignment_reads_no_old_value():
     second.add_edge(
         second.add_tasklet("t", {}, {"o"}, "o = i"), "o", second.add_write("flag"), None, dace.Memlet("flag[0]")
     )
-    assert assigned_ahead(loop, "flag", None)
+    assert assigned_ahead(loop, "flag", NameUses(loop, None))
 
 
 def test_an_ordering_edge_out_of_a_store_reads_nothing():
