@@ -294,6 +294,32 @@ if it is transient. Use the property ``is_private`` of a data descriptor to chec
 variables that they do not receive through a connector, ``NestedSDFG.unconnected_global_variables`` returns their names,
 and ``has_side_effects`` is True.
 
+.. _structures:
+
+Structures
+**********
+
+A :class:`~dace.data.Structure` is a data container with named members, which are data containers themselves. Access nodes
+and memlets refer to members with dots, e.g., ``particle.position``. By default, a structure is a pointer to a ``struct``,
+in which arrays and other structures are pointers too. Set ``byval`` to store a structure or an array in place:
+
+.. code-block:: python
+
+    particle = dace.data.Structure({
+        'position': dace.data.Array(dace.float64, [3], byval=True),  # double position[3];
+        'neighbors': dace.data.Array(dace.int64, [N]),               # int64_t* neighbors;
+    }, name='Particle')
+    sdfg.add_datadesc('particle', particle)
+
+An array that is stored by value has a constant size. To set a pointer in a structure instead of the data behind it, declare
+the member as a :class:`~dace.data.Reference` and connect the source to the ``set`` connector of its access node.
+
+The element type of a container can also be a structure (:class:`~dace.dtypes.struct`). The attribute ``packed`` of the type
+removes the padding between fields, and ``dace.dtypes.opaque_struct`` creates a type of which only the name is known, for
+libraries that hide their data and for structures that point to their own type. The generated code defines all of the types
+that the containers of an SDFG use. Add other types that only appear in the code of tasklets to ``sdfg.extra_dtypes``, and the
+names of types that a header already defines to ``sdfg.defs_to_skip``.
+
 Lastly, constants from ``sdfg.constants`` can also be used with access nodes. This automatically happens, for example,
 when using compile-time constant arrays:
 
