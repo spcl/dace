@@ -1,13 +1,11 @@
-import numpy as np
 import argparse
-import scipy
-import dace
-from dace.memlet import Memlet
 
-import dace.libraries.blas as blas
-from dace.fpga_testing import fpga_test
-from dace.transformation.interstate import FPGATransformSDFG, InlineSDFG
-from dace.transformation.dataflow import StreamingMemory
+import numpy as np
+import scipy
+
+import dace
+from dace.libraries import blas
+from dace.memlet import Memlet
 
 
 def pure_graph(dtype, transposed, expansion, veclen, alpha, beta, expansion_args=None):
@@ -42,55 +40,25 @@ def pure_graph(dtype, transposed, expansion, veclen, alpha, beta, expansion_args
     state.add_memlet_path(gemv_node, result, src_conn="_y", memlet=Memlet(f"y[0:{y_size}]"))
 
     if expansion_args is not None:
-        gemv_node.expand(sdfg, state, **expansion_args)
+        gemv_node.expand(state, **expansion_args)
 
     return sdfg
 
 
-def fpga_graph(dtype, transposed, expansion, veclen, alpha, beta, tile_size_x, tile_size_y):
-    sdfg = pure_graph(dtype, transposed, expansion, veclen, alpha, beta, {
-        "tile_size_x": tile_size_x,
-        "tile_size_y": tile_size_y
-    })
-    sdfg.apply_transformations_repeated([FPGATransformSDFG, InlineSDFG])
-
-    sdfg.expand_library_nodes()
-    sdfg.apply_transformations_repeated([InlineSDFG, StreamingMemory], [{}, {"storage": dace.StorageType.FPGA_Local}])
-    return sdfg
-
-
-def run_gemv(target: str,
-             n: int,
-             m: int,
-             alpha: float = 1,
-             transposed: bool = False,
-             vectorize: int = 1,
-             tile_size_x: int = 32,
-             tile_size_y: int = 32):
+def run_gemv(
+    target: str,
+    n: int,
+    m: int,
+    alpha: float = 1,
+    transposed: bool = False,
+    vectorize: int = 1,
+    tile_size_x: int = 32,
+    tile_size_y: int = 32,
+):
 
     beta = 0  # TODO: GEMV is not currently implemented for beta != 0
     if target == "pure":
         sdfg = pure_graph(dace.float32, transposed, "pure", vectorize, alpha, beta)
-    elif target == "tiles_by_column":
-        if not transposed and vectorize > 1:
-            raise NotImplementedError("Non-transposed vectorized tile-by-column NYI.")
-        sdfg = fpga_graph(dace.float32,
-                          transposed,
-                          "FPGA_TilesByColumn",
-                          vectorize,
-                          alpha,
-                          beta,
-                          tile_size_x=tile_size_x,
-                          tile_size_y=tile_size_y)
-    elif target == "accumulate":
-        sdfg = fpga_graph(dace.float32,
-                          transposed,
-                          "FPGA_Accumulate",
-                          vectorize,
-                          alpha,
-                          beta,
-                          tile_size_x=tile_size_x,
-                          tile_size_y=tile_size_y)
     else:
         raise ValueError("Unsupported target")
 
@@ -115,14 +83,44 @@ def test_pure():
     run_gemv("pure", 256, 512, transposed=True)
 
 
-@fpga_test()
-def test_gemv_fpga_tiles_by_column():
-    return run_gemv("tiles_by_column", 256, 512, transposed=True, vectorize=4)
+def test_pure_with_a_register_vector():
+    """A heap matrix and a register vector both live on the host, so the pure expansion multiplies them."""
+    sdfg = dace.SDFG("gemv_register_operand")
+    sdfg.add_array("A", [3, 3], dace.float64)
+    sdfg.add_array("x", [3], dace.float64)
+    sdfg.add_array("y", [3], dace.float64)
+    sdfg.add_array("xr", [3], dace.float64, transient=True, storage=dace.StorageType.Register)
+    state = sdfg.add_state()
+    xr = state.add_access("xr")
+    state.add_nedge(state.add_read("x"), xr, Memlet("x[0:3]"))
+    node = blas.Gemv("gemv")
+    node.implementation = "pure"
+    state.add_node(node)
+    state.add_edge(state.add_read("A"), None, node, "_A", Memlet("A[0:3, 0:3]"))
+    state.add_edge(xr, None, node, "_x", Memlet("xr[0:3]"))
+    state.add_edge(node, "_y", state.add_write("y"), None, Memlet("y[0:3]"))
+    A, x, y = np.random.rand(3, 3), np.random.rand(3), np.zeros(3)
+    sdfg(A=A, x=x, y=y)
+    assert np.allclose(y, A @ x)
 
 
-@fpga_test()
-def test_gemv_fpga_accumulate():
-    return run_gemv("accumulate", 256, 512, vectorize=4)
+def test_column_major_non_square_keeps_the_blas_extents():
+    sdfg = dace.SDFG("gemv_column_major_extents")
+    sdfg.add_array("A", [3, 5], dace.float64, strides=[1, 3])
+    sdfg.add_array("x", [5], dace.float64)
+    sdfg.add_array("y", [3], dace.float64)
+    state = sdfg.add_state()
+    node = blas.Gemv("gemv", transA=False, alpha=1, beta=0)
+    node.implementation = "OpenBLAS"
+    state.add_node(node)
+    state.add_edge(state.add_read("A"), None, node, "_A", Memlet("A[0:3, 0:5]"))
+    state.add_edge(state.add_read("x"), None, node, "_x", Memlet("x[0:5]"))
+    state.add_edge(node, "_y", state.add_write("y"), None, Memlet("y[0:3]"))
+
+    sdfg.expand_library_nodes()
+
+    calls = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
+    assert any("CblasColMajor, CblasNoTrans, 3, 5" in code for code in calls), calls
 
 
 if __name__ == "__main__":
@@ -139,5 +137,7 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    run_gemv(args.target, args.N, args.M, args.alpha, args.transposed, args.vectorize, args.tile_size_x,
-             args.tile_size_y)
+    run_gemv(
+        args.target, args.N, args.M, args.alpha, args.transposed, args.vectorize, args.tile_size_x, args.tile_size_y
+    )
+    test_column_major_non_square_keeps_the_blas_extents()

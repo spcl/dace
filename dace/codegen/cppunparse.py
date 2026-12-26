@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # This module is derived from astunparse: https://github.com/simonpercivall/astunparse
 ##########################################################################
 ### astunparse LICENSES
@@ -69,36 +69,21 @@
 ##########################################################################
 ### END OF astunparse LICENSES
 
-from __future__ import print_function, unicode_literals
-from functools import lru_cache
-import inspect
-import six
-import sys
 import ast
-import numpy as np
-import os
-import tokenize
+import inspect
+import sys
 import warnings
-
-import sympy
-import dace
+from functools import lru_cache
+from io import StringIO
 from numbers import Number
-from six import StringIO
-from dace import dtypes
-from dace.codegen.tools import type_inference
 
-if sys.version_info < (3, 8):
-    BytesConstant = ast.Bytes
-    EllipsisConstant = ast.Ellipsis
-    NameConstant = ast.NameConstant
-    NumConstant = ast.Num
-    StrConstant = ast.Str
-else:
-    BytesConstant = ast.Constant
-    EllipsisConstant = ast.Constant
-    NameConstant = ast.Constant
-    NumConstant = ast.Constant
-    StrConstant = ast.Constant
+import numpy as np
+import sympy
+
+import dace
+from dace import dtypes
+from dace.sdfg import type_inference
+from dace.symbolic import TYPECAST_CPP
 
 # Large float and imaginary literals get turned into infinities in the AST.
 # We unparse those infinities to INFSTR.
@@ -107,14 +92,6 @@ INFSTR = "1e" + repr(sys.float_info.max_10_exp + 1)
 _py2c_nameconst = {True: "true", False: "false", None: "nullptr"}
 
 _py2c_reserved = {"True": "true", "False": "false", "None": "nullptr", "inf": "INFINITY", "nan": "NAN"}
-
-_py2c_typeconversion = {
-    "uint": dace.dtypes.typeclass(np.uint32),
-    "int": dace.dtypes.typeclass(int),
-    "float": dace.dtypes.typeclass(float),
-    "float64": dace.dtypes.typeclass(np.float64),
-    "str": dace.dtypes.pointer(dace.dtypes.int8)
-}
 
 
 def interleave(inter, f, seq, **kwargs):
@@ -133,20 +110,18 @@ def interleave(inter, f, seq, **kwargs):
             f(x, **kwargs)
 
 
-class LocalScheme(object):
-
+class LocalScheme:
     def is_defined(self, local_name, current_depth):
-        raise NotImplementedError('Abstract class')
+        raise NotImplementedError("Abstract class")
 
     def define(self, local_name, lineno, depth):
-        raise NotImplementedError('Abstract class')
+        raise NotImplementedError("Abstract class")
 
     def clear_scope(self, from_indentation):
-        raise NotImplementedError('Abstract class')
+        raise NotImplementedError("Abstract class")
 
 
 class CPPLocals(LocalScheme):
-
     def __init__(self):
         # Maps local name to a 3-tuple of line number, scope (measured in indentation) and type
         self.locals = {}
@@ -158,7 +133,7 @@ class CPPLocals(LocalScheme):
         self.locals[local_name] = (lineno, depth, dtype)
 
     def get_name_type_associations(self):
-        #returns a dictionary containing "local_name" -> type associations
+        # returns a dictionary containing "local_name" -> type associations
         locals_dict = {}
         for local_name, (lineno, depth, dtype) in self.locals.items():
             locals_dict[local_name] = dtype
@@ -178,19 +153,21 @@ class CPPLocals(LocalScheme):
 class CPPUnparser:
     """Methods in this class recursively traverse an AST and
     output C++ source code for the abstract syntax; original formatting
-    is disregarded. """
+    is disregarded."""
 
-    def __init__(self,
-                 tree,
-                 depth,
-                 locals,
-                 file=sys.stdout,
-                 indent_output=True,
-                 expr_semicolon=True,
-                 indent_offset=0,
-                 type_inference=False,
-                 defined_symbols=None,
-                 language=dace.dtypes.Language.CPP):
+    def __init__(
+        self,
+        tree,
+        depth,
+        locals,
+        file=sys.stdout,
+        indent_output=True,
+        expr_semicolon=True,
+        indent_offset=0,
+        type_inference=False,
+        defined_symbols=None,
+        language=dace.dtypes.Language.CPP,
+    ):
 
         self.f = file
         self.future_imports = []
@@ -206,7 +183,7 @@ class CPPUnparser:
         self.language = language
 
         self.dispatch(tree)
-        print("", file=self.f)
+        print(file=self.f)
         self.f.flush()
 
     def fill(self, text=""):
@@ -218,15 +195,14 @@ class CPPUnparser:
             else:
                 self.f.write(text)
             self.firstfill = False
+        elif self.indent_output:
+            self.f.write("\n" + "    " * (self._indent + self.indent_offset) + text)
         else:
-            if self.indent_output:
-                self.f.write("\n" + "    " * (self._indent + self.indent_offset) + text)
-            else:
-                self.f.write("\n" + text)
+            self.f.write("\n" + text)
 
     def write(self, text):
         """Append a piece of text to the current line"""
-        self.f.write(six.text_type(text))
+        self.f.write(str(text))
 
     def enter(self):
         """Print '{', and increase the indentation."""
@@ -274,20 +250,20 @@ class CPPUnparser:
         self.fill()
         self.dispatch(tree.value)
         if self.expr_semicolon:
-            self.write(';')
+            self.write(";")
 
     def _Import(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
 
     def _ImportFrom(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
 
     def dispatch_lhs_tuple(self, targets):
         # Decide whether to use the C++17 syntax for undefined variables or std::tie for defined variables
         if all(self.locals.is_defined(target.id, self._indent) for target in targets):
             defined = True
         elif any(self.locals.is_defined(target.id, self._indent) for target in targets):
-            raise NotImplementedError('Invalid C++ (some variables in tuple were already defined)')
+            raise NotImplementedError("Invalid C++ (some variables in tuple were already defined)")
         else:
             defined = False
 
@@ -299,7 +275,7 @@ class CPPUnparser:
         first = True
         for target in targets:
             if not first:
-                self.write(', ')
+                self.write(", ")
             self.locals.define(target.id, target.lineno, self._indent)
             self.dispatch(target)
             first = False
@@ -310,59 +286,59 @@ class CPPUnparser:
             self.write(")")
 
     def _Assign(self, t):
-        self.fill()
-
-        # Handle the case of a tuple output
+        # A chained assignment (``a = b = value``) assigns the value to the last target, then each target to the
+        # one before it. A target therefore passes on what it holds after its assignment, which is the old value
+        # for a write-conflict resolution (an atomic read-modify-write).
         if len(t.targets) > 1:
-            self.dispatch_lhs_tuple(t.targets)
-        else:
-            target = t.targets[0]
-            if isinstance(target, ast.Tuple):
-                if len(target.elts) > 1:
-                    self.dispatch_lhs_tuple(target.elts)
-                    target = None
+            self._Assign(ast.copy_location(ast.Assign(targets=[t.targets[-1]], value=t.value), t))
+            for target, source in zip(reversed(t.targets[:-1]), reversed(t.targets[1:])):
+                self._Assign(ast.copy_location(ast.Assign(targets=[target], value=source), t))
+            return
+
+        self.fill()
+        target = t.targets[0]
+        if isinstance(target, ast.Tuple):
+            if len(target.elts) > 1:
+                self.dispatch_lhs_tuple(target.elts)
+                target = None
+            else:
+                target = target.elts[0]
+
+        if (
+            target
+            and not isinstance(target, (ast.Subscript, ast.Attribute))
+            and not self.locals.is_defined(target.id, self._indent)
+        ):
+            # if the target is already defined, do not redefine it
+            if self.defined_symbols is None or target.id not in self.defined_symbols:
+                # we should try to infer the type
+                if self.type_inference is True:
+                    # Perform type inference
+                    # Build dictionary with symbols
+                    def_symbols = {}
+                    def_symbols.update(self.locals.get_name_type_associations())
+                    def_symbols.update(self.defined_symbols)
+                    inferred_symbols = type_inference.infer_types(t, def_symbols)
+                    inferred_type = inferred_symbols[target.id]
+                    if inferred_type is None:
+                        raise RuntimeError(f'Failed to infer type of "{target.id}".')
+
+                    self.locals.define(target.id, t.lineno, self._indent, inferred_type)
+                    self.write(dace.dtypes._CTYPES[inferred_type.type] + " ")
                 else:
-                    target = target.elts[0]
+                    # The type is still recorded where it is known, for expressions that depend on it (e.g., the
+                    # real part of a complex number)
+                    self.locals.define(target.id, t.lineno, self._indent, self._expr_type(t.value))
+                    self.write("auto ")
 
-            if target and not isinstance(target, (ast.Subscript, ast.Attribute)) and not self.locals.is_defined(
-                    target.id, self._indent):
-
-                # if the target is already defined, do not redefine it
-                if self.defined_symbols is None or target.id not in self.defined_symbols:
-                    # we should try to infer the type
-                    if self.type_inference is True:
-                        # Perform type inference
-                        # Build dictionary with symbols
-                        def_symbols = {}
-                        def_symbols.update(self.locals.get_name_type_associations())
-                        def_symbols.update(self.defined_symbols)
-                        inferred_symbols = type_inference.infer_types(t, def_symbols)
-                        inferred_type = inferred_symbols[target.id]
-                        if inferred_type is None:
-                            raise RuntimeError(f"Failed to infer type of \"{target.id}\".")
-
-                        self.locals.define(target.id, t.lineno, self._indent, inferred_type)
-                        if self.language == dace.dtypes.Language.OpenCL and (inferred_type is not None
-                                                                             and inferred_type.veclen > 1):
-                            # if the veclen is greater than one, this should be defined with a vector data type
-                            self.write("{}{} ".format(dace.dtypes._OCL_VECTOR_TYPES[inferred_type.type],
-                                                      inferred_type.veclen))
-                        elif self.language == dace.dtypes.Language.OpenCL:
-                            self.write(dace.dtypes._OCL_TYPES[inferred_type.type] + " ")
-                        else:
-                            self.write(dace.dtypes._CTYPES[inferred_type.type] + " ")
-                    else:
-                        self.locals.define(target.id, t.lineno, self._indent)
-                        self.write("auto ")
-
-            # dispatch target
-            if target:
-                self.dispatch(target)
+        # dispatch target
+        if target:
+            self.dispatch(target)
 
         self.write(" = ")
         self.dispatch(t.value)
-        #self.dtype = inferred_type
-        self.write(';')
+        # self.dtype = inferred_type
+        self.write(";")
 
     def _AugAssign(self, t):
         self.fill()
@@ -378,7 +354,7 @@ class CPPUnparser:
         else:
             self.write(" " + self.binop[t.op.__class__.__name__] + "= ")
             self.dispatch(t.value)
-        self.write(';')
+        self.write(";")
 
     def _AnnAssign(self, t):
         self.fill()
@@ -405,7 +381,7 @@ class CPPUnparser:
                 self.locals.define(target.id, t.lineno, self._indent)
 
             self.dispatch(t.annotation)
-            self.write(' ')
+            self.write(" ")
         if not t.simple:
             self.write("(")
         self.dispatch(t.target)
@@ -416,14 +392,14 @@ class CPPUnparser:
             self.dispatch(t.annotation)
             self.write(")")
             self.dispatch(t.value)
-        self.write(';')
+        self.write(";")
 
     def _Return(self, t):
         self.fill("return")
         if t.value:
             self.write(" ")
             self.dispatch(t.value)
-        self.write(';')
+        self.write(";")
 
     def _Pass(self, t):
         self.fill(";")
@@ -435,7 +411,7 @@ class CPPUnparser:
         self.fill("continue;")
 
     def _Delete(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
 
     def _Assert(self, t):
         self.fill("assert(")
@@ -446,7 +422,7 @@ class CPPUnparser:
         self.write(");")
 
     def _Exec(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
 
     def _Print(self, t):
         do_comma = False
@@ -466,19 +442,19 @@ class CPPUnparser:
         if not t.nl:
             self.write(",")
 
-        self.write(');')
+        self.write(");")
 
     def _Global(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
 
     def _Nonlocal(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
 
     def _Yield(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
 
     def _YieldFrom(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
 
     def _Raise(self, t):
         self.fill("throw")
@@ -489,9 +465,9 @@ class CPPUnparser:
         self.write(" ")
         self.dispatch(t.exc)
         if t.cause:
-            raise NotImplementedError('Invalid C++')
+            raise NotImplementedError("Invalid C++")
 
-        self.write(';')
+        self.write(";")
 
     def _Try(self, t):
         self.fill("try")
@@ -501,7 +477,7 @@ class CPPUnparser:
         for ex in t.handlers:
             self.dispatch(ex)
         if t.orelse:
-            raise NotImplementedError('Invalid C++')
+            raise NotImplementedError("Invalid C++")
         if t.finalbody:
             self.fill("finally")
             self.enter()
@@ -517,7 +493,7 @@ class CPPUnparser:
         for ex in t.handlers:
             self.dispatch(ex)
         if t.orelse:
-            raise NotImplementedError('Invalid C++')
+            raise NotImplementedError("Invalid C++")
 
     def _TryFinally(self, t):
         if len(t.body) == 1 and isinstance(t.body[0], ast.TryExcept):
@@ -540,7 +516,7 @@ class CPPUnparser:
             self.dispatch(t.type)
         if t.name:
             self.write(t.name)
-        self.write(')')
+        self.write(")")
         self.enter()
         self.dispatch(t.body)
         self.leave()
@@ -550,39 +526,37 @@ class CPPUnparser:
         if isinstance(value, (float, complex)):
             # Substitute overflowing decimal literal for AST infinities.
             self.write(result.replace("inf", INFSTR))
+        # Special case for strings of containing byte literals (but are still strings).
+        elif result.find("b'") >= 0:
+            self.write(result)
         else:
-            # Special case for strings of containing byte literals (but are still strings).
-            if result.find("b'") >= 0:
-                self.write(result)
-            else:
-                towrite = result
-                if result.startswith("'"):
-                    towrite = result[1:-1].replace('"', '\\"')
-                    towrite = f'"{towrite}"'
-                self.write(towrite)
+            towrite = result
+            if result.startswith("'"):
+                towrite = result[1:-1].replace('"', '\\"')
+                towrite = f'"{towrite}"'
+            self.write(towrite)
 
     def _Constant(self, t):
         value = t.value
         if value is True or value is False or value is None:
             self.write(_py2c_nameconst[value])
-        else:
-            if isinstance(value, (Number, np.bool_)):
-                self._Num(t)
-            elif isinstance(value, tuple):
-                self.write("(")
-                if len(value) == 1:
-                    self._write_constant(value[0])
-                    self.write(",")
-                else:
-                    interleave(lambda: self.write(", "), self._write_constant, value)
-                self.write(")")
-            elif value is Ellipsis:  # instead of `...` for Py2 compatibility
-                self.write("...")
+        elif isinstance(value, (Number, np.bool_)):
+            self._Num(t)
+        elif isinstance(value, tuple):
+            self.write("(")
+            if len(value) == 1:
+                self._write_constant(value[0])
+                self.write(",")
             else:
-                self._write_constant(t.value)
+                interleave(lambda: self.write(", "), self._write_constant, value)
+            self.write(")")
+        elif value is Ellipsis:  # instead of `...` for Py2 compatibility
+            self.write("...")
+        else:
+            self._write_constant(t.value)
 
     def _ClassDef(self, t):
-        raise NotImplementedError('Classes are unsupported')
+        raise NotImplementedError("Classes are unsupported")
 
     def _generic_FunctionDef(self, t, is_async=False):
         self.write("\n")
@@ -590,12 +564,12 @@ class CPPUnparser:
             self.fill("// Decorator: ")
             self.dispatch(deco)
         if is_async:
-            self.write('/* async */ ')
+            self.write("/* async */ ")
 
         if getattr(t, "returns", False):
-            if isinstance(t.returns, NameConstant):
+            if isinstance(t.returns, ast.Constant):
                 if t.returns.value is None:
-                    self.write('void')
+                    self.write("void")
                 else:
                     self.dispatch(t.returns)
             else:
@@ -626,7 +600,7 @@ class CPPUnparser:
         if isinstance(t.target, ast.Tuple):
             self.write("auto ")
             if len(t.target.elts) == 1:
-                (elt, ) = t.target.elts
+                (elt,) = t.target.elts
                 self.locals.define(elt.id, t.lineno, self._indent + 1)
                 self.dispatch(elt)
             else:
@@ -639,7 +613,7 @@ class CPPUnparser:
         else:
             if not self.locals.is_defined(t.target.id, self._indent):
                 self.locals.define(t.target.id, t.lineno, self._indent + 1)
-                self.write('auto ')
+                self.write("auto ")
             self.dispatch(t.target)
 
         self.write(" : ")
@@ -649,7 +623,7 @@ class CPPUnparser:
         self.dispatch(t.body)
         self.leave()
         if t.orelse:
-            raise NotImplementedError('Invalid C++')
+            raise NotImplementedError("Invalid C++")
 
     def _For(self, t):
         self._generic_For(t)
@@ -660,16 +634,16 @@ class CPPUnparser:
     def _If(self, t):
         self.fill("if (")
         self.dispatch(t.test)
-        self.write(')')
+        self.write(")")
         self.enter()
         self.dispatch(t.body)
         self.leave()
         # collapse nested ifs into equivalent elifs.
-        while (t.orelse and len(t.orelse) == 1 and isinstance(t.orelse[0], ast.If)):
+        while t.orelse and len(t.orelse) == 1 and isinstance(t.orelse[0], ast.If):
             t = t.orelse[0]
             self.fill("else if (")
             self.dispatch(t.test)
-            self.write(')')
+            self.write(")")
             self.enter()
             self.dispatch(t.body)
             self.leave()
@@ -683,15 +657,15 @@ class CPPUnparser:
     def _While(self, t):
         self.fill("while (")
         self.dispatch(t.test)
-        self.write(')')
+        self.write(")")
         self.enter()
         self.dispatch(t.body)
         self.leave()
         if t.orelse:
-            raise NotImplementedError('Invalid C++')
+            raise NotImplementedError("Invalid C++")
 
     def _generic_With(self, t, is_async=False):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
 
     def _With(self, t):
         self._generic_With(t)
@@ -707,7 +681,7 @@ class CPPUnparser:
         result = tree.s
         self._write_constant(result)
 
-    format_conversions = {97: 'a', 114: 'r', 115: 's'}
+    format_conversions = {97: "a", 114: "r", 115: "s"}
 
     def _FormattedValue(self, t):
         # FormattedValue(expr value, int? conversion, expr? format_spec)
@@ -741,46 +715,43 @@ class CPPUnparser:
         else:
             self.write(t.id)
 
-    def _NameConstant(self, t):
-        self.write(_py2c_nameconst[t.value])
-
     def _Repr(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
 
     def _Num(self, t):
-        t_n = t.value if sys.version_info >= (3, 8) else t.n
+        t_n = t.value
         repr_n = str(t_n)
         # For complex values, use ``dtype_to_typeclass``
         if isinstance(t_n, complex):
             dtype = dtypes.dtype_to_typeclass(complex)
-            repr_n = f'{dtype}({t_n.real}, {t_n.imag})'
+            repr_n = f"{dtype}({t_n.real}, {t_n.imag})"
 
         # Handle large integer values
         if isinstance(t_n, int):
             bits = t_n.bit_length()
             if bits == 32:  # Integer, potentially unsigned
                 if t_n >= 0:  # unsigned
-                    repr_n += 'U'
+                    repr_n += "U"
                 else:  # signed, 64-bit
-                    repr_n += 'LL'
+                    repr_n += "LL"
             elif 32 < bits <= 63:
-                repr_n += 'LL'
+                repr_n += "LL"
             elif bits == 64 and t_n >= 0:
-                repr_n += 'ULL'
+                repr_n += "ULL"
             elif bits >= 64:
-                warnings.warn(f'Value wider than 64 bits encountered in expression ({t_n}), emitting as-is')
+                warnings.warn(f"Value wider than 64 bits encountered in expression ({t_n}), emitting as-is")
 
         repr_n = repr_n.replace("inf", INFSTR)
         self.write(repr_n)
 
     def _List(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
         # self.write("[")
         # interleave(lambda: self.write(", "), self.dispatch, t.elts)
         # self.write("]")
 
     def _ListComp(self):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
         # self.write("[")
         # self.dispatch(t.elt)
         # for gen in t.generators:
@@ -788,7 +759,7 @@ class CPPUnparser:
         # self.write("]")
 
     def _GeneratorExp(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
         # self.write("(")
         # self.dispatch(t.elt)
         # for gen in t.generators:
@@ -796,7 +767,7 @@ class CPPUnparser:
         # self.write(")")
 
     def _SetComp(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
         # self.write("{")
         # self.dispatch(t.elt)
         # for gen in t.generators:
@@ -804,7 +775,7 @@ class CPPUnparser:
         # self.write("}")
 
     def _DictComp(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
         # self.write("{")
         # self.dispatch(t.key)
         # self.write(": ")
@@ -814,7 +785,7 @@ class CPPUnparser:
         # self.write("}")
 
     def _comprehension(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
         # if getattr(t, 'is_async', False):
         #    self.write(" async")
         # self.write(" for ")
@@ -835,14 +806,14 @@ class CPPUnparser:
         self.write(")")
 
     def _Set(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
         # assert(t.elts) # should be at least one element
         # self.write("{")
         # interleave(lambda: self.write(", "), self.dispatch, t.elts)
         # self.write("}")
 
     def _Dict(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
         # self.write("{")
         # def write_pair(pair):
         #    (k, v) = pair
@@ -858,7 +829,7 @@ class CPPUnparser:
     ):
         self.write("std::make_tuple(")
         if len(t.elts) == 1:
-            (elt, ) = t.elts
+            (elt,) = t.elts
             self.dispatch(elt)
             self.write(",")
         else:
@@ -866,22 +837,15 @@ class CPPUnparser:
         self.write(")")
 
     unop = {"Invert": "~", "Not": "!", "UAdd": "+", "USub": "-"}
-    unop_lambda = {'Invert': (lambda x: ~x), 'Not': (lambda x: not x), 'UAdd': (lambda x: +x), 'USub': (lambda x: -x)}
+    unop_lambda = {"Invert": (lambda x: ~x), "Not": (lambda x: not x), "UAdd": (lambda x: +x), "USub": (lambda x: -x)}
 
     def _UnaryOp(self, t):
         # Dispatch constants after applying the operation
-        if sys.version_info[:2] < (3, 8):
-            if isinstance(t.operand, ast.Num):
-                newval = self.unop_lambda[t.op.__class__.__name__](t.operand.n)
-                newnode = ast.Num(n=newval)
-                self.dispatch(newnode)
-                return
-        else:
-            if isinstance(t.operand, ast.Constant):
-                newval = self.unop_lambda[t.op.__class__.__name__](t.operand.value)
-                newnode = ast.Constant(value=newval)
-                self.dispatch(newnode)
-                return
+        if isinstance(t.operand, ast.Constant):
+            newval = self.unop_lambda[t.op.__class__.__name__](t.operand.value)
+            newnode = ast.Constant(value=newval)
+            self.dispatch(newnode)
+            return
 
         self.write("(")
         self.write(self.unop[t.op.__class__.__name__])
@@ -899,9 +863,10 @@ class CPPUnparser:
         "RShift": ">>",
         "BitOr": "|",
         "BitXor": "^",
-        "BitAnd": "&"
+        "BitAnd": "&",
     }
-    funcops = {"FloorDiv": (" /", "dace::math::ifloor"), "MatMult": (",", "dace::gemm")}
+    # ``//`` rounds toward negative infinity; ``ifloor(a / b)`` floored an integer quotient C had already truncated
+    funcops = {"FloorDiv": (",", "py_floor"), "MatMult": (",", "dace::gemm")}
 
     def _BinOp(self, t):
         # Operations that require a function call
@@ -916,14 +881,14 @@ class CPPUnparser:
 
             self.write(")")
         # Special cases for powers
-        elif t.op.__class__.__name__ == 'Pow':
-            if isinstance(t.right, (NumConstant, ast.Constant, ast.UnaryOp)):
+        elif t.op.__class__.__name__ == "Pow":
+            if isinstance(t.right, (ast.Constant, ast.UnaryOp)):
                 power = None
-                if isinstance(t.right, (NumConstant, ast.Constant)):
-                    power = t.right.value if sys.version_info >= (3, 8) else t.right.n
+                if isinstance(t.right, ast.Constant):
+                    power = t.right.value
                 elif isinstance(t.right, ast.UnaryOp) and isinstance(t.right.op, ast.USub):
-                    if isinstance(t.right.operand, (NumConstant, ast.Constant)):
-                        power = -(t.right.operand.value if sys.version_info >= (3, 8) else t.right.operand.n)
+                    if isinstance(t.right.operand, ast.Constant):
+                        power = -(t.right.operand.value)
 
                 if power is not None and int(power) == power:
                     negative = power < 0
@@ -957,6 +922,15 @@ class CPPUnparser:
             self.write(", ")
             self.dispatch(t.right)
             self.write(")")
+        elif isinstance(t.op, ast.Mod) and any(
+            self._expr_type(operand) in dace.dtypes.FLOAT_TYPES for operand in (t.left, t.right)
+        ):
+            # C++ ``%`` takes integers only; ``c_mod`` truncates a floating-point remainder like ``%`` does an integer one
+            self.write("c_mod(")
+            self.dispatch(t.left)
+            self.write(", ")
+            self.dispatch(t.right)
+            self.write(")")
         else:
             self.write("(")
 
@@ -984,30 +958,43 @@ class CPPUnparser:
         self.dispatch(t.left)
         for o, e in zip(t.ops, t.comparators):
             if o.__class__.__name__ not in self.cmpops:
-                raise NotImplementedError('Invalid C++')
+                raise NotImplementedError("Invalid C++")
 
             self.write(" " + self.cmpops[o.__class__.__name__] + " ")
             self.dispatch(e)
         self.write(")")
 
-    boolops = {ast.And: '&&', ast.Or: '||'}
+    boolops = {ast.And: "&&", ast.Or: "||"}
 
     def _BoolOp(self, t):
         self.write("(")
-        s = " %s " % self.boolops[t.op.__class__]
+        s = f" {self.boolops[t.op.__class__]} "
         interleave(lambda: self.write(s), self.dispatch, t.values)
         self.write(")")
 
+    def _expr_type(self, expr: ast.expr) -> dace.dtypes.typeclass | None:
+        """The inferred type of an expression of the code, or None if it is unknown."""
+        symbols = {name: dtype for name, dtype in self.locals.get_name_type_associations().items() if dtype is not None}
+        symbols.update(self.defined_symbols)
+        return type_inference.infer_expr_type(expr, symbols)
+
     def _Attribute(self, t):
+        if isinstance(t.ctx, ast.Load) and t.attr in ("real", "imag"):
+            # In C++, the parts of a complex number are member functions
+            dtype = self._expr_type(t.value)
+            if isinstance(dtype, dace.dtypes.typeclass) and dtype.is_complex():
+                self.dispatch(t.value)
+                self.write(f".{t.attr}()")
+                return
+
         self.dispatch(t.value)
         # Special case: 3.__abs__() is a syntax error, so if t.value
         # is an integer literal then we need to either parenthesize
         # it or add an extra space to get 3 .__abs__().
         if isinstance(t.value, ast.Constant) and isinstance(t.value.value, int):
             self.write(" ")
-        elif sys.version_info < (3, 8) and isinstance(t.value, ast.Num) and isinstance(t.value.n, int):
-            self.write(" ")
-        if (isinstance(t.value, ast.Name) and t.value.id in ('dace', 'dace::math', 'dace::cmath')):
+
+        if isinstance(t.value, ast.Name) and t.value.id in ("dace", "dace::math", "dace::cmath"):
             self.write("::")
         else:
             self.write(".")
@@ -1029,23 +1016,43 @@ class CPPUnparser:
         "And": ast.And,
         "Or": ast.Or,
     }
+    modulo_calls = {
+        "CMod": "c_mod",
+        "FtnMod": "ftn_mod",
+        "Mod": "py_mod",
+        "PyMod": "py_mod",
+        "FtnModulo": "ftn_modulo",
+    }
+    # Modulo spellings and the numeric casts of the symbolic engine, by their C++ function
+    renamed_calls = {**modulo_calls, **TYPECAST_CPP}
 
     def _Call(self, t: ast.Call):
+        # ``z.real()`` is already the C++ member call: ``_Attribute`` would add a second pair of parentheses
+        if isinstance(t.func, ast.Attribute) and t.func.attr in ("real", "imag") and not t.args and not t.keywords:
+            self.dispatch(t.func.value)
+            self.write(f".{t.func.attr}()")
+            return
         # Special cases for sympy functions
         if isinstance(t.func, ast.Name):
             if t.func.id in self.callcmps:
                 op = self.callcmps[t.func.id]()
                 self.dispatch(
-                    ast.Compare(left=t.args[0],
-                                ops=[op for _ in range(1, len(t.args))],
-                                comparators=[t.args[i] for i in range(1, len(t.args))]))
+                    ast.Compare(
+                        left=t.args[0],
+                        ops=[op for _ in range(1, len(t.args))],
+                        comparators=[t.args[i] for i in range(1, len(t.args))],
+                    )
+                )
                 return
             elif t.func.id in self.callbools:
                 op = self.callbools[t.func.id]()
                 self.dispatch(ast.BoolOp(op=op, values=t.args))
                 return
 
-        self.dispatch(t.func)
+        if isinstance(t.func, ast.Name) and t.func.id in self.renamed_calls:
+            self.write(self.renamed_calls[t.func.id])
+        else:
+            self.dispatch(t.func)
         self.write("(")
         comma = False
         for e in t.args:
@@ -1060,11 +1067,6 @@ class CPPUnparser:
             else:
                 comma = True
             self.dispatch(e)
-        if sys.version_info[:2] < (3, 5):
-            if t.starargs:
-                raise NotImplementedError('Invalid C++')
-            if t.kwargs:
-                raise NotImplementedError('Invalid C++')
 
         self.write(")")
 
@@ -1075,7 +1077,7 @@ class CPPUnparser:
         self.write("]")
 
     def _Starred(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
 
     # slice
     def _Ellipsis(self, t):
@@ -1095,13 +1097,13 @@ class CPPUnparser:
             self.dispatch(t.step)
 
     def _ExtSlice(self, t):
-        interleave(lambda: self.write(', '), self.dispatch, t.dims)
+        interleave(lambda: self.write(", "), self.dispatch, t.dims)
 
     # argument
     def _arg(self, t):
         if t.annotation:
             self.dispatch(t.annotation)
-            self.write(' ')
+            self.write(" ")
         else:
             self.write("auto ")
         self.write(t.arg)
@@ -1133,18 +1135,18 @@ class CPPUnparser:
 
         # varargs, or bare '*' if no varargs but keyword-only arguments present
         if t.vararg or getattr(t, "kwonlyargs", False):
-            raise NotImplementedError('Invalid C++')
+            raise NotImplementedError("Invalid C++")
 
         # keyword-only arguments
         if getattr(t, "kwonlyargs", False):
-            raise NotImplementedError('Invalid C++')
+            raise NotImplementedError("Invalid C++")
 
         # kwargs
         if t.kwarg:
-            raise NotImplementedError('Invalid C++')
+            raise NotImplementedError("Invalid C++")
 
     def _keyword(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
 
     def _Lambda(self, t):
         self.write("(")
@@ -1155,17 +1157,17 @@ class CPPUnparser:
         self.write("; } )")
 
     def _alias(self, t):
-        self.write('using ')
+        self.write("using ")
         self.write(t.name)
         if t.asname:
             self.write(" = " + t.asname)
-        self.write(';')
+        self.write(";")
 
     def _withitem(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
 
     def _Await(self, t):
-        raise NotImplementedError('Invalid C++')
+        raise NotImplementedError("Invalid C++")
 
 
 def cppunparse(node, expr_semicolon=True, locals=None, defined_symbols=None):
@@ -1184,33 +1186,34 @@ def py2cpp(code, expr_semicolon=True, defined_symbols=None):
     elif isinstance(code, ast.AST):
         return cppunparse(code, expr_semicolon, defined_symbols=defined_symbols)
     elif isinstance(code, list):
-        return '\n'.join(py2cpp(stmt) for stmt in code)
+        return "\n".join(py2cpp(stmt) for stmt in code)
     elif isinstance(code, sympy.Basic):
         from dace import symbolic
-        return cppunparse(ast.parse(symbolic.symstr(code, cpp_mode=True)),
-                          expr_semicolon,
-                          defined_symbols=defined_symbols)
+
+        return cppunparse(
+            ast.parse(symbolic.symstr(code, cpp_mode=True)), expr_semicolon, defined_symbols=defined_symbols
+        )
     elif isinstance(code, int):
         return str(code)
-    elif code.__class__.__name__ == 'function':
+    elif code.__class__.__name__ == "function":
         try:
             code_str = inspect.getsource(code)
 
             # Remove leading indentation
             lines = code_str.splitlines()
             leading_spaces = len(lines[0]) - len(lines[0].lstrip())
-            code_str = ''
+            code_str = ""
             for line in lines:
-                code_str += line[leading_spaces:] + '\n'
+                code_str += line[leading_spaces:] + "\n"
 
         except:  # Can be different exceptions coming from Python's AST module
-            raise NotImplementedError('Invalid function given')
+            raise NotImplementedError("Invalid function given")
         return cppunparse(ast.parse(code_str), expr_semicolon, defined_symbols=defined_symbols)
 
     else:
-        raise NotImplementedError('Unsupported type for py2cpp')
+        raise NotImplementedError("Unsupported type for py2cpp")
 
 
-@lru_cache(maxsize=16384)
+@lru_cache(maxsize=16384, typed=True)
 def pyexpr2cpp(expr):
     return py2cpp(expr, expr_semicolon=False)

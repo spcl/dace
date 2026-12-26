@@ -1,8 +1,7 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
-import dace
 import numpy as np
 
-from dace.transformation import dataflow, interstate, subgraph
+import dace
 from dace.transformation.interstate import InlineSDFG
 
 
@@ -20,9 +19,7 @@ def test_inconn_self_copy():
         return B
 
     sdfg = inconn_self_copy.to_sdfg(simplify=False)
-    sdfg.save('test_pre_is.sdfg')
-    sdfg.apply_transformations(InlineSDFG)
-    sdfg.save('test_post_is.sdfg')
+    assert sdfg.apply_transformations(InlineSDFG) > 0
 
     A = np.zeros((5, 5), dtype=np.int32)
     A[0] = 1
@@ -30,8 +27,8 @@ def test_inconn_self_copy():
     B = sdfg(A=A)
     refB = inconn_self_copy.f(refA)
 
-    assert (np.allclose(A, refA))
-    assert (np.allclose(B[0], refB[0]))
+    assert np.allclose(A, refA)
+    assert np.allclose(B[0], refB[0])
 
 
 def test_outconn_self_copy():
@@ -49,10 +46,7 @@ def test_outconn_self_copy():
         return B
 
     sdfg = outconn_self_copy.to_sdfg(simplify=False)
-    sdfg.apply_transformations_repeated(xforms)
-    sdfg.save('test_pre_is.sdfg')
-    sdfg.apply_transformations(InlineSDFG)
-    sdfg.save('test_post_is.sdfg')
+    assert sdfg.apply_transformations(InlineSDFG) > 0
 
     A = np.zeros((5, 5), dtype=np.int32)
     A[0] = 1
@@ -61,8 +55,8 @@ def test_outconn_self_copy():
     B = sdfg(A=A)
     refB = outconn_self_copy.f(refA)
 
-    assert (np.allclose(A, refA))
-    assert (np.allclose(B[0:2], refB[0:2]))
+    assert np.allclose(A, refA)
+    assert np.allclose(B[0:2], refB[0:2])
 
 
 def test_in_out_inconn_copy():
@@ -80,10 +74,7 @@ def test_in_out_inconn_copy():
         return B
 
     sdfg = in_out_inconn_copy.to_sdfg(simplify=False)
-    sdfg.apply_transformations_repeated(xforms)
-    sdfg.save('test_pre_is.sdfg')
-    sdfg.apply_transformations(InlineSDFG)
-    sdfg.save('test_post_is.sdfg')
+    assert sdfg.apply_transformations(InlineSDFG) > 0
 
     A = np.zeros((5, 5), dtype=np.int32)
     A[0] = 1
@@ -91,9 +82,9 @@ def test_in_out_inconn_copy():
     B = sdfg(A=A)
     refB = in_out_inconn_copy.f(refA)
 
-    assert (np.allclose(A, refA))
-    assert (np.allclose(B[1], refB[1]))
-    assert (np.allclose(B[3], refB[3]))
+    assert np.allclose(A, refA)
+    assert np.allclose(B[1], refB[1])
+    assert np.allclose(B[3], refB[3])
 
 
 def test_intermediate_copies():
@@ -117,10 +108,7 @@ def test_intermediate_copies():
         return B
 
     sdfg = intermediate_copies.to_sdfg(simplify=False)
-    sdfg.apply_transformations_repeated(xforms)
-    sdfg.save('test_pre_is.sdfg')
-    sdfg.apply_transformations(InlineSDFG)
-    sdfg.save('test_post_is.sdfg')
+    assert sdfg.apply_transformations(InlineSDFG) > 0
 
     A = np.zeros((5, 5), dtype=np.int32)
     A[0] = 1
@@ -132,8 +120,8 @@ def test_intermediate_copies():
     B = sdfg(A=A)
     refB = intermediate_copies.f(refA)
 
-    assert (np.allclose(A, refA))
-    assert (np.allclose(B[1:], refB[1:]))
+    assert np.allclose(A, refA)
+    assert np.allclose(B[1:], refB[1:])
 
 
 if __name__ == "__main__":

@@ -1,27 +1,28 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
-""" Types and wrappers used in DaCe's Python frontend. """
-from __future__ import print_function
-import numpy
+"""Types and wrappers used in DaCe's Python frontend."""
+
 import itertools
 from collections import deque
-from typing import Deque, Generic, Type, TypeVar
+from typing import Generic, TypeVar
 
-from dace import dtypes, symbolic
+import numpy
 
-T = TypeVar('T')
+from dace import dtypes
+
+T = TypeVar("T")
 
 
 def ndarray(shape, dtype=numpy.float64, *args, **kwargs):
-    """ Returns a numpy ndarray where all types are converted to numpy types. """
+    """Returns a numpy ndarray where all types are converted to numpy types."""
     new_dtype = dtype.type if isinstance(dtype, dtypes.typeclass) else dtype
     return numpy.ndarray(shape=shape, dtype=new_dtype, *args, **kwargs)
 
 
-stream: Type[Deque[T]] = deque
+stream: type[deque[T]] = deque
 
 
 class stream_array(Generic[T]):
-    """ Stream array object in Python. """
+    """Stream array object in Python."""
 
     def __init__(self, dtype, shape):
         from dace import data
@@ -35,35 +36,37 @@ class stream_array(Generic[T]):
 
     @property
     def shape(self):
-        return self.shape
+        return self.descriptor.shape
 
-    def __getitem__(self, key) -> Deque[T]:
+    def __getitem__(self, key) -> deque[T]:
         return self.queue_array.__getitem__(key)
 
-    def __getslice__(self, *args) -> Deque[T]:
+    def __getslice__(self, *args) -> deque[T]:
         return self.queue_array.__getslice__(*args)
 
 
 def scalar(dtype=dtypes.float32):
-    """ Convenience function that defines a scalar (array of size 1). """
+    """Convenience function that defines a scalar (array of size 1)."""
     return ndarray([1], dtype)
 
 
 def define_local(dimensions, dtype=dtypes.float32):
-    """ Defines a transient array in a DaCe program. """
+    """Defines a transient array in a DaCe program."""
     return ndarray(dimensions, dtype=dtype)
 
 
 def define_local_scalar(dtype=dtypes.float32):
-    """ Defines a transient scalar (array of size 1) in a DaCe program. """
+    """Defines a transient scalar (array of size 1) in a DaCe program."""
     return ndarray([1], dtype=dtype)
 
 
-def define_stream(dtype=dtypes.float32, buffer_size=1):
-    """ Defines a local stream in a DaCe program. """
-    return define_streamarray([1], dtype=dtype, buffer_size=buffer_size)
+def define_stream(dtype: dtypes.typeclass | type[T] = dtypes.float32, buffer_size=1) -> deque[T]:
+    """Defines a local stream in a DaCe program."""
+    return stream()
 
 
-def define_streamarray(dimensions, dtype=dtypes.float32, buffer_size=1):
-    """ Defines a local stream array in a DaCe program. """
+def define_streamarray(
+    dimensions, dtype: dtypes.typeclass | type[T] = dtypes.float32, buffer_size=1
+) -> stream_array[T]:
+    """Defines a local stream array in a DaCe program."""
     return stream_array(dtype, dimensions)

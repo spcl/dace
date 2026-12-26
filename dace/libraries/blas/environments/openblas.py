@@ -6,7 +6,6 @@ import dace.library
 
 @dace.library.environment
 class OpenBLAS:
-
     # NOTE: This works with OpenBLAS on Linux when liblapack and libblas are
     # pointing to libopenblas through update-alternatives.
 
@@ -26,12 +25,17 @@ class OpenBLAS:
 
     @staticmethod
     def cmake_libraries():
-        lapacke_path = ctypes.util.find_library('lapacke')
-        blas_path = ctypes.util.find_library('blas')
-        if lapacke_path and blas_path:
-            return [lapacke_path, blas_path]
-        return []
+        paths = []
+        for lib in ["lapacke", "cblas", "blas"]:
+            path = ctypes.util.find_library(lib)
+            if path:
+                paths.append(path)
+        return paths
 
     @staticmethod
     def is_installed():
-        return len(OpenBLAS.cmake_libraries()) > 0
+        # Every expansion includes lapacke.h, so a BLAS without LAPACKE cannot build even a BLAS-only node. LAPACKE is
+        # its own library on most Linux distributions and part of libopenblas elsewhere (Homebrew, source builds).
+        find = ctypes.util.find_library
+        lapacke = find("lapacke") or find("openblas")
+        return lapacke is not None and (find("cblas") or find("blas") or find("openblas")) is not None

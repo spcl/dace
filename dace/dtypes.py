@@ -1,88 +1,138 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
-""" A module that contains various DaCe type definitions. """
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""A module that contains various DaCe type definitions."""
+
+import builtins
 import ctypes
-import aenum
 import inspect
-import numpy
+import json
 import re
 from collections import OrderedDict
+from dataclasses import dataclass
+from enum import Enum, auto
 from functools import wraps
-from typing import Any
+from typing import TYPE_CHECKING, Any, Union
+
+import ml_dtypes
+import numpy
+from sympy import Float, Integer
+
+from dace.attr_enum import ExtensibleAttributeEnum
 from dace.config import Config
-from dace.registry import extensible_enum, undefined_safe_enum
+from dace.registry import undefined_safe_enum
+from dace.version import __version__
 
 
 @undefined_safe_enum
-@extensible_enum
-class DeviceType(aenum.AutoNumberEnum):
-    CPU = ()  #: Multi-core CPU
-    GPU = ()  #: GPU (AMD or NVIDIA)
-    FPGA = ()  #: FPGA (Intel or Xilinx)
-    Snitch = ()  #: Compute Cluster (RISC-V)
+class DeviceType(ExtensibleAttributeEnum):
+    CPU = auto()  #: Multi-core CPU
+    GPU = auto()  #: GPU (AMD or NVIDIA)
+    Snitch = auto()  #: Compute Cluster (RISC-V)
 
 
 @undefined_safe_enum
-@extensible_enum
-class StorageType(aenum.AutoNumberEnum):
-    """ Available data storage types in the SDFG. """
+class StorageType(ExtensibleAttributeEnum):
+    """Available data storage types in the SDFG."""
 
-    Default = ()  #: Scope-default storage location
-    Register = ()  #: Local data on registers, stack, or equivalent memory
-    CPU_Pinned = ()  #: Host memory that can be DMA-accessed from accelerators
-    CPU_Heap = ()  #: Host memory allocated on heap
-    CPU_ThreadLocal = ()  #: Thread-local host memory
-    GPU_Global = ()  #: GPU global memory
-    GPU_Shared = ()  #: On-GPU shared memory
-    FPGA_Global = ()  #: Off-chip global memory (DRAM)
-    FPGA_Local = ()  #: On-chip memory (bulk storage)
-    FPGA_Registers = ()  #: On-chip memory (fully partitioned registers)
-    FPGA_ShiftRegister = ()  #: Only accessible at constant indices
-    SVE_Register = ()  #: SVE register
-    Snitch_TCDM = ()  #: Cluster-private memory
-    Snitch_L2 = ()  #: External memory
-    Snitch_SSR = ()  #: Memory accessed by SSR streamer
+    Default = auto()  #: Scope-default storage location
+
+    @dataclass(frozen=True)
+    class Register:
+        """
+        Local data on registers, stack, or equivalent memory.
+
+        ``StorageType.Register`` is a template that compares equal to every instance, so it can be used as before;
+        instantiate it to force stack allocation, e.g., ``StorageType.Register(force=True)``.
+        """
+
+        #: Whether the array is always on the stack (``True``), a symbolically-sized one as a variable-length array.
+        #: Otherwise (``False``, also for the template) only constant sizes up to the stack size limit are.
+        force: bool = False
+
+    CPU_Pinned = auto()  #: Host memory that can be DMA-accessed from accelerators
+    CPU_Heap = auto()  #: Host memory allocated on heap
+    CPU_ThreadLocal = auto()  #: Thread-local host memory
+    GPU_Global = auto()  #: GPU global memory
+
+    @dataclass(frozen=True)
+    class GPU_Shared:
+        """
+        On-GPU shared memory.
+
+        ``StorageType.GPU_Shared`` is a template that compares equal to every instance, so it can be used as before;
+        instantiate it to choose how the memory is allocated, e.g., ``StorageType.GPU_Shared(dynamic=True)``.
+        """
+
+        #: Whether the data is placed in dynamic shared memory (``True``), in static shared memory (``False``), or where
+        #: the code generator decides (``None``), based on its size and the static shared memory the kernel uses.
+        dynamic: bool | None = None
+
+    SVE_Register = auto()  #: SVE register
+    Snitch_TCDM = auto()  #: Cluster-private memory
+    Snitch_L2 = auto()  #: External memory
+    Snitch_SSR = auto()  #: Memory accessed by SSR streamer
+
+
+class OMPScheduleType(Enum):
+    """Available OpenMP shedule types for Maps with CPU-Multicore schedule."""
+
+    Default = auto()  #: OpenMP library default
+    Static = auto()  #: Static schedule
+    Dynamic = auto()  #: Dynamic schedule
+    Guided = auto()  #: Guided schedule
 
 
 @undefined_safe_enum
-@extensible_enum
-class OMPScheduleType(aenum.AutoNumberEnum):
-    """ Available OpenMP shedule types for Maps with CPU-Multicore schedule. """
-    Default = ()  #: OpenMP library default
-    Static = ()  #: Static schedule
-    Dynamic = ()  #: Dynamic schedule
-    Guided = ()  #: Guided schedule
+class ScheduleType(ExtensibleAttributeEnum):
+    """Available map schedule types in the SDFG."""
+
+    Default = auto()  #: Scope-default parallel schedule
+    Sequential = auto()  #: Sequential code (single-thread)
+    MPI = auto()  #: MPI processes
+    CPU_Multicore = auto()  #: OpenMP parallel for loop
+    CPU_Persistent = auto()  #: OpenMP parallel region
+    SVE_Map = auto()  #: Arm SVE
+
+    GPU_Device = auto()  #: Kernel
+    GPU_ThreadBlock = auto()  #: Thread-block code
+    GPU_ThreadBlock_Dynamic = auto()  #: Allows rescheduling work within a block
+    GPU_Persistent = auto()
+
+    Snitch = auto()
+    Snitch_Multicore = auto()
+
+    # No code generation yet
+    GPU_Chiplet = auto()  #: AMD XCD
+    GPU_ThreadBlockCluster = auto()
+    GPU_Warp = auto()
 
 
-@undefined_safe_enum
-@extensible_enum
-class ScheduleType(aenum.AutoNumberEnum):
-    """ Available map schedule types in the SDFG. """
-    Default = ()  #: Scope-default parallel schedule
-    Sequential = ()  #: Sequential code (single-thread)
-    MPI = ()  #: MPI processes
-    CPU_Multicore = ()  #: OpenMP parallel for loop
-    CPU_Persistent = ()  #: OpenMP parallel region
-    Unrolled = ()  #: Unrolled code
-    SVE_Map = ()  #: Arm SVE
-
-    #: Default scope schedule for GPU code. Specializes to schedule GPU_Device and GPU_Global during inference.
-    GPU_Default = ()
-    GPU_Device = ()  #: Kernel
-    GPU_ThreadBlock = ()  #: Thread-block code
-    GPU_ThreadBlock_Dynamic = ()  #: Allows rescheduling work within a block
-    GPU_Persistent = ()
-    FPGA_Device = ()
-    Snitch = ()
-    Snitch_Multicore = ()
-    FPGA_Multi_Pumped = ()  #: Used for double pumping
-
-
-# A subset of GPU schedule types
-GPU_SCHEDULES = [
+GPU_KERNEL_SCHEDULES = [
     ScheduleType.GPU_Device,
+    ScheduleType.GPU_Persistent,
+]
+
+# Coarsest first
+GPU_THREAD_SCHEDULES = [
+    ScheduleType.GPU_ThreadBlockCluster,
     ScheduleType.GPU_ThreadBlock,
     ScheduleType.GPU_ThreadBlock_Dynamic,
-    ScheduleType.GPU_Persistent,
+    ScheduleType.GPU_Warp,
+]
+
+GPU_SCHEDULES_WITHOUT_CODEGEN = [
+    ScheduleType.GPU_Chiplet,
+    ScheduleType.GPU_ThreadBlockCluster,
+    ScheduleType.GPU_Warp,
+]
+
+GPU_SCHEDULES = GPU_KERNEL_SCHEDULES + [ScheduleType.GPU_Chiplet] + GPU_THREAD_SCHEDULES
+
+# Storages a GPU kernel can address. Register is deliberately absent: outside a kernel it is a CPU
+# stack array. A list, like GPU_SCHEDULES above, because the codegen dispatchers register per list.
+GPU_KERNEL_ACCESSIBLE_STORAGES = [
+    StorageType.GPU_Global,
+    StorageType.GPU_Shared,
+    StorageType.CPU_Pinned,
 ]
 
 # A subset of CPU schedule types
@@ -96,95 +146,153 @@ GPU_STORAGES = [
     StorageType.GPU_Shared,
 ]
 
-# A subset of on-FPGA storage types
-FPGA_STORAGES = [
-    StorageType.FPGA_Local,
-    StorageType.FPGA_Registers,
-    StorageType.FPGA_ShiftRegister,
-]
 
+class ReductionType(Enum):
+    """Reduction types natively supported by the SDFG compiler."""
 
-@undefined_safe_enum
-class ReductionType(aenum.AutoNumberEnum):
-    """ Reduction types natively supported by the SDFG compiler. """
-
-    Custom = ()  #: Defined by an arbitrary lambda function
-    Min = ()  #: Minimum value
-    Max = ()  #: Maximum value
-    Sum = ()  #: Sum
-    Product = ()  #: Product
-    Logical_And = ()  #: Logical AND (&&)
-    Bitwise_And = ()  #: Bitwise AND (&)
-    Logical_Or = ()  #: Logical OR (||)
-    Bitwise_Or = ()  #: Bitwise OR (|)
-    Logical_Xor = ()  #: Logical XOR (!=)
-    Bitwise_Xor = ()  #: Bitwise XOR (^)
-    Min_Location = ()  #: Minimum value and its location
-    Max_Location = ()  #: Maximum value and its location
-    Exchange = ()  #: Set new value, return old value
+    Custom = auto()  #: Defined by an arbitrary lambda function
+    Min = auto()  #: Minimum value
+    Max = auto()  #: Maximum value
+    Sum = auto()  #: Sum
+    Product = auto()  #: Product
+    Logical_And = auto()  #: Logical AND (&&)
+    Bitwise_And = auto()  #: Bitwise AND (&)
+    Logical_Or = auto()  #: Logical OR (||)
+    Bitwise_Or = auto()  #: Bitwise OR (|)
+    Logical_Xor = auto()  #: Logical XOR (!=)
+    Bitwise_Xor = auto()  #: Bitwise XOR (^)
+    Min_Location = auto()  #: Minimum value and its location
+    Max_Location = auto()  #: Maximum value and its location
+    Exchange = auto()  #: Set new value, return old value
 
     # Only supported in OpenMP
-    Sub = ()  #: Subtraction (only supported in OpenMP)
-    Div = ()  #: Division (only supported in OpenMP)
+    Sub = auto()  #: Subtraction (only supported in OpenMP)
+    Div = auto()  #: Division (only supported in OpenMP)
+
+
+class AllocationLifetime(ExtensibleAttributeEnum):
+    """
+    Options for the time span in which transient data is allocated.
+
+    ``Scope`` and ``Region`` choose one of the nested scopes or regions around all uses of a data container. They count
+    from the innermost one (0, 1, ...) or, as indices of Python lists do, from the outermost one (-1, -2, ...). Counting
+    from the outside keeps the meaning if a transformation adds scopes or regions around the uses, and counting from the
+    inside if it adds them further out.
+
+    The lifetime is a request: data is allocated in the closest scope or region in which it can be allocated, i.e., that
+    exists, supports the storage type, and does not change the size of the data. Code generation warns if this is not the
+    requested one. The contents are lost with every allocation, so the user must ensure that no iteration or execution needs contents of
+    a previous one.
+    """
+
+    #: Data that is used in one dataflow scope is allocated in every iteration of the scope (as ``Scope(levels_up=0)``).
+    #: Other data is allocated as rarely as possible, such that loops can carry its contents.
+    Automatic = auto()
+
+    @dataclass(frozen=True)
+    class Scope:
+        """
+        Allocated in every iteration of a dataflow scope (e.g., map or consume) around all uses in a state.
+        ``Scope(levels_up=-1)`` allocates in every execution of the state. Without ``levels_up``, data descriptors use
+        ``Automatic``. Data that is used in several states is allocated as with ``Automatic``.
+        """
+
+        levels_up: int  #: The dataflow scope, from the innermost scope (0) to the state (-1)
+
+    @dataclass(frozen=True)
+    class Region:
+        """
+        Allocated in every execution of a control flow region (e.g., loop body, branch, named region, or function call)
+        around all uses. ``Region(levels_up=-1)`` allocates once in every execution of the SDFG. If the size of the data
+        changes within the region, it is allocated in the closest region around the uses in which it does not.
+        """
+
+        levels_up: int  #: The region, from the innermost region (0) to the SDFG (-1)
+
+    State = Scope(levels_up=-1)  #: Alias of ``Scope(levels_up=-1)``
+    SDFG = Region(levels_up=-1)  #: Alias of ``Region(levels_up=-1)``
+    Global = auto()  #: Allocated throughout the entire program (outer SDFG)
+    Persistent = auto()  #: Allocated throughout multiple invocations (init/exit)
+    External = auto()  #: Allocated and managed outside the generated code
+
+    # Use the following properties instead of comparisons, as several members can have the same meaning
+
+    @property
+    def is_automatic(self) -> bool:
+        """Whether code generation chooses where to allocate. ``Scope`` without a level is the same as ``Automatic``."""
+        return self is AllocationLifetime.Automatic or self is AllocationLifetime.Scope
+
+    @property
+    def is_scope(self) -> bool:
+        """Whether the lifetime chooses a dataflow scope or the state, i.e., is ``Scope(levels_up=...)``."""
+        return self == AllocationLifetime.Scope and not self.is_template
+
+    @property
+    def is_region(self) -> bool:
+        """Whether the lifetime chooses a control flow region or the SDFG, i.e., is ``Region(levels_up=...)``."""
+        return self == AllocationLifetime.Region and not self.is_template
+
+    @property
+    def levels_up(self) -> int:
+        """
+        The level of a lifetime for which ``is_scope`` or ``is_region`` is True.
+
+        :raises AttributeError: If the lifetime has no level.
+        """
+        if not self.is_scope and not self.is_region:
+            raise AttributeError(f"The lifetime {self} has no level")
+        return self.value.levels_up
+
+    @property
+    def outlives_sdfg(self) -> bool:
+        """Whether data exists before and after the SDFG that contains it runs (``Global``, ``Persistent``, ``External``)."""
+        return self is AllocationLifetime.Global or self.outlives_call
+
+    @property
+    def outlives_call(self) -> bool:
+        """Whether data keeps its contents between calls of the compiled program (``Persistent``, ``External``)."""
+        return self is AllocationLifetime.Persistent or self is AllocationLifetime.External
 
 
 @undefined_safe_enum
-@extensible_enum
-class AllocationLifetime(aenum.AutoNumberEnum):
-    """ Options for allocation span (when to allocate/deallocate) of data. """
+class Language(ExtensibleAttributeEnum):
+    """Available programming languages for SDFG tasklets."""
 
-    Scope = ()  #: Allocated/Deallocated on innermost scope start/end
-    State = ()  #: Allocated throughout the containing state
-    SDFG = ()  #: Allocated throughout the innermost SDFG (possibly nested)
-    Global = ()  #: Allocated throughout the entire program (outer SDFG)
-    Persistent = ()  #: Allocated throughout multiple invocations (init/exit)
-    External = ()  #: Allocated and managed outside the generated code
+    Python = auto()
+    CPP = auto()
+    OpenCL = auto()
+    SystemVerilog = auto()
+    MLIR = auto()
 
 
 @undefined_safe_enum
-@extensible_enum
-class Language(aenum.AutoNumberEnum):
-    """ Available programming languages for SDFG tasklets. """
+class InstrumentationType(ExtensibleAttributeEnum):
+    """Types of instrumentation providers."""
 
-    Python = ()
-    CPP = ()
-    OpenCL = ()
-    SystemVerilog = ()
-    MLIR = ()
-
-
-@undefined_safe_enum
-@extensible_enum
-class InstrumentationType(aenum.AutoNumberEnum):
-    """ Types of instrumentation providers. """
-
-    No_Instrumentation = ()
-    Timer = ()
-    PAPI_Counters = ()
-    LIKWID_CPU = ()
-    LIKWID_GPU = ()
-    GPU_Events = ()
-    FPGA = ()
+    No_Instrumentation = auto()
+    Timer = auto()
+    PAPI_Counters = auto()
+    LIKWID_CPU = auto()
+    LIKWID_GPU = auto()
+    GPU_Events = auto()
+    GPU_TX_MARKERS = auto()
 
 
 @undefined_safe_enum
-@extensible_enum
-class DataInstrumentationType(aenum.AutoNumberEnum):
-    """ Types of data container instrumentation providers. """
+class DataInstrumentationType(ExtensibleAttributeEnum):
+    """Types of data container instrumentation providers."""
 
-    No_Instrumentation = ()
-    Save = ()
-    Restore = ()
+    No_Instrumentation = auto()
+    Save = auto()
+    Restore = auto()
 
 
-@undefined_safe_enum
-@extensible_enum
-class TilingType(aenum.AutoNumberEnum):
-    """ Available tiling types in a `StripMining` transformation. """
+class TilingType(Enum):
+    """Available tiling types in a `StripMining` transformation."""
 
-    Normal = ()
-    CeilRange = ()
-    NumberOfTiles = ()
+    Normal = auto()
+    CeilRange = auto()
+    NumberOfTiles = auto()
 
 
 # Maps from ScheduleType to default StorageType
@@ -195,14 +303,15 @@ SCOPEDEFAULT_STORAGE = {
     ScheduleType.MPI: StorageType.CPU_Heap,
     ScheduleType.CPU_Multicore: StorageType.Register,
     ScheduleType.CPU_Persistent: StorageType.CPU_Heap,
-    ScheduleType.GPU_Default: StorageType.GPU_Global,
     ScheduleType.GPU_Persistent: StorageType.GPU_Global,
     ScheduleType.GPU_Device: StorageType.GPU_Shared,
+    ScheduleType.GPU_Chiplet: StorageType.GPU_Global,
+    ScheduleType.GPU_ThreadBlockCluster: StorageType.GPU_Shared,
     ScheduleType.GPU_ThreadBlock: StorageType.Register,
     ScheduleType.GPU_ThreadBlock_Dynamic: StorageType.Register,
-    ScheduleType.FPGA_Device: StorageType.FPGA_Global,
+    ScheduleType.GPU_Warp: StorageType.Register,
     ScheduleType.SVE_Map: StorageType.CPU_Heap,
-    ScheduleType.Snitch: StorageType.Snitch_TCDM
+    ScheduleType.Snitch: StorageType.Snitch_TCDM,
 }
 
 # Maps from ScheduleType to default ScheduleType for sub-scopes
@@ -213,17 +322,16 @@ SCOPEDEFAULT_SCHEDULE = {
     ScheduleType.MPI: ScheduleType.CPU_Multicore,
     ScheduleType.CPU_Multicore: ScheduleType.Sequential,
     ScheduleType.CPU_Persistent: ScheduleType.CPU_Multicore,
-    ScheduleType.Unrolled: ScheduleType.CPU_Multicore,
-    ScheduleType.GPU_Default: ScheduleType.GPU_Device,
     ScheduleType.GPU_Persistent: ScheduleType.GPU_Device,
     ScheduleType.GPU_Device: ScheduleType.GPU_ThreadBlock,
     ScheduleType.GPU_ThreadBlock: ScheduleType.Sequential,
     ScheduleType.GPU_ThreadBlock_Dynamic: ScheduleType.Sequential,
-    ScheduleType.FPGA_Device: ScheduleType.FPGA_Device,
-    ScheduleType.FPGA_Multi_Pumped: ScheduleType.FPGA_Device,
+    ScheduleType.GPU_Chiplet: ScheduleType.GPU_ThreadBlock,
+    ScheduleType.GPU_ThreadBlockCluster: ScheduleType.GPU_ThreadBlock,
+    ScheduleType.GPU_Warp: ScheduleType.Sequential,
     ScheduleType.SVE_Map: ScheduleType.Sequential,
     ScheduleType.Snitch: ScheduleType.Snitch,
-    ScheduleType.Snitch_Multicore: ScheduleType.Snitch_Multicore
+    ScheduleType.Snitch_Multicore: ScheduleType.Snitch_Multicore,
 }
 
 # Maps from StorageType to a preferred ScheduleType for helping determine schedules.
@@ -234,7 +342,6 @@ STORAGEDEFAULT_SCHEDULE = {
     StorageType.CPU_ThreadLocal: ScheduleType.CPU_Multicore,
     StorageType.GPU_Global: ScheduleType.GPU_Device,
     StorageType.GPU_Shared: ScheduleType.GPU_ThreadBlock,
-    StorageType.FPGA_Global: ScheduleType.FPGA_Device,
     StorageType.SVE_Register: ScheduleType.SVE_Map,
 }
 
@@ -246,9 +353,9 @@ _CTYPES = {
     complex: "dace::complex64",
     bool: "bool",
     numpy.bool_: "bool",
-    numpy.int8: "char",
-    numpy.int16: "short",
-    numpy.int32: "int",
+    numpy.int8: "int8_t",
+    numpy.int16: "int16_t",
+    numpy.int32: "int32_t",
     numpy.intc: "int",
     numpy.int64: "int64_t",
     numpy.uint8: "uint8_t",
@@ -257,72 +364,13 @@ _CTYPES = {
     numpy.uintc: "dace::uint",
     numpy.uint64: "uint64_t",
     numpy.float16: "dace::float16",
+    ml_dtypes.bfloat16: "dace::bfloat16",
+    ml_dtypes.float8_e4m3fn: "dace::float8_e4m3fn",
+    ml_dtypes.float8_e5m2: "dace::float8_e5m2",
     numpy.float32: "float",
     numpy.float64: "double",
     numpy.complex64: "dace::complex64",
     numpy.complex128: "dace::complex128",
-}
-
-# Translation of types to OpenCL types
-_OCL_TYPES = {
-    None: "void",
-    int: "int",
-    float: "float",
-    bool: "bool",
-    numpy.bool_: "bool",
-    numpy.int8: "char",
-    numpy.int16: "short",
-    numpy.int32: "int",
-    numpy.intc: "int",
-    numpy.int64: "long",
-    numpy.uint8: "uchar",
-    numpy.uint16: "ushort",
-    numpy.uint32: "uint",
-    numpy.uint64: "ulong",
-    numpy.uintc: "uint",
-    numpy.float32: "float",
-    numpy.float64: "double",
-    numpy.complex64: "complex float",
-    numpy.complex128: "complex double",
-}
-
-_CTYPES_TO_OCLTYPES = {
-    "void": "void",
-    "int": "int",
-    "float": "float",
-    "double": "double",
-    "dace::complex64": "complex float",
-    "dace::complex128": "complex double",
-    "bool": "bool",
-    "char": "char",
-    "short": "short",
-    "int": "int",
-    "int64_t": "long",
-    "uint8_t": "uchar",
-    "uint16_t": "ushort",
-    "uint32_t": "uint",
-    "dace::uint": "uint",
-    "uint64_t": "ulong",
-    "dace::float16": "half",
-}
-
-# Translation of types to OpenCL vector types
-_OCL_VECTOR_TYPES = {
-    numpy.int8: "char",
-    numpy.uint8: "uchar",
-    numpy.int16: "short",
-    numpy.uint16: "ushort",
-    numpy.int32: "int",
-    numpy.intc: "int",
-    numpy.uint32: "uint",
-    numpy.uintc: "uint",
-    numpy.int64: "long",
-    numpy.uint64: "ulong",
-    numpy.float16: "half",
-    numpy.float32: "float",
-    numpy.float64: "double",
-    numpy.complex64: "complex float",
-    numpy.complex128: "complex double",
 }
 
 # Translation of types to ctypes types
@@ -348,6 +396,10 @@ _FFI_CTYPES = {
     numpy.float64: ctypes.c_double,
     numpy.complex64: ctypes.c_uint64,
     numpy.complex128: ctypes.c_longdouble,
+    # Low-precision types: marshalled as their raw integer storage.
+    ml_dtypes.bfloat16: ctypes.c_uint16,
+    ml_dtypes.float8_e4m3fn: ctypes.c_uint8,
+    ml_dtypes.float8_e5m2: ctypes.c_uint8,
 }
 
 # Number of bytes per data type
@@ -373,16 +425,25 @@ _BYTES = {
     numpy.float64: 8,
     numpy.complex64: 8,
     numpy.complex128: 16,
+    ml_dtypes.bfloat16: 2,
+    ml_dtypes.float8_e4m3fn: 1,
+    ml_dtypes.float8_e5m2: 1,
+}
+
+#: Width of Python's scalar types, per ``compiler.default_data_types``.
+_DEFAULT_DATA_TYPES = {
+    "python": {int: numpy.int64, float: numpy.float64, complex: numpy.complex128},
+    "c": {int: numpy.int32, float: numpy.float32, complex: numpy.complex64},
 }
 
 
-class typeclass(object):
-    """ An extension of types that enables their use in DaCe.
+class typeclass:
+    """An extension of types that enables their use in DaCe.
 
-        These types are defined for three reasons:
-            1. Controlling DaCe types
-            2. Enabling declaration syntax: `dace.float32[M,N]`
-            3. Enabling extensions such as `dace.struct` and `dace.vector`
+    These types are defined for three reasons:
+        1. Controlling DaCe types
+        2. Enabling declaration syntax: `dace.float32[M,N]`
+        3. Enabling extensions such as `dace.struct` and `dace.vector`
     """
 
     def __init__(self, wrapped_type, typename=None):
@@ -394,37 +455,26 @@ class typeclass(object):
                 else:
                     wrapped_type = getattr(numpy, wrapped_type)
             except AttributeError:
-                raise ValueError("Unknown type: {}".format(wrapped_type))
+                raise ValueError(f"Unknown type: {wrapped_type}")
 
-        config_data_types = Config.get('compiler', 'default_data_types')
-
-        if wrapped_type is int:
-            if config_data_types.lower() == 'python':
-                wrapped_type = numpy.int64
-            elif config_data_types.lower() == 'c':
-                wrapped_type = numpy.int32
-            else:
-                raise NameError("Unknown configuration for default_data_types: {}".format(config_data_types))
-        elif wrapped_type is float:
-            if config_data_types.lower() == 'python':
-                wrapped_type = numpy.float64
-            elif config_data_types.lower() == 'c':
-                wrapped_type = numpy.float32
-            else:
-                raise NameError("Unknown configuration for default_data_types: {}".format(config_data_types))
-        elif wrapped_type is complex:
-            if config_data_types.lower() == 'python':
-                wrapped_type = numpy.complex128
-            elif config_data_types.lower() == 'c':
-                wrapped_type = numpy.complex64
-            else:
-                raise NameError("Unknown configuration for default_data_types: {}".format(config_data_types))
-        elif wrapped_type is bool:
+        # Only Python's scalar types consult the configuration; every other type paid the lookup.
+        if wrapped_type is int or wrapped_type is float or wrapped_type is complex:
+            config_data_types = Config.get("compiler", "default_data_types")
+            widths = _DEFAULT_DATA_TYPES.get(config_data_types.lower())
+            if widths is None:
+                raise NameError(f"Unknown configuration for default_data_types: {config_data_types}")
+            wrapped_type = widths[wrapped_type]
+        elif wrapped_type is builtins.bool:
+            # This module rebinds ``bool`` to a typeclass below, so name the builtin explicitly.
             wrapped_type = numpy.bool_
-        elif getattr(wrapped_type, '__name__', '') == 'bool_' and typename is None:
-            typename = 'bool'
+        elif getattr(wrapped_type, "__name__", "") == "bool_" and typename is None:
+            typename = "bool"
         elif wrapped_type is type(None):
             wrapped_type = None
+        elif wrapped_type is Float:
+            wrapped_type = float
+        elif wrapped_type is Integer:
+            wrapped_type = int
 
         self.type = wrapped_type  # Type in Python
         self.ctype = _CTYPES[wrapped_type]  # Type in C
@@ -432,17 +482,16 @@ class typeclass(object):
         self.dtype = self  # For compatibility support with numpy
         self.bytes = _BYTES[wrapped_type]  # Number of bytes for this type
         self.typename = typename
-        self.const = False  # Whether this type is constant (e.g., `const int`) in code generation
 
     def __hash__(self):
         return hash((self.type, self.ctype))
 
     def to_string(self):
-        """ A Numpy-like string-representation of the underlying data type. """
+        """A Numpy-like string-representation of the underlying data type."""
         return self.typename or self.type.__name__
 
     def as_ctypes(self):
-        """ Returns the ctypes version of the typeclass. """
+        """Returns the ctypes version of the typeclass."""
         return _FFI_CTYPES[self.type]
 
     def as_numpy_dtype(self):
@@ -469,22 +518,30 @@ class typeclass(object):
         return self.type(*args, **kwargs)
 
     def __eq__(self, other):
-        return other is not None and self.ctype == other.ctype
+        return other is not None and self.ctype == getattr(other, "ctype", False)
 
     def __ne__(self, other):
-        return other is not None and self.ctype != other.ctype
+        return other is not None and self.ctype != getattr(other, "ctype", False)
+
+    def __or__(self, other):
+        """Enables PEP 604 union type hints, e.g., ``dace.float64 | None``."""
+        # NOTE: ``self | other`` would recurse into this method
+        return Union[self, other]  # noqa: UP007
+
+    def __ror__(self, other):
+        return Union[other, self]  # noqa: UP007
 
     def __getitem__(self, s):
-        """ This is syntactic sugar that allows us to define an array type
-            with the following syntax: ``dace.uint32[N,M]``
+        """This is syntactic sugar that allows us to define an array type
+        with the following syntax: ``dace.uint32[N,M]``
 
-            :return: A ``data.Array`` data descriptor.
+        :return: A ``data.Array`` data descriptor.
         """
         from dace import data
 
         if isinstance(s, list) or isinstance(s, tuple):
             return data.Array(self, tuple(s))
-        return data.Array(self, (s, ))
+        return data.Array(self, (s,))
 
     def __repr__(self):
         return self.ctype
@@ -497,14 +554,8 @@ class typeclass(object):
     def veclen(self):
         return 1
 
-    @property
-    def ocltype(self):
-        return _OCL_TYPES[self.type]
-
     def as_arg(self, name):
-        if self.const:
-            return 'const ' + self.ctype + ' ' + name
-        return self.ctype + ' ' + name
+        return self.ctype + " " + name
 
 
 def max_value(dtype: typeclass):
@@ -517,7 +568,7 @@ def max_value(dtype: typeclass):
     elif numpy.issubdtype(nptype, numpy.floating):
         return numpy.finfo(nptype).max
 
-    raise TypeError('Unsupported type "%s" for maximum' % dtype)
+    raise TypeError(f'Unsupported type "{dtype}" for maximum')
 
 
 def min_value(dtype: typeclass):
@@ -530,7 +581,7 @@ def min_value(dtype: typeclass):
     elif numpy.issubdtype(nptype, numpy.floating):
         return numpy.finfo(nptype).min
 
-    raise TypeError('Unsupported type "%s" for minimum' % dtype)
+    raise TypeError(f'Unsupported type "{dtype}" for minimum')
 
 
 def reduction_identity(dtype: typeclass, red: ReductionType) -> Any:
@@ -575,8 +626,9 @@ def result_type_of(lhs, *rhs):
 
     # Extract the type if symbolic or data
     from dace.data import Data
-    lhs = lhs.dtype if (type(lhs).__name__ == 'symbol' or isinstance(lhs, Data)) else lhs
-    rhs = rhs.dtype if (type(rhs).__name__ == 'symbol' or isinstance(rhs, Data)) else rhs
+
+    lhs = lhs.dtype if (type(lhs).__name__ == "symbol" or isinstance(lhs, Data)) else lhs
+    rhs = rhs.dtype if (type(rhs).__name__ == "symbol" or isinstance(rhs, Data)) else rhs
 
     if lhs == rhs:
         return lhs  # Types are the same, return either
@@ -622,39 +674,49 @@ def result_type_of(lhs, *rhs):
     if numpy.issubdtype(rhs_, numpy.integer):
         return lhs
     # Both sides are floating point numbers
+    # A complex type is not simply a wider float: half its width is the imaginary part, so its real
+    # component is only ``itemsize // 2``. Comparing byte widths alone therefore ties complex64 with
+    # float64 and lets argument order settle it -- ``result_type_of(complex64, double)`` answered
+    # ``double`` and dropped the imaginary part, while the same two the other way round answered
+    # ``complex64`` and dropped half the real precision. Where exactly one side is complex, take
+    # numpy's rule: the result is complex and wide enough for the other side's precision.
+    if numpy.issubdtype(lhs_, numpy.complexfloating) != numpy.issubdtype(rhs_, numpy.complexfloating):
+        return typeclass(numpy.promote_types(lhs_, rhs_).type)
     if size_lhs > size_rhs:
         return lhs
     return rhs  # RHS is bigger
 
 
 class opaque(typeclass):
-    """ A data type for an opaque object, useful for C bindings/libnodes, i.e., MPI_Request. """
+    """A data type for an opaque object, useful for C bindings/libnodes, i.e., MPI_Request."""
 
     def __init__(self, typename):
         self.type = typename
         self.ctype = typename
         self.ctype_unaligned = typename
         self.dtype = self
-        self.const = False
 
     def to_json(self):
-        return {'type': 'opaque', 'ctype': self.ctype}
+        return {"type": "opaque", "ctype": self.ctype}
 
     @staticmethod
     def from_json(json_obj, context=None):
-        if json_obj['type'] != 'opaque':
+        if json_obj["type"] != "opaque":
             raise TypeError("Invalid type for opaque object")
 
         try:
-            typeclass = json_to_typeclass(json_obj['ctype'], context)
+            typeclass = json_to_typeclass(json_obj["ctype"], context)
             return typeclass()
         except KeyError:
-            typeclass = json_obj['ctype']
+            typeclass = json_obj["ctype"]
 
         return opaque(typeclass)
 
+    def to_string(self) -> str:
+        return self.ctype
+
     def as_ctypes(self):
-        """ Returns the ctypes version of the typeclass. """
+        """Returns the ctypes version of the typeclass."""
         return self
 
     def as_numpy_dtype(self):
@@ -662,10 +724,10 @@ class opaque(typeclass):
 
 
 class pointer(typeclass):
-    """ A data type for a pointer to an existing typeclass.
+    """A data type for a pointer to an existing typeclass.
 
-        Example use:
-            `dace.pointer(dace.struct(x=dace.float32, y=dace.float32))`. """
+    Example use:
+        `dace.pointer(dace.struct(x=dace.float32, y=dace.float32))`."""
 
     def __init__(self, wrapped_typeclass):
         self._typeclass = wrapped_typeclass
@@ -676,23 +738,20 @@ class pointer(typeclass):
         self.dtype = self
 
     def to_json(self):
-        return {'type': 'pointer', 'dtype': self._typeclass.to_json()}
+        return {"type": "pointer", "dtype": self._typeclass.to_json()}
 
     @staticmethod
     def from_json(json_obj, context=None):
-        if json_obj['type'] != 'pointer':
+        if json_obj["type"] != "pointer":
             raise TypeError("Invalid type for pointer")
 
-        if json_obj['dtype'] is None:
+        if json_obj["dtype"] is None:
             return pointer(typeclass(None))
 
-        return pointer(json_to_typeclass(json_obj['dtype'], context))
-
-    def as_arg(self, name):
-        return self._typeclass.as_arg('* ' + name)
+        return pointer(json_to_typeclass(json_obj["dtype"], context))
 
     def as_ctypes(self):
-        """ Returns the ctypes version of the typeclass. """
+        """Returns the ctypes version of the typeclass."""
         if isinstance(self._typeclass, struct):
             return ctypes.POINTER(self._typeclass.as_ctypes())
         return ctypes.POINTER(_FFI_CTYPES[self.type])
@@ -701,20 +760,8 @@ class pointer(typeclass):
         return numpy.dtype(self.as_ctypes())
 
     @property
-    def const(self):
-        return self._typeclass.const
-
-    @const.setter
-    def const(self, value):
-        self._typeclass.const = value
-
-    @property
     def base_type(self):
         return self._typeclass
-
-    @property
-    def ocltype(self):
-        return f"{self.base_type.ocltype}*"
 
 
 class vector(typeclass):
@@ -730,34 +777,29 @@ class vector(typeclass):
         self._veclen = vector_length
         self.bytes = dtype.bytes * vector_length
         self.dtype = self
-        self.const = False  # Whether this type is constant (e.g., `const int`) in code generation
 
     def to_json(self):
-        return {'type': 'vector', 'dtype': self.vtype.to_json(), 'elements': str(self.veclen)}
+        return {"type": "vector", "dtype": self.vtype.to_json(), "elements": str(self.veclen)}
 
     @staticmethod
     def from_json(json_obj, context=None):
         from dace.symbolic import pystr_to_symbolic
-        return vector(json_to_typeclass(json_obj['dtype'], context), pystr_to_symbolic(json_obj['elements']))
+
+        return vector(json_to_typeclass(json_obj["dtype"], context), pystr_to_symbolic(json_obj["elements"]))
 
     @property
     def ctype(self):
-        return "dace::vec<%s, %s>" % (self.vtype.ctype, self.veclen)
-
-    @property
-    def ocltype(self):
-        if self.veclen > 1:
-            vectype = _OCL_VECTOR_TYPES[self.type]
-            return f"{vectype}{self.veclen}"
-        else:
-            return self.base_type.ocltype
+        return f"dace::vec<{self.vtype.ctype}, {self.veclen}>"
 
     @property
     def ctype_unaligned(self):
         return self.ctype
 
+    def to_string(self) -> str:
+        return f"vector({self.vtype.to_string()}, {self.veclen})"
+
     def as_ctypes(self):
-        """ Returns the ctypes version of the typeclass. """
+        """Returns the ctypes version of the typeclass."""
         return _FFI_CTYPES[self.type] * self.veclen
 
     def as_numpy_dtype(self):
@@ -790,7 +832,7 @@ class stringtype(pointer):
         return str(*args, **kwargs)
 
     def to_json(self):
-        return {'type': 'string'}
+        return {"type": "string"}
 
     @staticmethod
     def from_json(json_obj, context=None):
@@ -798,10 +840,12 @@ class stringtype(pointer):
 
 
 class struct(typeclass):
-    """ A data type for a struct of existing typeclasses.
+    """A data type for a struct of existing typeclasses.
 
-        Example use: `dace.struct(a=dace.int32, b=dace.float64)`.
+    Example use: `dace.struct(a=dace.int32, b=dace.float64)`.
     """
+
+    STRUCT_CTYPES: dict[str, ctypes.Structure] = {}
 
     def __init__(self, name, **fields_and_types):
         # self._data = fields_and_types
@@ -813,7 +857,15 @@ class struct(typeclass):
         self.ctype_unaligned = name
         self.dtype = self
         self._parse_field_and_types(**fields_and_types)
-        self.const = False  # Whether this type is constant (e.g., `const struct a`) in code generation
+
+    @classmethod
+    def __class_getitem__(cls, args):
+        if not isinstance(args, tuple) or len(args) != 2:
+            raise ValueError("struct type must be subscripted with (name, {field: type, ...})")
+        name, fields_and_types = args
+        if not isinstance(fields_and_types, dict):
+            raise ValueError("struct type must be subscripted with (name, {field: type, ...})")
+        return struct(name, **fields_and_types)
 
     @property
     def fields(self):
@@ -821,25 +873,22 @@ class struct(typeclass):
 
     def to_json(self):
         return {
-            'type': 'struct',
-            'name': self.name,
-            'data': [(k, v.to_json()) for k, v in self._data.items()],
-            'length': [(k, v) for k, v in self._length.items()],
-            'bytes': self.bytes
+            "type": "struct",
+            "name": self.name,
+            "data": [(k, v.to_json()) for k, v in self._data.items()],
+            "length": [(k, v) for k, v in self._length.items()],
+            "bytes": self.bytes,
         }
 
     @staticmethod
     def from_json(json_obj, context=None):
-        if json_obj['type'] != "struct":
+        if json_obj["type"] != "struct":
             raise TypeError("Invalid type for struct")
 
-        import dace.serialize  # Avoid import loop
-
-        ret = struct(json_obj['name'])
-        ret._data = {k: json_to_typeclass(v, context) for k, v in json_obj['data']}
-        ret._length = {k: v for k, v in json_obj['length']}
-        ret.bytes = json_obj['bytes']
-        ret.const = json_obj['const']
+        ret = struct(json_obj["name"])
+        ret._data = {k: json_to_typeclass(v, context) for k, v in json_obj["data"]}
+        ret._length = dict(json_obj["length"])
+        ret.bytes = json_obj["bytes"]
 
         return ret
 
@@ -868,10 +917,14 @@ class struct(typeclass):
                 self._data[k] = v
                 self.bytes += v.bytes
 
+    def to_string(self) -> str:
+        return self.name
+
     def as_ctypes(self):
-        """ Returns the ctypes version of the typeclass. """
-        if self in _FFI_CTYPES:
-            return _FFI_CTYPES[self]
+        """Returns the ctypes version of the typeclass."""
+        self_as_json = json.dumps(self.to_json(), sort_keys=True, separators=(",", ":"))
+        if self_as_json in struct.STRUCT_CTYPES:
+            return struct.STRUCT_CTYPES[self_as_json]
         # Populate the ctype fields for the struct class.
         fields = []
         for k, v in self._data.items():
@@ -885,9 +938,13 @@ class struct(typeclass):
             else:
                 fields.append((k, _FFI_CTYPES[v.type]))
         # Create new struct class.
-        struct_class = type("NewStructClass", (ctypes.Structure, ), {"_fields_": fields})
+        struct_class = type(self.name or "NewStructClass", (ctypes.Structure,), {"_fields_": fields})
         # NOTE: Each call to `type` returns a different class, so we need to cache it to ensure uniqueness.
-        _FFI_CTYPES[self] = struct_class
+        struct.STRUCT_CTYPES[self_as_json] = struct_class
+
+        if hasattr(self, "__descriptor__"):
+            struct_class.__descriptor__ = self.__descriptor__
+
         return struct_class
 
     def as_numpy_dtype(self):
@@ -898,7 +955,7 @@ class struct(typeclass):
 {typ}
 }};""".format(
             name=self.name,
-            typ='\n'.join(["    %s %s;" % (t.ctype, tname) for tname, t in self._data.items()]),
+            typ="\n".join([f"    {t.ctype} {tname};" for tname, t in self._data.items()]),
         )
 
 
@@ -910,7 +967,7 @@ class pyobject(opaque):
     """
 
     def __init__(self):
-        super().__init__('pyobject')
+        super().__init__("pyobject")
         self.bytes = ctypes.sizeof(ctypes.c_void_p)
         self.type = numpy.object_
 
@@ -945,17 +1002,19 @@ class compiletime:
 
     @staticmethod
     def __descriptor__():
-        raise ValueError('All compile-time arguments must be provided in order to compile the SDFG ahead-of-time.')
+        raise ValueError("All compile-time arguments must be provided in order to compile the SDFG ahead-of-time.")
 
 
 ####### Utility function ##############
 def ptrtonumpy(ptr, inner_ctype, shape):
     import ctypes
+
     return numpy.ctypeslib.as_array(ctypes.cast(ctypes.c_void_p(ptr), ctypes.POINTER(inner_ctype)), shape)
 
 
 def ptrtocupy(ptr, inner_ctype, shape):
     import cupy as cp
+
     umem = cp.cuda.UnownedMemory(ptr, 0, None)
     return cp.ndarray(shape=shape, dtype=inner_ctype, memptr=cp.cuda.MemoryPointer(umem, 0))
 
@@ -967,6 +1026,7 @@ class callback(typeclass):
 
     def __init__(self, return_types, *variadic_args):
         from dace import data
+
         if return_types is None:
             return_types = []
         elif not isinstance(return_types, (list, tuple, set)):
@@ -980,19 +1040,25 @@ class callback(typeclass):
             elif isinstance(arg, data.Data):
                 pass
             elif isinstance(arg, str):
-                arg = json_to_typeclass(arg)
+                arg = json_to_typeclass(arg, {"version": __version__})
             else:
-                raise TypeError("Cannot resolve type from: {}".format(arg))
+                raise TypeError(f"Cannot resolve type from: {arg}")
             self.input_types.append(arg)
         self.bytes = int64.bytes
         self.type = self
-        self.const = False  # Whether this type is constant (e.g., `const int`) in code generation
+
+    def to_string(self) -> str:
+        return "callback"
+
+    @property
+    def ctype(self) -> str:
+        return self.as_arg("").strip()
 
     def as_ctypes(self):
-        """ Returns the ctypes version of the typeclass. """
+        """Returns the ctypes version of the typeclass."""
         from dace import data
 
-        return_ctype = self.cfunc_return_type().as_ctypes()
+        return_ctype = self.cfunc_return_type().as_ctypes() if len(self.return_types) > 0 else None
         input_ctypes = []
 
         for some_arg in self.input_types:
@@ -1020,9 +1086,10 @@ class callback(typeclass):
         used within a `dace.tasklet` explicitly.
         """
         from dace import data
+
         if len(self.return_types) == 0 or self.return_types == [None]:
             return True
-        return (len(self.return_types) == 1 and isinstance(self.return_types[0], (typeclass, data.Scalar)))
+        return len(self.return_types) == 1 and isinstance(self.return_types[0], (typeclass, data.Scalar))
 
     def cfunc_return_type(self) -> typeclass:
         """
@@ -1063,22 +1130,28 @@ class callback(typeclass):
                     input_type_cstring.append(pointer(arg.dtype).ctype)
 
         retval = self.cfunc_return_type()
-        const = ' const ' if self.const else ''
-        return f'{retval} (*{const}{name})({", ".join(input_type_cstring)})'
+        return f"{retval} (*{name})({', '.join(input_type_cstring)})"
 
-    @property
-    def ctype(self):
-        return self.as_arg('')
-
-    def get_trampoline(self, pyfunc, other_arguments, refs):
+    def get_trampoline(self, pyfunc, other_arguments, refs, argument_to_pyobject):
         from functools import partial
+
         from dace import data, symbolic
 
         def _string_converter(a: str, *args):
-            tmp = ctypes.cast(a, ctypes.c_char_p).value.decode('utf-8')
+            tmp = ctypes.cast(a, ctypes.c_char_p).value.decode("utf-8")
             if tmp.startswith(chr(0xFFFF)):
-                return bytes(tmp[1:], 'utf-8')
+                return bytes(tmp[1:], "utf-8")
             return tmp
+
+        def _pyobject_converter(arg: data.Data, a: int, *args):
+            try:
+                if argument_to_pyobject is not None and a in argument_to_pyobject:
+                    # Avoid views of the same object from using the original one
+                    if arg.is_equivalent(argument_to_pyobject[a][1]):
+                        return argument_to_pyobject[a][0]
+            except TypeError:  # Unhashable type
+                pass
+            return data.make_reference_from_descriptor(arg, a, *args)
 
         inp_arraypos = []
         ret_arraypos = []
@@ -1090,7 +1163,7 @@ class callback(typeclass):
             if isinstance(arg, data.Array):
                 inp_arraypos.append(index)
                 inp_types_and_sizes.append((arg.dtype.as_ctypes(), arg.shape))
-                inp_converters.append(partial(data.make_reference_from_descriptor, arg))
+                inp_converters.append(partial(_pyobject_converter, arg))
             elif isinstance(arg, data.Scalar) and arg.dtype == string:
                 inp_arraypos.append(index)
                 inp_types_and_sizes.append((ctypes.c_char_p, []))
@@ -1110,11 +1183,11 @@ class callback(typeclass):
             if isinstance(arg, data.Array):
                 ret_arraypos.append(index + offset)
                 ret_types_and_sizes.append((arg.dtype.as_ctypes(), arg.shape))
-                ret_converters.append(partial(data.make_reference_from_descriptor, arg))
+                ret_converters.append(partial(_pyobject_converter, arg))
             elif isinstance(arg, data.Scalar) and arg.dtype == string:
                 ret_arraypos.append(index + offset)
                 ret_types_and_sizes.append((ctypes.c_char_p, []))
-                ret_converters.append(lambda a, *args: ctypes.cast(a, ctypes.c_char_p).value.decode('utf-8'))
+                ret_converters.append(lambda a, *args: ctypes.cast(a, ctypes.c_char_p).value.decode("utf-8"))
             elif isinstance(arg, data.Scalar) and isinstance(arg.dtype, pointer):
                 ret_arraypos.append(index + offset)
                 ret_types_and_sizes.append((ctypes.c_void_p, []))
@@ -1123,18 +1196,18 @@ class callback(typeclass):
                 ret_arraypos.append(index + offset)
                 ret_types_and_sizes.append((ctypes.py_object, []))
                 ret_converters.append(lambda a, *args: a)
+            elif not self.is_scalar_function():
+                ret_arraypos.append(index + offset)
+                ret_types_and_sizes.append((arg.dtype.as_ctypes(), arg.shape))
+                ret_converters.append(partial(_pyobject_converter, arg))
             else:
-                if not self.is_scalar_function():
-                    ret_arraypos.append(index + offset)
-                    ret_types_and_sizes.append((arg.dtype.as_ctypes(), arg.shape))
-                    ret_converters.append(partial(data.make_reference_from_descriptor, arg))
-                else:
-                    ret_converters.append(lambda a, *args: a)
+                ret_converters.append(lambda a, *args: a)
         if len(inp_arraypos) == 0 and len(ret_arraypos) == 0:
             return pyfunc
 
-        def trampoline(orig_function, indices, data_types_and_sizes, ret_indices, ret_data_types_and_sizes,
-                       *other_inputs):
+        def trampoline(
+            orig_function, indices, data_types_and_sizes, ret_indices, ret_data_types_and_sizes, *other_inputs
+        ):
             last_input = len(other_inputs)
             if ret_indices:
                 last_input = ret_indices[0]
@@ -1169,7 +1242,8 @@ class callback(typeclass):
             if ret_indices:
                 ret = orig_function(*list_of_other_inputs)
                 if len(list_of_outputs) == 0:
-                    refs.append(ret)  # Keep reference so that garbage collection does not free object
+                    if refs is not None:
+                        refs.append(ret)  # Keep reference so that garbage collection does not free object
                     return ret_converters[0](ret, other_arguments)
                 elif len(list_of_outputs) == 1:
                     ret = [ret]
@@ -1177,7 +1251,8 @@ class callback(typeclass):
                     if v is not None:  # Was converted to an assignable pointer
                         v[:] = r
 
-                    refs.append(r)  # Keep reference so that garbage collection does not free object
+                    if refs is not None:
+                        refs.append(r)  # Keep reference so that garbage collection does not free object
                 return
             return orig_function(*list_of_other_inputs)
 
@@ -1189,23 +1264,25 @@ class callback(typeclass):
     def to_json(self):
         if self.return_types:
             return {
-                'type': 'callback',
-                'arguments': [i.to_json() for i in self.input_types],
-                'returntypes': [r.to_json() for r in self.return_types]
+                "type": "callback",
+                "arguments": [i.to_json() for i in self.input_types],
+                "returntypes": [r.to_json() for r in self.return_types],
             }
-        return {'type': 'callback', 'arguments': [i.to_json() for i in self.input_types], 'returntypes': []}
+        return {"type": "callback", "arguments": [i.to_json() for i in self.input_types], "returntypes": []}
 
     @staticmethod
     def from_json(json_obj, context=None):
-        if json_obj['type'] != "callback":
+        if json_obj["type"] != "callback":
             raise TypeError("Invalid type for callback")
 
-        rettypes = json_obj['returntypes']
+        rettypes = json_obj["returntypes"]
 
         import dace.serialize  # Avoid import loop
 
-        return callback([json_to_typeclass(rettype) if rettype else None for rettype in rettypes],
-                        *(dace.serialize.from_json(arg, context) for arg in json_obj['arguments']))
+        return callback(
+            [json_to_typeclass(rettype, context) if rettype else None for rettype in rettypes],
+            *(dace.serialize.from_json(arg, context) for arg in json_obj["arguments"]),
+        )
 
     def __str__(self):
         return "dace.callback"
@@ -1252,50 +1329,74 @@ _CONSTANT_TYPES = [
 
 
 def isconstant(var):
-    """ Returns True if a variable is designated a constant (i.e., that can be
-        directly generated in code).
+    """Returns True if a variable is designated a constant (i.e., that can be
+    directly generated in code).
     """
     return type(var) in _CONSTANT_TYPES
 
 
-bool_ = typeclass(numpy.bool_, 'bool')
-int8 = typeclass(numpy.int8)
-int16 = typeclass(numpy.int16)
-int32 = typeclass(numpy.int32)
-int64 = typeclass(numpy.int64)
-uintp = typeclass(numpy.uintp)
-uint8 = typeclass(numpy.uint8)
-uint16 = typeclass(numpy.uint16)
-uint32 = typeclass(numpy.uint32)
-uint64 = typeclass(numpy.uint64)
-float16 = typeclass(numpy.float16)
-float32 = typeclass(numpy.float32)
-float64 = typeclass(numpy.float64)
-complex64 = typeclass(numpy.complex64)
-complex128 = typeclass(numpy.complex128)
-string = stringtype()
-MPI_Request = opaque('MPI_Request')
+if TYPE_CHECKING:
+    # Type stubs for type checkers
+    import numpy.typing as npt
+    from typing_extensions import Self
 
+    # fmt: off
+    # Type stub base: NDArray that accepts symbolic shape subscripts like [M, N].
+    class _DaCeArray(npt.NDArray):
+        def __class_getitem__(cls, item: object) -> type[Self]: ...
 
-@undefined_safe_enum
-@extensible_enum
-class Typeclasses(aenum.AutoNumberEnum):
-    bool = bool
-    bool_ = bool_
-    int8 = int8
-    int16 = int16
-    int32 = int32
-    int64 = int64
-    uint8 = uint8
-    uint16 = uint16
-    uint32 = uint32
-    uint64 = uint64
-    float16 = float16
-    float32 = float32
-    float64 = float64
-    complex64 = complex64
-    complex128 = complex128
-
+    # DaCe scalar types: when subscripted, behave as typed NDArrays
+    class bool_(_DaCeArray, npt.NDArray[numpy.bool_]): ...
+    class int8(_DaCeArray, npt.NDArray[numpy.int8]): ...
+    class int16(_DaCeArray, npt.NDArray[numpy.int16]): ...
+    class int32(_DaCeArray, npt.NDArray[numpy.int32]): ...
+    class int64(_DaCeArray, npt.NDArray[numpy.int64]): ...
+    class uintp(_DaCeArray, npt.NDArray[numpy.uintp]): ...
+    class uint8(_DaCeArray, npt.NDArray[numpy.uint8]): ...
+    class uint16(_DaCeArray, npt.NDArray[numpy.uint16]): ...
+    class uint32(_DaCeArray, npt.NDArray[numpy.uint32]): ...
+    class uint64(_DaCeArray, npt.NDArray[numpy.uint64]): ...
+    class float16(_DaCeArray, npt.NDArray[numpy.float16]): ...
+    class bfloat16(_DaCeArray, npt.NDArray): ...
+    class float8_e4m3fn(_DaCeArray, npt.NDArray): ...
+    class float8_e5m2(_DaCeArray, npt.NDArray): ...
+    class float32(_DaCeArray, npt.NDArray[numpy.float32]): ...
+    class float64(_DaCeArray, npt.NDArray[numpy.float64]): ...
+    class complex64(_DaCeArray, npt.NDArray[numpy.complex64]): ...
+    class complex128(_DaCeArray, npt.NDArray[numpy.complex128]): ...
+    class string(_DaCeArray, npt.NDArray[numpy.str_]): ...
+    class vector(_DaCeArray, npt.NDArray[numpy.void]): ...
+    class MPI_Request(_DaCeArray, npt.NDArray[numpy.void]): ...
+    class gpuStream_t(_DaCeArray, npt.NDArray[numpy.void]): ...
+    # fmt: on
+else:
+    # Runtime definitions
+    bool_ = typeclass(numpy.bool_, "bool")
+    int8 = typeclass(numpy.int8)
+    int16 = typeclass(numpy.int16)
+    int32 = typeclass(numpy.int32)
+    int64 = typeclass(numpy.int64)
+    uintp = typeclass(numpy.uintp)
+    uint8 = typeclass(numpy.uint8)
+    uint16 = typeclass(numpy.uint16)
+    uint32 = typeclass(numpy.uint32)
+    uint64 = typeclass(numpy.uint64)
+    float16 = typeclass(numpy.float16)
+    # Low-precision types backed by ml_dtypes scalars (numpy-registered), named
+    # verbatim as ml_dtypes names them. E4M3 is the finite ``fn`` variant
+    # (max +-448, no inf) -- the hardware E4M3 of NVIDIA __nv_fp8_e4m3 / AMD /
+    # OCP training. Backed by dace::bfloat16 / dace::float8_e4m3fn / dace::float8_e5m2 in
+    # runtime/include/dace/types.h -- bit-identical to the CUDA/HIP native types.
+    bfloat16 = typeclass(ml_dtypes.bfloat16)
+    float8_e4m3fn = typeclass(ml_dtypes.float8_e4m3fn)
+    float8_e5m2 = typeclass(ml_dtypes.float8_e5m2)
+    float32 = typeclass(numpy.float32)
+    float64 = typeclass(numpy.float64)
+    complex64 = typeclass(numpy.complex64)
+    complex128 = typeclass(numpy.complex128)
+    string = stringtype()
+    MPI_Request = opaque("MPI_Request")
+    gpuStream_t = opaque("gpuStream_t")
 
 _bool = bool
 
@@ -1318,18 +1419,25 @@ def dtype_to_typeclass(dtype=None):
         numpy.uint64: uint64,
         numpy.uintc: uint32,
         numpy.float16: float16,
+        ml_dtypes.bfloat16: bfloat16,
+        ml_dtypes.float8_e4m3fn: float8_e4m3fn,
+        ml_dtypes.float8_e5m2: float8_e5m2,
         numpy.float32: float32,
         numpy.float64: float64,
         numpy.complex64: complex64,
         numpy.complex128: complex128,
         # FIXME
         numpy.longlong: int64,
-        numpy.ulonglong: uint64
+        numpy.ulonglong: uint64,
     }
     if dtype is None:
         return DTYPE_TO_TYPECLASS
     return DTYPE_TO_TYPECLASS[dtype]
 
+
+FLOAT_TYPES = {float64, float32, float16, bfloat16, float8_e4m3fn, float8_e5m2}
+
+INT_TYPES = {int8, int16, int32, int64, uintp, uint8, uint16, uint32, uint64}
 
 # Since this overrides the builtin bool, this should be after the
 # DTYPE_TO_TYPECLASS dictionary
@@ -1347,18 +1455,98 @@ TYPECLASS_TO_STRING = {
     int32: "dace::int32",
     int64: "dace::int64",
     float16: "dace::float16",
+    bfloat16: "dace::bfloat16",
+    float8_e4m3fn: "dace::float8_e4m3fn",
+    float8_e5m2: "dace::float8_e5m2",
     float32: "dace::float32",
     float64: "dace::float64",
     complex64: "dace::complex64",
-    complex128: "dace::complex128"
+    complex128: "dace::complex128",
+}
+
+TYPECLASS_TO_LITERAL_SUFFIX = {
+    int8: "i8",
+    int16: "i16",
+    int32: "i32",
+    int64: "i64",
+    uint8: "u8",
+    uint16: "u16",
+    uint32: "u32",
+    uint64: "u64",
+    float16: "f16",
+    bfloat16: "bf16",
+    float8_e4m3fn: "e4m3fn",
+    float8_e5m2: "e5m2",
+    float32: "f32",
+    float64: "f64",
+}
+
+LITERAL_SUFFIX_TO_TYPECLASS = {v: k for k, v in TYPECLASS_TO_LITERAL_SUFFIX.items()}
+
+# Inverse of _CTYPES for numeric types, to parse C++ cast fallbacks.
+CTYPE_TO_TYPECLASS = {
+    ctype: dtype_to_typeclass(nptype)
+    for nptype, ctype in _CTYPES.items()
+    if nptype is not None and (numpy.issubdtype(nptype, numpy.integer) or numpy.issubdtype(nptype, numpy.floating))
+}
+
+TYPECLASS_TO_CPP_LITERAL_SUFFIX = {
+    float32: "f",
+    uint32: "U",
+    int64: "LL",
+    uint64: "ULL",
 }
 
 TYPECLASS_STRINGS = [
-    "int", "float", "complex", "bool", "bool_", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32",
-    "uint64", "float16", "float32", "float64", "complex64", "complex128"
+    "int",
+    "float",
+    "complex",
+    "bool",
+    "bool_",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+    "float16",
+    "bfloat16",
+    "float8_e4m3fn",
+    "float8_e5m2",
+    "float32",
+    "float64",
+    "complex64",
+    "complex128",
 ]
 
 INTEGER_TYPES = [bool, bool_, int8, int16, int32, int64, uint8, uint16, uint32, uint64]
+
+
+def typeclass_to_literal_suffix(dtype):
+    return TYPECLASS_TO_LITERAL_SUFFIX[dtype]
+
+
+def literal_suffix_to_typeclass(suffix):
+    return LITERAL_SUFFIX_TO_TYPECLASS[suffix]
+
+
+def cpp_typed_literal(value, dtype):
+    """Format a typed constant as a native C++ literal when possible.
+
+    :param value: Constant value to emit.
+    :param dtype: DaCe typeclass of the constant.
+    :return: C++ literal string such as ``'1ULL'`` or ``'1.5f'``, or
+             ``None`` if the dtype should be emitted via an explicit cast.
+    """
+    suffix = TYPECLASS_TO_CPP_LITERAL_SUFFIX.get(dtype, "")
+    if not suffix:
+        return None
+    if dtype == float32:
+        return f"{float(value)}{suffix}"
+    return f"{int(value)}{suffix}"
+
 
 #######################################################
 # Allowed types
@@ -1371,18 +1559,15 @@ _ALLOWED_MODULES = {
     "cmath": "dace::cmath::",
 }
 
-# Lists allowed modules and maps them to OpenCL
-_OPENCL_ALLOWED_MODULES = {"builtins": "", "dace": "", "math": ""}
-
 
 def ismodule(var):
-    """ Returns True if a given object is a module. """
+    """Returns True if a given object is a module."""
     return inspect.ismodule(var)
 
 
 def ismoduleallowed(var):
-    """ Helper function to determine the source module of an object, and
-        whether it is allowed in DaCe programs. """
+    """Helper function to determine the source module of an object, and
+    whether it is allowed in DaCe programs."""
     mod = inspect.getmodule(var)
     try:
         for m in _ALLOWED_MODULES:
@@ -1394,8 +1579,8 @@ def ismoduleallowed(var):
 
 
 def ismodule_and_allowed(var):
-    """ Returns True if a given object is a module and is one of the allowed
-        modules in DaCe programs. """
+    """Returns True if a given object is a module and is one of the allowed
+    modules in DaCe programs."""
     if inspect.ismodule(var):
         if var.__name__ in _ALLOWED_MODULES:
             return True
@@ -1403,9 +1588,9 @@ def ismodule_and_allowed(var):
 
 
 def isallowed(var, allow_recursive=False):
-    """ Returns True if a given object is allowed in a DaCe program.
+    """Returns True if a given object is allowed in a DaCe program.
 
-        :param allow_recursive: whether to allow dicts or lists containing constants.
+    :param allow_recursive: whether to allow dicts or lists containing constants.
     """
     from dace.symbolic import issymbolic
 
@@ -1417,31 +1602,60 @@ def isallowed(var, allow_recursive=False):
 
 
 class DebugInfo:
-    """ Source code location identifier of a node/edge in an SDFG. Used for
-        IDE and debugging purposes. """
+    """Source code location identifier of a node/edge in an SDFG. Used for
+    IDE and debugging purposes."""
 
-    def __init__(self, start_line, start_column=0, end_line=-1, end_column=0, filename=None):
+    def __init__(self, start_line, start_column=0, end_line=-1, end_column=0, filename=None, file_index=None):
         self.start_line = start_line
         self.end_line = end_line if end_line >= 0 else start_line
         self.start_column = start_column
         self.end_column = end_column
+
+        if filename is not None and file_index is not None:
+            raise ValueError("Cannot specify both filename and file_index in DebugInfo")
+
         self.filename = filename
+        self.file_index = file_index
 
     # NOTE: Manually marking as serializable to avoid an import loop
     # The data structure is a property on its own (pointing to a range of code),
     # so it is serialized as a dictionary directly.
     def to_json(self):
-        return dict(type='DebugInfo',
-                    start_line=self.start_line,
-                    end_line=self.end_line,
-                    start_column=self.start_column,
-                    end_column=self.end_column,
-                    filename=self.filename)
+        result = {"type": "DebugInfo"}
+        if self.start_line is not None:
+            result["start_line"] = self.start_line
+        if self.end_line is not None and self.end_line != self.start_line:
+            result["end_line"] = self.end_line
+        if self.start_column:
+            result["start_column"] = self.start_column
+        if self.end_column and self.end_column != self.start_column:
+            result["end_column"] = self.end_column
+        if self.file_index is not None:
+            result["file_index"] = self.file_index
+        elif self.filename:
+            result["filename"] = self.filename
+
+        return result
 
     @staticmethod
-    def from_json(json_obj, context=None):
-        return DebugInfo(json_obj['start_line'], json_obj['start_column'], json_obj['end_line'], json_obj['end_column'],
-                         json_obj['filename'])
+    def from_json(json_obj: dict[str, int | str], context=None):
+        return DebugInfo(
+            json_obj.get("start_line"),
+            json_obj.get("start_column", 0),
+            json_obj.get("end_line", -1),
+            json_obj.get("end_column", 0),
+            json_obj.get("filename"),
+            json_obj.get("file_index"),
+        )
+
+    def __deepcopy__(self, memo) -> "DebugInfo":
+        """Performs a `deepcopy` of `self`.
+
+        Because all members of `self` are immutable this function is essentially a shallow copy.
+        """
+        new = object.__new__(DebugInfo)
+        new.__dict__.update(self.__dict__)
+        return new
 
 
 ######################################################
@@ -1452,24 +1666,30 @@ def json_to_typeclass(obj, context=None):
     # TODO: this does two different things at the same time. Should be split
     # into two separate functions.
     from dace.serialize import get_serializer
+
     if isinstance(obj, str):
         return get_serializer(obj)
     elif isinstance(obj, dict) and "type" in obj:
         return get_serializer(obj["type"]).from_json(obj, context)
     else:
-        raise ValueError("Cannot resolve: {}".format(obj))
+        raise ValueError(f"Cannot resolve: {obj}")
 
 
 def paramdec(dec):
-    """ Parameterized decorator meta-decorator. Enables using `@decorator`,
-        `@decorator()`, and `@decorator(...)` with the same function. """
+    """Parameterized decorator meta-decorator. Enables using `@decorator`,
+    `@decorator()`, and `@decorator(...)` with the same function."""
 
     @wraps(dec)
     def layer(*args, **kwargs):
         from dace import data
+
         # Allows the use of @decorator, @decorator(), and @decorator(...)
-        if (len(kwargs) == 0 and len(args) == 1 and callable(args[0])
-                and not isinstance(args[0], (typeclass, data.Data))):
+        if (
+            len(kwargs) == 0
+            and len(args) == 1
+            and callable(args[0])
+            and not isinstance(args[0], (typeclass, data.Data))
+        ):
             return dec(*args, **kwargs)
 
         @wraps(dec)
@@ -1485,19 +1705,19 @@ def paramdec(dec):
 
 
 def deduplicate(iterable):
-    """ Removes duplicates in the passed iterable. """
-    return type(iterable)([i for i in sorted(set(iterable), key=lambda x: iterable.index(x))])
+    """Removes duplicates in the passed iterable."""
+    return type(iterable)(sorted(set(iterable), key=lambda x: iterable.index(x)))
 
 
-namere = re.compile(r'^[a-zA-Z_][a-zA-Z_0-9]*$')
+namere = re.compile(r"^[a-zA-Z_][a-zA-Z_0-9]*$")
 
 
 def validate_name(name):
     if not isinstance(name, str) or len(name) == 0:
         return False
-    if name in {'True', 'False', 'None'}:
+    if name in {"True", "False", "None"}:
         return False
-    tokens = name.split('.')
+    tokens = name.split(".")
     for token in tokens:
         if namere.match(token) is None:
             return False
@@ -1511,22 +1731,14 @@ def can_access(schedule: ScheduleType, storage: StorageType):
     if storage == StorageType.Register:
         return True
 
-    if schedule in [
-            ScheduleType.GPU_Device,
-            ScheduleType.GPU_Persistent,
-            ScheduleType.GPU_ThreadBlock,
-            ScheduleType.GPU_ThreadBlock_Dynamic,
-            ScheduleType.GPU_Default,
-    ]:
-        return storage in [StorageType.GPU_Global, StorageType.GPU_Shared, StorageType.CPU_Pinned]
+    if schedule in GPU_SCHEDULES:
+        return storage in GPU_KERNEL_ACCESSIBLE_STORAGES
     elif schedule in [ScheduleType.Default, ScheduleType.CPU_Multicore, ScheduleType.CPU_Persistent]:
         return storage in [
-            StorageType.Default, StorageType.CPU_Heap, StorageType.CPU_Pinned, StorageType.CPU_ThreadLocal
-        ]
-    elif schedule in [ScheduleType.FPGA_Device]:
-        return storage in [
-            StorageType.FPGA_Local, StorageType.FPGA_Global, StorageType.FPGA_Registers, StorageType.FPGA_ShiftRegister,
-            StorageType.CPU_Pinned
+            StorageType.Default,
+            StorageType.CPU_Heap,
+            StorageType.CPU_Pinned,
+            StorageType.CPU_ThreadLocal,
         ]
     elif schedule == ScheduleType.Sequential:
         raise ValueError("Not well defined")
@@ -1537,7 +1749,6 @@ def can_allocate(storage: StorageType, schedule: ScheduleType):
     Identifies whether a container of a storage type can be allocated in a
     specific schedule. Used to determine arguments to subgraphs by the
     innermost scope that a container can be allocated in. For example,
-    FPGA_Global memory cannot be allocated from within the FPGA scope, or
     GPU shared memory cannot be allocated outside of device-level code.
 
     :param storage: The storage type of the data container to allocate.
@@ -1547,33 +1758,27 @@ def can_allocate(storage: StorageType, schedule: ScheduleType):
     # Host-only allocation
     if storage in [StorageType.CPU_Heap, StorageType.CPU_Pinned, StorageType.CPU_ThreadLocal]:
         return schedule in [
-            ScheduleType.CPU_Multicore, ScheduleType.CPU_Persistent, ScheduleType.Sequential, ScheduleType.MPI,
-            ScheduleType.GPU_Default
+            ScheduleType.CPU_Multicore,
+            ScheduleType.CPU_Persistent,
+            ScheduleType.Sequential,
+            ScheduleType.MPI,
         ]
 
     # GPU-global memory
     if storage is StorageType.GPU_Global:
         return schedule in [
-            ScheduleType.CPU_Multicore, ScheduleType.CPU_Persistent, ScheduleType.Sequential, ScheduleType.MPI,
-            ScheduleType.GPU_Default
+            ScheduleType.CPU_Multicore,
+            ScheduleType.CPU_Persistent,
+            ScheduleType.Sequential,
+            ScheduleType.MPI,
         ]
-
-    # FPGA-global memory
-    if storage is StorageType.FPGA_Global:
-        return schedule in [
-            ScheduleType.CPU_Multicore, ScheduleType.CPU_Persistent, ScheduleType.Sequential, ScheduleType.MPI,
-            ScheduleType.FPGA_Device, ScheduleType.GPU_Default
-        ]
-
-    # FPGA-local memory
-    if storage in [StorageType.FPGA_Local, StorageType.FPGA_Registers]:
-        return schedule == ScheduleType.FPGA_Device
 
     # GPU-local memory
     if storage == StorageType.GPU_Shared:
-        return schedule in [
-            ScheduleType.GPU_Device, ScheduleType.GPU_ThreadBlock, ScheduleType.GPU_ThreadBlock_Dynamic,
-            ScheduleType.GPU_Persistent, ScheduleType.GPU_Default
+        return schedule in GPU_KERNEL_SCHEDULES + [
+            ScheduleType.GPU_ThreadBlockCluster,
+            ScheduleType.GPU_ThreadBlock,
+            ScheduleType.GPU_ThreadBlock_Dynamic,
         ]
 
     # The rest (Registers) can be allocated everywhere
@@ -1586,7 +1791,7 @@ def is_array(obj: Any) -> bool:
     ``__array_interface__`` or ``__cuda_array_interface__`` standards
     (supported by NumPy, Numba, CuPy, PyTorch, etc.). If the interface is
     supported, pointers can be directly obtained using the
-    ``_array_interface_ptr`` function.
+    ``array_interface_ptr`` function.
 
     :param obj: The given object.
     :return: True iff the object implements the array interface.
@@ -1594,7 +1799,7 @@ def is_array(obj: Any) -> bool:
     if isinstance(obj, type):
         return False
     try:
-        if hasattr(obj, '__cuda_array_interface__'):
+        if hasattr(obj, "__cuda_array_interface__"):
             return True
     except (KeyError, RuntimeError):
         # In PyTorch, accessing this attribute throws a runtime error for
@@ -1602,14 +1807,14 @@ def is_array(obj: Any) -> bool:
         return True
     if isinstance(obj, ctypes.Array):
         return True
-    if hasattr(obj, '__array_interface__'):
-        return len(obj.__array_interface__['shape']) > 0  # NumPy scalars contain an empty shape tuple
-    if hasattr(obj, 'data_ptr'):
+    if hasattr(obj, "__array_interface__"):
+        return len(obj.__array_interface__["shape"]) > 0  # NumPy scalars contain an empty shape tuple
+    if hasattr(obj, "data_ptr"):
         try:
-            return hasattr(obj, 'shape') and len(obj.shape) > 0
+            return hasattr(obj, "shape") and len(obj.shape) > 0
         except TypeError:  # PyTorch scalar objects define an attribute called shape that cannot be used
             return False
-    if hasattr(obj, 'data') and hasattr(obj.data, 'ptr'):  # CuPy special case with HIP
+    if hasattr(obj, "data") and hasattr(obj.data, "ptr"):  # CuPy special case with HIP
         return True
     return False
 
@@ -1619,21 +1824,58 @@ def is_gpu_array(obj: Any) -> bool:
     Returns True if an object is a GPU array, i.e., implements the
     ``__cuda_array_interface__`` standard (supported by Numba, CuPy, PyTorch,
     etc.). If the interface is supported, pointers can be directly obtained using the
-    ``_array_interface_ptr`` function.
+    ``array_interface_ptr`` function.
 
     :param obj: The given object.
     :return: True iff the object implements the CUDA array interface.
     """
     try:
-        if hasattr(obj, '__cuda_array_interface__'):
+        if hasattr(obj, "__cuda_array_interface__"):
             return True
     except (KeyError, RuntimeError):
         # In PyTorch, accessing this attribute throws a runtime error for
         # variables that require grad, or KeyError when a boolean array is used
         return False
 
-    if hasattr(obj, 'data') and hasattr(obj.data, 'ptr'):  # CuPy special case with HIP
-        if hasattr(obj, 'device') and getattr(obj.device, 'id', -1) >= 0:
+    try:
+        if (
+            hasattr(obj, "data")
+            and hasattr(obj.data, "ptr")
+            and hasattr(obj, "device")
+            and getattr(obj.device, "id", -1) >= 0
+        ):  # CuPy special case with HIP
             return True
+    except (ValueError, TypeError):
+        # numpy arrays of extension dtypes (ml_dtypes bf16/fp8) raise when building a
+        # buffer for .data; they are host arrays, so fall through to the False below.
+        pass
 
     return False
+
+
+def array_interface_ptr(array: Any, storage: StorageType) -> int:
+    """
+    If the given array implements ``__array_interface__`` (see
+    ``dtypes.is_array``), returns the base host or device pointer to the
+    array's allocated memory.
+
+    :param array: Array object that implements NumPy's array interface.
+    :param array_type: Storage location of the array, used to determine whether
+                       it is a host or device pointer (e.g. GPU).
+    :return: A pointer to the base location of the allocated buffer.
+    """
+    if hasattr(array, "data_ptr"):
+        return array.data_ptr()
+    if isinstance(array, ctypes.Array):
+        return ctypes.addressof(array)
+
+    if storage == StorageType.GPU_Global:
+        try:
+            return array.__cuda_array_interface__["data"][0]
+        except AttributeError:
+            # Special case for CuPy with HIP
+            if hasattr(array, "data") and hasattr(array.data, "ptr"):
+                return array.data.ptr
+            raise
+
+    return array.__array_interface__["data"][0]

@@ -1,5 +1,5 @@
 # Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
-""" This module initializes the dataflow transformations package. """
+"""This module initializes the dataflow transformations package."""
 
 # Map-related
 from .mapreduce import MapReduceFusion, MapWCRFusion
@@ -8,6 +8,8 @@ from .map_collapse import MapCollapse
 from .map_for_loop import MapToForLoop
 from .map_interchange import MapInterchange
 from .map_dim_shuffle import MapDimShuffle
+from .map_fusion_vertical import MapFusionVertical
+from .map_fusion_horizontal import MapFusionHorizontal
 from .map_fusion import MapFusion
 from .map_fission import MapFission
 from .map_unroll import MapUnroll
@@ -32,10 +34,22 @@ from .reduce_expansion import ReduceExpansion
 
 # Complexity reduction
 from .dedup_access import DeduplicateAccess
-from .redundant_array import (RedundantArray, RedundantSecondArray, SqueezeViewRemove, UnsqueezeViewRemove,
-                              RedundantReadSlice, RedundantWriteSlice, RemoveSliceView, RemoveIntermediateWrite)
-from .redundant_array_copying import (RedundantArrayCopyingIn, RedundantArrayCopying, RedundantArrayCopying2,
-                                      RedundantArrayCopying3)
+from .redundant_array import (
+    RedundantArray,
+    RedundantSecondArray,
+    SqueezeViewRemove,
+    UnsqueezeViewRemove,
+    RedundantReadSlice,
+    RedundantWriteSlice,
+    RemoveSliceView,
+    RemoveIntermediateWrite,
+)
+from .redundant_array_copying import (
+    RedundantArrayCopyingIn,
+    RedundantArrayCopying,
+    RedundantArrayCopying2,
+    RedundantArrayCopying3,
+)
 from .merge_arrays import InMergeArrays, OutMergeArrays, MergeSourceSinkArrays
 from .prune_connectors import PruneConnectors, PruneSymbols
 from .wcr_conversion import AugAssignToWCR, WCRToAugAssign
@@ -48,12 +62,10 @@ from .gpu_transform import GPUTransformMap
 from .gpu_transform_local_storage import GPUTransformLocalStorage
 from .mpi import MPITransformMap
 from .warp_tiling import WarpTiling
-from .bank_split import BankSplit
-from .hbm_transform import HbmTransform
 
 # Algorithmic
 from .matrix_product_transpose import MatrixProductTranspose
 from .lift_einsum import LiftEinsum
 
 # Distributions
-from .map_distribution import (ElementWiseArrayOperation, ElementWiseArrayOperation2D, RedundantComm2D)
+from .map_distribution import ElementWiseArrayOperation, ElementWiseArrayOperation2D, RedundantComm2D

@@ -1,7 +1,10 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 import re
+import warnings
+
 import numpy as np
+
 import dace
 
 
@@ -22,18 +25,17 @@ def test_call_multiple_sdfgs():
     exp_minus_max.add_array("output", out_tmp_shape, out_tmp_dtype)
     exp_minus_max.add_state().add_mapped_tasklet(
         "_softmax_exp_",
-        map_ranges={
-            "__i" + str(i): "0:" + str(shape)
-            for i, shape in enumerate(inparr.shape)
-        },
+        map_ranges={"__i" + str(i): "0:" + str(shape) for i, shape in enumerate(inparr.shape)},
         inputs={
-            '__max': dace.Memlet.simple("tmp_max",
-                                        ','.join("__i" + str(i) for i in range(len(inparr.shape)) if i != axis)),
-            '__x': dace.Memlet.simple("original_input", ','.join("__i" + str(i) for i in range(len(inparr.shape))))
+            "__max": dace.Memlet.simple(
+                "tmp_max", ",".join("__i" + str(i) for i in range(len(inparr.shape)) if i != axis)
+            ),
+            "__x": dace.Memlet.simple("original_input", ",".join("__i" + str(i) for i in range(len(inparr.shape)))),
         },
-        code='__out = exp(__x - __max)',
-        outputs={'__out': dace.Memlet.simple("output", ','.join("__i" + str(i) for i in range(len(inparr.shape))))},
-        external_edges=True)
+        code="__out = exp(__x - __max)",
+        outputs={"__out": dace.Memlet.simple("output", ",".join("__i" + str(i) for i in range(len(inparr.shape))))},
+        external_edges=True,
+    )
 
     ##################
     # out_tmp / sum
@@ -44,18 +46,17 @@ def test_call_multiple_sdfgs():
 
     out_tmp_div_sum.add_state().add_mapped_tasklet(
         "_softmax_div_",
-        map_ranges={
-            "__i" + str(i): "0:" + str(shape)
-            for i, shape in enumerate(inparr.shape)
-        },
+        map_ranges={"__i" + str(i): "0:" + str(shape) for i, shape in enumerate(inparr.shape)},
         inputs={
-            '__sum': dace.Memlet.simple("tmp_sum",
-                                        ','.join("__i" + str(i) for i in range(len(inparr.shape)) if i != axis)),
-            '__exp': dace.Memlet.simple("out_tmp", ','.join("__i" + str(i) for i in range(len(inparr.shape))))
+            "__sum": dace.Memlet.simple(
+                "tmp_sum", ",".join("__i" + str(i) for i in range(len(inparr.shape)) if i != axis)
+            ),
+            "__exp": dace.Memlet.simple("out_tmp", ",".join("__i" + str(i) for i in range(len(inparr.shape)))),
         },
-        code='__out = __exp / __sum',
-        outputs={'__out': dace.Memlet.simple("output", ','.join("__i" + str(i) for i in range(len(inparr.shape))))},
-        external_edges=True)
+        code="__out = __exp / __sum",
+        outputs={"__out": dace.Memlet.simple("output", ",".join("__i" + str(i) for i in range(len(inparr.shape))))},
+        external_edges=True,
+    )
 
     ##################
     # put everything together as a program
@@ -79,12 +80,12 @@ def test_call_multiple_sdfgs():
     assert state is not None
     for n in state.nodes():
         if isinstance(n, dace.sdfg.nodes.AccessNode):
-            assert (n.data in {'out_tmp', 'tmp_sum', 'output'})
+            assert n.data in {"out_tmp", "tmp_sum", "output"}
         elif isinstance(n, dace.sdfg.nodes.CodeNode):
             for src, _, _, _, _ in state.in_edges(n):
-                assert (src.data in {'out_tmp', 'tmp_sum'})
+                assert src.data in {"out_tmp", "tmp_sum"}
             for _, _, dst, _, _ in state.out_edges(n):
-                assert (dst.data in {'output'})
+                assert dst.data == "output"
 
 
 def test_nested_sdfg_with_return_value():
@@ -124,6 +125,28 @@ def test_nested_sdfg_with_return_value_assignment():
     assert np.allclose(B, expected)
 
 
+def test_nested_sdfg_with_cast_and_constant():
+
+    @dace.program
+    def nested(A: dace.float64[20], constant: dace.float64):
+        return A + constant
+
+    sdfg = nested.to_sdfg()
+
+    @dace.program
+    def cast_constant_mainprog(A: dace.float64[30], B: dace.float64[20]):
+        return sdfg(A[10:], dace.float32(3.2) + 20.0) + B
+
+    A = np.random.rand(30)
+    B = np.random.rand(20)
+    expected = A[10:] + 23.2 + B
+    # float32 to float64 widens, so the conversion is silent.
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        assert np.allclose(cast_constant_mainprog(A, B), expected)
+    assert not [w for w in record if "converting copy" in str(w.message)]
+
+
 def test_multiple_calls():
 
     @dace.program
@@ -158,4 +181,5 @@ if __name__ == "__main__":
     test_call_multiple_sdfgs()
     test_nested_sdfg_with_return_value()
     test_nested_sdfg_with_return_value_assignment()
+    test_nested_sdfg_with_cast_and_constant()
     test_multiple_calls()

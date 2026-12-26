@@ -1,73 +1,81 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import functools
-from typing import List
+import json
 
 import dace
-from dace import dtypes
-from dace import data
-from dace import config
-from dace.sdfg import SDFG
-from dace.codegen.targets import framecode
-from dace.codegen.codeobject import CodeObject
+from dace import config, data, dtypes
 from dace.codegen import exceptions as exc
-from dace.config import Config
-from dace.sdfg import infer_types
-
-# Import CPU code generator. TODO: Remove when refactored
-from dace.codegen.targets import cpp, cpu
-
+from dace.codegen.codeobject import CodeObject
 from dace.codegen.instrumentation import InstrumentationProvider
+from dace.codegen.targets import framecode
+from dace.config import Config
+from dace.sdfg import SDFG, infer_types
 from dace.sdfg.state import SDFGState
 from dace.transformation.pass_pipeline import FixedPointPipeline
+from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
+from dace.transformation.passes.lower_consume import LowerConsumeScopes
+from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
 
 def generate_headers(sdfg: SDFG, frame: framecode.DaCeCodeGenerator) -> str:
-    """ Generate a header file for the SDFG """
+    """Generate a header file for the SDFG"""
     proto = ""
     proto += "#include <dace/dace.h>\n"
     init_params = (sdfg.name, sdfg.name, sdfg.init_signature(free_symbols=frame.free_symbols(sdfg)))
     call_params = sdfg.signature(with_types=True, for_call=False, arglist=frame.arglist)
     if len(call_params) > 0:
-        call_params = ', ' + call_params
+        call_params = ", " + call_params
     params = (sdfg.name, sdfg.name, call_params)
     exit_params = (sdfg.name, sdfg.name)
-    proto += 'typedef void * %sHandle_t;\n' % sdfg.name
-    proto += 'extern "C" %sHandle_t __dace_init_%s(%s);\n' % init_params
-    proto += 'extern "C" int __dace_exit_%s(%sHandle_t handle);\n' % exit_params
-    proto += 'extern "C" void __program_%s(%sHandle_t handle%s);\n' % params
+    proto += f"typedef void * {sdfg.name}Handle_t;\n"
+    proto += 'extern "C" {}Handle_t __dace_init_{}({});\n'.format(*init_params)
+    proto += 'extern "C" int __dace_exit_{}({}Handle_t handle);\n'.format(*exit_params)
+    proto += 'extern "C" void __program_{}({}Handle_t handle{});\n'.format(*params)
     return proto
 
 
 def generate_dummy(sdfg: SDFG, frame: framecode.DaCeCodeGenerator) -> str:
-    """ Generates a C program calling this SDFG. Since we do not
-        know the purpose/semantics of the program, we allocate
-        the right types and and guess values for scalars.
+    """Generates a C program calling this SDFG. Since we do not
+    know the purpose/semantics of the program, we allocate
+    the right types and and guess values for scalars.
     """
     al = frame.arglist
     init_params = sdfg.init_signature(for_call=True, free_symbols=frame.free_symbols(sdfg))
     params = sdfg.signature(with_types=False, for_call=True, arglist=frame.arglist)
     if len(params) > 0:
-        params = ', ' + params
+        params = ", " + params
 
-    allocations = ''
-    deallocations = ''
+    allocations = ""
+    deallocations = ""
 
     # first find all scalars and set them to 42
     for argname, arg in al.items():
         if isinstance(arg, data.Scalar):
-            allocations += ("    " + str(arg.as_arg(name=argname, with_types=True)) + " = 42;\n")
+            allocations += "    " + str(arg.as_arg(name=argname, with_types=True)) + " = 42;\n"
 
     # allocate the array args using calloc
     for argname, arg in al.items():
         if isinstance(arg, data.Array):
+            from dace.codegen.targets import cpp
+
             dims_mul = cpp.sym2cpp(functools.reduce(lambda a, b: a * b, arg.shape, 1))
             basetype = str(arg.dtype)
-            allocations += ("    " + str(arg.as_arg(name=argname, with_types=True)) + " = (" + basetype + "*) calloc(" +
-                            dims_mul + ", sizeof(" + basetype + ")" + ");\n")
+            allocations += (
+                "    "
+                + str(arg.as_arg(name=argname, with_types=True))
+                + " = ("
+                + basetype
+                + "*) calloc("
+                + dims_mul
+                + ", sizeof("
+                + basetype
+                + ")"
+                + ");\n"
+            )
             deallocations += "    free(" + argname + ");\n"
 
-    return f'''#include <cstdlib>
+    return f"""#include <cstdlib>
 #include "../include/{sdfg.name}.h"
 
 int main(int argc, char **argv) {{
@@ -83,7 +91,7 @@ int main(int argc, char **argv) {{
 
     return err;
 }}
-'''
+"""
 
 
 def _get_codegen_targets(sdfg: SDFG, frame: framecode.DaCeCodeGenerator):
@@ -138,13 +146,15 @@ def _get_codegen_targets(sdfg: SDFG, frame: framecode.DaCeCodeGenerator):
                         frame.targets.add(tgt)
 
         # Instrumentation-related query
-        if hasattr(node, 'symbol_instrument'):
+        if isinstance(node, SDFGState):
             disp.instrumentation[node.symbol_instrument] = provider_mapping[node.symbol_instrument]
-        if hasattr(node, 'instrument'):
+        # MapEntry forwards ``instrument`` to its Map
+        if isinstance(
+            node,
+            (SDFGState, dace.nodes.AccessNode, dace.nodes.Tasklet, dace.nodes.NestedSDFG, dace.nodes.MapEntry),
+        ):
             disp.instrumentation[node.instrument] = provider_mapping[node.instrument]
-        elif hasattr(node, 'consume'):
-            disp.instrumentation[node.consume.instrument] = provider_mapping[node.consume.instrument]
-        elif hasattr(node, 'map'):
+        elif isinstance(node, dace.nodes.MapExit):
             disp.instrumentation[node.map.instrument] = provider_mapping[node.map.instrument]
 
     # Query instrumentation provider of SDFG
@@ -152,7 +162,7 @@ def _get_codegen_targets(sdfg: SDFG, frame: framecode.DaCeCodeGenerator):
         disp.instrumentation[sdfg.instrument] = provider_mapping[sdfg.instrument]
 
 
-def generate_code(sdfg: SDFG, validate=True) -> List[CodeObject]:
+def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
     """
     Generates code as a list of code objects for a given SDFG.
 
@@ -160,46 +170,83 @@ def generate_code(sdfg: SDFG, validate=True) -> List[CodeObject]:
     :param validate: If True, validates the SDFG before generating the code.
     :return: List of code objects that correspond to files to compile.
     """
-    from dace.codegen.targets.target import TargetCodeGenerator  # Avoid import loop
+    # Lowering is not program history; recorded, the first expansion deep-copies the SDFG into ``orig_sdfg``
+    with config.set_temporary("store_history", value=False):
+        return lower_and_generate_code(sdfg, validate)
+
+
+def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
+    """Lower ``sdfg`` in place and generate its code. Lowering first runs ``CastNestedSDFGArguments``, so a
+    nested SDFG argument of another dtype gets a converting copy in the caller's SDFG."""
+    from dace.codegen.target import TargetCodeGenerator  # Avoid import loop
+
+    # Convert mismatched nested SDFG arguments before the copies they introduce are inferred and expanded.
+    CastNestedSDFGArguments().apply_pass(sdfg, {})
 
     # Before compiling, validate SDFG correctness
     if validate:
         sdfg.validate()
 
-    if Config.get_bool('testing', 'serialization'):
-        from dace.sdfg import SDFG
+    if Config.get_bool("testing", "serialization"):
         import difflib
         import filecmp
         import shutil
         import tempfile
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            sdfg.save(f'{tmp_dir}/test.sdfg', hash=False)
-            sdfg2 = SDFG.from_file(f'{tmp_dir}/test.sdfg')
-            sdfg2.save(f'{tmp_dir}/test2.sdfg', hash=False)
-            print('Testing SDFG serialization...')
-            if not filecmp.cmp(f'{tmp_dir}/test.sdfg', f'{tmp_dir}/test2.sdfg'):
-                with open(f'{tmp_dir}/test.sdfg', 'r') as f1:
-                    with open(f'{tmp_dir}/test2.sdfg', 'r') as f2:
-                        diff = difflib.unified_diff(f1.readlines(),
-                                                    f2.readlines(),
-                                                    fromfile='test.sdfg  (first save)',
-                                                    tofile='test2.sdfg (after roundtrip)')
-                diff = ''.join(diff)
-                shutil.move(f'{tmp_dir}/test.sdfg', 'test.sdfg')
-                shutil.move(f'{tmp_dir}/test2.sdfg', 'test2.sdfg')
-                raise RuntimeError(f'SDFG serialization failed - files do not match:\n{diff}')
 
-    if config.Config.get_bool('optimizer', 'detect_control_flow'):
+        from dace.sdfg import SDFG
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            sdfg.save(f"{tmp_dir}/test.sdfg", hash=False)
+            sdfg2 = SDFG.from_file(f"{tmp_dir}/test.sdfg")
+            sdfg2.save(f"{tmp_dir}/test2.sdfg", hash=False)
+
+            if not filecmp.cmp(f"{tmp_dir}/test.sdfg", f"{tmp_dir}/test2.sdfg"):
+                with open(f"{tmp_dir}/test.sdfg") as f1:
+                    with open(f"{tmp_dir}/test2.sdfg") as f2:
+                        data1 = json.dumps(json.load(f1), indent=2).splitlines(keepends=True)
+                        data2 = json.dumps(json.load(f2), indent=2).splitlines(keepends=True)
+                        diff = difflib.unified_diff(
+                            data1, data2, fromfile="test.sdfg  (first save)", tofile="test2.sdfg (after roundtrip)"
+                        )
+                diff = "".join(diff)
+                shutil.move(f"{tmp_dir}/test.sdfg", "test.sdfg")
+                shutil.move(f"{tmp_dir}/test2.sdfg", "test2.sdfg")
+                raise RuntimeError(f"SDFG serialization failed - files do not match:\n{diff}")
+
+    if config.Config.get_bool("optimizer", "detect_control_flow"):
         # NOTE: This should likely be done either earlier in the future, or changed entirely in modular codegen.
         # It is being done here to ensure that for now the semantics of the setting are preserved and legacy tests,
         # where explicit control flow was not used, continue to work as expected.
         FixedPointPipeline([ControlFlowRaising()]).apply_pass(sdfg, {})
+
+    # Consume scopes become maps over their processing elements, so they follow map code generation on
+    # every target. Before type inference (the lowering adds tasklets) and before explicit copies.
+    LowerConsumeScopes().apply_pass(sdfg, {})
 
     # Before generating the code, run type inference on the SDFG connectors
     infer_types.infer_connector_types(sdfg)
 
     # Set default storage/schedule types in SDFG
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
+
+    # Give every implicit copy a node of its own, before the expansion below lowers it. An implicit
+    # copy is a write no node performs, so an empty memlet ordering that write has nothing to point
+    # at and the copy is free to move ahead of a write it must follow.
+    if config.Config.get_bool("compiler", "cpu", "explicit_copy"):
+        from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
+
+        InsertExplicitCopies().apply_pass(sdfg, {})
+        # The nodes just inserted carry no inferred connector types, and the expansion below reads
+        # them to decide pointer vs. value. Storage defaults above already hold.
+        infer_types.infer_connector_types(sdfg)
+
+    # Lower memlet access policies (e.g. loop-carried address cursors) to ordinary SDFG constructs on this
+    # code-generation copy of the SDFG. This is a no-op unless a memlet carries a non-default policy. It must
+    # follow InsertExplicitCopies (which moves the policy of a lifted copy onto the library node's operand
+    # memlet) and precede library-node expansion (whose generated code addresses the rewritten operands).
+    from dace.transformation.passes.memlet_access_policy_lowering import LowerMemletAccessPolicies
+
+    LowerMemletAccessPolicies().apply_pass(sdfg, {})
 
     # Recursively expand library nodes that have not yet been expanded
     sdfg.expand_library_nodes()
@@ -208,27 +255,34 @@ def generate_code(sdfg: SDFG, validate=True) -> List[CodeObject]:
     infer_types.infer_connector_types(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
+    # Right before codegen, not in simplify: until here SymPy's power laws can still fold ``Pow``
+    # (``R**i * R**(K-i-1) -> R**(K-1)``), which the opaque ``ipow`` would freeze.
+    RelaxIntegerPowers().apply_pass(sdfg, {})
+
     frame = framecode.DaCeCodeGenerator(sdfg)
 
     # Test for undefined symbols in SDFG arguments
     if "?" in frame.arglist.keys():
-        raise exc.CodegenError("SDFG '%s' has undefined symbols in its arguments. "
-                               "Please ensure all symbols are defined before generating code." % sdfg.name)
+        raise exc.CodegenError(
+            f"SDFG '{sdfg.name}' has undefined symbols in its arguments. "
+            "Please ensure all symbols are defined before generating code."
+        )
 
     # Instantiate CPU first (as it is used by the other code generators)
     # TODO: Refactor the parts used by other code generators out of CPU
+    from dace.codegen.targets import cpu
+
     default_target = cpu.CPUCodeGen
     for k, v in TargetCodeGenerator.extensions().items():
         # If another target has already been registered as CPU, use it instead
-        if v['name'] == 'cpu':
+        if v["name"] == "cpu":
             default_target = k
-    targets = {'cpu': default_target(frame, sdfg)}
+    targets = {"cpu": default_target(frame, sdfg)}
 
     # Instantiate the rest of the targets
-    targets.update({
-        v['name']: k(frame, sdfg)
-        for k, v in TargetCodeGenerator.extensions().items() if v['name'] not in targets
-    })
+    targets.update(
+        {v["name"]: k(frame, sdfg) for k, v in TargetCodeGenerator.extensions().items() if v["name"] not in targets}
+    )
 
     # Query all code generation targets and instrumentation providers in SDFG
     _get_codegen_targets(sdfg, frame)
@@ -239,8 +293,7 @@ def generate_code(sdfg: SDFG, validate=True) -> List[CodeObject]:
 
     # Instantiate instrumentation providers
     frame._dispatcher.instrumentation = {
-        k: v() if v is not None else None
-        for k, v in frame._dispatcher.instrumentation.items()
+        k: v() if v is not None else None for k, v in frame._dispatcher.instrumentation.items()
     }
 
     # NOTE: THE SDFG IS ASSUMED TO BE FROZEN (not change) FROM THIS POINT ONWARDS
@@ -248,13 +301,15 @@ def generate_code(sdfg: SDFG, validate=True) -> List[CodeObject]:
     # Generate frame code (and the rest of the code)
     (global_code, frame_code, used_targets, used_environments) = frame.generate_code(sdfg, None)
     target_objects = [
-        CodeObject(sdfg.name,
-                   global_code + frame_code,
-                   'cpp',
-                   cpu.CPUCodeGen,
-                   'Frame',
-                   environments=used_environments,
-                   sdfg=sdfg)
+        CodeObject(
+            sdfg.name,
+            global_code + frame_code,
+            "cpp",
+            cpu.CPUCodeGen,
+            "Frame",
+            environments=used_environments,
+            sdfg=sdfg,
+        )
     ]
 
     # Create code objects for each target
@@ -265,13 +320,15 @@ def generate_code(sdfg: SDFG, validate=True) -> List[CodeObject]:
     assert frame._dispatcher.used_targets == (frame.targets - {frame})
 
     # add a header file for calling the SDFG
-    dummy = CodeObject(sdfg.name,
-                       generate_headers(sdfg, frame),
-                       'h',
-                       cpu.CPUCodeGen,
-                       'CallHeader',
-                       target_type='../../include',
-                       linkable=False)
+    dummy = CodeObject(
+        sdfg.name,
+        generate_headers(sdfg, frame),
+        "h",
+        cpu.CPUCodeGen,
+        "CallHeader",
+        target_type="../../include",
+        linkable=False,
+    )
     target_objects.append(dummy)
 
     for env in dace.library.get_environments_and_dependencies(used_environments):
@@ -279,13 +336,15 @@ def generate_code(sdfg: SDFG, validate=True) -> List[CodeObject]:
             target_objects.extend(env.codeobjects)
 
     # add a dummy main function to show how to call the SDFG
-    dummy = CodeObject(sdfg.name + "_main",
-                       generate_dummy(sdfg, frame),
-                       'cpp',
-                       cpu.CPUCodeGen,
-                       'SampleMain',
-                       target_type='../../sample',
-                       linkable=False)
+    dummy = CodeObject(
+        sdfg.name + "_main",
+        generate_dummy(sdfg, frame),
+        "cpp",
+        cpu.CPUCodeGen,
+        "SampleMain",
+        target_type="../../sample",
+        linkable=False,
+    )
     target_objects.append(dummy)
 
     return target_objects

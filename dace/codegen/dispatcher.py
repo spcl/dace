@@ -1,45 +1,113 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Contains the DaCe code generator target dispatcher, which is responsible for
 flexible code generation with multiple backends by dispatching certain
 functionality to registered code generators based on user-defined predicates.
 """
-from dace.codegen.prettycode import CodeIOStream
-import aenum
-from dace import config, data as dt, dtypes, nodes, registry
-from dace.memlet import Memlet
-from dace.codegen import exceptions as cgx, prettycode
-from dace.codegen.targets import target
-from dace.sdfg import utils as sdutil, SDFG, SDFGState, ScopeSubgraphView
-from dace.sdfg.graph import MultiConnectorEdge
-from typing import Callable, Dict, List, Optional, Set, Tuple, Union
 
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import auto
+
+from dace import attr_enum, config, dtypes, nodes
+from dace import data as dt
+from dace.codegen import exceptions as cgx
+from dace.codegen import prettycode, target
+from dace.codegen.prettycode import CodeIOStream
+from dace.memlet import Memlet
+from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState
+from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 
 
-@registry.extensible_enum
-class DefinedType(aenum.AutoNumberEnum):
-    """ Data types for `DefinedMemlets`.
+class DefinedType(attr_enum.ExtensibleAttributeEnum):
+    """Data types for `DefinedMemlets`.
 
-        :see: DefinedMemlets
+    :see: DefinedMemlets
     """
-    Pointer = ()  # Pointer
-    Scalar = ()  # A copyable scalar moved by value (e.g., POD)
-    Object = ()  # An object moved by reference
-    Stream = ()  # A stream object moved by reference and accessed via a push/pop API
-    StreamArray = ()  # An array of Streams
-    FPGA_ShiftRegister = ()  # A shift-register object used in FPGA code generation
-    ArrayInterface = ()  # An object representing an interface to an array, used mostly in FPGA
+
+    Pointer = auto()  # Pointer
+    Scalar = auto()  # A copyable scalar moved by value (e.g., POD)
+    Object = auto()  # An object moved by reference
+    Stream = auto()  # A stream object moved by reference and accessed via a push/pop API
+    StreamArray = auto()  # An array of Streams
+
+
+@dataclass(frozen=True)
+class VariableType:
+    """
+    The type with which a variable is declared in the generated code: a data type and how the variable accesses it.
+
+    Whether data may be written is a property of each variable, not of the data type: the same array is writable in one
+    function and read-only in another. Type objects are also shared throughout an SDFG, so they never carry qualifiers.
+    """
+
+    dtype: dtypes.typeclass  #: The data type, without the reference
+    read_only: bool = False  #: The data cannot be written through this variable
+    reference: bool = False  #: The variable is a C++ reference
+    restrict: bool = False  #: No other pointer accesses the data that is written through this pointer
+
+    @staticmethod
+    def of_argument(desc: dt.Data) -> "VariableType":
+        """Returns the type of a function argument with which a data container is passed."""
+        if isinstance(desc, dt.Stream):
+            return VariableType(dtypes.opaque(desc.as_arg(name="").strip()))
+        # Data in global GPU memory is always passed as a pointer
+        if isinstance(desc, dt.Array) or desc.storage == dtypes.StorageType.GPU_Global:
+            may_alias = isinstance(desc, dt.Array) and desc.may_alias
+            return VariableType(dtypes.pointer(desc.dtype), restrict=not may_alias)
+        return VariableType(desc.dtype)
+
+    @property
+    def is_pointer(self) -> bool:
+        """Whether the variable itself is a pointer (rather than a value or a reference to one)."""
+        return isinstance(self.dtype, dtypes.pointer) and not self.reference
+
+    def __str__(self) -> str:
+        # The data that is read-only is what the variable refers to: the elements behind a pointer, the referenced
+        # object, or the value itself.
+        accessed = self.dtype.base_type if self.is_pointer else self.dtype
+        if not self.read_only:
+            result = accessed.ctype
+        elif isinstance(accessed, dtypes.pointer):
+            # ``T* const*`` and not ``const T**``, to which C++ does not convert a ``T**``
+            result = f"{accessed.ctype} const"
+        else:
+            result = f"const {accessed.ctype}"
+        if self.is_pointer:
+            result += "*"
+        if self.reference:
+            result += "&"
+        if self.restrict:
+            result += " __restrict__"
+        return result
+
+    def declare(self, name: str) -> str:
+        """Returns the C++ declaration of a variable of this type, without an initial value."""
+        return f"{self} {name}"
+
+
+@dataclass(frozen=True)
+class _Definition:
+    """An entry in ``DefinedMemlets``."""
+
+    defined_type: DefinedType
+    dtype: dtypes.typeclass
+    read_only: bool
+
+    def __str__(self) -> str:
+        return f"{VariableType(self.dtype, self.read_only)} ({self.defined_type.name})"
 
 
 class DefinedMemlets:
-    """ Keeps track of the type of defined memlets to ensure that they are
-        referenced correctly in nested scopes and SDFGs.
-        The ones defined in the first (top) scope, refer to global variables.
+    """Keeps track of the type of defined memlets to ensure that they are
+    referenced correctly in nested scopes and SDFGs.
+    The ones defined in the first (top) scope, refer to global variables.
     """
 
     def __init__(self):
-        self._scopes = [(None, {}, True), (None, {}, True)]
+        self._scopes: list[tuple[object, dict[str, _Definition], bool]] = [(None, {}, True), (None, {}, True)]
 
     def enter_scope(self, parent, can_access_parent=True):
         self._scopes.append((parent, {}, can_access_parent))
@@ -47,7 +115,7 @@ class DefinedMemlets:
     def exit_scope(self, parent):
         expected, _, _ = self._scopes.pop()
         if expected != parent:
-            raise ValueError("Exited scope {} mismatched current scope {}".format(parent.name, expected.name))
+            raise ValueError(f"Exited scope {parent.name} mismatched current scope {expected.name}")
 
     def has(self, name, ancestor: int = 0):
         try:
@@ -56,7 +124,27 @@ class DefinedMemlets:
         except KeyError:
             return False
 
-    def get(self, name: str, ancestor: int = 0, is_global: bool = False) -> Tuple[DefinedType, dtypes.typeclass]:
+    def get(self, name: str, ancestor: int = 0, is_global: bool = False) -> tuple[DefinedType, dtypes.typeclass]:
+        """
+        Returns how a variable is defined and its data type.
+
+        :param name: The name of the variable.
+        :param ancestor: The number of inner scopes to skip.
+        :param is_global: Search all outer scopes.
+        :raises KeyError: If the variable is not defined.
+        """
+        definition = self._find(name, ancestor, is_global)
+        return definition.defined_type, definition.dtype
+
+    def is_read_only(self, name: str, ancestor: int = 0, is_global: bool = False) -> bool:
+        """
+        Returns whether the data of a variable cannot be written through that variable.
+
+        :see: get
+        """
+        return self._find(name, ancestor, is_global).read_only
+
+    def _find(self, name: str, ancestor: int, is_global: bool) -> _Definition:
         for parent, scope, can_access_parent in reversed(self._scopes):
             last_parent = parent
             if ancestor > 0:
@@ -83,50 +171,61 @@ class DefinedMemlets:
                 if name in scope:
                     return scope[name]
 
-        raise KeyError("Variable {} has not been defined".format(name))
+        raise KeyError(f"Variable {name} has not been defined")
 
-    def add(self,
-            name: str,
-            dtype: DefinedType,
-            ctype: dtypes.typeclass,
-            ancestor: int = 0,
-            allow_shadowing: bool = False):
-        if not isinstance(ctype, dtypes.typeclass):
-            raise NotImplementedError('No longer supported')
+    @staticmethod
+    def _define(name: str, defined_type: DefinedType, dtype: dtypes.typeclass, read_only: bool) -> _Definition:
         if not isinstance(name, str):
-            raise TypeError('Variable name type cannot be %s' % type(name).__name__)
-        if name.startswith('__state->'):
-            return self.add_global(name, dtype, ctype)
+            raise TypeError(f"Variable name type cannot be {type(name).__name__}")
+        if not isinstance(dtype, dtypes.typeclass):
+            raise TypeError(
+                f"The type of variable {name} must be a data type, not {type(dtype).__name__} ({dtype}). Use "
+                "``dtypes.opaque`` for C++ types that are not data types in DaCe."
+            )
+        return _Definition(defined_type, dtype, read_only)
+
+    def add(
+        self,
+        name: str,
+        defined_type: DefinedType,
+        dtype: dtypes.typeclass,
+        ancestor: int = 0,
+        allow_shadowing: bool = False,
+        read_only: bool = False,
+    ) -> None:
+        """
+        Defines a variable in the current scope.
+
+        :param name: The name of the variable.
+        :param defined_type: How the variable is defined.
+        :param dtype: The data type of the variable (e.g., a pointer type for an array).
+        :param ancestor: The number of inner scopes to skip.
+        :param allow_shadowing: Allow another definition with the same name in outer scopes.
+        :param read_only: The data of the variable cannot be written through this variable.
+        """
+        definition = self._define(name, defined_type, dtype, read_only)
+        if name.startswith("__state->"):
+            return self.add_global(name, defined_type, dtype, read_only)
 
         for _, scope, can_access_parent in reversed(self._scopes):
             if name in scope:
-                err_str = "Shadowing variable {} from type {} to {}".format(name, scope[name], dtype)
-                if (allow_shadowing or config.Config.get_bool("compiler", "allow_shadowing")):
-                    if not allow_shadowing and scope[name][0] != dtype:
+                err_str = f"Shadowing variable {name} from type {scope[name]} to {definition}"
+                if allow_shadowing or config.Config.get_bool("compiler", "allow_shadowing"):
+                    if not allow_shadowing:
                         print("WARNING: " + err_str)
                 else:
                     raise cgx.CodegenError(err_str)
             if not can_access_parent:
                 break
-        self._scopes[-1 - ancestor][1][name] = (dtype, ctype)
+        self._scopes[-1 - ancestor][1][name] = definition
 
-    def add_global(self, name: str, dtype: DefinedType, ctype: dtypes.typeclass):
+    def add_global(
+        self, name: str, defined_type: DefinedType, dtype: dtypes.typeclass, read_only: bool = False
+    ) -> None:
         """
         Adds a global variable (top scope)
         """
-        if not isinstance(name, str):
-            raise TypeError('Variable name type cannot be %s' % type(name).__name__)
-
-        self._scopes[0][1][name] = (dtype, ctype)
-
-    def get_all_names(self, ancestor: int = 0) -> Set[str]:
-        global_vars = self._scopes[0][1].keys()
-        result = set(global_vars)
-        for _, scope, can_access_parent in self._scopes[1:len(self._scopes) - ancestor]:
-            if not can_access_parent:
-                result = set(global_vars)
-            result |= scope.keys()
-        return result
+        self._scopes[0][1][name] = self._define(name, defined_type, dtype, read_only)
 
     def remove(self, name: str, ancestor: int = 0, is_global: bool = False) -> None:
         for parent, scope, can_access_parent in reversed(self._scopes):
@@ -151,44 +250,48 @@ class DefinedMemlets:
                     del scope[name]
                     return
 
-        raise KeyError("Variable {} has not been defined".format(name))
+        raise KeyError(f"Variable {name} has not been defined")
 
 
 #############################################################################
 
 
-class TargetDispatcher(object):
-    """ Dispatches sub-SDFG generation (according to scope),
-        storage<->storage copies, and storage<->tasklet copies to targets. """
+class TargetDispatcher:
+    """Dispatches sub-SDFG generation (according to scope),
+    storage<->storage copies, and storage<->tasklet copies to targets."""
 
-    _array_dispatchers: Dict[dtypes.StorageType, target.TargetCodeGenerator]
-    _map_dispatchers: Dict[dtypes.ScheduleType, target.TargetCodeGenerator]
+    _array_dispatchers: dict[dtypes.StorageType, target.TargetCodeGenerator]
+    _map_dispatchers: dict[dtypes.ScheduleType, target.TargetCodeGenerator]
 
-    _copy_dispatchers: Dict[Tuple[dtypes.StorageType, dtypes.StorageType, dtypes.ScheduleType],
-                            List[Tuple[Callable, target.TargetCodeGenerator]]]
-    _generic_copy_dispatcher: Dict[Tuple[dtypes.StorageType, dtypes.StorageType, dtypes.ScheduleType],
-                                   target.TargetCodeGenerator]
+    _copy_dispatchers: dict[
+        tuple[dtypes.StorageType, dtypes.StorageType, dtypes.ScheduleType],
+        list[tuple[Callable, target.TargetCodeGenerator]],
+    ]
+    _generic_copy_dispatcher: dict[
+        tuple[dtypes.StorageType, dtypes.StorageType, dtypes.ScheduleType], target.TargetCodeGenerator
+    ]
 
-    _node_dispatchers: List[Tuple[Callable, target.TargetCodeGenerator]]
-    _generic_node_dispatcher: Optional[target.TargetCodeGenerator]
+    _node_dispatchers: list[tuple[Callable, target.TargetCodeGenerator]]
+    _generic_node_dispatcher: target.TargetCodeGenerator | None
 
-    _state_dispatchers: List[Tuple[Callable, target.TargetCodeGenerator]]
-    _generic_state_dispatcher: Optional[target.TargetCodeGenerator]
+    _state_dispatchers: list[tuple[Callable, target.TargetCodeGenerator]]
+    _generic_state_dispatcher: target.TargetCodeGenerator | None
 
     _declared_arrays: DefinedMemlets
     _defined_vars: DefinedMemlets
 
     def __init__(self, framecode):
         # Avoid import loop
-        from dace.codegen.targets import framecode as fc
         from dace.codegen import instrumentation
+        from dace.codegen.targets import framecode as fc
 
         self.frame: fc.DaCeCodeGenerator = framecode
-        self._used_targets: Set[target.TargetCodeGenerator] = set()
+        self._used_targets: set[target.TargetCodeGenerator] = set()
         self._used_environments = set()
 
-        self.instrumentation: Dict[Union[dtypes.InstrumentationType, dtypes.DataInstrumentationType],
-                                   instrumentation.InstrumentationProvider] = {}
+        self.instrumentation: dict[
+            dtypes.InstrumentationType | dtypes.DataInstrumentationType, instrumentation.InstrumentationProvider
+        ] = {}
 
         self._array_dispatchers = {}
         self._map_dispatchers = {}
@@ -204,100 +307,98 @@ class TargetDispatcher(object):
 
     @property
     def declared_arrays(self) -> DefinedMemlets:
-        """ Returns a list of declared variables.
+        """Returns a list of declared variables.
 
-            This is used for variables that must have their declaration and
-            allocation separate. It includes all such variables that have been
-            declared by the dispatcher.
+        This is used for variables that must have their declaration and
+        allocation separate. It includes all such variables that have been
+        declared by the dispatcher.
         """
         return self._declared_arrays
 
     @property
     def defined_vars(self) -> DefinedMemlets:
-        """ Returns a list of defined variables.
+        """Returns a list of defined variables.
 
-            This includes all variables defined by the dispatcher.
+        This includes all variables defined by the dispatcher.
         """
         return self._defined_vars
 
     @property
     def used_targets(self):
-        """ Returns a list of targets (code generators) that were triggered
-            during generation. """
+        """Returns a list of targets (code generators) that were triggered
+        during generation."""
         return self._used_targets
 
     @property
     def used_environments(self):
-        """ Returns a list of environments required to build and run the code.
-        """
+        """Returns a list of environments required to build and run the code."""
         return self._used_environments
 
     def register_state_dispatcher(self, dispatcher, predicate=None):
-        """ Registers a code generator that processes a single state, calling
-            ``generate_state``.
+        """Registers a code generator that processes a single state, calling
+        ``generate_state``.
 
-            :param dispatcher: The code generator to use.
-            :param predicate: A lambda function that accepts the SDFG and
-                              state, and triggers the code generator when True
-                              is returned. If None, registers `dispatcher`
-                              as the default state dispatcher.
-            :see: TargetCodeGenerator
+        :param dispatcher: The code generator to use.
+        :param predicate: A lambda function that accepts the SDFG and
+                          state, and triggers the code generator when True
+                          is returned. If None, registers `dispatcher`
+                          as the default state dispatcher.
+        :see: TargetCodeGenerator
         """
 
         if not hasattr(dispatcher, "generate_state"):
-            raise TypeError("State dispatcher \"{}\" does not "
-                            "implement \"generate_state\"".format(dispatcher))
+            raise TypeError(f'State dispatcher "{dispatcher}" does not implement "generate_state"')
         if predicate is None:
             self._generic_state_dispatcher = dispatcher
         else:
             self._state_dispatchers.append((predicate, dispatcher))
 
     def get_generic_state_dispatcher(self):
-        """ Returns the default state dispatcher. """
+        """Returns the default state dispatcher."""
         return self._generic_state_dispatcher
 
     def get_predicated_state_dispatchers(self):
-        """ Returns a list of state dispatchers with predicates. """
+        """Returns a list of state dispatchers with predicates."""
         return list(self._state_dispatchers)
 
-    def register_node_dispatcher(self,
-                                 dispatcher: target.TargetCodeGenerator,
-                                 predicate: Optional[Callable] = None) -> None:
-        """ Registers a code generator that processes a single node, calling
-            ``generate_node``.
+    def register_node_dispatcher(
+        self, dispatcher: target.TargetCodeGenerator, predicate: Callable | None = None
+    ) -> None:
+        """Registers a code generator that processes a single node, calling
+        ``generate_node``.
 
-            :param dispatcher: The code generator to use.
-            :param predicate: A lambda function that accepts the SDFG, state,
-                              and node, and triggers the code generator when
-                              True is returned. If None, registers `dispatcher`
-                              as the default node dispatcher.
-            :see: TargetCodeGenerator
+        :param dispatcher: The code generator to use.
+        :param predicate: A lambda function that accepts the SDFG, state,
+                          and node, and triggers the code generator when
+                          True is returned. If None, registers `dispatcher`
+                          as the default node dispatcher.
+        :see: TargetCodeGenerator
         """
         if not hasattr(dispatcher, "generate_node"):
-            raise TypeError("Node dispatcher must "
-                            "implement \"generate_node\"")
+            raise TypeError('Node dispatcher must implement "generate_node"')
         if predicate is None:
             self._generic_node_dispatcher = dispatcher
         else:
             self._node_dispatchers.append((predicate, dispatcher))
 
     def get_generic_node_dispatcher(self):
-        """ Returns the default node dispatcher. """
+        """Returns the default node dispatcher."""
         return self._generic_node_dispatcher
 
     def get_predicated_node_dispatchers(self):
-        """ Returns a list of node dispatchers with predicates. """
+        """Returns a list of node dispatchers with predicates."""
         return list(self._node_dispatchers)
 
-    def register_map_dispatcher(self, schedule_type: Union[List[dtypes.ScheduleType], dtypes.ScheduleType],
-                                func: target.TargetCodeGenerator) -> None:
-        """ Registers a function that processes a scope, used when calling
-            ``dispatch_subgraph`` and ``dispatch_scope``.
+    def register_map_dispatcher(
+        self, schedule_type: list[dtypes.ScheduleType] | dtypes.ScheduleType, func: target.TargetCodeGenerator
+    ) -> None:
+        """Registers a function that processes a scope, used when calling
+        ``dispatch_subgraph`` and ``dispatch_scope``.
 
-            :param schedule_type: The scope schedule that triggers `func`.
-            :param func: A TargetCodeGenerator object that contains an
-                         implementation of `generate_scope`.
-            :see: TargetCodeGenerator
+        :param schedule_type: The scope schedule that triggers `func`.
+        :param func: A TargetCodeGenerator object that contains an
+                     implementation of `generate_scope`.
+        :see: TargetCodeGenerator
         """
         if isinstance(schedule_type, list):
             for stype in schedule_type:
@@ -309,59 +410,66 @@ class TargetDispatcher(object):
         if not isinstance(func, target.TargetCodeGenerator):
             raise TypeError
         if schedule_type in self._map_dispatchers:
-            raise ValueError('Schedule already mapped to ' + str(self._map_dispatchers[schedule_type]))
+            raise ValueError("Schedule already mapped to " + str(self._map_dispatchers[schedule_type]))
         self._map_dispatchers[schedule_type] = func
 
     def register_array_dispatcher(self, storage_type: dtypes.StorageType, func: target.TargetCodeGenerator) -> None:
-        """ Registers a function that processes data allocation,
-            initialization, and deinitialization. Used when calling
-            ``dispatch_allocate/deallocate/initialize``.
+        """Registers a function that processes data allocation,
+        initialization, and deinitialization. Used when calling
+        ``dispatch_allocate/deallocate/initialize``.
 
-            :param storage_type: The data storage type that triggers `func`.
-            :param func: A TargetCodeGenerator object that contains an
-                         implementation of data memory management functions.
-            :see: TargetCodeGenerator
+        :param storage_type: The data storage type that triggers `func`.
+        :param func: A TargetCodeGenerator object that contains an
+                     implementation of data memory management functions.
+        :see: TargetCodeGenerator
         """
         if isinstance(storage_type, list):
             for stype in storage_type:
                 self.register_array_dispatcher(stype, func)
             return
 
-        if not isinstance(storage_type, dtypes.StorageType): raise TypeError
-        if not isinstance(func, target.TargetCodeGenerator): raise TypeError
+        if not isinstance(storage_type, dtypes.StorageType):
+            raise TypeError
+        if not isinstance(func, target.TargetCodeGenerator):
+            raise TypeError
         self._array_dispatchers[storage_type] = func
 
-    def register_copy_dispatcher(self,
-                                 src_storage: dtypes.StorageType,
-                                 dst_storage: dtypes.StorageType,
-                                 dst_schedule: dtypes.ScheduleType,
-                                 func: target.TargetCodeGenerator,
-                                 predicate: Optional[Callable] = None) -> None:
-        """ Registers code generation of data-to-data (or data from/to
-            tasklet, if src/dst storage is StorageType.Register) copy
-            functions. Can also be target-schedule specific, or
-            dst_schedule=None if the function will be invoked on any schedule.
+    def register_copy_dispatcher(
+        self,
+        src_storage: dtypes.StorageType,
+        dst_storage: dtypes.StorageType,
+        dst_schedule: dtypes.ScheduleType,
+        func: target.TargetCodeGenerator,
+        predicate: Callable | None = None,
+    ) -> None:
+        """Registers code generation of data-to-data (or data from/to
+        tasklet, if src/dst storage is StorageType.Register) copy
+        functions. Can also be target-schedule specific, or
+        dst_schedule=None if the function will be invoked on any schedule.
 
-            :param src_storage: The source data storage type that triggers
-                                ``func``.
-            :param dst_storage: The destination data storage type that
-                                triggers ``func``.
-            :param dst_schedule: An optional destination scope schedule type
-                                 that triggers ``func``.
-            :param func: A TargetCodeGenerator object that contains an
-                         implementation of ``copy_memory``.
-            :param predicate: A lambda function that accepts the SDFG, state,
-                              and source and destination nodes, and triggers
-                              the code generator when True is returned. If
-                              None, always dispatches with this dispatcher.
-            :see: TargetCodeGenerator
+        :param src_storage: The source data storage type that triggers
+                            ``func``.
+        :param dst_storage: The destination data storage type that
+                            triggers ``func``.
+        :param dst_schedule: An optional destination scope schedule type
+                             that triggers ``func``.
+        :param func: A TargetCodeGenerator object that contains an
+                     implementation of ``copy_memory``.
+        :param predicate: A lambda function that accepts the SDFG, state,
+                          and source and destination nodes, and triggers
+                          the code generator when True is returned. If
+                          None, always dispatches with this dispatcher.
+        :see: TargetCodeGenerator
         """
 
-        if not isinstance(src_storage, dtypes.StorageType): raise TypeError
-        if not isinstance(dst_storage, dtypes.StorageType): raise TypeError
-        if (dst_schedule is not None and not isinstance(dst_schedule, dtypes.ScheduleType)):
+        if not isinstance(src_storage, dtypes.StorageType):
             raise TypeError
-        if not isinstance(func, target.TargetCodeGenerator): raise TypeError
+        if not isinstance(dst_storage, dtypes.StorageType):
+            raise TypeError
+        if dst_schedule is not None and not isinstance(dst_schedule, dtypes.ScheduleType):
+            raise TypeError
+        if not isinstance(func, target.TargetCodeGenerator):
+            raise TypeError
 
         dispatcher = (src_storage, dst_storage, dst_schedule)
         if predicate is None:
@@ -381,34 +489,39 @@ class TargetDispatcher(object):
         ]
         num_satisfied = len(satisfied_dispatchers)
         if num_satisfied > 1:
-            raise RuntimeError("Multiple predicates satisfied for {}: {}".format(
-                state, ", ".join([type(x).__name__ for x in satisfied_dispatchers])))
+            raise RuntimeError(
+                "Multiple predicates satisfied for {}: {}".format(
+                    state, ", ".join([type(x).__name__ for x in satisfied_dispatchers])
+                )
+            )
         elif num_satisfied == 1:
             return satisfied_dispatchers[0]
 
         return self._generic_state_dispatcher
 
     def dispatch_state(self, state: SDFGState, function_stream: CodeIOStream, callsite_stream: CodeIOStream) -> None:
-        """ Dispatches a code generator for an SDFG state. """
+        """Dispatches a code generator for an SDFG state."""
 
         self.defined_vars.enter_scope(state)
         disp = self.get_state_dispatcher(state.sdfg, state)
         disp.generate_state(state.sdfg, state.parent_graph, state, function_stream, callsite_stream)
         self.defined_vars.exit_scope(state)
 
-    def dispatch_subgraph(self,
-                          sdfg: SDFG,
-                          cfg: ControlFlowRegion,
-                          dfg: StateSubgraphView,
-                          state_id: int,
-                          function_stream: CodeIOStream,
-                          callsite_stream: CodeIOStream,
-                          skip_entry_node: bool = False,
-                          skip_exit_node: bool = False):
-        """ Dispatches a code generator for a scope subgraph of an
-            `SDFGState`. """
+    def dispatch_subgraph(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg: StateSubgraphView,
+        state_id: int,
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+        skip_entry_node: bool = False,
+        skip_exit_node: bool = False,
+    ):
+        """Dispatches a code generator for a scope subgraph of an
+        `SDFGState`."""
 
-        start_nodes = list(v for v in dfg.nodes() if len(list(dfg.predecessors(v))) == 0)
+        start_nodes = [v for v in dfg.nodes() if len(list(dfg.predecessors(v))) == 0]
 
         # Mark nodes to skip in order to be able to skip
         nodes_to_skip = set()
@@ -429,8 +542,9 @@ class TargetDispatcher(object):
                 state = cfg.state(state_id)
                 scope_subgraph = state.scope_subgraph(v)
 
-                self.dispatch_scope(v.map.schedule, sdfg, cfg, scope_subgraph, state_id, function_stream,
-                                    callsite_stream)
+                self.dispatch_scope(
+                    v.map.schedule, sdfg, cfg, scope_subgraph, state_id, function_stream, callsite_stream
+                )
 
                 # Skip scope subgraph nodes
                 nodes_to_skip.update(scope_subgraph.nodes())
@@ -441,21 +555,32 @@ class TargetDispatcher(object):
         satisfied_dispatchers = [dispatcher for pred, dispatcher in self._node_dispatchers if pred(sdfg, state, node)]
         num_satisfied = len(satisfied_dispatchers)
         if num_satisfied > 1:
-            raise RuntimeError("Multiple predicates satisfied for {}: {}".format(
-                node, ", ".join([type(x).__name__ for x in satisfied_dispatchers])))
+            raise RuntimeError(
+                "Multiple predicates satisfied for {}: {}".format(
+                    node, ", ".join([type(x).__name__ for x in satisfied_dispatchers])
+                )
+            )
         elif num_satisfied == 1:
             return satisfied_dispatchers[0]
         else:  # num_satisfied == 0
             # Otherwise use the generic code generator
             return self._generic_node_dispatcher
 
-    def dispatch_node(self, sdfg: SDFG, cfg: ControlFlowRegion, dfg: StateSubgraphView, state_id: int, node: nodes.Node,
-                      function_stream: CodeIOStream, callsite_stream: CodeIOStream):
-        """ Dispatches a code generator for a single node. """
+    def dispatch_node(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg: StateSubgraphView,
+        state_id: int,
+        node: nodes.Node,
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+    ):
+        """Dispatches a code generator for a single node."""
 
         # If this node depends on any environments, register this for
         # generating header code later
-        if hasattr(node, "environments"):
+        if isinstance(node, nodes.CodeNode):
             self._used_environments |= node.environments
 
         # Check if the node satisfies any predicates that delegate to a
@@ -468,34 +593,44 @@ class TargetDispatcher(object):
     def get_scope_dispatcher(self, schedule: dtypes.ScheduleType) -> target.TargetCodeGenerator:
         return self._map_dispatchers[schedule]
 
-    def dispatch_scope(self, map_schedule: dtypes.ScheduleType, sdfg: SDFG, cfg: ControlFlowRegion,
-                       sub_dfg: StateSubgraphView, state_id: int, function_stream: CodeIOStream,
-                       callsite_stream: CodeIOStream) -> None:
-        """ Dispatches a code generator function for a scope in an SDFG
-            state. """
+    def dispatch_scope(
+        self,
+        map_schedule: dtypes.ScheduleType,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        sub_dfg: StateSubgraphView,
+        state_id: int,
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+    ) -> None:
+        """Dispatches a code generator function for a scope in an SDFG
+        state."""
 
         entry_node = sub_dfg.source_nodes()[0]
         self.defined_vars.enter_scope(entry_node)
         self._used_targets.add(self._map_dispatchers[map_schedule])
-        self._map_dispatchers[map_schedule].generate_scope(sdfg, cfg, sub_dfg, state_id, function_stream,
-                                                           callsite_stream)
+        self._map_dispatchers[map_schedule].generate_scope(
+            sdfg, cfg, sub_dfg, state_id, function_stream, callsite_stream
+        )
         self.defined_vars.exit_scope(entry_node)
 
     def get_array_dispatcher(self, storage: dtypes.StorageType) -> target.TargetCodeGenerator:
         return self._array_dispatchers[storage]
 
-    def dispatch_allocate(self,
-                          sdfg: SDFG,
-                          cfg: ControlFlowRegion,
-                          dfg: ScopeSubgraphView,
-                          state_id: int,
-                          node: nodes.AccessNode,
-                          datadesc: dt.Data,
-                          function_stream: prettycode.CodeIOStream,
-                          callsite_stream: prettycode.CodeIOStream,
-                          declare: bool = True,
-                          allocate: bool = True) -> None:
-        """ Dispatches a code generator for data allocation. """
+    def dispatch_allocate(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg: ScopeSubgraphView,
+        state_id: int,
+        node: nodes.AccessNode,
+        datadesc: dt.Data,
+        function_stream: prettycode.CodeIOStream,
+        callsite_stream: prettycode.CodeIOStream,
+        declare: bool = True,
+        allocate: bool = True,
+    ) -> None:
+        """Dispatches a code generator for data allocation."""
         self._used_targets.add(self._array_dispatchers[datadesc.storage])
 
         if datadesc.lifetime == dtypes.AllocationLifetime.Persistent:
@@ -508,17 +643,26 @@ class TargetDispatcher(object):
             declaration_stream = callsite_stream
 
         if declare and not allocate:
-            self._array_dispatchers[datadesc.storage].declare_array(sdfg, cfg, dfg, state_id, node, datadesc,
-                                                                    function_stream, declaration_stream)
+            self._array_dispatchers[datadesc.storage].declare_array(
+                sdfg, cfg, dfg, state_id, node, datadesc, function_stream, declaration_stream
+            )
         elif allocate:
-            self._array_dispatchers[datadesc.storage].allocate_array(sdfg, cfg, dfg, state_id, node, datadesc,
-                                                                     function_stream, declaration_stream,
-                                                                     callsite_stream)
+            self._array_dispatchers[datadesc.storage].allocate_array(
+                sdfg, cfg, dfg, state_id, node, datadesc, function_stream, declaration_stream, callsite_stream
+            )
 
-    def dispatch_deallocate(self, sdfg: SDFG, cfg: ControlFlowRegion, dfg: ScopeSubgraphView, state_id: int,
-                            node: nodes.AccessNode, datadesc: dt.Data, function_stream: prettycode.CodeIOStream,
-                            callsite_stream: prettycode.CodeIOStream) -> None:
-        """ Dispatches a code generator for a data deallocation. """
+    def dispatch_deallocate(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg: ScopeSubgraphView,
+        state_id: int,
+        node: nodes.AccessNode,
+        datadesc: dt.Data,
+        function_stream: prettycode.CodeIOStream,
+        callsite_stream: prettycode.CodeIOStream,
+    ) -> None:
+        """Dispatches a code generator for a data deallocation."""
         self._used_targets.add(self._array_dispatchers[datadesc.storage])
 
         if datadesc.lifetime == dtypes.AllocationLifetime.Persistent:
@@ -526,14 +670,19 @@ class TargetDispatcher(object):
         elif datadesc.lifetime == dtypes.AllocationLifetime.External:
             return
 
-        self._array_dispatchers[datadesc.storage].deallocate_array(sdfg, cfg, dfg, state_id, node, datadesc,
-                                                                   function_stream, callsite_stream)
+        self._array_dispatchers[datadesc.storage].deallocate_array(
+            sdfg, cfg, dfg, state_id, node, datadesc, function_stream, callsite_stream
+        )
 
     # Dispatches copy code for a memlet
-    def get_copy_dispatcher(self, src_node: Union[nodes.CodeNode, nodes.AccessNode],
-                            dst_node: Union[nodes.CodeNode, nodes.AccessNode,
-                                            nodes.EntryNode], edge: MultiConnectorEdge[Memlet], sdfg: SDFG,
-                            state: SDFGState) -> Optional[target.TargetCodeGenerator]:
+    def get_copy_dispatcher(
+        self,
+        src_node: nodes.CodeNode | nodes.AccessNode,
+        dst_node: nodes.CodeNode | nodes.AccessNode | nodes.EntryNode,
+        edge: MultiConnectorEdge[Memlet],
+        sdfg: SDFG,
+        state: SDFGState,
+    ) -> target.TargetCodeGenerator | None:
         """
         (Internal) Returns a code generator that should be dispatched for a
         memory copy operation.
@@ -562,7 +711,7 @@ class TargetDispatcher(object):
             if e is edge:
                 return None
 
-        if (isinstance(src_node, nodes.Tasklet) and not isinstance(dst_node, nodes.Tasklet)):
+        if isinstance(src_node, nodes.Tasklet):
             # Special case: Copying from a tasklet to an array, schedule of
             # the copy is in the copying tasklet
             dst_schedule_node = state.entry_node(src_node)
@@ -585,33 +734,47 @@ class TargetDispatcher(object):
             # Check if the state satisfies any predicates that delegate to a
             # specific code generator
             satisfied_dispatchers = [
-                dispatcher for pred, dispatcher in self._copy_dispatchers[disp]
+                dispatcher
+                for pred, dispatcher in self._copy_dispatchers[disp]
                 if pred(sdfg, state, src_node, dst_node) is True
             ]
         else:
             satisfied_dispatchers = []
         num_satisfied = len(satisfied_dispatchers)
         if num_satisfied > 1:
-            raise RuntimeError("Multiple predicates satisfied for copy: {}".format(", ".join(
-                [type(x).__name__ for x in satisfied_dispatchers])))
+            raise RuntimeError(
+                "Multiple predicates satisfied for copy: {}".format(
+                    ", ".join([type(x).__name__ for x in satisfied_dispatchers])
+                )
+            )
         elif num_satisfied == 1:
             target = satisfied_dispatchers[0]
-        else:  # num_satisfied == 0
-            # Otherwise use the generic copy dispatchers
-            if (src_storage, dst_storage, dst_schedule) in self._generic_copy_dispatchers:
-                target = self._generic_copy_dispatchers[(src_storage, dst_storage, dst_schedule)]
-            elif (src_storage, dst_storage, None) in self._generic_copy_dispatchers:
-                target = self._generic_copy_dispatchers[(src_storage, dst_storage, None)]
-            else:
-                raise RuntimeError('Copy dispatcher for %s->%s with schedule %s' %
-                                   (str(src_storage), str(dst_storage), str(dst_schedule)) + ' not found')
+        # Otherwise use the generic copy dispatchers
+        elif (src_storage, dst_storage, dst_schedule) in self._generic_copy_dispatchers:
+            target = self._generic_copy_dispatchers[(src_storage, dst_storage, dst_schedule)]
+        elif (src_storage, dst_storage, None) in self._generic_copy_dispatchers:
+            target = self._generic_copy_dispatchers[(src_storage, dst_storage, None)]
+        else:
+            raise RuntimeError(
+                f"Copy dispatcher for {str(src_storage)}->{str(dst_storage)} with schedule {str(dst_schedule)}"
+                " not found"
+            )
 
         return target
 
-    def dispatch_copy(self, src_node: nodes.Node, dst_node: nodes.Node, edge: MultiConnectorEdge[Memlet], sdfg: SDFG,
-                      cfg: ControlFlowRegion, dfg: StateSubgraphView, state_id: int, function_stream: CodeIOStream,
-                      output_stream: CodeIOStream) -> None:
-        """ Dispatches a code generator for a memory copy operation. """
+    def dispatch_copy(
+        self,
+        src_node: nodes.Node,
+        dst_node: nodes.Node,
+        edge: MultiConnectorEdge[Memlet],
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg: StateSubgraphView,
+        state_id: int,
+        function_stream: CodeIOStream,
+        output_stream: CodeIOStream,
+    ) -> None:
+        """Dispatches a code generator for a memory copy operation."""
         if edge.data.is_empty():
             return
         state = cfg.state(state_id)
@@ -624,9 +787,18 @@ class TargetDispatcher(object):
         target.copy_memory(sdfg, cfg, dfg, state_id, src_node, dst_node, edge, function_stream, output_stream)
 
     # Dispatches definition code for a memlet that is outgoing from a tasklet
-    def dispatch_output_definition(self, src_node: nodes.Node, dst_node: nodes.Node, edge, sdfg: SDFG,
-                                   cfg: ControlFlowRegion, dfg: StateSubgraphView, state_id: int,
-                                   function_stream: CodeIOStream, output_stream: CodeIOStream) -> None:
+    def dispatch_output_definition(
+        self,
+        src_node: nodes.Node,
+        dst_node: nodes.Node,
+        edge,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg: StateSubgraphView,
+        state_id: int,
+        function_stream: CodeIOStream,
+        output_stream: CodeIOStream,
+    ) -> None:
         """
         Dispatches a code generator for an output memlet definition in a tasklet.
         """
@@ -634,7 +806,8 @@ class TargetDispatcher(object):
         target = self.get_copy_dispatcher(src_node, dst_node, edge, sdfg, state)
         if target is None:
             raise ValueError(
-                f'Could not dispatch copy code generator for {src_node} -> {dst_node} in state {state.label}')
+                f"Could not dispatch copy code generator for {src_node} -> {dst_node} in state {state.label}"
+            )
 
         # Dispatch
         self._used_targets.add(target)

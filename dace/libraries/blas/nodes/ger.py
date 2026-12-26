@@ -1,22 +1,21 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
-from dace.properties import Property, SymbolicProperty
-from dace.transformation.transformation import ExpandTransformation
-from dace.frontend.common import op_repository as oprepo
-from dace.sdfg.nodes import LibraryNode
-from dace.libraries.blas.nodes.matmul import _get_matmul_operands
-import dace.library as library
-from dace.sdfg import SDFG, SDFGState, nodes
-from dace import data as dt, memlet as mm, subsets as sbs
-import dace
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
-import numpy as np
 
+import dace
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
-
-from dace import dtypes
-from dace.memlet import Memlet
+from dace import data as dt
+from dace import library
+from dace import memlet as mm
+from dace.codegen.common import sym2cpp
+from dace.frontend.common import op_repository as oprepo
+from dace.libraries.blas import blas_helpers, vendor
+from dace.libraries.blas.blas_helpers import operand
+from dace.properties import SymbolicProperty
+from dace.sdfg import SDFG, SDFGState
+from dace.sdfg.nodes import LibraryNode
+from dace.transformation.transformation import ExpandTransformation
 
 
 @library.expansion
@@ -30,194 +29,59 @@ class ExpandGerPure(ExpandTransformation):
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
-        inputs = ('_A', '_x', '_y')
-        outputs = ('_res', )
-        in_edges = [next(parent_state.in_edges_by_connector(node, conn)) for conn in inputs]
-        out_edges = [next(parent_state.out_edges_by_connector(node, conn)) for conn in outputs]
-        arrays = {}
-        arrays.update({inp: parent_sdfg.arrays[e.data.data] for inp, e in zip(inputs, in_edges)})
-        arrays.update({out: parent_sdfg.arrays[e.data.data] for out, e in zip(outputs, out_edges)})
-
-        # TODO: Support memlet subsets
-        if any(e.data.subset != sbs.Range.from_array(arrays[a]) for a, e in zip(inputs, in_edges)):
-            raise NotImplementedError
-        if any(e.data.subset != sbs.Range.from_array(arrays[a]) for a, e in zip(outputs, out_edges)):
-            raise NotImplementedError
-
-        sdfg = dace.SDFG(f'{node.label}_sdfg')
-        sdfg.add_symbol('M', int)
-        sdfg.add_symbol('N', int)
-        sdfg.add_symbol('alpha', arrays['_A'].dtype)
-
-        for name, desc in arrays.items():
-            newdesc = copy.deepcopy(desc)
-            newdesc.transient = False
-            sdfg.add_datadesc(name, newdesc)
-
-        state = sdfg.add_state()
-        state.add_mapped_tasklet(
-            'ger',
-            {
-                '_i': f'0:M',
-                '_j': f'0:N'
-            },
-            {
-                'a': mm.Memlet('_A[_i, _j]'),
-                'xin': mm.Memlet('_x[_i]'),
-                'yin': mm.Memlet(f'_y[_j]')
-            },
-            f'aout = alpha * xin * yin + a',
-            {'aout': mm.Memlet('_res[_i, _j]')},
+        sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
+        m, n = sdfg.arrays["_res"].shape
+        alpha, scale_inputs = blas_helpers.scale_term(node, "alpha", node.alpha)
+        sdfg.add_state().add_mapped_tasklet(
+            "ger",
+            {"_i": f"0:{m}", "_j": f"0:{n}"},
+            {"a": mm.Memlet("_A[_i, _j]"), "xin": mm.Memlet("_x[_i]"), "yin": mm.Memlet("_y[_j]"), **scale_inputs},
+            f"aout = {alpha} * xin * yin + a",
+            {"aout": mm.Memlet("_res[_i, _j]")},
             external_edges=True,
         )
-
-        outshape = arrays['_res'].shape
-        nsdfg_node = nodes.NestedSDFG(node.label, sdfg, set(inputs), set(outputs), {
-            'M': outshape[0],
-            'N': outshape[1],
-            'alpha': node.alpha
-        })
-
-        return nsdfg_node
-
-
-@dace.library.expansion
-class ExpandGerFpga(ExpandTransformation):
-    """
-    FPGA-specific expansion of GER with support for vectorization and tiling
-    in both dimensions.
-    """
-
-    environments = []
-
-    @staticmethod
-    def expansion(node, state, sdfg, m=None, n=None, tile_size_x=None, tile_size_y=None):
-        """
-        :param node: Node to expand.
-        :param state: State that the node is in.
-        :param sdfg: SDFG that the node is in.
-        :param m: Override the number of rows.
-        :param n: Override the number of columns.
-        :param tile_size_x: Tile size along the M-dimension (rows of A, size of
-                            vector x).
-        :param tile_size_x: Tile size along the N-dimension (columns of A,
-                            size of vector y).
-        """
-
-        desc_a_in, desc_x, desc_y = node.validate(sdfg, state)
-        desc_a_out = None
-        for e in state.out_edges(node):
-            if e.src_conn == "_res":
-                desc_a_out = sdfg.arrays[e.data.data]
-
-        sdfg = dace.SDFG("ger")
-        state = sdfg.add_state("ger")
-
-        desc_a_in = desc_a_in.clone()
-        desc_x = desc_x.clone()
-        desc_y = desc_y.clone()
-        desc_a_out = desc_a_out.clone()
-        desc_a_in.transient = False
-        desc_a_out.transient = False
-        desc_x.transient = False
-        desc_y.transient = False
-        sdfg.add_datadesc("_A", desc_a_in)
-        sdfg.add_datadesc("_res", desc_a_out)
-        sdfg.add_datadesc("_x", desc_x)
-        sdfg.add_datadesc("_y", desc_y)
-
-        m = m or node.m
-        n = n or node.n
-        alpha = node.alpha
-        veclen = desc_y.dtype.veclen
-
-        size_x = m
-        size_y = n / veclen
-
-        num_tiles_x = f"{size_x} / {tile_size_x}"
-        num_tiles_y = f"{size_y} / {tile_size_y}"
-
-        y_tile_entry, y_tile_exit = state.add_map("y_tiles", {"ty": f"0:{num_tiles_y}"},
-                                                  schedule=dace.ScheduleType.FPGA_Device)
-
-        sdfg.add_array("y_local", (tile_size_y, ), desc_y.dtype, transient=True, storage=dace.StorageType.FPGA_Local)
-        y_local = state.add_access("y_local")
-
-        # Load y buffer
-        read_y = state.add_read("_y")
-        subset = ("0" if isinstance(desc_y, dace.data.Stream) else f"ty*{tile_size_y}+iy")
-        read_y_entry, read_y_exit = state.add_map("read_y", {"iy": f"0:{tile_size_y}"},
-                                                  schedule=dace.ScheduleType.FPGA_Device)
-        read_y_tasklet = state.add_tasklet("read_y", {"y_memory"}, {"y_buffer"}, "y_buffer = y_memory")
-        state.add_memlet_path(read_y,
-                              y_tile_entry,
-                              read_y_entry,
-                              read_y_tasklet,
-                              dst_conn="y_memory",
-                              memlet=dace.Memlet(f"_y[{subset}]"))
-        state.add_memlet_path(read_y_tasklet,
-                              read_y_exit,
-                              y_local,
-                              src_conn="y_buffer",
-                              memlet=dace.Memlet(f"y_local[iy]"))
-
-        x_tile_entry, x_tile_exit = state.add_map("x_tiles", {"tx": f"0:{num_tiles_x}"},
-                                                  schedule=dace.ScheduleType.FPGA_Device)
-
-        x_entry, x_exit = state.add_map("x", {"ix": f"0:{tile_size_x}"}, schedule=dace.ScheduleType.FPGA_Device)
-
-        # Load x
-        read_x = state.add_read("_x")
-        sdfg.add_array("x_local", (1, ), desc_x.dtype, transient=True, storage=dace.StorageType.FPGA_Local)
-        x_local = state.add_access("x_local")
-        subset = ("0" if isinstance(desc_x, dace.data.Stream) else f"tx*{tile_size_x} + ix")
-        state.add_memlet_path(read_x,
-                              y_tile_entry,
-                              x_tile_entry,
-                              x_entry,
-                              x_local,
-                              memlet=dace.Memlet(f"_x[{subset}]", other_subset="0"))
-
-        y_entry, y_exit = state.add_map("y", {"iy": f"0:{tile_size_y}"}, schedule=dace.ScheduleType.FPGA_Device)
-
-        # Actual computation
-        compute_tasklet = state.add_tasklet("ger", {"a_in", "x_in", "y_in"}, {"a_out"},
-                                            f"a_out = {alpha} * x_in * y_in + a_in")
-
-        # Stream in A
-        read_a = state.add_read("_A")
-        subset_a = ("0" if isinstance(desc_a_in, dace.data.Stream) else f"tx*{tile_size_x} + ix, ty*{tile_size_y} + iy")
-        state.add_memlet_path(read_a,
-                              y_tile_entry,
-                              x_tile_entry,
-                              x_entry,
-                              y_entry,
-                              compute_tasklet,
-                              dst_conn="a_in",
-                              memlet=dace.Memlet(f"_A[{subset_a}]"))
-
-        # Load buffered x and y
-        state.add_memlet_path(x_local, y_entry, compute_tasklet, dst_conn="x_in", memlet=dace.Memlet("x_local[0]"))
-        state.add_memlet_path(y_local,
-                              x_tile_entry,
-                              x_entry,
-                              y_entry,
-                              compute_tasklet,
-                              dst_conn="y_in",
-                              memlet=dace.Memlet(f"y_local[iy]"))
-
-        # Store result
-        write_a = state.add_write("_res")
-        state.add_memlet_path(compute_tasklet,
-                              y_exit,
-                              x_exit,
-                              x_tile_exit,
-                              y_tile_exit,
-                              write_a,
-                              src_conn="a_out",
-                              memlet=dace.Memlet(f"_res[{subset_a}]"))
-
         return sdfg
+
+
+def ger_call(node, state, sdfg, environment=None) -> SDFG:
+    """``_res = _A``, then ``?ger`` (``?geru`` for complex data: ``Ger`` does not conjugate) updates ``_res`` in
+    place, through CBLAS or the GPU library of ``environment``."""
+    res, x, y = (operand(node, state, sdfg, c) for c in ("_res", "_x", "_y"))
+    prefix = blas_helpers.blas_prefix(res.desc.dtype)
+    if environment is not None and prefix is not None:
+        layout = blas_helpers.require_layout(node, res)
+        return ger_gpu_call(node, state, sdfg, environment, layout, res, x, y)
+    layout = blas_helpers.matrix_layout(res)
+    if layout is None or prefix is None:
+        return ExpandGerPure.expansion(node, state, sdfg)
+    routine = f"{prefix}geru" if res.desc.dtype.is_complex() else f"{prefix}ger"
+    scalars, arg = blas_helpers.scalar_arguments(res.desc.dtype, **blas_helpers.scales(node, alpha=node.alpha))
+    order = "CblasRowMajor" if layout.row_major else "CblasColMajor"
+    (m, n), (lda,) = res.shape, layout.leading
+    call = (
+        f"cblas_{routine.lower()}({order}, {sym2cpp(m)}, {sym2cpp(n)}, {arg['alpha']}, __x, {sym2cpp(x.strides[0])}, __y, {sym2cpp(y.strides[0])}, "
+        f"__res, {sym2cpp(lda)});"
+    )
+    return blas_helpers.in_place_call(node, state, sdfg, "_A", "_res", scalars + call)
+
+
+def ger_gpu_call(node, state, sdfg, environment, layout, res, x, y) -> SDFG:
+    """The column-major vendor ``?ger``. A row-major ``_res`` is its transpose in column-major order, which is the
+    outer product of ``y`` and ``x``: the two vectors and the two dimensions swap."""
+    gpu = blas_helpers.cublas_dtype(res.desc.dtype)
+    routine = gpu.routine("geru" if res.desc.dtype.is_complex() else "ger")
+    scalars, arg = blas_helpers.cublas_scalar_pointers(
+        gpu, res.desc.dtype, **blas_helpers.scales(node, alpha=node.alpha)
+    )
+    (m, n), (lda,) = res.shape, layout.leading
+    first, second = (("__y", y), ("__x", x)) if layout.row_major else (("__x", x), ("__y", y))
+    rows, cols = (n, m) if layout.row_major else (m, n)
+    call = (
+        f"{routine}({blas_helpers.CUBLAS_HANDLE}, {sym2cpp(rows)}, {sym2cpp(cols)}, {arg['alpha']}, {gpu.pointer(first[0])}, {sym2cpp(first[1].strides[0])}, "
+        f"{gpu.pointer(second[0])}, {sym2cpp(second[1].strides[0])}, {gpu.pointer('__res')}, {sym2cpp(lda)})"
+    )
+    code = blas_helpers.cublas_call_code(environment, node, scalars, call)
+    return blas_helpers.in_place_call(node, state, sdfg, "_A", "_res", code)
 
 
 @library.node
@@ -231,32 +95,41 @@ class Ger(LibraryNode):
     """
 
     # Global properties
-    implementations = {"pure": ExpandGerPure, "FPGA": ExpandGerFpga}
+    implementations = {
+        "pure": ExpandGerPure,
+        **vendor.vendor_expansions("Ger", ger_call),
+    }
     default_implementation = None
+    matrix_connectors = ("_A", "_res")
 
     # Object fields
-    n_tile_size = dace.properties.SymbolicProperty(allow_none=False, default=1)
-    m_tile_size = dace.properties.SymbolicProperty(allow_none=False, default=1)
+    n_tile_size = dace.properties.SymbolicProperty(allow_none=False, default=1, category="Scheduling")
+    m_tile_size = dace.properties.SymbolicProperty(allow_none=False, default=1, category="Scheduling")
 
-    n = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("n"))
-    m = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("m"))
+    n = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("n"), category="Semantics")
+    m = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("m"), category="Semantics")
 
     alpha = SymbolicProperty(
-        default=1, desc="A scalar which will be multiplied with the outer product x*yT before adding matrix A")
+        default=1,
+        category="Semantics",
+        desc="A scalar which will be multiplied with the outer product x*yT before adding matrix A",
+    )
 
     def __init__(self, name, n=dace.symbolic.symbol("n"), m=dace.symbolic.symbol("m"), alpha=1, location=None):
-        super().__init__(name, location=location, inputs={"_x", "_y", "_A"}, outputs={"_res"})
+        super().__init__(name, location=location, inputs=["_x", "_y", "_A"], outputs=["_res"])
 
         self.n = n
         self.m = m
 
-        self.alpha = alpha
+        self.alpha = blas_helpers.real_scale(alpha)
 
     def compare(self, other):
 
-        if (self.implementation == other.implementation and self.n_tile_size == other.n_tile
-                and self.m_tile_size == other.m_tile):
-
+        if (
+            self.implementation == other.implementation
+            and self.n_tile_size == other.n_tile
+            and self.m_tile_size == other.m_tile
+        ):
             return True
         else:
             return False
@@ -271,9 +144,7 @@ class Ger(LibraryNode):
         size_y = None
         for _, _, _, dst_conn, memlet in state.in_edges(self):
             if dst_conn == "_A":
-                subset = copy.deepcopy(memlet.subset)
-                subset.squeeze()
-                size_a = subset.size()
+                size_a, _ = blas_helpers.matrix_view(memlet.subset)
                 desc_a = sdfg.arrays[memlet.data]
             if dst_conn == "_x":
                 subset = copy.deepcopy(memlet.subset)
@@ -293,7 +164,7 @@ class Ger(LibraryNode):
             raise ValueError("Expected exactly one output from Ger (vector y).")
 
         # The following checks don't work for streams
-        if (not isinstance(desc_x, dt.Array) or not isinstance(desc_y, dt.Array) or not isinstance(desc_a, dt.Array)):
+        if not isinstance(desc_x, dt.Array) or not isinstance(desc_y, dt.Array) or not isinstance(desc_a, dt.Array):
             return
 
         if len(size_a) != 2:
@@ -303,39 +174,40 @@ class Ger(LibraryNode):
         if len(size_y) != 1:
             raise ValueError("y must be a vector")
 
-        if size_a[0] != size_x[0] or size_a[1] != size_y[0]:
+        if not blas_helpers.extents_agree(size_a, [size_x[0], size_y[0]]):
             raise ValueError("Input vectors x and y (outer product) must match with the matrix A dimensions.")
 
         out_edges = state.out_edges(self)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from ger rank 1 operation.")
+        blas_helpers.reject_overlapping_output(self, state, "_res", accumulator="_A")
         out_memlet = out_edges[0].data
 
-        out_subset = copy.deepcopy(out_memlet.subset)
-        out_subset.squeeze()
-        size_out = out_subset.size()
+        size_out, _ = blas_helpers.matrix_view(out_memlet.subset)
 
-        if (len(size_out) != 2 or size_out[0] != size_a[0] or size_out[1] != size_a[1]):
+        if len(size_out) != 2 or not blas_helpers.extents_agree(size_out, size_a):
             raise ValueError("Output matrix must match input matrix a and outer product x*yT.")
 
         return desc_a, desc_x, desc_y
 
 
 # Numpy replacement
-@oprepo.replaces('dace.libraries.blas.ger')
-@oprepo.replaces('dace.libraries.blas.Ger')
-def ger_libnode(pv: 'ProgramVisitor', sdfg: SDFG, state: SDFGState, A, x, y, output, alpha):
+@oprepo.replaces("dace.libraries.blas.ger")
+@oprepo.replaces("dace.libraries.blas.Ger")
+def ger_libnode(pv: "ProgramVisitor", sdfg: SDFG, state: SDFGState, A, x, y, output, alpha):
+    """Adds a :class:`Ger` writing ``alpha * x * y^T + A`` to ``output``."""
     # Add nodes
     A_in, x_in, y_in = (state.add_read(name) for name in (A, x, y))
     out = state.add_write(output)
 
-    libnode = Ger('ger', alpha=alpha)
+    libnode = Ger("ger")
     state.add_node(libnode)
+    libnode.alpha = blas_helpers.connect_scale(sdfg, state, libnode, "alpha", alpha)
 
     # Connect nodes
-    state.add_edge(A_in, None, libnode, '_A', mm.Memlet(A))
-    state.add_edge(x_in, None, libnode, '_x', mm.Memlet(x))
-    state.add_edge(y_in, None, libnode, '_y', mm.Memlet(y))
-    state.add_edge(libnode, '_res', out, None, mm.Memlet(output))
+    state.add_edge(A_in, None, libnode, "_A", mm.Memlet(A))
+    state.add_edge(x_in, None, libnode, "_x", mm.Memlet(x))
+    state.add_edge(y_in, None, libnode, "_y", mm.Memlet(y))
+    state.add_edge(libnode, "_res", out, None, mm.Memlet(output))
 
     return []

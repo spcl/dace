@@ -1,13 +1,15 @@
 # Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
-""" Simple program showing the DaCe Python interface via scalar multiplication and vector addition. """
+"""Simple program showing the DaCe Python interface via scalar multiplication and vector addition."""
 
 import argparse
-import dace
+
 import numpy as np
 
-# Define a symbol so that the vectors could have arbitrary sizes and compile the code once
-# (this step is not necessary for arrays with known sizes)
-N = dace.symbol('N')
+import dace
+
+# Define a positive size symbol so that the vectors can have arbitrary sizes and compile the code once
+# (not necessary for arrays with known sizes; positive=True lets symbolic analysis simplify bounds better)
+N = dace.symbol("N", positive=True)
 
 
 # Define the data-centric program with type hints

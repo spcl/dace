@@ -1,12 +1,11 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
-from typing import Set, Tuple
 import re
 
-from dace import dtypes, SDFG, SDFGState, symbolic, properties, data as dt
-from dace.transformation import transformation as pm, helpers
+from dace import SDFG, SDFGState, dtypes, properties, symbolic
 from dace.sdfg import nodes, utils
 from dace.sdfg.analysis import cfg
-from dace.sdfg.state import StateSubgraphView
+from dace.transformation import helpers
+from dace.transformation import transformation as pm
 
 
 @properties.make_properties
@@ -36,7 +35,7 @@ class PruneConnectors(pm.SingleStateTransformation):
 
         return True
 
-    def _get_prune_sets(self, state: SDFGState) -> Tuple[Set[str], Set[str]]:
+    def _get_prune_sets(self, state: SDFGState) -> tuple[set[str], set[str]]:
         """Computes the set of the input and output connectors that can be removed.
 
         Returns:
@@ -110,7 +109,7 @@ class PruneSymbols(pm.SingleStateTransformation):
         return [utils.node_path_graph(cls.nsdfg)]
 
     @staticmethod
-    def _candidates(nsdfg: nodes.NestedSDFG) -> Set[str]:
+    def _candidates(nsdfg: nodes.NestedSDFG) -> set[str]:
         candidates = set(nsdfg.symbol_mapping.keys())
         if len(candidates) == 0:
             return set()
@@ -124,13 +123,13 @@ class PruneSymbols(pm.SingleStateTransformation):
 
             # Try to be conservative with C++ tasklets
             for node in nstate.nodes():
-                if (isinstance(node, nodes.Tasklet) and node.language is dtypes.Language.CPP):
+                if isinstance(node, nodes.Tasklet) and node.language is dtypes.Language.CPP:
                     for candidate in candidates:
-                        if re.findall(r'\b%s\b' % re.escape(candidate), node.code.as_string):
+                        if re.findall(rf"\b{re.escape(candidate)}\b", node.code.as_string):
                             state_syms.add(candidate)
 
             # Any symbol used in this state is considered used
-            candidates -= (state_syms - ignore)
+            candidates -= state_syms - ignore
             if len(candidates) == 0:
                 return set()
 
@@ -139,10 +138,10 @@ class PruneSymbols(pm.SingleStateTransformation):
             local_ignore = None
             for e in nstate.parent_graph.out_edges(nstate):
                 # Look for symbols in condition
-                candidates -= (set(map(str, symbolic.symbols_in_ast(e.data.condition.code[0]))) - ignore)
+                candidates -= set(map(str, symbolic.symbols_in_ast(e.data.condition.code[0]))) - ignore
 
                 for assign in e.data.assignments.values():
-                    candidates -= (symbolic.free_symbols_and_functions(assign) - ignore)
+                    candidates -= (symbolic.free_symbols_and_functions(assign) | symbolic.arrays(assign)) - ignore
 
                 if local_ignore is None:
                     local_ignore = set(e.data.assignments.keys())
@@ -153,10 +152,27 @@ class PruneSymbols(pm.SingleStateTransformation):
 
         return candidates
 
+    def _find_symbols_that_can_not_be_removed(self, sdfg: SDFG) -> set[str]:
+        """Find the set of symbols that can not be removed."""
+
+        # The implementation of this function is based upon `dace.transformation.helpers.is_symbol_unused()`.
+        #  However, instead of scanning the SDFG for every symbol, this function scans the SDFG
+        #  once and then returns the collected set.
+        # TODO: Investigate if this function can be replaced by a call to `used_symbols()`.
+        #   See https://github.com/spcl/dace/pull/2080#discussion_r2226418881
+        unremovable_symbols: set[str] = set()
+
+        for desc in sdfg.arrays.values():
+            unremovable_symbols.update(map(str, desc.free_symbols))
+        for state in sdfg.states():
+            unremovable_symbols.update(state.free_symbols)
+        for e in sdfg.all_interstate_edges():
+            unremovable_symbols.update(e.data.free_symbols)
+        return unremovable_symbols
+
     def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool:
 
         nsdfg: nodes.NestedSDFG = self.nsdfg
-
         if len(PruneSymbols._candidates(nsdfg)) > 0:
             return True
 
@@ -164,11 +180,12 @@ class PruneSymbols(pm.SingleStateTransformation):
 
     def apply(self, graph: SDFGState, sdfg: SDFG):
         nsdfg = self.nsdfg
-
         candidates = PruneSymbols._candidates(nsdfg)
+        unremovable_symbols = self._find_symbols_that_can_not_be_removed(nsdfg.sdfg)
+
         for candidate in candidates:
             del nsdfg.symbol_mapping[candidate]
 
             # If not used in SDFG, remove from symbols as well
-            if helpers.is_symbol_unused(nsdfg.sdfg, candidate):
+            if candidate not in unremovable_symbols:
                 nsdfg.sdfg.remove_symbol(candidate)

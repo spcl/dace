@@ -1,19 +1,19 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
-""" Contains classes that implement the trivial-tasklet-elimination transformation. """
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Contains classes that implement the trivial-tasklet-elimination transformation."""
 
-from dace import data, registry
+from dace import data
+from dace.properties import make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation
-from dace.properties import make_properties
 
 
 @make_properties
 class TrivialTaskletElimination(transformation.SingleStateTransformation):
-    """ Implements the Trivial-Tasklet Elimination pattern.
+    """Implements the Trivial-Tasklet Elimination pattern.
 
-        Trivial-Tasklet Elimination removes tasklets that just copy the input
-        to the output without WCR.
+    Trivial-Tasklet Elimination removes tasklets that just copy the input
+    to the output without WCR.
     """
 
     read = transformation.PatternNode(nodes.AccessNode)
@@ -44,7 +44,7 @@ class TrivialTaskletElimination(transformation.SingleStateTransformation):
             return False
         in_conn = list(tasklet.in_connectors.keys())[0]
         out_conn = list(tasklet.out_connectors.keys())[0]
-        if tasklet.code.as_string != f'{out_conn} = {in_conn}':
+        if tasklet.code.as_string != f"{out_conn} = {in_conn}":
             return False
         read_memlet = graph.edges_between(read, tasklet)[0].data
         read_desc = sdfg.arrays[read_memlet.data]
@@ -73,6 +73,12 @@ class TrivialTaskletElimination(transformation.SingleStateTransformation):
         out_edge = graph.edges_between(tasklet, write)[0]
         graph.remove_edge(in_edge)
         graph.remove_edge(out_edge)
-        out_edge.data.other_subset = in_edge.data.subset
-        graph.add_edge(read, in_edge.src_conn, write, out_edge.dst_conn, out_edge.data)
+        if self.expr_index == 1:
+            # MapEntry source: keep the read data and offset subset, carry the write subset in ``other_subset``.
+            # Reusing the write memlet strands the offset where a later re-lowering drops it.
+            in_edge.data.other_subset = out_edge.data.subset
+            graph.add_edge(read, in_edge.src_conn, write, out_edge.dst_conn, in_edge.data)
+        else:
+            out_edge.data.other_subset = in_edge.data.subset
+            graph.add_edge(read, in_edge.src_conn, write, out_edge.dst_conn, out_edge.data)
         graph.remove_node(tasklet)
