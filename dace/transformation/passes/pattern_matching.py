@@ -353,11 +353,13 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
                 if apply_once:
                     break
         else:
-            applied = not self.state_local
             if self.state_local:
                 self.apply_state_local(sdfg, start, pipeline_results, applied_transformations)
-            while applied:
-                applied = False
+            # The scan starts over after every application, so a refused candidate is skipped until nothing else
+            # applies. All are then asked again, since an application may have made one valid.
+            refused: OrderedSet[Candidate] = OrderedSet([])
+            applied_since_refusals_dropped = False
+            while not self.state_local:
                 matched_pattern = next(
                     match_patterns(
                         sdfg,
@@ -366,13 +368,19 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
                         states=self.states,
                         metadata=self._metadata,
                         pipeline_results=pipeline_results,
+                        refused=refused,
                     ),
                     None,
                 )
                 if matched_pattern is not None:
                     self._apply_and_validate(matched_pattern, sdfg, start, pipeline_results, applied_transformations)
                     match = matched_pattern
-                    applied = True
+                    applied_since_refusals_dropped = True
+                elif applied_since_refusals_dropped and refused:
+                    refused = OrderedSet([])
+                    applied_since_refusals_dropped = False
+                else:
+                    break
 
         # Nothing changed the SDFG when nothing applied, so there is nothing new to validate: the
         # pass assumes its input was already valid.
@@ -627,6 +635,7 @@ def _try_to_match_transformation(
     pipeline_results: dict[str, Any] | None = None,
     cfg_ids: Optional["CfgIds"] = None,
     authority: Any = None,
+    refused: "OrderedSet[Candidate] | None" = None,
 ) -> xf.PatternTransformation | None:
     """
     Helper function that tries to instantiate a pattern match into a
@@ -639,10 +648,18 @@ def _try_to_match_transformation(
                              has to be set after that call.
     :param cfg_ids: The CFG list indexed once by the caller, to resolve the region's ``cfg_id``.
     :param authority: :func:`match_authority` of ``sdfg``, prepared by a caller trying many matches in a row.
+    :param refused: Candidates to skip; this one is added when it is refused.
     """
     # `collapse_multigraph_to_nx` numbers the nodes in the order of `graph.nodes()`, so the index of
     # a node in the collapsed graph is its node ID; `graph.node_id` would find it by a linear scan.
     subgraph = {nxpattern.nodes[j]["node"]: i for i, j in subgraph.items()}
+
+    if refused is not None:
+        # Holds the graph nodes, not their ids, which shift and pass on to other nodes as the graph changes
+        matched = frozenset((pattern, collapsed_graph.nodes[i]["node"]) for pattern, i in subgraph.items())
+        candidate: Candidate = (xform, expr_idx, matched)
+        if candidate in refused:
+            return None
 
     try:
         if isinstance(xform, xf.PatternTransformation):
@@ -691,14 +708,18 @@ def _try_to_match_transformation(
         else:
             xft = xform
         print(f"WARNING: {xft.__name__}::can_be_applied triggered a {e.__class__.__name__} exception: {e}")
-        return None
+        match_found = False
 
     if match_found:
         return match
 
+    if refused is not None:
+        refused.add(candidate)
     return None
 
 
+#: A transformation, its expression, and the graph node each pattern node matched
+Candidate = tuple[type[xf.PatternTransformation], int, frozenset[tuple[Any, Any]]]
 TransformationData = list[tuple[type[xf.PatternTransformation], int, nx.DiGraph, Callable, dict[str, Any]]]
 PatternMetadataType = tuple[TransformationData, TransformationData]
 
@@ -880,6 +901,7 @@ def match_patterns(
     states: list[SDFGState] | None = None,
     options: list[dict[str, Any]] | None = None,
     pipeline_results: dict[str, Any] | None = None,
+    refused: "OrderedSet[Candidate] | None" = None,
 ):
     """Returns a generator of Transformations that match the input SDFG.
     Ordered by SDFG ID.
@@ -897,6 +919,7 @@ def match_patterns(
     :param pipeline_results: Results of previously-run passes, made visible to each match's
                              ``can_be_applied`` so a predicate can read a cached analysis
                              rather than rescanning the SDFG per candidate.
+    :param refused: If given, the candidates in it are not asked, and every one asked and refused is added.
     :return: A list of PatternTransformation objects that match.
     """
 
@@ -940,6 +963,7 @@ def match_patterns(
                     opts,
                     pipeline_results,
                     cfg_ids,
+                    refused=refused,
                 )
                 if match is not None:
                     yield match
@@ -961,6 +985,7 @@ def match_patterns(
                 permissive,
                 pipeline_results,
                 cfg_ids,
+                refused,
             )
 
 
@@ -974,6 +999,7 @@ def state_matches(
     permissive: bool,
     pipeline_results: dict[str, Any] | None,
     cfg_ids: CfgIds,
+    refused: "OrderedSet[Candidate] | None" = None,
 ) -> Iterator[xf.PatternTransformation]:
     """The single-state matches in ``state`` (``state_id`` in ``cfr``), in ``match_patterns`` order."""
     candidates = singlestate_transformations
@@ -1010,6 +1036,7 @@ def state_matches(
                 pipeline_results,
                 cfg_ids,
                 authority,
+                refused,
             )
             if match is not None:
                 authority = None
