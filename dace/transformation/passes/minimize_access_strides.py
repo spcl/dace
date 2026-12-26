@@ -642,7 +642,9 @@ def reverse_descending_maps(sdfg: SDFG) -> int | None:
                     signs = access_coefficients(state, entry, param, symbols)
                     if not signs or any(required(s) > 0 for s in signs):
                         continue
-                    state.scope_subgraph(entry).replace(param, f"({begin} + {end} - {param})")
+                    state.scope_subgraph(entry).replace(
+                        param, f"({symbolic.symstr(begin)} + {symbolic.symstr(end)} - {param})"
+                    )
                     flipped += 1
     return flipped or None
 

@@ -1,21 +1,19 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""One integer-division spelling: ``py_floor`` in symbolic code, truncation on interstate edges."""
+"""One integer-division spelling: ``py_floor`` in symbolic code, truncation in control flow."""
 
-import ast
 from typing import Any
 
 import sympy
 
 from dace import SDFG, symbolic
 from dace import data as dt
-from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.subsets import Range, Subset
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.scalar_to_symbol import truncate_integer_divisions
+from dace.transformation.passes.simplification.truncate_integer_divisions import truncate_divisions
 
 
 def normalize(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
@@ -77,25 +75,9 @@ def normalize_descriptor(desc: dt.Data) -> int:
     return count
 
 
-def truncate_edge_divisions(sdfg: SDFG) -> int:
-    """Respell the integer ``/`` of every interstate assignment in ``sdfg`` (not nested SDFGs). Returns the count."""
-    count = 0
-    types = {**sdfg.symbols, **{name: desc.dtype for name, desc in sdfg.arrays.items()}}
-    for edge in sdfg.all_interstate_edges():
-        for name, value in edge.data.assignments.items():
-            if "/" not in value:
-                continue
-            rewritten = truncate_integer_divisions(value, types)
-            # Against the unparsed original: unparsing alone may respell the text
-            if rewritten != astutils.unparse(ast.parse(value, mode="eval").body):
-                edge.data.assignments[name] = rewritten
-                count += 1
-    return count
-
-
 @transformation.explicit_cf_compatible
 class NormalizeIntegerDivision(ppl.Pass):
-    """Replace ``sympy.floor(a / b)`` with ``py_floor(a, b)`` wherever it can reach codegen, and an interstate assignment's ``/`` between integers with the truncation C computes."""
+    """Replace ``sympy.floor(a / b)`` with ``py_floor(a, b)`` wherever it can reach codegen, and a ``/`` between integers in control flow with the truncation C computes."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -110,10 +92,10 @@ class NormalizeIntegerDivision(ppl.Pass):
         return []
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """Normalize descriptors, map ranges, memlet subsets and interstate assignments, recursively."""
+        """Normalize descriptors, map ranges, memlet subsets and control flow, recursively."""
         count = 0
         for sub in sdfg.all_sdfgs_recursive():
-            count += truncate_edge_divisions(sub)
+            count += truncate_divisions(sub)
             for desc in sub.arrays.values():
                 count += normalize_descriptor(desc)
             for state in sub.states():

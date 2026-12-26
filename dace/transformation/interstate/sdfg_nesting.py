@@ -893,8 +893,15 @@ class InlineSDFG(transformation.SingleStateTransformation):
                     source_accesses.add(node)
                 except KeyError:
                     pass
+        # An output also written at a node that is read again is no sink in a scope: the exit's memlet must declare
+        # every write, and one read from the last write alone would hide the others
+        rewritten = {
+            node.data
+            for node in nstate.data_nodes()
+            if in_scope and data_edges(nstate, node, True) and data_edges(nstate, node, False)
+        }
         for node in nstate.sink_nodes():
-            if isinstance(node, nodes.AccessNode) and node.data not in transients and node.data not in reshapes:
+            if isinstance(node, nodes.AccessNode) and node.data not in {*transients, *reshapes, *rewritten}:
                 try:
                     new_outgoing_edges[node] = outputs[node.data]
                     sink_accesses.add(node)
@@ -1170,7 +1177,17 @@ class InlineSDFG(transformation.SingleStateTransformation):
                 self._remove_edge_path(state, {conn: edge}, {conn}, reverse=False)
                 continue
             state.remove_edge(edge)
-            state.add_edge(last, None, edge.dst, edge.dst_conn, dc(edge.data))
+            # This edge stands for what one run of the body writes. The connector's memlet is the window the body
+            # indexes into, which a later pass would take for an access of the node.
+            outgoing = dc(edge.data)
+            written = [
+                e.data.get_dst_subset(e, state) for n in candidates for e in state.in_edges(n) if not e.data.is_empty()
+            ]
+            if written and all(subset is not None for subset in written):
+                facts = sdfg.facts() if len(written) > 1 else symbolic.Facts.none()
+                outgoing.subset = dc(reduce(lambda one, other: subsets.union(one, other, facts), written))
+                outgoing.volume = outgoing.subset.num_elements()
+            state.add_edge(last, None, edge.dst, edge.dst_conn, outgoing)
 
         inlined = {}
         for node, parent in nstate.scope_dict().items():

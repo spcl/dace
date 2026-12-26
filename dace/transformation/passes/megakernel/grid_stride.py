@@ -26,7 +26,7 @@ def is_small(extent: symbolic.SymbolicType, small_symbols: set[str]) -> bool:
 def to_grid_stride(state: SDFGState, entry: nodes.MapEntry, tid: str, nthreads: str) -> None:
     """Turns the one-dimensional ``entry`` into a sequential loop from thread ``tid`` in steps of ``nthreads``; the body
     reads the original index back from the loop's."""
-    (begin, _, step), size = entry.map.range[0], entry.map.range.size()[0]
+    (begin, _, step), size = entry.map.range[0], entry.map.range.size_exact()[0]
     param, index = entry.map.params[0], begin + step * symbolic.symbol(FLAT_INDEX, dtypes.int64)
     replace_dict(state.scope_subgraph(entry), {param: str(index)}, {symbolic.pystr_to_symbolic(param): index})
     entry.map.params = [FLAT_INDEX]

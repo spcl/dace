@@ -65,7 +65,10 @@ from dace.transformation.passes.canonicalize.one_element_copies_to_tasklets impo
 from dace.transformation.passes.canonicalize.premises.declare_map_premises import DeclareMapPremises
 from dace.transformation.passes.canonicalize.prune_and_inline_nested_sdfgs import PruneAndInlineNestedSDFGs
 from dace.transformation.passes.canonicalize.reduce_absorbs_init import ReduceAbsorbsInit
-from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import RedundantOrderingEdgeElimination
+from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import (
+    OrderAccessesAlone,
+    RedundantOrderingEdgeElimination,
+)
 from dace.transformation.passes.canonicalize.require_structured_control_flow import RequireStructuredControlFlow
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
 from dace.transformation.passes.canonicalize.route_ordering_through_data import RouteOrderingThroughData
@@ -662,6 +665,10 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             DetachDisjointReads(),
             # Free tasklets blocking fusion distribute first.
             ppl.Pipeline([FuseScopes(partial_reduce_fusion=True)]),
+            # The order a state fusion added keeps apart Maps that need none. Only after the fusion above: moving it first
+            # leaves two writes of one array ordered by an edge into the second Map, which then stays apart. The GPU
+            # keeps the order: a fused kernel runs the statements beside its inner Map on every thread of a block.
+            *([OrderAccessesAlone()] if target == "cpu" else []),
             # Expanded-reduce WCR nests MapCollapse refuses.
             PatternApplyOnceEverywhere([MapReduceFusion(), MapWCRFusion(), ReduceAbsorbsInit()]),
             *(unit for stage_label, unit in _inline_single_state(RECOMPOSE)),

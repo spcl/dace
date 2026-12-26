@@ -220,6 +220,7 @@ def bound_check(map_entry: nodes.MapEntry) -> str:
     """Condition selecting the iterations of ``map_entry``'s range; maps never have a negative step."""
     terms = []
     for param, (begin, end, step) in zip(map_entry.map.params, map_entry.map.range, strict=True):
+        begin, end = symbolic.symstr(begin), symbolic.symstr(end)
         terms.append(f"({param} >= {begin} and {param} <= {end})")
         if step != 1:
             terms.append(f"(({param} - ({begin})) % ({step}) == 0)")

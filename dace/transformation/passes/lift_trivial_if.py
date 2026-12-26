@@ -15,6 +15,7 @@ from dace import SDFG, ControlFlowRegion, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.sdfg import ConditionalBlock, forget_all_facts, memoize_facts
 from dace.sdfg.state import BreakBlock, ContinueBlock, ReturnBlock, SymbolResolver
+from dace.sdfg.type_inference import truncated_code
 from dace.symbolic import (
     Facts,
     SymbolicType,
@@ -126,7 +127,7 @@ def constant_truth(code: CodeBlock, sdfg: SDFG) -> bool | None:
     # reads as False and ``x != x``, the NaN test, too. Such a condition is decided at run time only.
     if any(is_inexact(name, sdfg) for name in code.get_free_symbols()):
         return None
-    text = code.as_string
+    text = truncated_code(code.as_string, sdfg)
     if _trivial_cond_check_cached(text, True):
         return True
     if _trivial_cond_check_cached(text, False):
@@ -297,7 +298,7 @@ class LiftTrivialIf(ppl.Pass):
         if code is None or code.language != dace.dtypes.Language.Python:
             return symbolic.Truth.UNKNOWN
         try:
-            condition = symbolic.pystr_to_symbolic(code.as_string)
+            condition = symbolic.pystr_to_symbolic(truncated_code(code.as_string, cfb.sdfg))
         except Exception:
             return symbolic.Truth.UNKNOWN
         negated = isinstance(condition, sympy.Not)
@@ -393,8 +394,8 @@ class LiftTrivialIf(ppl.Pass):
         if code is None or code.language != dace.dtypes.Language.Python:
             return "unknown"
         try:
-            node = code.code[0]
-        except (AttributeError, IndexError, TypeError):
+            node = ast.parse(truncated_code(code.as_string, cfb.sdfg)).body[0]
+        except (SyntaxError, IndexError, TypeError):
             return "unknown"
         names = {sub.id for sub in ast.walk(node) if isinstance(sub, ast.Name)}
         ivar_to_range = {iv: bounds for iv, bounds in self._loop_iter_ranges(cfb, names).items() if bounds is not None}

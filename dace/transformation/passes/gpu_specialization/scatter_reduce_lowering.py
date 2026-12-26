@@ -127,6 +127,7 @@ def block_index(kernel: nodes.MapEntry) -> symbolic.SymbolicType:
     """The flat index of a block among the iterations of the kernel's map."""
     index: symbolic.SymbolicType = 0
     for param, (begin, end, step) in zip(kernel.map.params, kernel.map.range):
+        begin, end = symbolic.symstr(begin), symbolic.symstr(end)
         count = symbolic.pystr_to_symbolic(f"int_ceil(({end}) - ({begin}) + 1, {step})")
         index = index * count + symbolic.pystr_to_symbolic(f"int_floor({param} - ({begin}), {step})")
     return index

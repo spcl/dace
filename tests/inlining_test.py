@@ -11,7 +11,9 @@ import dace
 from dace import nodes as dace_nodes
 from dace.libraries import blas
 from dace.library import change_default
+from dace.sdfg import propagation
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, FunctionCallRegion, NamedRegion
+from dace.transformation.dataflow import MapFusionVertical
 from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG, StateFusion
 from dace.transformation.interstate.multistate_inline import outer_names
 
@@ -2375,8 +2377,82 @@ def test_branch_bodies_count_as_outer_labels():
     assert labels == {"guard", "guard_body", "work"}
 
 
+# Reproducer (never remove): the peeled iteration of ext_peel_multi_back wrote a[i] behind a Map exit that declared one
+# other element. The exit of CloudSC's column map then declared the connector's whole window, and the CPF text read a
+# pointer where it needed a value
+def test_inlining_into_a_map_declares_every_element_the_body_writes():
+    body = dace.SDFG("write_then_update")
+    body.add_array("a", [8], dace.float64)
+    state = body.add_state(is_start_block=True)
+    one = state.add_tasklet("one", {}, {"o"}, "o = 1.0")
+    two = state.add_tasklet("two", {"i"}, {"o"}, "o = i + 1.0")
+    written = state.add_access("a")
+    state.add_edge(one, "o", written, None, dace.Memlet("a[1]"))
+    state.add_edge(written, None, two, "i", dace.Memlet("a[0]"))
+    state.add_edge(two, "o", state.add_write("a"), None, dace.Memlet("a[0]"))
+
+    sdfg = dace.SDFG("map_around_two_writes")
+    sdfg.add_array("a", [8], dace.float64)
+    outer = sdfg.add_state(is_start_block=True)
+    entry, leave = outer.add_map("once", {"k": "0:1"})
+    nest = outer.add_nested_sdfg(body, {"a"}, {"a"})
+    outer.add_memlet_path(outer.add_read("a"), entry, nest, dst_conn="a", memlet=dace.Memlet("a[0:8]"))
+    outer.add_memlet_path(nest, leave, outer.add_write("a"), src_conn="a", memlet=dace.Memlet("a[0:8]"))
+    sdfg.validate()
+
+    sdfg.apply_transformations_repeated(InlineSDFG)
+    propagation.propagate_memlets_sdfg(sdfg)
+    sdfg.validate()
+
+    declared = [str(e.data.subset) for e in outer.out_edges(leave)]
+    assert declared == ["0:2"]
+
+
+# Reproducer (never remove): fused with the consumer, the store from the inlined body's own node into the Map exit lost
+# its source, and every iteration stored a[0]
+def test_fusion_after_inlining_keeps_the_element_stored_from_the_inlined_node():
+    body = dace.SDFG("write_read_write")
+    body.add_symbol("k", dace.int64)
+    for name in ("a", "b"):
+        body.add_array(name, [8], dace.float64)
+    state = body.add_state(is_start_block=True)
+    one = state.add_tasklet("one", {"i"}, {"o"}, "o = i + 1.0")
+    two = state.add_tasklet("two", {"i"}, {"o"}, "o = i * 2.0")
+    written = state.add_access("a")
+    state.add_edge(state.add_read("b"), None, one, "i", dace.Memlet("b[k]"))
+    state.add_edge(one, "o", written, None, dace.Memlet("a[k]"))
+    state.add_edge(written, None, two, "i", dace.Memlet("a[k]"))
+    state.add_edge(two, "o", state.add_write("a"), None, dace.Memlet("a[k]"))
+
+    sdfg = dace.SDFG("fused_after_inlining")
+    sdfg.add_array("a", [8], dace.float64, transient=True)
+    sdfg.add_array("b", [8], dace.float64)
+    sdfg.add_array("c", [8], dace.float64)
+    outer = sdfg.add_state(is_start_block=True)
+    entry, leave = outer.add_map("first", {"k": "0:8"})
+    nest = outer.add_nested_sdfg(body, {"b"}, {"a"}, symbol_mapping={"k": "k"})
+    intermediate = outer.add_access("a")
+    outer.add_memlet_path(outer.add_read("b"), entry, nest, dst_conn="b", memlet=dace.Memlet("b[0:8]"))
+    outer.add_memlet_path(nest, leave, intermediate, src_conn="a", memlet=dace.Memlet("a[0:8]"))
+    second_entry, second_leave = outer.add_map("second", {"j": "0:8"})
+    three = outer.add_tasklet("three", {"i"}, {"o"}, "o = i + 3.0")
+    outer.add_memlet_path(intermediate, second_entry, three, dst_conn="i", memlet=dace.Memlet("a[j]"))
+    outer.add_memlet_path(three, second_leave, outer.add_write("c"), src_conn="o", memlet=dace.Memlet("c[j]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations_repeated(InlineSDFG) == 1
+    assert sdfg.apply_transformations_repeated(MapFusionVertical) == 1
+    sdfg.validate()
+    b, c = np.arange(8.0), np.zeros(8)
+    sdfg(b=b, c=c)
+
+    np.testing.assert_array_equal(c, (b + 1.0) * 2.0 + 3.0)
+
+
 if __name__ == "__main__":
     test()
+    test_inlining_into_a_map_declares_every_element_the_body_writes()
+    test_fusion_after_inlining_keeps_the_element_stored_from_the_inlined_node()
     # Skipped due to bug that cannot be reproduced outside CI
     # test_regression_reshape_unsqueeze()
     test_empty_memlets()

@@ -8,7 +8,7 @@ import dace
 from dace import graphlib as nx
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
-from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize, maximal_fusion
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import (
     RedundantOrderingEdgeElimination,
     drop_unguarding_edges,
@@ -411,6 +411,45 @@ def test_a_read_stays_before_a_copy_into_a_node_that_another_writer_shares():
     sdfg.validate()
 
 
+def test_maps_behind_a_state_order_fuse_and_keep_the_order_of_the_write_that_may_meet():
+    """The second state reads ``X`` in two Maps and rewrites ``B`` in one. Fusing the states orders their shared source
+    behind the first write of ``B``, which alone kept all the Maps apart on the CPU."""
+    sdfg = dace.SDFG("order_the_conflicting_writer")
+    for name in ("X", "B", "C"):
+        sdfg.add_array(name, (8,), dace.float64)
+    first = sdfg.add_state("first", is_start_block=True)
+    first.add_mapped_tasklet(
+        "double",
+        {"i": "0:8"},
+        {"a": dace.Memlet("X[i]")},
+        "b = a * 2.0",
+        {"b": dace.Memlet("B[i]")},
+        external_edges=True,
+    )
+    second = sdfg.add_state_after(first, "second")
+    source = second.add_read("X")
+    for target, code in (("B", "o = a + 1.0"), ("C", "o = a * 3.0")):
+        second.add_mapped_tasklet(
+            f"write_{target}",
+            {"j": "0:8"},
+            {"a": dace.Memlet("X[j]")},
+            code,
+            {"o": dace.Memlet(f"{target}[j]")},
+            input_nodes={"X": source},
+            external_edges=True,
+        )
+
+    maximal_fusion("cpu").apply_pass(sdfg, {})
+    sdfg.validate()
+
+    assert sum(isinstance(n, nodes.MapEntry) for n, _ in sdfg.all_nodes_recursive()) == 1
+    x = np.arange(8.0)
+    b, c = np.zeros(8), np.zeros(8)
+    sdfg(X=x, B=b, C=c)
+    np.testing.assert_array_equal(b, x + 1.0)
+    np.testing.assert_array_equal(c, x * 3.0)
+
+
 if __name__ == "__main__":
     test_redundant_ordering_edge_is_removed()
     test_only_path_ordering_edge_is_kept()
@@ -429,3 +468,4 @@ if __name__ == "__main__":
     test_nested_sdfg_ordering_edges_that_guard_nothing_are_removed()
     test_a_moved_ordering_edge_skips_a_library_node_already_ordered()
     test_an_ordering_edge_before_an_access_node_that_accumulates_out_of_the_map_is_kept()
+    test_maps_behind_a_state_order_fuse_and_keep_the_order_of_the_write_that_may_meet()

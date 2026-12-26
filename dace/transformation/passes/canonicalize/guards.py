@@ -1342,7 +1342,8 @@ def bind_equality_guarded_axis(
         region = ControlFlowRegion(f"{param}_bound_body", inner)
         move_blocks(inner, region, inner.start_block)
         in_range = ConditionalBlock(f"{param}_in_range", inner)
-        in_range.add_branch(CodeBlock(f"({low} <= {param}) and ({param} <= {high})"), region)
+        first, last = symbolic.symstr(low), symbolic.symstr(high)
+        in_range.add_branch(CodeBlock(f"({first} <= {param}) and ({param} <= {last})"), region)
         # Guard reads axis bounds; thread their symbols into the nest.
         for name, bound in symbolic.symlist([low, high]).items():
             if name not in nsdfg.symbol_mapping:

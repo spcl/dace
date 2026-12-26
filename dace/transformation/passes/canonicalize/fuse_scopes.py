@@ -134,6 +134,17 @@ def waits_with_data(state: SDFGState, node: nodes.AccessNode, consumer: nodes.Ma
     return any(isinstance(later, nodes.AccessNode) and later.data == node.data for later in waiting)
 
 
+def serializes_a_kernel_axis(
+    state: SDFGState, producer: nodes.MapEntry, consumer: nodes.MapEntry, axes: list[str], split_consumer: bool
+) -> bool:
+    """Whether fusing over ``axes`` runs an axis of a device kernel serially in each thread. Only work that feeds
+    nothing but the inner map can be recomputed by each of its threads, which gives the kernel its axes back."""
+    split = consumer if split_consumer else producer
+    if split.map.schedule not in dtypes.GPU_KERNEL_SCHEDULES or len(split.map.params) <= len(axes):
+        return False
+    return not (split_consumer and writes_only_for(state, producer, consumer))
+
+
 def shared_axes_candidates(
     state: SDFGState, inner_axis: list | None = None
 ) -> list[tuple[nodes.MapEntry, nodes.AccessNode, nodes.MapEntry, list[str], bool]]:
@@ -168,6 +179,10 @@ def shared_axes_candidates(
                     axes = shared_axes(producer.map, oe.dst.map, {c: p for p, c in pairs.items()}, replicate=True)
                     if axes is not None and not names_in_scope(state, producer).isdisjoint(axes):
                         axes = None
+                if axes is not None and serializes_a_kernel_axis(state, producer, oe.dst, axes, False):
+                    axes = None
+                if split_axes is not None and serializes_a_kernel_axis(state, producer, oe.dst, split_axes, True):
+                    split_axes = None
                 if axes is not None:
                     found.append((producer, node, oe.dst, axes, False))
                 # The consumer keeps its loop order: the shared axes are its outermost ones.
