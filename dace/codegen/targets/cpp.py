@@ -66,13 +66,6 @@ def copy_expr(
     name_override=None,
 ):
     data_desc = sdfg.arrays[data_name]
-    # NOTE: Are there any cases where a mix of '.' and '->' is needed when traversing nested structs?
-    # TODO: Study this when changing Structures to be (optionally?) non-pointers.
-    tokens = data_name.split(".")
-    if len(tokens) > 1 and tokens[0] in sdfg.arrays and isinstance(sdfg.arrays[tokens[0]], data.Structure):
-        name = data_name.replace(".", "->")
-    else:
-        name = data_name
     ptrname = ptr(data_name, data_desc, sdfg, dispatcher.frame)
     if name_override is not None:
         ptrname = name_override
@@ -116,7 +109,7 @@ def copy_expr(
     if name_override is not None:
         expr = name_override
     else:
-        expr = ptr(name, data_desc, sdfg, dispatcher.frame)
+        expr = ptr(data_name, data_desc, sdfg, dispatcher.frame)
 
     add_offset = offset_cppstr != "0"
 
@@ -246,21 +239,38 @@ def is_cuda_codegen_in_device(framecode) -> bool:
     return cuda_codegen_in_device
 
 
+def member_access(expr: str, struct: data.Structure, member: str) -> str:
+    """
+    Returns a C++ expression that accesses a member of a structure.
+
+    :param expr: The C++ expression of the structure.
+    :param struct: The data descriptor of the structure.
+    :param member: The name of the member.
+    :return: A C++ expression of the member.
+    """
+    operator = "->" if isinstance(struct.dtype, dtypes.pointer) else "."
+    return f"{expr}{operator}{member}"
+
+
 def ptr(name: str, desc: data.Data, sdfg: SDFG = None, framecode: "DaCeCodeGenerator" = None) -> str:
     """
-    Returns a string that points to the data based on its name and descriptor.
+    Returns a string that points to the data based on its name and descriptor. This is also the name with which the
+    data is registered in the code generator (see ``DefinedMemlets``).
 
-    :param name: Data name.
+    :param name: Data name. Members of structures are separated by dots.
     :param desc: Data descriptor.
     :param sdfg: SDFG in which the data resides.
     :param framecode: Frame-code generator object.
-    :return: C-compatible name that can be used to access the data.
+    :return: C++ expression that can be used to access the data.
     """
-
-    if "." in name:
-        root = name.split(".")[0]
-        if root in sdfg.arrays and isinstance(sdfg.arrays[root], data.Structure):
-            name = name.replace(".", "->")
+    root, *members = name.split(".")
+    if members and root in sdfg.arrays and isinstance(sdfg.arrays[root], data.Structure):
+        struct = sdfg.arrays[root]
+        expr = ptr(root, struct, sdfg, framecode)
+        for member in members:
+            expr = member_access(expr, struct, member)
+            struct = struct.members[member]
+        return expr
 
     if isinstance(desc, data.DistributedDescriptor):  # Skip CFG ID mangling for distributed descriptors
         name = desc.name
@@ -382,12 +392,6 @@ def emit_memlet_reference(
 
     # Register defined variable
     dispatcher.defined_vars.add(pointer_name, defined_type, dtype, allow_shadowing=True, read_only=read_only)
-
-    # NOTE: A dot separating names indicates nested data and structures, and structures are
-    # implemented as pointers, so it becomes an arrow. Only a dot BETWEEN NAMES qualifies: `expr`
-    # ends in an index expression, so a decimal literal there was rewritten too, e.g.
-    # `&A[(0.5 * j)]` -> `&A[(0->5 * j)]`, which does not compile.
-    expr = re.sub(r"\.(?=[A-Za-z_])", "->", expr)
 
     return VariableType(dtype, read_only, reference), pointer_name, expr
 
@@ -576,19 +580,11 @@ def cpp_array_expr(
     desc = sdfg.arrays[memlet.data] if referenced_array is None else referenced_array
     offset_cppstr = cpp_offset_expr(desc, s, o, packed_veclen, indices=indices)
 
-    # NOTE: Are there any cases where a mix of '.' and '->' is needed when traversing nested structs?
-    # TODO: Study this when changing Structures to be (optionally?) non-pointers.
-    tokens = memlet.data.split(".")
-    if len(tokens) > 1 and tokens[0] in sdfg.arrays and isinstance(sdfg.arrays[tokens[0]], data.Structure):
-        name = memlet.data.replace(".", "->")
-    else:
-        name = memlet.data
-
     if with_brackets:
         if codegen is not None:
-            ptrname = codegen.ptr(name, desc, sdfg, memlet.subset)
+            ptrname = codegen.ptr(memlet.data, desc, sdfg, memlet.subset)
         else:
-            ptrname = ptr(name, desc, sdfg, framecode=framecode)
+            ptrname = ptr(memlet.data, desc, sdfg, framecode=framecode)
         return f"{ptrname}[{offset_cppstr}]"
     else:
         return offset_cppstr

@@ -85,12 +85,13 @@ class CPUCodeGen(TargetCodeGenerator):
         # NOTE: Multi-nesting with container arrays must be further investigated.
         def _visit_structure(struct: data.Structure, args: dict, prefix: str = ""):
             for k, v in struct.members.items():
+                name = cpp.member_access(prefix, struct, k)
                 if isinstance(v, data.Structure):
-                    _visit_structure(v, args, f"{prefix}->{k}")
-                elif isinstance(v, data.ContainerArray):
-                    _visit_structure(v.stype, args, f"{prefix}->{k}")
+                    _visit_structure(v, args, name)
+                elif isinstance(v, data.ContainerArray) and isinstance(v.stype, data.Structure):
+                    _visit_structure(v.stype, args, name)
                 if isinstance(v, data.Data):
-                    args[f"{prefix}->{k}"] = v
+                    args[name] = v
 
         # Keeps track of generated connectors, so we know how to access them in nested scopes
         args = dict(arglist)
@@ -340,7 +341,7 @@ class CPUCodeGen(TargetCodeGenerator):
                     arrexpr = f"{ptrname}"
                     stype = vdesc
 
-                value = f"{arrexpr}->{field_name}"
+                value = cpp.member_access(arrexpr, stype, field_name)
                 if isinstance(stype.members[field_name], data.Scalar):
                     value = "&" + value
 
@@ -351,8 +352,9 @@ class CPUCodeGen(TargetCodeGenerator):
                     if isinstance(v, data.Data):
                         ctypedef = dtypes.pointer(v.dtype) if isinstance(v, data.Array) else v.dtype
                         defined_type = DefinedType.Scalar if isinstance(v, data.Scalar) else DefinedType.Pointer
-                        self._dispatcher.declared_arrays.add(f"{name}->{k}", defined_type, ctypedef)
-                        self._dispatcher.defined_vars.add(f"{name}->{k}", defined_type, ctypedef)
+                        member = cpp.member_access(name, nodedesc, k)
+                        self._dispatcher.declared_arrays.add(member, defined_type, ctypedef)
+                        self._dispatcher.defined_vars.add(member, defined_type, ctypedef)
             declaration_stream.write(f"{atype.declare(aname)};", cfg, state_id, node)
         allocation_stream.write(f"{aname} = {value};", cfg, state_id, node)
 
@@ -445,7 +447,6 @@ class CPUCodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         declaration_stream: CodeIOStream,
         allocation_stream: CodeIOStream,
-        allocate_nested_data: bool = True,
     ) -> None:
         alloc_name = self.ptr(node.data, nodedesc, sdfg)
         name = alloc_name
@@ -465,27 +466,9 @@ class CPUCodeGen(TargetCodeGenerator):
         if self._dispatcher.defined_vars.has(name):
             return
 
-        if len(tokens) > 1:
-            for i in range(len(tokens) - 1):
-                tmp_name = ".".join(tokens[: i + 1])
-                tmp_alloc_name = self.ptr(tmp_name, sdfg.arrays[tmp_name], sdfg)
-                if not self._dispatcher.defined_vars.has(tmp_alloc_name):
-                    self.allocate_array(
-                        sdfg,
-                        cfg,
-                        dfg,
-                        state_id,
-                        nodes.AccessNode(tmp_name),
-                        sdfg.arrays[tmp_name],
-                        function_stream,
-                        declaration_stream,
-                        allocation_stream,
-                        allocate_nested_data=False,
-                    )
-            declared = True
-        else:
-            # Check if array is already declared
-            declared = self._dispatcher.declared_arrays.has(name)
+        # Members are declared in the structure, and are allocated with it
+        is_member = len(tokens) > 1
+        declared = is_member or self._dispatcher.declared_arrays.has(name)
 
         define_var = self._dispatcher.defined_vars.add
         if top_lifetime.outlives_call:
@@ -498,29 +481,34 @@ class CPUCodeGen(TargetCodeGenerator):
         on_stack = register_array_on_stack(sdfg, nodedesc, arrsize, top_lifetime, declared)
 
         if isinstance(nodedesc, data.Structure) and not isinstance(nodedesc, data.StructureView):
-            declaration_stream.write(f"{nodedesc.ctype} {name} = new {nodedesc.dtype.base_type};\n")
+            allocation = f"{name} = new {nodedesc.dtype.base_type.ctype};\n"
+            if is_member or top_lifetime.outlives_call:
+                allocation_stream.write(allocation, cfg, state_id, node)
+            else:
+                declaration_stream.write(f"{nodedesc.dtype.ctype} {allocation}", cfg, state_id, node)
             define_var(name, DefinedType.Pointer, nodedesc.dtype)
-            if allocate_nested_data:
-                for k, v in nodedesc.members.items():
-                    if isinstance(v, data.Data):
-                        ctypedef = dtypes.pointer(v.dtype) if isinstance(v, data.Array) else v.dtype
-                        defined_type = DefinedType.Scalar if isinstance(v, data.Scalar) else DefinedType.Pointer
-                        self._dispatcher.declared_arrays.add(f"{name}->{k}", defined_type, ctypedef)
-                        if isinstance(v, data.Scalar):
-                            # NOTE: Scalar members are already defined in the struct definition.
-                            self._dispatcher.defined_vars.add(f"{name}->{k}", defined_type, ctypedef)
-                        else:
-                            self.allocate_array(
-                                sdfg,
-                                cfg,
-                                dfg,
-                                state_id,
-                                nodes.AccessNode(f"{name}.{k}"),
-                                v,
-                                function_stream,
-                                declaration_stream,
-                                allocation_stream,
-                            )
+            for k, v in nodedesc.members.items():
+                if not isinstance(v, data.Data):
+                    continue
+                member = cpp.member_access(name, nodedesc, k)
+                member_dtype = dtypes.pointer(v.dtype) if isinstance(v, data.Array) else v.dtype
+                defined_type = DefinedType.Scalar if isinstance(v, data.Scalar) else DefinedType.Pointer
+                self._dispatcher.declared_arrays.add(member, defined_type, member_dtype)
+                if isinstance(v, data.Scalar):
+                    # NOTE: Scalar members are already defined in the struct definition.
+                    self._dispatcher.defined_vars.add(member, defined_type, member_dtype)
+                else:
+                    self.allocate_array(
+                        sdfg,
+                        cfg,
+                        dfg,
+                        state_id,
+                        nodes.AccessNode(f"{node.data}.{k}"),
+                        v,
+                        function_stream,
+                        declaration_stream,
+                        allocation_stream,
+                    )
             return
         if isinstance(nodedesc, data.View):
             return self.allocate_view(
@@ -722,7 +710,25 @@ class CPUCodeGen(TargetCodeGenerator):
 
         if isinstance(nodedesc, (data.Scalar, data.View, data.Stream, data.Reference)):
             return
-        elif nodedesc.storage == dtypes.StorageType.CPU_Heap or (
+
+        if isinstance(nodedesc, data.Structure):
+            for k, v in nodedesc.members.items():
+                if isinstance(v, data.Data):
+                    self.deallocate_array(
+                        sdfg,
+                        cfg,
+                        dfg,
+                        state_id,
+                        nodes.AccessNode(f"{node.data}.{k}"),
+                        v,
+                        function_stream,
+                        callsite_stream,
+                    )
+            # Structures are allocated with ``new``, regardless of their storage
+            callsite_stream.write(f"delete {alloc_name};\n", cfg, state_id, node)
+            return
+
+        if nodedesc.storage == dtypes.StorageType.CPU_Heap or (
             nodedesc.storage == dtypes.StorageType.Register
             and not register_array_on_stack(sdfg, nodedesc, arrsize, nodedesc.lifetime, declared)
         ):
