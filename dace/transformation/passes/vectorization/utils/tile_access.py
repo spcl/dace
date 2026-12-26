@@ -16,6 +16,7 @@ from dace import dtypes, symbolic
 from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import AbstractControlFlowRegion
+from dace.sdfg.symbol_repo import scope_bound_names
 from dace.subsets import Range, Subset, as_range
 from dace.symbolic import as_basic, as_expr, free_symbol_names
 from dace.transformation.passes.vectorization.utils.subsets import an_side_subset
@@ -209,10 +210,14 @@ def build_symbol_definition_map(
     else:
         # source 1: interstate-edge symbol assignments
         ise_rhs: dict[str, set[str]] = {}
+        # A name a loop also binds (``k = N`` after a loop over ``k``) has no single definition: inside the loop it
+        # is the iterator
+        bound = scope_bound_names(inner_sdfg)
         for edge in inner_sdfg.all_interstate_edges():
             assigns = edge.data.assignments if edge.data is not None else {}
             for k, v in assigns.items():
-                ise_rhs.setdefault(k, set()).add(str(v))
+                if k not in bound:
+                    ise_rhs.setdefault(k, set()).add(str(v))
 
         #: Single-tasklet scalar defs: name -> unique resolved expressions; key by expression, not printed text.
         scalar_defs: dict[str, set[sympy.Expr]] = {}

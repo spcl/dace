@@ -885,7 +885,8 @@ class SplitTasklets(ppl.Pass):
                     added |= self._add_missing_symbols(node.sdfg)
         for e in sdfg.all_interstate_edges():
             for k, v in e.data.assignments.items():
-                if k not in sdfg.symbols:
+                # A name a loop or map binds has its type from that scope (``k = N`` after a loop over ``k``)
+                if k not in sdfg.symbols and not dace.sdfg.sdfg.is_scope_bound_name(sdfg, k):
                     symexpr = dace.symbolic.SymExpr(v)
                     cast_dtype = (
                         TYPECLASS_BY_NAME.get(symexpr.func.__name__) if isinstance(symexpr, sympy.Basic) else None
