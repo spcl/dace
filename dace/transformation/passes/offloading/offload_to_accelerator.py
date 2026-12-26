@@ -15,7 +15,7 @@ from dace import graphlib as nx
 from dace.config import Config
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.optionals import required
-from dace.sdfg import SDFG, nodes, propagation
+from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.memlet_utils import can_memlet_be_turned_into_a_map, memlet_to_map
@@ -1452,8 +1452,7 @@ class OffloadToAccelerator(ppl.Pass):
                 MapFission.apply_to(state.sdfg, map_entry=entry, nested_sdfg=body, expr_index=1, annotate=False)
             else:
                 MapFission.apply_to(state.sdfg, map_entry=entry, annotate=False)
-            # Only this state changed, and inlining a part's body composes the memlets around it
-            propagation.propagate_memlets_state(state.sdfg, state)
+            # MapFission propagated this state, the only one it changed: inlining below composes those memlets
             changed = True
             # A part holding one map and nothing else becomes one kernel over both; nested body parts sit inside it.
             places = [(state, parent)] if body is None else [(part_state, None) for part_state in body.sdfg.states()]
