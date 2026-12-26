@@ -100,12 +100,12 @@ static DACE_CONSTEXPR DACE_HDFI int sgn(T val) {
 
 // Reinterpretation of integers with and without a sign
 template <typename T>
-DACE_HDFI DACE_CONSTEXPR std::make_unsigned_t<T> make_unsigned(const T& value) {
+DACE_HDFI DACE_CONSTEXPR std::make_unsigned_t<T> make_unsigned(const T &value) {
     return static_cast<std::make_unsigned_t<T>>(value);
 }
 
 template <typename T>
-DACE_HDFI DACE_CONSTEXPR std::make_signed_t<T> make_signed(const T& value) {
+DACE_HDFI DACE_CONSTEXPR std::make_signed_t<T> make_signed(const T &value) {
     return static_cast<std::make_signed_t<T>>(value);
 }
 
