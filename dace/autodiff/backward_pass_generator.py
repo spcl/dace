@@ -1205,7 +1205,7 @@ class BackwardPassGenerator:
         # Get the equivalent states in the backward pass
         if forward_state_src not in self.reversed_states_map and forward_state_src not in self.reversed_loops_map:
             raise AutoDiffException(f"Forward state source {forward_state_src} not found in reversed maps")
-        if forward_state_dst not in self.reversed_states_map and forward_state_src not in self.reversed_loops_map:
+        if forward_state_dst not in self.reversed_states_map and forward_state_dst not in self.reversed_loops_map:
             raise AutoDiffException(f"Forward state destination {forward_state_dst} not found in reversed maps")
 
         # Note that the src will become the destination
