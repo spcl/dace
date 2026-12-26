@@ -163,7 +163,7 @@ def load_before(loop: LoopRegion, scalar: str, carry: Carry, start: Any, stride:
     # An empty loop may name an element outside the array
     guard = ConditionalBlock(f"{loop.label}_carries")
     first = ControlFlowRegion(f"{loop.label}_first", sdfg=sdfg)
-    condition = symbolic.pystr_to_symbolic(loop.loop_condition.as_string)
+    condition = loop_analysis.header_expression(loop.loop_condition.as_string, loop)
     guard.add_branch(CodeBlock(symbolic.symstr(at(condition, loop.loop_variable, start))), first)
     parent = loop.parent_graph
     parent.add_node(guard, is_start_block=parent.start_block is loop, ensure_unique_name=True)

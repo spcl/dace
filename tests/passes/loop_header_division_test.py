@@ -6,8 +6,10 @@ import numpy as np
 import pytest
 
 import dace
-from dace.sdfg.state import LoopRegion
+from dace import symbolic
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
+from dace.transformation.passes.cpu_specialization.carry_stored_element import CarryStoredElement
 from dace.transformation.passes.offset_loop_and_maps import OffsetLoopsAndMaps
 
 # ceil(n / 256) as dace-fortran writes it
@@ -80,3 +82,23 @@ def test_a_while_loop_turned_into_a_counter_loop_keeps_its_trip_count(through_sy
 
     assert WhileToFor().apply_pass(sdfg, {}) == 1
     assert_ceiling_many_trips(sdfg)
+
+
+# Reproducer (never remove): the guard of the load ahead of the loop let an empty loop read past the array
+def test_the_load_ahead_of_a_carried_element_runs_only_with_the_loop() -> None:
+    sdfg = dace.SDFG("carry_division")
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_array("B", [2], dace.float64)
+    loop = LoopRegion("sweep", "i < n / 4", "i", "i = 3", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    tasklet = body.add_tasklet("add", {"a"}, {"o"}, "o = a + 1")
+    body.add_edge(body.add_read("B"), None, tasklet, "a", dace.Memlet("B[i - 1]"))
+    body.add_edge(tasklet, "o", body.add_write("B"), None, dace.Memlet("B[i]"))
+
+    assert CarryStoredElement().apply_pass(sdfg, {}) == 1
+    (guard,) = [block for block in sdfg.nodes() if isinstance(block, ConditionalBlock)]
+    condition = symbolic.pystr_to_symbolic(guard.branches[0][0].as_string)
+    # ``n / 4`` is 3 up to n = 15, so the loop from 3 is empty there
+    for n, runs in ((13, False), (15, False), (16, True)):
+        assert bool(condition.subs(symbolic.pystr_to_symbolic("n"), n)) is runs, (n, condition)
