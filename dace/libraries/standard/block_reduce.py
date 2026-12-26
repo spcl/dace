@@ -576,7 +576,7 @@ def stride_over_lanes(state: SDFGState, entry: nodes.MapEntry, lane_param: str) 
     (flat_name,) = free_parameters(names, [*state.sdfg.arrays.values(), state.scope_subgraph(entry)])
     flat = symbolic.pystr_to_symbolic(flat_name)
     repl, inner = {}, 1
-    axes = list(zip(entry.map.params, entry.map.range, entry.map.range.size()))
+    axes = list(zip(entry.map.params, entry.map.range, entry.map.range.size_exact()))
     for axis, (param, (begin, _, step), size) in reversed(list(enumerate(axes))):
         index = symbolic.py_floor(flat, inner)
         repl[param] = symbolic.symstr(begin + step * (index if axis == 0 else index % size))
