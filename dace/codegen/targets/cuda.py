@@ -413,14 +413,7 @@ class CUDACodeGen(TargetCodeGenerator):
 
             # Keep only global arrays
             pooled = filter(
-                lambda aname: (
-                    sdfg.arrays[aname].lifetime
-                    in (
-                        dtypes.AllocationLifetime.Global,
-                        dtypes.AllocationLifetime.Persistent,
-                        dtypes.AllocationLifetime.External,
-                    )
-                ),
+                lambda aname: sdfg.arrays[aname].lifetime.outlives_sdfg,
                 pooled,
             )
 
@@ -884,7 +877,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
                 sdfg, cfg, dfg, state_id, node, function_stream, declaration_stream, allocation_stream
             )
 
-        if nodedesc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
+        if nodedesc.lifetime.outlives_call:
             nodedesc = update_persistent_desc(nodedesc, sdfg)
 
         result_decl = StringIO()
@@ -1148,11 +1141,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
             dataname = f"({dataname} - {cpp.sym2cpp(nodedesc.start_offset)})"
 
         if self._dispatcher.declared_arrays.has(dataname):
-            is_global = nodedesc.lifetime in (
-                dtypes.AllocationLifetime.Global,
-                dtypes.AllocationLifetime.Persistent,
-                dtypes.AllocationLifetime.External,
-            )
+            is_global = nodedesc.lifetime.outlives_sdfg
             self._dispatcher.declared_arrays.remove(dataname, is_global=is_global)
 
         if isinstance(nodedesc, dace.data.Stream):
@@ -2035,8 +2024,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
             streams_to_reset = [
                 node
                 for node in state.data_nodes()
-                if isinstance(node.desc(sdfg), dace.data.Stream)
-                and node.desc(sdfg).lifetime == dtypes.AllocationLifetime.Scope
+                if isinstance(node.desc(sdfg), dace.data.Stream) and node.desc(sdfg).lifetime.is_automatic
             ]
 
             # A state machine needs a barrier between its states wherever it runs: a nested SDFG
@@ -2264,11 +2252,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 defined_type, ctype = None, None
                 if aname in sdfg.arrays:
                     data_desc = sdfg.arrays[aname]
-                    is_global = data_desc.lifetime in (
-                        dtypes.AllocationLifetime.Global,
-                        dtypes.AllocationLifetime.Persistent,
-                        dtypes.AllocationLifetime.External,
-                    )
+                    is_global = data_desc.lifetime.outlives_sdfg
                     # Non-free symbol dependent Arrays due to their shape
                     dependent_shape = (
                         isinstance(data_desc, dt.Array)
@@ -2303,11 +2287,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
             elif aname in sdfg.arrays:
                 data_desc = sdfg.arrays[aname]
                 ptrname = self.ptr(aname, data_desc, sdfg)
-                is_global = data_desc.lifetime in (
-                    dtypes.AllocationLifetime.Global,
-                    dtypes.AllocationLifetime.Persistent,
-                    dtypes.AllocationLifetime.External,
-                )
+                is_global = data_desc.lifetime.outlives_sdfg
                 defined_type, ctype = self._dispatcher.defined_vars.get(ptrname, is_global=is_global)
                 self._in_device_code = True
                 inner_ptrname = self.ptr(aname, data_desc, sdfg)

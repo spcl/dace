@@ -170,15 +170,88 @@ class ReductionType(Enum):
     Div = auto()  #: Division (only supported in OpenMP)
 
 
-class AllocationLifetime(Enum):
-    """Options for allocation span (when to allocate/deallocate) of data."""
+class AllocationLifetime(ExtensibleAttributeEnum):
+    """
+    Options for the time span in which transient data is allocated.
 
-    Scope = auto()  #: Allocated/Deallocated on innermost scope start/end
-    State = auto()  #: Allocated throughout the containing state
-    SDFG = auto()  #: Allocated throughout the innermost SDFG (possibly nested)
+    ``Scope`` and ``Region`` choose one of the nested scopes or regions around all uses of a data container. They count
+    from the innermost one (0, 1, ...) or, as indices of Python lists do, from the outermost one (-1, -2, ...). Counting
+    from the outside keeps the meaning if a transformation adds scopes or regions around the uses, and counting from the
+    inside if it adds them further out.
+
+    The lifetime is a request: data is allocated in the closest scope or region in which it can be allocated, i.e., that
+    exists, supports the storage type, and does not change the size of the data. Code generation warns if this is not the
+    requested one. The contents are lost with every allocation, so the user must ensure that no iteration or execution needs contents of
+    a previous one.
+    """
+
+    #: Data that is used in one dataflow scope is allocated in every iteration of the scope (as ``Scope(levels_up=0)``).
+    #: Other data is allocated as rarely as possible, such that loops can carry its contents.
+    Automatic = auto()
+
+    @dataclass(frozen=True)
+    class Scope:
+        """
+        Allocated in every iteration of a dataflow scope (e.g., map or consume) around all uses in a state.
+        ``Scope(levels_up=-1)`` allocates in every execution of the state. Without ``levels_up``, data descriptors use
+        ``Automatic``. Data that is used in several states is allocated as with ``Automatic``.
+        """
+
+        levels_up: int  #: The dataflow scope, from the innermost scope (0) to the state (-1)
+
+    @dataclass(frozen=True)
+    class Region:
+        """
+        Allocated in every execution of a control flow region (e.g., loop body, branch, named region, or function call)
+        around all uses. ``Region(levels_up=-1)`` allocates once in every execution of the SDFG. If the size of the data
+        changes within the region, it is allocated in the closest region around the uses in which it does not.
+        """
+
+        levels_up: int  #: The region, from the innermost region (0) to the SDFG (-1)
+
+    State = Scope(levels_up=-1)  #: Alias of ``Scope(levels_up=-1)``
+    SDFG = Region(levels_up=-1)  #: Alias of ``Region(levels_up=-1)``
     Global = auto()  #: Allocated throughout the entire program (outer SDFG)
     Persistent = auto()  #: Allocated throughout multiple invocations (init/exit)
     External = auto()  #: Allocated and managed outside the generated code
+
+    # Use the following properties instead of comparisons, as several members can have the same meaning
+
+    @property
+    def is_automatic(self) -> bool:
+        """Whether code generation chooses where to allocate. ``Scope`` without a level is the same as ``Automatic``."""
+        return self is AllocationLifetime.Automatic or self is AllocationLifetime.Scope
+
+    @property
+    def is_scope(self) -> bool:
+        """Whether the lifetime chooses a dataflow scope or the state, i.e., is ``Scope(levels_up=...)``."""
+        return self == AllocationLifetime.Scope and not self.is_template
+
+    @property
+    def is_region(self) -> bool:
+        """Whether the lifetime chooses a control flow region or the SDFG, i.e., is ``Region(levels_up=...)``."""
+        return self == AllocationLifetime.Region and not self.is_template
+
+    @property
+    def levels_up(self) -> int:
+        """
+        The level of a lifetime for which ``is_scope`` or ``is_region`` is True.
+
+        :raises AttributeError: If the lifetime has no level.
+        """
+        if not self.is_scope and not self.is_region:
+            raise AttributeError(f"The lifetime {self} has no level")
+        return self.value.levels_up
+
+    @property
+    def outlives_sdfg(self) -> bool:
+        """Whether data exists before and after the SDFG that contains it runs (``Global``, ``Persistent``, ``External``)."""
+        return self is AllocationLifetime.Global or self.outlives_call
+
+    @property
+    def outlives_call(self) -> bool:
+        """Whether data keeps its contents between calls of the compiled program (``Persistent``, ``External``)."""
+        return self is AllocationLifetime.Persistent or self is AllocationLifetime.External
 
 
 @undefined_safe_enum
@@ -643,6 +716,9 @@ class opaque(typeclass):
 
         return opaque(typeclass)
 
+    def to_string(self) -> str:
+        return self.ctype
+
     def as_ctypes(self):
         """Returns the ctypes version of the typeclass."""
         return self
@@ -722,6 +798,9 @@ class vector(typeclass):
     @property
     def ctype_unaligned(self):
         return self.ctype
+
+    def to_string(self) -> str:
+        return f"vector({self.vtype.to_string()}, {self.veclen})"
 
     def as_ctypes(self):
         """Returns the ctypes version of the typeclass."""
@@ -841,6 +920,9 @@ class struct(typeclass):
                     raise TypeError("Pointer types must have a length.")
                 self._data[k] = v
                 self.bytes += v.bytes
+
+    def to_string(self) -> str:
+        return self.name
 
     def as_ctypes(self):
         """Returns the ctypes version of the typeclass."""
@@ -969,6 +1051,9 @@ class callback(typeclass):
         self.bytes = int64.bytes
         self.type = self
         self.ctype = self
+
+    def to_string(self) -> str:
+        return "callback"
 
     def as_ctypes(self):
         """Returns the ctypes version of the typeclass."""

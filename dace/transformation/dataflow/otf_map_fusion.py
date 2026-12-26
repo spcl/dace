@@ -276,7 +276,7 @@ class OTFMapFusion(transformation.SingleStateTransformation):
                     dtype=sdfg.arrays[array].dtype,
                     transient=True,
                     find_new_name=True,
-                    lifetime=dtypes.AllocationLifetime.Scope,
+                    lifetime=dtypes.AllocationLifetime.Automatic,
                 )
                 tmp_access = graph.add_access(tmp_name)
 

@@ -609,3 +609,28 @@ def blockorder_topological_sort(
         # Other control flow block.
         elif not ignore_nonstate_blocks:
             yield block
+
+
+def blocks_around(states: list[SDFGState]) -> list[ControlFlowBlock]:
+    """
+    Finds the control flow blocks that contain all given states, from the innermost block to a block of the SDFG. A
+    conditional block and its branch are one block.
+    """
+    around: list[list[ControlFlowBlock]] = []
+    for state in states:
+        blocks, region = [], state.parent_graph
+        while region is not state.sdfg:
+            blocks.append(region)
+            region = region.parent_graph
+        around.append(blocks)
+    common = [block for block in around[0] if all(any(block is other for other in blocks) for blocks in around[1:])]
+    # A branch is represented by its conditional block, as code cannot run between them. If the states are in several
+    # branches, only the conditional block is around all of them, and it is not a region that can allocate.
+    result = []
+    for index, block in enumerate(common):
+        if isinstance(block.parent_graph, ConditionalBlock):
+            continue
+        if isinstance(block, ConditionalBlock) and index == 0:
+            continue
+        result.append(block)
+    return result

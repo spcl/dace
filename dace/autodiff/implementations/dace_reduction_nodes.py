@@ -214,7 +214,7 @@ class ReverseReduce(BackwardImplementation):
                 shape=out_desc.shape,
                 dtype=out_desc.dtype,
                 transient=True,
-                lifetime=dtypes.AllocationLifetime.State,
+                lifetime=dtypes.AllocationLifetime.Scope(levels_up=-1),
             )
 
         # The connectors are the containers the forward node reads and writes (see

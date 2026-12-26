@@ -303,7 +303,7 @@ def clone_body(
     for node in (n for clone in clones for n in clone.preorder_traversal()):
         for memlet in node.own_input_memlets + node.own_output_memlets:
             memlet.data = renames.get(memlet.data, memlet.data)
-        if isinstance(node, (tn.CopyNode, tn.DynScopeCopyNode, tn.ViewNode, tn.RefSetNode)):
+        if isinstance(node, (tn.AllocNode, tn.CopyNode, tn.DynScopeCopyNode, tn.ViewNode, tn.RefSetNode)):
             node.target = renames.get(node.target, node.target)
         if isinstance(node, tn.ViewNode):
             node.source = renames.get(node.source, node.source)
@@ -331,6 +331,13 @@ def trip_count(space: IterationSpace) -> int | None:
     return None if count is None else max(int(count), 0)
 
 
+def is_empty(scope: tn.ScheduleTreeScope) -> bool:
+    """Whether a scope does nothing. A dataflow scope may still allocate containers, which end with its iterations."""
+    if isinstance(scope, tn.DataflowScope):
+        return all(isinstance(child, tn.AllocNode) for child in scope.children)
+    return not scope.children
+
+
 def prune_empty(scope: tn.ScheduleTreeScope, index: AccessIndex) -> None:
     """Remove the scopes in ``scope`` that have become empty and whose removal has no effect: maps, ``for`` loops whose
     variable is not used elsewhere, and ``if``/``else`` scopes not followed by further branches."""
@@ -341,7 +348,7 @@ def prune_empty(scope: tn.ScheduleTreeScope, index: AccessIndex) -> None:
         following = scope.children[k + 1] if k + 1 < len(scope.children) else None
         if (
             isinstance(child, tn.ScheduleTreeScope)
-            and not child.children
+            and is_empty(child)
             and (
                 isinstance(child, (tn.MapScope, tn.ElseScope))
                 or (isinstance(child, tn.ForScope) and not index.used_outside(child, child.loop.loop_variable))
