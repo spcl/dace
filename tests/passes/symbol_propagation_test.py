@@ -1205,6 +1205,39 @@ def test_loop_variable_with_constant_post_loop_assignment_keeps_descriptor_shape
     sdfg.validate()
 
 
+def test_an_element_of_a_constant_table_is_propagated():
+    """An unrolled loop over an index table (ICON graupel) stores and reads ``buf[k]`` with ``k`` from the table: only
+    the numbers show that each iteration reads what it stored."""
+    sdfg = dace.SDFG("constant_table_element")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_transient("buf", [3], dace.float64)
+    sdfg.add_constant("table", np.array([2, 0, 1], dtype=np.int32))
+    sdfg.add_symbol("k", dace.int32)
+    loop = LoopRegion("loop", "i < 8", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    before = loop.add_state(is_start_block=True)
+    for position in range(3):
+        store = loop.add_state(f"store_{position}")
+        loop.add_edge(before, store, dace.InterstateEdge(assignments={"k": f"table[{position}]"}))
+        fill = store.add_tasklet("fill", {}, {"o": None}, f"o = {position + 1}")
+        store.add_edge(fill, "o", store.add_write("buf"), None, dace.Memlet("buf[k]"))
+        before = store
+    total = loop.add_state_after(before, "total")
+    add = total.add_tasklet("add", {"a": None, "b": None, "c": None}, {"o": None}, "o = a + 10 * b + 100 * c")
+    buf = total.add_read("buf")
+    for index, connector in enumerate(("a", "b", "c")):
+        total.add_edge(buf, None, add, connector, dace.Memlet(f"buf[{index}]"))
+    total.add_edge(add, "o", total.add_write("A"), None, dace.Memlet("A[i]"))
+
+    assert SymbolPropagation().apply_pass(sdfg, {}) is not None
+    ConstantPropagation().apply_pass(sdfg, {})
+    assert sdfg.apply_transformations_repeated(LoopToMap) == 1
+
+    result = np.zeros(8)
+    sdfg(A=result)
+    np.testing.assert_array_equal(result, 2 + 10 * 3 + 100 * 1)
+
+
 if __name__ == "__main__":
     test_loop_carried_symbol()
     test_nested_loop_carried_symbol()
@@ -1242,3 +1275,4 @@ if __name__ == "__main__":
     test_a_nest_rewritten_onto_a_name_of_its_own_keeps_its_connector_memlets()
     test_loop_variable_with_post_loop_assignment_keeps_descriptor_shape()
     test_loop_variable_with_constant_post_loop_assignment_keeps_descriptor_shape()
+    test_an_element_of_a_constant_table_is_propagated()

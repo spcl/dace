@@ -18,6 +18,7 @@ from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.loop_to_map import (
     assigned_ahead,
     certain_sweep,
+    joined,
     read_before_written,
     stored_in_edge,
 )
@@ -1139,6 +1140,19 @@ def test_a_box_an_empty_sweep_emptied_is_not_swept_again():
     )
     assert box is not None
     assert certain_sweep(box, "j", (0, 3, 1), symbolic.Facts.none()) is None
+
+
+def test_single_elements_join_to_the_box_that_holds_them_all():
+    """36 single stores of a 6x6 table gave all 441 rectangles in it, and every read was compared with each."""
+    elements = [subsets.Range([(i, i, 1), (j, j, 1)]) for i in range(6) for j in range(6)]
+    assert [str(box) for box in joined(elements)] == ["0:6, 0:6"]
+
+
+def test_a_part_beside_one_of_unknown_length_is_kept():
+    """``0:4`` and ``4:n`` join to ``0:n``, which holds less than ``0:4`` for ``n = 2``."""
+    n = symbolic.pystr_to_symbolic("n")
+    boxes = joined([subsets.Range([(0, 3, 1)]), subsets.Range([(4, n - 1, 1)])])
+    assert sorted(str(box) for box in boxes) == ["0:4", "0:n"]
 
 
 if __name__ == "__main__":

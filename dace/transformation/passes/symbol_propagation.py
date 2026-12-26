@@ -36,6 +36,7 @@ from dace.symbolic import (
 )
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes.constant_table_reads import read_constant_tables
 
 
 def free_symbol_names(value) -> frozenset[str]:
@@ -422,6 +423,7 @@ def resolve_bindings(
 class SymbolPropagation(ppl.Pass):
     """
     Propagates symbols that were assigned to one value forward through the SDFG, reducing the number of overall symbols.
+    An element of a constant table is such a value: ``iqx = table[0]`` is a number.
     """
 
     CATEGORY: str = "Simplification"
@@ -437,7 +439,9 @@ class SymbolPropagation(ppl.Pass):
         # instance beside the declared one, and one memlet would then hold the name at two dtypes.
         declared = {name: dtype for nested in sdfg.all_sdfgs_recursive() for name, dtype in nested.symbols.items()}
         with serialization_symbol_dtypes(declared):
-            return self.propagate(sdfg)
+            tables = read_constant_tables(sdfg)
+            propagated = self.propagate(sdfg)
+        return set() if tables and propagated is None else propagated
 
     def propagate(self, sdfg: SDFG) -> set[str] | None:
         # Assumption: Symbols can only change in InterStateEdges
