@@ -2349,8 +2349,8 @@ def guard_maps(match: GuardMatch, label: str, conditions: list[str], states: lis
                 for edge in state.memlet_path(out):
                     edge.data.dynamic = True
     # Propagate per-element guarded bodies for downstream fusion. Propagation changes no symbol, descriptor or
-    # assignment, so every nest shares one derivation of the facts of the SDFGs around it.
-    with memoize_facts(match.enclosing):
+    # assignment and no scope, so every nest shares one derivation of the facts of the SDFGs around it.
+    with memoize_facts(match.enclosing, fixed_scopes=True):
         for state in states:
             propagate_guarded_bodies(state)
 
