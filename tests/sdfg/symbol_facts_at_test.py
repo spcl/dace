@@ -660,27 +660,23 @@ def test_the_facts_at_a_node_do_not_copy_the_scopes_of_its_state():
     assert not copied.called
 
 
-def test_the_scopes_of_a_parent_are_walked_once_for_all_its_nested_sdfgs():
-    """A nested SDFG's facts exclude the names a scope of its parent binds; a span that changes no scope walks the
-    parent once, not once per nested SDFG."""
+def test_the_facts_of_a_nested_sdfg_do_not_walk_the_scopes_of_its_parent():
+    """Only a scope around a nested SDFG can shadow a name its mapping reads, so no other part of the parent is read."""
     from dace.sdfg import sdfg as sdfg_module
 
     sdfg = dace.SDFG("many_nests")
     sdfg.add_symbol("N", dace.int64)
     state = sdfg.add_state(is_start_block=True)
-    nests = []
-    for index in range(3):
-        nested = dace.SDFG(f"nest{index}")
-        nested.add_state(is_start_block=True)
-        state.add_nested_sdfg(nested, set(), set(), symbol_mapping={"N": "N"})
-        nests.append(nested)
-    expected = [nested.facts() for nested in nests]
-    walk = sdfg_module.scope_bound_names
-    with mock.patch.object(sdfg_module, "scope_bound_names", wraps=walk) as walked:
-        with sdfg_module.memoize_facts(sdfg, fixed_scopes=True):
-            memoized = [nested.facts() for nested in nests]
-    assert walked.call_count == 1
-    assert [facts.parameters for facts in memoized] == [facts.parameters for facts in expected]
+    nested = dace.SDFG("nest")
+    nested.add_state(is_start_block=True)
+    entry, exit_ = state.add_map("over", {"i": "0:N"})
+    node = state.add_nested_sdfg(nested, set(), set(), symbol_mapping={"N": "N"})
+    state.add_nedge(entry, node, dace.Memlet())
+    state.add_nedge(node, exit_, dace.Memlet())
+    with mock.patch.object(sdfg_module, "scope_bound_names", wraps=sdfg_module.scope_bound_names) as walked:
+        facts = nested.facts()
+    assert not walked.called
+    assert facts.parameters == {"N"}
 
 
 if __name__ == "__main__":
@@ -751,7 +747,7 @@ if __name__ == "__main__":
     test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact("N < 5")
     test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact("N > 2 ? N : 2")
     test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact()
-    test_the_scopes_of_a_parent_are_walked_once_for_all_its_nested_sdfgs()
+    test_the_facts_of_a_nested_sdfg_do_not_walk_the_scopes_of_its_parent()
 
 
 @pytest.mark.parametrize("text", ["la[k - 1] != 0 or k == 2", "k == 2 and la[0] > 0", "la is None", "la is not None"])

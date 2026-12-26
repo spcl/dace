@@ -62,6 +62,7 @@ from dace.sdfg.replace import replace_properties_dict, symbolic_replacements
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.symbol_repo import (
     SymbolRepo,
+    bound_names,
     integer_names,
     interstate_bound_names,
     mapped_scales,
@@ -214,6 +215,23 @@ def is_scope_bound_name(sdfg: "SDFG", name: str) -> bool:
     return False
 
 
+def names_bound_around(state: "SDFGState", node: nd.Node) -> set[str]:
+    """The names the scopes around ``node`` of ``state`` bind: its maps and consumes, and the loops around the state
+    that initialize their variable. Only these can shadow a name at ``node``."""
+    scopes = state.scope_dict()
+    owners = []
+    entry = scopes[node]
+    while entry is not None:
+        owners.append(entry)
+        entry = scopes[entry]
+    region = state.parent_graph
+    while region is not state.sdfg:
+        if isinstance(region, LoopRegion) and region.init_statement is not None:
+            owners.append(region)
+        region = region.parent_graph
+    return {name for owner in owners for name in bound_names(owner)}
+
+
 def root_sdfg(anchor: Any) -> "SDFG":
     """The outermost SDFG holding ``anchor``, an SDFG or a block of one."""
     sdfg = anchor if isinstance(anchor, SDFG) else anchor.sdfg
@@ -223,36 +241,21 @@ def root_sdfg(anchor: Any) -> "SDFG":
 
 
 @contextlib.contextmanager
-def memoize_facts(anchor: Any, active: bool = True, fixed_scopes: bool = False) -> Iterator[None]:
+def memoize_facts(anchor: Any, active: bool = True) -> Iterator[None]:
     """Compute ``SDFG.facts()`` once per SDFG of ``anchor``'s SDFG tree inside the block, or, with ``active=False``,
     suspend an enclosing memo. The memo lives on the root SDFG.
 
     ``facts()`` walks every interstate edge and data descriptor of the SDFG, so a span probing one graph many times
     pays it once per SDFG. The caller owns invalidation: it drops every SDFG it changes with :func:`forget_facts`,
     and suspends the memo while a change is under way.
-
-    :param fixed_scopes: the block adds, removes and renames no scope, so the names the scopes of an SDFG bind are
-                         walked once for all the SDFGs nested in it.
     """
     root = root_sdfg(anchor)
-    enclosing = root._facts_memo, root._scope_names_memo
+    enclosing = root._facts_memo
     root._facts_memo = {} if active else None
-    root._scope_names_memo = {} if active and fixed_scopes else None
     try:
         yield
     finally:
-        root._facts_memo, root._scope_names_memo = enclosing
-
-
-def memoized_scope_bound_names(sdfg: "SDFG") -> AbstractSet[str]:
-    """``scope_bound_names(sdfg)``, walked once inside ``memoize_facts(fixed_scopes=True)``."""
-    memo = root_sdfg(sdfg)._scope_names_memo
-    if memo is None:
-        return scope_bound_names(sdfg)
-    names = memo.get(sdfg)
-    if names is None:
-        names = memo[sdfg] = scope_bound_names(sdfg)
-    return names
+        root._facts_memo = enclosing
 
 
 def forget_facts(sdfg: "SDFG") -> None:
@@ -875,8 +878,6 @@ class SDFG(ControlFlowRegion):
         self._canon_stats = None
         #: SDFG of this tree -> its ``facts()``, while :func:`memoize_facts` is active on this root; ``None`` otherwise
         self._facts_memo: dict[SDFG, symbolic.Facts] | None = None
-        #: SDFG of this tree -> ``scope_bound_names``, while the memo's block keeps every scope; ``None`` otherwise
-        self._scope_names_memo: dict[SDFG, set[str]] | None = None
         self._parent_sdfg = None
         self._parent_nsdfg_node = None
         self._arrays = NestedDict()  # type: Dict[str, dt.Array]
@@ -922,7 +923,7 @@ class SDFG(ControlFlowRegion):
                 "_premise_repo",
             ):
                 continue
-            if k in ("_expansion_symbols", "_canon_stats", "_facts_memo", "_scope_names_memo"):
+            if k in ("_expansion_symbols", "_canon_stats", "_facts_memo"):
                 setattr(result, k, None)
                 continue
             setattr(result, k, copy_graph_field(self, k, v, memo))
@@ -1529,10 +1530,10 @@ class SDFG(ControlFlowRegion):
         small, parameters = own.small, own.parameters
         node = self.parent_nsdfg_node
         if node is not None and self.parent is not None:
-            # A nested SDFG's symbols have the scales of the values they are mapped to, whatever it declares. A name some
-            # scope of the parent binds may be shadowed at the node, so no value naming it has a scale
+            # A nested SDFG's symbols have the scales of the values they are mapped to, whatever it declares. A scope
+            # around the node shadows the names it binds, so no value naming one has a scale
             outer = self.parent_sdfg.facts()
-            shadowed = memoized_scope_bound_names(self.parent_sdfg)
+            shadowed = names_bound_around(self.parent, node)
             scales = mapped_scales(node, outer.small - shadowed, outer.parameters - shadowed)
             small = frozenset(name for name, scale in scales.items() if scale is symbolic.Scale.SMALL)
             parameters = frozenset(scales)

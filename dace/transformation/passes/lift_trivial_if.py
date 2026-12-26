@@ -216,6 +216,23 @@ class LiftTrivialIf(ppl.Pass):
     into nested SDFGs.
     """
 
+    #: Resolves the facts of every guard until a removal, inside ``apply_pass``; ``None`` outside it
+    resolver: SymbolResolver | None = None
+    #: Whether ``apply_pass`` is running, which sees every change to the graph it asks about
+    keeps_resolver: bool = False
+
+    def facts_at(self, cfb: ConditionalBlock) -> symbolic.Facts:
+        if not self.keeps_resolver:
+            return SymbolResolver().facts_at(cfb)
+        if self.resolver is None:
+            self.resolver = SymbolResolver()
+        return self.resolver.facts_at(cfb)
+
+    def forget(self, graph: ControlFlowRegion | SDFG) -> None:
+        """Drop what was derived of ``graph``, after a removal: it may have held interstate assignments."""
+        forget_all_facts(graph)
+        self.resolver = None
+
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.CFG | ppl.Modifies.States
 
@@ -276,8 +293,7 @@ class LiftTrivialIf(ppl.Pass):
             return False
         return None
 
-    @classmethod
-    def facts_verdict(cls, code: CodeBlock, cfb: ConditionalBlock) -> symbolic.Truth:
+    def facts_verdict(self, code: CodeBlock, cfb: ConditionalBlock) -> symbolic.Truth:
         """Whether a comparison guard (or its negation) holds under the facts at ``cfb``."""
         if code is None or code.language != dace.dtypes.Language.Python:
             return symbolic.Truth.UNKNOWN
@@ -289,7 +305,7 @@ class LiftTrivialIf(ppl.Pass):
         relation = symbolic.comparison_relation(condition.args[0] if negated else condition)
         if relation is None:
             return symbolic.Truth.UNKNOWN
-        truth = symbolic.ask(relation, SymbolResolver().facts_at(cfb))
+        truth = symbolic.ask(relation, self.facts_at(cfb))
         if negated and truth is not symbolic.Truth.UNKNOWN:
             return symbolic.Truth.FALSE if truth is symbolic.Truth.TRUE else symbolic.Truth.TRUE
         return truth
@@ -420,7 +436,7 @@ class LiftTrivialIf(ppl.Pass):
                 ):
                     return "unknown"
                 c = guard_crossing(
-                    ast.unparse(varying), ivar, c, strict=opname in ("Lt", "GtE"), facts=SymbolResolver().facts_at(cfb)
+                    ast.unparse(varying), ivar, c, strict=opname in ("Lt", "GtE"), facts=self.facts_at(cfb)
                 )
                 if c is None:
                     return "unknown"
@@ -506,7 +522,7 @@ class LiftTrivialIf(ppl.Pass):
                             break
                         if self.dead_branch(cnd, cfb):
                             cfb.remove_branch(cfg)
-                            forget_all_facts(graph)  # The branch may have held interstate assignments
+                            self.forget(graph)
                             rmed_count += 1
 
                 # Supported variants:
@@ -519,14 +535,14 @@ class LiftTrivialIf(ppl.Pass):
                     taken = ControlFlowRegion(label=f"empty_cfg_of_{cfb.label}", sdfg=cfb.sdfg, parent=cfb)
                     taken.add_state(label="empty_placholder", is_start_block=True)
                     cfb.add_branch(condition=None, branch=taken)
-                    forget_all_facts(graph)
+                    self.forget(graph)
                 cfb_to_rm_cfg_to_keep[(cfb, taken)] = None
 
         for cfb, cfg in cfb_to_rm_cfg_to_keep:
             existing = {n.label for n in graph.nodes()}
             before = {id(n) for n in graph.nodes()}
             move_branch_cfg_up_discard_conditions(cfb, cfg)
-            forget_all_facts(graph)  # The discarded branches may have held interstate assignments
+            self.forget(graph)
             assert cfb not in graph.nodes()
             # Bookkeep only the spliced-in subtree, not the whole SDFG -- the old whole-SDFG walk here
             # ran once per control-flow block and was quadratic (on CLOUDSC ~10s of a 15s run).
@@ -594,8 +610,12 @@ class LiftTrivialIf(ppl.Pass):
         """
         # Every decided guard resolves the facts at its conditional, whose SDFG-wide part (``SDFG.facts()``) only a
         # removal changes: share it between guards, drop it at every removal.
-        with memoize_facts(sdfg):
-            rmed_count = self._detect_trivial_ifs_and_rm_cfg(sdfg)
+        self.keeps_resolver = True
+        try:
+            with memoize_facts(sdfg):
+                rmed_count = self._detect_trivial_ifs_and_rm_cfg(sdfg)
+        finally:
+            self.keeps_resolver, self.resolver = False, None
         if not rmed_count:
             return None
         # ``add_node`` / ``remove_node`` / ``remove_branch`` keep the CFG list exact per splice, and the

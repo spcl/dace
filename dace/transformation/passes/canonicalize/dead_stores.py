@@ -2781,7 +2781,7 @@ class EliminateDeadStores(ppl.Pass):
         while True:
             while True:
                 loop_stores: dict[int, tuple[dict[int, bool], dict[int, Range]]] = {}
-                with memoize_facts(sdfg, fixed_scopes=True):
+                with memoize_facts(sdfg):
                     rows = element_liveness(sdfg, peel=self.peel, loop_stores=loop_stores)
                 made = self.apply_one(sdfg, rows, loop_stores)
                 if not made:
