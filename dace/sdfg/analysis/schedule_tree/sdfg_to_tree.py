@@ -10,7 +10,6 @@ import networkx as nx
 import dace
 from dace import data, subsets, symbolic, utils
 from dace.frontend.python import astutils
-from dace.frontend.python.astutils import negate_expr
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import dealias, scope
@@ -638,37 +637,58 @@ def _bind_exits_to_label(scope: tn.ScheduleTreeScope, state: SDFGState, node: nd
     scope.add_child(tn.StateLabel(state=label))
 
 
-def _isedge_schedule_tree(
-    edge: gr.Edge[InterstateEdge], emit_goto_for_successors: bool = False
-) -> list[tn.ScheduleTreeNode]:
-    result: list[tn.ScheduleTreeNode] = []
-    for aname, aval in edge.data.assignments.items():
-        assign_node = tn.AssignNode(name=aname, value=CodeBlock(aval), edge=InterstateEdge(assignments={aname: aval}))
-        result.append(assign_node)
+def _edge_assignments(edge: gr.Edge[InterstateEdge]) -> list[tn.ScheduleTreeNode]:
+    """Returns one assignment node for each symbol that an interstate edge assigns."""
+    return [
+        tn.AssignNode(name=aname, value=CodeBlock(aval), edge=InterstateEdge(assignments={aname: aval}))
+        for aname, aval in edge.data.assignments.items()
+    ]
 
-    edge_body: list[tn.ScheduleTreeNode] = []
-    if emit_goto_for_successors:
-        goto_node = tn.GotoNode(target=edge.dst.label)
-        edge_body.append(goto_node)
 
+def _isedge_schedule_tree(edge: gr.Edge[InterstateEdge]) -> list[tn.ScheduleTreeNode]:
+    """
+    Converts an interstate edge in unstructured control flow to assignments and a jump to its destination.
+
+    :param edge: The interstate edge.
+    :return: A list of schedule tree nodes.
+    """
+    result = _edge_assignments(edge)
+    goto_node = tn.GotoNode(target=edge.dst.label)
     if edge.data.is_unconditional():
-        result.extend(edge_body)
+        result.append(goto_node)
     else:
-        # The edge carries a condition, thus the successor is not necessarily executed.
-        if emit_goto_for_successors:
-            # This indicates that we are in unstructured control flow, so a goto for all successors is placed
-            # regardless. No goto needs to be placed for the exit.
-            state_if_node = tn.StateIfScope(condition=edge.data.condition, children=edge_body)
-        else:
-            # If not emitting gotos for successors, this indicates that we are in structured control flow. In this case,
-            # rather than hiding any successors behind a condition, we create a return / exit goto node that is executed
-            # if the inverse of the condition holds, i.e., the successor is NOT executed.
-            exit_goto = tn.GotoNode(target=None)
-            state_if_node = tn.StateIfScope(
-                condition=CodeBlock([negate_expr(edge.data.condition)]), children=[exit_goto]
-            )
-        result.append(state_if_node)
+        result.append(tn.StateIfScope(condition=edge.data.condition, children=[goto_node]))
+    return result
 
+
+def _structured_schedule_tree(
+    region: ControlFlowRegion, allocations: dict[int, list[str]]
+) -> list[tn.ScheduleTreeNode]:
+    """
+    Converts a region in which every block has at most one outgoing edge to a sequence of nodes.
+
+    If the condition of an edge does not hold, the region ends (but, e.g., an enclosing loop continues with the next
+    iteration). The assignments of the edge and all subsequent blocks are therefore nested in a conditional scope.
+
+    :param region: The region to convert.
+    :param allocations: Transients to allocate in nested SDFGs and scopes (see :func:`_find_allocations`).
+    :return: A list of schedule tree nodes.
+    """
+    chain: list[tuple[ControlFlowBlock, gr.Edge[InterstateEdge] | None]] = []
+    block = region.start_block
+    while block is not None:
+        edge = next(iter(region.out_edges(block)), None)
+        chain.append((block, edge))
+        block = edge.dst if edge is not None else None
+
+    # Create the nodes back to front, as scopes are created with their contents
+    result: list[tn.ScheduleTreeNode] = []
+    for block, edge in reversed(chain):
+        if edge is not None:
+            result = _edge_assignments(edge) + result
+            if not edge.data.is_unconditional():
+                result = [tn.IfScope(condition=edge.data.condition, children=result)]
+        result = _block_schedule_tree(block, allocations) + result
     return result
 
 
@@ -688,20 +708,12 @@ def _block_schedule_tree(block: ControlFlowBlock, allocations: dict[int, list[st
                 subnodes.extend(_block_schedule_tree(n, allocations))
                 # Conditional transitions come first, such that an unconditional transition does not shadow them
                 for oe in sorted(block.out_edges(n), key=lambda e: e.data.is_unconditional()):
-                    subnodes.extend(_isedge_schedule_tree(oe, emit_goto_for_successors=True))
+                    subnodes.extend(_isedge_schedule_tree(oe))
             gblock = tn.GBlock(children=subnodes)
             children = [gblock]
         else:
             # No unstructured control flow present - traverse in a linear fashion.
-            pivot = block.start_block
-            while pivot is not None:
-                children.extend(_block_schedule_tree(pivot, allocations))
-                oedges = block.out_edges(pivot)
-                if len(oedges) == 1:
-                    pivot = oedges[0].dst
-                    children.extend(_isedge_schedule_tree(oedges[0], emit_goto_for_successors=False))
-                else:
-                    pivot = None
+            children = _structured_schedule_tree(block, allocations)
 
         children = [tn.AllocNode(target=name) for name in allocations.get(id(block), [])] + children
 

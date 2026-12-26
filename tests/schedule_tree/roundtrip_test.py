@@ -516,7 +516,7 @@ def test_conditional_edge_exit():
     _write_tasklet(second, "out = 2", {}, "A[1]")
     sdfg.add_edge(first, second, dace.InterstateEdge("N > 0"))
 
-    _roundtrip_and_compare(sdfg, tn.StateIfScope, dict(A=np.zeros(2), N=1), dict(A=np.zeros(2), N=0))
+    _roundtrip_and_compare(sdfg, tn.IfScope, dict(A=np.zeros(2), N=1), dict(A=np.zeros(2), N=0))
 
 
 def _nested_return_sdfg(in_map: bool, in_loop: bool) -> dace.SDFG:
@@ -1286,6 +1286,38 @@ def test_conditional_write_before_read_in_map():
     _roundtrip_and_compare(conditional_write_before_read.to_sdfg(simplify=True), tn.IfScope, args)
 
 
+def test_conditional_single_edge_ends_only_the_enclosing_region():
+    """
+    A state in a loop body whose only out-edge is conditional ends the iteration, not the program, if the condition
+    does not hold.
+    """
+    sdfg = dace.SDFG("loop_conditional_edge")
+    sdfg.add_symbol("N", dace.int32)
+    N = dace.symbol("N")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    sdfg.add_array("done", [1], dace.float64)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    first = loop.add_state("first", is_start_block=True)
+    second = loop.add_state("second")
+    _write_tasklet(first, "out = 1", {}, "A[i]")
+    _write_tasklet(second, "out = 1", {}, "B[i]")
+    loop.add_edge(first, second, dace.InterstateEdge("i % 2 == 0"))
+    after = sdfg.add_state("after")
+    _write_tasklet(after, "out = 1", {}, "done[0]")
+    sdfg.add_edge(loop, after, dace.InterstateEdge())
+
+    stree = sdfg.as_schedule_tree()
+    assert not any(isinstance(n, tn.GotoNode) and n.target is None for n in stree.preorder_traversal())
+
+    args = dict(A=np.zeros(6), B=np.zeros(6), done=np.zeros(1), N=6)
+    expected = {k: v.copy() if isinstance(v, np.ndarray) else v for k, v in args.items()}
+    sdfg.compile()(**expected)
+    assert np.allclose(expected["A"], 1) and np.allclose(expected["B"], [1, 0, 1, 0, 1, 0]) and expected["done"][0] == 1
+    _roundtrip_and_compare(sdfg, tn.IfScope, args)
+
+
 if __name__ == "__main__":
     test_implicit_inline_and_constants()
     test_name_propagation()
@@ -1337,3 +1369,4 @@ if __name__ == "__main__":
     for name in _EMPTY_MEMLET_ROUNDTRIPS:
         test_roundtrip_empty_memlet_boundaries(name)
     test_conditional_write_before_read_in_map()
+    test_conditional_single_edge_ends_only_the_enclosing_region()
