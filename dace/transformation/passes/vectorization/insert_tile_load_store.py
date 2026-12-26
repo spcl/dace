@@ -1088,6 +1088,14 @@ class InsertTileLoadStore(ppl.Pass):
             return self._stage_array_read_tile(
                 inner_state, inner_sdfg, iter_vars, parsed, name_hint=name_hint, mask_an=mask_an
             )
+        # A symbol holding a read that is the same on every lane (``a_lz[ia]`` under an ``ib`` tile) stays a symbol
+        assigned = {name for edge in inner_sdfg.all_interstate_edges() for name in edge.data.assignments}
+        varying = assigned | set(iter_vars)
+        sym_subs = {
+            name: sub
+            for name, sub in sym_subs.items()
+            if any(str(s) in varying for index in sub.args[1:] for s in symbolic.as_basic(index).free_symbols)
+        }
         if not sym_subs:
             # Expression gather (``py_mod(i, K)``, ``i**2``, no array read): compute the per-lane index with a CPP
             # lane loop or, for a tile program, a ``TileIota``.
