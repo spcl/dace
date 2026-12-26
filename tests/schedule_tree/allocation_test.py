@@ -244,13 +244,13 @@ def _add_control_flow(sdfg: dace.SDFG, kind: str) -> list[dace.SDFGState]:
         sdfg.add_edge(init, conditional, dace.InterstateEdge())
         return [branch.nodes()[0] for _, branch in conditional.branches]
 
-    sdfg.add_symbol("t", dace.int64)
     if kind == "loop":
         loop = LoopRegion("loop", "t < 3", "t", "t = 0", "t = t + 1")
         sdfg.add_node(loop)
         sdfg.add_edge(init, loop, dace.InterstateEdge())
         return [loop.add_state("body", is_start_block=True)]
 
+    sdfg.add_symbol("t", dace.int64)
     guard, body, end = sdfg.add_state("guard"), sdfg.add_state("body"), sdfg.add_state("end")
     other = {}
     if kind == "unstructured cycle":
@@ -368,8 +368,7 @@ def _nested_loops(in_map: bool) -> dace.SDFG:
     """Two nested loops with a branch in the inner loop that uses an array. Optionally, all of it is in a map."""
     sdfg = dace.SDFG("nested" if in_map else "allocation_nested_loops")
     sdfg.add_array("A", [16], dace.float64)
-    for symbol in ("i", "t", "u"):
-        sdfg.add_symbol(symbol, dace.int64)
+    sdfg.add_symbol("i", dace.int64)
     sdfg.add_transient("local", [2], dace.float64)
     outer = LoopRegion("outer_loop", "t < 3", "t", "t = 0", "t = t + 1")
     inner = LoopRegion("inner_loop", "u < 3", "u", "u = 0", "u = u + 1")
