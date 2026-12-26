@@ -55,7 +55,7 @@ _EXPLICIT_DATAFLOW = frozenset({"tasklet", "consume", "mapscope", "consumescope"
 def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     if statement.native is not None and iteration.collect_items(statement.native, state):
         return
-    _warn_about_the_callback(statement, state)
+    _report_callback(statement, state)
     statements = [_check_length(_reconstitute_source(original, state)) for original in statement.originals]
     flow = name_flow(statements)
 
@@ -419,13 +419,32 @@ def _callee_name(statement: OpaqueStmt) -> str | None:
     return next(iter(names)) if len(names) == 1 else None
 
 
-def _warn_about_the_callback(statement: OpaqueStmt, state: LoweringState) -> None:
+def _program_without_callbacks(statement: OpaqueStmt, state: LoweringState) -> str | None:
+    """
+    Returns the name of the program with ``no_callbacks=True`` that a callback would run a part of, or None. This is the
+    current program or one of its callers, or a program that the statement calls, which would run in Python as well.
+    """
+    from dace.frontend.python.parser import DaceProgram  # Avoid import loop
+
+    if state.context.no_callbacks is not None:
+        return state.context.no_callbacks
+    for call in _calls(statement.originals):
+        _, callee = state.inference.calls.resolve_callee(call.func)
+        if isinstance(callee, DaceProgram) and callee.no_callbacks:
+            return callee.name
+    return None
+
+
+def _report_callback(statement: OpaqueStmt, state: LoweringState) -> None:
     """
     Warns that a statement will run in the Python interpreter, and names the expression, the reason, and what the user
     can do about it. This is the only sign of a callback, which can slow the program down considerably. There is no
     warning for statements that raise an exception, as they run at most once.
+
+    In programs with ``no_callbacks=True``, each callback is an error instead.
     """
-    if statement.always_raises:
+    program = _program_without_callbacks(statement, state)
+    if statement.always_raises and program is None:
         return
     callee = _callee_name(statement)
     subject = f'from function "{callee}"' if callee else "for a statement"
@@ -437,7 +456,10 @@ def _warn_about_the_callback(statement: OpaqueStmt, state: LoweringState) -> Non
         each if isinstance(each, simple) else _reconstitute_source(each, state) for each in statement.originals
     ]
     code = "; ".join(dict.fromkeys(describe_statement(original, sources) for original in originals))
-    if statement.reason.startswith("[pyobject-propagation]"):
+    if statement.always_raises:
+        subject = "for a statement that raises an exception"
+        advice = 'To skip such statements, set the configuration entry "frontend.raise_statements" to "ignore_all".'
+    elif statement.reason.startswith("[pyobject-propagation]"):
         advice = (
             "To compile it, declare the type of the object, for example with an annotation (a: dace.float64[20] = f(b)) "
             "or a return type hint of the function that creates it."
@@ -449,12 +471,16 @@ def _warn_about_the_callback(statement: OpaqueStmt, state: LoweringState) -> Non
         )
     else:
         advice = ""
-    state.emitter.warn(
-        f"Performance warning: Automatically creating callback to the Python interpreter {subject}\n"
+    description = (
+        f"{subject}\n"
         f'  in File "{state.context.filename}", line {line}\n'
         f"  code: {code}\n"
         f"  reason: {statement.reason}\n{advice}".rstrip()
     )
+    if program is not None:
+        state.emitter.reject_callback(program, description)
+        return
+    state.emitter.warn(f"Performance warning: Automatically creating callback to the Python interpreter {description}")
 
 
 def _report_untyped_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
@@ -463,6 +489,8 @@ def _report_untyped_result(name: str, statement: OpaqueStmt, state: LoweringStat
 
     :raises DaceSyntaxError: If the ``frontend.typed_callbacks_only`` configuration entry is set.
     """
+    if _program_without_callbacks(statement, state) is not None:
+        return  # The callback itself is an error
     callee = _callee_name(statement)
     subject = f'of function call "{callee}"' if callee else f'of the value assigned to "{name}"'
     line = getattr(statement, "lineno", 0)
@@ -483,11 +511,14 @@ def _report_untyped_result(name: str, statement: OpaqueStmt, state: LoweringStat
 def _python_function(value: object) -> object:
     """
     The original function of a DaCe program, which callbacks call instead of the compiled program: it accepts any
-    argument, and does not need to be compiled. Other objects, and programs that Python cannot run, are not changed.
+    argument, and does not need to be compiled. Other objects, and programs that Python cannot or must not run, are not
+    changed.
     """
     from dace.frontend.python.parser import DaceProgram  # Avoid import loop
 
-    if not isinstance(value, DaceProgram) or not _EXPLICIT_DATAFLOW.isdisjoint(value.f.__code__.co_names):
+    if not isinstance(value, DaceProgram) or value.no_callbacks:
+        return value
+    if not _EXPLICIT_DATAFLOW.isdisjoint(value.f.__code__.co_names):
         return value
     return value.f if value.methodobj is None else types.MethodType(value.f, value.methodobj)
 

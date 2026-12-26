@@ -209,6 +209,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         use_explicit_cf: bool = True,
         ignore_type_hints: bool = False,
         inline: bool = True,
+        no_callbacks: bool = False,
     ):
 
         signature_source = (
@@ -245,6 +246,9 @@ class DaceProgram(pycommon.SDFGConvertible):
         #: work on. It also makes the callee's declared argument shapes binding
         #: rather than advisory, since the arguments cross a real boundary.
         self.inline = inline
+
+        #: Whether parsing raises an exception instead of creating callbacks to the Python interpreter
+        self.no_callbacks = no_callbacks
 
         self.global_vars = _get_locals_and_globals(f)
         self.signature = inspect.signature(signature_source)
@@ -1237,6 +1241,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             closure_arrays=closure_arrays,
             closure=closure,
             debug=debug,
+            no_callbacks=self.no_callbacks,
         )
 
     def _generate_pdp(
@@ -1326,7 +1331,13 @@ class DaceProgram(pycommon.SDFGConvertible):
                     sdfg.remove_symbol(symbol)
             else:
                 sdfg = newast.parse_dace_program(
-                    self.name, parsed_ast, argtypes, self.dec_kwargs, closure, simplify=simplify
+                    self.name,
+                    parsed_ast,
+                    argtypes,
+                    self.dec_kwargs,
+                    closure,
+                    simplify=simplify,
+                    no_callbacks=self.no_callbacks,
                 )
         except Exception:
             if verbose:

@@ -25,6 +25,7 @@ from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils, nested_call, preprocessing, replacements
 from dace.frontend.python.astutils import ExtNodeTransformer, ExtNodeVisitor, rname
 from dace.frontend.python.common import (
+    CallbackNotAllowedError,
     ListLiteral,
     SDFGClosure,
     SDFGConvertible,
@@ -235,6 +236,7 @@ def parse_dace_program(
     simplify: bool | None = None,
     save: bool = True,
     progress: bool | None = None,
+    no_callbacks: bool = False,
 ) -> SDFG:
     """
     Parses a ``@dace.program`` function into an SDFG.
@@ -248,6 +250,7 @@ def parse_dace_program(
     :param progress: If True, prints a progress bar of the parsing process.
                         If None (default), prints after 5 seconds of parsing.
                         If False, never prints progress.
+    :param no_callbacks: If True, raises an exception instead of creating callbacks to the Python interpreter.
     :return: A 2-tuple of SDFG and its reduced (used) closure.
     """
     preprocessed_ast.preprocessed_ast = preprocessing.ModuloConverter().visit(preprocessed_ast.preprocessed_ast)
@@ -290,6 +293,7 @@ def parse_dace_program(
         scope_vars={},
         closure=closure,
         simplify=simplify,
+        no_callbacks=no_callbacks,
     )
 
     try:
@@ -1094,6 +1098,7 @@ class ProgramVisitor(ExtNodeVisitor):
         annotated_types: dict[str, data.Data] = None,
         closure: SDFGClosure = None,
         simplify: bool | None = None,
+        no_callbacks: bool = False,
     ):
         """ProgramVisitor init method
 
@@ -1108,6 +1113,7 @@ class ProgramVisitor(ExtNodeVisitor):
             scope_vars {Dict[str, str]} -- Scope variables
             closure {SDFGClosure} -- The closure of this program
             simplify {bool} -- Whether to apply simplification pass after parsing nested dace programs
+            no_callbacks {bool} -- Whether to raise an exception instead of creating callbacks to Python
         """
 
         self.filename = filename
@@ -1119,6 +1125,7 @@ class ProgramVisitor(ExtNodeVisitor):
         self.globals = global_vars
         self.closure = closure
         self.simplify = simplify
+        self.no_callbacks = no_callbacks
 
         # Keeps track of scope arrays, numbers, variables and accesses
         self.scope_arrays = OrderedDict()
@@ -1633,6 +1640,7 @@ class ProgramVisitor(ExtNodeVisitor):
             map_symbols=map_symbols,
             annotated_types=self.annotated_types,
             closure=self.closure,
+            no_callbacks=self.no_callbacks,
         )
         # A container reaching a subprogram is the caller's, so it is not the subprogram's to allocate.
         # A view has nothing to view in there, so it stands for the container it addresses.
@@ -4360,6 +4368,8 @@ class ProgramVisitor(ExtNodeVisitor):
             closure_arrays.update({k: closure_arrays[v] for k, v in sdfg.callback_mapping.items()})
             for aname, arr in closure_arrays.items():
                 if aname in sdfg.symbols:
+                    if isinstance(sdfg.symbols[aname], dtypes.callback):
+                        self._check_callback_allowed(node, aname)
                     outer_name = self.sdfg.find_new_symbol(aname)
                     self.sdfg.add_symbol(outer_name, sdfg.symbols[aname])
                     args.append((aname, outer_name))
@@ -4730,6 +4740,19 @@ class ProgramVisitor(ExtNodeVisitor):
             return rets[0], args
         return rets, args
 
+    def _check_callback_allowed(self, node: ast.Call, funcname: str) -> None:
+        """
+        Checks whether the program can call a function in the Python interpreter.
+
+        :raises CallbackNotAllowedError: If the program was created with ``no_callbacks=True``.
+        """
+        if self.no_callbacks:
+            raise CallbackNotAllowedError(
+                f'Program "{self.name}" was created with no_callbacks=True, but needs a callback to the Python '
+                f'interpreter from function "{funcname}"\n'
+                f'  in File "{self.filename}", line {node.lineno}'
+            )
+
     def create_callback(self, node: ast.Call, create_graph=True):
         funcname = astutils.rname(node)
         if funcname not in self.closure.callbacks:
@@ -5083,6 +5106,8 @@ class ProgramVisitor(ExtNodeVisitor):
                 # to create callbacks instead
                 try:
                     return self.visit_Call(node.func.oldnode, create_callbacks=True)
+                except CallbackNotAllowedError:
+                    raise
                 except Exception:  # Anything could happen here
                     # Raise original exception instead
                     raise ex.__context__
@@ -5115,6 +5140,7 @@ class ProgramVisitor(ExtNodeVisitor):
             if func is None:
                 nm = rname(node)
                 if create_callbacks and nm in self.closure.callbacks:
+                    self._check_callback_allowed(node, funcname)
                     warnings.warn(
                         "Performance warning: Automatically creating "
                         f'callback to Python interpreter from method "{funcname}" '
@@ -5143,6 +5169,7 @@ class ProgramVisitor(ExtNodeVisitor):
             if func is None:
                 nm = rname(node)
                 if nm in self.closure.callbacks:
+                    self._check_callback_allowed(node, funcname)
                     warnings.warn(
                         "Performance warning: Automatically creating "
                         f'callback to Python interpreter from method "{funcname}". '

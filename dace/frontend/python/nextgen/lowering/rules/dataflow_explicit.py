@@ -219,6 +219,14 @@ def _restore_tasklet_callbacks(
             f'Tasklet callback "{name}" cannot be called with keyword arguments.', code_statement, "callback-in-tasklet"
         )
 
+    if state.context.no_callbacks is not None:
+        state.emitter.reject_callback(
+            state.context.no_callbacks,
+            f'from function "{name}"\n'
+            f'  in File "{state.context.filename}", line {getattr(code_statement, "lineno", 0)}\n'
+            f"  code: {astutils.unparse(code_statement).strip()}\n"
+            "  reason: call to a Python function in a tasklet",
+        )
     state.context.symbols[name] = dtypes.callback(return_type, *argument_types)
     state.emitter.root.callback_mapping.setdefault(name, name)
 

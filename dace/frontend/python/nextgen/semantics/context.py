@@ -350,6 +350,8 @@ class ProgramContext:
 
         #: Stack of function objects currently being inlined (recursion detection).
         self.inline_stack: list[Any] = []
+        #: The name of the program that does not allow callbacks (``no_callbacks=True``) in the current function, if any
+        self.no_callbacks: str | None = None
         #: The containers that the arguments of the current inlined function refer to
         self.caller_containers: frozenset[str] = frozenset()
 
@@ -651,6 +653,7 @@ class ProgramContext:
         return_prefix: str,
         return_dtype: dtypes.typeclass | None = None,
         body: list[ast.stmt] | None = None,
+        no_callbacks: str | None = None,
     ) -> Iterator[list[str]]:
         """
         Replaces the names and other state of the caller by those of an inlined function, until the context manager
@@ -661,8 +664,10 @@ class ProgramContext:
         :param callee_globals: The global variables of the function.
         :param return_prefix: The prefix for the names of return containers.
         :param return_dtype: The element type in the return type annotation, if any.
-        :param body: The canonical body of the function. :yield: The names of the return containers. The list is filled
-            while the body is lowered.
+        :param body: The canonical body of the function.
+        :param no_callbacks: The name of the function if it does not allow callbacks. The setting of the caller applies
+            to the function as well.
+        :yield: The names of the return containers. The list is filled while the body is lowered.
         """
         saved = (
             self.bindings,
@@ -678,8 +683,10 @@ class ProgramContext:
             self.assigned_source_names,
             self.data_sourced_scalar_names,
             self.caller_containers,
+            self.no_callbacks,
         )
         self.inline_stack.append(function)
+        self.no_callbacks = self.no_callbacks or no_callbacks
         self.caller_containers = frozenset(parameter_bindings.values())
         # The names of temporaries are only unique within a function
         self.expression_sources = {}
@@ -714,6 +721,7 @@ class ProgramContext:
                 self.assigned_source_names,
                 self.data_sourced_scalar_names,
                 self.caller_containers,
+                self.no_callbacks,
             ) = saved
 
     def unsupported(

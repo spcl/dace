@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from typing import Any, NamedTuple
 
 from dace import dtypes, subsets, symbolic
-from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.common import CallbackNotAllowedError, DaceSyntaxError
 from dace.frontend.python.nextgen.common import TreeVerificationError
 from dace.frontend.python.preprocessing import ModuloConverter
 from dace.memlet import Memlet
@@ -85,6 +85,7 @@ class Checkpoint(NamedTuple):
 
     position: int  #: The number of nodes in the scope
     warnings: int  #: The number of warnings
+    rejected_callbacks: int  #: The number of callbacks that are not allowed
 
 
 class TreeEmitter:
@@ -102,6 +103,7 @@ class TreeEmitter:
         self.reversed_copies: dict[str, str] = {}
         self._outdated_copies: set[str] = set()
         self._warnings: list[str] = []
+        self._rejected_callbacks: list[str] = []
 
     @property
     def current_scope(self) -> tn.ScheduleTreeScope:
@@ -242,9 +244,30 @@ class TreeEmitter:
         for message in dict.fromkeys(self._warnings):
             warnings.warn(message)
 
+    def reject_callback(self, program: str, description: str) -> None:
+        """
+        Records a callback that is not allowed, which is an error at the end unless the code is discarded.
+
+        :param program: The name of the program that does not allow callbacks.
+        :param description: What the callback runs, and why.
+        """
+        self._rejected_callbacks.append(
+            f'Program "{program}" was created with no_callbacks=True, but needs a callback to the Python interpreter '
+            f"{description}"
+        )
+
+    def raise_rejected_callbacks(self) -> None:
+        """
+        Reports the callbacks that are not allowed.
+
+        :raises CallbackNotAllowedError: If there are any.
+        """
+        if self._rejected_callbacks:
+            raise CallbackNotAllowedError("\n".join(dict.fromkeys(self._rejected_callbacks)))
+
     def checkpoint(self) -> Checkpoint:
         """Returns a mark for the current scope (see :meth:`rollback`)."""
-        return Checkpoint(len(self.current_scope.children), len(self._warnings))
+        return Checkpoint(len(self.current_scope.children), len(self._warnings), len(self._rejected_callbacks))
 
     def rollback(self, mark: Checkpoint) -> None:
         """
@@ -252,3 +275,4 @@ class TreeEmitter:
         """
         del self.current_scope.children[mark.position :]
         del self._warnings[mark.warnings :]
+        del self._rejected_callbacks[mark.rejected_callbacks :]

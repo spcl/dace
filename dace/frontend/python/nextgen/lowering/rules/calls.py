@@ -13,6 +13,7 @@ import copy
 import dis
 import functools
 import inspect
+import textwrap
 import types
 from typing import Any
 
@@ -218,7 +219,13 @@ def _inline_nested_call(
         call=tn.FrontendFunctionCall(callee_name=callee.name, arguments=argument_labels), children=[]
     )
     with state.context.inline_scope(
-        callee.f, parameter_bindings, callee_globals, return_prefix, _annotated_return_dtype(callee), callee_body
+        callee.f,
+        parameter_bindings,
+        callee_globals,
+        return_prefix,
+        _annotated_return_dtype(callee),
+        callee_body,
+        no_callbacks=callee.name if callee.no_callbacks else None,
     ) as return_names:
         with state.emitter.scope(scope):
             state.lower_body(callee_body)
@@ -1082,6 +1089,24 @@ def _is_same_function(first: types.FunctionType | None, second: types.FunctionTy
     )
 
 
+def _reject_callbacks_of_sdfg(sdfg: Any, statement: ast.stmt, state: LoweringState) -> None:
+    """Reports the callbacks that a frontend created in a called SDFG, if the program does not allow them."""
+    program = state.context.no_callbacks
+    if program is None:
+        return
+    for name, symbol_type in sdfg.symbols.items():
+        # Callbacks that the user declared (``dace.callback``) are not in the mapping
+        if not isinstance(symbol_type, dtypes.callback) or name not in sdfg.callback_mapping:
+            continue
+        code = sdfg.callback_sources.get(name, sdfg.callback_mapping[name])
+        state.emitter.reject_callback(
+            program,
+            f'in the called SDFG "{sdfg.name}"\n'
+            f'  in File "{state.context.filename}", line {getattr(statement, "lineno", 0)}\n'
+            f"  code of the callback:\n{textwrap.indent(code, '    ')}",
+        )
+
+
 def _lower_sdfg_call(
     target: ast.expr | None,
     call: ast.Call,
@@ -1094,6 +1119,7 @@ def _lower_sdfg_call(
     """
     Emits an :class:`SDFGCallNode`, which does not inspect the SDFG. Its return containers are registered with the caller.
     """
+    _reject_callbacks_of_sdfg(sdfg, statement, state)
     sdfg, owns_sdfg = _with_unique_callbacks(sdfg, state, owns_sdfg)
     arguments: dict[str, str] = {}
     argument_names, constant_names = _sdfg_positional_parameters(callee, sdfg)

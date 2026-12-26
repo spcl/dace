@@ -40,6 +40,7 @@ def program(
     recompile: bool = True,
     constant_functions=False,
     inline: bool = True,
+    no_callbacks: bool = False,
     **kwargs,
 ) -> Callable[..., parser.DaceProgram]: ...
 
@@ -57,6 +58,7 @@ def program(
     constant_functions=False,
     use_explicit_cf=True,
     inline: bool = True,
+    no_callbacks: bool = False,
     **kwargs,
 ) -> Callable[..., parser.DaceProgram]:
     """
@@ -82,6 +84,9 @@ def program(
                    NestedSDFG instead of being inlined into the caller. Use it when a
                    transformation or analysis needs the nesting to operate on, or when the
                    callee's declared argument shapes should be enforced at the call boundary.
+    :param no_callbacks: If True, parsing raises an exception if any part of the program, including the functions
+                         that it calls, would run in the Python interpreter. Otherwise, such code becomes a
+                         callback with a warning.
     :param constant_functions: If True, assumes all external functions that do
                                not depend on internal variables are constant.
                                This will hardcode their return values into the
@@ -106,6 +111,7 @@ def program(
         distributed_compilation=distributed_compilation,
         use_explicit_cf=use_explicit_cf,
         inline=inline,
+        no_callbacks=no_callbacks,
     )
 
 
@@ -123,6 +129,7 @@ def method(
     device=dtypes.DeviceType.CPU,
     constant_functions=False,
     inline: bool = True,
+    no_callbacks: bool = False,
     **kwargs,
 ) -> parser.DaceProgram: ...
 
@@ -138,6 +145,7 @@ def method(
     recompile: bool = True,
     constant_functions=False,
     inline: bool = True,
+    no_callbacks: bool = False,
     **kwargs,
 ) -> parser.DaceProgram:
     """
@@ -159,6 +167,9 @@ def method(
                    NestedSDFG instead of being inlined into the caller. Use it when a
                    transformation or analysis needs the nesting to operate on, or when the
                    callee's declared argument shapes should be enforced at the call boundary.
+    :param no_callbacks: If True, parsing raises an exception if any part of the program, including the functions
+                         that it calls, would run in the Python interpreter. Otherwise, such code becomes a
+                         callback with a warning.
     :param constant_functions: If True, assumes all external functions that do
                                not depend on internal variables are constant.
                                This will hardcode their return values into the
@@ -190,6 +201,7 @@ def method(
                 recompile=recompile,
                 method=True,
                 inline=inline,
+                no_callbacks=no_callbacks,
             )
             prog.methodobj = obj
             self.wrapped[objid] = prog
@@ -210,6 +222,7 @@ def method(
                     recompile=recompile,
                     method=False,
                     inline=inline,
+                    no_callbacks=no_callbacks,
                 )
                 self.wrapped[None] = prog
             else:

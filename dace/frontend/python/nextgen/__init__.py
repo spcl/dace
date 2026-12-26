@@ -63,6 +63,7 @@ def build_schedule_tree(
     closure: SDFGClosure | None = None,
     debug: bool = False,
     symbolic_arguments: frozenset[str] = frozenset(),
+    no_callbacks: bool = False,
 ) -> tn.ScheduleTreeRoot:
     """
     Builds a verified schedule tree from a preprocessed Python program.
@@ -81,7 +82,9 @@ def build_schedule_tree(
     :param symbolic_arguments: Names of integer arguments that become symbols instead of scalars. The caller of a program
         can only allocate a return value with the size ``n`` if ``n`` is a symbol, so the function calls itself again
         with this parameter for such programs.
+    :param no_callbacks: If True, raises an exception instead of creating callbacks to the Python interpreter.
     :return: A verified :class:`ScheduleTreeRoot`.
+    :raises CallbackNotAllowedError: If the program, or a function that it calls, needs a callback that is not allowed.
     """
     original_ast = astutils.copy_tree(parsed_ast.preprocessed_ast)  # Canonicalization changes the program
     program = _program_node(parsed_ast)
@@ -98,6 +101,7 @@ def build_schedule_tree(
             name, parsed_ast.filename, types, parsed_ast.program_globals, constants or {}, symbolic_arguments
         )
         context.closure = closure or context.closure
+        context.no_callbacks = name if no_callbacks else None
         context.foldable_scalar_names = foldable_scalar_names(program.body)
         context.python_number_names = python_number_names(program.body)
         context.assigned_source_names = assigned_source_names(program.body)
@@ -146,6 +150,7 @@ def build_schedule_tree(
     except RuntimeSizeError as error:
         if not error.symbolic_arguments:
             state.emitter.show_warnings()
+            state.emitter.raise_rejected_callbacks()
             raise
         return build_schedule_tree(
             name,
@@ -159,13 +164,16 @@ def build_schedule_tree(
             closure=closure,
             debug=debug,
             symbolic_arguments=error.symbolic_arguments,
+            no_callbacks=no_callbacks,
         )
     except Exception:
         state.emitter.show_warnings()  # They can explain the error
+        state.emitter.raise_rejected_callbacks()  # The error can be a result of the callback
         raise
     finally:
         state.progress.done()
     state.emitter.show_warnings()
+    state.emitter.raise_rejected_callbacks()
 
     convert_return_values(root, context.untyped_returns)
 

@@ -75,6 +75,21 @@ the code that runs in Python, the reason, and what you can do to compile it. The
 A function that does not modify its arguments can be marked with ``@dace.readonly``, which allows more optimizations
 around the callback.
 
+To ensure that a program never uses the Python interpreter, create it with ``no_callbacks=True``. Everything that would
+become a callback then raises a ``CallbackNotAllowedError`` during parsing, which lists the code and the reasons:
+
+.. code-block:: python
+
+    @dace.program(no_callbacks=True)
+    def compiled_only(a: dace.float64[20]):
+        a += 1
+        print(a)  # Error: needs a callback
+
+This also applies to the functions that the program calls, to ``raise`` statements (unless the configuration entry
+``frontend.raise_statements`` is set to ``ignore_all``), and to calls of the program from other programs that allow
+callbacks. ``@dace.method`` supports the same argument. Functions that the program declares explicitly, as symbols with
+the type :class:`~dace.dtypes.callback`, are still allowed.
+
 If you are using classes, methods need to use the ``@dace.method`` decorator (due to how Python function binding works).
 Fields and globals work directly in the Python frontend:
 

@@ -32,6 +32,15 @@ class DaceSyntaxError(Exception):
             return self.message + f"\n  encountered in line {line}{col_suffix}"
 
 
+class CallbackNotAllowedError(Exception):
+    """
+    Raised if a program that was created with ``no_callbacks=True`` needs the Python interpreter. The caller of the
+    program must not replace it by a callback either.
+    """
+
+    __noskipcall__ = True  #: The classic frontend raises errors with this attribute in all calling programs
+
+
 class InvalidProgram(Exception):
     """
     Marker base for failures no other lowering path could avoid: the program is
