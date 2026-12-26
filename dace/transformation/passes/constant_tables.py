@@ -44,6 +44,7 @@ from dace.transformation.passes.constant_table_reads import (
     affine_table,
     integer_tables,
     read_constant_tables,
+    table_read,
 )
 from dace.transformation.passes.parallelization_prep import DEFAULT_UNROLL_LIMIT, ShortLoopUnroll
 from dace.transformation.passes.undefined_stores import drop_undefined_store
