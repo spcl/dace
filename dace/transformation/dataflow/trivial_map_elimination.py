@@ -164,7 +164,7 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
             # Add an edge directly from the previous source connector to the destination
             path = graph.memlet_path(edge)
             index = path.index(edge)
-            graph.add_edge(path[index - 1].src, path[index - 1].src_conn, edge.dst, edge.dst_conn, edge.data)
+            connect(graph, path[index - 1].src, path[index - 1].src_conn, edge.dst, edge.dst_conn, edge.data)
             write_only_map = False
 
         # Redirect map exit's in edges.
@@ -174,7 +174,7 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
 
             # Add an edge directly from the source to the next destination connector
             if len(path) > index + 1:
-                graph.add_edge(edge.src, edge.src_conn, path[index + 1].dst, path[index + 1].dst_conn, edge.data)
+                connect(graph, edge.src, edge.src_conn, path[index + 1].dst, path[index + 1].dst_conn, edge.data)
                 if write_only_map:
                     outer_exit = path[index + 1].dst
                     outer_entry = graph.entry_node(outer_exit)
@@ -221,6 +221,21 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
         return [
             (src, dst) for src, dst in pairs if src not in (map_entry, map_exit) and dst not in (map_entry, map_exit)
         ]
+
+
+def connect(graph, src, src_conn, dst, dst_conn, memlet) -> None:
+    """Add the edge a removed scope node relayed. Between two access nodes of one container it moved nothing: the scope
+    passed on what is in place already, so only the order is left. A second subset makes it a copy within it."""
+    if (
+        isinstance(src, nodes.AccessNode)
+        and isinstance(dst, nodes.AccessNode)
+        and src.data == dst.data
+        and memlet.wcr is None
+        and memlet.other_subset in (None, memlet.subset)
+    ):
+        graph.add_order(src, dst)
+    else:
+        graph.add_edge(src, src_conn, dst, dst_conn, memlet)
 
 
 def accessed(graph, node) -> tuple[set[str], set[str]]:

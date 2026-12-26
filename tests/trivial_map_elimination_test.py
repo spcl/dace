@@ -571,6 +571,40 @@ def test_a_body_still_inside_a_map_stays_nested():
     assert np.array_equal(b, 2 * a + 1)
 
 
+def test_a_container_relayed_through_the_removed_map_is_not_copied_onto_itself():
+    """The body writes ``A`` at an access node of its own, which the exit relays to ``A`` outside: an order, no copy."""
+    sdfg = dace.SDFG("relayed_through_the_exit")
+    sdfg.add_array("A", [4, 8], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_ = state.add_map("one", {"k": "3:4"})
+    fill, filled = state.add_map("fill", {"i": "0:4"})
+    write = state.add_tasklet("write", {}, {"o"}, "o = i + 1")
+    inner, outer = state.add_access("A"), state.add_access("A")
+    state.add_nedge(entry, fill, dace.Memlet())
+    state.add_nedge(fill, write, dace.Memlet())
+    state.add_memlet_path(write, filled, inner, src_conn="o", memlet=dace.Memlet("A[i, k]"))
+    state.add_memlet_path(inner, exit_, outer, memlet=dace.Memlet("A[0:4, k]"))
+    state.add_mapped_tasklet(
+        "read",
+        {"i": "0:4"},
+        {"x": dace.Memlet("A[i, 3]")},
+        "y = x",
+        {"y": dace.Memlet("B[i]")},
+        input_nodes={"A": outer},
+        external_edges=True,
+    )
+    sdfg.validate()
+
+    assert sdfg.apply_transformations_repeated(TrivialMapElimination) == 1
+
+    (relayed,) = state.edges_between(inner, outer)
+    assert relayed.data.is_empty()
+    a, b = np.zeros((4, 8)), np.zeros(4)
+    sdfg(A=a, B=b)
+    assert np.array_equal(b, [1, 2, 3, 4])
+
+
 if __name__ == "__main__":
     test_removing_a_trivial_map_keeps_the_order_its_empty_edges_held()
     test_removing_a_trivial_map_keeps_the_order_its_data_inputs_held()
@@ -584,4 +618,5 @@ if __name__ == "__main__":
     test_the_body_a_removed_lane_map_unwraps_is_inlined_over_its_states()
     test_a_thread_team_of_one_iteration_survives()
     test_a_body_still_inside_a_map_stays_nested()
+    test_a_container_relayed_through_the_removed_map_is_not_copied_onto_itself()
     unittest.main()
