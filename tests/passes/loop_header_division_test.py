@@ -46,3 +46,10 @@ def test_turning_leq_into_lt_keeps_the_trip_count() -> None:
     sdfg, _ = counted_loop("leq_division", "i <= (n + 255) / 256")
     OffsetLoopsAndMaps(offset_expr="0", begin_expr="7").apply_pass(sdfg, {})
     assert_ceiling_many_trips(sdfg)
+
+
+# Reproducer (never remove): the normalized condition divided exactly
+def test_normalizing_a_loop_keeps_its_trip_count() -> None:
+    sdfg, loop = counted_loop("normalize_division", BOUND)
+    assert loop.normalize()
+    assert_ceiling_many_trips(sdfg)
