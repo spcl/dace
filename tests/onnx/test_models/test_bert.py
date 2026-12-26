@@ -7,7 +7,6 @@ import pytest
 
 pytest.importorskip("onnx", reason="ONNX not installed. Please install with: pip install dace[ml]")
 pytest.importorskip("torch", reason="PyTorch not installed. Please install with: pip install dace[ml]")
-pytest.importorskip("onnxsim", reason="ONNX Simplifier not installed. Please install with: pip install dace[ml]")
 pytest.importorskip(
     "transformers", reason="transformers not installed. Please install with: pip install dace[ml-testing]"
 )
@@ -15,7 +14,6 @@ import os
 import tempfile
 
 import onnx
-import onnxsim
 import torch
 from transformers import BertModel, BertTokenizer
 
@@ -73,16 +71,6 @@ def test_bert_full():
         )
 
         model = onnx.load(bert_path)
-        # infer shapes
-        model, _ = onnxsim.simplify(
-            model,
-            skip_fuse_bn=True,
-            input_shapes=dict(
-                input_ids=tokens_tensor.shape,
-                token_type_ids=segments_tensors.shape,
-                attention_mask=attention_mask.shape,
-            ),
-        )
 
     dace_model = donnx.ONNXModel("test_bert_full", model, auto_merge=True)
 

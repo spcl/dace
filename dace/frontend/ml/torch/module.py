@@ -81,7 +81,7 @@ if TORCH_AVAILABLE and ONNX_AVAILABLE:
         :param backward: whether to enable the backward pass.
         :param inputs_to_skip: if provided, a list of inputs to skip computing gradients for.
                             (only relevant when the backward pass is enabled)
-        :param onnx_simplify: whether to apply onnx simplification using onnxsim.
+        :param onnx_simplify: whether to fold constants and remove unused ONNX nodes before import.
         :param simplify: whether to apply simplification transforms after conversion (this generally improves performance,
                         but can be slow).
         :param sdfg_name: the name to give to the sdfg (defaults to moduleclass name).
