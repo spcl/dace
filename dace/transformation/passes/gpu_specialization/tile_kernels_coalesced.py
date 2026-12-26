@@ -14,7 +14,7 @@ instead::
 
 ``c`` is the coalesced axis: the parameter that indexes the unit-stride dimension of the most accesses. It becomes
 ``threadIdx.x``, so a wavefront's lanes touch adjacent elements on every step of the thread's loop. ``o`` is the
-outermost other parameter (``threadIdx.y``); each thread walks ``factor`` consecutive points of it, so the block
+outermost other parameter whose extent is not small (``threadIdx.y``); each thread walks ``factor`` consecutive points of it, so the block
 reuses what neighbouring points of ``o`` read (a stencil's rows). Each parameter keeps the threads the
 domain-matched block of :mod:`~dace.transformation.passes.gpu_block_size_selection` gave it (that block is in CUDA
 order, the reversed map parameters, so ``o`` of a 3-D map is its ``z``); the block becomes ``x`` on ``c``, ``y`` on
@@ -33,6 +33,7 @@ from typing import Any
 
 from dace import SDFG, Config, SDFGState, dtypes, properties, subsets, symbolic
 from dace.sdfg import nodes
+from dace.sdfg.state import SymbolResolver
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.tiling import MapTiling
@@ -98,7 +99,11 @@ class TileKernelsCoalesced(ppl.Pass):
                 continue
             coalesced = coalesced_param(state, kernel, state.sdfg)
             block_params = params[-3:] if kernel.map.gpu_block_size and coalesced in params[-3:] else params
-            outer = next(p for p in block_params if p != coalesced)
+            # The rows of the block need an axis that fills them: a small one leaves most of each block idle
+            others = [p for p in block_params if p != coalesced]
+            facts = SymbolResolver().facts_at(state, kernel)
+            extents = dict(zip(params, kernel.map.range.size()))
+            outer = next((p for p in others if not symbolic.is_small_extent(extents[p], facts)), others[0])
             if self.tile(state, kernel, coalesced, outer):
                 tiled[kernel.map.label] = (coalesced, outer, self.factor)
         return tiled or None

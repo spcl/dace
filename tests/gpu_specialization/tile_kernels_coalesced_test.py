@@ -199,7 +199,23 @@ def test_tiled_kernels_compute_what_numpy_does(program):
     assert np.allclose(B.get(), w[None, :] * A)
 
 
+@dace.program
+def few_blocks(w: dace.float64[N], A: dace.float64[6, M, N], B: dace.float64[6, M, N]):
+    for b, i, j in dace.map[0:6, 0:M, 0:N]:
+        B[b, i, j] = w[j] * A[b, i, j]
+
+
+@on_hip
+def test_the_block_rows_take_an_axis_that_fills_them():
+    """Rows over an outermost axis of six left most threads of every block idle (ICON's block loop)."""
+    sdfg = offloaded(few_blocks, "tile_coalesced_few_blocks")
+    (_, result), *_ = TileKernelsCoalesced(factor=4).apply_pass(sdfg, {}).items()
+    assert result == ("j", "i", 4), result
+    sdfg.validate()
+
+
 if __name__ == "__main__":
+    test_the_block_rows_take_an_axis_that_fills_them()
     test_the_coalesced_axis_is_the_lanes_and_the_outer_axis_the_thread_loop(scaled_rows, "j", "i")
     test_the_coalesced_axis_is_the_lanes_and_the_outer_axis_the_thread_loop(scaled_columns_transposed, "i", "j")
     test_a_one_dimensional_kernel_keeps_its_selected_block()
