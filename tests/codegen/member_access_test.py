@@ -124,6 +124,29 @@ def test_members_as_nested_arguments():
     assert out[0] == 3 + 10 * 24
 
 
+def test_nested_sdfg_writes_to_structure():
+    """A structure has the same type as an input and as an output of a nested SDFG."""
+    structure = _structure()
+    nested = dace.SDFG("nested_write")
+    nested.add_datadesc("p", structure.clone())
+    _add_tasklet(nested.add_state(), {"a": "p.values[1]"}, "p.values[2]", "a + 1")
+
+    sdfg = dace.SDFG("write_to_structure")
+    sdfg.add_datadesc("s", structure)
+    state = sdfg.add_state()
+    node = state.add_nested_sdfg(nested, {"p"}, {"p"})
+    node.no_inline = True
+    state.add_edge(state.add_read("s"), None, node, "p", dace.Memlet("s[0]"))
+    state.add_edge(node, "p", state.add_write("s"), None, dace.Memlet("s[0]"))
+    dace.sdfg.infer_types.infer_connector_types(sdfg)
+    assert node.in_connectors["p"] == node.out_connectors["p"] == structure.dtype
+
+    values = np.arange(10, dtype=np.float64)
+    argument = structure.dtype.base_type.as_ctypes()(values=values.__array_interface__["data"][0], factor=1.0)
+    sdfg(s=argument)
+    assert values[2] == 2
+
+
 if __name__ == "__main__":
     test_expression()
     test_member_of_renamed_structure()
@@ -131,3 +154,4 @@ if __name__ == "__main__":
         test_transient_structure(lifetime, False)
         test_transient_structure(lifetime, True)
     test_members_as_nested_arguments()
+    test_nested_sdfg_writes_to_structure()
