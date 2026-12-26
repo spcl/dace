@@ -7,6 +7,7 @@ import pytest
 
 import dace
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
 from dace.transformation.passes.offset_loop_and_maps import OffsetLoopsAndMaps
 
 # ceil(n / 256) as dace-fortran writes it
@@ -52,4 +53,30 @@ def test_turning_leq_into_lt_keeps_the_trip_count() -> None:
 def test_normalizing_a_loop_keeps_its_trip_count() -> None:
     sdfg, loop = counted_loop("normalize_division", BOUND)
     assert loop.normalize()
+    assert_ceiling_many_trips(sdfg)
+
+
+# Reproducer (never remove): the counter loop got the condition with an exact division and ran one trip more
+@pytest.mark.parametrize("through_symbol", [False, True])
+def test_a_while_loop_turned_into_a_counter_loop_keeps_its_trip_count(through_symbol: bool) -> None:
+    sdfg = dace.SDFG(f"while_division_{int(through_symbol)}")
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_symbol("i", dace.int64)
+    sdfg.add_array("A", [8], dace.int64)
+    enter = {"i": "1"}
+    if through_symbol:
+        sdfg.add_symbol("more", dace.bool_)
+        enter = {"i": "1", "more": "1 < (n + 255) / 256 + 1"}
+    start = sdfg.add_state("start", is_start_block=True)
+    loop = LoopRegion("blocks", "more" if through_symbol else BOUND)
+    sdfg.add_node(loop)
+    sdfg.add_edge(start, loop, dace.InterstateEdge(assignments=enter))
+    body = loop.add_state("body", is_start_block=True)
+    tasklet = body.add_tasklet("mark", {}, {"out"}, "out = i")
+    body.add_edge(tasklet, "out", body.add_write("A"), None, dace.Memlet("A[i]"))
+    bumped = loop.add_state_after(body, "bumped", assignments={"i": "i + 1"})
+    if through_symbol:
+        loop.add_state_after(bumped, "tested", assignments={"more": BOUND})
+
+    assert WhileToFor().apply_pass(sdfg, {}) == 1
     assert_ceiling_many_trips(sdfg)
