@@ -228,11 +228,32 @@ class ResolveMixedDtypeBinops(ppl.Pass):
             return True
         if self.resolve_logical_operands(state, tasklet):
             return True
+        if self.resolve_complex_scalar_binop(state, tasklet):
+            return True
         if self.resolve_ite(state, tasklet):
             return True
         if self.resolve_masked_write(state, tasklet):
             return True
         return self._resolve_assign(state, tasklet)
+
+    def resolve_complex_scalar_binop(self, state: SDFGState, tasklet: nodes.Tasklet) -> bool:
+        """Cast the real operand of a complex operation with a literal or symbol (``1j * b``): the tile node
+        computes in its output type, and no real operand reaches a complex one without a cast."""
+        assign = single_assignment(tasklet.code.as_string)
+        if assign is None or not isinstance(assign.value, ast.BinOp) or len(tasklet.in_connectors) != 1:
+            return False
+        sdfg = state.sdfg
+        in_edges = [e for e in state.in_edges(tasklet) if e.data and e.data.data]
+        out_edges = [e for e in state.out_edges(tasklet) if e.data and e.data.data]
+        if len(in_edges) != 1 or len(out_edges) != 1:
+            return False
+        out_dt = required(sdfg.arrays[required(out_edges[0].data.data)]).dtype
+        in_dt = required(sdfg.arrays[required(in_edges[0].data.data)]).dtype
+        complex_types = (dtypes.complex64, dtypes.complex128)
+        if out_dt not in complex_types or in_dt in complex_types:
+            return False
+        self.insert_cast_edge(state, tasklet, in_edges[0], in_edges[0].dst_conn, out_dt, out_dt, is_output=False)
+        return True
 
     def resolve_logical_operands(self, state: SDFGState, tasklet: nodes.Tasklet) -> bool:
         """Cast every ``and``/``or`` operand to bool (bool in/bool out is the contract)."""

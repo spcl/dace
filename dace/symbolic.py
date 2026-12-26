@@ -9,7 +9,6 @@ import re
 import threading
 import types
 import weakref
-from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import cache, lru_cache
 from typing import (
@@ -236,7 +235,8 @@ def serialization_symbol_dtypes(authority: dict[str, "dtypes.typeclass"], inheri
         _SERIALIZATION_SYMBOL_DTYPES.pop()
 
 
-_NAME_TOKENS = re.compile(r"[a-zA-Z_][a-zA-Z_0-9]*")
+# A number with its suffix (``1j``, ``1e5``, ``0x1F``, ``1.0f``) is consumed whole, so no part of it is read as a name
+_NAME_TOKENS = re.compile(r"(?<![\w.])\d[\w.]*|\.\d\w*|([a-zA-Z_][a-zA-Z_0-9]*)")
 # A string or character literal of C++ or Python. ``code`` is a literal that holds code: an f-string, or the clauses of a
 # ``_Pragma``. The quote of a digit separator (``1'000``) or an apostrophe follows a letter or digit and opens none.
 QUOTED_TEXT = r"""(?:\"\"\"[\s\S]*?\"\"\"|\'\'\'[\s\S]*?\'\'\'|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')"""
@@ -5985,38 +5985,9 @@ def ask_equal(a: SymbolicType, b: SymbolicType, is_length: bool) -> bool | None:
 
 @lru_cache(maxsize=16384, typed=True)
 def name_tokens_in_code(code: str) -> frozenset[str]:
-    """Identifier-like tokens in ``code``, excluding the text of literals and the ``e`` of scientific notation."""
+    """Identifier-like tokens in ``code``, excluding the text of literals and numbers."""
     code = CODE_LITERAL.sub(lambda literal: literal["code"] or "''", code)
-    tokens_list = re.findall(_NAME_TOKENS, code)
-    token_counts = Counter(tokens_list)
-    tokens = set(tokens_list)
-
-    # Remove 'e' from tokens if it appears as part of scientific notation
-    for match in _NAME_TOKENS.finditer(code):
-        s, e = match.span()
-        token = match.group(0)
-
-        # Check prev. literal is a digit and the next digit involves a number or +/-
-        # Check if token starts with e e.g. `e`, `e5`
-        if token.startswith("e") and s > 0:
-            # If token directly has a digit to the left `1e5`, `1e-3`
-            if code[s - 1].isdigit():
-                if len(token) > 1:
-                    rest = token[1:]  # everything after 'e'
-                    # If the rest is `+/- then digits` or just digits then rm
-                    if rest and (rest[0] in "+-" and rest[1:].isdigit() or rest.isdigit()):
-                        # Discard only if the count of this token is now zero, as `e = 1e-5` will mean token e was found twice
-                        token_counts[token] -= 1
-                        if token_counts[token] == 0:
-                            tokens.discard(token)
-                elif e < len(code) and s > 0:
-                    if code[s - 1].isdigit() and code[e] in "-+0123456789":
-                        # Discard only if the count of this token is now zero, as `e = 1e-5` will mean token e was found twice
-                        token_counts[token] -= 1
-                        if token_counts[token] == 0:
-                            tokens.discard(token)
-
-    return frozenset(tokens)
+    return frozenset(_NAME_TOKENS.findall(code)) - {""}
 
 
 def symbols_in_code(code: str, potential_symbols: set[str] = None, symbols_to_ignore: set[str] = None) -> set[str]:
