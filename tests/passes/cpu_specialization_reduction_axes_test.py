@@ -16,13 +16,14 @@ import dace
 from dace import dtypes, subsets, symbolic
 from dace.libraries.linalg.nodes.solve import Solve
 from dace.libraries.standard.nodes.fill import FillLibraryNode
+from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.symbolic import Scale
 from dace.transformation import helpers
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
-from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes, stripe_seed
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
 
@@ -288,6 +289,74 @@ def test_stripes_beside_a_second_indexing_axis_collapse_with_it():
     out = np.zeros((N, 3 * N))
     sdfg(h=h, out=out)
     np.testing.assert_allclose(out, h.sum(axis=0))
+
+
+def filled_then_summed(name: str, fill_read: str, fold_read: str, fold_write: str) -> tuple[dace.SDFG, nodes.MapEntry]:
+    """``map i, j: y[i, j] = 2 * fill_read``, then ``map i, j, r: fold_write += fold_read``, and the latter's entry."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_symbol(symbolic.NUM_THREADS_SYMBOL, dace.int64)
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol("K", dace.int64)
+    sdfg.add_array("A", ["K", "M", "M"], dace.float64)
+    sdfg.add_array("y", ["M", "M"], dace.float64)
+    state = sdfg.add_state()
+    fill, fill_exit = state.add_map("fill", {"i": "0:M", "j": "0:M"})
+    fold, fold_exit = state.add_map("fold", {"i": "0:M", "j": "0:M", "r": "0:K"})
+    seed = state.add_tasklet("seed", {"v"}, {"o"}, "o = 2 * v")
+    add = state.add_tasklet("add", {"v"}, {"o"}, "o = v")
+    filled = state.add_access("y")
+    state.add_memlet_path(state.add_read(fill_read.split("[")[0]), fill, seed, dst_conn="v", memlet=Memlet(fill_read))
+    state.add_memlet_path(seed, fill_exit, filled, src_conn="o", memlet=Memlet("y[i, j]"))
+    state.add_memlet_path(state.add_read(fold_read.split("[")[0]), fold, add, dst_conn="v", memlet=Memlet(fold_read))
+    state.add_memlet_path(
+        add, fold_exit, state.add_write("y"), src_conn="o", memlet=Memlet(fold_write, wcr="lambda a, b: a + b")
+    )
+    state.add_nedge(fill_exit, fold, Memlet())
+    sdfg.validate()
+    return sdfg, fold
+
+
+def test_each_stripe_fills_its_elements_right_before_it_sums_into_them():
+    """Reproducer (stencil_3d): the fill split off the sum stayed a map of its own beside the stripes, so the whole
+    grid was written and then read back."""
+    sdfg, _ = filled_then_summed("cpu_reduction_axes_filled_stripes", "A[0, i, j]", "A[r, i, j]", "y[i, j]")
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
+    tops = {
+        state.parent_graph.label: [n for n in state.scope_children()[None] if isinstance(n, nodes.MapEntry)]
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and state.parent_graph.label in ("stripes", "per_thread_copies")
+    }
+    assert not any(isinstance(n, nodes.MapEntry) for s in sdfg.states() for n in s.nodes()), (
+        "the fill left the outer state"
+    )
+    assert [n.map.params[0] for n in tops["stripes"]] == ["tile_j"], tops
+    [stripes] = [state for node, state in sdfg.all_nodes_recursive() if node is tops["stripes"][0]]
+    filling = [n for n in stripes.nodes() if isinstance(n, nodes.Tasklet) and n.label == "seed"]
+    assert filling and stripes.entry_node(stripes.entry_node(filling[0])) is tops["stripes"][0], filling
+    assert len(tops["per_thread_copies"]) == 2, "the version that shares out the sum fills before it"
+    assert all(n.map.schedule == dtypes.ScheduleType.CPU_Multicore for n in tops["per_thread_copies"]), tops
+    code = "".join(obj.clean_code for obj in sdfg.generate_code())
+
+    rng = np.random.default_rng(20261226)
+    for size in (1, 64):  # too few stripes for two threads, and enough
+        a = rng.random((3, size, size))
+        y = np.full((size, size), np.nan)
+        sdfg(A=a, y=y, M=size, K=3)
+        np.testing.assert_allclose(y, 2 * a[0] + a.sum(axis=0), rtol=1e-12, err_msg=code)
+
+
+@pytest.mark.parametrize(
+    "fill_read, fold_read, fold_write",
+    [
+        ("A[0, i, j]", "y[0, 0]", "y[i, j]"),
+        ("y[0, 0]", "A[r, i, j]", "y[i, j]"),
+        ("A[0, i, j]", "A[r, i, j]", "y[j, i]"),
+    ],
+    ids=["the sum reads the filled array", "the fill reads another element of it", "the sum adds into other elements"],
+)
+def test_a_fill_the_sum_cannot_follow_stripe_by_stripe_stays_apart(fill_read: str, fold_read: str, fold_write: str):
+    sdfg, fold = filled_then_summed("cpu_reduction_axes_filled_apart", fill_read, fold_read, fold_write)
+    assert stripe_seed(sdfg.start_block, fold, {"i", "j"}) is None
 
 
 def project_rows(name: str) -> dace.SDFG:
@@ -1148,3 +1217,10 @@ if __name__ == "__main__":
         for with_reduced_axis in (True, False):
             test_two_folds_that_meet_in_one_element_stay_atomic(*writes, with_reduced_axis)
     test_a_tiled_bound_owns_its_element_by_its_exact_form()
+    test_each_stripe_fills_its_elements_right_before_it_sums_into_them()
+    for case in (
+        ("A[0, i, j]", "y[0, 0]", "y[i, j]"),
+        ("y[0, 0]", "A[r, i, j]", "y[i, j]"),
+        ("A[0, i, j]", "A[r, i, j]", "y[j, i]"),
+    ):
+        test_a_fill_the_sum_cannot_follow_stripe_by_stripe_stays_apart(*case)
