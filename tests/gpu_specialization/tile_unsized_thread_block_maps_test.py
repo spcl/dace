@@ -5,12 +5,14 @@
 The launch evaluates the block size, so the generated file did not compile: "identifier "hi" is undefined".
 """
 
+import math
 import re
 
 import numpy as np
 import pytest
 
 import dace
+from dace.libraries.blas.nodes.gemm import Gemm
 from dace.transformation.passes.gpu_specialization.tile_unsized_thread_block_maps import TileUnsizedThreadBlockMaps
 
 GLOBAL = dace.StorageType.GPU_Global
@@ -173,6 +175,56 @@ def test_range_connectors_of_the_kernel_are_declared_before_the_launch(nested, i
             assert declared < re.search(rf"\({conn}\)|\({conn},", wrapper[2]).start()
 
 
+def product_beside_lanes() -> dace.SDFG:
+    """A 5x6 by 6x7 matrix product per grid point, beside a map of 32 thread-block lanes."""
+    sdfg = dace.SDFG("product_beside_lanes")
+    for name, shape in (("A", (2, 5, 6)), ("B", (2, 6, 7)), ("C", (2, 5, 7)), ("x", (2, 32)), ("y", (2, 32))):
+        sdfg.add_array(name, shape, dace.float64, storage=GLOBAL)
+    state = sdfg.add_state()
+    kernel, kernel_exit = state.add_map("kernel", {"b": "0:2"}, schedule=dace.ScheduleType.GPU_Device)
+    product = Gemm("product", alpha=1, beta=0)
+    product.implementation = "pure"
+    state.add_node(product)
+    for name, connector, subset in (("A", "_a", "b, 0:5, 0:6"), ("B", "_b", "b, 0:6, 0:7")):
+        state.add_memlet_path(
+            state.add_read(name), kernel, product, dst_conn=connector, memlet=dace.Memlet(f"{name}[{subset}]")
+        )
+    state.add_memlet_path(
+        product, kernel_exit, state.add_write("C"), src_conn="_c", memlet=dace.Memlet("C[b, 0:5, 0:7]")
+    )
+    lanes, lanes_exit = state.add_map("lanes", {"t": "0:32"}, schedule=dace.ScheduleType.GPU_ThreadBlock)
+    tasklet = state.add_tasklet("add_one", {"v"}, {"w"}, "w = v + 1")
+    state.add_memlet_path(state.add_read("x"), kernel, lanes, tasklet, dst_conn="v", memlet=dace.Memlet("x[b, t]"))
+    state.add_memlet_path(
+        tasklet, lanes_exit, kernel_exit, state.add_write("y"), src_conn="w", memlet=dace.Memlet("y[b, t]")
+    )
+    return sdfg
+
+
+# Reproducer (never remove): the block took the largest size of its thread-block maps in each dimension, [32, 7, 5] for
+# 32 lanes beside a 5x6 by 6x7 product, and code generation refused the kernel.
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+def test_thread_block_maps_that_each_fit_share_one_block(implementation):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        code = "\n".join(obj.clean_code for obj in product_beside_lanes().generate_code())
+    launched = re.findall(r"gpu_launch_dim3\(2, 1, 1\), gpu_launch_dim3\((\d+), (\d+), (\d+)\)", code)
+    assert [math.prod(map(int, block)) for block in launched] == [32]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+def test_maps_that_share_one_block_compute_their_values(implementation):
+    import cupy as cp
+
+    rng = np.random.default_rng(0)
+    a, b, x = rng.random((2, 5, 6)), rng.random((2, 6, 7)), rng.random((2, 32))
+    c, y = cp.zeros((2, 5, 7)), cp.zeros((2, 32))
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        product_beside_lanes()(A=cp.asarray(a), B=cp.asarray(b), C=c, x=cp.asarray(x), y=y)
+    np.testing.assert_allclose(cp.asnumpy(c), a @ b, rtol=1e-14)
+    np.testing.assert_array_equal(cp.asnumpy(y), x + 1)
+
+
 if __name__ == "__main__":
     for source in SOURCES:
         for implementation in IMPLEMENTATIONS:
@@ -183,3 +235,6 @@ if __name__ == "__main__":
         for implementation in IMPLEMENTATIONS:
             for backend in ("cuda", "hip"):
                 test_range_connectors_of_the_kernel_are_declared_before_the_launch(nested, implementation, backend)
+    for implementation in IMPLEMENTATIONS:
+        test_thread_block_maps_that_each_fit_share_one_block(implementation)
+        test_maps_that_share_one_block_compute_their_values(implementation)
