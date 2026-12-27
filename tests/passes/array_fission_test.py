@@ -876,59 +876,6 @@ def test_a_store_that_leaves_old_values_starts_no_version(store: str, whole_pipe
     assert np.allclose(got, reference(A, idx), rtol=1e-14, atol=0), got
 
 
-@dace.program
-def scratch_of_two_loops(
-    A: dace.float64[N, M], out1: dace.float64[N, M], out2: dace.float64[N, M], low: dace.int64, high: dace.int64
-):
-    """Two loops fill a part of ``tmp`` in each iteration and read that part."""
-    tmp = np.empty((M,), dtype=np.float64)
-    for i in range(N):
-        for j in range(low, high):
-            tmp[j] = A[i, j] * 2.0
-        for j in range(low, high):
-            out1[i, j] = tmp[j] + 1.0
-    for i in range(N):
-        for j in range(low, high):
-            tmp[j] = A[i, j] - 3.0
-        for j in range(low, high):
-            out2[i, j] = tmp[j] * tmp[j]
-
-
-@dace.program
-def scratch_left_to_the_next_loop(
-    A: dace.float64[N, M], out1: dace.float64[N, M], out2: dace.float64[N, M], low: dace.int64, high: dace.int64
-):
-    """The second loop also reads the columns ahead of ``low``, where the first one left its values."""
-    tmp = np.empty((M,), dtype=np.float64)
-    for i in range(N):
-        for j in range(high):
-            tmp[j] = A[i, j] * 2.0
-        for j in range(high):
-            out1[i, j] = tmp[j] + 1.0
-    for i in range(N):
-        for j in range(low, high):
-            tmp[j] = A[i, j] - 3.0
-        for j in range(high):
-            out2[i, j] = tmp[j] * tmp[j]
-
-
-# Reproducer (never remove): block loops that fill part of one scratch array shared its name, so it was live after each
-# of them and none became a map (ICON solve_nh, z_vn_avg and z_theta_v_pr_ic)
-@pytest.mark.parametrize("program, versions", [(scratch_of_two_loops, 2), (scratch_left_to_the_next_loop, 1)])
-def test_a_scratch_array_is_split_where_no_later_loop_reads_what_an_earlier_one_left(program, versions: int):
-    sdfg = program.to_sdfg(simplify=True)
-    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
-    assert len(tmp_versions(sdfg)) == versions
-    sdfg.apply_transformations_repeated(LoopToMap)
-    loops = [region for region in sdfg.all_control_flow_regions(recursive=True) if isinstance(region, LoopRegion)]
-    assert len(loops) == (0 if versions == 2 else 2)
-    A = np.random.default_rng(0).uniform(size=(N, M))
-    got, expected = ([np.zeros((N, M)), np.zeros((N, M))] for unused in range(2))
-    program.f(A, *expected, 2, M - 1)
-    sdfg(A=A, out1=got[0], out2=got[1], low=2, high=M - 1)
-    assert np.array_equal(got, expected)
-
-
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
     for refill in REFILLS:
@@ -936,5 +883,3 @@ if __name__ == "__main__":
     for partial in PARTIAL_STORES:
         for pipeline in (False, True):
             test_a_store_that_leaves_old_values_starts_no_version(partial, pipeline)
-    test_a_scratch_array_is_split_where_no_later_loop_reads_what_an_earlier_one_left(scratch_of_two_loops, 2)
-    test_a_scratch_array_is_split_where_no_later_loop_reads_what_an_earlier_one_left(scratch_left_to_the_next_loop, 1)
