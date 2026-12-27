@@ -5669,6 +5669,11 @@ C_SPELLED_VALUE: "re.Pattern" = re.compile(
     r"\s*>|\(\s*(%s)\s*\)|(%s))\s*\(" % ((C_TYPE_SPELLING,) * 4)
 )
 
+#: A cast of a number or a name, ``(T)0`` or ``(T)*x``, and the opening of one of an element, ``(T)A[``.
+C_CAST_OPERAND: "re.Pattern" = re.compile(
+    r"\(\s*(%s)\s*\)\s*(?:[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?[a-zA-Z]*|\*?\s*[A-Za-z_]\w*)" % C_TYPE_SPELLING
+)
+
 #: The opening of a subscript of a named array.
 C_SUBSCRIPTED: "re.Pattern" = re.compile(r"([A-Za-z_]\w*)\s*\[")
 
@@ -5686,6 +5691,14 @@ def c_offset_base(argument: str) -> str:
         if close is None or not text[close + 1 :].lstrip().startswith("+"):
             break
         text = text[1:close].strip()
+    return text
+
+
+def c_unwrapped(text: str) -> str:
+    """``text`` without the parentheses that enclose all of it."""
+    text = text.strip()
+    while text.startswith("(") and c_encloses(text, 0):
+        text = text[1:-1].strip()
     return text
 
 
@@ -5717,13 +5730,19 @@ def c_native_array_dtype(argument: str, site: NativeSite | None, call: str) -> s
 
 
 def c_native_value_dtype(argument: str, site: NativeSite | None, call: str) -> str:
-    """The type of scalar ``argument``: a typed name, an element of a typed array, or a value whose
-    cast or scan identity spells its type.
+    """The type of scalar ``argument``: a typed name, an element of a typed array, what a typed pointer points at, or
+    a value whose cast or scan identity spells its type.
 
     :raises NotImplementedError: for any other expression.
     """
-    text = argument.strip()
+    text = c_unwrapped(argument)
     names = site.names if site is not None else {}
+    # ``*name``: a C unit reads the one value a nested SDFG hands back this way, and ``*(A + i)`` is an element of ``A``
+    pointer = c_unwrapped(text[1:]) if text.startswith("*") else ""
+    if re.fullmatch(r"[A-Za-z_]\w*", pointer) and pointer in names and names[pointer][0] in C_SCALAR_SPELLINGS:
+        return names[pointer][0]
+    if pointer and c_encloses(text[1:].strip(), 0):
+        return c_native_array_dtype(pointer, site, call)
     entry = names.get(text)
     if entry is not None and not entry[1] and entry[0] in C_SCALAR_SPELLINGS:
         return entry[0]
@@ -5753,6 +5772,9 @@ def c_native_value_dtype(argument: str, site: NativeSite | None, call: str) -> s
     spelled = C_SPELLED_VALUE.match(text)
     if spelled is not None and c_encloses(text, spelled.end() - 1):
         return C_SPELLED_DTYPES[next(group for group in spelled.groups() if group is not None)]
+    cast = C_CAST_OPERAND.match(text)
+    if cast is not None and (cast.end() == len(text) or text[cast.end()] == "[" and c_encloses(text, cast.end())):
+        return C_SPELLED_DTYPES[cast.group(1)]
     raise NotImplementedError(
         f"CPF cannot type the value {argument!r} that {call} takes in C: it is neither a "
         "typed name nor a value that spells its type"
