@@ -16,8 +16,9 @@ from dace.transformation.passes.vectorization.vectorize_multi_dim import Vectori
 SIZE = 9
 
 
-def guarded_store(target: str, inputs: set[str]) -> dace.SDFG:
-    """``for i, j in map(0:N, 0:N): if C[i, j] > 0: A[target] = 1``."""
+def guarded_store(target: str, inputs: set[str], copied: bool = False) -> dace.SDFG:
+    """``for i, j in map(0:N, 0:N): if C[i, j] > 0: A[target] = 1``; ``copied``: ``A[0] = C[i, j]``, a copy whose memlet
+    names its source alone."""
     body = dace.SDFG("body")
     for name in ("i", "j"):
         body.add_symbol(name, dace.int64)
@@ -25,7 +26,7 @@ def guarded_store(target: str, inputs: set[str]) -> dace.SDFG:
     sdfg = dace.SDFG("guarded_store")
     for owner in (body, sdfg):
         owner.add_array("C", [SIZE, SIZE], dace.float64)
-        owner.add_array("A", [SIZE], dace.float64)
+        owner.add_array("A", [1 if copied else SIZE], dace.float64)
     block = ConditionalBlock("positive")
     head = body.add_state(is_start_block=True)
     body.add_node(block)
@@ -33,15 +34,19 @@ def guarded_store(target: str, inputs: set[str]) -> dace.SDFG:
     arm = ControlFlowRegion("then", sdfg=body)
     block.add_branch(CodeBlock("guard > 0"), arm)
     write = arm.add_state(is_start_block=True)
-    value = write.add_tasklet("one", {}, {"_o"}, "_o = 1.0")
-    write.add_edge(value, "_o", write.add_write("A"), None, dace.Memlet(f"A[{target}]"))
+    if copied:
+        write.add_nedge(write.add_read("C"), write.add_write("A"), dace.Memlet("C[i, j]"))
+    else:
+        value = write.add_tasklet("one", {}, {"_o"}, "_o = 1.0")
+        write.add_edge(value, "_o", write.add_write("A"), None, dace.Memlet(f"A[{target}]"))
     state = sdfg.add_state()
     entry, exit_ = state.add_map("m", {"i": f"0:{SIZE}", "j": f"0:{SIZE}"}, schedule=dace.ScheduleType.CPU_Multicore)
     nest = state.add_nested_sdfg(body, inputs, {"A"}, symbol_mapping={name: name for name in "ij"})
     for name in sorted(inputs):
         whole = dace.Memlet.from_array(name, sdfg.arrays[name])
         state.add_memlet_path(state.add_read(name), entry, nest, dst_conn=name, memlet=whole)
-    state.add_memlet_path(nest, exit_, state.add_write("A"), src_conn="A", memlet=dace.Memlet(f"A[0:{SIZE}]"))
+    whole = dace.Memlet.from_array("A", sdfg.arrays["A"])
+    state.add_memlet_path(nest, exit_, state.add_write("A"), src_conn="A", memlet=whole)
     return sdfg
 
 
@@ -73,6 +78,21 @@ def test_if_conversion_keeps_a_shared_store_guarded():
     check(sdfg, "0")
 
 
+# Reproducer: such a copy has no destination subset, and icon_velocity_tendencies stopped with an AttributeError
+@pytest.mark.parametrize("vectorized", (True, False))
+def test_a_guarded_copy_into_a_shared_element_keeps_its_guard(vectorized):
+    sdfg = guarded_store("0", {"C", "A"}, copied=True)
+    if vectorized:
+        VectorizeCPUMultiDim(VectorizeConfig(widths=(4,), target_isa=ISA.SCALAR)).apply_pass(sdfg, {})
+    else:
+        IfConvertParallelMapBodies().apply_pass(sdfg, {})
+    assert keeps_the_branch(sdfg)
+    guard, result = np.full((SIZE, SIZE), -1.0), np.array([7.0])
+    guard[4, 5] = 3.0
+    sdfg(C=guard, A=result)
+    np.testing.assert_array_equal(result, [3.0])
+
+
 @dace.program
 def guarded_scatter(out: dace.float64[5], idx: dace.int64[24], v: dace.float64[24]):
     for i in dace.map[0:24]:
@@ -96,4 +116,6 @@ if __name__ == "__main__":
     for case in ("i", "j", "0"):
         test_the_vectorizer_keeps_a_shared_store_guarded(case)
     test_if_conversion_keeps_a_shared_store_guarded()
+    for case in (True, False):
+        test_a_guarded_copy_into_a_shared_element_keeps_its_guard(case)
     test_a_guarded_scatter_stores_only_where_the_guard_holds()
