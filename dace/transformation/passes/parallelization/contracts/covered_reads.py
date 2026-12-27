@@ -108,8 +108,8 @@ def prepare(sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], b
 
 
 def holding_condition(loop: LoopRegion, read: MissedRead, by_value: Callable[[str], str | None]) -> str | None:
-    """The condition ahead of ``loop`` under which one of the boxes of ``read``, or two that meet, hold it: any that do
-    suffice. ``by_value`` writes a name the iteration assigns by its value."""
+    """The condition ahead of ``loop`` under which one of the boxes of ``read``, or two that meet, hold it, or no
+    iteration makes it: any that do suffice. ``by_value`` writes a name the iteration assigns by its value."""
     if not isinstance(read.subset, subsets.Range):
         return None
     end = [size - 1 for size in loop.sdfg.arrays[read.name].shape]
@@ -128,7 +128,12 @@ def holding_condition(loop: LoopRegion, read: MissedRead, by_value: Callable[[st
             choices.add(frozenset(stated) - {"True"})
     # A choice that asks for more than another adds nothing
     least = [choice for choice in choices if not any(other < choice for other in choices)]
-    return " or ".join(f"({' and '.join(sorted(choice)) or 'True'})" for choice in least) or None
+    if not least:
+        return None
+    met = [f"({' and '.join(f'({order})' for order in sorted(choice)) or 'True'})" for choice in least]
+    reached = [by_value(condition) for condition in reaching_conditions(loop, read)]
+    never = [f"not ({text})" for text in reached if text is not None and fixed_ahead(loop, text)]
+    return " or ".join([*met, *never])
 
 
 def candidates(boxes: list[subsets.Range]) -> list[tuple[subsets.Range, list[Order]]]:

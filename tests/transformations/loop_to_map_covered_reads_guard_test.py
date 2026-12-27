@@ -4,6 +4,7 @@
 Bounds fixed before the loop are compared there, once; otherwise the loop keeps its order."""
 
 import types
+from collections.abc import Callable
 
 import numpy as np
 import pytest
@@ -252,6 +253,52 @@ def test_a_read_from_any_column_on_is_held_by_a_store_of_all_before_its_end(flow
     flow(sdfg)
     assert not versions(sdfg) and not block_loops(sdfg)
     run(read_from_a_column_on, sdfg, [0, 0, 0, 0], [3, 6, 0, 0])
+
+
+@dace.program
+def two_level_ranges(a: dace.float64[B, N], out: dace.float64[B, N], block: dace.int64[4], index: dace.int64[4]):
+    """The buffer has levels: ``block[0]`` of them are stored and ``block[1]`` read, from column ``index[0]`` and
+    ``index[1]`` on in the first block. The read is made where ``index[2]`` is positive."""
+    row = np.empty((N, N))
+    levels, levels_2, first, stop = block[0], block[1], block[2], block[3]
+    start, start_2, reads = index[0], index[1], index[2]
+    for b in range(first, stop):
+        low = start if b == first else 0
+        for i in range(low, N):
+            for k in range(levels):
+                row[i, k] = a[b, i] + k
+        if reads > 0:
+            low_2 = start_2 if b == first else 0
+            for i in range(low_2, N):
+                for k in range(levels_2):
+                    out[b, i] = out[b, i] + row[i, k]
+
+
+def guard_of(program) -> Callable[[list[int], list[int]], bool]:
+    """The test ahead of the block loop of ``program``, as a function of ``block`` and ``index``."""
+    sdfg = program.to_sdfg(simplify=True)
+    lifted_then_versioned(sdfg)
+    (version,) = versions(sdfg)
+    text = version.branches[0][0].as_string
+
+    def holds(block: list[int], index: list[int]) -> bool:
+        values = dict(index=index, block=block, N=COLUMNS, B=BLOCKS)
+        for edge in sdfg.edges():
+            for name, value in edge.data.assignments.items():
+                values.setdefault(name, eval(value, {}, values))
+        return bool(eval(text, {}, values))
+
+    return holds
+
+
+# Reproducer (never remove): "levels hold and no trip or columns hold" was read as "(levels hold and no trip) or columns
+# hold", so the columns alone let the blocks run in parallel (found on ICON solve_nh, block loop jb_1)
+def test_each_axis_has_to_hold_unless_nothing_is_read():
+    holds = guard_of(two_level_ranges)
+    assert holds([5, 5, 0, 6], [2, 3, 1, 0])
+    assert not holds([4, 5, 0, 6], [2, 3, 1, 0])
+    assert not holds([5, 5, 0, 6], [3, 2, 1, 0])
+    assert holds([4, 5, 0, 6], [3, 2, 0, 0])
 
 
 if __name__ == "__main__":
