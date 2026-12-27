@@ -184,6 +184,27 @@ def test_a_full_sum_folds_along_the_contiguous_axis():
     assert entry.map.params == ["j", "i"] and entry.map.gpu_block_size == [512, 1, 1]
 
 
+# Reproducer (never remove): the kernel of tsvc_2_s126 walked two of its three arrays across threadIdx.x, 1.30 times
+# dace-extended 1.1.10 on an RTX 3090
+def test_among_equal_strides_the_axis_that_is_contiguous_for_most_accesses_is_last():
+    """``o[i, j] = f[i*N + j] * c[j, i]``: ``i`` and ``j`` each walk one array at unit stride, ``j`` two of three."""
+    sdfg = dace.SDFG("axes_most_accesses")
+    sdfg.add_array("o", [N, N], dace.float64)
+    sdfg.add_array("f", [N * N], dace.float64)
+    sdfg.add_array("c", [N, N], dace.float64)
+    _, entry, _ = sdfg.add_state().add_mapped_tasklet(
+        "kernel",
+        {"i": "0:N", "j": "0:N"},
+        {"x": dace.Memlet("f[i*N + j]"), "y": dace.Memlet("c[j, i]")},
+        "z = x * y",
+        {"z": dace.Memlet("o[i, j]")},
+        schedule=dtypes.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    OrderKernelAxes().apply_pass(sdfg, {})
+    assert entry.map.params == ["i", "j"]
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("implementation", GPU_CODEGENS)
 @pytest.mark.parametrize("rank, order, constant", list(itertools.product((2, 3, 4, 5), "CF", (False, True))))

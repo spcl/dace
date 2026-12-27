@@ -12,7 +12,9 @@ import dace
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.parallelization.contracts.covered_reads import prepare
 from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderConstraintPremises
+from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
 
 B, N = dace.symbol("B"), dace.symbol("N")
 BLOCKS, COLUMNS = 6, 8
@@ -76,6 +78,42 @@ def bounds_from_branches(a: dace.float64[B, N], out: dace.float64[B, N], block: 
             for k in range(1, N):
                 for j in range(low_2, high_2):
                     out[b, j] = out[b, j] + row[j, k] * weight[b, j]
+
+
+@dace.program
+def branches_ahead_of_a_loop(
+    a: dace.float64[B, N], out: dace.float64[B, N], block: dace.int64[4], index: dace.int64[4]
+):
+    """:func:`two_column_ranges` with branches for the bounds, and a loop after it that any order suits."""
+    row = np.empty(N)
+    first, last = block[0], block[1]
+    start, end, start_2, end_2 = index[0], index[1], index[2], index[3]
+    for b in range(first, last + 1):
+        if b == first:
+            low = start
+            high = N
+            if b == last:
+                high = end
+        elif b == last:
+            low = 0
+            high = end
+        else:
+            low = 0
+            high = N
+        for i in range(low, high):
+            row[i] = 2.0 * a[b, i]
+        if b == first:
+            low_2 = start_2
+        else:
+            low_2 = 0
+        if b == last:
+            high_2 = end_2
+        else:
+            high_2 = N
+        for j in range(low_2, high_2):
+            out[b, j] = row[j] + 1.0
+    for c in range(B):
+        out[c, 0] = 3.0 * out[c, 0]
 
 
 @dace.program
@@ -179,6 +217,22 @@ def test_the_test_holds_exactly_where_every_block_stores_what_it_reads(block, in
         for name, value in edge.data.assignments.items():
             values.setdefault(name, eval(value, {}, values))
     assert bool(eval(text, {}, values)) is holds
+
+
+# Reproducer (never remove): the verdict on the second loop read the branches that preparing the first one had folded
+# away, and ICON's solve_nh stopped with KeyError: ConditionalBlock
+def test_a_loop_after_folded_branches_is_judged_on_the_folded_graph():
+    sdfg = branches_ahead_of_a_loop.to_sdfg(simplify=True)
+    first, after = block_loops(sdfg)
+    for inner in [region for region in first.all_control_flow_regions() if isinstance(region, LoopRegion)]:
+        if inner is not first:
+            LoopToMap.apply_to(sdfg, loop=inner)
+    assert any(isinstance(b, ConditionalBlock) for b in first.all_control_flow_blocks())
+    session = ProbeSession()
+    (changed,) = prepare(sdfg, session, lambda loop: True)
+    assert changed is first and not any(isinstance(b, ConditionalBlock) for b in first.all_control_flow_blocks())
+    assert session.verdict(after).accepted
+    run(branches_ahead_of_a_loop, sdfg, *MESHES[0][:2])
 
 
 @pytest.mark.parametrize("flow", [lifted_then_versioned, canonicalize])

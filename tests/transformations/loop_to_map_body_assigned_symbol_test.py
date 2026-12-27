@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LoopToMap`` in a nested SDFG moves a symbol the loop body assigns into the new loop body, so the enclosing nested
 SDFG node must not map it: the parent defines no such symbol, and a binding that freezes the parent's signature sees a
 free symbol nothing can supply."""
@@ -67,6 +68,29 @@ def test_a_symbol_one_branch_assigns_is_carried_past_it():
     assert not LoopToMap.can_be_applied_to(sdfg, loop=next(iter(_loops(sdfg))))
 
 
+# Reproducer (never remove): the type came from the literal ``0`` ahead of the loop, int64, and adding the declared
+# int32 later stopped ICON's solve_nh with InconsistentPremisesError
+def test_a_symbol_the_body_assigns_keeps_its_declared_type():
+    sdfg = dace.SDFG("sum_of_one")
+    sdfg.add_array("d", [1], dace.int32)
+    sdfg.add_array("b", [1], dace.int32)
+    sdfg.add_symbol("s", dace.int32)
+    loop = LoopRegion("loop", "i < 1", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(sdfg.add_state("before", is_start_block=True), loop, dace.InterstateEdge(assignments={"s": "0"}))
+    first, second = loop.add_state("first", is_start_block=True), loop.add_state("second")
+    loop.add_edge(first, second, dace.InterstateEdge(assignments={"s": "s + d[i]"}))
+    write = second.add_tasklet("write", {}, {"o"}, "o = s")
+    second.add_edge(write, "o", second.add_write("b"), None, dace.Memlet("b[i]"))
+
+    assert sdfg.apply_transformations_repeated(LoopToMap) == 1
+    [body] = [nested for nested in sdfg.all_sdfgs_recursive() if nested is not sdfg]
+    assert body.symbols["s"] == dace.int32
+    b = np.zeros(1, np.int32)
+    sdfg(d=np.array([7], np.int32), b=b)
+    assert b[0] == 7
+
+
 def _loops(sdfg):
     return (region for region in sdfg.all_control_flow_regions(recursive=True) if isinstance(region, LoopRegion))
 
@@ -74,3 +98,4 @@ def _loops(sdfg):
 if __name__ == "__main__":
     test_a_symbol_the_body_assigns_is_not_mapped_into_the_enclosing_nest()
     test_a_symbol_one_branch_assigns_is_carried_past_it()
+    test_a_symbol_the_body_assigns_keeps_its_declared_type()

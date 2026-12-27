@@ -1,4 +1,5 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests code generation for array copy on GPU target."""
 
 import re
@@ -274,11 +275,8 @@ def test_pseudo_1d_copy_test(c_order: bool):
 
 @pytest.mark.gpu
 def test_gpu_shared_to_global_1D():
-    """Shared -> Global copy inside a GPU kernel. Currently emits a
-    generic per-thread ``dace::CopyND<...>::Copy`` template (each thread
-    redundantly writes the same destination -- correct, slower than the old
-    ``SharedToGlobal1D`` block-cooperative template). Lifting Shared
-    copies to ``SharedMemoryCollective`` is gated on a codegen-scope fix."""
+    """A Shared -> Global copy inside a GPU kernel is shared out over the threads of the block, each element is
+    written once."""
     import cupy as cp
 
     M = 32
@@ -307,8 +305,9 @@ def test_gpu_shared_to_global_1D():
     assert cp.allclose(ref, B)
 
     code = sdfg.generate_code()[1].clean_code  # Get GPU code (second file)
-    # A Shared->Global copy: ``dace::CopyND<...>::Copy`` (experimental) or ``dace::SharedToGlobal1D<...>::Copy`` (legacy)
-    assert re.search(r"dace::(CopyND<.+>::.+|SharedToGlobal1D<.+>)::Copy", code) is not None
+    # ``BlockCollective3D`` (experimental) or ``SharedToGlobal1D`` (legacy), never one whole copy per thread (``CopyND``)
+    assert re.search(r"dace::(BlockCollective3D<.+>::Store|SharedToGlobal1D<.+>::Copy)", code) is not None
+    assert "dace::CopyND" not in code
 
 
 @pytest.mark.gpu
