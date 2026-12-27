@@ -151,6 +151,11 @@ def convert(loop: LoopRegion) -> bool:
         last = None
         if read_outside(loop, name, skip_body=True):
             last = exit_value(bounded, name, start, found[1])
+            # The count holds for integers only: ``i < n / 2`` runs ceil(n / 2) times
+            if last is not None and not loop_analysis.integer_valued(
+                (start, bounded.rhs), loop.sdfg, loop.sdfg.symbols
+            ):
+                last = None
             if last is None or len(exits) != 1:
                 continue
         rewrite(loop, bounded, cond_symbol, name, *found, defining)
