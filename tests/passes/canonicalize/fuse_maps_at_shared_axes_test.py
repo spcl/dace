@@ -4,6 +4,7 @@
 producer iteration row, as an inner map over ``k``; a consumer reading another row keeps the producer as it was."""
 
 import re
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -11,6 +12,7 @@ import pytest
 import dace
 from dace import Memlet
 from dace.sdfg import nodes
+from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
@@ -563,6 +565,44 @@ def test_a_producer_whose_result_is_read_again_later_is_not_split():
     assert np.allclose(r, a + 1.0 + out)
 
 
+# Reproducer (never remove): a refused pair of maps was split again for every transient between them, so FuseScopes
+# grew with the transients squared (swin_transformer_v2: 164 splits for 28 pairs).
+def test_a_refused_pair_is_split_once_whatever_it_shares():
+    def splits(transients: int) -> int:
+        sdfg = dace.SDFG(f"refused_pair_{transients}")
+        state = sdfg.add_state()
+        shared = []
+        for k in range(transients):
+            sdfg.add_array(f"a{k}", [8, 8], dace.float64)
+            sdfg.add_array(f"c{k}", [8], dace.float64)
+            sdfg.add_transient(f"t{k}", [8, 8], dace.float64)
+            shared.append(state.add_access(f"t{k}"))
+        state.add_mapped_tasklet(
+            "producer",
+            {"i": "0:8", "j": "0:8"},
+            {f"x{k}": Memlet(f"a{k}[i, j]") for k in range(transients)},
+            "\n".join(f"y{k} = x{k} + 1.0" for k in range(transients)),
+            {f"y{k}": Memlet(f"t{k}[i, j]") for k in range(transients)},
+            external_edges=True,
+            output_nodes={f"t{k}": node for k, node in enumerate(shared)},
+        )
+        state.add_mapped_tasklet(
+            "consumer",
+            {"i": "0:8"},
+            {f"x{k}": Memlet(f"t{k}[7 - i, 0]") for k in range(transients)},
+            "\n".join(f"y{k} = x{k}" for k in range(transients)),
+            {f"y{k}": Memlet(f"c{k}[i]") for k in range(transients)},
+            external_edges=True,
+            input_nodes={f"t{k}": node for k, node in enumerate(shared)},
+        )
+        with patch.object(MapExpansion, "apply", autospec=True, side_effect=MapExpansion.apply) as split:
+            assert FuseScopes().apply_pass(sdfg, {}) is None
+        sdfg.validate()
+        return split.call_count
+
+    assert splits(2) == splits(8) == 1
+
+
 if __name__ == "__main__":
     test_a_producer_over_more_axes_fuses_as_an_inner_map()
     test_the_fused_map_drops_a_thread_block_sized_for_the_split_axes()
@@ -584,3 +624,4 @@ if __name__ == "__main__":
     test_a_pair_inside_an_enclosing_map_fuses_like_a_top_level_one()
     test_a_row_reset_fuses_with_the_collapsed_nest_that_accumulates_into_it()
     test_a_producer_whose_result_is_read_again_later_is_not_split()
+    test_a_refused_pair_is_split_once_whatever_it_shares()

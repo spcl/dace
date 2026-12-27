@@ -737,6 +737,8 @@ class FusionProbe:
     symbols: SymbolResolver = dataclasses.field(default_factory=SymbolResolver)
     #: The nodes with a path to each node asked about, itself included.
     ancestors: dict[nodes.Node, set[nodes.Node]] = dataclasses.field(default_factory=dict)
+    #: The same over the Memlets that carry data only.
+    data_ancestors: dict[nodes.Node, set[nodes.Node]] = dataclasses.field(default_factory=dict)
     #: Per state, the writing access nodes of each container; a View binding writes nothing.
     writers: dict[dace.SDFGState, dict[str, list[nodes.AccessNode]]] = dataclasses.field(default_factory=dict)
     #: The Maps whose scope was seen to have only known data.
@@ -768,21 +770,24 @@ class FusionProbe:
         ):
             edge.data.try_initialize(sdfg, state, edge)
 
-    def upstream(self, state: dace.SDFGState, node: nodes.Node) -> set[nodes.Node]:
-        known = self.ancestors.get(node)
+    def upstream(self, state: dace.SDFGState, node: nodes.Node, data_only: bool = False) -> set[nodes.Node]:
+        cache = self.data_ancestors if data_only else self.ancestors
+        known = cache.get(node)
         if known is None:
-            known = self.ancestors[node] = {node}
+            known = cache[node] = {node}
             pending = [node]
             while pending:
                 for edge in state.in_edges(pending.pop()):
+                    if data_only and edge.data.is_empty():
+                        continue
                     if edge.src not in known:
                         known.add(edge.src)
                         pending.append(edge.src)
         return known
 
-    def reaches(self, state: dace.SDFGState, begin: nodes.Node, end: nodes.Node) -> bool:
+    def reaches(self, state: dace.SDFGState, begin: nodes.Node, end: nodes.Node, data_only: bool = False) -> bool:
         """`is_node_reachable_from()`, sharing the walk between the questions about one `end`."""
-        return begin in self.upstream(state, end)
+        return begin in self.upstream(state, end, data_only)
 
     def is_parallel(self, state: dace.SDFGState, node1: nodes.Node, node2: nodes.Node) -> bool:
         """`is_parallel()`, see `reaches()`."""
@@ -1018,6 +1023,7 @@ def find_happens_before_connection(
     state: dace.SDFGState,
     first_map_entry: nodes.MapEntry,
     second_map_entry: nodes.MapEntry,
+    probe: FusionProbe,
 ) -> list[graph.MultiConnectorEdge[dace.Memlet]] | None:
     """The empty Memlets that are the *only* connection between the two Map scopes.
 
@@ -1037,6 +1043,7 @@ def find_happens_before_connection(
     :param state: The state in which the two Maps are.
     :param first_map_entry: Entry of the Map that must be the upstream one.
     :param second_map_entry: Entry of the Map that must be the downstream one.
+    :param probe: What the probes of this state share.
     """
     first_map_exit: nodes.MapExit | None = safe_exit_node(state, first_map_entry)
     second_map_exit: nodes.MapExit | None = safe_exit_node(state, second_map_entry)
@@ -1045,14 +1052,14 @@ def find_happens_before_connection(
 
     # `first` has to be the upstream Map. If it is the downstream one we bail out; the
     #  matcher also offers the swapped pair, which is the one that is handled.
-    if not is_node_reachable_from(graph=state, begin=first_map_exit, end=second_map_entry):
+    if not probe.reaches(state, first_map_exit, second_map_entry):
         return None
-    if is_node_reachable_from(graph=state, begin=second_map_exit, end=first_map_entry):
+    if probe.reaches(state, second_map_exit, first_map_entry):
         return None
 
     # If the Maps stay connected once the empty Memlets are ignored, then real data flows
     #  between them. That is `MapFusionVertical`'s business, not ours.
-    if is_node_reachable_from(graph=state, begin=first_map_exit, end=second_map_entry, ignore_empty_edges=True):
+    if probe.reaches(state, first_map_exit, second_map_entry, data_only=True):
         return None
 
     # Nodes that the first Map alone writes; an ordering edge may also start there
@@ -1279,6 +1286,7 @@ def analyze_happens_before_fusion(
     first_map_entry: nodes.MapEntry,
     second_map_entry: nodes.MapEntry,
     param_repl: dict[str, str],
+    probe: FusionProbe | None = None,
 ) -> tuple[list[graph.MultiConnectorEdge[dace.Memlet]], list[tuple[nodes.Node, nodes.Node]]] | None:
     """Plan the fusion of two Maps that are ordered by happens-before edges only.
 
@@ -1294,8 +1302,10 @@ def analyze_happens_before_fusion(
     :param first_map_entry: Entry of the upstream Map.
     :param second_map_entry: Entry of the downstream Map.
     :param param_repl: Renaming of the second Map's parameters, see `find_parameter_remapping()`.
+    :param probe: What the probes of this state share, if any.
     """
-    ordering_edges = find_happens_before_connection(state, first_map_entry, second_map_entry)
+    probe = FusionProbe() if probe is None else probe
+    ordering_edges = find_happens_before_connection(state, first_map_entry, second_map_entry, probe)
     if ordering_edges is None:
         return None
 

@@ -257,6 +257,7 @@ class MapFusionHorizontal(transformation.SingleStateTransformation):
                     first_map_entry=first_map_entry,
                     second_map_entry=second_map_entry,
                     param_repl=param_repl,
+                    probe=probe,
                 )
                 is not None
             )
