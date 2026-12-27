@@ -369,10 +369,29 @@ DaCe reads the source code of the called functions, including the functions that
 
 Sometimes, the source code does not show what a function does: if it uses ``setattr``, ``globals()``, ``locals()``,
 ``vars()``, ``__dict__``, ``eval`` or ``exec``, if it calls an object that is only known at run time, or if there is no
-Python source code. DaCe then assumes that the function can change everything. The program reads all numbers again after
-the call, does not move computations with visible arrays across it, and raises an error if the call replaced one of the
-other values that the program uses afterwards. Functions of the Python standard library, NumPy, and similar packages are
-assumed not to assign attributes.
+Python source code. DaCe then assumes that the function can change everything. The program reads numbers again after the
+call, does not move computations with visible arrays across it, and raises an error if the call replaced one of the other
+values that the program uses afterwards. Functions of the Python standard library, NumPy, and similar packages are assumed
+not to assign attributes. Type hints of parameters (``name: str``, ``field: np.ndarray``) help DaCe to understand a function.
+
+Numbers that decide branches and sizes, such as those of a configuration, usually do not change. They remain compile-time
+constants after such a call, and the program raises an error if the call changed one of them:
+
+    * Attributes of frozen dataclasses and named tuples, and those with the type hint ``typing.Final``
+    * Attributes that a class only assigns in its constructor, and global variables that are not named in a ``global``
+      statement
+    * Attributes with the type hint ``dace.compiletime``, and everything that is reached through them
+
+.. code-block:: python
+
+    class Model:
+        def __init__(self, config):
+            self.config: dace.compiletime = config  # Applies to self.config.size as well
+            # Keeps the type for other tools
+            self.grid: Annotated[Grid, dace.compiletime] = Grid()
+
+To find conditions that remain in a program because a value could change, set the configuration entry ``debugprint``. DaCe
+then prints each of them, with the function call that is the reason.
 
 DaCe does not take into account code that Python runs implicitly, e.g., for overloaded operators.
 
@@ -395,6 +414,8 @@ when the program is parsed. Annotate the parameter with
     * ``dace.compiletime`` to compile the statements that use the object. The program is compiled again if the value of
       an attribute that it uses changes.
     * ``dace.pyobject()`` if callbacks are intended, which hides the warning.
+
+The same type hint marks attributes as constant while a program runs (see :ref:`rebound-values`).
 
 An example use of :class:`~dace.dtypes.compiletime` for the second aforementioned reason is carrying over a state object,
 a pattern that is common in scientific computing applications:

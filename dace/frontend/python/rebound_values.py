@@ -21,8 +21,9 @@ after the call:
 - Numbers are read again after the call, together with the call if it runs in the Python interpreter.
 - Other values, such as arrays and objects, are a fixed part of the program. Using them is an error. If the program itself
   contains the assignment, the Python interpreter reads them.
-- If it is not known what the function assigns, numbers are read again as well. For the other values that the program uses
-  later, it is checked after the call that they did not change.
+- If it is not known what the function assigns, numbers are read again as well, unless they are not expected to change
+  (see :mod:`dace.frontend.python.constant_attributes`). For those and all other values that the program uses later, it is
+  checked after the call that they did not change.
 
 Values that a program does not use, for example those for debugging, have no effect. Uses before the first such call are
 still replaced by their values.
@@ -46,7 +47,8 @@ import sympy
 
 import dace
 from dace import dtypes, symbolic, utils
-from dace.frontend.python import astutils
+from dace.config import Config
+from dace.frontend.python import astutils, constant_attributes
 from dace.frontend.python.call_analysis import (
     ANYTHING,
     CONTAINERS,
@@ -59,7 +61,6 @@ from dace.frontend.python.call_analysis import (
     Uses,
     is_array,
     is_evaluated_when_parsing,
-    source_of,
     static_attribute,
 )
 from dace.frontend.python.common import DaceSyntaxError, SDFGClosure
@@ -177,6 +178,16 @@ class _GuardFunction:
         return hash((self.function, self.guard.program))
 
 
+def is_start_of_check(function: Any) -> bool:
+    """Whether a function saves values directly before a call, so that they can be compared afterwards."""
+    return isinstance(function, _GuardFunction) and function.function is _remember
+
+
+def is_end_of_check(function: Any) -> bool:
+    """Whether a function compares values directly after a call."""
+    return isinstance(function, _GuardFunction) and function.function is _check
+
+
 def _remember(guard: ValueGuard) -> None:
     _SAVED.stack.append({value: _current(value) for value in guard.values})
 
@@ -191,9 +202,20 @@ def _check(guard: ValueGuard) -> None:
         if not _is_same(before, _current(value)):
             raise RuntimeError(
                 f'A function that the program "{guard.program}" calls assigned {guard.values[value]}, which the program '
-                "uses afterwards. Only numbers can change while a program runs. Modify the contents of arrays instead "
-                "of replacing them, or move the call out of the program."
+                f"uses afterwards. {_advice(before)}"
             )
+
+
+def _advice(value: Any) -> str:
+    if _is_number(value):
+        return (
+            "The program was compiled with its previous value, because it is only assigned when its object is created, "
+            "or it is marked as constant. Assign it in a method of its class if it can change."
+        )
+    return (
+        "Only numbers can change while a program runs. Modify the contents of arrays instead of replacing them, or move "
+        "the call out of the program."
+    )
 
 
 def _current(value: ReboundValue) -> Any:
@@ -224,33 +246,12 @@ def _is_same(first: Any, second: Any) -> bool:
         return len(first) == len(second) and all(map(_is_same, first, second))
     if isinstance(first, types.MethodType):  # Python creates a new object for each access
         return first == second
-    return isinstance(first, (str, bytes, numbers.Number)) and first == second
+    if not isinstance(first, (str, bytes, numbers.Number)):
+        return False
+    return bool(first == second) or bool(first != first and second != second)  # NaN is not equal to itself
 
 
 # ---- Types
-
-
-def _constructor_hints(cls: type) -> dict[str, Any]:
-    """The type hints of attributes in the constructor of a class (``self.scale: float = 1``)."""
-    result: dict[str, Any] = {}
-    constructor = cls.__init__
-    parsed = source_of(constructor) if isinstance(constructor, types.FunctionType) else None
-    if parsed is None or not constructor.__code__.co_argcount:
-        return result
-    receiver = constructor.__code__.co_varnames[0]
-    for node in ast.walk(parsed[0]):
-        if not isinstance(node, ast.AnnAssign) or not isinstance(node.target, ast.Attribute):
-            continue
-        if not isinstance(node.target.value, ast.Name) or node.target.value.id != receiver:
-            continue
-        try:
-            hint = astutils.evalnode(node.annotation, constructor.__globals__)
-            if isinstance(hint, str):
-                hint = eval(hint, constructor.__globals__)
-        except Exception:  # The annotations of attributes do not run in Python either
-            continue
-        result[node.target.attr] = hint
-    return result
 
 
 def _number_type(node: ast.expr, scope: Scope, value: Any) -> Any:
@@ -274,7 +275,7 @@ def _number_type(node: ast.expr, scope: Scope, value: Any) -> Any:
         except Exception:  # The hints refer to names that are not defined, for example
             pass
         if name not in hints and not isinstance(owner, types.ModuleType):
-            hints = _constructor_hints(type(owner))
+            hints = constant_attributes.constructor_hints(type(owner))
     hint = hints.get(name)
     try:
         # Python does not check type hints
@@ -333,6 +334,11 @@ class ReboundValueReader(ast.NodeTransformer):
         self.initial = dict.fromkeys(rebound, "a function that runs before this one")
         self.analysis = analysis
         self.objects = frozenset(objects)
+        hints = function.__annotations__ if hasattr(function, "__annotations__") else {}
+        #: Arguments that the user declared as constant
+        self.constant_parameters = {
+            name for name, hint in hints.items() if constant_attributes.is_compiletime_hint(hint)
+        }
         #: Variables that need a value before the first point
         self.initialized: dict[str, ast.stmt] = {}
 
@@ -345,6 +351,9 @@ class ReboundValueReader(ast.NodeTransformer):
         self.has_changed = False  #: Whether a call in the current statement may have changed something
         self.reads_directly = False  #: Whether values are read where they are used, instead of at the points
         self.is_fixed = False  #: Whether numbers must be constants as well
+        self.is_condition = False  #: Whether the current expression is a condition
+        #: Conditions that are evaluated when the program runs, because a value in them could change, and the reason
+        self.conditions: dict[tuple[int, str], str] = {}
 
     def apply(self, tree: ast.Module) -> ast.Module:
         """Replaces the uses in a program. The tree is modified. This may run several times."""
@@ -364,6 +373,12 @@ class ReboundValueReader(ast.NodeTransformer):
 
     def insert_reads(self, tree: ast.Module) -> ast.Module:
         """Adds the statements that read and check values. This runs once, after all changes to the program."""
+        if self.conditions and Config.get_bool("debugprint"):
+            for (line, value), reason in self.conditions.items():
+                print(
+                    f'{self.function.__qualname__}:{line}: The value of "{value}" in a condition is read when the program '
+                    f"runs: {reason}"
+                )
         _PlaceholderExpander(self).visit(tree)
         body = tree.body[0].body
         body[:0] = [astutils.copy_tree(statement) for statement in self.initialized.values()]
@@ -443,7 +458,9 @@ class ReboundValueReader(ast.NodeTransformer):
     def _visit_header(self, node: ast.stmt, field: str) -> bool:
         """Visits an expression at the start of a compound statement, and returns whether it changes values."""
         self.statement, self.has_changed = node, False
+        self.is_condition = field == "test"
         setattr(node, field, self.visit(getattr(node, field)))
+        self.is_condition = False
         result, self.has_changed = self.has_changed, False
         return result
 
@@ -715,7 +732,10 @@ class ReboundValueReader(ast.NodeTransformer):
         expression, root = self._constant_path(node)
         if any(value is UNKNOWN for value in values) and root is not None:
             values = self._evaluated(node)
-        if len(values) == 1 and _is_number(values[0]) and root is not None and not self.is_fixed:
+        if changed:
+            self._check_annotations(node, reads, changed)
+        is_constant = not changed and self._is_constant(node, reads)
+        if len(values) == 1 and _is_number(values[0]) and root is not None and not self.is_fixed and not is_constant:
             return self._read_number(node, expression, root, values[0])
         if self._is_local(node):
             return self._visit_parts(node)  # For example, the variable of a loop that is not unrolled yet
@@ -735,7 +755,7 @@ class ReboundValueReader(ast.NodeTransformer):
                 f"Only numbers can change while a program runs. {advice}",
             )
         for value in reads:
-            description = describe_fixed_value(value)
+            description = describe_fixed_value(value, include_numbers=is_constant)
             if description is not None:
                 self.closure.fixed_values[value] = description
                 for point in self.points:
@@ -743,6 +763,39 @@ class ReboundValueReader(ast.NodeTransformer):
         return self._visit_parts(node, is_checked=True)
 
     visit_Attribute = visit_Subscript = visit_Name
+
+    def _is_constant(self, node: ast.expr, reads: set[ReboundValue]) -> bool:
+        """
+        Whether a number is not expected to change, although a function that ran before could change anything.
+
+        :param node: The expression with the number.
+        :param reads: The attributes, global variables and items that the expression reads.
+        """
+        root = node
+        while isinstance(root, (ast.Attribute, ast.Subscript)):
+            root = root.value
+        if isinstance(root, ast.Name) and root.id in self.constant_parameters:
+            return True
+        if any(constant_attributes.is_annotated_as_constant(value) for value in reads):
+            return True
+        return all(constant_attributes.is_constant(value) for value in reads)
+
+    def _check_annotations(self, node: ast.expr, reads: set[ReboundValue], changed: set[ReboundValue]) -> None:
+        """
+        Checks whether a function assigns a value that the user declared as constant.
+
+        :param node: The expression that uses the value.
+        :param reads: What the expression reads, which includes the objects that lead to the value.
+        :param changed: Those of them that the function assigns.
+        :raises DaceSyntaxError: If this is the case.
+        """
+        if any(constant_attributes.is_annotated_as_constant(value) for value in reads):
+            raise DaceSyntaxError(
+                None,
+                node,
+                f'"{astutils.unparse(node)}" is declared as constant with ``dace.compiletime``, but a function changes it: '
+                f"{self.rebound[next(iter(changed))]}.",
+            )
 
     def _evaluated(self, node: ast.expr) -> tuple[Any, ...]:
         """The value of an expression, which can run a property. The program would otherwise contain this value."""
@@ -796,6 +849,10 @@ class ReboundValueReader(ast.NodeTransformer):
 
     def _read_number(self, node: ast.expr, expression: ast.expr, root: str, value: Any) -> ast.expr:
         """Creates an expression with the current value of a number."""
+        if self.is_condition:
+            reads = self._reads(node)
+            reason = next((place for value, place in self.rebound.items() if value in reads or value == ANYTHING), "")
+            self.conditions[node.lineno, astutils.unparse(node)] = reason
         read = self._read(node, expression, root, _number_type(node, self.scope, value))
         if self.reads_directly or self.has_changed:
             return read
@@ -881,19 +938,26 @@ def _is_static(value: Any) -> bool:
     return static_attribute(type(value), "__sdfg__") is not None and _module_name(value) == "dace"
 
 
-def describe_fixed_value(value: ReboundValue) -> str | None:
-    """Describes a value that must not change, or returns None if this cannot be checked, or if it is a number."""
+def describe_fixed_value(value: ReboundValue, include_numbers: bool = False) -> str | None:
+    """
+    Describes a value that must not change.
+
+    :param value: The value.
+    :param include_numbers: Whether numbers must not change either.
+    :return: The description, or None if the value can change, or if this cannot be checked.
+    """
     owner, name = value.owner, value.name
+    is_variable = (lambda _: False) if include_numbers else _is_number
     if isinstance(owner, type) or name == "[...]":
         return None
     if isinstance(owner, types.CellType):
-        return None if _is_number(owner.cell_contents) else "a nonlocal variable"
+        return None if is_variable(owner.cell_contents) else "a nonlocal variable"
     if name is None:
         return "an item of a list or dictionary"
     if not isinstance(owner, (dict, *CONTAINERS)):
         static = static_attribute(type(owner), name)
         if hasattr(type(static), "__get__") and not isinstance(static, types.MemberDescriptorType):
             return None  # Methods, and properties, whose values can be new objects
-        return None if _is_number(static_attribute(owner, name)) else f'"{type(owner).__name__}.{name}"'
+        return None if is_variable(_current(value)) else f'"{type(owner).__name__}.{name}"'
     current = _current(value)
-    return None if _is_number(current) or _is_static(current) else f'"{name}"'
+    return None if is_variable(current) or _is_static(current) else f'"{name}"'

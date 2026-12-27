@@ -22,7 +22,7 @@ from typing import Any
 
 from dace import data, dtypes, symbolic
 from dace.config import Config
-from dace.frontend.python import astutils
+from dace.frontend.python import astutils, rebound_values
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
@@ -103,6 +103,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     if (
         not isinstance(previous, tn.PythonCallbackNode)
         or Config.get_bool("frontend", "dont_fuse_callbacks")
+        and not _is_check_of_call(previous, node, state)
         or not _merge(previous, node)
     ):
         node.outlined_function_name = state.context.fresh_callback_name()
@@ -207,6 +208,18 @@ def _add_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
         if not name.startswith("__unpack"):  # The elements of an unpacked result (``a, b = f()``) are objects as well
             state.context.untyped_call_results.add(container)
         _record_object_type(container, statement, state)
+
+
+def _is_check_of_call(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode, state: LoweringState) -> bool:
+    """Whether one of two callbacks only checks the values of attributes before or after the call in the other one."""
+
+    def function_of(statement: ast.stmt) -> Any:
+        call = statement.value if isinstance(statement, ast.Expr) else None
+        is_name = isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+        return state.context.callback_callables.get(call.func.id) if is_name else None
+
+    is_start = rebound_values.is_start_of_check(function_of(previous.code.code[-1]))
+    return is_start or rebound_values.is_end_of_check(function_of(node.code.code[0]))
 
 
 def _merge(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode) -> bool:

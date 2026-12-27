@@ -1052,6 +1052,9 @@ class compiletime:
 
     In the above code, ``constant`` will be replaced with its value at call time
     during parsing.
+
+    As the type hint of an attribute (``self.config: dace.compiletime = config``), it states that the attribute, and
+    everything that is reached through it, does not change while a program runs.
     """
 
     @staticmethod

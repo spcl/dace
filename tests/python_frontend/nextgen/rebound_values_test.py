@@ -393,6 +393,10 @@ class Opaque:
         self.mode = "add"
         self.replaced = {}
 
+    def reset(self):
+        """Numbers that only the constructor assigns are constants (see ``constant_attributes_test.py``)."""
+        self.factor, self.count = 1, 1
+
     def set_attributes(self):
         for name, value in self.replaced.items():
             setattr(self, name, value)
