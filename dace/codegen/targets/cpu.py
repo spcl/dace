@@ -407,20 +407,32 @@ class CPUCodeGen(TargetCodeGenerator):
         """
         Points the views of a reference to its new target. Views are otherwise set at the beginning of their scope, which
         is before references are set in the same scope.
+
+        :param node: The access node at which the reference is set. Views of all access nodes that follow it and use the
+                     same reference are updated.
         """
-        scope = dfg.entry_node(node)
-        for edge in dfg.out_edges(node):
-            view = edge.dst
-            if (
-                isinstance(view, nodes.AccessNode)
-                and isinstance(view.desc(sdfg), data.View)
-                and sdutils.get_view_edge(dfg, view) is edge
-                and dfg.entry_node(view) is scope
-                # A view that is declared later will also be set later
-                and self._dispatcher.declared_arrays.has(self.ptr(view.data, view.desc(sdfg), sdfg))
-            ):
-                self.allocate_view(sdfg, cfg, dfg, state_id, view, stream, stream, stream)
-                self._update_views(sdfg, cfg, dfg, state_id, view, stream)
+        state = cfg.state(state_id)
+        scope = state.entry_node(node)
+        updated: set[nodes.AccessNode] = set()
+        viewed = [n for n in state.bfs_nodes(node) if isinstance(n, nodes.AccessNode) and n.data == node.data]
+        while viewed:
+            viewed_node = viewed.pop()
+            for view in [*state.predecessors(viewed_node), *state.successors(viewed_node)]:
+                if view in updated or not isinstance(view, nodes.AccessNode):
+                    continue
+                if not isinstance(view.desc(sdfg), data.View):
+                    continue
+                edge = sdutils.get_view_edge(state, view)
+                if (
+                    edge is not None
+                    and viewed_node in (edge.src, edge.dst)
+                    and state.entry_node(view) is scope
+                    # A view that is declared later will also be set later
+                    and self._dispatcher.declared_arrays.has(self.ptr(view.data, view.desc(sdfg), sdfg))
+                ):
+                    self.allocate_view(sdfg, cfg, dfg, state_id, view, stream, stream, stream)
+                    updated.add(view)
+                    viewed.append(view)  # Views of the view
 
     def declare_array(
         self,

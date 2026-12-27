@@ -12,10 +12,11 @@ import pytest
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg import validation
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.helpers import modified_symbols_between
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.analysis import ControlFlowBlockReachability, FindReferenceSources, StateReachability
+from dace.transformation.passes.canonicalization import SeparateRefsets
 from dace.transformation.passes.reference_reduction import ReferenceToView
 
 
@@ -811,9 +812,10 @@ def _add_reference_set(state: dace.SDFGState, source: dace.nodes.AccessNode, nam
     return reference
 
 
-def test_consecutive_reference_sets():
+@pytest.mark.parametrize("separate", (False, True))
+def test_consecutive_reference_sets(separate):
     """A tasklet sets a reference, from which another reference is set in the same state."""
-    sdfg = dace.SDFG("consecutive_reference_sets")
+    sdfg = dace.SDFG(f"consecutive_reference_sets_{separate}")
     sdfg.add_array("A", [20], dace.float64)
     sdfg.add_array("B", [20], dace.float64)
     sdfg.add_reference("ref1", [10], dace.float64)
@@ -826,9 +828,93 @@ def test_consecutive_reference_sets():
     state.add_edge(tasklet, "r1", ref1, "set", dace.Memlet("ref1[0:10]"))
     ref2 = _add_reference_set(state, ref1, "ref2", "ref1[1:6]")
     state.add_edge(ref2, None, state.add_write("A"), None, dace.Memlet(data="ref2", subset="1", other_subset="7"))
+    if separate:
+        assert SeparateRefsets().apply_pass(sdfg, {}) == {"ref1", "ref2"}
+        assert sdfg.number_of_nodes() == 3
+        assert SeparateRefsets().apply_pass(sdfg, {}) is None
+        sdfg.validate()
     A, B = np.random.rand(20), np.random.rand(20)
     sdfg(A=A, B=B)
     assert A[7] == B[7]
+
+
+@pytest.mark.parametrize("separate", (False, True))
+@pytest.mark.parametrize("use", ("read", "write", "dependency"))
+def test_view_of_later_access_node(use, separate):
+    """The view belongs to another access node of the reference than the one at which the reference is set."""
+    sdfg = dace.SDFG(f"view_of_later_access_node_{use}_{separate}")
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_array("B", [20], dace.float64)
+    sdfg.add_reference("ref", [20], dace.float64)
+    sdfg.add_view("view", [20], dace.float64)
+    state = sdfg.add_state()
+    ref = _add_reference_set(state, state.add_read("A"), "ref", "A[0:20]")
+    later, view = state.add_access("ref"), state.add_access("view")
+    if use == "dependency":
+        tasklet = state.add_tasklet("compute", {}, {"out"}, "out = 7")
+        state.add_nedge(ref, tasklet, dace.Memlet())
+    else:
+        tasklet = state.add_tasklet("compute", {"inp"}, {"out"}, "out = inp + 1")
+        state.add_edge(ref, None, tasklet, "inp", dace.Memlet("ref[0]"))
+    if use == "read":
+        state.add_edge(tasklet, "out", later, None, dace.Memlet("ref[3]"))
+        state.add_edge(later, None, view, "views", dace.Memlet("ref[0:20]"))
+        state.add_nedge(view, state.add_write("B"), dace.Memlet("view[0:20]"))
+    else:
+        state.add_edge(tasklet, "out", view, None, dace.Memlet("view[3]"))
+        state.add_edge(view, "views", later, None, dace.Memlet("ref[0:20]"))
+    if separate:
+        assert SeparateRefsets().apply_pass(sdfg, {}) == {"ref"}
+        assert sdfg.number_of_nodes() == 2
+        sdfg.validate()
+    A, B = np.random.rand(20), np.zeros(20)
+    expected = A.copy()
+    expected[3] = 7 if use == "dependency" else A[0] + 1
+    sdfg(A=A, B=B)
+    assert np.array_equal(A, expected)
+    if use == "read":
+        assert np.array_equal(B, expected)
+
+
+def test_separate_reference_sets_in_loop():
+    """Every iteration sets the reference to another part of the array, which the state before the use has to do."""
+    sdfg = dace.SDFG("separate_reference_sets_in_loop")
+    sdfg.add_array("A", [4, 5], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    sdfg.add_reference("ref", [5], dace.float64)
+    loop = LoopRegion("loop", "i < 4", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state(is_start_block=True)
+    ref = _add_reference_set(state, state.add_read("A"), "ref", "A[i, 0:5]")
+    state.add_nedge(ref, state.add_write("B"), dace.Memlet(data="ref", subset="2", other_subset="i"))
+    assert SeparateRefsets().apply_pass(sdfg, {}) == {"ref"}
+    assert loop.number_of_nodes() == 2
+    sdfg.validate()
+    A, B = np.random.rand(4, 5), np.zeros(4)
+    sdfg(A=A, B=B)
+    assert np.array_equal(B, A[:, 2])
+
+
+def test_reference_set_that_cannot_be_separated():
+    """The reference is set from a view, which has to be in the same state as the tasklet that uses both."""
+    sdfg = dace.SDFG("reference_set_that_cannot_be_separated")
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_array("B", [1], dace.float64)
+    sdfg.add_view("view", [20], dace.float64)
+    sdfg.add_reference("ref", [10], dace.float64)
+    state = sdfg.add_state()
+    view = state.add_access("view")
+    state.add_edge(state.add_read("A"), None, view, "views", dace.Memlet("A[0:20]"))
+    ref = _add_reference_set(state, view, "ref", "view[5:15]")
+    tasklet = state.add_tasklet("add", {"first", "second"}, {"out"}, "out = first + second")
+    state.add_edge(view, None, tasklet, "first", dace.Memlet("view[1]"))
+    state.add_edge(ref, None, tasklet, "second", dace.Memlet("ref[2]"))
+    state.add_edge(tasklet, "out", state.add_write("B"), None, dace.Memlet("B[0]"))
+    assert SeparateRefsets().apply_pass(sdfg, {}) is None
+    assert sdfg.number_of_nodes() == 1
+    A, B = np.random.rand(20), np.zeros(1)
+    sdfg(A=A, B=B)
+    assert B[0] == A[1] + A[7]
 
 
 @pytest.mark.parametrize("set_by_tasklet", (False, True))
@@ -994,7 +1080,8 @@ if __name__ == "__main__":
     test_ref2view_refset_in_scope(True, True)
     test_ref2view_reconnection()
     test_modified_symbols_between_control_flow_blocks()
-    test_consecutive_reference_sets()
+    test_consecutive_reference_sets(False)
+    test_consecutive_reference_sets(True)
     for set_by_tasklet in (False, True):
         for num_views in (1, 2):
             test_view_of_reference_in_the_same_state(set_by_tasklet, num_views)
