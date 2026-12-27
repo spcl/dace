@@ -798,6 +798,12 @@ def _prepare_sdfg_for_conversion(sdfg: SDFG, *, toplevel: bool) -> None:
     xfh.split_interstate_edges(sdfg)
 
     if toplevel:  # Top-level SDFG preparation (only perform once)
+        # Flattening nested SDFGs would drop a resolution that only their output edge has
+        # Avoid import loop
+        from dace.transformation.passes.canonicalize.normalization.normalize_wcr import resolve_nested_output_wcr
+
+        resolve_nested_output_wcr(sdfg)
+
         # Handle name collisions (in arrays, state labels, symbols)
         _remove_name_collisions(sdfg)
 

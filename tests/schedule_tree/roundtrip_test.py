@@ -804,6 +804,11 @@ def test_consume_body(in_map: bool, push: bool, multistate: bool):
     )
     # A body that requires multiple states is nested (within the nested SDFG of the map, if any)
     assert len(list(new_sdfg.all_sdfgs_recursive())) == 1 + int(multistate) * (1 + int(in_map))
+    # Reproducer (never remove): only the last consumed element was left in R, in both programs compared above
+    result = np.zeros(1, np.int32)
+    new_sdfg(V=np.arange(4, dtype=np.int32), R=result)
+    # A body that pushes consumes 0, 1, 2, 3, 1, 2, 1. Each element adds 2x, or x + 1 where the body overwrites
+    assert result[0] == {(False, False): 12, (False, True): 10, (True, False): 20, (True, True): 17}[push, multistate]
 
 
 @pytest.mark.parametrize("wcr", (False, True))

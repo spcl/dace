@@ -103,6 +103,54 @@ def seed_of(op: str, dtype: dtypes.typeclass) -> Any:
     return val
 
 
+def stores_whole(body: SDFG, name: str) -> bool:
+    """Whether ``body``, a chain of states, surely writes all of ``name``."""
+    # Avoid import loop
+    from dace.transformation.passes.scalar_fission import DefiniteWrites
+
+    states = body.nodes()
+    if not all(isinstance(state, SDFGState) and body.out_degree(state) <= 1 for state in states):
+        return False
+    if not all(edge.data.is_unconditional() for edge in body.edges()):
+        return False
+    facts = body.facts()
+    whole = subsets.Range.from_array(body.arrays[name])
+    stores = DefiniteWrites(name, facts)
+    return any(
+        box.covers(whole, facts)
+        for state in states
+        for node in state.data_nodes()
+        if node.data == name and state.entry_node(node) is None
+        for box in stores.writes(state, node)
+    )
+
+
+def resolve_nested_output_wcr(sdfg: SDFG) -> None:
+    """Makes a resolution that only a nested SDFG's output edge has take effect: the nested SDFG writes a private
+    value, which is folded into the target (:meth:`NormalizeWCR.rewrite_wcr_sources`). Inlining and the schedule tree
+    would drop such a resolution, so both run this first.
+
+    :raises CodegenError: For an output edge that this cannot rewrite.
+    """
+    # Avoid import loop
+    from dace.codegen.exceptions import CodegenError
+    from dace.codegen.targets.cpp import lost_output_wcr
+
+    for node, state in list(sdfg.all_nodes_recursive()):
+        if not isinstance(node, nodes.NestedSDFG):
+            continue
+        lost = lost_output_wcr(state, node)
+        if not lost:
+            continue
+        NormalizeWCR().rewrite_wcr_sources(state.sdfg, state, {}, lost)
+        if left := lost_output_wcr(state, node):
+            raise CodegenError(
+                f'The write-conflict resolution of edge "{left[0]}" is lost: no write of "{left[0].src_conn}" inside '
+                f'nested SDFG "{node.label}" has one, so it would overwrite "{left[0].data.data}". Put the resolution '
+                "on the memlet of the write inside the nested SDFG"
+            )
+
+
 class NormalizeWCR(ppl.Pass):
     """Normalize WCR into the codegen-supported shapes."""
 
@@ -532,18 +580,27 @@ class NormalizeWCR(ppl.Pass):
             return False
         return accumulates_into(src.sdfg, {src_conn})
 
-    def rewrite_wcr_sources(self, sdfg: SDFG, state: SDFGState, requests: dict[str, list]) -> int:
-        """Source every WCR edge of ``state`` a NestedSDFG writes, or a Tasklet writes into a map exit, from a fresh private AccessNode; record each WCR destination in ``requests`` (``name -> [wcr, all write-once, writing states]``) for seeding."""
-        targets = [
-            e
-            for e in state.edges()
-            if e.data is not None
-            and e.data.wcr is not None
-            and (
-                isinstance(e.src, nodes.NestedSDFG)
-                or (isinstance(e.src, nodes.Tasklet) and isinstance(e.dst, nodes.MapExit))
-            )
-        ]
+    def rewrite_wcr_sources(
+        self, sdfg: SDFG, state: SDFGState, requests: dict[str, list], lost: list | None = None
+    ) -> int:
+        """Source every WCR edge of ``state`` a NestedSDFG writes, or a Tasklet writes into a map exit, from a fresh private AccessNode; record each WCR destination in ``requests`` (``name -> [wcr, all write-once, writing states]``) for seeding.
+
+        With ``lost``, only those output edges of nested SDFGs, whose body resolves nothing: every private then starts
+        at the identity, as the body may leave it unwritten, and is folded in once per run."""
+        targets = (
+            lost
+            if lost is not None
+            else [
+                e
+                for e in state.edges()
+                if e.data is not None
+                and e.data.wcr is not None
+                and (
+                    isinstance(e.src, nodes.NestedSDFG)
+                    or (isinstance(e.src, nodes.Tasklet) and isinstance(e.dst, nodes.MapExit))
+                )
+            ]
+        )
         if not targets:
             return 0
         # The write-once test reads the pre-rewrite topology; the inserted access nodes invalidate the scope cache.
@@ -583,10 +640,13 @@ class NormalizeWCR(ppl.Pass):
                 continue
             # A body that reads back what it folds into its out-only scalar connector reads the private: start it at
             #  the identity. A body that only accumulates by WCR stays one state, the shape reductions are lowered from.
-            if isinstance(src, nodes.NestedSDFG) and any(
-                isinstance(n, nodes.AccessNode) and n.data == src_conn and is_read(st, n)
-                for st in src.sdfg.states()
-                for n in st.nodes()
+            if isinstance(src, nodes.NestedSDFG) and (
+                (lost is not None and not stores_whole(src.sdfg, src_conn))
+                or any(
+                    isinstance(n, nodes.AccessNode) and n.data == src_conn and is_read(st, n)
+                    for st in src.sdfg.states()
+                    for n in st.nodes()
+                )
             ):
                 op = _op_from_wcr(e.data.wcr)
                 if op is None:
@@ -595,7 +655,11 @@ class NormalizeWCR(ppl.Pass):
             priv_name = sdfg.add_datadesc(f"_wcr_priv_{src.label}_{src_conn}", priv_desc, find_new_name=True)
             priv_node = state.add_access(priv_name)
             state.add_edge(src, src_conn, priv_node, None, Memlet(data=priv_name, subset=self._full_subset(priv_desc)))
-            state.add_edge(priv_node, None, e.dst, e.dst_conn, copy.deepcopy(e.data))
+            fold = copy.deepcopy(e.data)
+            if lost is not None:
+                fold.dynamic = False
+                fold.volume = fold.subset.num_elements()
+            state.add_edge(priv_node, None, e.dst, e.dst_conn, fold)
             state.remove_edge(e)
             rewritten += 1
             if e.data.data:
