@@ -9,10 +9,12 @@ from dace import Memlet, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate import InlineSDFG, LoopToMap, MoveLoopIntoMap
+from dace.transformation.interstate.loop_to_map import exact_accesses, nested_bindings
 from dace.transformation.interstate.move_loop_into_map import map_accesses
 from dace.transformation.passes.analysis.element_ranges import element_ranges
 from dace.transformation.passes.loop_range_reduction import LoopRangeReduction
 from dace.transformation.passes.move_array_out_of_kernel import read_in_kernel_sdfg
+from dace.transformation.passes.parallelization.contracts.versioning import LevelLoop
 
 N = 64
 
@@ -192,6 +194,67 @@ def test_kernel_read_through_a_shifted_connector_names_the_container_element():
     assert (container, [str(i) for i in index]) == ("T", ["j + 1"])
 
 
+def table_reading_nest() -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.NestedSDFG]:
+    """A nest that reads ``idx`` as ``t`` from origin 1: ``k = t[i]``, and writes ``o[k]`` where ``t[i] > 0``."""
+    sdfg = dace.SDFG("table_reading_nest")
+    sdfg.add_array("idx", [N], dace.int64)
+    sdfg.add_array("A", [N], dace.float64)
+    inner = dace.SDFG("body")
+    inner.add_symbol("i", dace.int64)
+    inner.add_array("t", [N], dace.int64, offset=[1])
+    inner.add_array("o", [N], dace.float64)
+    guard = ConditionalBlock("guard")
+    inner.add_node(guard, is_start_block=True)
+    body = ControlFlowRegion("then", sdfg=inner)
+    guard.add_branch(CodeBlock("t[i] > 0"), body)
+    first = body.add_state(is_start_block=True)
+    second = body.add_state_after(first, assignments={"k": "t[i]"})
+    tasklet = second.add_tasklet("t", {}, {"y"}, "y = 1")
+    second.add_edge(tasklet, "y", second.add_write("o"), None, Memlet("o[k]"))
+    state = sdfg.add_state()
+    nest = state.add_nested_sdfg(inner, {"t"}, {"o"}, {"i": "0"})
+    state.add_edge(state.add_read("idx"), None, nest, "t", Memlet(f"idx[0:{N}]"))
+    state.add_edge(nest, "o", state.add_write("A"), None, Memlet(f"A[0:{N}]"))
+    return sdfg, state, nest
+
+
+# Reproducer (never remove): a symbol and a guard loaded in a nest named the neighboring element of the table
+def test_loads_of_a_nest_name_the_container_element():
+    _, state, nest = table_reading_nest()
+    assert str(nested_bindings(state, nest)["k"]) == "idx[i + 1]"
+    ((access,),) = [exact_accesses(state, edge) for edge in state.out_edges(nest)]
+    assert "t[" not in str(access.guard)
+
+
+# Reproducer (never remove): the level schedule proof took a nest's column read for the neighboring entry
+def test_level_schedule_reads_the_column_entry_the_nest_reads():
+    sdfg = dace.SDFG("level_reads")
+    for name in ("x", "indices"):
+        sdfg.add_array(name, [N], dace.int64)
+    sdfg.add_array("y", [1], dace.int64)
+    inner = dace.SDFG("body")
+    inner.add_symbol("j", dace.int64)
+    inner.add_array("xx", [N], dace.int64)
+    inner.add_array("col", [N], dace.int64, offset=[1])
+    inner.add_array("o", [1], dace.int64)
+    first = inner.add_state(is_start_block=True)
+    second = inner.add_state_after(first, assignments={"c": "col[j]"})
+    second.add_edge(second.add_read("xx"), None, second.add_write("o"), None, Memlet("xx[c]", other_subset="0"))
+    loop = LoopRegion("row", "row < 8", "row", "row = 0", "row = row + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("s", is_start_block=True)
+    entry, exit_node = state.add_map("m", {"j": "0:4"})
+    nest = state.add_nested_sdfg(inner, {"xx", "col"}, {"o"}, {"j": "j"})
+    state.add_memlet_path(state.add_read("x"), entry, nest, dst_conn="xx", memlet=Memlet(f"x[0:{N}]"))
+    state.add_memlet_path(state.add_read("indices"), entry, nest, dst_conn="col", memlet=Memlet(f"indices[0:{N}]"))
+    state.add_memlet_path(nest, exit_node, state.add_write("y"), src_conn="o", memlet=Memlet("y[0]"))
+    level = LevelLoop(loop)
+    loads = []
+    level.read_at = lambda subset, iterators, layers, order: loads.append(str(layers[0]["c"])) or set()
+    level.reads(state, next(e for e in state.in_edges(entry) if e.data.data == "x"), "order")
+    assert loads == ["indices[j + 1]"]
+
+
 # Reproducer (never remove): InlineSDFG made a shifted connector a view of the edge's subset, not of the container
 def test_inlining_a_shifted_connector_keeps_its_element():
     sdfg = dace.SDFG("inline_shifted")
@@ -219,4 +282,6 @@ if __name__ == "__main__":
     test_range_reduction_reads_a_shifted_table_where_the_nest_does()
     test_element_ranges_reads_through_a_shifted_connector()
     test_kernel_read_through_a_shifted_connector_names_the_container_element()
+    test_loads_of_a_nest_name_the_container_element()
+    test_level_schedule_reads_the_column_entry_the_nest_reads()
     test_inlining_a_shifted_connector_keeps_its_element()

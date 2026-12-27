@@ -457,11 +457,21 @@ def clamp_of(block: ControlFlowBlock, values: dict[str, sp.Basic]) -> tuple[str,
     return None
 
 
+def shifted_indices(indices: tuple, shift: list[symbolic.SymbolicType] | None) -> tuple:
+    """``indices`` moved by ``shift``, one per axis; unchanged without one."""
+    if not shift or not any(shift):
+        return indices
+    return tuple(index + move for index, move in zip(indices, shift, strict=True))
+
+
 def nested_bindings(state: SDFGState, ns: nodes.NestedSDFG) -> dict[str, sp.Basic]:
     """Symbols ``ns`` assigns once or clamps, with outer-namespace value expressions."""
     outer = {e.dst_conn: e.data.data for e in state.in_edges(ns) if e.dst_conn} | {
         e.src_conn: e.data.data for e in state.out_edges(ns) if e.src_conn
     }
+    shifts = {conn: connector_shift(ns, conn) for conn in outer if conn in ns.sdfg.arrays}
+    # An element whose index cannot be restated binds nothing
+    outer = {conn: name for conn, name in outer.items() if conn not in shifts or shifts[conn] is not None}
     # A constant table is no connector: the nest reads it by its name
     top = state.sdfg
     while top.parent_sdfg is not None:
@@ -485,7 +495,9 @@ def nested_bindings(state: SDFGState, ns: nodes.NestedSDFG) -> dict[str, sp.Basi
         if arrays <= outer.keys():
             found[name] = value.replace(
                 lambda x: isinstance(x, symbolic.Subscript),
-                lambda x: symbolic.Subscript(sp.Symbol(outer[str(x.args[0])]), *x.args[1:]),
+                lambda x: symbolic.Subscript(
+                    sp.Symbol(outer[str(x.args[0])]), *shifted_indices(x.args[1:], shifts.get(str(x.args[0])))
+                ),
             )
     return found
 
@@ -503,6 +515,15 @@ def resolved(expr: sp.Basic, bindings: dict[str, sp.Basic], assigned: set[str]) 
     return None if {s.name for s in expr.free_symbols} & assigned else expr
 
 
+def moved_origin(ns: nodes.NestedSDFG, names: set[str]) -> bool:
+    """Whether one of ``names`` is a connector of ``ns`` whose indices are not the container's."""
+    for conn in names & {*ns.in_connectors, *ns.out_connectors}:
+        shift = connector_shift(ns, conn)
+        if shift is None or any(shift):
+            return True
+    return False
+
+
 def access_guard(
     block: SDFGState, ns: nodes.NestedSDFG, bindings: dict[str, sp.Basic], assigned: set[str], scope: set[str]
 ) -> sp.Basic | None:
@@ -517,6 +538,9 @@ def access_guard(
             r = r.xreplace({sp.Symbol(k): sp.sympify(v) for k, v in ns.symbol_mapping.items()})
             bases = {str(a.args[0]) for a in r.atoms(symbolic.Subscript)}
             names = {str(x) for x in r.free_symbols} - bases
+            # A condition on an element the nest counts from another origin names another element outside
+            if moved_origin(ns, bases):
+                continue
             # Data the nest holds in a scratch scalar (``x_index > 0``) means nothing outside it
             if not names & scope and not names & set(ns.sdfg.arrays):
                 kept.append(r)
@@ -645,7 +669,7 @@ def exact_accesses(
                     r = r.xreplace({sp.Symbol(k): sp.sympify(v) for k, v in ns.symbol_mapping.items()})
                     bases = {str(a.args[0]) for a in r.atoms(symbolic.Subscript)}
                     names = {str(x) for x in r.free_symbols} - bases
-                    if not names & scope_params and not names & set(ns.sdfg.arrays):
+                    if not names & scope_params and not names & set(ns.sdfg.arrays) and not moved_origin(ns, bases):
                         guard = r if guard is None else symbolic.pystr_to_symbolic(f"({guard}) and ({r})")
             # Propagation gives up on a clamped index, slowly: the hull bounds it directly
             clamped = any(sp.sympify(b).has(sp.Min, sp.Max) for dim in outer.ndrange() for b in dim[:2])
