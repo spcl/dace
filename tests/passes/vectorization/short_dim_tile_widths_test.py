@@ -89,6 +89,19 @@ def test_a_fact_bounded_row_dim_tiles_the_power_of_two_above_its_bound():
     assert tiled_steps(sdfg) and all(steps == ("4", "8") for steps in tiled_steps(sdfg))
 
 
+# Reproducer (never remove): under assume_even a map shorter than its tile stayed scalar without a word
+@pytest.mark.parametrize("rows,lanes", [("3", "4"), ("7", "8")])
+def test_assume_even_tiles_a_short_row_dim_as_one_masked_tile(rows, lanes):
+    sdfg = scale_rows_sdfg(f"even_short_{rows}", rows)
+    VectorizeCPUMultiDim(VectorizeConfig(widths=(8, 8), target_isa=ISA.SCALAR, assume_even=True)).apply_pass(sdfg, {})
+    a = np.random.default_rng(7).random((int(rows), 16))
+    b = np.zeros_like(a)
+    sdfg(A=a, B=b, N=16)
+
+    np.testing.assert_allclose(b, 2.0 * a + 1.0)
+    assert tiled_steps(sdfg) and all(steps == (lanes, "8") for steps in tiled_steps(sdfg))
+
+
 @pytest.mark.gpu
 @pytest.mark.tile
 @pytest.mark.triton
@@ -122,4 +135,6 @@ if __name__ == "__main__":
     test_a_three_row_map_tiles_its_row_dim_as_one_masked_tile_of_four()
     test_a_small_symbol_row_dim_tiles_at_most_the_small_extent_bound()
     test_a_fact_bounded_row_dim_tiles_the_power_of_two_above_its_bound()
+    test_assume_even_tiles_a_short_row_dim_as_one_masked_tile("3", "4")
+    test_assume_even_tiles_a_short_row_dim_as_one_masked_tile("7", "8")
     test_a_one_row_gpu_map_runs_one_wide_row_tiles_in_triton()

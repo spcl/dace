@@ -132,7 +132,8 @@ class SplitMapForTileRemainder(ppl.Pass):
             or ``"tile_k1"`` (step-1 tile-op slabs at ``widths=(1,)`` marked
             :data:`TILE_K1_TAIL_MARKER`, the single-lane tile-op variant).
         :param assume_even: ``True`` -> mark every eligible map ``__tile_main``
-            without splitting (whole extent assumed divisible, no remainder).
+            without splitting (whole extent assumed divisible, no remainder). A constant dim shorter than its
+            width is one masked tile all the same.
         :param range_check: Emit host-side runtime guards (stderr + ``abort`` on
             violation) for the divisibility the tile pipeline relies on: the
             ``extent % W == 0`` even-extent assumption under ``assume_even``, and
@@ -208,6 +209,11 @@ class SplitMapForTileRemainder(ppl.Pass):
         if K == 0 or len(ranges) < K:
             return False
         tiled_dims = list(range(len(ranges) - K, len(ranges)))
+        # A CONSTANT dim shorter than its (power-of-two) width leaves the interior empty: the whole map is the
+        # remainder, one masked tile along that dim.
+        short = any(
+            self.trip_class(lb, ub, W, facts) == "below" for (lb, ub, _), W in zip(map_entry.map.range[-K:], widths)
+        )
         # ``assume_even``: caller guarantees every tiled extent is a multiple of its even width,
         # so no boundary -> skip peel, mark whole map ``__tile_main`` (mask-free).
         if self.assume_even:
@@ -215,10 +221,12 @@ class SplitMapForTileRemainder(ppl.Pass):
             for d, W in zip(tiled_dims, (self.even_widths or list(widths))[-K:]):
                 lb, ub, _ = map_entry.map.range[d]
                 classes.append((self.trip_class(lb, ub, W, facts), d, W, lb, ub))
-            # A provably-too-small dim (extent < W) keeps the whole map scalar, matching MarkTileDims under
-            # ``assume_even``. With a remainder path the short dim is peeled into one masked tile instead.
+            # A dim shorter than the assumed width is the masked tile above. A single lane covers its width, which
+            # is below that of a block tile's lanes: that map stays scalar, as MarkTileDims decides too.
             if any(c == "below" for c, *_ in classes):
-                return False
+                if short:
+                    self._mark_tail(map_entry)
+                return short
             for c, d, W, lb, ub in classes:
                 if c == "nondivisible":
                     # Provable violation of the caller's even-extent guarantee: fail loudly at
@@ -236,11 +244,7 @@ class SplitMapForTileRemainder(ppl.Pass):
             if not map_entry.map.label.endswith(TILE_MAIN_MARKER):
                 map_entry.map.label = map_entry.map.label + TILE_MAIN_MARKER
             return True
-        # A CONSTANT dim shorter than its (power-of-two) width leaves the interior empty: the whole map is the
-        # remainder, one masked tile along that dim.
-        if any(
-            self.trip_class(lb, ub, W, facts) == "below" for (lb, ub, _), W in zip(map_entry.map.range[-K:], widths)
-        ):
+        if short:
             self._mark_tail(map_entry)
             return True
         for d, W in zip(tiled_dims, widths):

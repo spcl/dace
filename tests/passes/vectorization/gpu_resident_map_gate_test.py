@@ -30,7 +30,7 @@ from dace.transformation.passes.vectorization.mark_tile_dims import MarkTileDims
 from dace.transformation.passes.vectorization.utils.map_predicates import is_gpu_resident_map, is_innermost_map
 from dace.transformation.passes.vectorization.vectorize_multi_dim import (
     EMITTABLE_TILE_NODE_TYPES,
-    VectorizeCPUMultiDim,
+    VectorizeMultiDim,
 )
 
 
@@ -118,20 +118,20 @@ def test_mark_tile_dims_tiles_gpu_resident_maps():
 
 # Reproducer: no map was marked, the pipeline dropped the empty result, and the stride pass then selected the map itself
 def test_an_even_run_leaves_the_only_map_alone_when_it_is_shorter_than_a_tile():
-    """The only map stays scalar when the marking pass leaves it out, as it does beside a map that is tiled."""
+    """The only map stays scalar when the marking pass leaves it out: 4 iterations under a block tile of 8 lanes."""
     sdfg, state, entry = _single_map_sdfg(ScheduleType.Sequential)
     for desc in sdfg.arrays.values():
         desc.dtype = dace.float64
     (tasklet,) = [node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet)]
     tasklet.code.as_string = "out = inp + inp"
-    entry.map.range = dace.subsets.Range([(0, 2, 1)])
-    VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), assume_even=True)).apply_pass(sdfg, {})
+    entry.map.range = dace.subsets.Range([(0, 3, 1)])
+    VectorizeMultiDim(VectorizeConfig(widths=(8,), assume_even=True), even_widths=(8,)).apply_pass(sdfg, {})
     found = [node for node, parent in sdfg.all_nodes_recursive()]
     assert [str(step) for n in found if isinstance(n, dace.nodes.MapEntry) for begin, end, step in n.map.range] == ["1"]
     assert not any(isinstance(node, EMITTABLE_TILE_NODE_TYPES) for node in found)
     target = np.zeros(8)
     sdfg(A=np.arange(8.0), B=target)
-    assert target.tolist() == [0, 2, 4, 0, 0, 0, 0, 0]
+    assert target.tolist() == [0, 2, 4, 6, 0, 0, 0, 0]
 
 
 if __name__ == "__main__":

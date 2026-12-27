@@ -90,7 +90,7 @@ class MarkTileDims(ppl.Pass):
             kernel (see property doc). Set by GPU orchestrator so only device-resident maps are
             half2-tiled.
         :param assume_even: True -> the caller guarantees every tiled extent is a whole number of
-            tiles and no remainder is emitted, so a provably-short dim must stay scalar. Must match
+            tiles and no remainder is emitted. A provably-short dim is one masked tile. Must match
             the ``SplitMapForTileRemainder`` running alongside, or the two disagree about which
             maps are tiled and a strided map ends up with a scalar body.
         :param even_widths: The widths the even extent is a multiple of; empty: ``widths``.
@@ -142,13 +142,13 @@ class MarkTileDims(ppl.Pass):
                     f"map {map_entry.label!r} dim {iv!r} has step {step!r}; v2 requires step == 1"
                 )
             # A dim's width is the least power of two covering a short constant extent (map_tile_widths), so a
-            # constant extent below it is one masked tile -- except under ``assume_even``, which has no mask: there
-            # the map stays scalar, as ``SplitMapForTileRemainder`` decides on that path too.
+            # constant extent below it is one masked tile. Under ``assume_even`` a dim its width covers whole, yet
+            # shorter than a block tile's lanes, stays scalar, as ``SplitMapForTileRemainder`` decides too.
             try:
                 const_extent = int(as_expr(symbolic.simplify(ub - lb + 1)))
             except (TypeError, ValueError):
                 const_extent = None
-            if self.assume_even and const_extent is not None and const_extent < even:
+            if self.assume_even and const_extent is not None and w <= const_extent < even:
                 return None
             global_ubs.append(str(ub + 1))
         return TileDimSpec(
