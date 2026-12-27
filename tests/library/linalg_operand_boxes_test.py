@@ -1113,11 +1113,12 @@ def test_direct_syevd_cusolver_fortran_on_gpu(x_place: str, evals_place: str):
     sdfg, arrays, x_idx, w_idx, mat_a = make_syevd_sdfg(
         x_place, evals_place, "cuSolverDn", uplo="L", complex_val=False, storage=dace.StorageType.GPU_Global
     )
+    info = arrays.pop("res")  # On the host, as the graph declares it
     dev_arrays = to_device_if_needed(arrays, dace.StorageType.GPU_Global)
-    sdfg(**dev_arrays)
+    sdfg(**dev_arrays, res=info)
     got_x = to_host_if_needed(dev_arrays["x"], dace.StorageType.GPU_Global)
     got_w = to_host_if_needed(dev_arrays["w"], dace.StorageType.GPU_Global)
-    assert int(to_host_if_needed(dev_arrays["res"], dace.StorageType.GPU_Global)[0]) == 0
+    assert info[0] == 0
     assert_margins_untouched(got_x, x_idx, UNTOUCHED_FLOAT)
     assert_margins_untouched(got_w, w_idx, UNTOUCHED_FLOAT)
     assert_eigh_correct(mat_a, got_w[w_idx], got_x[x_idx], "L")
