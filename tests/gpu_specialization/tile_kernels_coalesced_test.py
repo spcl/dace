@@ -165,7 +165,7 @@ def batched_3d_scale(A: dace.float64[M, N, N, N], B: dace.float64[M, N, N, N]):
 
 def test_a_four_dimensional_kernel_tiles_its_three_innermost_block_axes():
     """A 4-D kernel carries a 3-D domain-matched block over its three innermost axes; TileKernelsCoalesced coarsens
-    the outermost of those three axes (``i``) while leaving the batch axis (``b``) on the grid."""
+    the one next to the coalesced axis (``j``) while leaving the batch axis (``b``) on the grid."""
     sdfg = batched_3d_scale.to_sdfg(simplify=True)
     sdfg.name = "tile_coalesced_4d"
     offload_to_gpu(sdfg)
@@ -175,10 +175,25 @@ def test_a_four_dimensional_kernel_tiles_its_three_innermost_block_axes():
     (unused_label, (coalesced, outer, factor)), *unused_rest = (
         TileKernelsCoalesced(factor=4).apply_pass(sdfg, {}).items()
     )
-    assert (coalesced, outer, factor) == ("k", "i", 4)
+    assert (coalesced, outer, factor) == ("k", "j", 4)
     grid = schedules(sdfg)[dtypes.ScheduleType.GPU_Device]
-    assert list(grid.map.gpu_block_size) == [selected["k"], selected["i"], selected["j"]]
+    assert list(grid.map.gpu_block_size) == [selected["k"], selected["j"], selected["i"]]
     sdfg.validate()
+
+
+@dace.program
+def block_level_cell(A: dace.float64[M, N, N], B: dace.float64[M, N, N]):
+    for b, k, c in dace.map[0:M, 0:N, 0:N]:
+        B[b, k, c] = 2.0 * A[b, k, c]
+
+
+def test_the_other_axes_keep_their_order():
+    # Reproducer (never remove): coarsening the outermost axis moved it next to the coalesced one, so a kernel in
+    # memory order (b, k, c) ran as (k, b, c) (icon_zekinh_interpolation, 1.4x slower)
+    sdfg = offloaded(block_level_cell, "tile_coalesced_memory_order")
+    TileKernelsCoalesced(factor=4).apply_pass(sdfg, {})
+    grid = schedules(sdfg)[dtypes.ScheduleType.GPU_Device]
+    assert [p.removeprefix("g_") for p in grid.map.params] == ["b", "k", "c"], grid.map.params
 
 
 @pytest.mark.gpu
@@ -216,6 +231,7 @@ def test_the_block_rows_take_an_axis_that_fills_them():
 
 if __name__ == "__main__":
     test_the_block_rows_take_an_axis_that_fills_them()
+    test_the_other_axes_keep_their_order()
     test_the_coalesced_axis_is_the_lanes_and_the_outer_axis_the_thread_loop(scaled_rows, "j", "i")
     test_the_coalesced_axis_is_the_lanes_and_the_outer_axis_the_thread_loop(scaled_columns_transposed, "i", "j")
     test_a_one_dimensional_kernel_keeps_its_selected_block()

@@ -14,7 +14,8 @@ instead::
 
 ``c`` is the coalesced axis: the parameter that indexes the unit-stride dimension of the most accesses. It becomes
 ``threadIdx.x``, so a wavefront's lanes touch adjacent elements on every step of the thread's loop. ``o`` is the
-outermost other parameter whose extent is not small (``threadIdx.y``); each thread walks ``factor`` consecutive points of it, so the block
+innermost other parameter whose extent is not small (``threadIdx.y``), so the other parameters keep the order the
+accesses gave them (moving an outer one next to ``c`` walked ``a[b, k, c]`` as ``(k, b, c)``); each thread walks ``factor`` consecutive points of it, so the block
 reuses what neighbouring points of ``o`` read (a stencil's rows). Each parameter keeps the threads the
 domain-matched block of :mod:`~dace.transformation.passes.gpu_block_size_selection` gave it (that block is in CUDA
 order, the reversed map parameters, so ``o`` of a 3-D map is its ``z``); the block becomes ``x`` on ``c``, ``y`` on
@@ -103,7 +104,7 @@ class TileKernelsCoalesced(ppl.Pass):
             others = [p for p in block_params if p != coalesced]
             facts = SymbolResolver().facts_at(state, kernel)
             extents = dict(zip(params, kernel.map.range.size()))
-            outer = next((p for p in others if not symbolic.is_small_extent(extents[p], facts)), others[0])
+            outer = next((p for p in others[::-1] if not symbolic.is_small_extent(extents[p], facts)), others[-1])
             if self.tile(state, kernel, coalesced, outer):
                 tiled[kernel.map.label] = (coalesced, outer, self.factor)
         return tiled or None
