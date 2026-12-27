@@ -2,6 +2,8 @@
 
 from copy import deepcopy
 
+from ordered_set import OrderedSet
+
 from dace import properties
 from dace.frontend.python import astutils
 from dace.sdfg.sdfg import SDFG, ControlFlowBlock, InterstateEdge
@@ -56,7 +58,7 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
         loop_info = self.loop_information()
         body = self.loop_body()
         meta = self.loop_meta_states()
-        full_body = set(body)
+        full_body = OrderedSet(body)
         full_body.update(meta)
         cond_edge = self.loop_condition_edge()
         # The edge-rewrite loop below may replace the condition on the edge itself (it is hoisted into the region);

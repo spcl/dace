@@ -609,14 +609,16 @@ def subscript_indices(node: ast.Subscript) -> list[ast.expr]:
     return list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
 
 
-def copy_tree(node: ast.AST) -> ast.AST:
+def copy_tree(node: ast.AST | list[ast.AST]) -> ast.AST | list[ast.AST]:
     """
     Copies an entire AST without copying the non-AST parts (e.g., constant values).
     A form of reduced deepcopy.
 
-    :param node: The tree to copy.
-    :return: The copied tree.
+    :param node: The tree to copy, or a list of trees.
+    :return: The copied tree or trees.
     """
+    if isinstance(node, list):
+        return [copy_tree(each) for each in node]
 
     class Copier(ast.NodeTransformer):
         def visit_Constant(self, node):
