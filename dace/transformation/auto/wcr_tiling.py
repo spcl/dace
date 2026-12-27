@@ -9,7 +9,7 @@ from dace.codegen.targets import cpp
 from dace.frontend import operations
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
-from dace.sdfg.state import ControlFlowRegion, SDFGState
+from dace.sdfg.state import AbstractControlFlowRegion, SDFGState
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -65,16 +65,18 @@ class TileWCRs(ppl.Pass):
         """
         return sum(self.tile(nsdfg) for nsdfg in list(sdfg.all_sdfgs_recursive())) or None
 
-    def tile(self, graph: ControlFlowRegion | SDFGState | gr.SubgraphView) -> int:
+    def tile(self, graph: AbstractControlFlowRegion | SDFGState | gr.SubgraphView) -> int:
         """
-        Transforms the write-conflicted maps of (a part of) an SDFG, without its nested SDFGs.
+        Transforms the write-conflicted maps of (a part of) an SDFG, including the ones in loops and conditional
+        branches, but without its nested SDFGs.
 
         :param graph: The SDFG, control flow region, state, or subgraph of either to modify.
         :return: The number of maps that were transformed.
         """
         parent = graph.graph if isinstance(graph, gr.SubgraphView) else graph
-        if isinstance(parent, ControlFlowRegion):
-            return sum(self.tile(block) for block in graph.nodes() if isinstance(block, SDFGState))
+        if isinstance(parent, AbstractControlFlowRegion):
+            blocks = [b for b in graph.nodes() if isinstance(b, (SDFGState, AbstractControlFlowRegion))]
+            return sum(self.tile(block) for block in blocks)
         if not isinstance(parent, SDFGState):
             raise TypeError("Graph must be a state, an SDFG, a control flow region, or a subgraph of either")
 
