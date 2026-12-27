@@ -79,6 +79,7 @@ def masked_update(a: dace.float64[NPROMA], b: dace.float64[NPROMA], c: dace.floa
             a[jc] = c[jc]
 
 
+NI, NJ, NK = (dace.symbol(name, dace.int64, positive=True) for name in ("NI", "NJ", "NK"))
 STEPS = dace.symbol("STEPS", dace.int64)
 MODE = dace.symbol("MODE", dace.int64)
 NPROMA_EVEN = 96
@@ -172,6 +173,44 @@ def test_float16_rows_of_any_length_compute_what_numpy_does(columns):
     b = cp.zeros((5, columns), dtype=cp.float16)
     sdfg(a=cp.asarray(a), b=b, ROWS=5, COLUMNS=columns)
     np.testing.assert_array_equal(cp.asnumpy(b), a * np.float16(2.0))
+
+
+@dace.program
+def cube(a: dace.float64[NI, NJ, NK], b: dace.float64[NI, NJ, NK]):
+    for i, j, k in dace.map[0:NI, 0:NJ, 0:NK]:
+        b[i, j, k] = 2.0 * a[i, j, k]
+
+
+@dace.program
+def short_rows(a: dace.float64[NI, 64], b: dace.float64[NI, 64]):
+    for i, k in dace.map[0:NI, 0:64]:
+        b[i, k] = 2.0 * a[i, k]
+
+
+@dace.program
+def line(a: dace.float64[NI], b: dace.float64[NI]):
+    for i in dace.map[0:NI]:
+        b[i] = 2.0 * a[i]
+
+
+@pytest.mark.parametrize(
+    "program, scalar, widened",
+    [(cube, [16, 8, 4], [8, 8, 8]), (short_rows, [64, 1, 1], [32, 2, 1]), (line, [256, 1, 1], [128, 1, 1])],
+    ids=["cube", "literal_x_extent", "line"],
+)
+def test_a_widened_block_spans_the_elements_the_unwidened_one_did(program, scalar, widened):
+    # Reproducer (never remove): a widened block kept its x threads and spanned twice the elements (hdiff)
+    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+        sdfg = offloaded(program, f"auto_block_{program.name.split('_')[-1]}")
+        (kernel,) = [
+            node
+            for node, _ in sdfg.all_nodes_recursive()
+            if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
+        ]
+        assert kernel.map.gpu_block_size == scalar
+        AutoSpecializeKernels().apply_pass(sdfg, {})
+    assert kernel_steps(sdfg) == [2]
+    assert kernel.map.gpu_block_size == widened
 
 
 def test_a_coarsened_kernel_is_reported():
@@ -486,6 +525,9 @@ if __name__ == "__main__":
     test_float16_rows_of_a_length_only_the_run_knows_stay_scalar()
     for columns in (6, 7):
         test_float16_rows_of_any_length_compute_what_numpy_does(columns)
+    test_a_widened_block_spans_the_elements_the_unwidened_one_did(cube, [16, 8, 4], [8, 8, 8])
+    test_a_widened_block_spans_the_elements_the_unwidened_one_did(short_rows, [64, 1, 1], [32, 2, 1])
+    test_a_widened_block_spans_the_elements_the_unwidened_one_did(line, [256, 1, 1], [128, 1, 1])
     test_a_coarsened_kernel_is_reported()
     test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported()
     test_a_copy_inside_one_array_is_out_of_scope()

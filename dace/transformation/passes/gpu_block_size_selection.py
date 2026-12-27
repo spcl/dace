@@ -135,17 +135,7 @@ def domain_matched_block(
             block[lanes] = caps[lanes]
             threads = max(block[lanes], gpu_warp_size())
 
-    def priority(axis: int) -> tuple:
-        # Most domain left per thread first (a symbolic extent above every constant, and equal to the others), then
-        # the narrower axis, then the one with the most unit-stride accesses, then ``x``.
-        left = float("inf") if constants[axis] is None else constants[axis] / block[axis]
-        return (left, -block[axis], unit_stride[axis], -axis)
-
-    while math.prod(block) < threads:
-        growable = [axis for axis in range(rank) if block[axis] * 2 <= caps[axis]]
-        if not growable:
-            break
-        block[max(growable, key=priority)] *= 2
+    grow_block(block, threads, constants, caps, unit_stride, range(rank))
     return block + [1] * (3 - rank)
 
 
@@ -166,6 +156,45 @@ def unit_stride_counts(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) 
                 if param in free and symbolic.simplify(begin.diff(free[param])) == 1:
                     counts[axis] += 1
     return counts
+
+
+def grow_block(
+    block: list[int], threads: int, constants: list, caps: list[int], unit_stride: list[int], axes: range
+) -> None:
+    """Double ``block`` on one of ``axes`` at a time, in place, until it holds ``threads`` or no axis may grow."""
+
+    def priority(axis: int) -> tuple:
+        # Most domain left per thread first (a symbolic extent above every constant, and equal to the others), then
+        # the narrower axis, then the one with the most unit-stride accesses, then ``x``.
+        left = float("inf") if constants[axis] is None else constants[axis] / block[axis]
+        return (left, -block[axis], unit_stride[axis], -axis)
+
+    while math.prod(block) < threads:
+        growable = [axis for axis in axes if block[axis] * 2 <= caps[axis]]
+        if not growable:
+            break
+        block[max(growable, key=priority)] *= 2
+
+
+def widened_block(gpu_map: nodes.Map, width: int) -> list[int]:
+    """The block of ``gpu_map`` once each thread takes ``width`` elements of its last parameter: ``x`` spans the
+    elements it spanned before with ``1 / width`` of the threads, so a block is no wider than the unwidened one and
+    leaves no more lanes idle at the end of a row. ``y`` and ``z`` take the freed threads where their extents allow,
+    else the block is smaller.
+
+    :param gpu_map: A map with a ``gpu_block_size``, its last step already ``width``.
+    """
+    block = [int(threads) for threads in gpu_map.gpu_block_size]
+    block += [1] * (3 - len(block))
+    threads = math.prod(block)
+    block[0] = max(1, block[0] // width)
+    constants = [constant_extent(extent) for extent in gpu_map.range.size()[::-1][:3]]
+    rank = len(constants)
+    caps = [next_power_of_two(c) if c is not None else threads for c in constants]
+    if rank == 3:
+        caps[2] = min(caps[2], Config.get("compiler", "cuda", "block_size_lastdim_limit"))
+    grow_block(block, threads, constants, caps, [0] * rank, range(1, rank))
+    return block
 
 
 def pick_gpu_block_size(
