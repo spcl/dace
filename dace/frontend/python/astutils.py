@@ -654,13 +654,13 @@ def as_load(expression: ast.AST) -> ast.AST:
     return result
 
 
-def copy_tree(node: ast.AST) -> ast.AST:
+def copy_tree(node: ast.AST | list[ast.AST]) -> ast.AST | list[ast.AST]:
     """
     Copies an entire AST without copying the non-AST parts (e.g., constant values).
     A form of reduced deepcopy.
 
-    :param node: The tree to copy.
-    :return: The copied tree.
+    :param node: The tree to copy, or a list of trees.
+    :return: The copied tree or trees.
     """
     if isinstance(node, list):
         return [copy_tree(n) for n in node]

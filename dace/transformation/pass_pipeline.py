@@ -334,17 +334,18 @@ class ControlFlowRegionPass(Pass):
         :return: A dictionary of ``{cfg_id: return value}`` for visited regions with a non-None return value, or None
                  if nothing was returned.
         """
-        result = {}
+        results: list[tuple[ControlFlowRegion, Any]] = []
         for region in sdfg.all_control_flow_regions(recursive=True, parent_first=self.top_down):
             if isinstance(region, ConditionalBlock) and not self.apply_to_conditionals:
                 continue
             retval = self.apply(region, pipeline_results)
             if retval is not None:
-                result[region.cfg_id] = retval
+                results.append((region, retval))
 
-        if not result:
+        if not results:
             return None
-        return result
+        # The pass may add and remove regions, so the IDs are only known at the end
+        return {region.cfg_id: retval for region, retval in results}
 
     def apply(self, region: ControlFlowRegion, pipeline_results: dict[str, Any]) -> Any | None:
         """

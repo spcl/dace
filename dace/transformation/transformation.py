@@ -20,6 +20,7 @@ All transformations extend the ``TransformationBase`` class. There are three bui
 
 import abc
 import copy
+import functools
 import inspect
 import pydoc
 import warnings
@@ -64,6 +65,12 @@ class TransformationBase(ppl.Pass):
 
     def should_reapply(self, _: ppl.Modifies) -> bool:
         return True
+
+
+@functools.lru_cache(maxsize=1024)
+def _pattern_node_ids(transformation: type["PatternTransformation"], expr_index: int) -> dict["PatternNode", int]:
+    """The ID of each node in a pattern of a transformation. Creating the pattern takes longer than most checks."""
+    return {node: i for i, node in enumerate(transformation.expressions()[expr_index].nodes())}
 
 
 @make_properties
@@ -203,11 +210,11 @@ class PatternTransformation(TransformationBase):
         self.cfg_id = cfg_id
         self.state_id = state_id
         if not override:
-            expr = self.expressions()[expr_index]
+            node_ids = _pattern_node_ids(type(self), expr_index)
             for value in subgraph.values():
                 if not isinstance(value, int):
                     raise TypeError("All values of subgraph dictionary must be instances of int.")
-            self._subgraph = {expr.node_id(k): v for k, v in subgraph.items()}
+            self._subgraph = {node_ids[k]: v for k, v in subgraph.items()}
         else:
             self._subgraph = {-1: -1}
         # Serializable subgraph with node IDs as keys
@@ -672,11 +679,11 @@ class PatternNode(Generic[T]):
 
         # If an instance is used, we return the matched node
         node_id: int = instance.subgraph[self]
-        state_id: int = instance.state_id
-        t_graph: ControlFlowRegion = instance._sdfg.cfg_list[instance.cfg_id]
-
         if not isinstance(node_id, int):  # Node ID is already an object
             return node_id
+
+        state_id: int = instance.state_id
+        t_graph: ControlFlowRegion = instance._sdfg.cfg_list[instance.cfg_id]
 
         # Inter-state transformation
         if state_id == -1:

@@ -774,3 +774,4 @@ if __name__ == "__main__":
     test_each_write_to_a_node_is_ordered(StateFusionExtended)
     test_unordered_write_to_another_element_is_fused(StateFusion)
     test_unordered_write_to_another_element_is_fused(StateFusionExtended)
+    test_fuse_empty_start_block_with_unreachable_block()

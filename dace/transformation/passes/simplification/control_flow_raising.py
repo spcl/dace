@@ -26,6 +26,7 @@ from dace.sdfg.utils import dfs_conditional
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.loop_lifting import LoopLifting
+from dace.transformation.passes.pattern_matching import get_transformation_metadata, match_patterns
 
 
 def _negates(condition: sympy.Basic, previous: list[sympy.Basic]) -> bool:
@@ -145,6 +146,26 @@ class ControlFlowRaising(ppl.Pass):
 
         return returns_lifted
 
+    def _lift_loops(self, sdfg: SDFG) -> int:
+        """
+        Lifts all loops in an SDFG and its nested SDFGs.
+
+        :param sdfg: The SDFG in which to lift loops.
+        :return: The number of loops lifted.
+        """
+        lifted = 0
+        metadata = get_transformation_metadata([LoopLifting])
+        # Lifting a loop only changes its region, and adds the region of the loop, which is visited later
+        for region in sdfg.all_control_flow_regions(recursive=True):
+            while True:
+                matches = match_patterns(sdfg, LoopLifting, metadata=metadata, regions=[region])
+                match = next(matches, None)
+                if match is None:
+                    break
+                match.apply(region, region.sdfg)
+                lifted += 1
+        return lifted
+
     def _lift_conditionals(self, sdfg: SDFG) -> int:
         cfgs = list(sdfg.all_control_flow_regions())
         n_cond_regions_pre = len([x for x in sdfg.all_control_flow_blocks() if isinstance(x, ConditionalBlock)])
@@ -258,7 +279,7 @@ class ControlFlowRaising(ppl.Pass):
         n_cond_regions_post = len([x for x in sdfg.all_control_flow_blocks() if isinstance(x, ConditionalBlock)])
         lifted = n_cond_regions_post - n_cond_regions_pre
         if lifted:
-            sdfg.reset_cfg_list()
+            sdfg.invalidate_cfg_list()
             sdfg.root_sdfg.using_explicit_control_flow = True
         return lifted
 
@@ -321,7 +342,7 @@ class ControlFlowRaising(ppl.Pass):
 
                 lifted += 1
 
-                sdfg.reset_cfg_list()
+                sdfg.invalidate_cfg_list()
         return lifted
 
     def apply_pass(self, top_sdfg: SDFG, _) -> tuple[int, int, int] | None:
@@ -330,13 +351,16 @@ class ControlFlowRaising(ppl.Pass):
         lifted_unstructured = 0
         lifted_branches = 0
         for sdfg in top_sdfg.all_sdfgs_recursive():
-            lifted_returns += self._lift_returns(sdfg)
-            lifted_loops += sdfg.apply_transformations_repeated([LoopLifting], validate_all=False, validate=False)
+            sdfg_returns = self._lift_returns(sdfg)
+            lifted_returns += sdfg_returns
+            # The first SDFG includes the loops of all nested SDFGs
+            if sdfg is top_sdfg or sdfg_returns:
+                lifted_loops += self._lift_loops(sdfg)
             lifted_unstructured += self._lift_unstructured(sdfg)
             lifted_branches += self._lift_conditionals(sdfg)
         if lifted_branches == 0 and lifted_loops == 0 and lifted_unstructured == 0 and lifted_returns == 0:
             return None
-        top_sdfg.reset_cfg_list()
+        top_sdfg.invalidate_cfg_list()
         return lifted_returns, lifted_loops, lifted_branches, lifted_unstructured
 
     def report(self, pass_retval: tuple[int, int, int] | None):

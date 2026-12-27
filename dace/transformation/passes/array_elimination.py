@@ -85,8 +85,11 @@ class ArrayElimination(ppl.Pass):
             return None
         for state in reversed(state_order):
             # Find all data descriptors that will no longer be used after this state
+            reachable_states = reachable[state]
             removable_data: OrderedSet[str] = OrderedSet(
-                s for s in access_sets if state in access_sets[s] and not (access_sets[s] & reachable[state]) - {state}
+                name
+                for name, states in access_sets.items()
+                if state in states and not any(s is not state and s in reachable_states for s in states)
             )
 
             # Find duplicate access nodes as an ordered list

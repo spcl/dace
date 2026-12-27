@@ -3002,6 +3002,7 @@ class AbstractControlFlowRegion(
         self._cfg_list: list[ControlFlowRegion] = [self]
         # Position of this CFG in ``_cfg_list`` when last computed (see ``cfg_id``)
         self._cfg_id_cache: int | None = None
+        self._is_cfg_list_outdated = False  #: Set for the root of a CFG tree (see ``invalidate_cfg_list``)
 
     def get_meta_codeblocks(self) -> list[CodeBlock]:
         """
@@ -3071,32 +3072,67 @@ class AbstractControlFlowRegion(
     def root_sdfg(self) -> "SDFG":
         from dace.sdfg.sdfg import SDFG  # Avoid import loop
 
-        if not isinstance(self.cfg_list[0], SDFG):
+        root = self
+        while (parent := root._parent_region()) is not None:
+            root = parent
+        if not isinstance(root, SDFG):
             raise RuntimeError("Root CFG is not of type SDFG")
-        return self.cfg_list[0]
+        return root
+
+    def _parent_region(self) -> "AbstractControlFlowRegion | None":
+        """The region or SDFG that contains this one, also if this is a nested SDFG."""
+        if isinstance(self, dace.SDFG) and self.parent_sdfg is not None:
+            return self.parent_sdfg
+        return self._parent_graph
+
+    def invalidate_cfg_list(self) -> None:
+        """
+        Marks the CFG list as outdated, after changes to the SDFG's CFG tree. It is updated when it is used next, so that
+        many changes in a row only update it once.
+        """
+        root = self
+        while (parent := root._parent_region()) is not None:
+            root = parent
+        root._is_cfg_list_outdated = True
+
+    def _region_and_parents(self) -> "list[AbstractControlFlowRegion]":
+        """This region and all regions and SDFGs that contain it, up to the root."""
+        result = [self]
+        while (parent := result[-1]._parent_region()) is not None:
+            result.append(parent)
+        return result
+
+    def _collect_cfg_list(self) -> None:
+        """Sets the CFG list of this region and all regions within it to a new list of these regions."""
+        # Propagate new CFG list to all children
+        all_cfgs = list(self.all_control_flow_regions(recursive=True))
+        seen = set()
+        for i, g in enumerate(all_cfgs):
+            g._cfg_list = all_cfgs
+            g._is_cfg_list_outdated = False
+            # Also record the position of each CFG (its ``cfg_id``, i.e., its first occurrence in the list)
+            if id(g) not in seen:
+                seen.add(id(g))
+                g._cfg_id_cache = i
+
+    def _refresh_cfg_list(self) -> None:
+        """Updates the CFG list of the CFG tree if it is outdated."""
+        # From the root to this region. A region may refer to a parent that does not contain it: if it was removed, or
+        # if it is an SDFG whose node is not in the state yet. Such a region keeps its own list
+        for region in reversed(self._region_and_parents()):
+            if region._is_cfg_list_outdated:
+                region._collect_cfg_list()
 
     def reset_cfg_list(self) -> list["AbstractControlFlowRegion"]:
         """
         Reset the CFG list when changes have been made to the SDFG's CFG tree.
         This collects all control flow graphs recursively and propagates the collection to all CFGs as the new CFG list.
+        If the list is not used immediately, :meth:`invalidate_cfg_list` is faster.
 
         :return: The newly updated CFG list.
         """
-        if isinstance(self, dace.SDFG) and self.parent_sdfg is not None:
-            return self.parent_sdfg.reset_cfg_list()
-        elif self._parent_graph is not None:
-            return self._parent_graph.reset_cfg_list()
-        else:
-            # Propagate new CFG list to all children
-            all_cfgs = list(self.all_control_flow_regions(recursive=True))
-            seen = set()
-            for i, g in enumerate(all_cfgs):
-                g._cfg_list = all_cfgs
-                # Also record the position of each CFG (its ``cfg_id``, i.e., its first occurrence in the list)
-                if id(g) not in seen:
-                    seen.add(id(g))
-                    g._cfg_id_cache = i
-        return self._cfg_list
+        self.invalidate_cfg_list()
+        return self.cfg_list
 
     def update_cfg_list(self, cfg_list):
         """
@@ -3106,26 +3142,17 @@ class AbstractControlFlowRegion(
 
         :param cfg_list: The collection of CFGs to add to the CFG list.
         """
-        # TODO: Refactor
-        sub_cfg_list = self._cfg_list
-        if cfg_list is not sub_cfg_list:
-            present = {id(g) for g in sub_cfg_list}
-            for g in cfg_list:
-                if id(g) not in present:
-                    present.add(id(g))
-                    sub_cfg_list.append(g)
-        ptarget = None
-        if isinstance(self, dace.SDFG) and self.parent_sdfg is not None:
-            ptarget = self.parent_sdfg
-        elif self._parent_graph is not None:
-            ptarget = self._parent_graph
-        if ptarget is not None:
-            ptarget.update_cfg_list(sub_cfg_list)
-            self._cfg_list = ptarget.cfg_list
-            for g in sub_cfg_list:
-                g._cfg_list = self._cfg_list
-        else:
-            self._cfg_list = sub_cfg_list
+        self._refresh_cfg_list()
+        regions = self._region_and_parents()
+        result = regions[-1]._cfg_list
+        # Parents that are not in the list of the root yet bring their own regions
+        added = [each for region in reversed(regions) if region._cfg_list is not result for each in region._cfg_list]
+        added += [each for each in cfg_list if each._cfg_list is not result]
+        for region in added:
+            if region._cfg_list is not result:
+                region._cfg_list = result
+                region._cfg_id_cache = len(result)
+                result.append(region)
 
     def state(self, state_id: int) -> SDFGState:
         node = self.node(state_id)
@@ -3200,7 +3227,7 @@ class AbstractControlFlowRegion(
             parent.remove_node(self)
 
             sdfg = parent if isinstance(parent, dace.SDFG) else parent.sdfg
-            sdfg.reset_cfg_list()
+            sdfg.invalidate_cfg_list()
 
             return True, end_state
 
@@ -3285,7 +3312,7 @@ class AbstractControlFlowRegion(
             # Appending instead would assign positions in insertion order while this assigns
             # them in tree order, so the next reset would silently renumber.
             if reset_cfg_list:
-                self.reset_cfg_list()
+                self.invalidate_cfg_list()
         start_block = is_start_block
         if is_start_state is not None:
             warnings.warn("is_start_state is deprecated, use is_start_block instead", DeprecationWarning)
@@ -3597,6 +3624,7 @@ class AbstractControlFlowRegion(
 
     @property
     def cfg_list(self) -> list["ControlFlowRegion"]:
+        self._refresh_cfg_list()
         return self._cfg_list
 
     @property
@@ -3888,7 +3916,7 @@ class LoopRegion(ControlFlowRegion):
         parent.remove_node(self)
 
         sdfg = parent if isinstance(parent, dace.SDFG) else parent.sdfg
-        sdfg.reset_cfg_list()
+        sdfg.invalidate_cfg_list()
 
         return True, (init_state, guard_state, end_state)
 
@@ -4387,7 +4415,7 @@ class ConditionalBlock(AbstractControlFlowRegion):
         for n in branch.all_control_flow_blocks():
             n.sdfg = self.sdfg
         if reset_cfg_list:
-            self.reset_cfg_list()
+            self.invalidate_cfg_list()
 
     def remove_branch(self, branch: ControlFlowRegion):
         self._branches = [(c, b) for c, b in self._branches if b is not branch]
@@ -4616,7 +4644,7 @@ class ConditionalBlock(AbstractControlFlowRegion):
         parent.remove_node(self)
 
         sdfg = parent if isinstance(parent, dace.SDFG) else parent.sdfg
-        sdfg.reset_cfg_list()
+        sdfg.invalidate_cfg_list()
 
         return True, (guard_state, end_state)
 

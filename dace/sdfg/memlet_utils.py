@@ -254,6 +254,19 @@ class MemletDict(dict[Memlet, T]):
             else:
                 self._setkey(actual_key, value)
 
+    def get(self, key: Memlet, default: T | None = None) -> T | None:
+        """Returns the value of the memlet or a range superset thereof, or the default value if there is none."""
+        actual_key = self._getkey(key)
+        return default if actual_key is None else self.internal_dict[key.data][actual_key]
+
+    def setdefault(self, key: Memlet, default: T | None = None) -> T | None:
+        """Returns the value of the memlet or a range superset thereof, or adds the memlet with the default value."""
+        actual_key = self._getkey(key)
+        if actual_key is None:
+            self._setkey(key, default)
+            return default
+        return self.internal_dict[key.data][actual_key]
+
     def __contains__(self, elem: Memlet) -> bool:
         """
         Returns True iff the memlet or a range superset thereof exists in this dictionary.
