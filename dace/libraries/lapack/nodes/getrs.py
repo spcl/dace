@@ -301,6 +301,11 @@ class Getrs(dace.sdfg.nodes.LibraryNode):
         if desc_rhs_in != desc_rhs_out:
             raise ValueError("Input and output must be equal!")
         desc_rhs = desc_rhs_in
+        # The factors come from Getrf in their own type; LUSolve and Solve convert above this node
+        if desc_a.dtype.base_type != desc_rhs.dtype.base_type:
+            raise ValueError(
+                f"{self.label}: _a and _rhs_in need one element type, got {desc_a.dtype} and {desc_rhs.dtype}"
+            )
         if desc_ipiv.dtype.base_type != dace.dtypes.int32:
             raise ValueError("Pivot input must be an integer array!")
 

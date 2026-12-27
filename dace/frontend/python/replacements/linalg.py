@@ -389,6 +389,12 @@ def scipy_cho_factor(
     return add_cholesky(pv, sdfg, state, inp_op, lower), bool(lower)
 
 
+def solution_type(a: data.Data, b: data.Data) -> dtypes.typeclass:
+    """The element type SciPy solves in: the promoted type of both operands, and float64 for integers."""
+    result = np.result_type(a.dtype.type, b.dtype.type)
+    return dtypes.dtype_to_typeclass(result.type if result.kind in "fc" else np.float64)
+
+
 #: ``solve_triangular``'s ``trans`` spellings -> 0 (``a x = b``), 1 (``a^T x = b``), 2 (``a^H x = b``).
 TRANS_CODES = {0: 0, 1: 1, 2: 2, "N": 0, "T": 1, "C": 2}
 
@@ -406,10 +412,7 @@ def add_triangular_solve(
     a_arr, b_arr = sdfg.arrays[a], sdfg.arrays[b]
     if len(a_arr.shape) != 2 or len(b_arr.shape) not in (1, 2):
         raise ValueError(f"solve_triangular takes a matrix and a vector or matrix, not {a_arr.shape} and {b_arr.shape}")
-    # SciPy solves in the promoted type of both operands, and integers in float64
-    result = np.result_type(a_arr.dtype.type, b_arr.dtype.type)
-    result = dtypes.dtype_to_typeclass(result.type if result.kind in "fc" else np.float64)
-    out_name, out_arr = pv.add_temp_transient(b_arr.shape, result, storage=b_arr.storage)
+    out_name, out_arr = pv.add_temp_transient(b_arr.shape, solution_type(a_arr, b_arr), storage=b_arr.storage)
 
     node = TriangularSolve("solve_triangular", lower=bool(lower), trans=trans, unit_diagonal=bool(unit_diagonal))
     state.add_edge(state.add_read(a), None, node, "_a", Memlet.from_array(a, a_arr))
@@ -506,7 +509,8 @@ def scipy_lu_solve(
         if not isinstance(op, str) or op not in sdfg.arrays:
             raise SyntaxError("lu_solve takes arrays")
     b_arr = sdfg.arrays[b]
-    out_name, out_arr = pv.add_temp_transient(b_arr.shape, b_arr.dtype, storage=b_arr.storage)
+    out_type = solution_type(sdfg.arrays[lu], b_arr)
+    out_name, out_arr = pv.add_temp_transient(b_arr.shape, out_type, storage=b_arr.storage)
 
     node = LUSolve("lu_solve", trans)
     for name, conn in ((lu, "_lu"), (piv, "_piv"), (b, "_b")):

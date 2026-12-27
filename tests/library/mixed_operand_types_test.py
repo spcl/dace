@@ -18,6 +18,10 @@ from dace.libraries.blas.nodes.symm import Symm
 from dace.libraries.blas.nodes.symv import Symv
 from dace.libraries.blas.nodes.syr2k import Syr2k
 from dace.libraries.blas.nodes.syrk import Syrk
+from dace.libraries.fft.nodes import FFT
+from dace.libraries.lapack.nodes.getrs import Getrs
+from dace.libraries.linalg.nodes.lu import LUSolve
+from dace.libraries.linalg.nodes.solve import Solve
 from dace.libraries.linalg.nodes.tensordot import TensorDot
 from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve
 from dace.libraries.sparse.nodes.csrmm import CSRMM
@@ -56,7 +60,7 @@ def check(node, inputs, output, implementation, expected, in_place=None, gpu=Fal
         sdfg.add_array("out", out.shape, dace.dtype_to_typeclass(out.dtype.type))
     state.add_edge(node, connector, state.add_write(target), None, dace.Memlet.from_array(target, sdfg.arrays[target]))
     node.implementation = implementation
-    if gpu or implementation in ("cuBLAS", "cuSPARSE", "cuTENSOR"):
+    if gpu or implementation in ("cuBLAS", "cuSPARSE", "cuTENSOR", "cuSolverDn", "cuFFT"):
         sdfg.apply_gpu_transformations()
     sdfg.expand_library_nodes()
     arguments = {conn[1:]: array.copy(order="K") for conn, array in inputs.items()}
@@ -369,6 +373,80 @@ def test_sparse_product_in_a_kernel(first, second):
     np.testing.assert_allclose(out.get(), expected, rtol=1e-5)
 
 
+SOLVERS = [
+    pytest.param("OpenBLAS", id="OpenBLAS"),
+    pytest.param("MKL", marks=pytest.mark.mkl, id="MKL"),
+    pytest.param("cuSolverDn", marks=pytest.mark.gpu, id="cuSolverDn"),
+]
+
+
+def system(types, columns):
+    a, b = operands([(4, 4), (4,) + columns], types)
+    a += 4 * np.eye(4, dtype=a.dtype)
+    out_type = np.result_type(*types)
+    return a, b, np.zeros_like(b, dtype=out_type), np.linalg.solve(a.astype(out_type), b.astype(out_type))
+
+
+# Reproducer (never remove): a solve of a float64 and a float32 operand was refused, or read one buffer as the other
+@pytest.mark.parametrize("implementation", ["pure", *SOLVERS])
+@pytest.mark.parametrize("columns", [(), (3,)], ids=["vector", "matrix"])
+@pytest.mark.parametrize("first, second", PAIRS)
+def test_solve(first, second, columns, implementation):
+    a, b, out, expected = system([first, second], columns)
+    check(Solve("solve"), {"_ain": a, "_bin": b}, ("_bout", out), implementation, expected)
+
+
+@pytest.mark.parametrize("implementation", ["pure", *SOLVERS])
+@pytest.mark.parametrize("columns", [(), (3,)], ids=["vector", "matrix"])
+@pytest.mark.parametrize("first, second", PAIRS)
+def test_lu_solve(first, second, columns, implementation):
+    a, b, out, expected = system([first, second], columns)
+    lu, piv = scipy.linalg.lu_factor(a)
+    inputs = {"_lu": lu.astype(first), "_piv": piv.astype(np.int32), "_b": b}
+    check(LUSolve("lu_solve"), inputs, ("_x", out), implementation, expected)
+
+
+def test_getrs_refuses_two_element_types():
+    """``Getrs`` takes the factors ``Getrf`` wrote, in their type: ``LUSolve`` and ``Solve`` convert above it."""
+    sdfg = dace.SDFG("mixed_getrs")
+    sdfg.add_array("lu", [4, 4], dace.float32)
+    sdfg.add_array("piv", [4], dace.int32)
+    sdfg.add_array("b", [4], dace.float64)
+    sdfg.add_array("info", [1], dace.int32)
+    state = sdfg.add_state()
+    node = Getrs("getrs")
+    for connector, name in (("_a", "lu"), ("_ipiv", "piv"), ("_rhs_in", "b")):
+        state.add_edge(state.add_read(name), None, node, connector, dace.Memlet.from_array(name, sdfg.arrays[name]))
+    state.add_edge(node, "_rhs_out", state.add_write("b"), None, dace.Memlet.from_array("b", sdfg.arrays["b"]))
+    state.add_edge(node, "_res", state.add_write("info"), None, dace.Memlet("info[0]"))
+    with pytest.raises(ValueError, match="one element type"):
+        node.validate(sdfg, state)
+
+
+@pytest.mark.parametrize("implementation", ["pure", pytest.param("cuFFT", marks=pytest.mark.gpu, id="cuFFT")])
+@pytest.mark.parametrize(
+    "first, second", [(np.float32, np.complex128), (np.float64, np.complex64), (np.complex64, np.complex128)]
+)
+def test_fft(first, second, implementation):
+    (x,) = operands([(8,)], [first])
+    check(FFT("fft"), {"_inp": x}, ("_out", np.zeros(8, second)), implementation, np.fft.fft(x.astype(np.complex128)))
+
+
+# Reproducer (never remove): lu_solve of a float64 factorization and a float32 right-hand side was wrong
+@pytest.mark.parametrize("first, second", PAIRS)
+def test_frontend_lu_solve(first, second):
+    a_type, b_type = dace.dtype_to_typeclass(first), dace.dtype_to_typeclass(second)
+    result = dace.dtype_to_typeclass(np.result_type(first, second).type)
+
+    @dace.program
+    def lu_solve(a: a_type[4, 4], b: b_type[4], x: result[4]):
+        x[:] = scipy.linalg.lu_solve(scipy.linalg.lu_factor(a), b)
+
+    a, b, x, expected = system([first, second], ())
+    lu_solve(a=a, b=b, x=x)
+    np.testing.assert_allclose(x, expected, rtol=1e-5)
+
+
 if __name__ == "__main__":
     for implementation in ("pure", "OpenBLAS"):
         for first, second in PAIRS:
@@ -405,3 +483,12 @@ if __name__ == "__main__":
         for columns in ((), (3,)):
             for case in SPARSE_TYPES:
                 test_sparse_products(*case.values, columns, implementation)
+    for first, second in PAIRS:
+        test_frontend_lu_solve(first, second)
+        test_getrs_refuses_two_element_types()
+        for columns in ((), (3,)):
+            for implementation in ("pure", "OpenBLAS", "MKL"):
+                test_solve(first, second, columns, implementation)
+                test_lu_solve(first, second, columns, implementation)
+    for first, second in ((np.float32, np.complex128), (np.float64, np.complex64), (np.complex64, np.complex128)):
+        test_fft(first, second, "pure")
