@@ -3,6 +3,8 @@
 from collections import defaultdict
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, InterstateEdge, data, subsets, symbolic
 from dace import graphlib as nx
 from dace.sdfg import nodes as nd
@@ -452,6 +454,23 @@ def common_row(states: list[SDFGState]) -> tuple[ControlFlowRegion, dict[Control
         held.setdefault(chain[depth + 1], []).append(chain[-1])
     order = topological_order(list(region.nodes()), {b: region.predecessors(b) for b in region.nodes()})
     return region, {b: held[b] for b in order or () if b in held}
+
+
+def stored_in_iteration(block: ControlFlowBlock, inside: list[SDFGState], name: str) -> bool:
+    """Whether a loop in ``block`` holds ``inside``, the states accessing ``name``, and each of its iterations stores what
+    it reads of ``name`` (a scratch buffer), so that nothing from before ``block`` is read."""
+    # Imports this module
+    from dace.transformation.interstate.loop_to_map import read_before_written
+
+    if any(has_wcr_write(state, node) for state in inside for node in state.data_nodes() if node.data == name):
+        return False
+    region: ControlFlowBlock = common_row(inside)[0]
+    while region is not block.parent_graph:
+        outside: set[str] = set()
+        if isinstance(region, LoopRegion) and not read_before_written(region, OrderedSet([name]), from_outside=outside):
+            return not outside
+        region = region.parent_graph
+    return False
 
 
 def topological_order(
@@ -1167,7 +1186,8 @@ class ArrayFission(ScalarFission):
         self.split_at_overwriting_blocks(sdfg, results)
 
     def split_at_overwriting_blocks(self, sdfg: SDFG, results: dict[str, set[str]]) -> None:
-        """Version an array at each block of a row that overwrites all of it before reading any of it.
+        """Version an array at each block of a row that overwrites all of it before reading any of it, and at each one
+        from which on every block reads only what it stores itself.
 
         The write may be a whole loop nest storing one element per iteration (CloudSC's ``zdqs``, filled over the
         columns once for the melting and once for the condensation), which no single write node of the shadow scopes
@@ -1194,14 +1214,20 @@ class ArrayFission(ScalarFission):
             facts = sdfg.facts()
             must_def = MustDefinition(DefiniteWrites(name, facts), index, shapes)
             whole = subsets.Range.from_array(desc)
-            starts = [
+            starts = {
                 position
                 for position, block in enumerate(row)
-                if position > 0
-                and subsets_cover(list(must_def.gen(block).values()), whole, facts)
+                if subsets_cover(list(must_def.gen(block).values()), whole, facts)
                 and not must_def.block_exposed(block, {})
-            ]
-            if not starts or must_def.exposed(region):
+            }
+            # From here on no block reads what another one left, however little each stores
+            own = len(row)
+            for block, inside in reversed(row.items()):
+                if must_def.block_exposed(block, {}) and not stored_in_iteration(block, inside, name):
+                    break
+                own -= 1
+            starts = sorted((starts | set(range(own, len(row)))) - {0})
+            if not starts or (own > 0 and must_def.exposed(region)):
                 continue
             for begin, end in zip(starts, [*starts[1:], len(row)]):
                 newname = sdfg.add_datadesc(name, desc.clone(), find_new_name=True)
