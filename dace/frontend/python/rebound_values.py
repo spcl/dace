@@ -355,7 +355,7 @@ class ReboundValueReader(ast.NodeTransformer):
         values.update((name, (value,)) for name, value in self.values.items())
         self.scope = Scope(self.function, self.source, values, self.analysis, is_program=True)
         self.rebound, self.points, self.is_refreshed = dict(self.initial), {}, False
-        uses = self.analysis.uses(ast.Module(body=function.body, type_ignores=[]), self.scope)
+        uses = self.analysis.assigned(function.body, self.scope)
         called = self.analysis.total(Uses(callees=uses.callees)).assigned
         self.own = uses.assigned.keys() - called.keys() - self.initial.keys()
         if self.initial or uses.assigned or uses.callees:
@@ -387,7 +387,7 @@ class ReboundValueReader(ast.NodeTransformer):
 
     def _assigned_in(self, nodes: Iterable[ast.AST]) -> dict[ReboundValue, str]:
         """What a part of the program may assign, including called functions."""
-        uses = self.analysis.uses(ast.Module(body=list(nodes), type_ignores=[]), self.scope)
+        uses = self.analysis.assigned(nodes, self.scope)
         return self.analysis.total(uses).assigned
 
     # Statements, in the order in which their parts run
@@ -637,8 +637,9 @@ class ReboundValueReader(ast.NodeTransformer):
         uses = Uses()
         self.analysis.add_call(node, self.scope, uses)
         total = self.analysis.total(uses)
-        if uses.callees or uses.assigned or total.arrays:
-            node.closure_arrays = None if ANYTHING in total.assigned else tuple(total.arrays.values())
+        if uses.callees or uses.assigned or total.arrays or total.any_array:
+            is_any = total.any_array or ANYTHING in total.assigned
+            node.closure_arrays = None if is_any else tuple(total.arrays.values())
         relevant = self.rebound.keys() & total.read
         if ANYTHING in self.rebound and (total.read or later):
             relevant.add(ANYTHING)
