@@ -39,19 +39,20 @@ Implementations:
 - ``pure`` -- the same single-loop scan built from SDFG components (loop regions and Python
   tasklets), for consumers that read the SDFG rather than compile it.
 
-For supported binary ops, see :func:`_combine_expr` and :data:`_OP_TO_CUB`. The
+For supported binary ops, see :data:`COMBINE_PY` and :data:`_OP_TO_CUB`. The
 op must be associative -- ``+``, ``*``, ``min``, ``max`` -- so the order of the
 partial reductions does not change the result.
 """
 
 import enum
+import itertools
 import re
 
 import numpy
 import sympy
 
 import dace
-from dace import cpf_lowering, dtypes, library, nodes, symbolic
+from dace import cpf_lowering, dtypes, library, nodes, subsets, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
 
 # CUB env is imported lazily inside ``ExpandCUDA.expansion`` to break the
@@ -67,7 +68,7 @@ from dace.libraries.standard.pure_components import counted_loop, element, opera
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.properties import CodeBlock, EnumProperty, Property, SymbolicProperty
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SymbolResolver
 from dace.sdfg.tasklet_utils import add_abort_guard
 from dace.transformation.transformation import ExpandTransformation
 
@@ -150,16 +151,6 @@ _OP_TO_OMP_SUFFIX = {
     ScanOp.AFFINE: "affine",
 }
 
-#: Map op enum to the OpenMP reduction identifier used by the ``reduction(inscan, <id>: ...)``
-#: clause the multi-chain expansion emits. All four are OpenMP built-ins, so no
-#: ``declare reduction`` is needed.
-_OP_TO_OMP_REDUCTION = {
-    ScanOp.SUM: "+",
-    ScanOp.PRODUCT: "*",
-    ScanOp.MIN: "min",
-    ScanOp.MAX: "max",
-}
-
 #: Map op enum to the CUB-side binary functor for ``gpucub::DeviceScan::InclusiveScan``.
 #: Routed through the ``DACE_CUB_*_OP`` macros from ``dace/cub_compat.cuh`` so the
 #: same SDFG source builds against CUDA Toolkit 12 (CUB <= 2.x has ``gpucub::Sum`` /
@@ -170,17 +161,6 @@ _OP_TO_CUB = {
     ScanOp.PRODUCT: "DACE_CUB_MUL_OP",
     ScanOp.MIN: "DACE_CUB_MIN_OP",
     ScanOp.MAX: "DACE_CUB_MAX_OP",
-}
-
-#: Fold identity per op as a C++ expression at element type ``{ct}``. The blocked
-#: parallel shape needs one for its per-block reduce pass; ``min``/``max`` take the
-#: runtime's neutral elements, which are what OpenMP seeds a reduction private copy
-#: to, so a block that the fold skips cannot move the result.
-_OP_TO_FOLD_IDENTITY = {
-    ScanOp.SUM: "static_cast<{ct}>(0)",
-    ScanOp.PRODUCT: "static_cast<{ct}>(1)",
-    ScanOp.MIN: "::dace::scan::detail::min_identity<{ct}>()",
-    ScanOp.MAX: "::dace::scan::detail::max_identity<{ct}>()",
 }
 
 #: Default identity literal for ``exclusive`` scans, per op.
@@ -664,13 +644,9 @@ def _identity_expr(node: "Scan", acc_desc) -> str:
     return f"static_cast<{acc_desc.dtype.ctype}>({literal})"
 
 
-def _combine_expr(op: ScanOp, ctype: str, a: str, b: str) -> str:
-    """C++ expression for ``a OP b`` at element type ``ctype``."""
-    if op is ScanOp.SUM:
-        return f"{a} + {b}"
-    if op is ScanOp.PRODUCT:
-        return f"{a} * {b}"
-    return f"std::{'min' if op is ScanOp.MIN else 'max'}<{ctype}>({a}, {b})"
+def reduction_type(op: ScanOp) -> str:
+    """The ``dace::ReductionType`` of a scalar op, a template argument of the ``dace::scan`` entries."""
+    return f"::dace::ReductionType::{op.value.capitalize()}"
 
 
 def _chain_seed_expr(
@@ -694,187 +670,32 @@ def _chain_seed_expr(
     return unseeded if unseeded is not None else f"{in_connector(chain)}[0]"
 
 
-#: Compound assignment per op, for the ``declare reduction`` combiner below.
-_OP_TO_COMPOUND = {ScanOp.SUM: "+=", ScanOp.PRODUCT: "*="}
+def overwritten_chain(node: "Scan", state: dace.SDFGState) -> str | None:
+    """Why the chains of ``node`` cannot run one after the other over a block, or ``None``: one of them writes what
+    another one reads."""
+    if node.chains == 1 or node.op is ScanOp.AFFINE:  # an affine scan has one chain
+        return None
+    reads = {edge.dst_conn: edge.data for edge in state.in_edges(node)}
+    writes = {edge.src_conn: edge.data for edge in state.out_edges(node)}
+    facts = SymbolResolver().facts_at(state, node)
+    for reader, writer in itertools.permutations(range(node.chains), 2):
+        read, written = reads[in_connector(reader)], writes[out_connector(writer)]
+        overlap = subsets.intersects(read.subset, written.subset, facts)
+        if read.data == written.data and overlap is not symbolic.Truth.FALSE:
+            return f"output {written} of chain {writer} overwrites the operand {read} of chain {reader}"
+    return None
 
 
-def _multi_chain_udr(op: ScanOp, dtype, ctype: str) -> str:
-    """``declare reduction`` for an element type OpenMP has no built-in one for, else ``''``.
-
-    An OpenMP UDR is found by ORDINARY UNQUALIFIED LOOKUP from the point of use, and this
-    expansion splices its pragmas into the generated program -- so ``dace/scan.hpp``'s copies,
-    which sit inside ``dace::scan::detail``, are unreachable from here and every complex-typed
-    chain past the first failed to compile ("user defined reduction not found"). OpenMP allows
-    the directive at block scope, so the tasklet declares its own next to the accumulators.
-
-    ``min`` / ``max`` need none: complex has no ordering, and the fold identity
-    (``detail::min_identity`` / ``max_identity``) already refuses it with a ``static_assert``.
-    """
-    if dtype not in (dace.complex64, dace.complex128):
-        return ""
-    compound = _OP_TO_COMPOUND.get(op)
-    if compound is None:
-        return ""
-    ident = _OP_TO_IDENTITY_CPP[op]
-    return (
-        f"#pragma omp declare reduction({_OP_TO_OMP_REDUCTION[op]} : {ctype} : omp_out {compound} omp_in) "
-        f"initializer(omp_priv = {ctype}({ident}))"
-    )
-
-
-def _multi_chain_parallel_code(
-    node: "Scan", ctype: str, n_expr: str, accs, acc_list: str, seeds, first: str, second: str, scan_kind: str, udr: str
-) -> str:
-    """Blocked three-phase body for ``chains > 1``, K chains wide.
-
-    Same algorithm as ``dace::scan::detail::blocked_scan``; it cannot BE that
-    routine, because the ``inscan`` clause needs the K accumulator names spelled
-    out and an array section is rejected there. So the scan pass is a lambda and
-    the driver around it mirrors the header: one region, tiles sized to keep the
-    reduce pass and the scan pass on the same L2-resident block, one padded block
-    total per thread carrying all K chains. The lambda is what keeps the emitted
-    code to a single ``omp scan`` directive despite the two call sites.
-
-    ``udr`` is the block-scope reduction declaration the element type needs, or ``''``
-    -- see :func:`_multi_chain_udr`. It heads the block so both the ``inscan`` pass and
-    the fold pass below it are inside its scope.
-    """
-    k = node.chains
-    d = "::dace::scan::detail"
-    op = _OP_TO_OMP_REDUCTION[node.op]
-    ident = _OP_TO_FOLD_IDENTITY[node.op].format(ct=ctype)
-    sums = [f"__s{c}" for c in range(k)]
-    alls = [f"__all{c}" for c in range(k)]
-    carries = [f"__carry{c}" for c in range(k)]
-    offs = [f"__off{c}" for c in range(k)]
-    call_offs = ", ".join(offs)
-    call_carries = ", ".join(carries)
-    call_seeds = ", ".join(seeds)
-    return "\n".join(
-        [
-            "{",
-        ]
-        + ([udr] if udr else [])
-        + [
-            f"const long __scan_n = static_cast<long>({n_expr});",
-            "if (__scan_n > 0) {",
-            "auto __scan_block = [&](long __lo, long __hi, " + ", ".join(f"{ctype} {a}" for a in accs) + ") {",
-            f"    #pragma omp simd reduction(inscan, {op}:{acc_list})",
-            "    for (long __i = __lo; __i < __hi; ++__i) {",
-            first,
-            f"        #pragma omp scan {scan_kind}({acc_list})",
-            second,
-            "    }",
-            "};",
-            f"const int __want = {d}::team_size();",
-            # No size test: the multi-chain shape follows the single-chain one, where whether a
-            # scan earns a team is decided ONCE at compile time against the host's calibrated
-            # break-even, not re-tested on every call. ``__want > 1`` is not a threshold.
-            "if (__want > 1) {",
-            f"    {d}::TeamSlot<{ctype}, {k}> __tot[{d}::MAX_TEAM];",
-            "    #pragma omp parallel num_threads(__want)",
-            "    {",
-            f"        const long __team = {d}::team_count();",
-            f"        const long __me = {d}::team_rank();",
-            f"        const long __per = {d}::block_span(__scan_n, __team, static_cast<long>({k} * sizeof({ctype})));",
-            "        const long __tile = __per * __team;",
-        ]
-        + [f"        {ctype} {carries[c]} = {seeds[c]};" for c in range(k)]
-        + [
-            "        for (long __base = 0; __base < __scan_n; __base += __tile) {",
-            "            const long __end = (__base + __tile < __scan_n) ? __base + __tile : __scan_n;",
-            "            const long __lo = (__base + __me * __per < __end) ? __base + __me * __per : __end;",
-            "            const long __hi = (__lo + __per < __end) ? __lo + __per : __end;",
-            "            if (__team > 1) {",
-        ]
-        + [f"                {ctype} {sums[c]} = {ident};" for c in range(k)]
-        + [
-            f"                #pragma omp simd reduction({op}:{', '.join(sums)})",
-            "                for (long __i = __lo; __i < __hi; ++__i) {",
-        ]
-        + [
-            f"                    {sums[c]} = {_combine_expr(node.op, ctype, sums[c], f'{in_connector(c)}[__i]')};"
-            for c in range(k)
-        ]
-        + ["                }"]
-        + [f"                __tot[__me].v[{c}] = {sums[c]};" for c in range(k)]
-        + [
-            "                #pragma omp barrier",
-        ]
-        + [f"                {ctype} {offs[c]} = {carries[c]}, {alls[c]} = {carries[c]};" for c in range(k)]
-        + [
-            "                for (long __q = 0; __q < __team; ++__q) {",
-            "                    if (__q == __me) {",
-        ]
-        + [f"                        {offs[c]} = {alls[c]};" for c in range(k)]
-        + ["                    }"]
-        + [
-            f"                    {alls[c]} = {_combine_expr(node.op, ctype, alls[c], f'__tot[__q].v[{c}]')};"
-            for c in range(k)
-        ]
-        + ["                }"]
-        + [
-            f"                __scan_block(__lo, __hi, {call_offs});",
-        ]
-        + [f"                {carries[c]} = {alls[c]};" for c in range(k)]
-        + [
-            "                #pragma omp barrier",
-            "            } else {",
-            f"                __scan_block(__lo, __hi, {call_carries});",
-            "            }",
-            "        }",
-            "    }",
-            "} else {",
-            f"    __scan_block(0, __scan_n, {call_seeds});",
-            "}",
-            "}",
-            "}",
-        ]
-    )
-
-
-def _multi_chain_tasklet(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG, parallel: bool) -> nodes.Tasklet:
-    """``node.chains`` INDEPENDENT scans over the same index range, lowered as ONE loop.
-
-    OpenMP 5.0 allows at most one ``scan`` directive per loop, but places no limit
-    on how many list items its ``inclusive``/``exclusive`` clause -- and the
-    enclosing ``reduction(inscan, op: ...)`` clause -- may carry, so K independent
-    chains fit in a single ``omp parallel for simd`` loop: one fork/join, one pass
-    over the index space, K accumulators live in registers. (List items must be
-    scalars: an array section is explicitly rejected in an ``inscan`` reduction, so
-    the accumulator names are spelled out here at expansion time rather than living
-    behind a K-templated routine in ``dace/scan.hpp``.)
-
-    ``parallel=False`` emits the same loop without the pragmas -- the shape used
-    when the scan is already inside a parallel scope.
-
-    FP: reassociation happens only WITHIN each chain's own combining op, and only
-    on the parallel shape, where the ``inscan`` lowering folds chunk-wise (see the
-    header's note); the chains never mix.
-    """
-    dtype = required(_validate_inputs_and_outputs(node, state, sdfg))[0].dtype
-    ctype = dtype.ctype
+def chains_tasklet(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
+    """``node.chains`` INDEPENDENT scans over the same index range as one ``dace::scan::chains`` call: one fork/join,
+    and each block of the index range scanned chain by chain while it is in cache."""
+    ctype = required(_validate_inputs_and_outputs(node, state, sdfg))[0].dtype.ctype
     if not symbolic.equal_valued(1, node.stride):
         raise NotImplementedError(
             "Scan: ``chains > 1`` with ``stride > 1`` is not supported; emit one Scan libnode per strided chain."
         )
-    k = node.chains
     n_expr = _resolve_length(node, state, sdfg)
-    accs = [f"__acc{c}" for c in range(k)]
-    acc_list = ", ".join(accs)
-    seeds = [_chain_seed_expr(node, state, sdfg, c, ctype) for c in range(k)]
-
-    updates = "\n".join(
-        f"        {accs[c]} = {_combine_expr(node.op, ctype, accs[c], f'{in_connector(c)}[__i]')};" for c in range(k)
-    )
-    stores = "\n".join(f"        {out_connector(c)}[__i] = {accs[c]};" for c in range(k))
-    if node.exclusive:
-        first, second = stores, updates
-        scan_kind = "exclusive"
-    else:
-        first, second = updates, stores
-        scan_kind = "inclusive"
-    if parallel and cpf_lowering.standalone():
+    if cpf_lowering.standalone():
         # A standalone unit has no ``dace/scan.hpp`` team helpers and C has no lambda, so each chain is its own
         # blocked scan through the single-chain entry point CPF defines: K fork/joins instead of one.
         # The identity call seeds an unseeded chain: C cannot type a seed read from the chain's first element.
@@ -883,37 +704,17 @@ def _multi_chain_tasklet(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG, p
         code = "\n".join(
             f"{entry}({in_connector(c)}, {in_connector(c)} + ({n_expr}), {out_connector(c)}, "
             f"{_chain_seed_expr(node, state, sdfg, c, ctype, unseeded=identity)});"
-            for c in range(k)
-        )
-    elif not parallel:
-        # Sequential shape: the plain loop, no pragmas, no blocking. ``min``/``max``
-        # seed from the chain's first element, so an empty range must not run at all.
-        decls = "\n".join(f"    {ctype} {accs[c]} = {seeds[c]};" for c in range(k))
-        code = (
-            f"{{\n"
-            f"    const long __scan_n = static_cast<long>({n_expr});\n"
-            f"    if (__scan_n > 0) {{\n"
-            f"{decls}\n"
-            f"    for (long __i = 0; __i < __scan_n; ++__i) {{\n"
-            f"{first}\n"
-            f"{second}\n"
-            f"    }}\n"
-            f"    }}\n"
-            f"}}"
+            for c in range(node.chains)
         )
     else:
-        code = _multi_chain_parallel_code(
-            node,
-            ctype,
-            n_expr,
-            accs,
-            acc_list,
-            seeds,
-            first,
-            second,
-            scan_kind,
-            _multi_chain_udr(node.op, dtype, ctype),
+        chains = ", ".join(
+            f"::dace::scan::chain{{{in_connector(c)}, {out_connector(c)}, "
+            f"static_cast<{ctype}>({_chain_seed_expr(node, state, sdfg, c, ctype)})}}"
+            for c in range(node.chains)
         )
+        entry = f"::dace::scan::chains<{reduction_type(node.op)}, {str(node.exclusive).lower()}>"
+        # ``min`` / ``max`` seed from the chain's first element, which an empty range does not have
+        code = f"if (({n_expr}) > 0) {entry}(static_cast<long>({n_expr}), {chains});"
     inputs = {in_connector(c): None for c in range(node.chains)}
     inputs.update({init_connector(c): None for c in range(node.chains) if init_connector(c) in node.in_connectors})
     return nodes.Tasklet(
@@ -936,82 +737,19 @@ _OP_TO_SEED_CPP = {
 }
 
 
-def affine_scan_body(node: "Scan", ctype: str, n_expr: str, parallel: bool) -> str:
-    """Body for ``out[k] = c[k] * out[k-1] + d[k]``, entered at ``_scan_init`` (or 0).
+def affine_scan_call(node: "Scan", ctype: str, n_expr: str) -> str:
+    """The blocked runtime call for ``out[k] = c[k] * out[k - S] + d[k]``, ``S`` the stride.
 
-    ``parallel`` picks the blocked runtime entry point over the naked loop. The two agree
-    exactly within a block -- the blocked form's seeded pass IS this loop -- so they differ
-    only in the association at block boundaries, same contract as every other op here.
-
-    :param node: the Scan node, read for ``_scan_init``.
-    :param ctype: the accumulator's C type, which is the output element type.
-    :param n_expr: C++ expression for the element count.
-    :param parallel: emit the blocked runtime call rather than the sequential loop.
+    A stride above one is ``S`` INDEPENDENT unit-stride scans, one per residue class of the index mod ``S``.
+    ``_scan_init`` then carries ``S`` values: class ``r`` enters at the carrier's pre-loop element ``r``. Without it
+    every class enters at zero.
     """
-    stride_expr = sym2cpp(node.stride)
-    if not symbolic.equal_valued(1, node.stride):
-        return strided_affine_scan_body(node, ctype, n_expr, stride_expr, parallel)
-    seed = INIT_CONNECTOR_NAME if _has_init(node) else f"static_cast<{ctype}>(0)"
-    if parallel:
-        return (
-            f"::dace::scan::inclusive_affine({COEF_CONNECTOR_NAME}, {INPUT_CONNECTOR_NAME}, "
-            f"{OUTPUT_CONNECTOR_NAME}, static_cast<long>({n_expr}), {seed});"
-        )
-    return (
-        f"{{ const long _n = static_cast<long>({n_expr});\n"
-        f"  {ctype} _acc = {seed};\n"
-        f"  for (long _k = 0; _k < _n; ++_k) {{\n"
-        f"      _acc = {COEF_CONNECTOR_NAME}[_k] * _acc + {INPUT_CONNECTOR_NAME}[_k];\n"
-        f"      {OUTPUT_CONNECTOR_NAME}[_k] = _acc;\n"
-        f"  }}\n"
-        f"}}"
-    )
-
-
-def strided_affine_scan_body(node: "Scan", ctype: str, n_expr: str, stride_expr: str, parallel: bool) -> str:
-    """Body for ``out[k] = c[k] * out[k - S] + d[k]``, the recurrence at carry distance ``S``.
-
-    That is ``S`` INDEPENDENT unit-stride affine scans, one per residue class of the index mod
-    ``S``, and the runtime's ``inclusive_affine_strided`` is exactly that -- the same monoid, the
-    same blocked scan, reached through a strided view of the same buffers. So nothing here decides
-    an algorithm; it decides which entry point and hands over the per-class seeds.
-
-    ``_scan_init`` carries ``S`` values rather than one: the class entered at index ``r`` starts
-    from the carrier's pre-loop element ``r``, and only the caller can read those. Without it every
-    class starts at zero, which is the identity for this monoid the same way it is for the
-    contiguous form.
-
-    :param node: the Scan node, read for ``_scan_init``.
-    :param ctype: the accumulator's C type.
-    :param n_expr: C++ expression for the element count.
-    :param stride_expr: C++ expression for the carry distance.
-    :param parallel: take the runtime entry point rather than the naked class loop.
-    """
-    if _has_init(node):
-        seeds = INIT_CONNECTOR_NAME
-        seed_of = f"{INIT_CONNECTOR_NAME}[_r]"
-    else:
-        # No seed wired: every class enters at the monoid's identity, as the contiguous form does.
-        seeds = f"::dace::scan::detail::zero_seeds<{ctype}>()"
-        seed_of = f"static_cast<{ctype}>(0)"
-    if parallel:
-        return (
-            f"::dace::scan::inclusive_affine_strided({COEF_CONNECTOR_NAME}, {INPUT_CONNECTOR_NAME}, "
-            f"{OUTPUT_CONNECTOR_NAME}, static_cast<long>({n_expr}), "
-            f"static_cast<long>({stride_expr}), {seeds});"
-        )
-    return (
-        f"{{ const long _n = static_cast<long>({n_expr});\n"
-        f"  const long _s = static_cast<long>({stride_expr});\n"
-        f"  for (long _r = 0; _r < _s && _r < _n; ++_r) {{\n"
-        f"      {ctype} _acc = {seed_of};\n"
-        f"      for (long _k = _r; _k < _n; _k += _s) {{\n"
-        f"          _acc = {COEF_CONNECTOR_NAME}[_k] * _acc + {INPUT_CONNECTOR_NAME}[_k];\n"
-        f"          {OUTPUT_CONNECTOR_NAME}[_k] = _acc;\n"
-        f"      }}\n"
-        f"  }}\n"
-        f"}}"
-    )
+    operands = f"{COEF_CONNECTOR_NAME}, {INPUT_CONNECTOR_NAME}, {OUTPUT_CONNECTOR_NAME}, static_cast<long>({n_expr})"
+    if symbolic.equal_valued(1, node.stride):
+        seed = INIT_CONNECTOR_NAME if _has_init(node) else f"static_cast<{ctype}>(0)"
+        return f"::dace::scan::inclusive_affine({operands}, {seed});"
+    seeds = INIT_CONNECTOR_NAME if _has_init(node) else f"::dace::scan::detail::zero_seeds<{ctype}>()"
+    return f"::dace::scan::inclusive_affine_strided({operands}, static_cast<long>({sym2cpp(node.stride)}), {seeds});"
 
 
 def degenerate_affine_tasklet(node: "Scan") -> nodes.Tasklet:
@@ -1035,9 +773,7 @@ def degenerate_affine_tasklet(node: "Scan") -> nodes.Tasklet:
     )
 
 
-def affine_tasklet(
-    node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG, out_desc, n_expr: str, parallel: bool
-) -> nodes.Tasklet:
+def affine_tasklet(node: "Scan", out_desc, n_expr: str) -> nodes.Tasklet:
     """Assemble the affine-scan tasklet with its coefficient (and optional init) connectors."""
     inputs = {INPUT_CONNECTOR_NAME: None, COEF_CONNECTOR_NAME: None}
     if _has_init(node):
@@ -1046,7 +782,7 @@ def affine_tasklet(
         node.name,
         inputs=inputs,
         outputs={OUTPUT_CONNECTOR_NAME: None},
-        code=affine_scan_body(node, out_desc.dtype.ctype, n_expr, parallel),
+        code=affine_scan_call(node, out_desc.dtype.ctype, n_expr),
         language=dace.Language.CPP,
     )
 
@@ -1088,51 +824,6 @@ def single_block_scan_call(op: ScanOp, exclusive: bool, n_expr: str, seed: str) 
     return f"{fn}({INPUT_CONNECTOR_NAME}, {OUTPUT_CONNECTOR_NAME}, 0L, static_cast<long>({n_expr}), {seed});"
 
 
-def strided_sequential_body(node: "Scan", ctype: str, n_expr: str) -> str:
-    """The strided scan ``out[j] = out[j - K] OP in[j]`` as one pass over the positions.
-
-    Class ``k < K`` opens at its first element (through its ``_scan_init`` entry when wired). A symbolic ``K`` is
-    tested once: ``K == 1`` is the unit-stride ``inscan`` pass, a larger ``K`` takes its arm of
-    :func:`~dace.cpf_lowering.strided_rescan`; a constant ``K`` takes its arm alone.
-    """
-    first = f"{INPUT_CONNECTOR_NAME}[_j]"
-    if _has_init(node):
-        first = _combine_expr(node.op, ctype, f"{INIT_CONNECTOR_NAME}[_j]", first)
-    name = sym2cpp(node.stride)
-    distance = None if symbolic.issymbolic(node.stride) else int(node.stride)
-    rescan = cpf_lowering.strided_rescan(
-        OUTPUT_CONNECTOR_NAME,
-        INPUT_CONNECTOR_NAME,
-        "_s",
-        name,
-        ("_s", "_n"),
-        lambda a, b: _combine_expr(node.op, ctype, a, b),
-        ctype,
-        "sequential",
-        distance,
-    )
-    lines = [
-        f"{{ long _s = (long)({name}); long _n = (long)({n_expr});",
-        "  if (_s <= 0) std::abort();",
-        f"  for (long _j = 0; _j < _s && _j < _n; ++_j) {OUTPUT_CONNECTOR_NAME}[_j] = {first};",
-    ]
-    if distance is not None:
-        return "\n".join([*lines, *("  " + line for line in rescan), "}"])
-    unit = f"::dace::scan::detail::scan_incl_{_OP_TO_OMP_SUFFIX[node.op]}"
-    return "\n".join(
-        [
-            *lines,
-            "  if (_s == 1) {",
-            f"  // sequential -- scan, the runtime check found {name} == 1: one chain, the unit-stride prefix scan",
-            f"  if (_n > 1) {unit}({INPUT_CONNECTOR_NAME}, {OUTPUT_CONNECTOR_NAME}, 1L, _n, {OUTPUT_CONNECTOR_NAME}[0]);",
-            "  } else {",
-            *("  " + line for line in rescan),
-            "  }",
-            "}",
-        ]
-    )
-
-
 #: The trade a Scan records: canonicalization takes the parallel form. Facts of the two lowerings only.
 PARALLEL_SCAN_HINT = (
     "parallel -- scan: each output combines all earlier inputs. Two passes over contiguous chunks on every "
@@ -1172,13 +863,15 @@ class ExpandSequential(ExpandTransformation):
             refuse_widening(node, in_desc, out_desc, "op=AFFINE")
             if _is_length_one(node, state):
                 return degenerate_affine_tasklet(node)
-            return affine_tasklet(node, state, sdfg, out_desc, _resolve_length(node, state, sdfg), parallel=False)
+            return pure_scan_sdfg(node, state, sdfg)
         if node.chains > 1:
             refuse_widening(node, in_desc, out_desc, "chains > 1")
         if _is_length_one(node, state):
             return degenerate_scan_tasklet(node, state)
         if node.chains > 1:
-            return _multi_chain_tasklet(node, state, sdfg, parallel=False)
+            if not symbolic.equal_valued(1, node.stride):
+                raise NotImplementedError("Scan: ``chains > 1`` with ``stride > 1`` is not supported.")
+            return pure_scan_sdfg(node, state, sdfg)
         n_expr = _resolve_length(node, state, sdfg)
         # The ACCUMULATOR's type, which is the output's: a widening scan reads a narrower input.
         ctype = out_desc.dtype.ctype
@@ -1188,7 +881,11 @@ class ExpandSequential(ExpandTransformation):
             refuse_widening(node, in_desc, out_desc, "stride > 1")
             if node.exclusive:
                 raise NotImplementedError("Scan(pure): exclusive with stride > 1 is not supported.")
-            body = strided_sequential_body(node, ctype, n_expr)
+            seeds = f", {INIT_CONNECTOR_NAME}" if _has_init(node) else ""
+            body = (
+                f"::dace::scan::seq::strided_inclusive<{reduction_type(node.op)}>({INPUT_CONNECTOR_NAME}, "
+                f"{OUTPUT_CONNECTOR_NAME}, (long)({n_expr}), (long)({sym2cpp(node.stride)}){seeds});"
+            )
         elif node.exclusive:
             body = single_block_scan_call(node.op, True, n_expr, _identity_expr(node, out_desc))
         elif _has_init(node):
@@ -1256,17 +953,21 @@ def seed_state(nsdfg: dace.SDFG, chain: int, acc: str, seed: str, at: str) -> da
     return tasklet_state(nsdfg, f"seed_{chain}", code, reads, {ACC: Memlet(f"{acc}[0]")})
 
 
-def position_loop(nsdfg: dace.SDFG, node: "Scan", chain: int, acc: str, bounds: tuple[str, str, str]) -> LoopRegion:
-    """One pass of the recurrence over positions ``range(*bounds)``, writing every prefix to the output."""
+def position_loop(nsdfg: dace.SDFG, node: "Scan", accs: list[str], bounds: tuple[str, str, str]) -> LoopRegion:
+    """One pass of the recurrence over positions ``range(*bounds)``, writing every prefix to the output. One tasklet
+    steps every chain, whose accumulators are ``accs``: it reads all inputs before it writes an output."""
     (k,) = free_parameters([SCAN_INDEX], [*nsdfg.arrays.values(), node])
-    combined = COMBINE_PY[node.op].format(a=ACC, x=X, c=COEF)
-    code = f"{Y} = {ACC}\n{NEXT} = {combined}" if node.exclusive else f"{NEXT} = {combined}\n{Y} = {NEXT}"
-    reads = {X: Memlet(element(nsdfg, in_connector(chain), k)), ACC: Memlet(f"{acc}[0]")}
-    if node.op is ScanOp.AFFINE:
-        reads[COEF] = Memlet(element(nsdfg, coef_connector(chain), k))
-    writes = {NEXT: Memlet(f"{acc}[0]"), Y: Memlet(element(nsdfg, out_connector(chain), k))}
-    loop = counted_loop(f"scan_{chain}", k, *bounds)
-    chain_blocks(loop, [tasklet_state(nsdfg, f"step_{chain}", code, reads, writes)])
+    code, reads, writes = [], {}, {}
+    for chain, acc in enumerate(accs):
+        x, held, following, y, coef = (f"{name}{chain or ''}" for name in (X, ACC, NEXT, Y, COEF))
+        combined = COMBINE_PY[node.op].format(a=held, x=x, c=coef)
+        code += [f"{following} = {combined}", f"{y} = {held if node.exclusive else following}"]
+        reads |= {x: Memlet(element(nsdfg, in_connector(chain), k)), held: Memlet(f"{acc}[0]")}
+        if node.op is ScanOp.AFFINE:
+            reads[coef] = Memlet(element(nsdfg, coef_connector(chain), k))
+        writes |= {following: Memlet(f"{acc}[0]"), y: Memlet(element(nsdfg, out_connector(chain), k))}
+    loop = counted_loop("scan", k, *bounds)
+    chain_blocks(loop, [tasklet_state(nsdfg, "step", "\n".join(code), reads, writes)])
     return loop
 
 
@@ -1303,7 +1004,7 @@ def residue_classes(nsdfg: dace.SDFG, node: "Scan", acc: str, n: str) -> LoopReg
     )
     if node.op is ScanOp.AFFINE or _has_init(node):
         seed = seed_state(nsdfg, 0, acc, "init" if _has_init(node) else "0", r)
-        chain_blocks(classes, [seed, position_loop(nsdfg, node, 0, acc, (r, n, stride))])
+        chain_blocks(classes, [seed, position_loop(nsdfg, node, [acc], (r, n, stride))])
         return classes
     seed = seed_state(nsdfg, 0, acc, "first", r)
     first = tasklet_state(
@@ -1313,7 +1014,7 @@ def residue_classes(nsdfg: dace.SDFG, node: "Scan", acc: str, n: str) -> LoopReg
         {ACC: Memlet(f"{acc}[0]")},
         {Y: Memlet(element(nsdfg, OUTPUT_CONNECTOR_NAME, r))},
     )
-    rest = position_loop(nsdfg, node, 0, acc, (f"{r} + {stride}", n, stride))
+    rest = position_loop(nsdfg, node, [acc], (f"{r} + {stride}", n, stride))
     chain_blocks(classes, [seed, first, rest])
     return classes
 
@@ -1335,11 +1036,19 @@ def pure_scan_sdfg(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> dace
             blocks.append(check)
         chain_blocks(nsdfg, [*blocks, residue_classes(nsdfg, node, accumulator(nsdfg, 0), n)])
         return nsdfg
-    blocks = []
-    for chain in range(node.chains):
-        acc = accumulator(nsdfg, chain)
-        seed = chain_seed(node, chain)
-        blocks += [seed_state(nsdfg, chain, acc, seed, "0"), position_loop(nsdfg, node, chain, acc, ("0", n, "1"))]
+    accs = [accumulator(nsdfg, chain) for chain in range(node.chains)]
+    seeds = [chain_seed(node, chain) for chain in range(node.chains)]
+    blocks: list[ControlFlowBlock] = [
+        seed_state(nsdfg, chain, acc, seed, "0") for chain, (acc, seed) in enumerate(zip(accs, seeds))
+    ]
+    blocks.append(position_loop(nsdfg, node, accs, ("0", n, "1")))
+    if "first" in seeds and symbolic.issymbolic(symbolic.pystr_to_symbolic(n)):
+        # An empty range has no first element
+        scan = ControlFlowRegion("nonempty_scan", sdfg=nsdfg)
+        chain_blocks(scan, blocks)
+        guard = ConditionalBlock("nonempty", sdfg=nsdfg)
+        guard.add_branch(CodeBlock(f"{n} > 0"), scan)
+        blocks = [guard]
     chain_blocks(nsdfg, blocks)
     return nsdfg
 
@@ -1457,7 +1166,7 @@ class ExpandCPU(ExpandTransformation):
         for edge in [*state.in_edges(node), *state.out_edges(node)]:
             if not edge.data.is_empty() and operand_step(edge, sdfg) is None:
                 return f"operand {edge.data} has no single step from element to element"
-        return None
+        return overwritten_chain(node, state)
 
     @staticmethod
     def expansion(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG):
@@ -1495,15 +1204,13 @@ class ExpandCPU(ExpandTransformation):
             refuse_widening(node, in_desc, out_desc, "op=AFFINE")
             if _is_length_one(node, state):
                 return degenerate_affine_tasklet(node)
-            return affine_tasklet(node, state, sdfg, out_desc, _resolve_length(node, state, sdfg), parallel=True)
+            return affine_tasklet(node, out_desc, _resolve_length(node, state, sdfg))
         if node.chains > 1:
             refuse_widening(node, in_desc, out_desc, "chains > 1")
         if _is_length_one(node, state):
             return degenerate_scan_tasklet(node, state)
         if node.chains > 1:
-            # K independent chains, ONE ``inscan`` loop == one fork/join. See
-            # :func:`_multi_chain_tasklet` for the OpenMP-spec argument.
-            return _multi_chain_tasklet(node, state, sdfg, parallel=True)
+            return chains_tasklet(node, state, sdfg)
         n_expr = _resolve_length(node, state, sdfg)
         suffix = _OP_TO_OMP_SUFFIX[node.op]
         stride_expr = sym2cpp(node.stride)
@@ -1805,15 +1512,6 @@ def block_operands(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG, nsdfg: 
     return spacing
 
 
-#: The fold of each scalar op, for :func:`~dace.libraries.standard.block_reduce.block_redop`.
-BLOCK_SCAN_FOLDS = {
-    ScanOp.SUM: dtypes.ReductionType.Sum,
-    ScanOp.PRODUCT: dtypes.ReductionType.Product,
-    ScanOp.MIN: dtypes.ReductionType.Min,
-    ScanOp.MAX: dtypes.ReductionType.Max,
-}
-
-
 def block_scan_code(ctype: str, element: str, pad: str, fold: str, seed: str, scan: str, m: str, store: str) -> str:
     """C++ for one thread block scanning ``m`` elements through ``gpucub::BlockScan``, chunk by chunk, the carry
     entering at ``seed``. The op and CUB's running prefix are local functor structs: the same text builds against the
@@ -1866,7 +1564,7 @@ def block_value_scan(
         ctype,
         f"({src})[__bs_g * ({si})]",
         seed_value,
-        block_reduce.FOLDS[BLOCK_SCAN_FOLDS[node.op]].format(a="__fold_l", b="__fold_r"),
+        block_reduce.FOLDS[dtypes.ReductionType[node.op.value.capitalize()]].format(a="__fold_l", b="__fold_r"),
         seed_value,
         "ExclusiveScan" if exclusive else "InclusiveScan",
         m,

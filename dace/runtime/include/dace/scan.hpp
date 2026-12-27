@@ -49,10 +49,10 @@ namespace dace {
             // Largest team the blocked scan will ask for; bounds the stack array of block totals.
             constexpr int MAX_TEAM = 256;
 
-            // One thread's block total, padded to a cache line. K > 1 carries one total per scan chain.
-            template <typename T, int K = 1>
+            // One thread's block total, padded to a cache line.
+            template <typename T>
             struct alignas(64) TeamSlot {
-                T v[K];
+                T v;
             };
 
 // Whether the block rescan uses `omp simd reduction(inscan)`. Measured on an inclusive sum of 64M doubles: on
@@ -346,13 +346,13 @@ namespace dace {
                             const long lo = (base + me * per < end) ? base + me * per : end;
                             const long hi = (lo + per < end) ? lo + per : end;
                             if (team > 1) {
-                                totals[bank][me].v[0] = reduce(lo, hi);
+                                totals[bank][me].v = reduce(lo, hi);
 #pragma omp barrier
                                 T off = carry, all = carry;
                                 for (long q = 0; q < team; ++q) {
                                     if (q == me)
                                         off = all;
-                                    all = combine(all, totals[bank][q].v[0]);
+                                    all = combine(all, totals[bank][q].v);
                                 }
                                 scan(lo, hi, off);
                                 carry = all;
@@ -406,6 +406,49 @@ namespace dace {
                     o[k] = acc;
                 }
             }
+
+            // The operators above by ReductionType: a block's fold, its rescan and the combine of two values.
+            template <ReductionType OP, typename A, typename It>
+            inline A fold_block(It f, long lo, long hi) {
+                if constexpr (OP == ReductionType::Sum)
+                    return fold_sum<A>(f, lo, hi);
+                else if constexpr (OP == ReductionType::Product)
+                    return fold_product<A>(f, lo, hi);
+                else if constexpr (OP == ReductionType::Min)
+                    return fold_min<A>(f, lo, hi);
+                else
+                    return fold_max<A>(f, lo, hi);
+            }
+
+            template <ReductionType OP, bool EXCLUSIVE, typename It, typename OutIt, typename T>
+            inline void scan_block(It f, OutIt o, long lo, long hi, T seed) {
+                if constexpr (OP == ReductionType::Sum)
+                    EXCLUSIVE ? scan_excl_sum(f, o, lo, hi, seed) : scan_incl_sum(f, o, lo, hi, seed);
+                else if constexpr (OP == ReductionType::Product)
+                    EXCLUSIVE ? scan_excl_product(f, o, lo, hi, seed) : scan_incl_product(f, o, lo, hi, seed);
+                else if constexpr (OP == ReductionType::Min)
+                    EXCLUSIVE ? scan_excl_min(f, o, lo, hi, seed) : scan_incl_min(f, o, lo, hi, seed);
+                else
+                    EXCLUSIVE ? scan_excl_max(f, o, lo, hi, seed) : scan_incl_max(f, o, lo, hi, seed);
+            }
+
+            template <ReductionType OP, typename T>
+            inline T combine(const T &a, const T &b) {
+                if constexpr (OP == ReductionType::Sum)
+                    return a + b;
+                else if constexpr (OP == ReductionType::Product)
+                    return a * b;
+                else if constexpr (OP == ReductionType::Min)
+                    return std::min<T>(a, b);
+                else
+                    return std::max<T>(a, b);
+            }
+
+            // One value per scan chain.
+            template <typename T, long K>
+            struct chain_values {
+                T v[K];
+            };
 
         }  // namespace detail
 
@@ -521,6 +564,36 @@ namespace dace {
                 [first](long lo, long hi) { return detail::fold_max<E>(first, lo, hi); },
                 [first, out_first](long lo, long hi, E off) { detail::scan_excl_max(first, out_first, lo, hi, off); },
                 [](E a, E b) { return std::max<E>(a, b); });
+        }
+
+        // One of the scans of chains(): in and out over the shared range, entered at seed.
+        template <typename It, typename OutIt, typename T>
+        struct chain {
+            It in;
+            OutIt out;
+            T seed;
+        };
+        template <typename It, typename OutIt, typename T>
+        chain(It, OutIt, T) -> chain<It, OutIt, T>;
+
+        // Independent scans over one index range [0, n) as one blocked scan: one parallel region, each block of the
+        // tiles scanned chain by chain. No chain writes what another reads.
+        template <ReductionType OP, bool EXCLUSIVE, typename T, typename... It, typename... OutIt>
+        inline void chains(long n, const chain<It, OutIt, T> &...c) {
+            constexpr long K = static_cast<long>(sizeof...(It));
+            using V = detail::chain_values<T, K>;
+            detail::blocked_scan<V>(
+                n, static_cast<long>(sizeof(V)), V{{c.seed...}},
+                [&](long lo, long hi) { return V{{detail::fold_block<OP, T>(c.in, lo, hi)...}}; },
+                [&](long lo, long hi, const V &off) {
+                    long k = 0;
+                    (detail::scan_block<OP, EXCLUSIVE>(c.in, c.out, lo, hi, off.v[k++]), ...);
+                },
+                [](V a, const V &b) {
+                    for (long k = 0; k < K; ++k)
+                        a.v[k] = detail::combine<OP, T>(a.v[k], b.v[k]);
+                    return a;
+                });
         }
 
         // Strided inclusive: out[i + s] = out[i] OP in[i] for stride s > 0. Each residue class
@@ -907,6 +980,41 @@ namespace dace {
         // First-order linear recurrence: out[k] = c[k]*out[k-1] + d[k] over k in [0, n), entered
         // with out[-1] = seed. Reuses blocked_scan with T = affine_map<E>. Reproduces the sequential
         // result exactly within a block; moves with OMP_NUM_THREADS only through the block carries.
+
+        namespace seq {
+
+            // The strided scan on the calling thread, seed(k, x) opening class k at its first element x. s == 1 is the
+            // unit-stride rescan.
+            template <ReductionType OP, typename It, typename OutIt, typename Seed>
+            inline void strided_inclusive_from(It in, OutIt out, long n, long s, Seed seed) {
+                using T = typename std::iterator_traits<OutIt>::value_type;
+                if (s <= 0)
+                    std::abort();
+                if (s == 1 && n > 0) {
+                    out[0] = seed(0L, in[0]);
+                    detail::scan_block<OP, false>(in, out, 1L, n, static_cast<T>(out[0]));
+                    return;
+                }
+                detail::strided_scan_sequential(in, out, n, s, seed,
+                                                [](const T &a, const T &b) { return detail::combine<OP, T>(a, b); });
+            }
+
+            template <ReductionType OP, typename It, typename OutIt>
+            inline void strided_inclusive(It in, OutIt out, long n, long s) {
+                using T = typename std::iterator_traits<OutIt>::value_type;
+                strided_inclusive_from<OP>(in, out, n, s, [](long, const T &x) { return x; });
+            }
+
+            // Class k enters at seeds[k].
+            template <ReductionType OP, typename It, typename OutIt, typename SIt>
+            inline void strided_inclusive(It in, OutIt out, long n, long s, SIt seeds) {
+                using T = typename std::iterator_traits<OutIt>::value_type;
+                strided_inclusive_from<OP>(in, out, n, s, [seeds](long k, const T &x) {
+                    return detail::combine<OP, T>(static_cast<T>(seeds[k]), x);
+                });
+            }
+
+        }  // namespace seq
 
         template <typename CIt, typename DIt, typename OutIt, typename T>
         inline void inclusive_affine(CIt coef, DIt delta, OutIt out_first, long n, T seed) {
