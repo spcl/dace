@@ -3,6 +3,7 @@
 Tests for the analysis of which attributes, global variables and arrays a Python function uses.
 """
 
+import ast
 import functools
 import typing
 from collections.abc import Sequence
@@ -12,7 +13,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.frontend.python.call_analysis import ANYTHING, CallAnalysis, ReboundValue, Scope, Uses, source_of
+from dace.frontend.python.call_analysis import ANYTHING, CallAnalysis, ReboundValue, Scope, Source, Uses, source_of
 
 
 class Part:
@@ -162,9 +163,37 @@ def calls_cached():
     return cached(1)
 
 
+def nested_in_itself(index=1):
+    if not isinstance(index, tuple):
+        index = (index,)
+    index = tuple(list(index) + [2] * (3 - len(index)))
+    return [each.bit_length() for each in index]
+
+
+def shape_of_array():
+    shape = PART.array.shape
+    for _ in range(3):
+        shape = shape + PART.array.shape
+    return shape.index(4)
+
+
+def calls_nested_in_itself():
+    return nested_in_itself()
+
+
 @pytest.mark.parametrize(
     "function",
-    [uses_local_class, index_into_new_list, methods_of_strings, hinted, same_class, iterates_nothing, calls_cached],
+    [
+        uses_local_class,
+        index_into_new_list,
+        methods_of_strings,
+        hinted,
+        same_class,
+        iterates_nothing,
+        calls_cached,
+        calls_nested_in_itself,
+        shape_of_array,
+    ],
 )
 def test_harmless_functions(function):
     assert not assigned_scales(function)
@@ -291,6 +320,20 @@ def through_names():
         PARTS[name].__setattr__("ignored", 1) if False else PARTS[name].set_scale(2)
 
 
+def through_method_in_variable():
+    method = OTHER.array.fill
+    for _ in range(2):
+        method = PART.set_scale
+    method(2)
+
+
+def through_cycle():
+    first, second = PART, None
+    for _ in range(3):
+        first, second = second, first
+    second.scale = 2
+
+
 def repeated_list():
     ([PART] * 2)[1].scale = 2
 
@@ -316,6 +359,8 @@ def repeated_list():
         through_dataclass,
         outside_of_class,
         repeated_list,
+        through_method_in_variable,
+        through_cycle,
     ],
 )
 def test_finds_the_changed_object(function):
@@ -377,6 +422,20 @@ def nonlocal_object():
 )
 def test_functions_that_could_change_anything(function):
     assert "ANYTHING" in assigned_scales(function)
+
+
+def test_many_dependent_variables():
+    """The time does not depend on the number of paths between variables."""
+    names = [f"x{i}" for i in range(60)]
+    code = [f"    {name} = max({name}, {', '.join(names[i + 1 :] + names[:i])})" for i, name in enumerate(names)]
+    source = "\n".join(["def function(part):", *(f"    {name} = part" for name in names), *code, "    x0.scale = 1"])
+    tree = ast.parse(source).body[0]
+    namespace = {}
+    exec(source, namespace)
+    analysis = CallAnalysis()
+    function = namespace["function"]
+    scope = Scope(function, Source.of(tree, function.__code__, is_program=False), {"part": (PART,)}, analysis)
+    assert analysis.uses(tree, scope).assigned.keys() == {ReboundValue(PART, "scale")}
 
 
 # ---- Arrays

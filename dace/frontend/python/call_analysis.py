@@ -102,6 +102,7 @@ _READONLY_CONTAINERS = (
 )
 
 #: Limits of the analysis. Whatever exceeds them is unknown.
+_MAX_ROUNDS = 20  #: How often variables that depend on each other are evaluated
 _MAX_DEPTH = 4  #: Objects that a function creates within other such objects
 _MAX_CANDIDATES = 256  #: Objects that one expression can refer to, such as the variable of a loop over a list
 _MAX_CALLEES = 20000  #: Functions that one function can call
@@ -501,7 +502,7 @@ def _attribute(owner: Any, name: str) -> Any:
         static, receiver = _static_attribute(owner, name), None
     if static is _MISSING:
         # Reading an attribute that an object cannot have raises an error, for example ``(1).name``
-        is_error = receiver is None and (_is_plain(owner) or type(owner) in _FRESH_CONTAINERS)
+        is_error = receiver is None and (_is_plain(owner) or type(owner) in (*_FRESH_CONTAINERS, _Row))
         return PLAIN if is_error else UNKNOWN
     if receiver is not None:
         if isinstance(static, types.FunctionType):
@@ -551,12 +552,15 @@ class Scope:
         self.is_unchanged = not is_program  #: Whether the syntax tree stays the same, so that results can be reused
         self._objects: dict[ast.expr | None, tuple[Any, ...]] = {}  #: Results of :meth:`objects`
         self.decorator_calls: dict[ast.expr, ast.Call] = {}  #: The calls of decorators of inner functions
-        self._active: set[str] = set()
-        self._filled: set[str] = set()  #: Containers with all of their contents (see :meth:`_add_contents`)
+        self._variables: dict[str, tuple[Any, ...]] = {}  #: Results of :meth:`_variable`
+        # The state while evaluating variables: what is known so far, and which of them were already visited this time
+        self._approximations: dict[str, tuple[Any, ...]] = {}
+        self._visited: set[str] | None = None
+        self._has_changed = False
 
     def objects(self, node: ast.expr | None) -> tuple[Any, ...]:
         """All objects that an expression can refer to, which can include :data:`UNKNOWN` and :data:`PLAIN`."""
-        if not self.is_unchanged or self._active or isinstance(node, ast.Constant):
+        if not self.is_unchanged or self._visited is not None or isinstance(node, ast.Constant):
             return self._find_objects(node)
         if node not in self._objects:
             self._objects[node] = self._find_objects(node)
@@ -572,6 +576,7 @@ class Scope:
             self.is_unchanged = previous
             if not previous:
                 self._objects.clear()
+                self._variables.clear()
 
     def _find_objects(self, node: ast.expr | None) -> tuple[Any, ...]:
         if isinstance(node, ast.Constant):
@@ -581,7 +586,7 @@ class Scope:
         if isinstance(node, ast.Attribute):
             owners = self.objects(node.value)
             if self.is_program:  # Its attributes are evaluated later
-                result = [_attribute(owner, node.attr) for owner in owners]
+                result = [self.analysis.stored_attribute(owner, node.attr) for owner in owners]
             else:
                 result = [value for owner in owners for value in self.analysis.attribute(owner, node.attr)]
         elif isinstance(node, ast.Subscript):
@@ -631,9 +636,8 @@ class Scope:
             result = [UNKNOWN]
         if len(result) > _MAX_CANDIDATES:
             return (UNKNOWN,)
-        objects = tuple({id(value): value for value in result}.values())
-        # The other values of a variable define what ``x`` refers to in ``x = x.next``
-        return objects if objects or self._active else (UNKNOWN,)
+        # Nothing, if a variable has no value yet (see :meth:`_variable`)
+        return tuple({id(value): value for value in result}.values())
 
     def _objects_of_name(self, node: ast.Name) -> tuple[Any, ...]:
         original = getattr(node, "oldnode", None)  # Preprocessing renames functions that run in Python
@@ -641,19 +645,7 @@ class Scope:
             return self.objects(original.func if isinstance(original, ast.Call) else original)
         name = node.id
         if name in self.source.assigned:
-            if name in self._active:
-                return ()  # The other assignments define what ``x = x + 1`` can refer to
-            self._active.add(name)
-            try:
-                values = [value for each in self.source.assigned[name] for value in self.objects(each)]
-            finally:
-                self._active.discard(name)
-            if name in self.source.parameters:  # The function assigns its own parameter
-                values += self._parameter(name)
-            self._add_contents(name, values)
-            if len(values) > _MAX_CANDIDATES or not values and not self._active:
-                return (UNKNOWN,)
-            return tuple(values)
+            return self._variable(name)
         if name in self.source.parameters:
             return self._parameter(name)
         if name in self.values:
@@ -667,6 +659,49 @@ class Scope:
             if name in names:
                 return (names[name],)
         return (UNKNOWN,)
+
+    def _variable(self, name: str) -> tuple[Any, ...]:
+        """
+        The objects that a variable of the function can refer to.
+
+        Variables can depend on each other, also in cycles such as ``x = x.next``. All variables that are found on the way
+        are evaluated again until none of them changes.
+        """
+        if name in self._variables:
+            return self._variables[name]
+        if self._visited is not None:  # Evaluating another variable
+            if name not in self._visited:
+                self._visited.add(name)
+                self._evaluate(name)
+            return self._approximations.get(name, ())
+
+        self._approximations = {}
+        try:
+            for _ in range(_MAX_ROUNDS):
+                self._visited, self._has_changed, additions = {name}, False, self.analysis.additions
+                self._evaluate(name)
+                if not self._has_changed and self.analysis.additions == additions:
+                    break
+            else:
+                self._approximations = dict.fromkeys(self._approximations, (UNKNOWN,))
+        finally:
+            self._visited = None
+        result = {each: values or (UNKNOWN,) for each, values in self._approximations.items()}
+        if self.is_unchanged:
+            self._variables.update(result)
+        return result[name]
+
+    def _evaluate(self, name: str) -> None:
+        values = [value for each in self.source.assigned[name] for value in self.objects(each)]
+        if name in self.source.parameters:  # The function assigns its own parameter
+            values += self._parameter(name)
+        self._add_contents(name, values)
+        # Values are only added, so that the evaluation ends
+        objects = {id(value): value for value in (*self._approximations.get(name, ()), *values)}
+        if len(objects) > _MAX_CANDIDATES:
+            objects = {id(UNKNOWN): UNKNOWN}
+        self._has_changed |= objects.keys() != set(map(id, self._approximations.get(name, ())))
+        self._approximations[name] = tuple(objects.values())
 
     def _parameter(self, name: str) -> tuple[Any, ...]:
         """The objects that a parameter can refer to. Python does not check type hints, so they are only a fallback."""
@@ -726,17 +761,11 @@ class Scope:
         """Adds what the function puts into a container that it created."""
         added = self.source.added.get(name, ())
         containers = [value for value in values if self.analysis.is_literal(value)] if added else []
-        if not containers or name in self._filled:
+        if not containers:
             return
-        self._filled.add(name)
         elements = [value for each in added for value in self.objects(each)]
         for container in containers:
-            known = set(map(id, container.values() if isinstance(container, dict) else container))
-            new = [value for value in {id(each): each for each in elements}.values() if id(value) not in known]
-            if isinstance(container, dict):
-                container.update(enumerate(new, len(container)))
-            else:
-                container += new
+            self.analysis.add_elements(container, elements)
 
     def _definition(self, node: ast.stmt) -> list[Any]:
         """The function or class that a statement creates."""
@@ -881,6 +910,8 @@ class Scope:
                 result.append(UNKNOWN)
             elif isinstance(function, type) and function in _FRESH_CONTAINERS:
                 result.append(self._literal(node, [value for each in node.args for value in self._elements(each)]))
+            elif (function is max or function is min) and len(node.args) > 1:
+                result += [value for each in node.args for value in self.objects(each)]
             elif any(function is each for each in _SELECTING_FUNCTIONS):
                 values = [value for each in node.args for value in (*self._elements(each), *self.objects(each))]
                 if function in (enumerate, zip) and not any(isinstance(each, ast.Starred) for each in node.args):
@@ -1000,11 +1031,14 @@ class CallAnalysis:
         self._totals: dict[tuple, Uses] = {}
         self._instances: dict[tuple, _Instance] = {}
         self._attributes: dict[tuple[int, str], tuple[Any, ...]] = {}
+        #: Objects and their attributes, which are valid as long as this object is used
+        self._stored: dict[tuple[int, str], tuple[Any, Any]] = {}
         self._outside: dict[tuple[int, str], dict[int, Any]] = {}
         self._local: dict[tuple, Any] = {}
         self._scopes: dict[tuple, Scope] = {}
         self._literals: dict[tuple, tuple[ast.expr, tuple, Any]] = {}
-        self._literal_ids: set[int] = set()
+        self._creators: dict[int, ast.expr] = {}  #: The expressions that create containers, by the ``id`` of the latter
+        self.additions = 0  #: The number of objects that were added to existing containers
         self._returned: dict[tuple, tuple[_Callee, tuple[Any, ...]]] = {}
 
     # Objects that functions create. Using the same object each time ends the analysis of recursive functions.
@@ -1050,10 +1084,20 @@ class CallAnalysis:
         key = id(code), tuple((name, id(member)) for name, member in members.items())
         return self._local.setdefault(key, _LocalClass(name, members))
 
+    def stored_attribute(self, owner: Any, name: str) -> Any:
+        """
+        Like :func:`_attribute`, but returns the same object each time. Python creates a new one for methods and values
+        such as the shape of an array.
+        """
+        key = id(owner), name
+        if key not in self._stored:
+            self._stored[key] = owner, _attribute(owner, name)
+        return self._stored[key][1]
+
     def attribute(self, owner: Any, name: str) -> tuple[Any, ...]:
         """The objects that an attribute can refer to, without running other code."""
         if isinstance(owner, (_Marker, _Super, _LocalFunction, _LocalClass, types.ModuleType)):
-            return (_attribute(owner, name),)
+            return (self.stored_attribute(owner, name),)
         key = id(owner), name
         if isinstance(owner, _Instance) and key in self._attributes:
             return self._attributes[key]
@@ -1063,7 +1107,7 @@ class CallAnalysis:
             getter = static.fget if isinstance(static, property) else static.func
             if isinstance(getter, types.FunctionType) and not _belongs_to_library(cls):
                 return self.returned(types.MethodType(getter, owner), None, None)
-        value = _attribute(owner, name)
+        value = self.stored_attribute(owner, name)
         if not isinstance(owner, _Instance) or value is not UNKNOWN:
             return (value,)
         self._attributes[key] = ()  # The other assignments define the value of ``self.x = self.x + 1``
@@ -1126,21 +1170,47 @@ class CallAnalysis:
     ) -> list[Any] | dict[int, Any]:
         key = id(node), *map(id, values)
         if key not in self._literals:
+            earlier = next(
+                (each for each in values if self._creators.get(id(each)) is node and type(each) is not _Row), None
+            )
+            if earlier is not None:  # For example, ``x = [x]``, whose contents would grow forever
+                self.add_elements(earlier, values)
+                return earlier
             result = dict(enumerate(values)) if is_dictionary else list(values)
             self._literals[key] = node, values, result
-            self._literal_ids.add(id(result))
+            self._creators[id(result)] = node
         return self._literals[key][2]
 
     def row(self, node: ast.expr, positions: list[tuple[Any, ...]]) -> _Row:
         key = id(node), "row", *(tuple(map(id, each)) for each in positions)
         if key not in self._literals:
+            values = [value for each in positions for value in each]
+            earlier = next(
+                (each for each in values if self._creators.get(id(each)) is node and type(each) is _Row), None
+            )
+            if earlier is not None:  # See above
+                self.add_elements(earlier, values)
+                for i, each in enumerate(positions):
+                    known = {id(value): value for value in (*earlier.positions[i], *each)}
+                    earlier.positions[i] = tuple(known.values())
+                return earlier
             result = _Row(positions)
             self._literals[key] = node, tuple(positions), result
-            self._literal_ids.add(id(result))
+            self._creators[id(result)] = node
         return self._literals[key][2]
 
+    def add_elements(self, container: list[Any] | dict[int, Any], values: Iterable[Any]) -> None:
+        """Adds objects to a container that a function created, if it does not contain them already."""
+        known = set(map(id, container.values() if isinstance(container, dict) else container))
+        new = [value for value in {id(each): each for each in values}.values() if id(value) not in known]
+        self.additions += len(new)
+        if isinstance(container, dict):
+            container.update(enumerate(new, len(container)))
+        else:
+            container += new
+
     def is_literal(self, value: Any) -> bool:
-        return id(value) in self._literal_ids
+        return id(value) in self._creators
 
     def returned(self, function: Callable[..., Any], call: ast.Call, scope: Scope) -> tuple[Any, ...]:
         """The objects that a Python function can return."""
