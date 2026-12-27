@@ -261,7 +261,7 @@ def test_the_launch_of_a_4d_program_has_the_block_on_its_last_three_axes(impleme
         offload_to_gpu(sdfg)
         finalize_for_target(sdfg, target="gpu")
         code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
-    assert re.search(r"dim3\(\s*16,\s*8,\s*4\s*\)", code), code
+    assert re.search(r"dim3\(\s*8,\s*8,\s*8\s*\)", code), code
 
 
 @dace.program
