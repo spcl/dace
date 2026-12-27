@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LoopToMap``'s SMT fallback must refuse a write it has no subset for, not crash on it.
 
 ``Memlet.get_dst_subset`` returns ``None`` whenever the memlet names its edge's SOURCE rather
@@ -10,9 +11,12 @@ which then dereferenced the ``None`` it was handed. On CloudSC that surfaced as
 -- a crash in the middle of canonicalization, not a refusal.
 """
 
+import numpy as np
 import pytest
 
 import dace
+from dace.sdfg import nodes
+from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.loop_to_map import smt_proves_injective_write
 
 N = dace.symbol("N")
@@ -49,6 +53,38 @@ def test_a_copy_carrying_the_source_subset_has_no_destination_subset():
         )
         is False
     )
+
+
+@dace.program
+def stored_and_read_in_a_map(a: dace.float64[N, N], p: dace.float64[N, N], q: dace.float64[N, N]):
+    for b in range(N):
+        for i in dace.map[0:N]:
+            p[b, i] = 2.0 * a[b, i]
+            q[b, i] = p[b, i] + 1.0
+
+
+# Reproducer (never remove): the edge that hands the store of a node in a map on to the same container outside was
+# taken for a read without a subset, AttributeError in LoopToMap (ICON solve_nh, block loop jb_1)
+def test_a_node_in_a_map_that_hands_its_store_on_is_no_read():
+    sdfg = stored_and_read_in_a_map.to_sdfg(simplify=True)
+    ((state, edge),) = [
+        (state, e)
+        for state in sdfg.states()
+        for e in state.edges()
+        if isinstance(e.dst, nodes.MapExit) and e.data.data == "p"
+    ]
+    # Map fusion puts a node for the reads of the map on the edge of the store, whose subset names the outer side
+    inner = state.add_access("p")
+    state.add_edge(edge.src, edge.src_conn, inner, None, dace.Memlet("p[b, i]"))
+    state.add_edge(inner, None, edge.dst, edge.dst_conn, edge.data)
+    state.remove_edge(edge)
+    assert edge.data.src_subset is None
+    sdfg.validate()
+    assert sdfg.apply_transformations_repeated(LoopToMap) == 1
+    a = np.random.default_rng(0).uniform(size=(6, 6))
+    p, q = np.zeros_like(a), np.zeros_like(a)
+    sdfg(a=a, p=p, q=q, N=6)
+    assert np.array_equal(p, 2.0 * a) and np.array_equal(q, 2.0 * a + 1.0)
 
 
 if __name__ == "__main__":

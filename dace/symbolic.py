@@ -2383,6 +2383,11 @@ class IfExpr(DaceFunction):
             return y if x else z
         if y == z:
             return y
+        # One order of the sides, a number last: ``a != b`` and ``b != a`` choose the same value
+        if isinstance(x, (sympy.Eq, sympy.Ne)):
+            keys = [(side.is_number, str(side)) for side in x.args]
+            if keys[0] > keys[1]:
+                return cls(x.reversed, y, z)
 
     def _eval_derivative(self, s):
         # Like ``sympy.Piecewise``: differentiate the values and keep the condition. The default
