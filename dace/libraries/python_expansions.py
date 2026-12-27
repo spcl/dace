@@ -394,7 +394,7 @@ def doubling(update: str, stride: str = "1") -> str:
 
 def scan_seed(node: scan_node.Scan, dtype: dtypes.typeclass, chain: int = 0) -> str | None:
     """The value the scan starts from, in the order :func:`~dace.libraries.standard.nodes.scan.chain_seed` picks it."""
-    if scan_node.init_connector(chain) in node.in_connectors and not node.exclusive:
+    if scan_node.init_connector(chain) in node.in_connectors:
         return scan_node.init_connector(chain)
     if node.op is scan_node.ScanOp.AFFINE:
         return "0"

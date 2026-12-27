@@ -15,15 +15,18 @@ import numpy as np
 import pytest
 
 import dace
+from dace.codegen import cpf
 from dace.libraries.standard.nodes.scan import (
     INPUT_CONNECTOR_NAME,
     OUTPUT_CONNECTOR_NAME,
     Scan,
     ScanOp,
+    coef_connector,
     in_connector,
     init_connector,
     out_connector,
 )
+from tests.codegen.cpf.conftest import build_standalone, call_standalone
 
 
 def _safe_label(s: str) -> str:
@@ -279,31 +282,40 @@ def test_multi_chain_scan_is_one_runtime_call():
     assert len(re.findall(r"#pragma omp parallel", body)) == 1
 
 
-def test_a_chain_overwriting_the_input_of_another_is_refused_on_a_team():
-    """A block is scanned chain by chain, so the second chain would read the first one's output."""
-    sdfg = dace.SDFG("chains_overwrite")
+def two_chains(sources: str, targets: str, shift: int = 0) -> dace.SDFG:
+    """Chain ``c`` scans 64 elements of ``sources[c]`` into ``targets[c]``, ``shift`` elements further on."""
+    sdfg = dace.SDFG(f"chains_{sources}_{targets}_{shift}")
     for name in ("a", "b"):
-        sdfg.add_array(name, [64], dace.float64)
+        sdfg.add_array(name, [64 + shift], dace.float64)
     state = sdfg.add_state("scan")
     node = Scan("Scan", op=ScanOp.SUM, chains=2)
+    node.implementation = "CPU"
     state.add_node(node)
-    for c, target in enumerate("ab"):
-        state.add_edge(state.add_read("a"), None, node, in_connector(c), dace.Memlet("a[0:64]"))
-        state.add_edge(node, out_connector(c), state.add_write(target), None, dace.Memlet(f"{target}[0:64]"))
-    assert "overwrites the operand" in (Scan.implementations["CPU"].unsupported(node, state, sdfg) or "")
-    rows = _build_multi_chain_sdfg(64, 2, ScanOp.SUM, "CPU", seeded=False)
-    for edge in rows.start_state.edges():  # in place, each chain on its own row
-        edge.data.data = "arr_in"
-        for access in (edge.src, edge.dst):
-            if isinstance(access, dace.nodes.AccessNode):
-                access.data = "arr_in"
-    scan = next(n for n in rows.start_state.nodes() if isinstance(n, Scan))
-    assert Scan.implementations["CPU"].unsupported(scan, rows.start_state, rows) is None
-    node.implementation = "pure"
-    a = np.random.default_rng(1).random(64)
-    data, out = a.copy(), np.zeros(64)
-    sdfg(a=data, b=out)
-    assert np.array_equal(data, np.add.accumulate(a)) and np.array_equal(out, data)
+    for c, (source, target) in enumerate(zip(sources, targets)):
+        state.add_edge(state.add_read(source), None, node, in_connector(c), dace.Memlet(f"{source}[0:64]"))
+        written = dace.Memlet(f"{target}[{shift}:{64 + shift}]")
+        state.add_edge(node, out_connector(c), state.add_write(target), None, written)
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): CPU refused chains in place or swapped, which 1.2.0 computed
+@pytest.mark.parametrize("sources,targets", [("aa", "ab"), ("ab", "ba"), ("ab", "ab")])
+def test_chains_overwriting_an_operand_of_another_read_it_first(sources: str, targets: str):
+    rng = np.random.default_rng(1)
+    data = {"a": rng.random(64), "b": rng.random(64)}
+    expected = data | {target: np.cumsum(data[source]) for source, target in zip(sources, targets)}
+    values = {name: array.copy() for name, array in data.items()}
+    two_chains(sources, targets)(**values)
+    for name, array in values.items():
+        np.testing.assert_allclose(array, expected[name], rtol=1e-13)
+
+
+def test_a_chain_writing_ahead_of_the_operand_of_another_is_refused():
+    sdfg = two_chains("aa", "ab", shift=1)
+    state = sdfg.start_state
+    node = next(n for n in state.nodes() if isinstance(n, Scan))
+    assert "shifts over the operand" in (Scan.implementations["CPU"].unsupported(node, state, sdfg) or "")
 
 
 def test_multi_chain_scan_refuses_unequal_chain_lengths():
@@ -540,6 +552,92 @@ def test_first_gpu_auto_expansion_carries_the_cub_environment():
 
     (expanded,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.CodeNode) and n.label == "scan"]
     assert any(env.endswith("ScanScratch") for env in expanded.environments)
+
+
+def seeded_exclusive(op: ScanOp, implementation: str, n: int, storage=dace.StorageType.Default) -> dace.SDFG:
+    """One exclusive scan of ``arr_in`` with its ``_scan_init`` wired to ``seed``; ``implementation`` ``"CPU in a
+    loop"`` is ``CPU`` on a sequential schedule."""
+    sdfg = dace.SDFG(f"excl_init_{op.value}_{_safe_label(implementation).replace('(', '').replace(')', '')}_{n}")
+    for name, size in (("arr_in", n), ("arr_out", n), ("seed", 1)):
+        sdfg.add_array(name, [size], dace.float64, storage=storage)
+    state = sdfg.add_state("scan")
+    node = Scan("Scan", op=op, exclusive=True)
+    node.implementation = "CPU" if implementation == "CPU in a loop" else implementation
+    if implementation == "CPU in a loop":
+        node.schedule = dace.ScheduleType.Sequential
+    node.add_in_connector(init_connector())
+    state.add_node(node)
+    state.add_edge(state.add_read("arr_in"), None, node, INPUT_CONNECTOR_NAME, dace.Memlet(f"arr_in[0:{n}]"))
+    state.add_edge(state.add_read("seed"), None, node, init_connector(), dace.Memlet("seed[0]"))
+    state.add_edge(node, OUTPUT_CONNECTOR_NAME, state.add_write("arr_out"), None, dace.Memlet(f"arr_out[0:{n}]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): an exclusive scan wrote its identity to out[0] and dropped a wired _scan_init (1.2.0)
+@pytest.mark.parametrize("implementation", ["CPU", "CPU in a loop", "Auto", "pure", "sequential"])
+@pytest.mark.parametrize("op,expected", [(ScanOp.SUM, [10, 11, 13, 16, 20]), (ScanOp.MIN, [3, 1, 1, 1, 1])])
+@pytest.mark.parametrize("n", [1, 5])
+def test_an_exclusive_scan_starts_at_its_init(implementation: str, op: ScanOp, expected: list, n: int):
+    sut = seeded_exclusive(op, implementation, n)
+    out = np.zeros(n)
+    sut(arr_in=np.arange(1.0, n + 1), arr_out=out, seed=np.array([expected[0]], dtype=float))
+    np.testing.assert_array_equal(out, expected[:n])
+
+
+@pytest.mark.parametrize("language", ["c", "c++"])
+def test_an_exclusive_scan_in_a_standalone_unit_starts_at_its_init(language: str):
+    sut = seeded_exclusive(ScanOp.SUM, "CPU", 5)
+    library = build_standalone(cpf.render(sut, language=language).code, name=sut.name, language=language)
+    out = np.zeros(5)
+    call_standalone(library, sut, {"arr_in": np.arange(1.0, 6.0), "arr_out": out, "seed": np.array([10.0])})
+    np.testing.assert_array_equal(out, [10, 11, 13, 16, 20])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("n", [1, 5])
+def test_a_device_exclusive_scan_starts_at_its_init(n: int):
+    import cupy as cp
+
+    sut = seeded_exclusive(ScanOp.SUM, "CUDA", n, storage=dace.StorageType.GPU_Global)
+    out = cp.zeros(n)
+    sut(arr_in=cp.arange(1.0, n + 1), arr_out=out, seed=cp.array([10.0]))
+    np.testing.assert_array_equal(out.get(), [10, 11, 13, 16, 20][:n])
+
+
+# Reproducer (never remove): a one-element affine scan with a strided seed multiplied the seed array's pointer and did
+# not compile (1.2.0)
+@pytest.mark.parametrize("implementation", ["CPU", "pure", "sequential"])
+def test_one_element_affine_scan_with_a_strided_seed(implementation: str):
+    sdfg = dace.SDFG(f"affine_one_{implementation}")
+    for name, size in (("arr_in", 1), ("arr_out", 1), ("coef", 1), ("seed", 3)):
+        sdfg.add_array(name, [size], dace.int64)
+    state = sdfg.add_state("scan")
+    node = Scan("Scan", op=ScanOp.AFFINE)
+    node.stride = 3
+    node.implementation = implementation
+    node.add_in_connector(init_connector())
+    state.add_node(node)
+    for name, connector, size in (("arr_in", INPUT_CONNECTOR_NAME, 1), ("coef", coef_connector(), 1),
+                                  ("seed", init_connector(), 3)):
+        state.add_edge(state.add_read(name), None, node, connector, dace.Memlet(f"{name}[0:{size}]"))
+    state.add_edge(node, OUTPUT_CONNECTOR_NAME, state.add_write("arr_out"), None, dace.Memlet("arr_out[0:1]"))
+    out = np.zeros(1, np.int64)
+    sdfg(arr_in=np.array([2]), arr_out=out, coef=np.array([5]), seed=np.array([3, 100, 100]))
+    assert out[0] == 17
+
+
+# Reproducer (never remove): an identity spelled in C++ did not parse in the one-element and the pure scan (1.2.0)
+@pytest.mark.parametrize("implementation", ["CPU", "pure", "sequential"])
+@pytest.mark.parametrize("identity", ["std::numeric_limits<double>::infinity()", "INFINITY", "1000.0f"])
+@pytest.mark.parametrize("n", [1, 5])
+def test_an_identity_spelled_in_cpp(implementation: str, identity: str, n: int):
+    sdfg = _build_scan_sdfg(dace.float64, n, ScanOp.MIN, True, implementation, identity=identity)
+    sdfg.name = f"literal_{implementation}_{n}_{len(identity)}"
+    out = np.zeros(n)
+    sdfg(arr_in=np.arange(1.0, n + 1), arr_out=out)
+    first = 1000.0 if identity == "1000.0f" else np.inf
+    np.testing.assert_array_equal(out, [first, 1, 1, 1, 1][:n])
 
 
 if __name__ == "__main__":

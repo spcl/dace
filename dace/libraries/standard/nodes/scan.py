@@ -11,6 +11,9 @@ For an exclusive scan with identity ``e``::
 
     out[k] = e + in[0] + ... + in[k-1]      for k in 0..N-1  (out[0] == e)
 
+A wired ``_scan_init`` enters either form as the accumulator's first value: the inclusive scan folds it before
+``in[0]``, the exclusive one writes it to ``out[0]`` in place of ``e``.
+
 This is the canonical *parallel-prefix* primitive: a true scan keeps every
 partial sum visible, so a downstream consumer can read any ``out[k]``. It is
 *not* equivalent to a single ``Reduce`` -- that collapses to one scalar and
@@ -557,6 +560,14 @@ def _is_length_one(node: "Scan", state: dace.SDFGState) -> bool:
     return isinstance(n, sympy.Integer) and int(n) == 1
 
 
+def one_element_seed(node: "Scan", state: dace.SDFGState, chain: int) -> str:
+    """The name of the chain's one seed in a tasklet of a one-element scan. A strided ``_scan_init`` carries one entry
+    per residue class and position 0 is class 0."""
+    conn = init_connector(chain)
+    edge = next(e for e in state.in_edges(node) if e.dst_conn == conn)
+    return conn if symbolic.equal_valued(1, required(edge.data.subset).num_elements()) else f"{conn}[0]"
+
+
 def degenerate_scan_tasklet(node: "Scan", state: dace.SDFGState) -> nodes.Tasklet:
     """The one-element scan of a scalar op, every chain, as a PYTHON tasklet.
 
@@ -566,20 +577,19 @@ def degenerate_scan_tasklet(node: "Scan", state: dace.SDFGState) -> nodes.Taskle
     """
     inputs: dict[str, None] = {}
     lines: list[str] = []
+    # an ``identity`` spelled as text is a C++ literal, which only a C++ tasklet reads
+    literal = node.exclusive and isinstance(node.identity, str)
     for chain in range(node.chains):
         in_conn, out_conn, init_conn = in_connector(chain), out_connector(chain), init_connector(chain)
         inputs[in_conn] = None
-        init = init_conn
-        init_edge = next((e for e in state.in_edges(node) if e.dst_conn == init_conn), None)
-        if init_edge is not None:
+        init = ""
+        if _has_init(node, chain):
             inputs[init_conn] = None
-            # a strided seed carries one entry per residue class; position 0 is class 0
-            if not symbolic.equal_valued(1, required(init_edge.data.subset).num_elements()):
-                init = f"{init_conn}[0]"
+            init = one_element_seed(node, state, chain)
         if node.exclusive:
             seed = chain_seed(node, chain)
             lines.append(f"{out_conn} = {init if seed == 'init' else seed}")
-        elif init_edge is not None:
+        elif init:
             lines.append(f"{out_conn} = {COMBINE_PY[node.op].format(a=init, x=in_conn)}")
         else:
             lines.append(f"{out_conn} = {in_conn}")
@@ -587,8 +597,8 @@ def degenerate_scan_tasklet(node: "Scan", state: dace.SDFGState) -> nodes.Taskle
         node.name,
         inputs=inputs,
         outputs={out_connector(c): None for c in range(node.chains)},
-        code="\n".join(lines),
-        language=dace.Language.Python,
+        code="\n".join(f"{line};" for line in lines) if literal else "\n".join(lines),
+        language=dace.Language.CPP if literal else dace.Language.Python,
     )
 
 
@@ -598,7 +608,7 @@ def device_one_element_scan(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG
     nsdfg = dace.SDFG(f"{node.label}_one")
     seeds = nsdfg.add_state(f"{node.label}_seeds")
     kernel = nsdfg.add_state_after(seeds, f"{node.label}_kernel")
-    tasklet = degenerate_affine_tasklet(node) if node.op is ScanOp.AFFINE else degenerate_scan_tasklet(node, state)
+    tasklet = degenerate_affine_tasklet(node, state) if node.op is ScanOp.AFFINE else degenerate_scan_tasklet(node, state)
     kernel.add_node(tasklet)
     edges = state.in_edges(node) + state.out_edges(node)
     (one,) = free_parameters(["scan_one"], [sdfg.arrays[required(e.data.data)] for e in edges])
@@ -670,20 +680,21 @@ def _chain_seed_expr(
     return unseeded if unseeded is not None else f"{in_connector(chain)}[0]"
 
 
-def overwritten_chain(node: "Scan", state: dace.SDFGState) -> str | None:
-    """Why the chains of ``node`` cannot run one after the other over a block, or ``None``: one of them writes what
-    another one reads."""
+def overwritten_chains(node: "Scan", state: dace.SDFGState) -> list[tuple[int, int, Memlet, Memlet]]:
+    """``(reader, writer, read, written)`` for every chain that writes what another one reads, which rules out
+    scanning a block chain by chain."""
     if node.chains == 1 or node.op is ScanOp.AFFINE:  # an affine scan has one chain
-        return None
+        return []
     reads = {edge.dst_conn: edge.data for edge in state.in_edges(node)}
     writes = {edge.src_conn: edge.data for edge in state.out_edges(node)}
     facts = SymbolResolver().facts_at(state, node)
+    found = []
     for reader, writer in itertools.permutations(range(node.chains), 2):
         read, written = reads[in_connector(reader)], writes[out_connector(writer)]
         overlap = subsets.intersects(read.subset, written.subset, facts)
         if read.data == written.data and overlap is not symbolic.Truth.FALSE:
-            return f"output {written} of chain {writer} overwrites the operand {read} of chain {reader}"
-    return None
+            found.append((reader, writer, read, written))
+    return found
 
 
 def chains_tasklet(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
@@ -752,7 +763,7 @@ def affine_scan_call(node: "Scan", ctype: str, n_expr: str) -> str:
     return f"::dace::scan::inclusive_affine_strided({operands}, static_cast<long>({sym2cpp(node.stride)}), {seeds});"
 
 
-def degenerate_affine_tasklet(node: "Scan") -> nodes.Tasklet:
+def degenerate_affine_tasklet(node: "Scan", state: dace.SDFGState) -> nodes.Tasklet:
     """The one-element affine scan: ``out[0] = c[0]*seed + d[0]``, as a PYTHON tasklet.
 
     A statically length-1 subset arrives at the codegen scalar-typed, not as a pointer, so the
@@ -760,7 +771,7 @@ def degenerate_affine_tasklet(node: "Scan") -> nodes.Tasklet:
     same way (:func:`degenerate_scan_tasklet`); affine needs its own because the
     answer is an expression over two inputs rather than a copy.
     """
-    seed = INIT_CONNECTOR_NAME if _has_init(node) else "0"
+    seed = one_element_seed(node, state, 0) if _has_init(node) else "0"
     inputs = {INPUT_CONNECTOR_NAME: None, COEF_CONNECTOR_NAME: None}
     if _has_init(node):
         inputs[INIT_CONNECTOR_NAME] = None
@@ -862,7 +873,7 @@ class ExpandSequential(ExpandTransformation):
         if node.op is ScanOp.AFFINE:
             refuse_widening(node, in_desc, out_desc, "op=AFFINE")
             if _is_length_one(node, state):
-                return degenerate_affine_tasklet(node)
+                return degenerate_affine_tasklet(node, state)
             return pure_scan_sdfg(node, state, sdfg)
         if node.chains > 1:
             refuse_widening(node, in_desc, out_desc, "chains > 1")
@@ -887,7 +898,8 @@ class ExpandSequential(ExpandTransformation):
                 f"{OUTPUT_CONNECTOR_NAME}, (long)({n_expr}), (long)({sym2cpp(node.stride)}){seeds});"
             )
         elif node.exclusive:
-            body = single_block_scan_call(node.op, True, n_expr, _identity_expr(node, out_desc))
+            seed = INIT_CONNECTOR_NAME if _has_init(node) else _identity_expr(node, out_desc)
+            body = single_block_scan_call(node.op, True, n_expr, seed)
         elif _has_init(node):
             # Inclusive with an explicit init: ``out[k] = init OP in[0] OP ... OP in[k]``. The seed
             # is the accumulator's entry value, which the inscan prefix carries.
@@ -941,7 +953,9 @@ def accumulator(nsdfg: dace.SDFG, chain: int) -> str:
     return name
 
 
-def seed_state(nsdfg: dace.SDFG, chain: int, acc: str, seed: str, at: str) -> dace.SDFGState:
+def seed_state(
+    nsdfg: dace.SDFG, chain: int, acc: str, seed: str, at: str, language: dace.Language = dace.Language.Python
+) -> dace.SDFGState:
     """``acc = seed``, where ``seed`` is a literal, ``'init'`` (the chain's ``_scan_init[at]``) or ``'first'``
     (the chain's input at ``at``)."""
     reads = {}
@@ -950,7 +964,9 @@ def seed_state(nsdfg: dace.SDFG, chain: int, acc: str, seed: str, at: str) -> da
     elif seed == "first":
         reads[X] = Memlet(element(nsdfg, in_connector(chain), at))
     code = f"{ACC} = {X}" if reads else f"{ACC} = {seed}"
-    return tasklet_state(nsdfg, f"seed_{chain}", code, reads, {ACC: Memlet(f"{acc}[0]")})
+    if language is dace.Language.CPP:
+        code += ";"
+    return tasklet_state(nsdfg, f"seed_{chain}", code, reads, {ACC: Memlet(f"{acc}[0]")}, language)
 
 
 def position_loop(nsdfg: dace.SDFG, node: "Scan", accs: list[str], bounds: tuple[str, str, str]) -> LoopRegion:
@@ -974,8 +990,7 @@ def position_loop(nsdfg: dace.SDFG, node: "Scan", accs: list[str], bounds: tuple
 def chain_seed(node: "Scan", chain: int) -> str:
     """How a unit-stride chain seeds its accumulator, per :func:`seed_state`: the wired init, the identity, or
     -- inclusive ``min`` / ``max`` with neither -- the first element, which the combine then leaves alone."""
-    # a single exclusive chain seeds from its identity, not its init, exactly as the sequential loop does
-    if _has_init(node, chain) and not (node.chains == 1 and node.exclusive):
+    if _has_init(node, chain):
         return "init"
     if node.op is ScanOp.AFFINE:
         return "0"
@@ -1038,8 +1053,10 @@ def pure_scan_sdfg(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> dace
         return nsdfg
     accs = [accumulator(nsdfg, chain) for chain in range(node.chains)]
     seeds = [chain_seed(node, chain) for chain in range(node.chains)]
+    # an ``identity`` spelled as text is a C++ literal
+    language = dace.Language.CPP if isinstance(node.identity, str) else dace.Language.Python
     blocks: list[ControlFlowBlock] = [
-        seed_state(nsdfg, chain, acc, seed, "0") for chain, (acc, seed) in enumerate(zip(accs, seeds))
+        seed_state(nsdfg, chain, acc, seed, "0", language) for chain, (acc, seed) in enumerate(zip(accs, seeds))
     ]
     blocks.append(position_loop(nsdfg, node, accs, ("0", n, "1")))
     if "first" in seeds and symbolic.issymbolic(symbolic.pystr_to_symbolic(n)):
@@ -1079,7 +1096,7 @@ class ExpandPure(ExpandTransformation):
         if node.op is ScanOp.AFFINE:
             refuse_widening(node, in_desc, out_desc, "op=AFFINE")
             if _is_length_one(node, state):
-                return degenerate_affine_tasklet(node)
+                return degenerate_affine_tasklet(node, state)
             return pure_scan_sdfg(node, state, sdfg)
         if node.chains > 1:
             refuse_widening(node, in_desc, out_desc, "chains > 1")
@@ -1166,7 +1183,11 @@ class ExpandCPU(ExpandTransformation):
         for edge in [*state.in_edges(node), *state.out_edges(node)]:
             if not edge.data.is_empty() and operand_step(edge, sdfg) is None:
                 return f"operand {edge.data} has no single step from element to element"
-        return overwritten_chain(node, state)
+        for reader, writer, read, written in overwritten_chains(node, state):
+            # position by position, reading every chain before writing any, is right only for the same elements
+            if read.subset != written.subset:
+                return f"output {written} of chain {writer} shifts over the operand {read} of chain {reader}"
+        return None
 
     @staticmethod
     def expansion(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG):
@@ -1179,6 +1200,9 @@ class ExpandCPU(ExpandTransformation):
         from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_is_sequential
 
         stepped = scattered_operand(node, state, sdfg) is not None
+        # One chain writes what another reads: one loop steps every chain, reading all of them before it writes
+        if overwritten_chains(node, state):
+            return ExpandPure.delegate(node, state, sdfg)
         if libnode_is_sequential(node, state, sdfg):
             # Already inside an OpenMP region or a loop: one thread's loop. The naked-loop shape walks contiguous
             # operands only
@@ -1203,7 +1227,7 @@ class ExpandCPU(ExpandTransformation):
         if node.op is ScanOp.AFFINE:
             refuse_widening(node, in_desc, out_desc, "op=AFFINE")
             if _is_length_one(node, state):
-                return degenerate_affine_tasklet(node)
+                return degenerate_affine_tasklet(node, state)
             return affine_tasklet(node, out_desc, _resolve_length(node, state, sdfg))
         if node.chains > 1:
             refuse_widening(node, in_desc, out_desc, "chains > 1")
@@ -1226,7 +1250,7 @@ class ExpandCPU(ExpandTransformation):
                 f"{INPUT_CONNECTOR_NAME}, {OUTPUT_CONNECTOR_NAME}, ({n_expr}), ({stride_expr}){seeds});"
             )
         elif node.exclusive:
-            seed = _identity_expr(node, out_desc)
+            seed = INIT_CONNECTOR_NAME if _has_init(node) else _identity_expr(node, out_desc)
             call = (
                 f"::dace::scan::exclusive_{suffix}("
                 f"{INPUT_CONNECTOR_NAME}, {INPUT_CONNECTOR_NAME} + ({n_expr}), "
@@ -1486,7 +1510,8 @@ def block_refusal(node: "Scan", state: dace.SDFGState | None = None, sdfg: dace.
         return "an exclusive scan has unit stride."
     if strided and node.op is not ScanOp.AFFINE and _has_init(node):
         return "a strided scan of a scalar op takes no ``_scan_init``."
-    if node.exclusive and node.identity is None and _OP_TO_IDENTITY_CPP[node.op] is None:
+    unseeded = any(not _has_init(node, chain) for chain in range(node.chains))
+    if node.exclusive and unseeded and node.identity is None and _OP_TO_IDENTITY_CPP[node.op] is None:
         return f"an exclusive {node.op.value!r} scan needs an ``identity``."
     if state is None:
         return None
@@ -1777,7 +1802,25 @@ class ExpandCUDA(ExpandTransformation):
         for chain in range(node.chains):
             in_conn, out_conn = in_connector(chain), out_connector(chain)
             seed_param, seed_expr, seed_actual, seed_prologue = "", "", "", ""
-            if node.exclusive:
+            if node.exclusive and _has_init(node, chain):
+                # The seed has the output's type (validated). cub takes it by value, so a device-resident one is
+                # read back on the scan's stream, after whatever wrote it
+                desc = required(seed_desc(node, state, sdfg, chain))
+                call = "ExclusiveScan"
+                extra = ", __sc_seed"
+                seed_actual = f", {init_connector(chain)}"
+                if desc.storage in GPU_RESIDENT_STORAGES:
+                    seed_param = f", const {out_ctype}* __sc_init"
+                    seed_prologue = (
+                        f"    {out_ctype} __sc_seed;\n"
+                        f"    gpuError_t _sc_read = gpuMemcpyAsync(&__sc_seed, __sc_init, sizeof({out_ctype}), "
+                        f"gpuMemcpyDeviceToHost, __sc_stream);\n"
+                        f"    if (_sc_read == gpuSuccess) _sc_read = gpuStreamSynchronize(__sc_stream);\n"
+                        f"    if (_sc_read != gpuSuccess) return _sc_read;\n"
+                    )
+                else:
+                    seed_param = f", {out_ctype} __sc_seed"
+            elif node.exclusive:
                 # The OUTPUT descriptor, not the input: this argument is what fixes cub's accumulator
                 # width, and on a widening scan the accumulator is the output's type.
                 seed_expr = _identity_expr(node, out_desc)

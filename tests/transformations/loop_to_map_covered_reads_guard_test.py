@@ -301,5 +301,79 @@ def test_each_axis_has_to_hold_unless_nothing_is_read():
     assert holds([4, 5, 0, 6], [3, 2, 0, 0])
 
 
+@dace.program
+def read_under_two_guards(a: dace.float64[B, N], out: dace.float64[B, N], block: dace.int64[4], index: dace.int64[4]):
+    """The read is made where ``index[2]`` is a position of ``block`` and ``block`` is positive there."""
+    row = np.empty(N)
+    start, start_2, k = index[0], index[1], index[2]
+    for b in range(B):
+        low = start if b == 0 else 0
+        for i in range(low, N):
+            row[i] = 2.0 * a[b, i]
+        if k < 4:
+            if block[k] > 0:
+                low_2 = start_2 if b == 0 else 0
+                for i in range(low_2, N):
+                    out[b, i] = row[i] + 1.0
+
+
+# Reproducer (never remove): the test ahead of the loop evaluated the guards of a read inner one first, so
+# ``block[k] > 0`` indexed out of bounds where ``k < 4`` does not hold
+def test_an_inner_guard_is_tested_only_where_the_outer_one_holds():
+    holds = guard_of(read_under_two_guards)
+    assert holds([1, 1, 1, 1], [3, 2, 10**8, 0])
+    assert not holds([1, 1, 1, 1], [3, 2, 1, 0])
+    assert holds([1, 0, 1, 1], [3, 2, 1, 0])
+
+
+@dace.program
+def read_in_a_loop_under_a_guard(
+    a: dace.float64[B, N], out: dace.float64[B, N], block: dace.int64[4], index: dace.int64[4]
+):
+    """``index[3]`` sweeps add the buffer, each where ``block`` is positive at ``index[2]``."""
+    row = np.empty(N)
+    start, start_2, k, sweeps = index[0], index[1], index[2], index[3]
+    for b in range(B):
+        low = start if b == 0 else 0
+        for i in range(low, N):
+            row[i] = 2.0 * a[b, i]
+        for sweep in range(sweeps):
+            if block[k] > 0:
+                low_2 = start_2 if b == 0 else 0
+                for i in range(low_2, N):
+                    out[b, i] = out[b, i] + row[i]
+
+
+@dace.program
+def bound_read_under_a_guard(
+    a: dace.float64[B, N], out: dace.float64[B, N], block: dace.int64[4], index: dace.int64[4]
+):
+    """The end of the read columns is ``block`` at ``index[1]``, where that is a position of ``block``."""
+    row = np.empty(N)
+    stored, k = index[0], index[1]
+    for b in range(B):
+        for i in range(stored):
+            row[i] = 2.0 * a[b, i]
+        if k < 4:
+            high = block[k]
+            for i in range(high):
+                out[b, i] = row[i] + 1.0
+
+
+# Reproducer (never remove): the test ahead of the loop indexed ``block[k]`` for a read in a loop that makes no trip
+def test_a_guard_in_a_loop_is_tested_only_where_the_loop_runs():
+    holds = guard_of(read_in_a_loop_under_a_guard)
+    assert holds([1, 1, 1, 1], [3, 2, 10**8, 0])
+    assert not holds([1, 1, 1, 1], [3, 2, 1, 2])
+
+
+# Reproducer (never remove): the test ahead of the loop compared a bound ``block[k]`` before ``k < 4``
+def test_a_bound_that_is_read_under_a_guard_is_compared_only_where_it_holds():
+    holds = guard_of(bound_read_under_a_guard)
+    assert holds([1, 5, 1, 1], [5, 10**8, 0, 0])
+    assert holds([1, 5, 1, 1], [5, 1, 0, 0])
+    assert not holds([1, 6, 1, 1], [5, 1, 0, 0])
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
