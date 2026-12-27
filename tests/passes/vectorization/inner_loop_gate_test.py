@@ -180,9 +180,10 @@ REAL_KERNEL_SHAPES = {
     # loops and ParallelizeLoops raises them again, so the maps carry the raised loops' labels.
     "adi": (
         [
+            # The sweep that begins with the fill of ``v`` takes the label of the fill
+            ("memsetLib_v_0_tasklet_map", "CPU_Multicore", 8, True),
+            ("memsetLib_v_0_tasklet_map__tile_main", "CPU_Multicore", 8, True),
             ("single_state_body_0_map", "CPU_Multicore", 8, True),
-            ("single_state_body_0_map", "CPU_Multicore", 8, True),
-            ("single_state_body_0_map__tile_main", "CPU_Multicore", 8, True),
             ("single_state_body_0_map__tile_main", "CPU_Multicore", 8, True),
             ("single_state_body_1_map", "CPU_Multicore", 8, True),
             ("single_state_body_1_map__tile_main", "CPU_Multicore", 8, True),

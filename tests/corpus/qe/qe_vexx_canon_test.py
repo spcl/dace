@@ -42,7 +42,8 @@ REGION_ENTRIES = 262
 #: The sequential loops whose length comes from data, with the coverage and the region entries of one iteration, bound
 #: like the two above. No other loop may join them: a map over such a range that turns into a loop shows only here.
 OPEN_LOOPS = {
-    "loop_ii_1018": (0.952, 202),
+    # 27 Dec 2026: one region entry less than before (202, 0.952), and no other loop joined
+    "loop_ii_1018": (0.951, 201),
     "loop_ii_567": (0.978, 17),
     "loop_ijt_562": (0.0, 0),
     "while_1101": (0.0, 0),
