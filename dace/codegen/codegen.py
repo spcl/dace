@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
+import copy
 import functools
 from collections.abc import Iterator
 from typing import Any
@@ -18,6 +19,8 @@ from dace.config import Config
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.sdfg import SDFG, infer_types, nodes
 from dace.sdfg.infer_types import mapped_symbol_types, same_scalar_kind
+from dace.sdfg.memlet_utils import unnamed_subset
+from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline
@@ -327,6 +330,43 @@ def sdfg_uses_gpu(sdfg: SDFG) -> bool:
     )
 
 
+def describe_resolutions_on_targets(sdfg: SDFG) -> None:
+    """Puts the memlet of every write-conflict-resolving copy on the container it writes. ``Memlet(data=source,
+    wcr=...)`` means the same, but conflict detection and the generators take the memlet's side for the written one:
+    they would add into the source, or miss that iterations share the target."""
+    for graph in sdfg.all_sdfgs_recursive():
+        for state in graph.states():
+            outer_edges = []
+            for edge in state.edges():
+                memlet = edge.data
+                if memlet.wcr is None:
+                    continue
+                path = state.memlet_path(edge)
+                source, target = path[0].src, path[-1].dst
+                if not (isinstance(source, nodes.AccessNode) and isinstance(target, nodes.AccessNode)):
+                    continue
+                if source.data == target.data or memlet.data != source.data:
+                    continue
+                # The end inside the scope holds the elements of one iteration, the other edges follow from it
+                leaves_scope = isinstance(path[0].dst, nodes.ExitNode)
+                if edge is not (path[0] if leaves_scope or len(path) == 1 else path[-1]):
+                    continue
+                memlet.try_initialize(graph, state, edge)
+                written = memlet.get_dst_subset(edge, state)
+                if written is None:
+                    written = unnamed_subset(memlet.subset, graph.arrays[target.data])
+                described = copy.deepcopy(memlet)
+                described.data, described.subset, described.other_subset = target.data, written, memlet.subset
+                edge.data = described
+                described.try_initialize(graph, state, edge)
+                if leaves_scope:
+                    outer_edges.append(path)
+            # Once every copy inside is described on its target, the edges of one exit connector agree
+            for path in outer_edges:
+                for inner, outer in zip(path, path[1:]):
+                    outer.data = propagate_memlet(state, inner.data, outer.src, True, connector=outer.src_conn[4:])
+
+
 def lower_implicit_copies(sdfg: SDFG) -> None:
     """Lift implicit copies to :class:`CopyLibraryNode` instances and expand them.
 
@@ -396,6 +436,8 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     if validate:
         sdfg.validate()
+
+    describe_resolutions_on_targets(sdfg)
 
     # An array read in a symbol mapping has no edge: no generator knows the container's name there, or hands it over
     LowerSymbolMappingReads().apply_pass(sdfg, {})

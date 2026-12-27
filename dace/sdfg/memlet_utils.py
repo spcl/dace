@@ -277,6 +277,16 @@ class MemletDict(dict[Memlet, T]):
             self._setkey(actual_key, value)
 
 
+def unnamed_subset(named: subsets.Subset, desc: data.Data) -> subsets.Subset:
+    """The subset of the side of a copy that its memlet does not name, on a container ``desc``: it starts at zero and
+    has the shape of the ``named`` side, or is all of ``desc`` where their dimensions differ."""
+    if named.dims() != len(desc.shape):
+        return subsets.Range.from_array(desc)
+    result = copy.deepcopy(named)
+    result.offset(named, True)
+    return result
+
+
 def memlet_to_map(
     edge: MultiConnectorEdge,
     state: SDFGState,
