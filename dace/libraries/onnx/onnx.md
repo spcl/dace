@@ -68,8 +68,8 @@ ONNX is an open standard for representing machine learning models, supported by 
 │  ┌──────────────────────────────────────────────────────┐   │
 │  │    ONNXModel (frontend/ml/onnx/importer.py)          │   │
 │  │  1. Load Model    → 4. Graph Construction            │   │
-│  │  2. Simplify      → 5. Weight Management             │   │
-│  │  3. Shape Infer   → 6. Compilation                   │   │
+│  │  2. Infer Shapes  → 5. Fold Constants                │   │
+│  │  3. Load Weights  → 6. Compilation                   │   │
 │  └──────────────────┬───────────────────────────────────┘   │
 └─────────────────────┼───────────────────────────────────────┘
                       │
@@ -117,9 +117,9 @@ ONNXModel.__init__()
        ↓
 2. shape_inference.infer_shapes() → Compute shapes
        ↓
-3. onnxsim.simplify() (optional) → Optimize ONNX graph
+3. Create SDFG structure
        ↓
-4. Create SDFG structure
+4. Load weights (initializers)
        ↓
 5. For each ONNX node:
    ├─→ get_onnx_node(op_type, version) → Retrieve node class
@@ -127,9 +127,9 @@ ONNXModel.__init__()
    ├─→ Add connectors from schema
    └─→ Create edges with memlets
        ↓
-6. Load weights (initializers)
+6. Handle outputs (scalar promotion, return arrays)
        ↓
-7. Handle outputs (scalar promotion, return arrays)
+7. Optionally fold constants and remove unused dataflow
        ↓
 8. Apply GPU transformations (if cuda=True)
        ↓
@@ -241,12 +241,18 @@ The `ONNXModel` class is the primary interface for importing and executing ONNX 
 #### Key Features
 
 - **Model Loading**: Loads models from files or ONNX protobuf objects
-- **Automatic Optimization**: Provides optional ONNX-level simplification
+- **Automatic Optimization**: Provides optional constant folding on the imported SDFG
 - **Shape Inference**: Handles dynamic and symbolic shapes automatically
 - **Weight Management**: Loads and manages model parameters efficiently
 - **Compilation**: Supports lazy or explicit compilation to optimized code
 - **Execution**: Provides direct `__call__` interface with NumPy/PyTorch tensors
 - **GPU Support**: Automatic GPU transformation when `cuda=True`
+
+With `onnx_simplify=True`, DaCe folds deterministic, single-output operations
+whose inputs are weights. It can also compute `Shape` and `Size` from static
+descriptors. Folding runs on the SDFG before GPU transformations and expansion.
+The ONNX graph with inferred shapes remains available through `ONNXModel.model`.
+Set `onnx_simplify=False` to inspect the SDFG before folding.
 
 #### Constructor Signature
 
@@ -272,7 +278,7 @@ class ONNXModel:
             cuda: Enable GPU execution
             apply_strict: Strict ONNX validation
             auto_optimize: Apply DaCe optimizations on first run
-            onnx_simplify: Apply onnx-simplifier before import
+            onnx_simplify: Fold constants on the imported SDFG before expansion
             infer_shapes: Run shape inference
             auto_merge: Auto-merge conflicting symbolic shapes
         """
@@ -483,46 +489,38 @@ Provides bidirectional conversion between ONNX, DaCe, NumPy, and PyTorch type sy
 └──────────────────────┬──────────────────────────────────┘
                        ▼
 ┌─────────────────────────────────────────────────────────┐
-│ Phase 3: ONNX-Level Optimization (optional)              │
+│ Phase 3: SDFG and weight setup                          │
 ├─────────────────────────────────────────────────────────┤
-│ 1. Apply onnxsim.simplify()                             │
-│    - Constant folding                                    │
-│    - Dead code elimination                               │
-│    - Operator fusion                                     │
-│ 2. Validate optimization preserves semantics            │
+│ 1. Register graph inputs and outputs                    │
+│ 2. Load initializers as PyTorch tensors in self.weights │
+│ 3. Create non-transient arrays for weights              │
 └──────────────────────┬──────────────────────────────────┘
                        ▼
 ┌─────────────────────────────────────────────────────────┐
 │ Phase 4: SDFG Construction                               │
 ├─────────────────────────────────────────────────────────┤
-│ 1. Create empty SDFG with initial state                 │
-│ 2. Register inputs/outputs as data descriptors          │
-│ 3. For each ONNX node:                                  │
+│ 1. For each ONNX node:                                  │
 │    a. Get node class from registry                      │
 │    b. Extract and convert attributes                    │
 │    c. Create node instance                              │
 │    d. Add input/output connectors                       │
 │    e. Create AccessNodes for data                       │
 │    f. Add edges with memlets                            │
-│ 4. Handle special cases (Constants, Identities)         │
+│ 2. Register Constant outputs as weights                 │
 └──────────────────────┬──────────────────────────────────┘
                        ▼
 ┌─────────────────────────────────────────────────────────┐
-│ Phase 5: Weight Management                               │
+│ Phase 5: Output handling                                │
 ├─────────────────────────────────────────────────────────┤
-│ 1. Load initializers (weights/biases) from ONNX         │
-│ 2. Convert to PyTorch tensors                           │
-│ 3. Store in self.weights dictionary                     │
-│ 4. Create corresponding DaCe arrays (non-transient)     │
+│ 1. Promote scalar outputs to arrays on the CPU          │
+│ 2. Create return arrays and the copy-out state          │
 └──────────────────────┬──────────────────────────────────┘
                        ▼
 ┌─────────────────────────────────────────────────────────┐
-│ Phase 6: Output Handling                                 │
+│ Phase 6: SDFG constant folding (optional)               │
 ├─────────────────────────────────────────────────────────┤
-│ 1. Promote scalars to arrays (CPU only)                 │
-│ 2. Create return arrays (__return, __return_0, etc.)    │
-│ 3. Add copy-out state for outputs                       │
-│ 4. Fuse states for efficiency                           │
+│ 1. Evaluate constant ONNX nodes as model weights        │
+│ 2. Remove unused computations and weights               │
 └──────────────────────┬──────────────────────────────────┘
                        ▼
 ┌─────────────────────────────────────────────────────────┐
