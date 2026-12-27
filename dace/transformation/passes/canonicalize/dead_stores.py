@@ -24,7 +24,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.node_order import orders_a_removal_loses
-from dace.sdfg.propagation import propagate_memlets_nested_sdfg, propagate_memlets_scope
+from dace.sdfg.propagation import connector_offset_shift, propagate_memlets_nested_sdfg, propagate_memlets_scope
 from dace.sdfg.sdfg import InterstateEdge, interstate_bound_names, memoize_facts
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -2292,11 +2292,10 @@ def nested_store_liveness(
     if inner_desc is None or outer_desc is None:
         return []
     # ``rows`` index the container; the nest indexes it from the origin of its own descriptor (``offset``)
-    if len(inner_desc.shape) == len(outer_desc.shape):
-        shift = outer_desc.offset[axis] - inner_desc.offset[axis]
-        rows = (rows[0] + shift, rows[1] + shift)
-    elif any(offset != 0 for offset in (*inner_desc.offset, *outer_desc.offset)):
+    shift = connector_offset_shift(inner_desc, outer_desc, nested.symbol_mapping)
+    if shift is None:
         return []
+    rows = (rows[0] - shift[axis], rows[1] - shift[axis])
     names = [str(s) for bound in rows for s in symbolic.pystr_to_symbolic(str(bound)).free_symbols]
     if any(str(nested.symbol_mapping.get(part)) != part for part in names):
         return []

@@ -1968,7 +1968,8 @@ class LevelLoop:
 
     def reads(self, state: SDFGState, edge: Any, order: str) -> OrderedSet | None:
         """The patterns of the reads behind ``edge``: a direct read, or one map scope over one nested SDFG."""
-        from dace.transformation.interstate.loop_to_map import nested_bindings  # avoid an import loop
+        # avoid an import loop
+        from dace.transformation.interstate.loop_to_map import connector_shift, nested_bindings
 
         if not isinstance(edge.dst, (nodes.MapEntry, nodes.NestedSDFG)):
             return self.read_at(edge.data.get_src_subset(edge, state), self.iterators(state, None), [], order)
@@ -1991,6 +1992,9 @@ class LevelLoop:
                 },
             ]
             iterators = self.iterators(state, entry)
+            shift = connector_shift(nested, inner.dst_conn)
+            if shift is None:
+                return None
             for block in nested.sdfg.all_control_flow_blocks():
                 if not isinstance(block, SDFGState):
                     if any(m.data == inner.dst_conn for m in block.get_meta_read_memlets()):
@@ -2006,7 +2010,10 @@ class LevelLoop:
                             continue
                         if isinstance(read.dst, (nodes.MapEntry, nodes.NestedSDFG)):
                             return None
-                        patterns = self.read_at(read.data.get_src_subset(read, block), iterators, layers, order)
+                        subset = read.data.get_src_subset(read, block)
+                        if subset is not None and any(shift):
+                            subset = subset.offset_new(shift, False)
+                        patterns = self.read_at(subset, iterators, layers, order)
                         if patterns is None:
                             return None
                         found |= patterns

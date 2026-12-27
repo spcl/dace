@@ -12,7 +12,7 @@ import itertools
 import math
 import warnings
 from collections import deque
-from typing import TYPE_CHECKING, Optional, cast
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 import sympy
 from sympy.concrete.summations import Sum
@@ -1498,6 +1498,20 @@ def _propagate_state_border_memlets(state: "SDFGState", border_memlets, arrays, 
             )
 
 
+def connector_offset_shift(
+    inner_desc: data.Data, outer_desc: data.Data, symbol_mapping: dict[str, Any]
+) -> list[symbolic.SymbolicType] | None:
+    """What to add per axis to a nest's index of the connector ``inner_desc`` to get the index of the container
+    ``outer_desc``: the difference of their ``offset``. ``None`` where the ranks differ and an offset is nonzero."""
+    if len(inner_desc.shape) != len(outer_desc.shape):
+        if any(off != 0 for off in (*inner_desc.offset, *outer_desc.offset)):
+            return None
+        return [0] * max(len(inner_desc.shape), len(outer_desc.shape))
+    replacements = symbolic.symbol_replacements(symbol_mapping)
+    inner = [symbolic.replace_symbols(pystr_to_symbolic(off), replacements) for off in inner_desc.offset]
+    return [ioff - ooff for ioff, ooff in zip(inner, outer_desc.offset)]
+
+
 def _propagate_nsdfg_border_edge(
     edge: gr.MultiConnectorEdge[Memlet], internal_memlet: Memlet, parent_sdfg: "SDFG", sdfg: "SDFG", connector: str
 ) -> Memlet:
@@ -1527,10 +1541,8 @@ def _propagate_nsdfg_border_edge(
     # The connector may keep an ``offset`` of its own -- the origin of the index space the memlets inside are written
     # in, e.g., to keep one-based indices -- so they are restated in the container's
     if isinstance(inner_desc, data.Array) and isinstance(outer_desc, data.Array) and result.subset is not None:
-        replacements = symbolic.symbol_replacements(sdfg.parent_nsdfg_node.symbol_mapping)
-        inner_offset = [symbolic.replace_symbols(pystr_to_symbolic(off), replacements) for off in inner_desc.offset]
-        shift = [ioff - ooff for ioff, ooff in zip(inner_offset, outer_desc.offset)]
-        if any(off != 0 for off in shift):
+        shift = connector_offset_shift(inner_desc, outer_desc, sdfg.parent_nsdfg_node.symbol_mapping)
+        if any(shift):
             result.subset.offset(shift, False)
     return result
 

@@ -1081,7 +1081,8 @@ def test_symbol_mapping_applies_to_typed_inner_symbols():
     state = outer.add_state()
     nsdfg = state.add_nested_sdfg(inner, {"x"}, set(), symbol_mapping={"M": "K + 1"})
     subset = dace.subsets.Range([(dace.symbol("M", dace.int64), dace.symbol("M", dace.int64), 1)])
-    result = _through_symbol_mapping(subset, nsdfg)
+    state.add_edge(state.add_read("x"), None, nsdfg, "x", dace.Memlet("x[0:10]"))
+    result = _through_symbol_mapping(subset, nsdfg, "x")
     assert {str(sym) for sym in result.ndrange()[0][0].free_symbols} == {"K"}
 
 

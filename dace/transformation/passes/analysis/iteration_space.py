@@ -269,6 +269,9 @@ def _constant_atom(atom: ast.expr, info: IterationSpace, max_enumeration: int) -
     names = set(symbolic.symbols_in_ast(atom))
     if not names <= set(constants) | {itervar}:
         return None
+    # The values below are indexed as stored: a table with an ``offset`` is read elsewhere than its index says
+    if any(name in info.repository.arrays and any(info.repository.arrays[name].offset) for name in names):
+        return None
 
     if itervar not in names:
         # Loop-invariant constant expression: a tautology or a contradiction.

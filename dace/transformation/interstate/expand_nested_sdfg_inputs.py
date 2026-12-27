@@ -35,6 +35,7 @@ from dace.properties import make_properties
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.propagation import connector_offset_shift
 from dace.sdfg.sdfg import interstate_bound_names, scope_bound_names
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.subsets import Range, as_range
@@ -123,6 +124,22 @@ def _container_window(
     if inner_desc.is_equivalent(outer_desc, symbol_mapping=nsdfg_node.symbol_mapping):
         return _full_subset(sdfg, outer_name), [False] * len(outer_desc.shape)
     return outer_subset, [(e + 1 - b) // s == 1 for (b, e, s) in as_range(outer_subset).ranges]
+
+
+def counts_from_another_origin(state: SDFGState, nsdfg_node: nodes.NestedSDFG) -> bool:
+    """Whether a connector's ``offset`` moves its indices away from what ``apply`` restates them by: the container's
+    own for a whole container, the window's begin for a window."""
+    for edge in (*state.in_edges(nsdfg_node), *state.out_edges(nsdfg_node)):
+        conn = edge.dst_conn if edge.dst is nsdfg_node else edge.src_conn
+        inner = nsdfg_node.sdfg.arrays.get(conn)
+        outer = state.sdfg.arrays.get(edge.data.data)
+        if inner is None or outer is None:
+            continue
+        whole = inner.is_equivalent(outer, symbol_mapping=nsdfg_node.symbol_mapping)
+        shift = connector_offset_shift(inner, outer, nsdfg_node.symbol_mapping) if whole else inner.offset
+        if shift is None or any(shift):
+            return True
+    return False
 
 
 def passed_deeper(sdfg: SDFG, name: str) -> bool:
@@ -758,7 +775,7 @@ class ExpandNestedSDFGInputs(transformation.SingleStateTransformation):
 
     def can_be_applied(self, state: SDFGState, expr_index, sdfg: SDFG, permissive=False) -> bool:
         nsdfg_node = self.nested_sdfg
-        if nsdfg_node.no_inline:
+        if nsdfg_node.no_inline or counts_from_another_origin(state, nsdfg_node):
             return False
         # Refuse when every in/out edge already reads the full outer array -- nothing to widen,
         # and re-applying would spin ``apply_transformations_repeated`` forever.

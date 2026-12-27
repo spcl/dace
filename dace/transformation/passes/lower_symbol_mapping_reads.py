@@ -17,6 +17,7 @@ import sympy
 from dace import SDFG, InterstateEdge, Memlet, data, dtypes, properties, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.graph import SubgraphView
+from dace.sdfg.propagation import connector_offset_shift
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
@@ -116,11 +117,19 @@ class LowerSymbolMappingReads(ppl.Pass):
         """The connector of ``node`` that hands in all of the caller's array ``name``, new if there is none."""
         desc = state.sdfg.arrays[name]
         whole = Memlet.from_array(name, desc)
+
+        def as_outside(conn: str) -> bool:
+            # The indices are the caller's, so the connector must count from the same origin
+            shift = connector_offset_shift(node.sdfg.arrays[conn], desc, node.symbol_mapping)
+            return shift is not None and not any(shift)
+
         for edge in state.in_edges(node):
-            if edge.data.data == name and edge.data.subset == whole.subset:
+            if edge.data.data == name and edge.data.subset == whole.subset and as_outside(edge.dst_conn):
                 return edge.dst_conn
         written = [
-            edge for edge in state.out_edges(node) if edge.data.data == name and edge.data.subset == whole.subset
+            edge
+            for edge in state.out_edges(node)
+            if edge.data.data == name and edge.data.subset == whole.subset and as_outside(edge.src_conn)
         ]
         if written:
             conn = written[0].src_conn

@@ -1131,6 +1131,17 @@ def test_symbols_with_assumptions(use_map: bool, dtype: dace.typeclass) -> None:
     assert np.allclose(b, expected)
 
 
+# Reproducer (never remove): a constant table with an offset was indexed without it, the loop ran other iterations
+def test_constant_table_with_an_offset_keeps_its_iterations():
+    table = np.zeros(20, dtype=np.int64)
+    table[5:11] = 1
+    sdfg = _make_sdfg("C[i] > 0", condition="i < 19", constants={"C": table})
+    sdfg.add_array("C", [20], dace.int64, offset=[1])
+    LoopRangeReduction().apply_pass(sdfg, {})
+    b = _run(sdfg, N=20, M=20, C=table)
+    np.testing.assert_array_equal(b, np.where(np.append(table[1:], 0) > 0, np.arange(20.0) + 1, 0))
+
+
 if __name__ == "__main__":
     import sys
 

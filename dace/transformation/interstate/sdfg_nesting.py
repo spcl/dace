@@ -809,6 +809,13 @@ class InlineSDFG(transformation.SingleStateTransformation):
                 and list(array.offset) != list(sdfg.arrays[edge.data.data].offset)
             ):
                 reshapes.add(aname)
+                # A connector that is the whole container is no window of the edge's subset: its indices count
+                # from the container's first element, whatever the edge names, and so must the view's
+                container = sdfg.arrays[edge.data.data]
+                if array.is_equivalent(container):
+                    for bound_edge in (inputs.get(aname), outputs.get(aname)):
+                        if bound_edge is not None:
+                            bound_edge.data.subset = subsets.Range.from_array(container)
         # Among the nodes needing reshapes are any input/output nodes directly being used by library nodes. The shape
         # influences the behavior of the access nodes and thus the reshapes through views are necessary.
         for node in nstate.nodes():

@@ -23,6 +23,7 @@ from dace.optionals import required
 from dace.sdfg import nodes, tasklet_utils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.propagation import connector_offset_shift
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     ConditionalBlock,
@@ -498,10 +499,18 @@ def nested_bindings(
         desc = node.sdfg.arrays.get(conn)
         begins = [as_loop_names(begin, mapping) for begin, _, _ in required(edge.data.subset).ndrange()]
         # A connector that is the whole container (No-View) is indexed in the container's own coordinates.
-        if desc is not None and desc.is_equivalent(state.sdfg.arrays[edge.data.data], node.symbol_mapping):
+        container = state.sdfg.arrays[edge.data.data]
+        whole = desc is not None and desc.is_equivalent(container, node.symbol_mapping)
+        if whole:
             begins = [sympy.Integer(0)] * len(begins)
         if desc is None or len(desc.shape) != len(begins) or (outer_offset and len(outer_offset) != len(begins)):
             continue
+        # A window counts from its begin only when its own offset is zero
+        shift = connector_offset_shift(desc, container, node.symbol_mapping) if whole else list(desc.offset)
+        if shift is None or (not whole and any(shift)):
+            continue
+        if any(shift):
+            begins = [begin + as_loop_names(move, mapping) for begin, move in zip(begins, shift, strict=True)]
         inner_arrays[conn] = (outer, tuple(b + outer_offset[d] if outer_offset else b for d, b in enumerate(begins)))
     inner_mapping = {name: as_loop_names(value, mapping) for name, value in node.symbol_mapping.items()}
     return inner_arrays, inner_mapping

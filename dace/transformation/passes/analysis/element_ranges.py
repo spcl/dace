@@ -25,6 +25,7 @@ import sympy
 from dace import SDFG, dtypes, symbolic
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.propagation import connector_offset_shift
 from dace.sdfg.state import SDFGState, is_read, is_written
 from dace.transformation.passes.analysis.array_facts import (
     SELECTS,
@@ -261,8 +262,16 @@ def outward(sdfg: SDFG, name: str) -> tuple[SDFG, str, list[Any] | None, dict[st
     if not isinstance(source, nodes.AccessNode):
         return None
     mapping = {str(k): symbolic.pystr_to_symbolic(str(v)) for k, v in node.symbol_mapping.items()}
-    whole = sdfg.arrays[name].shape == parent.sdfg.arrays[source.data].shape
-    start = None if whole else [plain(b) for b, _, _ in feeds[0].data.subset]
+    desc, container = sdfg.arrays[name], parent.sdfg.arrays[source.data]
+    whole = desc.shape == container.shape
+    shift = connector_offset_shift(desc, container, node.symbol_mapping)
+    # A window with an origin of its own has no index in the array
+    if shift is None or (not whole and any(shift)):
+        return None
+    if whole:
+        start = [plain(s) for s in shift] if any(shift) else None
+    else:
+        start = [plain(b) for b, _, _ in feeds[0].data.subset]
     return parent.sdfg, source.data, start, mapping
 
 
@@ -442,7 +451,14 @@ def scatter_rows(state: SDFGState, edge: Any) -> list[Interval] | None:
                 return None
             mapping = {str(k): symbolic.pystr_to_symbolic(str(v)) for k, v in nsdfg.symbol_mapping.items()}
             argument = by_name(plain(index), mapping)
-            if inner.arrays[array].shape != state.sdfg.arrays[source.data].shape:
+            desc, container = inner.arrays[array], state.sdfg.arrays[source.data]
+            whole = desc.shape == container.shape
+            shift = connector_offset_shift(desc, container, nsdfg.symbol_mapping)
+            if shift is None or (not whole and any(shift)):
+                return None
+            if any(shift):
+                argument = plain(shift[0]) + argument
+            if not whole:
                 argument = plain(feeds[0].data.subset[0][0]) + argument  # the connector is a window of the array
             found = element_ranges(state.sdfg, source.data, [sympy.Symbol("__at", integer=True)], kept=kept)
         if found is None:

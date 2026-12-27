@@ -566,7 +566,11 @@ def read_in_kernel_sdfg(
         mapping = {
             symbolic.pystr_to_symbolic(k): symbolic.pystr_to_symbolic(str(v)) for k, v in node.symbol_mapping.items()
         }
-        offset = [0] * len(window) if spans_whole(node, inner.arrays[container], outer_desc) else window.min_element()
+        whole = spans_whole(node, inner.arrays[container], outer_desc)
+        shift = propagation.connector_offset_shift(inner.arrays[container], outer_desc, node.symbol_mapping)
+        if shift is None or (not whole and any(shift)):
+            return None
+        offset = shift if whole else window.min_element()
         idx = [begin + symbolic.pystr_to_symbolic(i).subs(mapping) for begin, i in zip(offset, idx)]
         container = bound[0].data.data
     return container, idx
