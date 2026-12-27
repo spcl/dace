@@ -664,12 +664,18 @@ def test_dde_keeps_initialization_of_accumulation():
 
 
 @pytest.mark.parametrize("is_read", (False, True))
-def test_dde_local_in_scope(is_read):
+@pytest.mark.parametrize("in_loop", (False, True))
+def test_dde_local_in_scope(in_loop, is_read):
     """An empty memlet to the scope exit does not keep data alive, unless another node reads the data."""
-    sdfg = dace.SDFG(f"dde_local_in_scope_{is_read}")
+    sdfg = dace.SDFG(f"dde_local_in_scope_{in_loop}_{is_read}")
     sdfg.add_array("a", [20], dace.float64)
     sdfg.add_scalar("local", dace.float64, transient=True)
-    state = sdfg.add_state()
+    if in_loop:
+        loop = LoopRegion("loop", "k < 2", "k", "k = 0", "k = k + 1")
+        sdfg.add_node(loop, is_start_block=True)
+        state = loop.add_state(is_start_block=True)
+    else:
+        state = sdfg.add_state()
     entry, exit_node = state.add_map("map", {"i": "0:20"})
     compute = state.add_tasklet("compute", {}, {"used", "unused"}, "used = i; unused = i + 1")
     local = state.add_access("local")
@@ -728,3 +734,6 @@ if __name__ == "__main__":
     test_dde_loop_condition()
     test_dde_keeps_data_written_through_live_view()
     test_dde_keeps_initialization_of_accumulation()
+    for in_loop in (False, True):
+        for is_read in (False, True):
+            test_dde_local_in_scope(in_loop, is_read)
