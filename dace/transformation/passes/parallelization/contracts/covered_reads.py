@@ -132,17 +132,12 @@ def holding_condition(loop: LoopRegion, read: MissedRead, by_value: Callable[[st
     if not least:
         return None
     met = [f"({' and '.join(f'({order})' for order in sorted(choice)) or 'True'})" for choice in least]
-    never, complete = unreached(loop, read, by_value)
-    # A bound may be read from an array, where the program indexes it only under the conditions of the read: such a
-    # choice stands behind them, all of them
-    indexed = [any(may_overrun(loop.sdfg, order) for order in choice) for choice in least]
-    met = [
-        f"({' and '.join(f'({order})' for order in sorted(choice)) or 'True'})"
-        for choice, reads in zip(least, indexed)
-        if complete or not reads
-    ]
+    never, unused_complete = unreached(loop, read, by_value)
+    met = [f"({' and '.join(f'({order})' for order in sorted(choice)) or 'True'})" for choice in least]
     stated_never = [] if never is None else [never]
-    return " or ".join([*stated_never, *met] if any(indexed) else [*met, *stated_never]) or None
+    # A bound read from an array for every iteration alike is indexed only behind the conditions of the read
+    indexed = any(may_overrun(loop.sdfg, order) for choice in least for order in choice)
+    return " or ".join([*stated_never, *met] if indexed else [*met, *stated_never])
 
 
 def may_overrun(sdfg: SDFG, text: str) -> bool:
@@ -220,6 +215,11 @@ def ahead_of_loop(
         named.add(value)
     others = {test: sympy.false if isinstance(test, sympy.Eq) else sympy.true for test in tests}
     clauses = [ordered(low.xreplace(others), high.xreplace(others))]
+    # The program indexes a bound only where the read is made. The clause of all other iterations relies on the test
+    # that the read is never made, and there may be none beside the named ones. The clause of a named one states its
+    # conditions itself
+    if may_overrun(loop.sdfg, clauses[0]) and (named or not unreached(loop, read, by_value)[1]):
+        return None
     for value in named:
         # The iteration ``value`` may lie outside the loop, or skip the read
         ends = [(value, start), (last, value)]
@@ -229,9 +229,11 @@ def ahead_of_loop(
             text = by_value(condition)
             return None if text is None else symbolic.symstr(symbolic.pystr_to_symbolic(text).subs(counter, value))
 
-        never, unused_complete = unreached(loop, read, at_iteration)
+        never, complete = unreached(loop, read, at_iteration)
         skipped += [] if never is None else [never]
         there = ordered(low.subs(counter, value), high.subs(counter, value))
+        if not complete and may_overrun(loop.sdfg, there):
+            return None
         clauses.append("True" if there == "True" else " or ".join([*skipped, there]))
     clauses = [clause for clause in dict.fromkeys(clauses) if clause != "True"]
     if not all(fixed_ahead(loop, clause) for clause in clauses):
