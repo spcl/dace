@@ -19,16 +19,22 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.utils import data_in_edges, data_out_edges
 
 
-def copy_map_input(state: SDFGState, exit_node: nodes.MapExit) -> MultiConnectorEdge[Memlet] | None:
+def copy_map_input(
+    state: SDFGState, exit_node: nodes.MapExit, ordered: bool = False
+) -> MultiConnectorEdge[Memlet] | None:
     """The one edge into the copy map that ``exit_node`` closes, from an access node of the data it names, when the
     map's body is one copy tasklet (``_out = _in``, as ``ExpandFillCopy`` leaves a copy) with one input and one
-    output; else ``None``."""
+    output; else ``None``. A copy an empty memlet orders is refused, as a caller that removes the map would lose the
+    order; ``ordered`` admits it, for a caller that only reads the map."""
     entry = state.entry_node(exit_node)
     body = state.scope_children()[entry]
     tasklets = [n for n in body if isinstance(n, nodes.Tasklet)]
     if len(body) != 2 or len(tasklets) != 1 or tasklets[0].code.as_string.strip() != "_out = _in":
         return None
-    ins, outs = state.in_edges(entry), state.out_edges(exit_node)
+    if ordered:
+        ins, outs = data_in_edges(state, entry), data_out_edges(state, exit_node)
+    else:
+        ins, outs = state.in_edges(entry), state.out_edges(exit_node)
     if len(ins) != 1 or len(outs) != 1 or outs[0].data.wcr is not None:
         return None
     if not isinstance(ins[0].src, nodes.AccessNode) or ins[0].data.data != ins[0].src.data:

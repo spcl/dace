@@ -135,8 +135,8 @@ def copy_map_edge(state: SDFGState, edge: Any) -> bool:
     """Whether ``edge`` feeds or leaves a copy map (:func:`copy_map_input`): its outer memlet is exactly the elements
     the copy accesses, as a copy edge's is."""
     if isinstance(edge.dst, nodes.MapEntry):
-        return copy_map_input(state, state.exit_node(edge.dst)) is edge
-    return isinstance(edge.src, nodes.MapExit) and copy_map_input(state, edge.src) is not None
+        return copy_map_input(state, state.exit_node(edge.dst), ordered=True) is edge
+    return isinstance(edge.src, nodes.MapExit) and copy_map_input(state, edge.src, ordered=True) is not None
 
 
 def state_relations(

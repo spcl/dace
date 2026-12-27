@@ -11,7 +11,7 @@ from dace import data as dt
 from dace.sdfg.sdfg import interstate_bound_names
 from dace.transformation.passes.bound_data_dependent_extents import BoundDataDependentExtents
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.finalize.finalize import finalize_for_target
+from dace.transformation.passes.finalize.finalize import expand_transfer_nodes, finalize_for_target
 
 N = dace.symbol("N", dace.int64)
 K = dace.symbol("K", dace.int64)
@@ -125,6 +125,23 @@ def test_an_access_under_another_buffers_trip_count_bounds_nothing():
     )
     sdfg(counts=counts, trips=trips, nl=nl, out=out, R=4, W=3)
     np.testing.assert_allclose(out, expected)
+
+
+# Reproducer (never remove): the offload expands the copy to a map first, and the edge that orders the map behind
+# ``pointers[0] = 1`` hid the copy, so the buffer kept an extent read from data. Only a GPU test showed it, which no CI runs
+def test_an_expanded_copy_behind_an_ordering_edge_bounds_a_data_read_extent():
+    sdfg = canonical(rows_bounded_by_argument, "canon_fix_rows_bounded_by_argument_expanded", target="gpu")
+    expand_transfer_nodes(sdfg)
+    ordering = [
+        edge
+        for nested in sdfg.all_sdfgs_recursive()
+        for state in nested.states()
+        for edge in state.edges()
+        if isinstance(edge.dst, dace.nodes.MapEntry) and edge.data.is_empty()
+    ]
+    assert ordering, "no edge orders the copy map"
+    BoundDataDependentExtents().apply_pass(sdfg, {})
+    assert not data_sized(sdfg), data_sized(sdfg)
 
 
 @pytest.mark.gpu
@@ -397,6 +414,7 @@ def test_the_pipeline_leaves_no_unreferenced_transient():
 
 if __name__ == "__main__":
     test_an_access_of_an_argument_bounds_a_data_read_extent()
+    test_an_expanded_copy_behind_an_ordering_edge_bounds_a_data_read_extent()
     test_an_access_under_another_buffers_trip_count_bounds_nothing()
     test_a_copy_spelled_two_ways_leaves_no_buffer()
     test_a_snapshot_spelled_two_ways_keeps_its_buffer()
