@@ -13,7 +13,7 @@ import dace
 from dace import dtypes
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapFusionVertical, ReduceExpansion
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
@@ -348,6 +348,54 @@ def test_a_map_that_fills_an_array_for_the_rest_of_its_kernel_becomes_a_kernel()
     assert sorted(len(m.params) for m in kernels) == [1, 2], [m.params for m in kernels]
 
 
+def filled_then_scanned_sdfg() -> dace.SDFG:
+    """A column kernel whose level map fills the buffer ``b`` and whose nested loop scans it into ``s``."""
+    sdfg = dace.SDFG("filled_then_scanned")
+    for name in ("x", "s"):
+        sdfg.add_array(name, [L, N], dace.float64)
+    sdfg.add_array("b", [L], dace.float64, transient=True)
+
+    body = dace.SDFG("scan")
+    body.add_array("b", [L], dace.float64)
+    body.add_array("s", [L, N], dace.float64)
+    body.add_symbol("i", dace.int64)
+    loop = LoopRegion("levels", "k < L", "k", "k = 1", "k = k + 1")
+    body.add_node(loop, is_start_block=True)
+    step = loop.add_state("step", is_start_block=True)
+    add = step.add_tasklet("add", {"a", "c"}, {"y"}, "y = a + c")
+    step.add_edge(step.add_read("s"), None, add, "a", dace.Memlet("s[k - 1, i]"))
+    step.add_edge(step.add_read("b"), None, add, "c", dace.Memlet("b[k]"))
+    step.add_edge(add, "y", step.add_write("s"), None, dace.Memlet("s[k, i]"))
+
+    state = sdfg.add_state("columns")
+    outer_entry, outer_exit = state.add_map("columns", {"i": "0:N"})
+    entry, exit_ = state.add_map("fill", {"j": "0:L"})
+    square = state.add_tasklet("square", {"a"}, {"y"}, "y = a * a")
+    filled = state.add_access("b")
+    scan = state.add_nested_sdfg(body, {"b", "s"}, {"s"}, {"i": "i", "L": "L", "N": "N"})
+    state.add_memlet_path(state.add_read("x"), outer_entry, entry, square, dst_conn="a", memlet=dace.Memlet("x[j, i]"))
+    state.add_memlet_path(square, exit_, filled, src_conn="y", memlet=dace.Memlet("b[j]"))
+    state.add_edge(filled, None, scan, "b", dace.Memlet("b[0:L]"))
+    state.add_memlet_path(state.add_read("s"), outer_entry, scan, dst_conn="s", memlet=dace.Memlet("s[0:L, i]"))
+    state.add_memlet_path(scan, outer_exit, state.add_write("s"), src_conn="s", memlet=dace.Memlet("s[0:L, i]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): fission widened a per-column buffer a loop walks, so each thread read it with the column
+# count as stride, in four kernels for one (fuse_physics_into_scan, 2.34 times dace-extended 1.1.10 on an RTX 3090)
+def test_a_map_filling_an_array_a_loop_walks_stays_in_its_kernel():
+    sdfg = filled_then_scanned_sdfg()
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    kernels = [
+        node.map
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Device
+    ]
+    assert [m.params for m in kernels] == [["i"]], [m.params for m in kernels]
+
+
 if __name__ == "__main__":
     test_sibling_maps_in_a_kernel_become_kernels_over_both_axes()
     test_sibling_maps_split_into_kernels_compute_what_the_fused_map_did()
@@ -361,3 +409,4 @@ if __name__ == "__main__":
     test_guarded_block_max_split_into_kernels_computes_what_the_kernel_did(4)
     test_guarded_block_max_split_into_kernels_computes_what_the_kernel_did(2)
     test_a_map_that_fills_an_array_for_the_rest_of_its_kernel_becomes_a_kernel()
+    test_a_map_filling_an_array_a_loop_walks_stays_in_its_kernel()
