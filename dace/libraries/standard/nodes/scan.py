@@ -577,6 +577,8 @@ def degenerate_scan_tasklet(node: "Scan", state: dace.SDFGState) -> nodes.Taskle
     """
     inputs: dict[str, None] = {}
     lines: list[str] = []
+    # an ``identity`` spelled as text is a C++ literal, which only a C++ tasklet reads
+    literal = node.exclusive and isinstance(node.identity, str)
     for chain in range(node.chains):
         in_conn, out_conn, init_conn = in_connector(chain), out_connector(chain), init_connector(chain)
         inputs[in_conn] = None
@@ -595,8 +597,8 @@ def degenerate_scan_tasklet(node: "Scan", state: dace.SDFGState) -> nodes.Taskle
         node.name,
         inputs=inputs,
         outputs={out_connector(c): None for c in range(node.chains)},
-        code="\n".join(lines),
-        language=dace.Language.Python,
+        code="\n".join(f"{line};" for line in lines) if literal else "\n".join(lines),
+        language=dace.Language.CPP if literal else dace.Language.Python,
     )
 
 
@@ -951,7 +953,9 @@ def accumulator(nsdfg: dace.SDFG, chain: int) -> str:
     return name
 
 
-def seed_state(nsdfg: dace.SDFG, chain: int, acc: str, seed: str, at: str) -> dace.SDFGState:
+def seed_state(
+    nsdfg: dace.SDFG, chain: int, acc: str, seed: str, at: str, language: dace.Language = dace.Language.Python
+) -> dace.SDFGState:
     """``acc = seed``, where ``seed`` is a literal, ``'init'`` (the chain's ``_scan_init[at]``) or ``'first'``
     (the chain's input at ``at``)."""
     reads = {}
@@ -960,7 +964,9 @@ def seed_state(nsdfg: dace.SDFG, chain: int, acc: str, seed: str, at: str) -> da
     elif seed == "first":
         reads[X] = Memlet(element(nsdfg, in_connector(chain), at))
     code = f"{ACC} = {X}" if reads else f"{ACC} = {seed}"
-    return tasklet_state(nsdfg, f"seed_{chain}", code, reads, {ACC: Memlet(f"{acc}[0]")})
+    if language is dace.Language.CPP:
+        code += ";"
+    return tasklet_state(nsdfg, f"seed_{chain}", code, reads, {ACC: Memlet(f"{acc}[0]")}, language)
 
 
 def position_loop(nsdfg: dace.SDFG, node: "Scan", accs: list[str], bounds: tuple[str, str, str]) -> LoopRegion:
@@ -1047,8 +1053,10 @@ def pure_scan_sdfg(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> dace
         return nsdfg
     accs = [accumulator(nsdfg, chain) for chain in range(node.chains)]
     seeds = [chain_seed(node, chain) for chain in range(node.chains)]
+    # an ``identity`` spelled as text is a C++ literal
+    language = dace.Language.CPP if isinstance(node.identity, str) else dace.Language.Python
     blocks: list[ControlFlowBlock] = [
-        seed_state(nsdfg, chain, acc, seed, "0") for chain, (acc, seed) in enumerate(zip(accs, seeds))
+        seed_state(nsdfg, chain, acc, seed, "0", language) for chain, (acc, seed) in enumerate(zip(accs, seeds))
     ]
     blocks.append(position_loop(nsdfg, node, accs, ("0", n, "1")))
     if "first" in seeds and symbolic.issymbolic(symbolic.pystr_to_symbolic(n)):

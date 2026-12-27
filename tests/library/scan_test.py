@@ -627,6 +627,19 @@ def test_one_element_affine_scan_with_a_strided_seed(implementation: str):
     assert out[0] == 17
 
 
+# Reproducer (never remove): an identity spelled in C++ did not parse in the one-element and the pure scan (1.2.0)
+@pytest.mark.parametrize("implementation", ["CPU", "pure", "sequential"])
+@pytest.mark.parametrize("identity", ["std::numeric_limits<double>::infinity()", "INFINITY", "1000.0f"])
+@pytest.mark.parametrize("n", [1, 5])
+def test_an_identity_spelled_in_cpp(implementation: str, identity: str, n: int):
+    sdfg = _build_scan_sdfg(dace.float64, n, ScanOp.MIN, True, implementation, identity=identity)
+    sdfg.name = f"literal_{implementation}_{n}_{len(identity)}"
+    out = np.zeros(n)
+    sdfg(arr_in=np.arange(1.0, n + 1), arr_out=out)
+    first = 1000.0 if identity == "1000.0f" else np.inf
+    np.testing.assert_array_equal(out, [first, 1, 1, 1, 1][:n])
+
+
 if __name__ == "__main__":
     import sys
 
