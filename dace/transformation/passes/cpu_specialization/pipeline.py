@@ -75,6 +75,8 @@ Order within the stage, and why:
    reduced ones inside, small maps and data segments under a long loop run sequentially, and a map's leading
    ``SMALL`` axes are shared out with the first larger one. Schedule inference then resolves what it left unset.
    A copy or fill it sequentializes picks its single ``memcpy`` / ``memset`` itself, at implementation selection.
+   :class:`~dace.transformation.passes.cpu_specialization.hoist_prefix_guards.HoistPrefixGuards` then tiles the last
+   axis of a collapsed map whose body does nothing unless a test of the leading axes holds, and asks it once per tile.
 6. :class:`~dace.transformation.passes.cpu_specialization.fold_symbol_clamps.FoldSymbolClamps` gives a clamped scatter
    index one definition, then :func:`~dace.transformation.passes.gpu_specialization.scatter_reduce_passes.privatize_cpu_scatters`
    -- after the schedules are final: every array fold of a parallel map goes into a copy per thread (a
@@ -97,6 +99,7 @@ from dace.transformation.passes.cpu_specialization.expand_loop_nest_einsums impo
 from dace.transformation.passes.cpu_specialization.fold_symbol_clamps import FoldSymbolClamps
 from dace.transformation.passes.cpu_specialization.fuse_iteration_chains import FuseIterationChains
 from dace.transformation.passes.cpu_specialization.fuse_scan_chains import FuseScanChains
+from dace.transformation.passes.cpu_specialization.hoist_prefix_guards import HoistPrefixGuards
 from dace.transformation.passes.cpu_specialization.pad_transient_rows import PadTransientRows
 from dace.transformation.passes.cpu_specialization.recompute_index_tables import RecomputeIndexTables
 from dace.transformation.passes.cpu_specialization.recompute_oversized_intermediates import (
@@ -154,6 +157,8 @@ def cpu_specialize(sdfg: SDFG) -> SDFG:
     # Where an index wraps in a few iterations only, those leave the map: the rest is a vector loop without a division
     SplitWrappingMaps().apply_pass(sdfg, {})
     DecideCpuParallelAxes().apply_pass(sdfg, {})
+    # A guard of the leading collapsed axes is asked once per tile of the last one
+    HoistPrefixGuards().apply_pass(sdfg, {})
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
     # Small loops of an iteration's own values unrolled, their buffers scalars: the enclosing loop vectorizes
     if UnrollStraightLineMaps().apply_pass(sdfg, {}) is not None:
