@@ -673,20 +673,21 @@ def _chain_seed_expr(
     return unseeded if unseeded is not None else f"{in_connector(chain)}[0]"
 
 
-def overwritten_chain(node: "Scan", state: dace.SDFGState) -> str | None:
-    """Why the chains of ``node`` cannot run one after the other over a block, or ``None``: one of them writes what
-    another one reads."""
+def overwritten_chains(node: "Scan", state: dace.SDFGState) -> list[tuple[int, int, Memlet, Memlet]]:
+    """``(reader, writer, read, written)`` for every chain that writes what another one reads, which rules out
+    scanning a block chain by chain."""
     if node.chains == 1 or node.op is ScanOp.AFFINE:  # an affine scan has one chain
-        return None
+        return []
     reads = {edge.dst_conn: edge.data for edge in state.in_edges(node)}
     writes = {edge.src_conn: edge.data for edge in state.out_edges(node)}
     facts = SymbolResolver().facts_at(state, node)
+    found = []
     for reader, writer in itertools.permutations(range(node.chains), 2):
         read, written = reads[in_connector(reader)], writes[out_connector(writer)]
         overlap = subsets.intersects(read.subset, written.subset, facts)
         if read.data == written.data and overlap is not symbolic.Truth.FALSE:
-            return f"output {written} of chain {writer} overwrites the operand {read} of chain {reader}"
-    return None
+            found.append((reader, writer, read, written))
+    return found
 
 
 def chains_tasklet(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
@@ -1169,7 +1170,11 @@ class ExpandCPU(ExpandTransformation):
         for edge in [*state.in_edges(node), *state.out_edges(node)]:
             if not edge.data.is_empty() and operand_step(edge, sdfg) is None:
                 return f"operand {edge.data} has no single step from element to element"
-        return overwritten_chain(node, state)
+        for reader, writer, read, written in overwritten_chains(node, state):
+            # position by position, reading every chain before writing any, is right only for the same elements
+            if read.subset != written.subset:
+                return f"output {written} of chain {writer} shifts over the operand {read} of chain {reader}"
+        return None
 
     @staticmethod
     def expansion(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG):
@@ -1182,6 +1187,9 @@ class ExpandCPU(ExpandTransformation):
         from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_is_sequential
 
         stepped = scattered_operand(node, state, sdfg) is not None
+        # One chain writes what another reads: one loop steps every chain, reading all of them before it writes
+        if overwritten_chains(node, state):
+            return ExpandPure.delegate(node, state, sdfg)
         if libnode_is_sequential(node, state, sdfg):
             # Already inside an OpenMP region or a loop: one thread's loop. The naked-loop shape walks contiguous
             # operands only

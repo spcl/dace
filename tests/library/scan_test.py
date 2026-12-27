@@ -281,31 +281,40 @@ def test_multi_chain_scan_is_one_runtime_call():
     assert len(re.findall(r"#pragma omp parallel", body)) == 1
 
 
-def test_a_chain_overwriting_the_input_of_another_is_refused_on_a_team():
-    """A block is scanned chain by chain, so the second chain would read the first one's output."""
-    sdfg = dace.SDFG("chains_overwrite")
+def two_chains(sources: str, targets: str, shift: int = 0) -> dace.SDFG:
+    """Chain ``c`` scans 64 elements of ``sources[c]`` into ``targets[c]``, ``shift`` elements further on."""
+    sdfg = dace.SDFG(f"chains_{sources}_{targets}_{shift}")
     for name in ("a", "b"):
-        sdfg.add_array(name, [64], dace.float64)
+        sdfg.add_array(name, [64 + shift], dace.float64)
     state = sdfg.add_state("scan")
     node = Scan("Scan", op=ScanOp.SUM, chains=2)
+    node.implementation = "CPU"
     state.add_node(node)
-    for c, target in enumerate("ab"):
-        state.add_edge(state.add_read("a"), None, node, in_connector(c), dace.Memlet("a[0:64]"))
-        state.add_edge(node, out_connector(c), state.add_write(target), None, dace.Memlet(f"{target}[0:64]"))
-    assert "overwrites the operand" in (Scan.implementations["CPU"].unsupported(node, state, sdfg) or "")
-    rows = _build_multi_chain_sdfg(64, 2, ScanOp.SUM, "CPU", seeded=False)
-    for edge in rows.start_state.edges():  # in place, each chain on its own row
-        edge.data.data = "arr_in"
-        for access in (edge.src, edge.dst):
-            if isinstance(access, dace.nodes.AccessNode):
-                access.data = "arr_in"
-    scan = next(n for n in rows.start_state.nodes() if isinstance(n, Scan))
-    assert Scan.implementations["CPU"].unsupported(scan, rows.start_state, rows) is None
-    node.implementation = "pure"
-    a = np.random.default_rng(1).random(64)
-    data, out = a.copy(), np.zeros(64)
-    sdfg(a=data, b=out)
-    assert np.array_equal(data, np.add.accumulate(a)) and np.array_equal(out, data)
+    for c, (source, target) in enumerate(zip(sources, targets)):
+        state.add_edge(state.add_read(source), None, node, in_connector(c), dace.Memlet(f"{source}[0:64]"))
+        written = dace.Memlet(f"{target}[{shift}:{64 + shift}]")
+        state.add_edge(node, out_connector(c), state.add_write(target), None, written)
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): CPU refused chains in place or swapped, which 1.2.0 computed
+@pytest.mark.parametrize("sources,targets", [("aa", "ab"), ("ab", "ba"), ("ab", "ab")])
+def test_chains_overwriting_an_operand_of_another_read_it_first(sources: str, targets: str):
+    rng = np.random.default_rng(1)
+    data = {"a": rng.random(64), "b": rng.random(64)}
+    expected = data | {target: np.cumsum(data[source]) for source, target in zip(sources, targets)}
+    values = {name: array.copy() for name, array in data.items()}
+    two_chains(sources, targets)(**values)
+    for name, array in values.items():
+        np.testing.assert_allclose(array, expected[name], rtol=1e-13)
+
+
+def test_a_chain_writing_ahead_of_the_operand_of_another_is_refused():
+    sdfg = two_chains("aa", "ab", shift=1)
+    state = sdfg.start_state
+    node = next(n for n in state.nodes() if isinstance(n, Scan))
+    assert "shifts over the operand" in (Scan.implementations["CPU"].unsupported(node, state, sdfg) or "")
 
 
 def test_multi_chain_scan_refuses_unequal_chain_lengths():
