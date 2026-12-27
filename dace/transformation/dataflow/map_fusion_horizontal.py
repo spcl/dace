@@ -214,11 +214,12 @@ class MapFusionHorizontal(transformation.SingleStateTransformation):
 
         # Now we relocate all connectors from the second to the first Map and remove
         #  the respective node of the second Map.
+        consolidated = False
         for to_node, from_node in [
             (first_map_entry, second_map_entry),
             (first_map_exit, second_map_exit),
         ]:
-            mfhelper.relocate_nodes(
+            consolidated |= mfhelper.relocate_nodes(
                 from_node=from_node,
                 to_node=to_node,
                 state=graph,
@@ -234,5 +235,5 @@ class MapFusionHorizontal(transformation.SingleStateTransformation):
         #  of that might have expanded, thus we have to propagate them. However,
         #  in case we never consolidated, i.e. all edges were preserved, then we
         #  can skip that step.
-        if not self.never_consolidate_edges:
+        if consolidated:
             propagation.propagate_memlets_map_scope(sdfg, graph, first_map_entry)

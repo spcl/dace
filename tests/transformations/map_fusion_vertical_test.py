@@ -3,6 +3,7 @@ import copy
 import os
 import uuid
 from typing import Any
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -11,7 +12,7 @@ import dace
 from dace import SDFG, SDFGState
 from dace import data as dace_data
 from dace import symbolic as dace_symbolic
-from dace.sdfg import nodes
+from dace.sdfg import nodes, propagation
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow import MapExpansion, MapFusion, MapFusionVertical
 
@@ -2226,6 +2227,27 @@ def test_map_fusion_consolidate_consume_not_same_range_default():
     assert state.degree(a) == 1
 
 
+@pytest.mark.parametrize(
+    "consume_same_range, only_if_not_extending, ranges",
+    [(True, True, ["0:5"]), (False, True, ["0:5", "5:10"]), (False, False, ["0:10"])],
+)
+def test_map_fusion_propagates_only_if_consolidated(
+    consume_same_range: bool, only_if_not_extending: bool, ranges: list[str]
+):
+    sdfg, state, a = _make_consolidation_sdfg_merge(consume_same_range=consume_same_range)
+
+    with mock.patch.object(
+        propagation, "propagate_memlets_map_scope", side_effect=propagation.propagate_memlets_map_scope
+    ) as spy:
+        apply_fusion(
+            sdfg, removed_maps=1, map_fusion_opt={"consolidate_edges_only_if_not_extending": only_if_not_extending}
+        )
+
+    # Without consolidation, the ranges of the edges are the same as before the fusion
+    assert spy.call_count == (1 if len(ranges) == 1 else 0)
+    assert sorted(str(e.data.subset) for e in state.out_edges(a)) == ranges
+
+
 def _make_map_fusion_nested_sdfg_slicing(
     nb_cells: int | str,
     nb_levels: int | str,
@@ -3467,3 +3489,6 @@ if __name__ == "__main__":
     test_map_fusion_symbolic_intermediate(allow_intermediates_with_symbolic_size=False)
     test_map_fusion_refuses_a_nested_producer_updating_the_whole_intermediate_in_place()
     test_ordering_edge_beside_an_inout_read()
+    test_map_fusion_propagates_only_if_consolidated(True, True, ["0:5"])
+    test_map_fusion_propagates_only_if_consolidated(False, True, ["0:5", "5:10"])
+    test_map_fusion_propagates_only_if_consolidated(False, False, ["0:10"])
