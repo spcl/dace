@@ -1810,6 +1810,13 @@ def terms_imply(known: AbstractSet[str], required: AbstractSet[str]) -> bool:
     return all(any(len(alts) > 1 and terms_imply(known, alt) for alt in alts) for alts in map(alternatives, missing))
 
 
+def stays_in_container(state: SDFGState, edge: gr.MultiConnectorEdge[memlet.Memlet], name: str) -> bool:
+    """Whether ``edge``, out of a node of ``name``, moves nothing: a copy of the container onto itself, as lowering a map
+    scope leaves one, or a node in a scope that hands its write on to the same container outside."""
+    target = state.memlet_path(edge)[-1].dst if isinstance(edge.dst, nodes.ExitNode) else edge.dst
+    return isinstance(target, nodes.AccessNode) and target.data == name and edge.data.other_subset is None
+
+
 def nested_writes_first(state: SDFGState, read: gr.MultiConnectorEdge[memlet.Memlet]) -> bool:
     """Whether every use of the edge ``read`` ends in a NestedSDFG that overwrites the connector."""
     leaves = list(state.memlet_tree(read).leaves())
@@ -4025,10 +4032,7 @@ class LoopLift:
                         if e.data is None or e.data.is_empty() or id(e) in rmw_reads:
                             continue
 
-                        # Lowering a map scope leaves a copy of a container onto itself: it moves nothing, nor does a
-                        # node in a scope that hands its write on to the same container outside.
-                        target = state.memlet_path(e)[-1].dst if isinstance(e.dst, nodes.ExitNode) else e.dst
-                        if isinstance(target, nodes.AccessNode) and target.data == data and e.data.other_subset is None:
+                        if stays_in_container(state, e, data):
                             continue
 
                         # Container read and written: only safe if locations cannot race.
@@ -4174,7 +4178,7 @@ class LoopLift:
             return None
         for st, dn in accesses:
             for e in st.out_edges(dn):
-                if e.data is None or e.data.is_empty():
+                if e.data is None or e.data.is_empty() or stays_in_container(st, e, name):
                     continue
                 src_subset = e.data.get_src_subset(e, st)
                 if not self.test_read_memlet(
