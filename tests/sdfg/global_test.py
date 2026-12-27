@@ -16,8 +16,8 @@ from dace.config import Config
 from dace.sdfg.validation import InvalidSDFGError
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import auto_optimize
-from dace.transformation.auto.data_placement import MakeTransientsPersistent
-from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG, LoopToMap, StateFusion
+from dace.transformation.auto.data_placement import ApplyGPUStorage, MakeTransientsPersistent
+from dace.transformation.interstate import GPUTransformSDFG, InlineMultistateSDFG, InlineSDFG, LoopToMap, StateFusion
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 
 GLOBAL = dtypes.AllocationLifetime.Global
@@ -62,6 +62,14 @@ def _shared_between_nested_sdfgs(name: str) -> dace.SDFG:
     second = sdfg.add_state_after(first, "second")
     node = second.add_nested_sdfg(_copy_sdfg("copy", "counter", "output"), {}, {"output"})
     second.add_edge(node, "output", second.add_write("result"), None, dace.Memlet("result[0:4]"))
+    return sdfg
+
+
+def _increment_twice_sdfg(name: str, variable: str) -> dace.SDFG:
+    """Creates an SDFG that increments a global variable, first by itself and then in a nested SDFG."""
+    sdfg = _increment_sdfg(name, variable)
+    state = sdfg.add_state_after(sdfg.start_state)
+    state.add_nested_sdfg(_increment_sdfg("increment", variable), {}, {}).no_inline = True
     return sdfg
 
 
@@ -262,6 +270,97 @@ def test_auto_optimize_keeps_global_variables():
     csdfg()
     csdfg()
     assert list(csdfg.get_global_variable("global_auto_optimize_values")) == [2, 2, 2, 2]
+
+
+@pytest.mark.parametrize("transient", (True, False), ids=("defined", "imported"))
+def test_gpu_transformation_keeps_global_variables_on_the_host(transient):
+    sdfg = _increment_sdfg("global_gpu_transform", "counter", transient=transient)
+    sdfg.add_array("argument", [4], dace.float64)
+    storage = sdfg.arrays["counter"].storage
+    assert ApplyGPUStorage().apply_pass(sdfg, {}) == {"argument"}
+    assert sdfg.apply_transformations(GPUTransformSDFG) == 1
+
+    assert sdfg.arrays["counter"].lifetime == GLOBAL
+    assert sdfg.arrays["counter"].storage == storage
+    assert sdfg.arrays["counter"].transient == transient
+    assert sdfg.arrays["gpu_counter"].storage == dtypes.StorageType.GPU_Global
+    assert sdfg.arrays["gpu_counter"].is_private
+    maps = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    assert [n.map.schedule for n in maps] == [dtypes.ScheduleType.GPU_Device]
+    copies = {
+        (e.src.data, e.dst.data)
+        for e, _ in sdfg.all_edges_recursive()
+        if isinstance(e.data, dace.Memlet)
+        and isinstance(e.src, dace.nodes.AccessNode)
+        and isinstance(e.dst, dace.nodes.AccessNode)
+    }
+    assert copies == {("counter", "gpu_counter"), ("gpu_counter", "counter")}
+    sdfg.validate()
+
+
+def test_gpu_transformation_of_global_variables_in_nested_sdfgs():
+    # Every nested SDFG copies the variable from the host and back
+    sdfg = _shared_between_nested_sdfgs("global_gpu_nested")
+    assert sdfg.apply_transformations(GPUTransformSDFG, options={"simplify": False}) == 1
+    for _, name, desc in sdfg.arrays_recursive():
+        assert (desc.lifetime == GLOBAL) == (name == "counter")
+    sdfg.validate()
+
+    # A copy in the outer SDFG would not contain what the nested SDFG writes, so only the nested SDFG is transformed
+    sdfg = _increment_twice_sdfg("global_gpu_hidden", "counter")
+    assert sdfg.apply_transformations(GPUTransformSDFG, options={"simplify": False}) == 1
+    (nested,) = (nsdfg for nsdfg in sdfg.all_sdfgs_recursive() if nsdfg is not sdfg)
+    assert "gpu_counter" not in sdfg.arrays and "gpu_counter" in nested.arrays
+    sdfg.validate()
+
+    # Global variables cannot be used in kernels, so the map stays on the host
+    sdfg = dace.SDFG("global_gpu_map")
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("repeat", {"i": "0:4"})
+    node = state.add_nested_sdfg(_increment_sdfg("increment", "counter"), {}, {})
+    state.add_nedge(entry, node, dace.Memlet())
+    state.add_nedge(node, exit_node, dace.Memlet())
+    sdfg.apply_transformations(GPUTransformSDFG)
+    assert entry.map.schedule != dtypes.ScheduleType.GPU_Device
+    sdfg.validate()
+
+    # The members of global structures cannot be copied
+    sdfg = dace.SDFG("global_gpu_structure")
+    structure = dace.data.Structure({"value": dace.float64}, name="GlobalOnGPU", byval=True)
+    structure.transient = True
+    structure.lifetime = GLOBAL
+    sdfg.add_datadesc("structure", structure)
+    sdfg.add_state()
+    sdfg.validate()
+    assert sdfg.apply_transformations(GPUTransformSDFG) == 0
+
+
+@pytest.mark.gpu
+def test_auto_optimize_global_variables_on_gpu():
+    sdfg = _increment_sdfg("global_auto_optimize_gpu", "global_auto_optimize_gpu_values")
+    auto_optimize(sdfg, dace.DeviceType.GPU, use_gpu_storage=True)
+    assert any(
+        isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dtypes.ScheduleType.GPU_Device
+        for n, _ in sdfg.all_nodes_recursive()
+    )
+    csdfg = sdfg.compile()
+    csdfg()
+    csdfg()
+    values = csdfg.get_global_variable("global_auto_optimize_gpu_values")
+    assert list(values) == [2, 2, 2, 2]
+    values[1] = 10
+    csdfg()
+    assert list(values) == [3, 11, 3, 3]
+
+
+@pytest.mark.gpu
+def test_gpu_transformation_sees_writes_of_nested_sdfgs():
+    sdfg = _increment_twice_sdfg("global_gpu_twice", "global_gpu_twice_values")
+    sdfg.apply_transformations(GPUTransformSDFG, options={"simplify": False})
+    csdfg = sdfg.compile()
+    csdfg()
+    csdfg()
+    assert list(csdfg.get_global_variable("global_gpu_twice_values")) == [4, 4, 4, 4]
 
 
 def test_global_variable_survives_the_schedule_tree():
