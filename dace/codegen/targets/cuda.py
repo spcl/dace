@@ -790,10 +790,10 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
 
         # Different types of GPU arrays
         if nodedesc.storage == dtypes.StorageType.GPU_Global or nodedesc.storage == dtypes.StorageType.CPU_Pinned:
-            result_decl.write(f"{ctypedef.as_arg(dataname)};\n")
+            result_decl.write(f"{VariableType(ctypedef).declare(dataname)};\n")
             self._dispatcher.declared_arrays.add(dataname, DefinedType.Pointer, ctypedef)
         elif gpu_shared_memory.is_dynamic_shared_memory_buffer(nodedesc):
-            result_decl.write(f"{ctypedef.as_arg(dataname)};\n")
+            result_decl.write(f"{VariableType(ctypedef).declare(dataname)};\n")
             self._dispatcher.declared_arrays.add(dataname, DefinedType.Pointer, ctypedef)
         elif nodedesc.storage == dtypes.StorageType.GPU_Shared:
             raise NotImplementedError(
@@ -891,7 +891,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
         # Different types of GPU arrays
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
             if not declared:
-                result_decl.write(f"{ctypedef.as_arg(dataname)};\n")
+                result_decl.write(f"{VariableType(ctypedef).declare(dataname)};\n")
             self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, ctypedef)
 
             if nodedesc.pool:
@@ -910,7 +910,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
                 result_alloc.write(f"{dataname} += {cpp.sym2cpp(nodedesc.start_offset)};\n")
         elif nodedesc.storage == dtypes.StorageType.CPU_Pinned:
             if not declared:
-                result_decl.write(f"{ctypedef.as_arg(dataname)};\n")
+                result_decl.write(f"{VariableType(ctypedef).declare(dataname)};\n")
             self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, ctypedef)
 
             # Strides are left to the user's discretion
@@ -922,7 +922,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
         elif gpu_shared_memory.is_dynamic_shared_memory_buffer(nodedesc):
             # The flat buffer of dynamic shared memory that the kernel's dynamic containers view
             if not declared:
-                result_decl.write(f"{ctypedef.as_arg(dataname)};\n")
+                result_decl.write(f"{VariableType(ctypedef).declare(dataname)};\n")
             result_alloc.write(f"{dataname} = {_DYNAMIC_SHARED_MEMORY_SYMBOL};\n")
             self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, ctypedef)
         elif nodedesc.storage == dtypes.StorageType.GPU_Shared:
@@ -2214,7 +2214,8 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                     inner_name = self.ptr(node.data, desc, nsdfg)
                     self._in_device_code = oldval
 
-                    self.extra_nsdfg_args.append((VariableType.of_argument(desc), inner_name, outer_name))
+                    argument = VariableType.of_argument(desc)
+                    self.extra_nsdfg_args.append((argument, inner_name, outer_name))
                     self._extra_nsdfg_arg_owner[inner_name] = nsdfg
                     # A DefinedType.Pointer registers the POINTER type, as every other allocation
                     # site does; the element type here makes consumers that adopt the defined type
@@ -2223,9 +2224,9 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                         inner_name, DefinedType.Pointer, dtypes.pointer(desc.dtype), allow_shadowing=True
                     )
                     extra_call_args.append(outer_name)
-                    extra_call_args_typed.append(desc.as_arg(name=inner_name))
+                    extra_call_args_typed.append(argument.declare(inner_name))
                     extra_kernel_args.append(f"(void *)&{inner_name}")
-                    extra_kernel_args_typed.append(desc.as_arg(name=inner_name))
+                    extra_kernel_args_typed.append(argument.declare(inner_name))
 
         const_params = _get_const_params(dfg_scope)
         # make dynamic map inputs constant
@@ -3850,8 +3851,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
     def emit_interstate_variable_declaration(
         self, name: str, dtype: dtypes.typeclass, callsite_stream: CodeIOStream, sdfg: SDFG
     ):
-        isvar = dt.Scalar(dtype)
-        callsite_stream.write(f"{isvar.as_arg(with_types=True, name=name)};\n", sdfg)
+        callsite_stream.write(f"{VariableType(dtype).declare(name)};\n", sdfg)
         self._frame.dispatcher.defined_vars.add(name, DefinedType.Scalar, dtype)
 
 

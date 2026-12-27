@@ -525,9 +525,9 @@ class CPUCodeGen(TargetCodeGenerator):
             )
         if isinstance(nodedesc, data.Scalar):
             if node.setzero:
-                declaration_stream.write(f"{nodedesc.dtype.ctype} {name} = 0;\n", cfg, state_id, node)
+                declaration_stream.write(f"{VariableType(nodedesc.dtype).declare(name)} = 0;\n", cfg, state_id, node)
             else:
-                declaration_stream.write(f"{nodedesc.dtype.ctype} {name};\n", cfg, state_id, node)
+                declaration_stream.write(f"{VariableType(nodedesc.dtype).declare(name)};\n", cfg, state_id, node)
             define_var(name, DefinedType.Scalar, nodedesc.dtype)
         elif isinstance(nodedesc, data.Stream):
             ###################################################################
@@ -1883,11 +1883,13 @@ class CPUCodeGen(TargetCodeGenerator):
                 is_global = desc.lifetime.outlives_sdfg
                 defined_type, _ = self.defined_type(sdfg, ptrname, desc, is_global)
                 base_ptr = cpp.cpp_ptr_expr(sdfg, edge.data, defined_type, codegen=self)
-                callsite_stream.write(f"{cdtype.ctype} {edge.src_conn} = {base_ptr};", cfg, state_id, src_node)
+                callsite_stream.write(
+                    f"{VariableType(cdtype).declare(edge.src_conn)} = {base_ptr};", cfg, state_id, src_node
+                )
             else:
-                callsite_stream.write(f"{cdtype.as_arg(edge.src_conn)};", cfg, state_id, src_node)
+                callsite_stream.write(f"{VariableType(cdtype).declare(edge.src_conn)};", cfg, state_id, src_node)
         else:
-            callsite_stream.write(f"{cdtype.ctype} {edge.src_conn};", cfg, state_id, src_node)
+            callsite_stream.write(f"{VariableType(cdtype).declare(edge.src_conn)};", cfg, state_id, src_node)
 
     def generate_nsdfg_header(
         self,
@@ -1924,7 +1926,7 @@ class CPUCodeGen(TargetCodeGenerator):
             arguments.append(atype.declare(aname))
         fsyms = self._frame.free_symbols(node.sdfg, keep_defined_in_mapping=True)
         arguments += [
-            f"{node.sdfg.symbols[aname].as_arg(aname)}"
+            VariableType(node.sdfg.symbols[aname]).declare(aname)
             for aname in sorted(node.symbol_mapping.keys())
             if aname in fsyms and aname not in sdfg.constants
         ]
@@ -2581,6 +2583,5 @@ class CPUCodeGen(TargetCodeGenerator):
     def emit_interstate_variable_declaration(
         self, name: str, dtype: dtypes.typeclass, callsite_stream: CodeIOStream, sdfg: SDFG
     ):
-        isvar = data.Scalar(dtype)
-        callsite_stream.write(f"{isvar.as_arg(with_types=True, name=name)};\n", sdfg)
+        callsite_stream.write(f"{VariableType(dtype).declare(name)};\n", sdfg)
         self._frame.dispatcher.defined_vars.add(name, DefinedType.Scalar, dtype)

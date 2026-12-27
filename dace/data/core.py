@@ -726,8 +726,8 @@ class Array(Data):
         if not with_types or for_call:
             return arrname
         if self.may_alias:
-            return str(self.dtype.ctype) + " *" + arrname
-        return str(self.dtype.ctype) + " * __restrict__ " + arrname
+            return self.dtype.as_arg(" *" + arrname)
+        return self.dtype.as_arg(" * __restrict__ " + arrname)
 
     def as_python_arg(self, with_types=True, for_call=False, name=None):
         arrname = name
