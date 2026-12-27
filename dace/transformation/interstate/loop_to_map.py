@@ -32,7 +32,7 @@ from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.analysis.injectivity import wrapped_write_is_injective
-from dace.sdfg.propagation import align_memlet, propagate_memlet, propagate_subset
+from dace.sdfg.propagation import align_memlet, connector_offset_shift, propagate_memlet, propagate_subset
 from dace.sdfg.sdfg import interstate_bound_names, memoize_facts, scope_bound_names
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -275,8 +275,23 @@ def extremum(values: list[Any], upper: bool, facts: symbolic.Facts) -> Any:
     return sp.Max(*kept, evaluate=False) if upper else sp.Min(*kept, evaluate=False)
 
 
-def _through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG) -> subsets.Subset:
-    """Copy inner subset in outer symbols by name."""
+def connector_shift(nsdfg_node: nodes.NestedSDFG, conn: str) -> list[symbolic.SymbolicType] | None:
+    """:func:`connector_offset_shift` of ``conn`` and the container it is connected to."""
+    state = nsdfg_node.sdfg.parent
+    container = next(
+        e.data.data
+        for e in state.all_edges(nsdfg_node)
+        if (e.dst_conn if e.dst is nsdfg_node else e.src_conn) == conn and not e.data.is_empty()
+    )
+    return connector_offset_shift(nsdfg_node.sdfg.arrays[conn], state.sdfg.arrays[container], nsdfg_node.symbol_mapping)
+
+
+def _through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG, conn: str) -> subsets.Subset | None:
+    """Copy of an inner subset of ``conn`` in the parent's symbols (by name) and indices; ``None`` where the offsets
+    cannot be restated."""
+    shift = connector_shift(nsdfg_node, conn)
+    if shift is None:
+        return None
     outer = copy.deepcopy(subset)
     inner_syms = {s for rng in outer.ndrange() for x in rng if symbolic.issymbolic(x) for s in x.free_symbols}
     outer.replace(
@@ -286,6 +301,8 @@ def _through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG
             if s.name in nsdfg_node.symbol_mapping
         }
     )
+    if any(shift):
+        outer.offset(shift, False)
     return outer
 
 
@@ -312,9 +329,11 @@ def _nested_writes_iter_indexed(nsdfg_node, conn, itersym, a, b, step, span, sta
                 dst_subset = e.data.get_dst_subset(e, state)
                 if dst_subset is None:
                     return False
-                outer = _through_symbol_mapping(dst_subset, nsdfg_node)
-                if not _check_range(outer, a, itersym, b, step, span) or moves_within_an_iteration(
-                    outer, itersym, varying
+                outer = _through_symbol_mapping(dst_subset, nsdfg_node, conn)
+                if (
+                    outer is None
+                    or not _check_range(outer, a, itersym, b, step, span)
+                    or moves_within_an_iteration(outer, itersym, varying)
                 ):
                     return False
                 found = True
@@ -615,7 +634,9 @@ def exact_accesses(
             ranges = [tuple(resolved(sp.sympify(x), bindings, assigned) for x in dim) for dim in subset.ndrange()]
             if any(x is None for dim in ranges for x in dim):
                 return None
-            outer = _through_symbol_mapping(subsets.Range(ranges), ns)
+            outer = _through_symbol_mapping(subsets.Range(ranges), ns, conn)
+            if outer is None:
+                return None
             scope_params = {p for scope_entry in chain for p in scope_entry.map.params}
             guard = None if block is None else access_guard(block, ns, bindings, assigned, scope_params)
             if inner_guard is not None:
@@ -668,7 +689,7 @@ def read_subsets(
 def nested_write_subsets(nsdfg_node, conn) -> list[subsets.Subset]:
     """The writes to ``conn``'s array in ``nsdfg_node``'s own states, through its symbol mapping."""
     return [
-        _through_symbol_mapping(e.data.get_dst_subset(e, state), nsdfg_node)
+        _through_symbol_mapping(e.data.get_dst_subset(e, state), nsdfg_node, conn)
         for state in nsdfg_node.sdfg.states()
         for dn in state.data_nodes()
         if dn.data == conn
@@ -689,6 +710,10 @@ def _nested_reads_match_writes(nsdfg_node, conn, itersym, a, b, step, writes, st
                 if e.data is None or e.data.is_empty():
                     continue
                 if isinstance(e.dst, nodes.NestedSDFG):
+                    # The deeper reads come back in this nest's indices, which must be the parent's
+                    shift = connector_shift(nsdfg_node, conn)
+                    if shift is None or any(shift):
+                        return False
                     # The read enters another nested SDFG; descend.
                     if not _nested_reads_match_writes(e.dst, e.dst_conn, itersym, a, b, step, writes, start, varying):
                         return False
@@ -696,7 +721,9 @@ def _nested_reads_match_writes(nsdfg_node, conn, itersym, a, b, step, writes, st
                 src_subset = e.data.get_src_subset(e, state)
                 if src_subset is None:
                     return False
-                outer = _through_symbol_mapping(src_subset, nsdfg_node)
+                outer = _through_symbol_mapping(src_subset, nsdfg_node, conn)
+                if outer is None:
+                    return False
                 # Loop-invariant read (no itersym) -- safe, same value every iteration.
                 free = set()
                 for rb, re, _ in outer.ndrange():
