@@ -87,11 +87,11 @@ def lane_varying_guard_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterat
             }
             lane_dep |= analysis._propagate_lane_dep(body, iter_vars, lane_dep)
             for block in blocks:
-                bound = {
-                    name: symbolic.free_symbols_and_functions(rhs)
-                    for edge in block.sdfg.all_interstate_edges()
-                    for name, rhs in edge.data.assignments.items()
-                }
+                bound: dict[str, set[str]] = {}
+                for edge in block.sdfg.all_interstate_edges():
+                    for name, rhs in edge.data.assignments.items():
+                        read = symbolic.free_symbols_and_functions(rhs) | symbolic.arrays(rhs)
+                        bound.setdefault(name, set()).update(read)
                 for condition, _ in block.branches:
                     if condition is None:
                         continue
@@ -99,6 +99,12 @@ def lane_varying_guard_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterat
                     for name in names:  # the guard may read the data through a symbol: ``cond = x > y``, ``if cond``
                         names += sorted(bound.get(name, set()).difference(names))
                     varying = [name for name in names if name in lane_dep and name in block.sdfg.arrays]
+                    # ``j = idx[k]``, ``if j < i``: an element each lane picks for itself, held in one symbol
+                    varying += [
+                        name
+                        for name in names
+                        if set(iter_vars) & bound.get(name, set()) and block.sdfg.arrays.keys() & bound[name]
+                    ]
                     if varying:
                         yield (
                             f"{block.sdfg.name}.{block.label}: a lane-varying guard over ``{varying[0]}`` survived "

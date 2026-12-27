@@ -263,6 +263,8 @@ class SplitMapForTileRemainder(ppl.Pass):
             # The replica is a fresh MapEntry; carry the pre-split widths over verbatim so the
             # masked tail tiles at the same width instead of narrowing from its tightened extent.
             store_tile_widths(slab.entry, widths, self.tile_widths)
+            # The pieces write one container: the remainder runs after the interior, as the map's last iterations
+            state.add_nedge(state.exit_node(map_entry), slab.entry, dace.Memlet())
             self._mark_tail(slab.entry)
         # Interior fully tiled on every dim (skipped = divisible, peeled =
         # tightened to multiple of W) -> mark mask-free.

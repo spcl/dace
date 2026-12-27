@@ -688,7 +688,7 @@ class NormalizeWCR(ppl.Pass):
             return "True" if val else "False"
         if numpy.issubdtype(nptype, numpy.complexfloating):
             c = complex(val)
-            return f"complex({c.real!r}, {c.imag!r})"
+            return f"dace.{dtype.to_string()}({c.real!r}, {c.imag!r})"
         if numpy.issubdtype(nptype, numpy.integer):
             return str(int(val))
         return repr(float(val))
