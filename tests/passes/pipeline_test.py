@@ -1,7 +1,11 @@
 # Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import pytest
 
 import dace
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.analysis import FindSingleUseData, SymbolAccessSets, SymbolWriteScopes
 
 
 @dace.program
@@ -136,8 +140,84 @@ def test_pipeline_dependency_order():
     assert order == ["DepB", "DepC", "DepA", "Dependent"]
 
 
+class _RecordingPass(ppl.Pass):
+    """Records its name in ``log`` when applied."""
+
+    log: list[str] = []
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Everything
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def apply_pass(self, sdfg, _):
+        self.log.append(type(self).__name__)
+        return 1
+
+
+class SharedAnalysis(_RecordingPass):
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Nothing
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return bool(modified)
+
+
+class FirstUser(_RecordingPass):
+    def depends_on(self):
+        return [SharedAnalysis]
+
+
+class Independent(_RecordingPass):
+    pass
+
+
+class SecondUser(_RecordingPass):
+    def depends_on(self):
+        return [SharedAnalysis]
+
+
+def test_pipeline_pass_order_override():
+    """A subclass can fix the order of its passes; dependencies are still reapplied right before their users."""
+
+    class ListedOrder(ppl.Pipeline):
+        def pass_order(self):
+            return [p for p in self.passes if type(p) is not SharedAnalysis]
+
+    _RecordingPass.log.clear()
+    ListedOrder([FirstUser(), Independent(), SecondUser()]).apply_pass(empty.to_sdfg(), {})
+    assert _RecordingPass.log == ["SharedAnalysis", "FirstUser", "Independent", "SharedAnalysis", "SecondUser"]
+
+
+def test_pipeline_does_not_export_contained_dependencies():
+    """A pipeline applies the dependencies it contains, so an outer pipeline must not apply them as well."""
+    inner = ppl.Pipeline([FirstUser()])
+    assert SharedAnalysis in {type(p) for p in inner.passes}
+    assert inner.depends_on() == []
+
+
+@pytest.mark.parametrize(
+    "analysis, relevant, irrelevant",
+    [
+        (FindSingleUseData, ppl.Modifies.AccessNodes, ppl.Modifies.Memlets),
+        (FindSingleUseData, ppl.Modifies.InterstateEdges, ppl.Modifies.Descriptors),
+        (SymbolAccessSets, ppl.Modifies.Symbols, ppl.Modifies.Descriptors),
+        (SymbolWriteScopes, ppl.Modifies.States, ppl.Modifies.Descriptors),
+    ],
+)
+def test_analysis_reapplication(analysis, relevant, irrelevant):
+    """Analyses are reapplied if and only if something they read was modified."""
+    assert analysis().should_reapply(relevant)
+    assert not analysis().should_reapply(irrelevant)
+    assert not analysis().should_reapply(ppl.Modifies.Nothing)
+
+
 if __name__ == "__main__":
     test_simple_pipeline()
     test_pipeline_with_dependencies()
     test_pipeline_modification_rerun()
     test_pipeline_dependency_order()
+    test_pipeline_pass_order_override()
+    test_pipeline_does_not_export_contained_dependencies()
+    test_analysis_reapplication(FindSingleUseData, ppl.Modifies.AccessNodes, ppl.Modifies.Memlets)

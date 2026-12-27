@@ -919,7 +919,7 @@ class TeamSafeTrivialMapElimination(TrivialMapElimination):
         return super().can_be_applied(graph, expr_index, sdfg, permissive)
 
 
-class EliminateTrivialMaps(ppl.Pass):
+class EliminateTeamSafeTrivialMaps(ppl.Pass):
     """:class:`TeamSafeTrivialMapElimination` over every map of the SDFG and nested SDFGs.
 
     Sweeps each state's maps in program order until a sweep applies nothing.
@@ -1017,7 +1017,7 @@ def prepare(sdfg: SDFG, provenance: dict[str, tuple[str, str]] | None = None) ->
     # Fold single-use scalar tasklet locals into their reader.
     sdfg.apply_transformations_repeated(RealTaskletFusion, validate=False)
     # A one-trip loop outside a thread team is straight-line code.
-    EliminateTrivialMaps().apply_pass(sdfg, {})
+    EliminateTeamSafeTrivialMaps().apply_pass(sdfg, {})
     # Before the demotion: a buffer every call shares must reach the entry first.
     lift_persistent_transients(sdfg)
     # Fold private accumulators before loop kinds name them.

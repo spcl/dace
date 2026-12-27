@@ -58,7 +58,7 @@ class InferDefaultSchedulesAndStorages(ppl.Pass):
 
 @properties.make_properties
 @transformation.explicit_cf_compatible
-class ExpandLibraryNodes(ppl.Pass):
+class ExpandLibraryNodesOutsideTileKernels(ppl.Pass):
     """Recursive :meth:`SDFG.expand_library_nodes`."""
 
     def modifies(self) -> ppl.Modifies:
@@ -364,7 +364,7 @@ class SynchronizeStreamUnawareGPUCallbacks(ppl.Pass):
                 "and use it (e.g. cupy ExternalStream) to keep the work asynchronous.",
                 UserWarning,
             )
-            # Expanded in place: runs after ExpandLibraryNodes
+            # Expanded in place: runs after ExpandLibraryNodesOutsideTileKernels
             fence = Sync(DEVICE_SYNC_TASKLET_LABEL, scope=SyncScope.DEVICE)
             state.add_node(fence)
             for succ in list(state.successors(node)):

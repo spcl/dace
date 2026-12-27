@@ -17,7 +17,7 @@ from dace.transformation.passes.gpu_specialization.auto_specialize_kernels impor
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import BlockTileKernels
 from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import (
     AddThreadBlockMaps,
-    ExpandLibraryNodes,
+    ExpandLibraryNodesOutsideTileKernels,
     InferDefaultSchedulesAndStorages,
     ReinferConnectorTypes,
     SequentialMegakernelBodies,
@@ -123,11 +123,11 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         #     InsertAsyncWaits, which place the copy of an element from the device and its wait
         #   * MakeTransientsPersistent and MinimizeTransients right after MoveArrayOutOfKernel, so the arrays hoisted
         #     out of kernels are among the device buffers they decide
-        #   * InsertAsyncWaits after InsertExplicitCopies, which creates the copy nodes, and before ExpandLibraryNodes and
+        #   * InsertAsyncWaits after InsertExplicitCopies, which creates the copy nodes, and before ExpandLibraryNodesOutsideTileKernels and
         #     AddThreadBlockMaps; memory engine copies are selected beforehand by the user (InsertMemoryEngineBulkCopies)
         #   * The configured stream scheduler (auto depends on SplitStateByGPUClass) and GPUStreamWiring right after
-        #     InsertExplicitCopies; ExpandLibraryNodes after them carries each library node's stream onto its expansion
-        #   * SequentialMegakernelBodies after ExpandLibraryNodes and before AddThreadBlockMaps: an expansion or the
+        #     InsertExplicitCopies; ExpandLibraryNodesOutsideTileKernels after them carries each library node's stream onto its expansion
+        #   * SequentialMegakernelBodies after ExpandLibraryNodesOutsideTileKernels and before AddThreadBlockMaps: an expansion or the
         #     default schedule can put a thread-block map in a megakernel, which would then go untiled
         #   * TileUnsizedThreadBlockMaps after SequentialMegakernelBodies, which leaves fewer thread-block maps, and
         #     before AddThreadBlockMaps, which infers the block sizes
@@ -154,7 +154,7 @@ class GPUCodegenPreprocessPipeline(Pipeline):
                 InsertAsyncWaits(),
                 strategy,
                 GPUStreamWiring(strategy),
-                ExpandLibraryNodes(),
+                ExpandLibraryNodesOutsideTileKernels(),
                 SequentialMegakernelBodies(),
                 TileUnsizedThreadBlockMaps(),
                 SynchronizeStreamUnawareGPUCallbacks(),
