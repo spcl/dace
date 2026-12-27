@@ -187,13 +187,13 @@ class ExpandLUSolvePure(ExpandTransformation):
         lu = blas_helpers.operand(node, state, sdfg, "_lu")
         piv = blas_helpers.operand(node, state, sdfg, "_piv")
         b, x = blas_helpers.operand(node, state, sdfg, "_b"), blas_helpers.operand(node, state, sdfg, "_x")
-        dtype = lu.desc.dtype
+        lu_type, b_type, dtype = lu.desc.dtype, b.desc.dtype, x.desc.dtype
         n = lu.shape[0]
         columns = x.shape[1] if len(x.shape) == 2 else 1
         transposed, conjugated = node.trans != 0, node.trans == 2
 
         @dace.program
-        def lu_solve_pure(_lu: dtype[n, n], _piv: dace.int32[n], _b: dtype[n, columns], _x: dtype[n, columns]):
+        def lu_solve_pure(_lu: lu_type[n, n], _piv: dace.int32[n], _b: b_type[n, columns], _x: dtype[n, columns]):
             # op(L) and op(U) read through one matrix, so every flag runs the same substitutions
             m = dace.define_local([n, n], dtype)
             for r, c in dace.map[0:n, 0:n]:
@@ -242,15 +242,9 @@ class ExpandLUSolvePure(ExpandTransformation):
                             _x[_piv[n - 1 - step], c] = swap
 
         nsdfg = lu_solve_pure.to_sdfg(simplify=True)
-        restride(
-            nsdfg,
-            (
-                ("_lu", lu.shape, lu.strides),
-                ("_b", [n, columns], matrix_strides(b)),
-                ("_x", [n, columns], matrix_strides(x)),
-            ),
-            dtype,
-        )
+        restride(nsdfg, (("_lu", lu.shape, lu.strides),), lu_type)
+        restride(nsdfg, (("_b", [n, columns], matrix_strides(b)),), b_type)
+        restride(nsdfg, (("_x", [n, columns], matrix_strides(x)),), dtype)
         restride(nsdfg, (("_piv", piv.shape, piv.strides),), dace.int32)
         return nsdfg
 
@@ -421,6 +415,7 @@ class LUSolve(dace.sdfg.nodes.LibraryNode):
 
     #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
     operand_subsets = "squeeze"
+    promoted_operands = ("_lu", "_b")
 
     implementations = {
         "pure": ExpandLUSolvePure,
@@ -444,3 +439,4 @@ class LUSolve(dace.sdfg.nodes.LibraryNode):
             raise ValueError(f"{self.label}: lu must be square, not {lu.shape}")
         if list(b.shape) != list(x.shape) or b.shape[0] != lu.shape[0]:
             raise ValueError(f"{self.label}: b {b.shape} and x {x.shape} must be {lu.shape[0]} rows of one shape")
+        blas_helpers.require_complex_output(self, state, sdfg, "_x")

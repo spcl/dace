@@ -12,6 +12,7 @@ from dace.libraries.blas.blas_helpers import (
     folds_by_beta,
     operand,
     reject_overlapping_output,
+    require_complex_output,
     same_memory,
     to_blastype,
     to_cublas_computetype,
@@ -359,7 +360,7 @@ class ExpandCSRMVGPUSparse(ExpandTransformation):
 
         opt["opA"] = f"{d.upper}_OPERATION_NON_TRANSPOSE"
 
-        opt["compute"] = f"{d.datatype_prefix}_R_{to_cublas_computetype(dtype)}"
+        opt["compute"] = f"{d.datatype_prefix}_{'C' if dtype.is_complex() else 'R'}_{to_cublas_computetype(dtype)}"
         opt["handle"] = f"{d.handle}"
 
         opt["alpha"] = alpha
@@ -471,6 +472,8 @@ class CSRMV(dace.sdfg.nodes.LibraryNode):
     default_implementation = "pure"
     # Operands the BLAS helpers read squeezed, none in a matrix view
     operand_subsets = "squeeze"
+    #: The values and vectors, never the index arrays
+    promoted_operands = ("_a_vals", "_b", "_cin")
 
     # Object fields
     alpha = properties.Property(
@@ -524,3 +527,4 @@ class CSRMV(dace.sdfg.nodes.LibraryNode):
             raise ValueError("Matrix-vector product only supported on vector C")
         if size_in_c is not None and size_in_c != size_out_c:
             raise ValueError("Input vector C must match output vector C.")
+        require_complex_output(self, state, sdfg, "_c")
