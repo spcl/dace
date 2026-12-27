@@ -183,8 +183,9 @@ class ResolveWriteConflicts(ppl.Pass):
         unresolved: list[ConflictReport] = []
         undecidable: list[ConflictReport] = []
 
+        reference_targets: dict[SDFG, set[str]] = {}
         for nested_sdfg in sdfgs:
-            aliased = _reference_targets(nested_sdfg)
+            aliased = _reference_targets(nested_sdfg, reference_targets)
             for state in nested_sdfg.states():
                 conflicting = _conflicting_writes(state, nested_sdfg)
                 updates, reports = _neighboring_writes(state, nested_sdfg, conflicting, aliased)
@@ -912,7 +913,7 @@ def _resolve_inside(
     return location
 
 
-def _reference_targets(sdfg: SDFG) -> set[str]:
+def _reference_targets(sdfg: SDFG, known: dict[SDFG, set[str]]) -> set[str]:
     """
     Containers that some :class:`~dace.data.Reference` in the SDFG is pointed
     at (the source of an edge into a ``'set'`` connector).
@@ -920,16 +921,22 @@ def _reference_targets(sdfg: SDFG) -> set[str]:
     A write to one of these may be aliased by a write through the reference,
     which names a different container entirely -- so name-based matching, which
     everything in this pass relies on, does not hold for them.
+
+    :param sdfg: The SDFG, whose nested SDFGs are included.
+    :param known: The results for other SDFGs, to which this function adds the ones it computes.
+    :return: The names of the containers.
     """
+    if sdfg in known:
+        return known[sdfg]
     targets: set[str] = set()
     for state in sdfg.states():
         for edge in state.edges():
             if edge.dst_conn == "set" and edge.data.data is not None:
                 targets.add(edge.data.data)
-    for node in sdfg.all_sdfgs_recursive():
-        if node is sdfg:
-            continue
-        targets |= _reference_targets(node)
+        for node in state.nodes():
+            if isinstance(node, nodes.NestedSDFG) and node.sdfg:
+                targets |= _reference_targets(node.sdfg, known)
+    known[sdfg] = targets
     return targets
 
 

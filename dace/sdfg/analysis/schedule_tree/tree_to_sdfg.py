@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
+import functools
 import itertools
 import warnings
 from collections import defaultdict
@@ -1698,16 +1699,20 @@ def _declare_symbol_types(sdfg: SDFG, assigned_by_parent: AbstractSet[str] = fro
     types = {name: dtype for name, dtype in sdfg.symbols.items() if not isinstance(dtype, dtypes.callback)}
     types.update(dict.fromkeys(assigned, symbolic.DEFAULT_SYMBOL_TYPE))
 
-    def retyped(expression: symbolic.SymbolicType) -> symbolic.SymbolicType:
-        """Returns an expression whose symbols have the chosen types."""
-        if not isinstance(expression, sympy.Basic):
-            return expression
+    @functools.cache
+    def retyped_symbols(expression: sympy.Basic) -> sympy.Basic:
         replacements = {}
         for symbol in expression.free_symbols:
             if isinstance(symbol, symbolic.symbol) and symbol.dtype != types.get(symbol.name, symbol.dtype):
                 assumptions = {name: value for name, value in symbol.assumptions0.items() if name != "commutative"}
                 replacements[symbol] = symbolic.symbol(symbol.name, types[symbol.name], **assumptions)
         return expression.xreplace(replacements) if replacements else expression
+
+    def retyped(expression: symbolic.SymbolicType) -> symbolic.SymbolicType:
+        """Returns an expression whose symbols have the chosen types."""
+        if not isinstance(expression, sympy.Basic) or expression.is_Integer:
+            return expression
+        return retyped_symbols(expression)
 
     def retype_subset(subset: subsets.Subset | None) -> None:
         """Changes the types of the symbols in a subset."""
