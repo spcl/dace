@@ -53,7 +53,10 @@ from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes impo
     sequential_reason,
     short_loop,
 )
-from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import isolate_small_map_axes
+from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import (
+    isolate_short_reduced_axes,
+    isolate_small_map_axes,
+)
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
     ConvertScalarsToLengthOneArrays,
@@ -1245,7 +1248,7 @@ class OffloadToAccelerator(ppl.Pass):
         )
 
     def isolate_small_kernel_axes(self, sdfg: SDFG) -> bool:
-        """Move ``SMALL`` axes of each kernel off its grid into a nested sequential map.
+        """Move ``SMALL`` axes of each kernel, and short axes it reduces over, off its grid into a nested sequential map.
 
         Keeps larger axes as grid in original order; a kernel over only ``SMALL`` axes collapses to its
         larger-axis map if possible. Returns whether any map changed.
@@ -1254,12 +1257,14 @@ class OffloadToAccelerator(ppl.Pass):
         root = sdfg
         while root.parent_sdfg is not None:
             root = root.parent_sdfg
-        if not any(nested.symbol_repo.small for nested in root.all_sdfgs_recursive()):
-            return False
+        small = any(nested.symbol_repo.small for nested in root.all_sdfgs_recursive())
         resolver = SymbolResolver()
         changed = False
         for state, entry in self.kernel_maps(sdfg):
-            changed |= isolate_small_map_axes(state, entry, resolver) is not None
+            if small and isolate_small_map_axes(state, entry, resolver) is not None:
+                changed = True
+            else:
+                changed |= isolate_short_reduced_axes(state, entry)
         return changed
 
     def kernel_maps(self, sdfg: SDFG) -> list[tuple[SDFGState, nodes.MapEntry]]:

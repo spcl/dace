@@ -370,6 +370,29 @@ def isolate_small_map_axes(
     return outer
 
 
+def isolate_short_reduced_axes(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
+    """Move the axes of literal small extent that ``map_entry`` reduces over into an inner sequential map: threads on
+    such an axis add a handful of values atomically, one thread sums them in a register. Returns whether it did."""
+    updates = [
+        {str(free) for free in edge.data.subset.free_symbols}
+        for edge in state.in_edges(state.exit_node(map_entry))
+        if edge.data.wcr is not None
+    ]
+    short = [
+        size.is_number and symbolic.is_small_extent(size, state.sdfg.facts()) and any(p not in u for u in updates)
+        for p, size in zip(map_entry.map.params, map(symbolic.pystr_to_symbolic, map_entry.map.range.size()))
+    ]
+    kept = [dim for dim, is_short in enumerate(short) if not is_short]
+    # A kernel of short axes only keeps its grid: they are all it has to run in parallel
+    if not any(short) or all(
+        symbolic.is_small_extent(symbolic.pystr_to_symbolic(map_entry.map.range.size()[dim]), state.sdfg.facts())
+        for dim in kept
+    ):
+        return False
+    extract_map_dims(state.sdfg, map_entry, kept)
+    return True
+
+
 @properties.make_properties
 class ContiguousAxisToThreads(ppl.Pass):
     """Collapse ``GPU_Device map k { per-k work; map l }`` into ``GPU_Device map [k, l]`` when ``l``

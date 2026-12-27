@@ -2,9 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """A sum of a few values inside a GPU kernel is one thread's work: no thread block and no thread axis for it."""
 
+import numpy as np
+import pytest
+
 import dace
 from dace.libraries.blas.nodes.dot import Dot
+from dace.sdfg import nodes
 from dace.transformation.passes.finalize.finalize import canonicalize_set_fast_implementations
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
 
 def dots_per_row(length: int):
@@ -37,6 +42,53 @@ def test_a_long_dot_in_a_kernel_keeps_its_block_reduction():
     assert node.implementation == "CUDA (block strided)"
 
 
+def sums_over_a_short_axis():
+    """``map i, k: r[i] += A[i, k] * A[i, k]; B[i, k] = A[i, k]`` with three values of ``k``."""
+    sdfg = dace.SDFG("sums_over_a_short_axis")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", ["N", 3], dace.float64)
+    sdfg.add_array("B", ["N", 3], dace.float64)
+    sdfg.add_array("r", ["N"], dace.float64)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "square",
+        {"i": "0:N", "k": "0:3"},
+        {"a": dace.Memlet("A[i, k]")},
+        "s = a * a\nb = a",
+        {"s": dace.Memlet("r[i]", wcr="lambda x, y: x + y"), "b": dace.Memlet("B[i, k]")},
+        external_edges=True,
+    )
+    return sdfg
+
+
+# Reproducer (never remove): the reduced 3-element axis became a thread axis and every sum an atomic add (cfd)
+def test_a_kernel_sums_a_short_axis_in_each_thread():
+    sdfg = sums_over_a_short_axis()
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+
+    maps = [(n.map, s.entry_node(n)) for n, s in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    (kernel,) = [m for m, parent in maps if parent is None and m.schedule == dace.ScheduleType.GPU_Device]
+    assert kernel.params == ["i"]
+    assert [m.params for m, parent in maps if parent is not None] == [["k"]]
+
+
+@pytest.mark.gpu
+def test_the_short_sums_match_numpy():
+    pytest.importorskip("cupy")
+    sdfg = sums_over_a_short_axis()
+    sdfg.apply_gpu_transformations()
+    a = np.random.default_rng(1).random((1000, 3))
+    b, r = np.zeros_like(a), np.zeros(1000)
+
+    sdfg(A=a, B=b, r=r, N=1000)
+
+    np.testing.assert_allclose(r, (a * a).sum(axis=1), rtol=1e-12)
+    np.testing.assert_array_equal(b, a)
+
+
 if __name__ == "__main__":
     test_a_dot_of_a_few_elements_in_a_kernel_runs_in_one_thread()
     test_a_long_dot_in_a_kernel_keeps_its_block_reduction()
+    test_a_kernel_sums_a_short_axis_in_each_thread()
+    test_the_short_sums_match_numpy()
