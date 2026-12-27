@@ -406,7 +406,10 @@ def add_triangular_solve(
     a_arr, b_arr = sdfg.arrays[a], sdfg.arrays[b]
     if len(a_arr.shape) != 2 or len(b_arr.shape) not in (1, 2):
         raise ValueError(f"solve_triangular takes a matrix and a vector or matrix, not {a_arr.shape} and {b_arr.shape}")
-    out_name, out_arr = pv.add_temp_transient(b_arr.shape, b_arr.dtype, storage=b_arr.storage)
+    # SciPy solves in the promoted type of both operands, and integers in float64
+    result = np.result_type(a_arr.dtype.type, b_arr.dtype.type)
+    result = dtypes.dtype_to_typeclass(result.type if result.kind in "fc" else np.float64)
+    out_name, out_arr = pv.add_temp_transient(b_arr.shape, result, storage=b_arr.storage)
 
     node = TriangularSolve("solve_triangular", lower=bool(lower), trans=trans, unit_diagonal=bool(unit_diagonal))
     state.add_edge(state.add_read(a), None, node, "_a", Memlet.from_array(a, a_arr))
