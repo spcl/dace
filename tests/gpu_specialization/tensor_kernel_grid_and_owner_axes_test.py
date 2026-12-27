@@ -2,10 +2,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for 3-D GPU grid folding past GRID_YZ_LIMIT and guarded/sliced owner-axes splitting."""
 
-import sympy
+import re
+import types
+import unittest.mock
+
+import pytest
 
 import dace
 from dace import dtypes, symbolic
+from dace.codegen.targets.experimental_cuda_helpers import kernel_codegen
 from dace.codegen.targets.experimental_cuda_helpers.kernel_codegen import (
     GRID_YZ_LIMIT,
     fold_grid,
@@ -15,30 +20,46 @@ from dace.transformation.passes.gpu_specialization.block_tile_kernels import Blo
 from dace.transformation.passes.gpu_specialization.owner_axes_to_threads import OwnerAxesToThreads
 
 
-def test_fold_grid_packs_3d_z_over_limit_into_x():
-    """Reproducer for seissol_batched_gemm: dim3(1, 84, int_ceil(batch, 2)) exceeds gridDim.z <= 65535 at batch=184005."""
+def launched_blocks(grid: list, folded, sizes: dict[str, int]) -> list[tuple[int, ...]]:
+    """The original ``(x, y, z)`` block of every launched block, in the order the device starts them."""
+    exprs = [
+        re.sub(r"static_cast<\w+>", "", kernel_block_index(i, [1, 1, 1], False, 1, 1, dtypes.int64, folded))
+        for i in range(3)
+    ]
+    dims = [int(symbolic.evaluate(g, sizes)) for g in grid]
+    dim = types.SimpleNamespace(x=dims[0], y=dims[1], z=dims[2])
+    return [
+        tuple(
+            eval(e.replace("/", "//"), {**sizes, "gridDim": dim, "blockIdx": types.SimpleNamespace(x=x, y=y, z=z)})
+            for e in exprs
+        )
+        for z in range(dims[2])
+        for y in range(dims[1])
+        for x in range(dims[0])
+    ]
+
+
+# Reproducer (never remove): packing z into x started the blocks of a stencil in the order x, z, y, which cost
+# icon_gather half its speed on an RTX 3090
+@pytest.mark.parametrize("shape", [(1, 4, 11), (3, 2, 11), (3, 11, 2), (3, 11, 7)])
+def test_a_folded_3d_grid_keeps_the_order_of_its_blocks(shape):
+    names = ("GX", "GY", "GZ")
+    x, y, z = (n if n == 1 else dace.symbol(s, dtype=dace.int64, positive=True) for s, n in zip(names, shape))
+    sizes = dict(zip(names, shape))
+    with unittest.mock.patch.object(kernel_codegen, "GRID_YZ_LIMIT", 5):
+        grid, folded = fold_grid("cuda", [x, y, z], [1, 1, 1], allowed=True)
+    assert folded is not None
+    assert all(int(symbolic.evaluate(g, sizes)) <= 5 for g in grid[1:])
+    inside = [block for block in launched_blocks(grid, folded, sizes) if block[2] < shape[2]]
+    assert inside == [(i, j, k) for k in range(shape[2]) for j in range(shape[1]) for i in range(shape[0])]
+
+
+def test_a_3d_grid_within_the_limits_is_launched_as_it_is():
+    """seissol_batched_gemm: dim3(1, 84, int_ceil(batch, 2)) exceeds gridDim.z at batch=184005, a literal one not."""
     batch = dace.symbol("batch", dtype=dace.int64, positive=True)
-    gz = symbolic.int_ceil(batch, 2)
-    grid, folded = fold_grid("cuda", [1, 84, gz], [16, 1, 2], allowed=True)
-    assert folded is not None
-    assert grid == [gz, 84, 1]
-    assert kernel_block_index(0, [16, 1, 2], False, 1, 1, dtypes.int64, folded) == "0"
-    assert "blockIdx.y" in kernel_block_index(1, [16, 1, 2], False, 1, 1, dtypes.int64, folded)
-    assert "blockIdx.x" in kernel_block_index(2, [16, 1, 2], False, 1, 1, dtypes.int64, folded)
-
-
-def test_fold_grid_packs_3d_z_and_folds_symbolic_y():
-    """When both y and z in a 3-D grid may exceed 65535, z packs into x and y folds into (y, z)."""
-    nx, ny, nz = (dace.symbol(s, dtype=dace.int64, positive=True) for s in ("NX", "NY", "NZ"))
-    grid, folded = fold_grid("cuda", [nx, ny, nz], [16, 4, 8], allowed=True)
-    assert folded is not None
-    assert grid == [nx * nz, sympy.Min(ny, GRID_YZ_LIMIT), symbolic.int_ceil(ny, GRID_YZ_LIMIT)]
-    bx = kernel_block_index(0, [16, 4, 8], False, 1, 1, dtypes.int64, folded)
-    by = kernel_block_index(1, [16, 4, 8], False, 1, 1, dtypes.int64, folded)
-    bz = kernel_block_index(2, [16, 4, 8], False, 1, 1, dtypes.int64, folded)
-    assert "blockIdx.x" in bx and "%" in bx
-    assert "blockIdx.y" in by and "blockIdx.z" in by
-    assert "blockIdx.x" in bz and "/" in bz
+    grid, folded = fold_grid("cuda", [1, 84, symbolic.int_ceil(batch, 2)], [16, 1, 2], allowed=True)
+    assert folded is not None and grid[0] == 84
+    assert fold_grid("cuda", [8, 84, GRID_YZ_LIMIT], [16, 1, 2], allowed=True) == ([8, 84, GRID_YZ_LIMIT], None)
 
 
 def test_owner_axes_splits_guarded_slice_wcr_and_block_tile_leaves_it_sequential():

@@ -666,55 +666,48 @@ GRID_YZ_LIMIT = 65535
 class GridFold(NamedTuple):
     """How :func:`fold_grid` reshaped a kernel's grid so every dimension stays within hardware launch limits.
 
-    :param folded_dim: Dimension ``d`` folded into ``(d, d + 1)`` as ``(min(g, cap), ceil(g / cap))``, or ``None``.
-    :param packed_dim: Dimension ``1`` or ``2`` packed into ``blockIdx.x`` (``gridDim.x = gx * g_packed``), or ``None``.
-    :param packed_stride: Original ``gridDim.x`` before packing (``1`` simplifies to no div/mod).
+    :param folded_dim: Dimension spread over two hardware dimensions as ``(min(g, cap), ceil(g / cap))``, or ``None``.
+    :param packed_stride: ``gridDim.x`` before dimension ``1`` was packed into it (``gridDim.x = gx * gy``; ``1``
+                          simplifies to no div/mod), or ``None`` if it was not.
     """
 
     folded_dim: int | None = None
-    packed_dim: int | None = None
     packed_stride: Any = None
 
 
 def fold_grid(backend: str, grid_size: list, block_size: list, allowed: bool) -> tuple[list, GridFold | None]:
     """
     Reshapes grid dimensions that may exceed hardware launch limits, returning the launch grid and a :class:`GridFold`
-    describing how :func:`kernel_block_index` recovers each original block index (or ``None`` if unchanged).
+    describing how :func:`kernel_block_index` recovers each original block index (or ``None`` if unchanged). The device
+    starts blocks with ``x`` fastest, then ``y``, then ``z``; a fold keeps that order, since blocks that run together
+    share the cache.
 
-    - On a 3-D grid (``grid_size[2] != 1``) where ``z`` may exceed :data:`GRID_YZ_LIMIT`, ``z`` is packed into ``x``
-      (``gridDim.x = gx * gz``, ``gridDim.z = 1``), since ``gridDim.x`` admits up to ``2**31 - 1`` blocks; if ``y`` may
-      also exceed :data:`GRID_YZ_LIMIT`, ``y`` is then folded into ``(y, z)`` below.
-    - On a 3-D grid where ``z`` fits within :data:`GRID_YZ_LIMIT` but ``y`` may exceed it, ``y`` is packed into ``x``
-      (``gridDim.x = gx * gy``, ``gridDim.y = 1``).
+    - On a 3-D grid where ``y`` or ``z`` may exceed :data:`GRID_YZ_LIMIT`, ``y`` is packed into ``x``
+      (``gridDim.x = gx * gy``), since ``gridDim.x`` admits up to ``2**31 - 1`` blocks. If ``z`` may exceed the limit
+      it is folded into the ``(y, z)`` this frees.
     - ``x`` on HIP, for a 1-D grid whose threads may exceed :data:`HIP_GRID_THREADS_LIMIT`.
     - ``y`` on both, for a 2-D grid whose second dimension may exceed :data:`GRID_YZ_LIMIT`.
     """
     if not allowed:
         return grid_size, None
-    grid = list(grid_size)
-    packed_dim: int | None = None
-    packed_stride: Any = None
-    if grid[2] != 1:
-        if (grid[2] > GRID_YZ_LIMIT) != False:
-            packed_dim, packed_stride = 2, grid[0]
-            grid = [grid[2] if grid[0] == 1 else grid[0] * grid[2], grid[1], 1]
-        elif (grid[1] > GRID_YZ_LIMIT) != False:
-            packed_dim, packed_stride = 1, grid[0]
-            grid = [grid[1] if grid[0] == 1 else grid[0] * grid[1], 1, grid[2]]
-    folded_dim: int | None = None
-    if grid[2] == 1:
-        if backend == "hip" and grid[1] == 1 and packed_dim is None and not symbolic.issymbolic(block_size[0]):
-            # Below ``2**31``: the literal stays signed, like the grid size that ``Min`` and ``int_ceil`` meet it with.
-            cap = min(HIP_GRID_THREADS_LIMIT // int(block_size[0]), 2**31 - 1)
-            if (grid[0] > cap) != False:
-                grid = [sympy.Min(grid[0], cap), symbolic.int_ceil(grid[0], cap), 1]
-                folded_dim = 0
-        elif (grid[1] > GRID_YZ_LIMIT) != False:
-            grid = [grid[0], sympy.Min(grid[1], GRID_YZ_LIMIT), symbolic.int_ceil(grid[1], GRID_YZ_LIMIT)]
-            folded_dim = 1
-    if folded_dim is None and packed_dim is None:
-        return grid_size, None
-    return grid, GridFold(folded_dim=folded_dim, packed_dim=packed_dim, packed_stride=packed_stride)
+    x, y, z = grid_size
+    if z != 1:
+        exceeds = (z > GRID_YZ_LIMIT) != False
+        if not exceeds and (y > GRID_YZ_LIMIT) == False:
+            return grid_size, None
+        packed = y if x == 1 else x * y
+        if not exceeds:
+            return [packed, 1, z], GridFold(packed_stride=x)
+        folded = [sympy.Min(z, GRID_YZ_LIMIT), symbolic.int_ceil(z, GRID_YZ_LIMIT)]
+        return [packed, *folded], GridFold(folded_dim=2, packed_stride=x)
+    if backend == "hip" and y == 1 and not symbolic.issymbolic(block_size[0]):
+        # Below ``2**31``: the literal stays signed, like the grid size that ``Min`` and ``int_ceil`` meet it with.
+        cap = min(HIP_GRID_THREADS_LIMIT // int(block_size[0]), 2**31 - 1)
+        if (x > cap) != False:
+            return [sympy.Min(x, cap), symbolic.int_ceil(x, cap), 1], GridFold(folded_dim=0)
+    elif (y > GRID_YZ_LIMIT) != False:
+        return [x, sympy.Min(y, GRID_YZ_LIMIT), symbolic.int_ceil(y, GRID_YZ_LIMIT)], GridFold(folded_dim=1)
+    return grid_size, None
 
 
 def default_block_size(kernelmap_entry: nodes.MapEntry, grid_size: list, has_dtbmap: bool) -> list:
@@ -761,25 +754,20 @@ def kernel_block_index(
     """The block (and, ``per_thread``, thread) index a kernel map's dimension ``i < 3`` is computed from; ``folded``
     is the :class:`GridFold` from :func:`fold_grid`, if any."""
     folded_dim = folded.folded_dim if folded is not None else None
-    packed_dim = folded.packed_dim if folded is not None else None
+    packed_stride = folded.packed_stride if folded is not None else None
     if folded_dim == i:
+        low = min(i, 1)  # ``z`` is folded into ``(y, z)``, ``x`` and ``y`` into themselves and the next
         block_expr = "(%s + %s * %s)" % (
-            cuda._widen_register("blockIdx.%s" % cuda._named_idx(i), index_type),
-            cuda._widen_register("blockIdx.%s" % cuda._named_idx(i + 1), index_type),
-            cuda._widen_register("gridDim.%s" % cuda._named_idx(i), index_type),
+            cuda._widen_register("blockIdx.%s" % cuda._named_idx(low), index_type),
+            cuda._widen_register("blockIdx.%s" % cuda._named_idx(low + 1), index_type),
+            cuda._widen_register("gridDim.%s" % cuda._named_idx(low), index_type),
         )
-    elif packed_dim is not None and i == 0:
-        if folded.packed_stride == 1:
-            block_expr = "0"
+    elif packed_stride is not None and i < 2:
+        block_expr = cuda._widen_register("blockIdx.x", index_type)
+        if packed_stride == 1:
+            block_expr = "0" if i == 0 else block_expr
         else:
-            bidx_x = cuda._widen_register("blockIdx.x", index_type)
-            block_expr = "(%s %% (%s))" % (bidx_x, c_topy(folded.packed_stride))
-    elif packed_dim == i:
-        bidx_x = cuda._widen_register("blockIdx.x", index_type)
-        if folded.packed_stride == 1:
-            block_expr = bidx_x
-        else:
-            block_expr = "(%s / (%s))" % (bidx_x, c_topy(folded.packed_stride))
+            block_expr = "(%s %s (%s))" % (block_expr, "%/"[i], c_topy(packed_stride))
     elif chiplets > 1 and i == 0:
         # Contiguous partitioning: the chiplet of a block is ``blockIdx.x % chiplets`` and its slot within that
         # chiplet is ``blockIdx.x / chiplets``, so chiplet k owns the blocks [k * chunk .. (k + 1) * chunk - 1]

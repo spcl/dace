@@ -53,6 +53,64 @@ def by_unknown_distance(a: dace.float64[N], k: dace.int64):
         a[j] = 0.5 * a[j - k] * a[j - k] + a[j]
 
 
+# Reproducer (never remove): the host loop reloaded what it had stored two iterations before (scan_strided_2 and
+# fission_dep_const_offset, 1.35 and 1.38 times dace-extended 1.1.10 on an RTX 3090)
+@dace.program
+def strided_sum(a: dace.float64[N]):
+    for j in range(2, N):
+        a[j] = a[j - 2] + a[j]
+
+
+@dace.program
+def one_and_three(a: dace.float64[N]):
+    for j in range(3, N):
+        a[j] = 0.5 * a[j - 1] - a[j - 3] + a[j]
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 9])
+@pytest.mark.parametrize("program, depth", [(two_apart, 2), (strided_sum, 2), (one_and_three, 3)])
+def test_elements_stored_several_iterations_back_are_read_from_scalars(program, depth: int, n: int) -> None:
+    sdfg = program.to_sdfg(simplify=True)
+    assert CarryStoredElement().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert sum("_carried" in name for name in sdfg.arrays) == depth
+    assert loops_reading(sdfg, "a") == 0
+    got = np.random.default_rng(0).random(n)
+    expected = got.copy()
+    if program is one_and_three:
+        for j in range(3, n):
+            expected[j] = 0.5 * expected[j - 1] - expected[j - 3] + expected[j]
+    else:
+        for j in range(2, n):
+            back = expected[j - 2]
+            expected[j] = (0.5 * back * back if program is two_apart else back) + expected[j]
+    sdfg(a=got, N=n)
+    np.testing.assert_allclose(got, expected, rtol=1e-14)
+
+
+# The old value is read by a tasklet the store does not depend on, so only the order of the state keeps it old
+def test_a_reader_beside_the_store_sees_the_value_of_the_last_iteration() -> None:
+    sdfg = dace.SDFG("reader_beside_the_store")
+    for name in ("a", "b", "c"):
+        sdfg.add_array(name, [N], dace.float64)
+    loop = LoopRegion("loop", "j < N", "j", "j = 1", "j = j + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    store = body.add_tasklet("store", {"v"}, {"o"}, "o = 2.0 * v")
+    body.add_edge(body.add_read("c"), None, store, "v", dace.Memlet("c[j]"))
+    written = body.add_access("a")
+    body.add_edge(store, "o", written, None, dace.Memlet("a[j]"))
+    reader = body.add_tasklet("reader", {"v"}, {"o"}, "o = v")
+    old = body.add_read("a")
+    body.add_edge(old, None, reader, "v", dace.Memlet("a[j - 1]"))
+    body.add_edge(reader, "o", body.add_write("b"), None, dace.Memlet("b[j]"))
+    assert CarryStoredElement().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    a, b, c = np.arange(5.0), np.zeros(5), np.arange(10.0, 15.0)
+    sdfg(a=a, b=b, c=c, N=5)
+    np.testing.assert_array_equal(b, [0, 0, 22, 24, 26])
+
+
 def loops_reading(sdfg: dace.SDFG, name: str) -> int:
     """How many reads of ``name`` at an element other than the stored one are left in the loops."""
     found = 0
@@ -95,7 +153,7 @@ def reference(name: str, n: int, a: np.ndarray, b: np.ndarray | None = None) -> 
             a[j], b[j] = 0.5 * a[j - 1] + b[j - 1], 0.25 * b[j - 1] * b[j - 1] + a[j - 1]
 
 
-@pytest.mark.parametrize("program", [two_apart, one_element, by_unknown_distance])
+@pytest.mark.parametrize("program", [one_element, by_unknown_distance])
 def test_another_element_than_the_last_stored_one_stays_in_memory(program) -> None:
     sdfg = program.to_sdfg(simplify=True)
     assert CarryStoredElement().apply_pass(sdfg, {}) is None
@@ -257,8 +315,12 @@ if __name__ == "__main__":
     for size in (1, 2, 9):
         for case, count in ((smoothed, 1), (backwards, 1), (two_arrays, 2)):
             test_the_stored_element_is_read_from_a_scalar(case, count, size)
-    for case in (two_apart, one_element, by_unknown_distance):
+    for size in (1, 2, 3, 4, 9):
+        for case, depth in ((two_apart, 2), (strided_sum, 2), (one_and_three, 3)):
+            test_elements_stored_several_iterations_back_are_read_from_scalars(case, depth, size)
+    for case in (one_element, by_unknown_distance):
         test_another_element_than_the_last_stored_one_stays_in_memory(case)
+    test_a_reader_beside_the_store_sees_the_value_of_the_last_iteration()
     test_the_cpu_target_carries_the_element()
     test_the_gpu_target_carries_the_element_of_a_host_loop()
     test_the_carried_host_loop_keeps_its_values()

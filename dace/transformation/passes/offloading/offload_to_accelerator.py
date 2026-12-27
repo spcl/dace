@@ -1554,19 +1554,30 @@ class OffloadToAccelerator(ppl.Pass):
     def array_producers(
         self, state: SDFGState, entry: nodes.MapEntry, inner: list[nodes.MapEntry]
     ) -> list[nodes.MapEntry]:
-        """The wide maps of ``inner`` that write, without reducing, an array the rest of the kernel reads."""
-        return [
-            part
-            for part in inner
-            if self.wide_maps(state, entry, [part])
-            and any(
-                edge.data.wcr is None
-                and isinstance(edge.dst, nodes.AccessNode)
-                and isinstance(state.sdfg.arrays[edge.dst.data], data.Array)
-                and any(read.dst is not state.exit_node(entry) for read in state.out_edges(edge.dst))
-                for edge in state.out_edges(state.exit_node(part))
-            )
-        ]
+        """The wide maps of ``inner`` that write, without reducing, an array the rest of the kernel reads; none if a
+        part walks such an array in a loop. Fission widens the array with the kernel axes leading, so one thread would
+        walk it with their extent as its stride."""
+        found: list[nodes.MapEntry] = []
+        for part in inner:
+            if not self.wide_maps(state, entry, [part]):
+                continue
+            for edge in state.out_edges(state.exit_node(part)):
+                filled = edge.dst
+                if edge.data.wcr is not None or not isinstance(filled, nodes.AccessNode):
+                    continue
+                if not isinstance(state.sdfg.arrays[filled.data], data.Array):
+                    continue
+                readers = [read.dst for read in state.out_edges(filled) if read.dst is not state.exit_node(entry)]
+                if any(
+                    isinstance(region, LoopRegion)
+                    for reader in readers
+                    if isinstance(reader, nodes.NestedSDFG)
+                    for region in reader.sdfg.all_control_flow_regions(recursive=True)
+                ):
+                    return []
+                if readers:
+                    found.append(part)
+        return list(dict.fromkeys(found))
 
     @staticmethod
     def readers_to_nest(state: SDFGState, entry: nodes.MapEntry, producers: list[nodes.MapEntry]) -> list[nodes.Node]:
