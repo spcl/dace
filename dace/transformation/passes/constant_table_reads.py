@@ -65,7 +65,7 @@ class ConstantReads(ast.NodeTransformer):
 
 def read_constant_tables(sdfg: SDFG) -> int:
     """Write each read of a 1-D integer constant on an interstate edge as its value, so that a symbol taken from a table
-    is a number or an expression of its index: lulesh's face corners index the arrays they select, and a symbolic index
+    is a number or an expression of its index: such a symbol often indexes an array, and a symbolic index
     proves nothing disjoint. A literal index reads the element; an affine table (``np.arange(3)``) reads as its line.
     :return: the number of assignments rewritten."""
     rewritten = 0

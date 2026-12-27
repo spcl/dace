@@ -182,9 +182,8 @@ class TruncatingIntegerDivision(ast.NodeTransformer):
     """Spells a tasklet's ``a / b`` on two integers as the truncation C computes.
 
     A tasklet's ``/`` on integers is C's, which truncates toward zero; an interstate assignment reads ``/`` as true
-    division, so a promoted ``nb = (n + 255) / 256`` became the fraction ``n/256 + 255/256`` once a pass parsed it
-    (vexx's block count turned a loop bound into ``ngm/256 + 511/256``). The dividend minus its C remainder is an exact
-    multiple of the divisor, where flooring and truncating agree.
+    division, so a promoted ``nb = (n + 255) / 256`` became the fraction ``n/256 + 255/256`` once a pass parsed it. The
+    dividend minus its C remainder is an exact multiple of the divisor, where flooring and truncating agree.
     """
 
     def __init__(self, types: dict[str, dtypes.typeclass]) -> None:
