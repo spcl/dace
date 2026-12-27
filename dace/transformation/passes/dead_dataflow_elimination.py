@@ -290,7 +290,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
             desc = sdfg.arrays[node.data]
 
             # If data descriptor is global, it cannot be removed
-            if not desc.transient:
+            if not desc.is_private:
                 return False
 
             # If access node is persistent, mark as dead only if self.remove_persistent_memory is set

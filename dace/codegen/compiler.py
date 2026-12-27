@@ -96,7 +96,7 @@ def generate_program_folder(
         code_path = os.path.join(target_folder, basename)
         clean_code = code_object.clean_code
 
-        if Config.get_bool("compiler", "format_code"):
+        if isinstance(clean_code, str) and Config.get_bool("compiler", "format_code"):
             config_file = Config.get("compiler", "format_config_file")
             if config_file is not None and config_file != "":
                 run_arg_list = ["clang-format", f"-style=file:{config_file}"]
@@ -111,7 +111,7 @@ def generate_program_folder(
         # Save the file only if it changed (keeps old timestamps and saves
         # build time)
         if not identical_file_exists(code_path, clean_code):
-            with open(code_path, "w") as code_file:
+            with open(code_path, "wb" if isinstance(clean_code, bytes) else "w") as code_file:
                 code_file.write(clean_code)
 
         if code_object.linkable == True:
@@ -917,14 +917,14 @@ def unique_flags(flags):
     return set(re.findall(pattern, flags))
 
 
-def identical_file_exists(filename: str, file_contents: str):
+def identical_file_exists(filename: str, file_contents: str | bytes):
     # If file did not exist before, return False
     if not os.path.isfile(filename):
         return False
 
-    # Read file in blocks and compare strings
+    # Read file in blocks and compare strings (or bytes)
     block_size = 65536
-    with open(filename) as fp:
+    with open(filename, "rb" if isinstance(file_contents, bytes) else "r") as fp:
         file_buffer = fp.read(block_size)
         while len(file_buffer) > 0:
             block = file_contents[:block_size]

@@ -26,7 +26,8 @@ class ApplyGPUStorage(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> set[str] | None:
         """
-        Changes the storage of non-transient data with default storage. Scalars that are only read are not changed.
+        Changes the storage of non-transient data with default storage. Scalars that are only read are not changed, and
+        neither are global variables, which are always in host memory.
 
         :param sdfg: The SDFG to modify.
         :param pipeline_results: The results of previous pipeline steps.
@@ -41,6 +42,8 @@ class ApplyGPUStorage(ppl.Pass):
 
         modified = set()
         for name, desc in sdfg.arrays.items():
+            if desc.lifetime == dtypes.AllocationLifetime.Global:
+                continue
             if not desc.transient and desc.storage == dtypes.StorageType.Default:
                 if isinstance(desc, dt.Scalar) and name not in written_scalars:
                     continue
@@ -237,7 +240,7 @@ class MakeTransientsPersistent(ppl.Pass):
                 if (
                     # Only convert arrays and scalars that are not compile-time constants or registers
                     dnode.data in sdfg.constants_prop
-                    or not desc.transient
+                    or not desc.is_private
                     or type(desc) not in {dt.Array, dt.Scalar}
                     or desc.storage == dtypes.StorageType.Register
                     # Only convert arrays where the size depends on SDFG parameters

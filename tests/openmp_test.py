@@ -176,6 +176,32 @@ def test_omp_get_ntid():
     assert np.allclose(a, 3)
 
 
+def test_omp_parallel_range_is_not_an_argument():
+    """The number of threads, rather than the range, determines how often a persistent map runs."""
+    sdfg = dace.SDFG("persistent_map_with_symbolic_range")
+    sdfg.add_symbol("number_of_threads", dace.int32)
+    sdfg.add_array("A", [2], dace.int64)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "threads",
+        {"thread": "0:number_of_threads"},
+        {},
+        "out = thread + 1",
+        {"out": dace.Memlet("A[thread]")},
+        schedule=dace.ScheduleType.CPU_Persistent,
+        external_edges=True,
+    )
+    (entry,) = (node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry))
+    entry.map.omp_num_threads = 2
+    assert entry.used_symbols(all_symbols=True) == {"number_of_threads"}
+    assert not entry.used_symbols(all_symbols=False)
+    assert set(sdfg.arglist()) == {"A"}
+
+    A = np.zeros([2], np.int64)
+    sdfg(A=A)
+    assert np.array_equal(A, [1, 2])
+
+
 if __name__ == "__main__":
     test_lack_of_omp_props()
     test_omp_props()

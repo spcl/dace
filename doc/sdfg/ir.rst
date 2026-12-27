@@ -208,7 +208,7 @@ The full built-in list can be found in the enumeration definition :class:`~dace.
 user-extensible, so adding new entries is easy.
 
 **Allocation lifetime** (:class:`~dace.dtypes.AllocationLifetime`) refers to the time span in which a data container is
-allocated. There are five options:
+allocated. There are six options:
 
 * ``Automatic`` (default): A container whose access nodes are all in one dataflow scope (e.g., a map) is allocated in every
   iteration of that scope, so that each iteration has its own instance. Any other container is allocated as rarely as
@@ -217,6 +217,7 @@ allocated. There are five options:
 * ``Scope(levels_up=n)``: Allocated in every iteration of a dataflow scope around all uses in a state.
 * ``Region(levels_up=n)``: Allocated in every execution of a control flow region around all uses: a loop body, a branch, a
   named region, or a function call. This can reduce the memory footprint of a program.
+* ``Global``: A global variable of the generated code. See :ref:`global-variables`.
 * ``Persistent``: Allocated in the initialization function upon loading the SDFG library, so that multiple invocations do not
   re-allocate memory. Can only be used on arrays with sizes that can be determined at call-time.
 * ``External``: Allocated and managed by the user, outside of the generated code.
@@ -255,9 +256,69 @@ allocated outside of its SDFG, and ``outlives_call`` if it also keeps its conten
 
     if sdfg.arrays['tmp'].lifetime.is_automatic:
         ...
-    # The same as: lifetime in (AllocationLifetime.Persistent, AllocationLifetime.External)
+    # True for the Global, Persistent, and External lifetimes
     if sdfg.arrays['tmp'].lifetime.outlives_call:
         ...
+
+.. _global-variables:
+
+Global variables
+****************
+
+A data container with the ``Global`` lifetime is a global variable in the generated code, whose name is the name of the
+container. If the container is transient, the program defines the variable, which is zero at first. Otherwise, the program
+declares it as ``extern`` and the variable has to be defined elsewhere, such as in a library or in the global code of the
+SDFG. Such a container is not an argument of the program:
+
+.. code-block:: python
+
+    # double counters[8];
+    sdfg.add_array('counters', [8], dace.float64, transient=True, lifetime=dace.AllocationLifetime.Global)
+    # extern double table[16];
+    sdfg.add_array('table', [16], dace.float64, transient=False, lifetime=dace.AllocationLifetime.Global)
+
+    csdfg = sdfg.compile()
+    csdfg()
+    csdfg.get_global_variable('counters')[:] = 1  # Refers to the memory of the variable
+
+Containers with the same name are the same variable, in the SDFG and in all of its nested SDFGs, which can use it without
+a connector. The variable keeps its contents between calls, and all instances of a program share it. This leads to the
+following rules, which validation checks:
+
+  * The size is constant, and the storage is ordinary (not pinned) host memory. Use ``Persistent`` in other cases.
+  * The container is an array, a scalar, or a structure that is stored by value.
+  * All containers with the name have the same descriptor, and nothing else in the SDFG and its nested SDFGs has the name.
+
+As others may access the variable, transformations cannot remove, rename, or change the layout of a global variable, even
+if it is transient. Use the property ``is_private`` of a data descriptor to check this. If nested SDFGs use global
+variables that they do not receive through a connector, ``NestedSDFG.unconnected_global_variables`` returns their names,
+and ``has_side_effects`` is True.
+
+.. _structures:
+
+Structures
+**********
+
+A :class:`~dace.data.Structure` is a data container with named members, which are data containers themselves. Access nodes
+and memlets refer to members with dots, e.g., ``particle.position``. By default, a structure is a pointer to a ``struct``,
+in which arrays and other structures are pointers too. Set ``byval`` to store a structure or an array in place:
+
+.. code-block:: python
+
+    particle = dace.data.Structure({
+        'position': dace.data.Array(dace.float64, [3], byval=True),  # double position[3];
+        'neighbors': dace.data.Array(dace.int64, [N]),               # int64_t* neighbors;
+    }, name='Particle')
+    sdfg.add_datadesc('particle', particle)
+
+An array that is stored by value has a constant size. To set a pointer in a structure instead of the data behind it, declare
+the member as a :class:`~dace.data.Reference` and connect the source to the ``set`` connector of its access node.
+
+The element type of a container can also be a structure (:class:`~dace.dtypes.struct`). The attribute ``packed`` of the type
+removes the padding between fields, and ``dace.dtypes.opaque_struct`` creates a type of which only the name is known, for
+libraries that hide their data and for structures that point to their own type. The generated code defines all of the types
+that the containers of an SDFG use. Add other types that only appear in the code of tasklets to ``sdfg.extra_dtypes``, and the
+names of types that a header already defines to ``sdfg.defs_to_skip``.
 
 Lastly, constants from ``sdfg.constants`` can also be used with access nodes. This automatically happens, for example,
 when using compile-time constant arrays:

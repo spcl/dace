@@ -389,7 +389,7 @@ def reuse_transients(stree: tn.ScheduleTreeScope, trust_reads: bool = False) -> 
         desc = containers.get(name)
         if (
             desc is None
-            or not desc.transient
+            or not desc.is_private
             or type(desc) is not data.Array
             or name in opaque
             or desc.may_alias
@@ -397,7 +397,7 @@ def reuse_transients(stree: tn.ScheduleTreeScope, trust_reads: bool = False) -> 
             or desc.total_size == 1
         ):
             continue
-        if desc.lifetime in (dtypes.AllocationLifetime.Global, dtypes.AllocationLifetime.External):
+        if desc.lifetime is dtypes.AllocationLifetime.External:
             continue
         segments, exposed = liveness.segments(name_uses)
         if exposed or not segments:
@@ -480,7 +480,7 @@ def move_small_transients_to_stack(
     candidates = []
     for name, desc in containers.items():
         if (
-            not desc.transient
+            not desc.is_private
             or type(desc) is not data.Array
             or name in opaque
             or name not in uses

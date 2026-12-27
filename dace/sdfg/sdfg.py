@@ -66,6 +66,7 @@ LAUNCHER_RANK_VARS = (
 )
 
 if TYPE_CHECKING:
+    from dace.codegen.codeobject import CodeObject
     from dace.codegen.compiled_sdfg import CompiledSDFG
     from dace.codegen.instrumentation.data.data_report import InstrumentedDataReport
     from dace.codegen.instrumentation.report import InstrumentationReport
@@ -671,6 +672,17 @@ class SDFG(ControlFlowRegion):
         "(for when the same callback is used with a different signature)",
     )
 
+    extra_dtypes = ListProperty(
+        dtypes.typeclass,
+        category="Code Generation",
+        desc="Types to define in the generated code in addition to those of the data containers",
+    )
+    defs_to_skip = ListProperty(
+        str,
+        category="Code Generation",
+        desc="Names of types that are not defined in the generated code, e.g., because a header defines them",
+    )
+
     using_explicit_control_flow = Property(
         dtype=bool, default=False, category="(Debug)", desc="Whether the SDFG contains explicit control flow constructs"
     )
@@ -726,6 +738,8 @@ class SDFG(ControlFlowRegion):
         self.orig_sdfg = None
         self.transformation_hist = []
         self.callback_mapping = {}
+        self.extra_dtypes = []
+        self.defs_to_skip = []
         # Counter to make it easy to create temp transients
         self._temp_transients = 0
 
@@ -1707,7 +1721,7 @@ class SDFG(ControlFlowRegion):
         The arguments follow the following order:
         <sorted data arguments>, <sorted scalar arguments>.
         Data arguments are all the non-transient data containers in the
-        SDFG; and scalar arguments are all the non-transient scalar data
+        SDFG, except for global variables; and scalar arguments are all the non-transient scalar data
         containers and free symbols (see ``SDFG.free_symbols``). This structure
         will create a sorted list of pointers followed by a sorted list of PoDs
         and structs.
@@ -1715,17 +1729,16 @@ class SDFG(ControlFlowRegion):
         :return: An ordered dictionary of (name, data descriptor type) of all
                  the arguments, sorted as defined here.
         """
-        # Start with data descriptors
+        from dace.sdfg.utils import is_global_variable  # Avoid import loop
+
+        # Start with data descriptors. Global variables are accessed directly
+        arguments = {k: v for k, v in self.arrays.items() if not v.transient and not is_global_variable(self, k)}
         if scalars_only:
             data_args = {}
         else:
-            data_args = {k: v for k, v in self.arrays.items() if not v.transient and not isinstance(v, dt.Scalar)}
+            data_args = {k: v for k, v in arguments.items() if not isinstance(v, dt.Scalar)}
 
-        scalar_args = {
-            k: v
-            for k, v in self.arrays.items()
-            if not v.transient and isinstance(v, dt.Scalar) and not k.startswith("__dace")
-        }
+        scalar_args = {k: v for k, v in arguments.items() if isinstance(v, dt.Scalar) and not k.startswith("__dace")}
 
         # Add global free symbols used in the generated code to scalar arguments
         free_symbols = free_symbols if free_symbols is not None else self.used_symbols(all_symbols=False)
@@ -2772,7 +2785,13 @@ class SDFG(ControlFlowRegion):
         dll = cs.ReloadableDLL(binary_filename)
         return dll.is_loaded()
 
-    def compile(self, output_file=None, validate=True, return_program_handle=True) -> "CompiledSDFG":
+    def compile(
+        self,
+        output_file=None,
+        validate=True,
+        return_program_handle=True,
+        additional_code_obj: "list[CodeObject] | None" = None,
+    ) -> "CompiledSDFG":
         """Compiles a runnable binary from this SDFG.
 
         :param output_file: If not None, copies the output library file to
@@ -2780,6 +2799,7 @@ class SDFG(ControlFlowRegion):
         :param validate: If True, validates the SDFG prior to generating
                          code.
         :param return_program_handle: If False, does not load the generated library.
+        :param additional_code_obj: If not None, also compiles (or links, for object files) these code objects.
         :return: A callable CompiledSDFG object, or None if ``return_program_handle=False``.
         """
 
@@ -2845,6 +2865,9 @@ class SDFG(ControlFlowRegion):
                 self.save(fpath, compress=True)
                 print(f"Failing SDFG saved for inspection in {os.path.abspath(fpath)}")
                 raise
+
+            if additional_code_obj is not None:
+                program_objects.extend(additional_code_obj)
 
             # Generate the program folder and write the source files
             program_folder = compiler.generate_program_folder(

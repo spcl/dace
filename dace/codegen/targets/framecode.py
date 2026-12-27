@@ -31,7 +31,8 @@ from dace.sdfg.state import (
     SymbolResolver,
 )
 from dace.sdfg.type_inference import infer_expr_type
-from dace.transformation.passes.analysis import loop_analysis
+from dace.sdfg.validation import validate_global_variables
+from dace.transformation.passes.analysis import FindReferenceSources, loop_analysis
 
 
 def _get_or_eval_sdfg_first_arg(func, sdfg):
@@ -186,6 +187,105 @@ class DaCeCodeGenerator:
         """
         pass
 
+    def generate_type_definitions(self, sdfg: SDFG, global_stream: CodeIOStream) -> None:
+        """
+        Defines the structs that an SDFG and its nested SDFGs use, each after the types it depends on.
+
+        :param sdfg: The top-level SDFG.
+        :param global_stream: The stream to write the definitions to.
+        """
+        types: list[dtypes.typeclass] = []
+        defined_elsewhere: set[str] = set()
+        for nsdfg in sdfg.all_sdfgs_recursive():
+            types.extend(nsdfg.extra_dtypes)
+            types.extend(desc.dtype for desc in nsdfg.arrays.values() if desc is not None)
+            types.extend(dtype for dtype in nsdfg.symbols.values() if isinstance(dtype, dtypes.callback))
+            defined_elsewhere.update(nsdfg.defs_to_skip)
+
+        # Collect the structs by name, as the same struct may appear both as an opaque type and with its fields
+        structs: dict[str, dtypes.struct] = {}
+
+        def _collect(dtype: dtypes.typeclass | None) -> None:
+            if isinstance(dtype, (dtypes.pointer, dtypes.fixedlenarray)):
+                _collect(dtype.base_type)
+            elif isinstance(dtype, dtypes.callback):
+                for arg in (*dtype.input_types, *dtype.return_types):
+                    if arg is not None:
+                        _collect(arg.dtype)
+            elif isinstance(dtype, dtypes.struct) and dtype.name not in defined_elsewhere:
+                if dtype.name in structs and (dtype.opaque or not structs[dtype.name].opaque):
+                    return
+                structs[dtype.name] = dtype
+                for field in dtype.fields.values():
+                    _collect(field)
+
+        for dtype in types:
+            _collect(dtype)
+
+        if not structs:
+            return
+
+        declared: set[str] = set()
+        defined: set[str] = set()
+        in_progress: set[str] = set()
+
+        def _contained_struct(dtype: dtypes.typeclass) -> str | None:
+            """Returns the name of the struct that has to be complete in order to define a field of the given type."""
+            while isinstance(dtype, dtypes.fixedlenarray):
+                dtype = dtype.base_type
+            return dtype.name if isinstance(dtype, dtypes.struct) and dtype.name in structs else None
+
+        def _contains_struct_in_progress(name: str) -> bool:
+            if name in in_progress:
+                return True
+            contained = (_contained_struct(field) for field in structs[name].fields.values())
+            return any(_contains_struct_in_progress(field) for field in contained if field is not None)
+
+        def _declare(name: str) -> None:
+            if name not in defined and name not in declared:
+                declared.add(name)
+                global_stream.write(structs[name].emit_declaration(), sdfg)
+
+        def _define_referenced(dtype: dtypes.typeclass | None) -> None:
+            if isinstance(dtype, (dtypes.pointer, dtypes.fixedlenarray)):
+                _define_referenced(dtype.base_type)
+            elif isinstance(dtype, dtypes.callback):
+                for arg in (*dtype.input_types, *dtype.return_types):
+                    if arg is not None:
+                        _define_referenced(arg.dtype)
+            elif isinstance(dtype, dtypes.struct) and dtype.name in structs:
+                if _contains_struct_in_progress(dtype.name):
+                    _declare(dtype.name)
+                else:
+                    _define(dtype.name)
+
+        def _define(name: str) -> None:
+            if name in defined:
+                return
+            struct = structs[name]
+            if struct.opaque:
+                _declare(name)
+                return
+            if name in in_progress:
+                raise ValueError(f'Struct "{name}" contains itself. Use a pointer to an opaque struct instead.')
+            in_progress.add(name)
+            for field in struct.fields.values():
+                contained = _contained_struct(field)
+                if contained is None:
+                    _define_referenced(field)
+                    continue
+                if structs[contained].opaque:
+                    raise ValueError(f'Struct "{name}" contains the opaque struct "{contained}", whose size is unknown')
+                _define(contained)
+            in_progress.remove(name)
+            defined.add(name)
+            global_stream.write(struct.emit_definition(), sdfg)
+
+        global_stream.write("", sdfg)
+        for name in structs:
+            _define(name)
+        global_stream.write("", sdfg)
+
     def generate_constants(self, sdfg: SDFG, callsite_stream: CodeIOStream):
         # Write constants
         for cstname, (csttype, cstval) in sdfg.constants_prop.items():
@@ -230,34 +330,7 @@ class DaCeCodeGenerator:
 
         #########################################################
         # Custom types
-        datatypes = set()
-        # Types of this SDFG
-        for _, arrname, arr in sdfg.arrays_recursive():
-            if arr is not None:
-                datatypes.add(arr.dtype)
-
-        emitted = set()
-
-        def _emit_definitions(dtype: dtypes.typeclass, wrote_something: bool) -> bool:
-            if isinstance(dtype, dtypes.pointer):
-                wrote_something = _emit_definitions(dtype._typeclass, wrote_something)
-            elif isinstance(dtype, dtypes.struct):
-                for field in dtype.fields.values():
-                    wrote_something = _emit_definitions(field, wrote_something)
-                if not wrote_something:
-                    global_stream.write("", sdfg)
-                if dtype not in emitted:
-                    global_stream.write(dtype.emit_definition(), sdfg)
-                    wrote_something = True
-                    emitted.add(dtype)
-            return wrote_something
-
-        # Emit unique definitions
-        wrote_something = False
-        for typ in datatypes:
-            wrote_something = _emit_definitions(typ, wrote_something)
-        if wrote_something:
-            global_stream.write("", sdfg)
+        self.generate_type_definitions(sdfg, global_stream)
 
         #########################################################
         # Write constants
@@ -668,12 +741,12 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             if not member.startswith("__state->"):
                 continue
             try:
-                defined_type, ctype = self._dispatcher.defined_vars.get(member, is_global=True)
+                defined_type, dtype = self._dispatcher.defined_vars.get(member, is_global=True)
             except KeyError:  # Not allocated by the CPU code generator
                 continue
             local = "__p" + member[len("__state->") :]
-            callsite_stream.write(f"{ctype} const {local} = {member};", sdfg)
-            self._dispatcher.defined_vars.add_global(local, defined_type, ctype)
+            callsite_stream.write(f"{dtype.as_arg(f'const {local}')} = {member};", sdfg)
+            self._dispatcher.defined_vars.add_global(local, defined_type, dtype)
             pointers[(sdfg, name)] = local
         return pointers
 
@@ -732,39 +805,57 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         access_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.AccessNode]]]] = {}
         code_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.Node]]]] = {}
         dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] = {}
+        reference_targets = _find_reference_targets(top_sdfg)
         for sdfg in top_sdfg.all_sdfgs_recursive():
-            shared_transients[sdfg.cfg_id] = sdfg.shared_transients(check_toplevel=False, include_nested_data=True)
+            # A structure is allocated together with its members, so using a member is a use of the structure
+            shared_transients[sdfg.cfg_id] = {
+                name.split(".")[0] for name in sdfg.shared_transients(check_toplevel=False, include_nested_data=True)
+            }
             fsyms[sdfg.cfg_id] = self.symbols_and_constants(sdfg)
 
             #############################################
             # Look for all states in which a scope-allocated array is used in
             instances: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = collections.defaultdict(list)
             code_uses: dict[str, list[tuple[SDFGState, nodes.Node]]] = collections.defaultdict(list)
-            array_names = sdfg.arrays.keys()  # set(k for k, v in sdfg.arrays.items() if v.lifetime.is_automatic)
+            array_names = set(sdfg.arrays.keys())
             # A use with no access node of its own is stood in for by an access node that is in no state; a view's
             # pointer comes from its viewed edge, so a view is never stood in for
             standin_names = {n for n in array_names if not isinstance(sdfg.arrays[n], data.View)}
+            # Using a reference is a use of all containers it may point to, which must still be allocated
+            targets = reference_targets.get(sdfg.cfg_id, {})
+
+            def _add_targets(name: str, state: SDFGState, node: nodes.Node) -> None:
+                for target in targets.get(name, ()):
+                    instances[target].append((state, nodes.AccessNode(target)))
+                    code_uses[target].append((state, node))
+
             # Iterate topologically to get state-order
             for state in cfg_analysis.blockorder_topological_sort(sdfg, ignore_nonstate_blocks=True):
                 for node in state.data_nodes():
-                    if node.data not in array_names:
-                        continue
-                    instances[node.data].append((state, node))
+                    if node.data in sdfg.arrays and node.data != node.root_data:
+                        if node.root_data in standin_names:
+                            instances[node.root_data].append((state, nodes.AccessNode(node.root_data)))
+                    elif node.data in array_names:
+                        instances[node.data].append((state, node))
+                    _add_targets(node.data, state, node)
 
                 # A code node may name a container in its code alone (no connector, memlet or access node)
                 for node in state.nodes():
                     if not isinstance(node, nodes.CodeNode):
                         continue
-                    for used in node.free_symbols & standin_names:
+                    for used in sorted({name.split(".")[0] for name in node.free_symbols & standin_names}):
                         instances[used].append((state, nodes.AccessNode(used)))
                         code_uses[used].append((state, node))
+                        _add_targets(used, state, node)
 
                 # Look in the surrounding edges for usage
                 edge_fsyms: set[str] = set()
                 for e in state.parent_graph.all_edges(state):
                     edge_fsyms |= e.data.free_symbols
-                for edge_array in edge_fsyms & standin_names:
+                for edge_array in sorted({name.split(".")[0] for name in edge_fsyms & standin_names}):
                     instances[edge_array].append((state, nodes.AccessNode(edge_array)))
+                    for target in targets.get(edge_array, ()):
+                        instances[target].append((state, nodes.AccessNode(target)))
             #############################################
 
             access_instances[sdfg.cfg_id] = instances
@@ -774,19 +865,17 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         control_flow_symbols: dict[int, set[str]] = {}
         root_data_accesses: dict[int, dict[str, dict[SDFGState, list[nodes.AccessNode]]]] = {}
 
-        for sdfg, name, desc in top_sdfg.arrays_recursive(include_nested_data=True):
+        for sdfg, name, desc in top_sdfg.arrays_recursive():
             if isinstance(desc, data.DistributedDescriptor):
                 self._dispatcher.defined_vars.add_global(
-                    f"__state->{name}", disp.DefinedType.Scalar, desc.state_field_dtype.ctype
+                    f"__state->{name}", disp.DefinedType.Scalar, desc.state_field_dtype
                 )
                 self.where_allocated[(sdfg, name)] = top_sdfg
                 continue
-            # NOTE: Assuming here that all Structure members share transient/storage/lifetime properties.
-            # TODO: Study what is needed in the DaCe stack to ensure this assumption is correct.
-            top_desc = sdfg.arrays[name.split(".")[0]]
-            top_transient = top_desc.transient
-            top_storage = top_desc.storage
-            top_lifetime = top_desc.lifetime
+            # NOTE: The members of structures are allocated with the structure, regardless of their own properties.
+            top_transient = desc.transient
+            top_storage = desc.storage
+            top_lifetime = desc.lifetime
             if top_lifetime.is_region and top_lifetime.levels_up != -1 and not isinstance(desc, data.Array):
                 # Only arrays can be declared and allocated at different locations
                 warn_adjusted_lifetime(name, desc, "only arrays can be allocated within the regions of an SDFG")
@@ -813,6 +902,8 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             last_state_instance, last_node_instance = access_instances[sdfg.cfg_id].get(name, [(None, None)])[-1]
 
             # Cases
+            if top_lifetime is dtypes.AllocationLifetime.Global:
+                continue  # Defined outside of functions, see ``define_global_variables``
             if top_lifetime.outlives_call:
                 # Persistent memory is allocated in initialization code and
                 # exists in the library state structure
@@ -825,21 +916,6 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
 
                 if top_storage != dtypes.StorageType.CPU_ThreadLocal:  # If thread-local, skip struct entry
                     self.statestruct.append(definition)
-
-                self.to_allocate[top_sdfg].append((sdfg, first_state_instance, first_node_instance, True, True, True))
-                self.where_allocated[(sdfg, name)] = top_sdfg
-                continue
-            elif top_lifetime is dtypes.AllocationLifetime.Global:
-                # Global memory is allocated in the beginning of the program
-                # exists in the library state structure (to be passed along
-                # to the right SDFG)
-
-                # If unused, skip
-                if first_node_instance is None:
-                    continue
-
-                definition = desc.as_arg(name=f"__{sdfg.cfg_id}_{name}") + ";"
-                self.statestruct.append(definition)
 
                 self.to_allocate[top_sdfg].append((sdfg, first_state_instance, first_node_instance, True, True, True))
                 self.where_allocated[(sdfg, name)] = top_sdfg
@@ -874,7 +950,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         cf_syms |= self.free_symbols(isedge.data)
                     for cfg in sdfg.all_control_flow_regions():
                         cf_syms |= cfg.used_symbols(all_symbols=True, with_contents=False)
-                    control_flow_symbols[sdfg.cfg_id] = cf_syms
+                    names = {str(sym).split(".")[0] for sym in cf_syms}
+                    targets = reference_targets.get(sdfg.cfg_id, {})
+                    control_flow_symbols[sdfg.cfg_id] = names.union(*(targets.get(name, ()) for name in names))
                     accesses: dict[str, dict[SDFGState, list[nodes.AccessNode]]] = collections.defaultdict(dict)
                     for state in sdfg.states():
                         for node in state.nodes():
@@ -1117,6 +1195,53 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             else:
                 self.where_allocated[(sdfg, name)] = cursdfg
 
+    def define_global_variables(self, sdfg: SDFG, global_stream: CodeIOStream) -> None:
+        """
+        Defines the transients with ``Global`` lifetime of an SDFG and its nested SDFGs as global variables, and declares
+        the other containers with this lifetime, which are defined outside of the generated code.
+
+        :param sdfg: The top-level SDFG.
+        :param global_stream: The stream to write the variables to.
+        """
+        # Also called if validation is turned off, as names that clash lead to wrong results rather than errors
+        for name, (_, desc) in validate_global_variables(sdfg).items():
+            if isinstance(desc, data.Array):
+                dtype = dtypes.pointer(desc.dtype)
+                defined_type = disp.DefinedType.Pointer
+                size = f"[{sym2cpp(desc.total_size)}]"
+            else:
+                dtype = desc.dtype
+                defined_type = (
+                    disp.DefinedType.Pointer if isinstance(dtype, dtypes.pointer) else disp.DefinedType.Scalar
+                )
+                size = ""
+            declaration = desc.dtype.as_arg(f"{name}{size}")
+            if desc.transient:
+                alignment = f" DACE_ALIGN({desc.alignment or 64})" if size and desc.alignment >= 0 else ""
+                global_stream.write(f"{declaration}{alignment};", sdfg)
+            else:
+                global_stream.write(f"extern {declaration};", sdfg)
+            self.dispatcher.defined_vars.add_global(name, defined_type, dtype)
+            self._define_members(name, desc)
+
+    def _define_members(self, name: str, desc: data.Data) -> None:
+        """Registers the members of a global variable that is a structure, including members of nested structures."""
+        from dace.codegen.targets.cpp import member_access  # Avoid import loop
+
+        if not isinstance(desc, data.Structure):
+            return
+        for member, member_desc in desc.members.items():
+            expression = member_access(name, desc, member)
+            if isinstance(member_desc, data.Array):
+                self.dispatcher.defined_vars.add_global(
+                    expression, disp.DefinedType.Pointer, dtypes.pointer(member_desc.dtype)
+                )
+            else:
+                is_pointer = isinstance(member_desc.dtype, dtypes.pointer)
+                defined_type = disp.DefinedType.Pointer if is_pointer else disp.DefinedType.Scalar
+                self.dispatcher.defined_vars.add_global(expression, defined_type, member_desc.dtype)
+                self._define_members(expression, member_desc)
+
     def allocate_arrays_in_scope(
         self,
         sdfg: SDFG,
@@ -1228,6 +1353,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             if instr is not None:
                 instr.on_sdfg_begin(sdfg, callsite_stream, global_stream, self)
 
+        if is_top_level:
+            self.define_global_variables(sdfg, global_stream)
+
         # Allocate outer-level transients
         self.allocate_arrays_in_scope(sdfg, sdfg, sdfg, global_stream, callsite_stream)
 
@@ -1238,9 +1366,11 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         # Define constants as top-level-allocated
         for cname, (ctype, _) in sdfg.constants_prop.items():
             if isinstance(ctype, data.Array):
-                self.dispatcher.defined_vars.add(cname, disp.DefinedType.Pointer, ctype.dtype.ctype)
+                self.dispatcher.defined_vars.add(
+                    cname, disp.DefinedType.Pointer, dtypes.pointer(ctype.dtype), read_only=True
+                )
             else:
-                self.dispatcher.defined_vars.add(cname, disp.DefinedType.Scalar, ctype.dtype.ctype)
+                self.dispatcher.defined_vars.add(cname, disp.DefinedType.Scalar, ctype.dtype, read_only=True)
 
         # Allocate inter-state variables
         global_symbols = copy.deepcopy(sdfg.symbols)
@@ -1470,6 +1600,40 @@ def in_cycle(state: SDFGState) -> bool:
             return True
         block = region
     return False
+
+
+def _find_reference_targets(top_sdfg: SDFG) -> dict[int, dict[str, list[str]]]:
+    """
+    Finds the containers that references may point to, directly or through views, other references, and code nodes.
+
+    :param top_sdfg: The SDFG to search, including its nested SDFGs.
+    :return: For each SDFG (by CFG ID), a dictionary that maps references to names of containers in the same SDFG.
+    """
+    if not any(isinstance(desc, data.Reference) for _, _, desc in top_sdfg.arrays_recursive(include_nested_data=True)):
+        return {}
+    sources_pass = FindReferenceSources()
+    sources_pass.trace_through_code = True
+    sources_of_sdfg = sources_pass.apply_pass(top_sdfg, {})
+    result: dict[int, dict[str, list[str]]] = {}
+    for sdfg in top_sdfg.all_sdfgs_recursive():
+        cfg_id = sdfg.cfg_id
+        sources = sources_of_sdfg[cfg_id]
+        direct = {
+            name: {source.data for source in memlets if isinstance(source, dace.Memlet) and source.data is not None}
+            for name, memlets in sources.items()
+        }
+        result[cfg_id] = {}
+        for name in direct:
+            reachable: set[str] = set()
+            queue = [name]
+            while queue:
+                for target in direct.get(queue.pop(), set()) - reachable:
+                    reachable.add(target)
+                    queue.append(target)
+            # The members of a structure are allocated with it
+            roots = {target.split(".")[0] for target in reachable} - {name}
+            result[cfg_id][name] = sorted(root for root in roots if root in sdfg.arrays)
+    return result
 
 
 def in_unstructured_loop(states: list[SDFGState], sizes: set[str]) -> bool:

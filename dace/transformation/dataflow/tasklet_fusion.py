@@ -222,6 +222,7 @@ class TaskletFusion(pm.SingleStateTransformation):
             code_exit=t1.code_exit.code + t2.code_exit.code,
             location=_merge_dicts(t1.location, t2.location),
             side_effects=t1.side_effects or t2.side_effects,
+            ignored_symbols=t1.ignored_symbols | t2.ignored_symbols,
             debuginfo=_merge_debuginfo(t1.debuginfo, t2.debuginfo),
         )
 

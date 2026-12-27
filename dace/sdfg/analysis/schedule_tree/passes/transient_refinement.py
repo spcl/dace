@@ -177,7 +177,7 @@ def refine_loop_local_transients(
         desc = containers.get(name)
         if (
             desc is None
-            or not desc.transient
+            or not desc.is_private
             or not isinstance(desc, data.Array)
             or isinstance(desc, data.View)
             or name in viewed

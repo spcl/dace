@@ -169,7 +169,7 @@ def coarsen_guards(
         if any(not loop.loop.loop_variable or index.used_outside(loop, loop.loop.loop_variable) for loop in nest):
             return None
         written = names_in_subtrees([nest[0]], names_written)
-        local = {n for n in written if n in containers and containers[n].transient and containers[n].total_size == 1}
+        local = {n for n in written if n in containers and containers[n].is_private and containers[n].total_size == 1}
         guards = _testable_guards(nest[-1].children, containers, repository, local)
         if guards is None:
             return None
@@ -481,7 +481,7 @@ def _sinking_guard(
         if (
             element is None
             or desc is None
-            or not desc.transient
+            or not desc.is_private
             or isinstance(desc, data.View)
             or memlet.data in other
             or memlet.wcr is not None
@@ -703,7 +703,7 @@ def _move_plan(
         if (
             element is None
             or desc is None
-            or not desc.transient
+            or not desc.is_private
             or memlet.data in other
             or memlet.wcr is not None
             or outputs.get(memlet.data, element) != element

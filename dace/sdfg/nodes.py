@@ -841,9 +841,26 @@ class NestedSDFG(CodeNode):
 
         return ret
 
+    def unconnected_global_variables(self) -> set[str]:
+        """
+        Returns the names of the global variables that are used in the nested SDFG (and in SDFGs nested in it) without
+        being passed to this node.
+        """
+        connectors = self.in_connectors.keys() | self.out_connectors.keys()
+        result: set[str] = set()
+        for nsdfg, name, desc in self.sdfg.arrays_recursive():
+            if desc.lifetime is dtypes.AllocationLifetime.Global and name not in connectors:
+                node = nsdfg.parent_nsdfg_node
+                if name not in node.in_connectors and name not in node.out_connectors:
+                    result.add(name)
+        return result
+
     def has_side_effects(self, sdfg) -> bool:
-        """True if any nested node has side effects. ``sdfg`` unused: inner ones apply."""
-        return any(
+        """
+        True if any nested node has side effects, or if a nested SDFG uses global variables that are not passed to it,
+        as the edges of this node do not show such dependencies. ``sdfg`` unused: inner ones apply.
+        """
+        return bool(self.unconnected_global_variables()) or any(
             isinstance(node, CodeNode) and not isinstance(node, NestedSDFG) and node.has_side_effects(parent.sdfg)
             for node, parent in self.sdfg.all_nodes_recursive()
         )
@@ -965,7 +982,11 @@ class NestedSDFG(CodeNode):
                     )
 
             for dname, desc in self.sdfg.arrays.items():
-                if not desc.transient and dname not in connectors:
+                if (
+                    not desc.transient
+                    and dname not in connectors
+                    and desc.lifetime is not dtypes.AllocationLifetime.Global
+                ):
                     raise NameError(f'Data descriptor "{dname}" not found in nested SDFG connectors')
                 if dname in connectors and desc.transient:
                     raise NameError(f'"{dname}" is a connector but its corresponding array is transient')
@@ -1094,10 +1115,22 @@ class MapEntry(EntryNode):
     def __str__(self):
         return str(self.map)
 
+    def used_symbols(self, all_symbols: bool) -> set[str]:
+        """
+        Returns the symbols that this node uses.
+
+        :param all_symbols: If False, only returns symbols that are needed as arguments (only used in generated code).
+        """
+        symbols = self._map.range.free_symbols
+        if not all_symbols and self._map.schedule == dtypes.ScheduleType.CPU_Persistent:
+            # Every thread runs the scope once, regardless of the range. Only the sign of the steps is tested
+            symbols = {str(s) for _, _, step in self._map.range for s in pystr_to_symbolic(step).free_symbols}
+        dyn_inputs = {c for c in self.in_connectors if not c.startswith("IN_")}
+        return {k for k in symbols if k not in dyn_inputs}
+
     @property
     def free_symbols(self) -> set[str]:
-        dyn_inputs = {c for c in self.in_connectors if not c.startswith("IN_")}
-        return {k for k in self._map.range.free_symbols if k not in dyn_inputs}
+        return self.used_symbols(all_symbols=True)
 
     def new_symbols(self, sdfg, state, symbols) -> dict[str, dtypes.typeclass]:
         result = {}

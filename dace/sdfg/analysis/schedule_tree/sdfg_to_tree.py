@@ -254,7 +254,7 @@ def _remove_name_collisions(sdfg: SDFG) -> None:
         # Rename duplicate data containers
         for name, desc in nsdfg.arrays.items():
             if name in identifiers_seen:
-                if not desc.transient or do_not_replace:
+                if not desc.is_private or do_not_replace:
                     continue
 
                 name = _mint(name)
@@ -825,7 +825,7 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
     # Since the SDFG is assumed to be de-aliased and contain unique names, we union the contents of
     # the nested SDFGs' descriptor repositories
     for nsdfg in sdfg.all_sdfgs_recursive():
-        transients = {k: v for k, v in nsdfg.arrays.items() if v.transient}
+        transients = {k: v for k, v in nsdfg.arrays.items() if v.transient or sdutil.is_global_variable(nsdfg, k)}
         symbols = {k: v for k, v in nsdfg.symbols.items() if k not in stree.symbols}
         constants = {k: v for k, v in nsdfg.constants_prop.items() if k not in stree.constants}
         stree.containers.update(transients)
@@ -833,6 +833,8 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
         stree.constants.update(constants)
         for name, callback in nsdfg.callback_mapping.items():
             stree.callback_mapping.setdefault(name, callback)
+        stree.extra_dtypes.extend(dtype for dtype in nsdfg.extra_dtypes if dtype not in stree.extra_dtypes)
+        stree.defs_to_skip.extend(name for name in nsdfg.defs_to_skip if name not in stree.defs_to_skip)
 
         # Code blocks of all SDFGs are merged per code generation target, without duplicates
         for merged, code in (

@@ -118,10 +118,9 @@ def test_determine_alloc_global():
     sdfg, scopes = _test_determine_alloc(dace.AllocationLifetime.Global)
     codegen = framecode.DaCeCodeGenerator(sdfg)
     codegen.determine_allocation_lifetime(sdfg)
-    assert any("__1_tmp" in field for field in codegen.statestruct)
-    assert any("__1_tmp2" in field for field in codegen.statestruct)
-    assert _check_alloc(1, "tmp", codegen, sdfg)
-    assert _check_alloc(1, "tmp2", codegen, sdfg)
+    # Global variables are defined outside of the functions of the program and are not allocated
+    assert not codegen.statestruct
+    assert not any(node.data in ("tmp", "tmp2") for scope in codegen.to_allocate.values() for _, _, node, *_ in scope)
 
 
 @pytest.mark.gpu
@@ -200,7 +199,7 @@ def test_persistent_gpu_transpose_regression():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("lifetime", ("SDFG", "Persistent", "Global"))
+@pytest.mark.parametrize("lifetime", ("SDFG", "Persistent"))
 def test_pinned_host_memory(lifetime: dace.AllocationLifetime) -> None:
     """A kernel reads pinned host memory, which the state struct declares as ``__restrict__`` if it outlives a call."""
     sdfg = dace.SDFG(f"pinned_host_memory_{lifetime.lower()}")
@@ -1299,7 +1298,7 @@ def test_array_passed_to_nested_sdfg_in_loop():
         (AllocationLifetime.Region, (), None),  # Not a lifetime without a level
         (AllocationLifetime.Region(levels_up=2), ("is_region",), 2),
         (AllocationLifetime.Region(levels_up=-1), ("is_region",), -1),
-        (AllocationLifetime.Global, ("outlives_sdfg",), None),
+        (AllocationLifetime.Global, ("outlives_sdfg", "outlives_call"), None),
         (AllocationLifetime.Persistent, ("outlives_sdfg", "outlives_call"), None),
         (AllocationLifetime.External, ("outlives_sdfg", "outlives_call"), None),
     ),

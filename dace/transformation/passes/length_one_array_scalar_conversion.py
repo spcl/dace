@@ -433,7 +433,7 @@ class ConvertLengthOneArraysToScalars(ppl.Pass):
         # the same reason ``View`` is excluded, and a silent miscompile rather than a validation error.
         if not isinstance(arr, dace.data.Array) or isinstance(arr, (dace.data.View, dace.data.Reference)):
             return False
-        if arr_name in blocked:
+        if arr_name in blocked or arr.lifetime is dace.dtypes.AllocationLifetime.Global:
             return False
         is_len1 = arr.shape == (1,) or arr.shape == [1]
         is_single = self.single_element and len(arr.shape) >= 1 and all(d == 1 for d in arr.shape)
@@ -612,6 +612,8 @@ class ConvertScalarsToLengthOneArrays(ppl.Pass):
 
         for name, desc in list(sdfg.arrays.items()):
             if not isinstance(desc, dace.data.Scalar) or isinstance(desc.dtype, dace.dtypes.opaque):
+                continue
+            if desc.lifetime is dace.dtypes.AllocationLifetime.Global:
                 continue
             if apply_filter and self.filter is not None and name not in self.filter:
                 continue

@@ -211,7 +211,10 @@ class AllocationLifetime(ExtensibleAttributeEnum):
 
     State = Scope(levels_up=-1)  #: Alias of ``Scope(levels_up=-1)``
     SDFG = Region(levels_up=-1)  #: Alias of ``Region(levels_up=-1)``
-    Global = auto()  #: Allocated throughout the entire program (outer SDFG)
+    #: A global variable of the generated code. Transients are defined in the generated code (and are zero at first), and
+    #: other containers refer to a variable that is defined elsewhere. All containers with the same name are the same
+    #: variable, which keeps its contents between calls, and is shared between all instances of a program.
+    Global = auto()
     Persistent = auto()  #: Allocated throughout multiple invocations (init/exit)
     External = auto()  #: Allocated and managed outside the generated code
 
@@ -246,12 +249,12 @@ class AllocationLifetime(ExtensibleAttributeEnum):
     @property
     def outlives_sdfg(self) -> bool:
         """Whether data exists before and after the SDFG that contains it runs (``Global``, ``Persistent``, ``External``)."""
-        return self is AllocationLifetime.Global or self.outlives_call
+        return self.outlives_call
 
     @property
     def outlives_call(self) -> bool:
-        """Whether data keeps its contents between calls of the compiled program (``Persistent``, ``External``)."""
-        return self is AllocationLifetime.Persistent or self is AllocationLifetime.External
+        """Whether data keeps its contents between calls of the program (``Global``, ``Persistent``, ``External``)."""
+        return self in (AllocationLifetime.Global, AllocationLifetime.Persistent, AllocationLifetime.External)
 
 
 @undefined_safe_enum
@@ -437,6 +440,19 @@ _DEFAULT_DATA_TYPES = {
 }
 
 
+def prepend_to_declarator(prefix: str, declarator: str) -> str:
+    """
+    Adds a type or an operator in front of a C declarator, which is a name that may already have operators
+    (e.g., ``* x``).
+
+    :param prefix: The code to add.
+    :param declarator: The declarator, or an empty string to name a type without declaring a variable.
+    :return: The code of both parts, with a space between them only if it is necessary.
+    """
+    separator = " " if declarator and not declarator.startswith(("*", "&", " ", "[")) else ""
+    return prefix + separator + declarator
+
+
 class typeclass:
     """An extension of types that enables their use in DaCe.
 
@@ -554,8 +570,16 @@ class typeclass:
     def veclen(self):
         return 1
 
-    def as_arg(self, name):
-        return self.ctype + " " + name
+    def as_arg(self, name: str) -> str:
+        """
+        Returns the C declaration of a variable of this type. In C, the name is not always at the end of a declaration
+        (e.g., ``double (*name)(int)``), so the C type must not be used as a prefix of a name.
+
+        :param name: The name of the variable, which may have operators in front (e.g., ``* const* name``). An empty
+                     string returns the C type.
+        :return: The declaration, without an initial value.
+        """
+        return prepend_to_declarator(self.ctype, name)
 
 
 def max_value(dtype: typeclass):
@@ -733,9 +757,13 @@ class pointer(typeclass):
         self._typeclass = wrapped_typeclass
         self.type = wrapped_typeclass.type
         self.bytes = ctypes.sizeof(ctypes.c_void_p)
-        self.ctype = wrapped_typeclass.ctype + "*"
-        self.ctype_unaligned = wrapped_typeclass.ctype_unaligned + "*"
+        self.ctype = self.as_arg("")
+        self.ctype_unaligned = self.ctype
         self.dtype = self
+
+    def as_arg(self, name: str) -> str:
+        # The base type decides where the name is: a pointer to a function pointer is ``double (**name)(int)``
+        return self._typeclass.as_arg(prepend_to_declarator("*", name))
 
     def to_json(self):
         return {"type": "pointer", "dtype": self._typeclass.to_json()}
@@ -818,6 +846,61 @@ class vector(typeclass):
         self._veclen = val
 
 
+class fixedlenarray(typeclass):
+    """
+    A data type for an array of constant length that is stored by value, e.g., in a structure.
+
+    Example use: ``dace.fixedlenarray(dace.float32, 4)`` becomes ``float[4]``.
+    """
+
+    def __init__(self, dtype: typeclass, array_length: int):
+        if not isinstance(array_length, (int, numpy.integer)) or array_length <= 0:
+            raise ValueError(f"The length of a fixed-length array must be a positive integer, got {array_length}")
+        self._typeclass = dtype
+        self.type = dtype.type
+        self.arraylen = int(array_length)
+        self.bytes = dtype.bytes * self.arraylen
+        self.dtype = self
+
+    def to_json(self):
+        return {"type": "fixedlenarray", "dtype": self._typeclass.to_json(), "elements": self.arraylen}
+
+    @staticmethod
+    def from_json(json_obj, context=None):
+        if json_obj["type"] != "fixedlenarray":
+            raise TypeError("Invalid type for fixed-length array")
+        return fixedlenarray(json_to_typeclass(json_obj["dtype"], context), json_obj["elements"])
+
+    @property
+    def ctype(self):
+        return self.as_arg("")
+
+    @property
+    def ctype_unaligned(self):
+        return self.ctype
+
+    def to_string(self) -> str:
+        return f"fixedlenarray({self._typeclass.to_string()}, {self.arraylen})"
+
+    def as_ctypes(self):
+        """Returns the ctypes version of the typeclass."""
+        return self._typeclass.as_ctypes() * self.arraylen
+
+    def as_numpy_dtype(self):
+        return numpy.dtype(self.as_ctypes())
+
+    def as_arg(self, name: str) -> str:
+        # The length binds more tightly than operators: ``float (*name)[4]`` is a pointer to an array, and
+        # ``float *name[4]`` is an array of pointers
+        if name.startswith(("*", "&", " ")):
+            name = f"({name.lstrip()})"
+        return self._typeclass.as_arg(f"{name}[{self.arraylen}]")
+
+    @property
+    def base_type(self):
+        return self._typeclass
+
+
 class stringtype(pointer):
     """
     A specialization of the string data type to improve
@@ -842,7 +925,11 @@ class stringtype(pointer):
 class struct(typeclass):
     """A data type for a struct of existing typeclasses.
 
-    Example use: `dace.struct(a=dace.int32, b=dace.float64)`.
+    Example use: ``dace.struct("Name", a=dace.int32, b=dace.float64)``.
+
+    The attribute ``packed`` removes the padding between fields. An ``opaque`` struct is only known by its name, and can
+    only be used through pointers. This is how libraries hide their data, and how a struct contains pointers to its own
+    type: ``dace.struct("Node", next=(dace.pointer(dace.dtypes.opaque_struct("Node")), 1))``.
     """
 
     STRUCT_CTYPES: dict[str, ctypes.Structure] = {}
@@ -856,6 +943,8 @@ class struct(typeclass):
         self.ctype = name
         self.ctype_unaligned = name
         self.dtype = self
+        self.packed = False
+        self.opaque = False
         self._parse_field_and_types(**fields_and_types)
 
     @classmethod
@@ -872,13 +961,18 @@ class struct(typeclass):
         return self._data
 
     def to_json(self):
-        return {
+        result = {
             "type": "struct",
             "name": self.name,
             "data": [(k, v.to_json()) for k, v in self._data.items()],
-            "length": [(k, v) for k, v in self._length.items()],
+            "length": [(k, v if isinstance(v, int) else str(v)) for k, v in self._length.items()],
             "bytes": self.bytes,
         }
+        if self.packed:
+            result["packed"] = True
+        if self.opaque:
+            result["opaque"] = True
+        return result
 
     @staticmethod
     def from_json(json_obj, context=None):
@@ -889,6 +983,8 @@ class struct(typeclass):
         ret._data = {k: json_to_typeclass(v, context) for k, v in json_obj["data"]}
         ret._length = dict(json_obj["length"])
         ret.bytes = json_obj["bytes"]
+        ret.packed = json_obj.get("packed", False)
+        ret.opaque = json_obj.get("opaque", False)
 
         return ret
 
@@ -929,16 +1025,19 @@ class struct(typeclass):
         fields = []
         for k, v in self._data.items():
             if isinstance(v, pointer):
-                if isinstance(v._typeclass, struct):
+                if isinstance(v._typeclass, struct) and not v._typeclass.opaque:
                     fields.append((k, ctypes.POINTER(v._typeclass.as_ctypes())))
                 else:
                     fields.append((k, ctypes.c_void_p))
-            elif isinstance(v, struct):
+            elif isinstance(v, (struct, fixedlenarray, callback)):
                 fields.append((k, v.as_ctypes()))
             else:
                 fields.append((k, _FFI_CTYPES[v.type]))
         # Create new struct class.
-        struct_class = type(self.name or "NewStructClass", (ctypes.Structure,), {"_fields_": fields})
+        attributes = {"_fields_": fields}
+        if self.packed:
+            attributes = {"_pack_": 1, "_layout_": "ms", "_fields_": fields}
+        struct_class = type(self.name or "NewStructClass", (ctypes.Structure,), attributes)
         # NOTE: Each call to `type` returns a different class, so we need to cache it to ensure uniqueness.
         struct.STRUCT_CTYPES[self_as_json] = struct_class
 
@@ -951,12 +1050,29 @@ class struct(typeclass):
         return numpy.dtype(self.as_ctypes())
 
     def emit_definition(self):
-        return """struct {name} {{
-{typ}
-}};""".format(
-            name=self.name,
-            typ="\n".join([f"    {t.ctype} {tname};" for tname, t in self._data.items()]),
-        )
+        if self.opaque:
+            return self.emit_declaration()
+        fields = "\n".join([f"    {t.as_arg(tname)};" for tname, t in self._data.items()])
+        definition = f"struct {self.name} {{\n{fields}\n}};"
+        if self.packed:
+            return f"#pragma pack(push, 1)\n{definition}\n#pragma pack(pop)"
+        return definition
+
+    def emit_declaration(self):
+        """Returns a C++ declaration of the struct without its fields."""
+        return f"struct {self.name};"
+
+
+def opaque_struct(name: str) -> struct:
+    """
+    Creates a struct type of which only the name is known.
+
+    :param name: The name of the struct.
+    :return: A struct type that can only be used through pointers.
+    """
+    result = struct(name)
+    result.opaque = True
+    return result
 
 
 class pyobject(opaque):
@@ -1022,9 +1138,11 @@ def ptrtocupy(ptr, inner_ctype, shape):
 class callback(typeclass):
     """
     Looks like ``dace.callback([None, <some_native_type>], *types)``
+
+    If ``variadic`` is True, the function accepts any number of arguments after those with the given types.
     """
 
-    def __init__(self, return_types, *variadic_args):
+    def __init__(self, return_types, *variadic_args, variadic: bool = False):
         from dace import data
 
         if return_types is None:
@@ -1046,10 +1164,18 @@ class callback(typeclass):
             self.input_types.append(arg)
         self.bytes = int64.bytes
         self.type = self
-        self.ctype = self
+        self.variadic = variadic
 
     def to_string(self) -> str:
         return "callback"
+
+    @property
+    def ctype(self) -> str:
+        return self.as_arg("")
+
+    @property
+    def ctype_unaligned(self) -> str:
+        return self.ctype
 
     def as_ctypes(self):
         """Returns the ctypes version of the typeclass."""
@@ -1102,7 +1228,7 @@ class callback(typeclass):
     def as_numpy_dtype(self):
         return numpy.dtype(self.as_ctypes())
 
-    def as_arg(self, name):
+    def as_arg(self, name: str) -> str:
         from dace import data
 
         input_type_cstring = []
@@ -1125,6 +1251,9 @@ class callback(typeclass):
                     input_type_cstring.append(arg.dtype.ctype + " const *")
                 else:
                     input_type_cstring.append(pointer(arg.dtype).ctype)
+
+        if self.variadic:
+            input_type_cstring.append("...")
 
         retval = self.cfunc_return_type()
         return f"{retval} (*{name})({', '.join(input_type_cstring)})"
@@ -1259,13 +1388,14 @@ class callback(typeclass):
         return hash((*self.return_types, *self.input_types))
 
     def to_json(self):
-        if self.return_types:
-            return {
-                "type": "callback",
-                "arguments": [i.to_json() for i in self.input_types],
-                "returntypes": [r.to_json() for r in self.return_types],
-            }
-        return {"type": "callback", "arguments": [i.to_json() for i in self.input_types], "returntypes": []}
+        result = {
+            "type": "callback",
+            "arguments": [i.to_json() for i in self.input_types],
+            "returntypes": [r.to_json() for r in self.return_types or []],
+        }
+        if self.variadic:
+            result["variadic"] = True
+        return result
 
     @staticmethod
     def from_json(json_obj, context=None):
@@ -1279,6 +1409,7 @@ class callback(typeclass):
         return callback(
             [json_to_typeclass(rettype, context) if rettype else None for rettype in rettypes],
             *(dace.serialize.from_json(arg, context) for arg in json_obj["arguments"]),
+            variadic=json_obj.get("variadic", False),
         )
 
     def __str__(self):
@@ -1290,7 +1421,11 @@ class callback(typeclass):
     def __eq__(self, other):
         if not isinstance(other, callback):
             return False
-        return self.input_types == other.input_types and self.return_types == other.return_types
+        return (
+            self.input_types == other.input_types
+            and self.return_types == other.return_types
+            and self.variadic == other.variadic
+        )
 
     def __ne__(self, other):
         return not self.__eq__(other)

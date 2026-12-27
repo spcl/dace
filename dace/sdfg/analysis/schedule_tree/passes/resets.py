@@ -126,7 +126,7 @@ def skip_redundant_resets(stree: tn.ScheduleTreeScope) -> int:
             continue
         reset_containers = {m.data for n in body for m in n.out_memlets.values()}
         if not all(
-            containers[c].transient
+            containers[c].is_private
             and type(containers[c]) is data.Array
             and containers[c].storage in _ONCE_STORAGE
             and _is_allocated_once(containers[c].lifetime)

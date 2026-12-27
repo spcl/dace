@@ -97,7 +97,7 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
         read_set, write_set = self.loop.read_and_write_sets()
         unique_set = set()
         for name in read_set | write_set:
-            if not sdfg.arrays[name].transient:
+            if not sdfg.arrays[name].is_private:
                 continue
             found = False
             for state in sdfg.states():

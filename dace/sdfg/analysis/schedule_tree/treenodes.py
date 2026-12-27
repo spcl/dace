@@ -307,6 +307,8 @@ class ScheduleTreeRoot(ScheduleTreeScope):
     global_code: dict[str, CodeBlock]  #: Code generated in a global scope, per target
     init_code: dict[str, CodeBlock]  #: Code generated in the initialization function, per target
     exit_code: dict[str, CodeBlock]  #: Code generated in the finalization function, per target
+    extra_dtypes: list[dtypes.typeclass]  #: Types to define in addition to those of the containers
+    defs_to_skip: list[str]  #: Names of types that are defined elsewhere
 
     def __init__(
         self,
@@ -322,6 +324,8 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         global_code: dict[str, CodeBlock] | None = None,
         init_code: dict[str, CodeBlock] | None = None,
         exit_code: dict[str, CodeBlock] | None = None,
+        extra_dtypes: list[dtypes.typeclass] | None = None,
+        defs_to_skip: list[str] | None = None,
     ) -> None:
         super().__init__(children=children, parent=None)
 
@@ -335,6 +339,8 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         self.global_code = global_code if global_code is not None else dict()
         self.init_code = init_code if init_code is not None else dict()
         self.exit_code = exit_code if exit_code is not None else dict()
+        self.extra_dtypes = extra_dtypes if extra_dtypes is not None else list()
+        self.defs_to_skip = defs_to_skip if defs_to_skip is not None else list()
 
     @property
     def arrays(self) -> dict[str, data.Data]:

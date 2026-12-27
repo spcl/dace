@@ -2,6 +2,7 @@
 import ctypes
 import functools
 import warnings
+from dataclasses import replace
 from io import StringIO
 from typing import TYPE_CHECKING
 
@@ -14,7 +15,7 @@ from dace import data as dt
 from dace.codegen import common, compiler_family, cppunparse
 from dace.codegen.codeobject import CodeObject
 from dace.codegen.common import update_persistent_desc
-from dace.codegen.dispatcher import DefinedType
+from dace.codegen.dispatcher import DefinedType, VariableType
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import IllegalCopy, TargetCodeGenerator, make_absolute
 from dace.codegen.targets import cpp
@@ -784,15 +785,15 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
             return
 
         result_decl = StringIO()
-        ctypedef = f"{nodedesc.dtype.ctype} *"
+        ctypedef = dtypes.pointer(nodedesc.dtype)
         dataname = node.data
 
         # Different types of GPU arrays
         if nodedesc.storage == dtypes.StorageType.GPU_Global or nodedesc.storage == dtypes.StorageType.CPU_Pinned:
-            result_decl.write(f"{ctypedef} {dataname};\n")
+            result_decl.write(f"{VariableType(ctypedef).declare(dataname)};\n")
             self._dispatcher.declared_arrays.add(dataname, DefinedType.Pointer, ctypedef)
         elif gpu_shared_memory.is_dynamic_shared_memory_buffer(nodedesc):
-            result_decl.write(f"{ctypedef} {dataname};\n")
+            result_decl.write(f"{VariableType(ctypedef).declare(dataname)};\n")
             self._dispatcher.declared_arrays.add(dataname, DefinedType.Pointer, ctypedef)
         elif nodedesc.storage == dtypes.StorageType.GPU_Shared:
             raise NotImplementedError(
@@ -885,12 +886,12 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
         arrsize = nodedesc.total_size
         is_dynamically_sized = symbolic.issymbolic(arrsize, sdfg.constants)
         arrsize_malloc = f"{sym2cpp(arrsize)} * sizeof({nodedesc.dtype.ctype})"
-        ctypedef = f"{nodedesc.dtype.ctype} *"
+        ctypedef = dtypes.pointer(nodedesc.dtype)
 
         # Different types of GPU arrays
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
             if not declared:
-                result_decl.write(f"{ctypedef} {dataname};\n")
+                result_decl.write(f"{VariableType(ctypedef).declare(dataname)};\n")
             self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, ctypedef)
 
             if nodedesc.pool:
@@ -909,7 +910,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
                 result_alloc.write(f"{dataname} += {cpp.sym2cpp(nodedesc.start_offset)};\n")
         elif nodedesc.storage == dtypes.StorageType.CPU_Pinned:
             if not declared:
-                result_decl.write(f"{ctypedef} {dataname};\n")
+                result_decl.write(f"{VariableType(ctypedef).declare(dataname)};\n")
             self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, ctypedef)
 
             # Strides are left to the user's discretion
@@ -921,7 +922,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
         elif gpu_shared_memory.is_dynamic_shared_memory_buffer(nodedesc):
             # The flat buffer of dynamic shared memory that the kernel's dynamic containers view
             if not declared:
-                result_decl.write(f"{ctypedef} {dataname};\n")
+                result_decl.write(f"{VariableType(ctypedef).declare(dataname)};\n")
             result_alloc.write(f"{dataname} = {_DYNAMIC_SHARED_MEMORY_SYMBOL};\n")
             self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, ctypedef)
         elif nodedesc.storage == dtypes.StorageType.GPU_Shared:
@@ -979,7 +980,9 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
             capacity = max(32, 1 << (int(capacity) - 1).bit_length())
             ctype = nodedesc.dtype.ctype
             ctypedef = f"dace::GPUQueue<{ctype}, true>"
-            self._dispatcher.defined_vars.add(allocname, DefinedType.Stream, ctypedef, allow_shadowing=True)
+            self._dispatcher.defined_vars.add(
+                allocname, DefinedType.Stream, dtypes.opaque(ctypedef), allow_shadowing=True
+            )
             declaration_stream.write(
                 f"__shared__ {ctype} {allocname}_data[{capacity}];\n"
                 f"__shared__ uint32_t {allocname}_seq[{capacity}];\n"
@@ -1006,7 +1009,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
             }
 
             ctypedef = "dace::GPUStream<{type}, {is_pow2}>".format(**fmtargs)
-            self._dispatcher.defined_vars.add(allocname, DefinedType.Stream, ctypedef)
+            self._dispatcher.defined_vars.add(allocname, DefinedType.Stream, dtypes.opaque(ctypedef))
 
             if is_array_stream_view(sdfg, dfg, node):
                 edges = dfg.out_edges(node)
@@ -1056,7 +1059,9 @@ void __dace_alloc_{location}({type} *ptr, uint32_t size, dace::GPUStream<{type},
                 # Popped on the device while tasks push: a queue whose every push is visible on its own
                 fmtargs["size"] = sym2cpp(nodedesc.buffer_size)
                 ctypedef = "dace::GPUQueue<{type}>".format(**fmtargs)
-                self._dispatcher.defined_vars.add(allocname, DefinedType.Stream, ctypedef, allow_shadowing=True)
+                self._dispatcher.defined_vars.add(
+                    allocname, DefinedType.Stream, dtypes.opaque(ctypedef), allow_shadowing=True
+                )
                 function_stream.write(
                     "DACE_EXPORTED void __dace_alloc_{location}(uint32_t size, dace::GPUQueue<{type}>& result);".format(
                         **fmtargs
@@ -2200,7 +2205,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 if (nsdfg, node.data) in visited:
                     continue
                 visited.add((nsdfg, node.data))
-                if desc.transient and self._frame.where_allocated[(nsdfg, node.data)] is not nsdfg:
+                if desc.transient and self._frame.where_allocated[(nsdfg, node.root_data)] is not nsdfg:
                     outer_name = self.ptr(node.data, desc, nsdfg)
 
                     # Create name from within kernel
@@ -2209,18 +2214,19 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                     inner_name = self.ptr(node.data, desc, nsdfg)
                     self._in_device_code = oldval
 
-                    self.extra_nsdfg_args.append((desc.as_arg(name=""), inner_name, outer_name))
+                    argument = VariableType.of_argument(desc)
+                    self.extra_nsdfg_args.append((argument, inner_name, outer_name))
                     self._extra_nsdfg_arg_owner[inner_name] = nsdfg
-                    # A DefinedType.Pointer registers the POINTER ctype, as every other allocation
-                    # site does; the element type here makes consumers that adopt the defined ctype
+                    # A DefinedType.Pointer registers the POINTER type, as every other allocation
+                    # site does; the element type here makes consumers that adopt the defined type
                     # (``emit_memlet_reference``) declare the parameter one indirection short.
                     self._dispatcher.defined_vars.add(
-                        inner_name, DefinedType.Pointer, dtypes.pointer(desc.dtype).ctype, allow_shadowing=True
+                        inner_name, DefinedType.Pointer, dtypes.pointer(desc.dtype), allow_shadowing=True
                     )
                     extra_call_args.append(outer_name)
-                    extra_call_args_typed.append(desc.as_arg(name=inner_name))
+                    extra_call_args_typed.append(argument.declare(inner_name))
                     extra_kernel_args.append(f"(void *)&{inner_name}")
-                    extra_kernel_args_typed.append(desc.as_arg(name=inner_name))
+                    extra_kernel_args_typed.append(argument.declare(inner_name))
 
         const_params = _get_const_params(dfg_scope)
         # make dynamic map inputs constant
@@ -2249,7 +2255,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         prototype_kernel_args = {}
         for aname, arg in kernel_args.items():  # `list` wrapper is used to modify kernel_args within the loop
             if aname in const_params:
-                defined_type, ctype = None, None
+                definitions = self._dispatcher.defined_vars
                 if aname in sdfg.arrays:
                     data_desc = sdfg.arrays[aname]
                     is_global = data_desc.lifetime.outlives_sdfg
@@ -2262,24 +2268,23 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                             for s in self._frame.free_symbols(data_desc)
                         )
                     )
-                    try:
-                        # NOTE: It is hard to get access to the view-edge here,
-                        # so always check the declared-arrays dictionary for
-                        # Views.
-                        if dependent_shape or isinstance(data_desc, dt.View):
-                            defined_type, ctype = self._dispatcher.declared_arrays.get(aname, is_global=is_global)
-                    except KeyError:
-                        pass
                     ptrname = self.ptr(aname, data_desc, sdfg)
-                    if not defined_type:
-                        defined_type, ctype = self._dispatcher.defined_vars.get(ptrname, is_global=is_global)
+                    # NOTE: It is hard to get access to the view-edge here, so always check the declared-arrays
+                    # dictionary for Views.
+                    if dependent_shape or isinstance(data_desc, dt.View):
+                        try:
+                            self._dispatcher.declared_arrays.get(aname, is_global=is_global)
+                            definitions, ptrname = self._dispatcher.declared_arrays, aname
+                        except KeyError:
+                            pass
+                    defined_type, dtype = definitions.get(ptrname, is_global=is_global)
 
                     self._in_device_code = True
                     inner_ptrname = self.ptr(aname, data_desc, sdfg)
                     self._in_device_code = False
 
                     self._dispatcher.defined_vars.add(
-                        inner_ptrname, defined_type, f"const {ctype}", allow_shadowing=True
+                        inner_ptrname, defined_type, dtype, allow_shadowing=True, read_only=True
                     )
 
                     # Rename argument in kernel prototype as necessary
@@ -2288,11 +2293,14 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 data_desc = sdfg.arrays[aname]
                 ptrname = self.ptr(aname, data_desc, sdfg)
                 is_global = data_desc.lifetime.outlives_sdfg
-                defined_type, ctype = self._dispatcher.defined_vars.get(ptrname, is_global=is_global)
+                defined_type, dtype = self._dispatcher.defined_vars.get(ptrname, is_global=is_global)
+                read_only = self._dispatcher.defined_vars.is_read_only(ptrname, is_global=is_global)
                 self._in_device_code = True
                 inner_ptrname = self.ptr(aname, data_desc, sdfg)
                 self._in_device_code = False
-                self._dispatcher.defined_vars.add(inner_ptrname, defined_type, ctype, allow_shadowing=True)
+                self._dispatcher.defined_vars.add(
+                    inner_ptrname, defined_type, dtype, allow_shadowing=True, read_only=read_only
+                )
 
                 # Rename argument in kernel prototype as necessary
                 aname = inner_ptrname
@@ -2306,11 +2314,12 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         synchronizes = tbmap or dtbmap or is_persistent or create_grid_barrier
 
         def typed_argument(name: str, desc: dt.Data) -> str:
+            argument = VariableType.of_argument(desc)
             if name in const_params:
-                return "const " + desc.as_arg(name=name)
-            if synchronizes and isinstance(desc, dt.Array):
-                return f"{desc.dtype.ctype} * {name}"
-            return desc.as_arg(name=name)
+                argument = replace(argument, read_only=True)
+            elif synchronizes and isinstance(desc, dt.Array):
+                argument = replace(argument, restrict=False)
+            return argument.declare(name)
 
         kernel_args_typed = [typed_argument(k, v) for k, v in prototype_kernel_args.items()]
 
@@ -2908,7 +2917,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                 expr = _topy(bidx[i]).replace("__DAPB%d" % i, block_expr)
 
                 kernel_stream.write(f"{index_type.ctype} {varname} = {expr};", cfg, state_id, node)
-                self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_type.ctype)
+                self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_type)
 
             # Delinearize beyond the third dimension
             if len(krange) > 3:
@@ -2925,7 +2934,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
 
                     expr = _topy(bidx[i]).replace("__DAPB%d" % i, block_expr)
                     kernel_stream.write(f"{index_type.ctype} {varname} = {expr};", cfg, state_id, node)
-                    self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_type.ctype)
+                    self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_type)
 
         # Dispatch internal code
         assert not self._in_device_code
@@ -3290,7 +3299,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
 
                     declarations.append((varname, expr))
 
-                    self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_types[varname].ctype)
+                    self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_types[varname])
 
                 # Delinearize beyond the third dimension
                 if len(device_map_range) > 3:
@@ -3307,7 +3316,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
 
                         declarations.append((varname, expr))
 
-                        self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_types[varname].ctype)
+                        self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_types[varname])
 
                 kmap_min = subsets.Range(self._kernel_map.range[::-1]).min_element()
                 kmap_max = subsets.Range(self._kernel_map.range[::-1]).max_element()
@@ -3394,7 +3403,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                     expr = _topy(tidx[i]).replace("__DAPT%d" % i, block_expr)
                     ctype = index_types[varname].ctype
                     callsite_stream.write(f"{ctype} {varname} = {expr};", cfg, state_id, scope_entry)
-                    self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, ctype)
+                    self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_types[varname])
 
                 # Emit internal array allocation (deallocation handled at MapExit)
                 self._frame.allocate_arrays_in_scope(sdfg, cfg, scope_entry, function_stream, callsite_stream)
@@ -3464,7 +3473,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                 expr = _topy(tidx[i]).replace("__DAPT%d" % i, block_expr)
                 ctype = index_types[varname].ctype
                 callsite_stream.write(f"{ctype} {varname} = {expr};", cfg, state_id, scope_entry)
-                self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, ctype)
+                self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_types[varname])
 
             # Delinearize beyond the third dimension
             if len(brange) > 3:
@@ -3476,7 +3485,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                     expr = _topy(tidx[i]).replace("__DAPT%d" % i, block_expr)
                     ctype = index_types[varname].ctype
                     callsite_stream.write(f"{ctype} {varname} = {expr};", cfg, state_id, scope_entry)
-                    self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, ctype)
+                    self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_types[varname])
 
             # Emit internal array allocation here (deallocation handled at MapExit)
             self._frame.allocate_arrays_in_scope(sdfg, cfg, scope_entry, function_stream, callsite_stream)
@@ -3660,8 +3669,9 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
         extra_args = [arg for arg in self.extra_nsdfg_args if self._extra_nsdfg_arg_owner.get(arg[1]) in owners]
         result.extend([(atype, aname, aname) for atype, aname, _ in extra_args])
         for arg in extra_args:
-            defined_type, ctype = self._dispatcher.defined_vars.get(arg[1], 1)
-            self._dispatcher.defined_vars.add(arg[1], defined_type, ctype)
+            defined_type, dtype = self._dispatcher.defined_vars.get(arg[1], 1)
+            read_only = self._dispatcher.defined_vars.is_read_only(arg[1], 1)
+            self._dispatcher.defined_vars.add(arg[1], defined_type, dtype, read_only=read_only)
 
         return result
 
@@ -3841,9 +3851,8 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
     def emit_interstate_variable_declaration(
         self, name: str, dtype: dtypes.typeclass, callsite_stream: CodeIOStream, sdfg: SDFG
     ):
-        isvar = dt.Scalar(dtype)
-        callsite_stream.write(f"{isvar.as_arg(with_types=True, name=name)};\n", sdfg)
-        self._frame.dispatcher.defined_vars.add(name, DefinedType.Scalar, dtype.ctype)
+        callsite_stream.write(f"{VariableType(dtype).declare(name)};\n", sdfg)
+        self._frame.dispatcher.defined_vars.add(name, DefinedType.Scalar, dtype)
 
 
 ########################################################################

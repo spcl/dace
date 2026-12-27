@@ -163,6 +163,8 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
 
         # Callbacks and other types
         sdfg._callback_mapping.update(nsdfg.callback_mapping)
+        sdfg.extra_dtypes.extend(dtype for dtype in nsdfg.extra_dtypes if dtype not in sdfg.extra_dtypes)
+        sdfg.defs_to_skip.extend(name for name in nsdfg.defs_to_skip if name not in sdfg.defs_to_skip)
 
         # Environments
         for nstate in nsdfg.states():
@@ -259,6 +261,11 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
             for node in block.nodes():
                 if isinstance(node, nodes.CodeNode) and not isinstance(node, (nodes.NestedSDFG, nodes.LibraryNode)):
                     taken.update(node.in_connectors, node.out_connectors)
+        # Global variables keep their names
+        for name in nsdfg_node.unconnected_global_variables() & nsdfg.arrays.keys():
+            transients[name] = name
+            if name not in sdfg.arrays:
+                sdfg.add_datadesc(name, nsdfg.arrays[name])
         for nstate in nsdfg.states():
             for node in nstate.nodes():
                 if isinstance(node, nodes.AccessNode):

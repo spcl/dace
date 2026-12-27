@@ -76,7 +76,7 @@ def remove_dead_stores(stree: tn.ScheduleTreeScope) -> int:
     """
     root = stree.get_root()
     containers = root.containers
-    tracked = {name for name, desc in containers.items() if desc.transient and isinstance(desc, data.Scalar)}
+    tracked = {name for name, desc in containers.items() if desc.is_private and isinstance(desc, data.Scalar)}
     in_descriptors = {s.name for desc in containers.values() for s in desc.free_symbols}
     tracked |= {name for name in root.symbols if name not in containers and name not in in_descriptors}
     everything = frozenset(tracked)

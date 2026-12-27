@@ -698,7 +698,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
 
         subgraph_contains_data = {
             data: data_counter[data] == data_counter_subgraph[data]
-            and sdfg.data(data).transient
+            and sdfg.data(data).is_private
             and data not in do_not_override
             for data in data_intermediate
         }

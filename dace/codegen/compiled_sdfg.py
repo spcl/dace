@@ -53,18 +53,26 @@ class ReloadableDLL:
         self._lib = None
 
     def get_symbol(self, name, restype=ctypes.c_int):
-        """Returns a symbol (e.g., function name) in the loaded library."""
+        """Returns a function in the loaded library."""
+        return ctypes.CFUNCTYPE(restype)(self.get_symbol_address(name))
 
+    def get_symbol_address(self, name: str) -> int:
+        """
+        Returns the address of a symbol (e.g., function or global variable) in the loaded library.
+
+        :param name: The name of the symbol.
+        :raises KeyError: If the library does not contain the symbol.
+        """
         if self._lib is None or self._lib.value is None:
             raise ReferenceError(
                 "ReloadableDLL can only be used with a " + '"with" statement or with load() and unload()'
             )
 
-        func = self._stub.get_symbol(self._lib, ctypes.c_char_p(name.encode()))
-        if func is None:
-            raise KeyError(f"Function {name} not found in library {os.path.basename(self._library_filename)}")
+        address = self._stub.get_symbol(self._lib, ctypes.c_char_p(name.encode()))
+        if address is None:
+            raise KeyError(f"Symbol {name} not found in library {os.path.basename(self._library_filename)}")
 
-        return ctypes.CFUNCTYPE(restype)(func)
+        return address
 
     def is_loaded(self) -> bool:
         """Checks if the library is already loaded."""
@@ -314,6 +322,35 @@ class CompiledSDFG:
             return self._lib.get_symbol(name, restype=restype)
         except KeyError:  # Function not found
             return None
+
+    def get_global_variable(self, name: str) -> np.ndarray | ctypes.Structure:
+        """
+        Returns a global variable that this program defines, i.e., a transient data container with the ``Global``
+        lifetime. The result refers to the memory of the variable, so that writing to it changes the variable, and must
+        not be used after the library of the program was unloaded.
+
+        :param name: The name of the data container, in the SDFG or its nested SDFGs.
+        :return: An array for arrays and scalars, and a ctypes structure for structures.
+        :raises KeyError: If the program does not define a global variable with this name.
+        """
+        for nsdfg, data_name, desc in self._sdfg.arrays_recursive():
+            if data_name == name and desc.transient and desc.lifetime is dtypes.AllocationLifetime.Global:
+                break
+        else:
+            raise KeyError(f'The program "{self._sdfg.name}" does not define a global variable named "{name}"')
+
+        self._lib.load()
+        address = self._lib.get_symbol_address(name)
+        if isinstance(desc, dt.Structure):
+            return desc.dtype.as_ctypes().from_address(address)
+
+        def evaluate(value) -> int:
+            return int(symbolic.evaluate(value, nsdfg.constants))
+
+        dtype = np.dtype(desc.dtype.as_numpy_dtype())
+        buffer = (ctypes.c_byte * (evaluate(desc.total_size) * dtype.itemsize)).from_address(address)
+        strides = [evaluate(stride) * dtype.itemsize for stride in desc.strides]
+        return np.ndarray([evaluate(size) for size in desc.shape], dtype, buffer, strides=strides)
 
     def get_state_struct(self) -> ctypes.Structure:
         """Attempt to parse the SDFG source code and extract the state struct. This method will parse the first

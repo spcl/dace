@@ -118,6 +118,22 @@ def _recursive_in_check(node, state, gpu_scalars):
     return scalset, scalout
 
 
+def _private_copy(desc: data.Data, storage: dtypes.StorageType) -> data.Data:
+    """
+    Creates the descriptor of a transient copy of a data container in another memory.
+
+    :param desc: The descriptor of the original data.
+    :param storage: The storage of the copy.
+    :return: The descriptor of the copy, which is not a global variable even if the original data is.
+    """
+    result = desc.clone()
+    result.storage = storage
+    result.transient = True
+    if result.lifetime is dtypes.AllocationLifetime.Global:
+        result.lifetime = dtypes.AllocationLifetime.Automatic
+    return result
+
+
 @make_properties
 @transformation.explicit_cf_compatible
 class GPUTransformSDFG(transformation.MultiStateTransformation):
@@ -126,7 +142,7 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
     Transforms a whole SDFG to run on the GPU:
 
         1. Acquire metadata about SDFG and arrays
-        2. Replace all non-transients with their GPU counterparts
+        2. Replace all non-transients and global variables, which stay in host memory, with their GPU counterparts
         3. Copy-in state from host to GPU
         4. Copy-out state from GPU to host
         5. Re-store Default-top/CPU_Heap transients as GPU_Global
@@ -205,10 +221,23 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
         return [sd.SDFG("_")]
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
-        for node, _ in sdfg.all_nodes_recursive():
+        for node, state in sdfg.all_nodes_recursive():
             # Consume scopes are currently unsupported
             if isinstance(node, (nodes.ConsumeEntry, nodes.ConsumeExit)):
                 return False
+            # Nested SDFGs can use global variables without receiving them as arguments. This is not possible in GPU
+            # kernels, and the copies of the outer SDFG would not be updated if it uses the same variables.
+            if isinstance(node, nodes.NestedSDFG):
+                variables = node.unconnected_global_variables()
+                if variables and (state.entry_node(node) is not None or not variables.isdisjoint(state.sdfg.arrays)):
+                    return False
+
+        # The members of global structures cannot be copied to the GPU
+        if any(
+            isinstance(desc, data.Structure) and desc.lifetime is dtypes.AllocationLifetime.Global
+            for _, _, desc in sdfg.arrays_recursive()
+        ):
+            return False
 
         for state in sdfg.states():
             schildren = state.scope_children()
@@ -271,7 +300,7 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
         for state in sdfg.states():
             sdict = state.scope_dict()
             for node in state.nodes():
-                if isinstance(node, nodes.AccessNode) and node.desc(sdfg).transient == False:
+                if isinstance(node, nodes.AccessNode) and not node.desc(sdfg).is_private:
                     if state.out_degree(node) > 0 and node.data not in input_nodes:
                         # Special case: nodes that lead to top-level dynamic
                         # map ranges must stay on host
@@ -294,7 +323,7 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
             # Input nodes may also be nodes with WCR memlets and no identity
             for e in state.edges():
                 if e.data.wcr is not None:
-                    if e.data.data not in input_nodes and sdfg.arrays[e.data.data].transient == False:
+                    if e.data.data not in input_nodes and not sdfg.arrays[e.data.data].is_private:
                         input_nodes.append((e.data.data, sdfg.arrays[e.data.data]))
 
         start_block = sdfg.start_block
@@ -312,9 +341,7 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
                 continue
             if isinstance(inode, data.Scalar):  # Scalars can remain on host
                 continue
-            newdesc = inode.clone()
-            newdesc.storage = dtypes.StorageType.GPU_Global
-            newdesc.transient = True
+            newdesc = _private_copy(inode, dtypes.StorageType.GPU_Global)
             name = sdfg.add_datadesc("gpu_" + inodename, newdesc, find_new_name=True)
             cloned_arrays[inodename] = name
 
@@ -324,9 +351,7 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
                 continue
             if onodename in cloned_arrays:
                 continue
-            newdesc = onode.clone()
-            newdesc.storage = dtypes.StorageType.GPU_Global
-            newdesc.transient = True
+            newdesc = _private_copy(onode, dtypes.StorageType.GPU_Global)
             name = sdfg.add_datadesc("gpu_" + onodename, newdesc, find_new_name=True)
             cloned_arrays[onodename] = name
 
@@ -522,7 +547,7 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
         for state in sdfg.states():
             sdict = state.scope_dict()
             for node in state.nodes():
-                if isinstance(node, nodes.AccessNode) and node.desc(sdfg).transient:
+                if isinstance(node, nodes.AccessNode) and node.desc(sdfg).is_private:
                     nodedesc = node.desc(sdfg)
 
                     # Special case: nodes that lead to dynamic map ranges must stay on host
@@ -623,9 +648,7 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
                 if nname in gpu_scalars:
                     hostname = gpu_scalars[nname]
                     if not hostname:
-                        desc = sdfg.arrays[nname].clone()
-                        desc.storage = dtypes.StorageType.CPU_Heap
-                        desc.transient = True
+                        desc = _private_copy(sdfg.arrays[nname], dtypes.StorageType.CPU_Heap)
                         hostname = sdfg.add_datadesc("host_" + nname, desc, find_new_name=True)
                         gpu_scalars[nname] = hostname
                     else:
@@ -634,9 +657,7 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
                 elif nname in data_already_on_gpu:
                     hostname = data_already_on_gpu[nname]
                     if not hostname:
-                        desc = sdfg.arrays[nname].clone()
-                        desc.storage = dtypes.StorageType.CPU_Heap
-                        desc.transient = True
+                        desc = _private_copy(sdfg.arrays[nname], dtypes.StorageType.CPU_Heap)
                         hostname = sdfg.add_datadesc("host_" + nname, desc, find_new_name=True)
                         data_already_on_gpu[nname] = hostname
                     else:

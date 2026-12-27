@@ -85,7 +85,7 @@ class MapFission(transformation.SingleStateTransformation):
         found = []
         for e in graph.out_edges(nsdfg_node):
             node = e.dst
-            if not isinstance(node, nodes.AccessNode) or not sdfg.arrays[node.data].transient:
+            if not isinstance(node, nodes.AccessNode) or not sdfg.arrays[node.data].is_private:
                 continue
             if graph.in_degree(node) != 1 or any(o.dst is not map_exit for o in graph.out_edges(node)):
                 continue
@@ -122,7 +122,7 @@ class MapFission(transformation.SingleStateTransformation):
                 node.data
                 for node in subset.nodes()
                 if isinstance(node, nodes.AccessNode)
-                and sdfg.arrays[node.data].transient
+                and sdfg.arrays[node.data].is_private
                 and not isinstance(sdfg.arrays[node.data], dt.View)
             }
         else:
@@ -450,7 +450,7 @@ class MapFission(transformation.SingleStateTransformation):
                 else:
                     ndesc = nsdfg_node.sdfg.arrays[array]
 
-                if ndesc.transient is False:
+                if ndesc.is_private is False:
                     return False
 
             # In subgraphs, make sure transients are not used/allocated

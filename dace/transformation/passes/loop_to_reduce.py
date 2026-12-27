@@ -342,7 +342,7 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
             desc = sdfg.arrays.get(src.data)
             if desc is None:
                 return None
-            if desc.transient and len(state.in_edges(src)) == 1 and len(state.out_edges(src)) == 1:
+            if desc.is_private and len(state.in_edges(src)) == 1 and len(state.out_edges(src)) == 1:
                 pred = state.in_edges(src)[0]
                 if (
                     not isinstance(pred.src, nodes.AccessNode)

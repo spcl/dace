@@ -295,7 +295,7 @@ def clone_body(
     renames = {}
     for name in names_in_subtrees(body, names_written) if isinstance(scope, tn.MapScope) else ():
         desc = root.containers.get(name, None)
-        if desc is not None and desc.transient and not used_outside(scope, name):
+        if desc is not None and desc.is_private and not used_outside(scope, name):
             renames[name] = utils.find_new_name(name, root.containers)
             root.containers[renames[name]] = copy.deepcopy(desc)
     if not renames:

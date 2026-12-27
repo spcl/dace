@@ -53,7 +53,7 @@ class DoubleBuffering(transformation.SingleStateTransformation):
         for edge in graph.out_edges(map_entry):
             if isinstance(edge.dst, nodes.AccessNode):
                 desc = sdfg.arrays[edge.dst.data]
-                if not isinstance(desc, data.Array) or not desc.transient:
+                if not isinstance(desc, data.Array) or not desc.is_private:
                     return False
                 else:
                     # To avoid duplicate matches, only match the first transient

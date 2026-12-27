@@ -467,6 +467,12 @@ class LoopToMap(xf.MultiStateTransformation):
         if range_syms & body_assigned_syms:
             return False
 
+        # The memlets of the loop do not show how nested SDFGs use global variables that are not passed to them.
+        for state in self.loop.states():
+            for node in state.nodes():
+                if isinstance(node, nodes.NestedSDFG) and node.unconnected_global_variables():
+                    return False
+
         loop_states = set(self.loop.states())
         all_loop_blocks = set(self.loop.all_control_flow_blocks())
 
@@ -536,10 +542,10 @@ class LoopToMap(xf.MultiStateTransformation):
         for state in sdfg.states():
             if state in loop_states:
                 continue
-            other_access_nodes |= {n.data for n in state.data_nodes() if sdfg.arrays[n.data].transient}
+            other_access_nodes |= {n.data for n in state.data_nodes() if sdfg.arrays[n.data].is_private}
         # Add non-transient nodes from loop state
         for state in loop_states:
-            other_access_nodes |= {n.data for n in state.data_nodes() if not sdfg.arrays[n.data].transient}
+            other_access_nodes |= {n.data for n in state.data_nodes() if not sdfg.arrays[n.data].is_private}
 
         # Lazy: it walks every state and edge, and the cheap refusals above take 41k of 44k.
         _, write_set = self.loop.read_and_write_sets()
@@ -867,7 +873,7 @@ class LoopToMap(xf.MultiStateTransformation):
         constant_set = {name for name in rw_set if name in sdfg.constants_prop}
         unique_set = set()
         for name in rw_set - constant_set:
-            if not sdfg.arrays[name].transient:
+            if not sdfg.arrays[name].is_private:
                 continue
             found = False
             for state in sdfg.states():
@@ -886,8 +892,8 @@ class LoopToMap(xf.MultiStateTransformation):
                 unique_set.add(name)
 
         # Find NestedSDFG's connectors
-        read_set = {n for n in read_set if n not in unique_set or not sdfg.arrays[n].transient}
-        write_set = {n for n in write_set if n not in unique_set or not sdfg.arrays[n].transient}
+        read_set = {n for n in read_set if n not in unique_set or not sdfg.arrays[n].is_private}
+        write_set = {n for n in write_set if n not in unique_set or not sdfg.arrays[n].is_private}
 
         # Do not route views through the NestedSDFG
         view_set = set(view_to_data.keys())

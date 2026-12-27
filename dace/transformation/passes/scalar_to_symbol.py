@@ -16,13 +16,14 @@ from dace import memlet as mm
 from dace import properties as props
 from dace import sdfg as sd
 from dace.frontend.python import astutils
-from dace.sdfg import SDFG
+from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutils
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.sdfg import InterstateEdge
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as passes
+from dace.transformation.dataflow.trivial_tasklet_elimination import TrivialTaskletElimination
 from dace.transformation.transformation import explicit_cf_compatible
 
 
@@ -571,14 +572,16 @@ def _cpp_indirection_promoter(
 def remove_symbol_indirection(sdfg: sd.SDFG):
     """
     Converts indirect memory accesses that involve only symbols into explicit
-    memlets.
+    memlets. Tasklets that only copy an element after this are replaced by memlets.
 
     :param sdfg: The SDFG to run the pass on.
     :note: Operates in-place.
     """
+    converted: list[tuple[SDFGState, nodes.Tasklet, bool]] = []
     for state, node, defined_syms in sdutils.traverse_sdfg_with_defined_symbols(sdfg):
         if not isinstance(node, nodes.Tasklet):
             continue
+        inputs_converted = outputs_converted = False
         # Strip subscripts one by one
         while True:
             in_mapping = {}
@@ -612,6 +615,51 @@ def remove_symbol_indirection(sdfg: sd.SDFG):
             # Handle input/output connectors
             _handle_connectors(state, node, in_mapping, do_not_remove, True)
             _handle_connectors(state, node, out_mapping, do_not_remove, False)
+            inputs_converted |= len(in_mapping) > 0
+            outputs_converted |= len(out_mapping) > 0
+
+        if inputs_converted or outputs_converted:
+            converted.append((state, node, not inputs_converted))
+
+    for state, tasklet, keep_write in converted:
+        _remove_trivial_tasklet(state, tasklet, keep_write)
+
+
+def _remove_trivial_tasklet(state: SDFGState, tasklet: nodes.Tasklet, keep_write: bool) -> None:
+    """
+    Replaces a tasklet that only copies its input to an access node, without changing the type, by a memlet.
+
+    :param state: The state that contains the tasklet.
+    :param tasklet: The tasklet to remove, if it is trivial.
+    :param keep_write: Use the memlet of the output instead of the memlet of the input, if possible.
+    """
+    if state.in_degree(tasklet) != 1 or state.out_degree(tasklet) != 1:
+        return
+    (in_edge,) = state.in_edges(tasklet)
+    (out_edge,) = state.out_edges(tasklet)
+    if in_edge.data.is_empty() or out_edge.data.is_empty() or not isinstance(out_edge.dst, nodes.AccessNode):
+        return
+    sdfg = state.sdfg
+    if sdfg.arrays[in_edge.data.data].dtype != sdfg.arrays[out_edge.data.data].dtype:
+        return
+    where = {"tasklet": tasklet, "write": out_edge.dst}
+    if isinstance(in_edge.src, nodes.AccessNode):
+        where["read"] = in_edge.src
+        expr_index = 0
+    elif isinstance(in_edge.src, nodes.MapEntry):
+        where["read_map"] = in_edge.src
+        expr_index = 1
+        keep_write = False  # The memlets of a path in a scope refer to the data that enters it
+    else:
+        return
+    if not TrivialTaskletElimination.can_be_applied_to(sdfg, expr_index=expr_index, **where):
+        return
+
+    kept, other = (out_edge.data, in_edge.data) if keep_write else (in_edge.data, out_edge.data)
+    # The indirection may have been dynamic, but the copy always happens
+    memlet = mm.Memlet(data=kept.data, subset=kept.subset, other_subset=other.subset)
+    state.add_edge(in_edge.src, in_edge.src_conn, out_edge.dst, out_edge.dst_conn, memlet)
+    state.remove_node(tasklet)
 
 
 def remove_scalar_reads(sdfg: sd.SDFG, array_names: dict[str, str]):

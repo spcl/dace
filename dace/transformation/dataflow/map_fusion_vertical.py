@@ -1489,7 +1489,8 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             return True
 
         # Non transient data must be reconstructed anyways, so it is by definition shared.
-        if not data.desc(sdfg).transient:
+        # The same goes for global variables.
+        if not data.desc(sdfg).is_private:
             return True
 
         # If the data is used (read/write) by more than one entity then it is shared (in this

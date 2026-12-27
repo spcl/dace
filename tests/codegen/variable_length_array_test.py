@@ -13,6 +13,7 @@ import pytest
 import dace
 from dace.codegen.targets.cpu import register_array_on_stack
 from dace.dtypes import AllocationLifetime, StorageType
+from dace.sdfg.validation import InvalidSDFGError
 
 N = dace.symbol("N", dtype=dace.int64)
 
@@ -167,14 +168,10 @@ def test_a_large_constant_register_array_moves_to_the_heap():
     assert "double *tmp;" in code, code
 
 
-def test_a_global_lifetime_keeps_a_symbolic_stack_array_on_the_heap():
-    """A VLA dies with its block, while a Global array is declared outside it. Persistent and External
-    register arrays are rejected by validation."""
-    sdfg = register_scratch_sdfg("vla_global", N, FORCED, AllocationLifetime.Global)
-    with pytest.warns(UserWarning, match="Variable-length array tmp"):
-        code = sdfg.generate_code()[0].clean_code
-        run_scratch(sdfg, 8, N=8)
-    assert "double tmp[" not in code, code
+@pytest.mark.parametrize("lifetime", (AllocationLifetime.Global, AllocationLifetime.Persistent), ids=repr)
+def test_a_symbolic_stack_array_cannot_outlive_its_block(lifetime):
+    with pytest.raises(InvalidSDFGError, match="Persistent lifetime|persistent/external"):
+        register_scratch_sdfg("vla_lifetime", N, FORCED, lifetime).validate()
 
 
 def test_a_split_declaration_keeps_a_symbolic_stack_array_on_the_heap():

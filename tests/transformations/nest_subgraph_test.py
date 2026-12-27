@@ -517,6 +517,21 @@ def test_inlining_keeps_the_declared_type_of_a_loop_variable():
     np.testing.assert_array_equal(data, np.arange(10.0))
 
 
+def test_nesting_returns_the_state_of_the_nested_sdfg():
+    """The nested states assign a symbol that is used later, so that nesting adds another state after the nested SDFG."""
+    sdfg = dace.SDFG("nesting_returns_state")
+    sdfg.add_array("A", [1], dace.int64)
+    sdfg.add_symbol("k", dace.int64)
+    first = sdfg.add_state("first", is_start_block=True)
+    second = sdfg.add_state_after(first, "second", assignments={"k": "1"})
+    third = sdfg.add_state_after(second, "third")
+    for state, value in ((first, "0"), (second, "k"), (third, "k")):
+        tasklet = state.add_tasklet("set", {}, {"out"}, f"out = {value}")
+        state.add_edge(tasklet, "out", state.add_write("A"), None, dace.Memlet("A[0]"))
+    result = nest_sdfg_subgraph(sdfg, SubgraphView(sdfg, [first, second]))
+    assert any(isinstance(node, nodes.NestedSDFG) for node in result.nodes())
+
+
 if __name__ == "__main__":
     test_nest_oneelementmap()
     test_internal_outarray()
