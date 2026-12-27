@@ -832,6 +832,42 @@ def test_a_dead_map_store_takes_the_body_that_only_fed_it():
     assert np.array_equal(e, c)
 
 
+def nest_storing_three_elements(inner_origin: int, outer_origin: int) -> dace.SDFG:
+    """A nest stores elements 0, 1, 2 of the transient ``T`` in three states, then only element 2 is read. ``T`` and
+    the nest index them from their own origin."""
+    sdfg = dace.SDFG(f"nest_origins_{inner_origin}_{outer_origin}")
+    sdfg.add_array("E", [1], dace.float64)
+    sdfg.add_array("T", [10], dace.float64, transient=True, offset=[-outer_origin])
+    inner = dace.SDFG("nest")
+    inner.add_array("o", [10], dace.float64, offset=[-inner_origin])
+    previous = None
+    for k in range(3):
+        state = inner.add_state(f"s{k}", is_start_block=k == 0)
+        tasklet = state.add_tasklet(f"t{k}", {}, {"v"}, f"v = {k + 1}.0")
+        state.add_edge(tasklet, "v", state.add_write("o"), None, dace.Memlet(f"o[{k + inner_origin}]"))
+        if previous is not None:
+            inner.add_edge(previous, state, dace.InterstateEdge())
+        previous = state
+    first = sdfg.add_state()
+    nest = first.add_nested_sdfg(inner, {}, {"o"})
+    first.add_edge(nest, "o", first.add_write("T"), None, dace.Memlet(f"T[{outer_origin}:{outer_origin + 10}]"))
+    second = sdfg.add_state_after(first)
+    second.add_edge(second.add_read("T"), None, second.add_write("E"), None, dace.Memlet(f"T[{2 + outer_origin}]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): the rows of the container were compared with the indices of the nest, which count from
+# another origin when the two descriptors differ in offset, so the store that is read was removed
+@pytest.mark.parametrize("inner_origin, outer_origin", [(1, 0), (0, 1)])
+def test_a_nest_store_is_matched_to_rows_across_index_origins(inner_origin, outer_origin):
+    sdfg = nest_storing_three_elements(inner_origin, outer_origin)
+    EliminateDeadStores().apply_pass(sdfg, {})
+    e = np.zeros(1)
+    sdfg(E=e)
+    assert e[0] == 3.0
+
+
 if __name__ == "__main__":
     test_covered_write_is_dead_and_covering_writes_stay()
     test_partly_covered_write_stays()
@@ -867,3 +903,5 @@ if __name__ == "__main__":
     test_the_liveness_reads_the_control_flow_of_each_sdfg_once()
     test_one_analysis_derives_the_facts_of_each_sdfg_once()
     test_a_dead_map_store_takes_the_body_that_only_fed_it()
+    for origins in ((1, 0), (0, 1)):
+        test_a_nest_store_is_matched_to_rows_across_index_origins(*origins)
