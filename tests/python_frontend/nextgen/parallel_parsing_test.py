@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.frontend.python import parse_session, parse_workers
+from dace.frontend.python import parse_session, parse_workers, parser
 from dace.frontend.python.common import SDFGConvertible
 from dace.frontend.python.nextgen.lowering import parallel_calls
 from dace.frontend.python.parse_workers import WorkerKind
@@ -35,7 +35,11 @@ all_kinds = pytest.mark.parametrize(
 @pytest.fixture(autouse=True)
 def use_workers_for_small_programs(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(parallel_calls, "MINIMUM_CODE_SIZE", 0)
-    with dace.config.set_temporary("frontend", "parse_workers", value="fork"):
+    # ``_Workers`` replaces the number of jobs
+    with (
+        dace.config.set_temporary("frontend", "parse_workers", value="fork"),
+        dace.config.set_temporary("frontend", "parse_jobs", value=1),
+    ):
         yield
 
 
@@ -472,6 +476,139 @@ def test_recursion(monkeypatch, kind):
         expected[0] -= np.ceil(expected[0])
     program(field)
     assert np.allclose(field, expected)
+
+
+class _Multiply:
+    """A method without arrays of its own, which is equal for objects with the same factor."""
+
+    def __init__(self, factor: float):
+        self.factor = factor
+
+    @dace.method(inline=False)
+    def __call__(self, field):
+        field[:] = field * self.factor
+
+
+class _Reports:
+    """A method that calls Python several times in a row."""
+
+    def __init__(self, factor: float):
+        self.scale = _Scale(factor)
+
+    @dace.method(inline=False)
+    def __call__(self, field):
+        self.scale(field)
+        print(end="")
+        print(end="")
+
+
+@all_kinds
+@pytest.mark.parametrize("separate", (False, True))
+def test_workers_use_the_current_configuration(monkeypatch, kind, separate):
+    first, second = _Reports(2.0), _Reports(3.0)
+
+    @dace.program
+    def program(field):
+        first(field)
+        second(field)
+
+    field = np.ones(SIZE)
+    with dace.config.set_temporary("frontend", "dont_fuse_callbacks", value=separate):
+        expected_sdfg = program.to_sdfg(field, simplify=False)
+        workers = _Workers(monkeypatch, kind)
+        sdfg = program.to_sdfg(field, simplify=False)
+    assert workers.results >= 2
+    calls = [
+        node
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.Tasklet) and "callback" in node.code.as_string
+    ]
+    assert len(calls) == (4 if separate else 2)
+    assert _without_identifiers(sdfg.to_json()) == _without_identifiers(expected_sdfg.to_json())
+
+
+class _Wrapper:
+    """An object that adds the closure of a program to its arguments, which is only known after parsing it once."""
+
+    def __init__(self, program):
+        self.program = program
+
+    def __sdfg__(self, *args, **kwargs):
+        return self.program.to_sdfg(*args, simplify=False, save=False, **self.program.__sdfg_closure__(), **kwargs)
+
+    def __sdfg_closure__(self, reevaluate=None):
+        return self.program.__sdfg_closure__(reevaluate)
+
+    def __sdfg_signature__(self):
+        return self.program.argnames, self.program.constant_args
+
+    def closure_resolver(self, constant_args, given_args, parent_closure=None):
+        return self.program.closure_resolver(constant_args, given_args, parent_closure)
+
+
+@pytest.mark.parametrize("kind", [None, pytest.param(WorkerKind.PROCESS, marks=needs_processes), WorkerKind.THREAD])
+def test_programs_are_parsed_once(monkeypatch, kind):
+    objects = [_Multiply(2.0), _Multiply(2.0), _Outer(), _Reports(3.0)]
+    first, second, outer, last = (_Wrapper(each.__call__) for each in objects)
+
+    @dace.program
+    def program(field, table):
+        first(field)
+        second(field)
+        outer(field, table)
+        last(field)
+        first(field)
+
+    expected_sdfg = program.to_sdfg(*_arguments(), simplify=False)
+    parsed = []
+    parse = parser.DaceProgram._parse_preprocessed
+
+    def recording(self, *args):
+        parsed.append(self.name)
+        return parse(self, *args)
+
+    monkeypatch.setattr(parser.DaceProgram, "_parse_preprocessed", recording)
+    if kind is not None:
+        workers = _Workers(monkeypatch, kind)
+    sdfg = program.to_sdfg(*_arguments(), simplify=False)
+    assert kind is None or workers.results >= 4
+    if kind is not WorkerKind.PROCESS:  # The list does not contain what other processes parse
+        assert sum("_Multiply_" in name for name in parsed) == 1
+        assert sum("_Scale_" in name for name in parsed) == 4  # Each object has another array
+        assert sum("_Reports_" in name for name in parsed) == 1
+        assert sum("_Outer_" in name for name in parsed) == 1
+    assert _without_identifiers(sdfg.to_json()) == _without_identifiers(expected_sdfg.to_json())
+
+
+def test_waiting_for_a_lock_does_not_block_other_workers():
+    """A worker holds a lock and waits for the budget, while another one waits for the lock."""
+    budget = parse_workers.WorkerBudget(2)  # One worker in addition to the current thread
+    lock = threading.RLock()
+    is_waiting = threading.Event()
+
+    def other():
+        budget.acquire()
+        is_waiting.set()
+        with budget.wait_for(lock):
+            pass
+        budget.release()
+
+    thread = threading.Thread(target=other, daemon=True)
+    with budget.wait_for(lock):
+        thread.start()
+        assert is_waiting.wait(timeout=30)
+        acquired = threading.Event()
+
+        def acquire():
+            budget.acquire()
+            acquired.set()
+
+        threading.Thread(target=acquire, daemon=True).start()
+        assert acquired.wait(timeout=30)
+        budget.release()
+    thread.join(timeout=30)
+    assert not thread.is_alive()
+    budget.close()
 
 
 def test_small_programs_do_not_use_workers(monkeypatch):

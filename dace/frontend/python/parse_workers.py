@@ -10,6 +10,7 @@ lock.
 As in ``make -j``, workers can start workers of their own, and all of them share one limit (see :class:`WorkerBudget`).
 """
 
+import contextlib
 import contextvars
 import enum
 import multiprocessing
@@ -21,13 +22,13 @@ import struct
 import sys
 import threading
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from multiprocessing import connection
 from typing import Any
 
 from dace.cli.progress import hidden_progress, is_progress_thread
-from dace.config import Config
+from dace.config import Config, inherited_by_threads
 
 #: The format of a group number in the queue of a process pool. Reading so few bytes of a pipe is atomic.
 _GROUP = struct.Struct("=I")
@@ -106,6 +107,21 @@ class WorkerBudget:
         """Returns a worker to the budget."""
         os.write(self._write, b"+")
 
+    @contextlib.contextmanager
+    def wait_for(self, lock: threading.RLock) -> Iterator[None]:
+        """
+        Holds a lock. Another worker can run while the current one waits for it, such as the one that holds the lock and
+        waits for its own workers.
+        """
+        if not lock.acquire(blocking=False):
+            self.release()
+            lock.acquire()
+            self.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+
     def close(self) -> None:
         """Closes the pipe."""
         os.close(self._read)
@@ -175,10 +191,12 @@ def _run_in_threads(groups: Sequence[Sequence[Task]], budget: WorkerBudget) -> d
             budget.release()
 
     threads: list[threading.Thread] = []
+    # Each thread has the context variables of this one, such as the session, and the configuration
+    with inherited_by_threads():
+        creation_context = contextvars.copy_context()
     for index in range(len(groups)):
         budget.acquire()
-        # Each thread has the context variables of this one, such as the session
-        context = contextvars.copy_context()
+        context = creation_context.copy()
         threads.append(threading.Thread(target=context.run, args=(work, index), daemon=True))
         threads[-1].start()
     for thread in threads:

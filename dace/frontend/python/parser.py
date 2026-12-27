@@ -8,7 +8,7 @@ import os
 import sys
 import types as pytypes
 import warnings
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, ForwardRef, Union, get_args, get_origin
 
 import sympy
@@ -1288,10 +1288,13 @@ class DaceProgram(pycommon.SDFGConvertible):
             with parse_session.parse_session():
                 return self._generate_new_pdp(args, kwargs, simplify)[:2]
 
+        kwargs = self._without_closure(kwargs)
         sdfgs = session.programs.setdefault(self, {})
         if sdfgs:  # The closure is only known after parsing the program once
             existing = sdfgs.get(self._parsed_key(args, kwargs))
             if existing is not None:
+                with parse_session.record_parsed_program(self, args, kwargs) as recorded:
+                    recorded.append(existing)
                 return existing.load(), False
         if session.received:
             received = session.received.pop((id(self), parse_session.arguments_key(args, kwargs)), None)
@@ -1300,17 +1303,26 @@ class DaceProgram(pycommon.SDFGConvertible):
                 sdfgs[self._parsed_key(args, kwargs)] = received
                 return received.load(), False
         with parse_session.record_parsed_program(self, args, kwargs) as recorded:
-            sdfg, cached, key = self._generate_new_pdp(args, kwargs, simplify)
+            sdfg, cached, stored = self._generate_new_pdp(args, kwargs, simplify, is_nested=True)
             if not cached:
-                stored = session.equal_programs.get(key)
-                if stored is None:
-                    stored = StoredSDFG(sdfg)  # The caller can modify the result
-                    # Expressions that run in Python can use any object of the program
-                    if key is not None and not sdfg.callback_mapping:
-                        session.equal_programs[key] = stored
+                stored = stored or StoredSDFG(sdfg)  # The caller can modify the result
                 sdfgs[self._parsed_key(args, kwargs)] = stored
                 recorded.append(stored)
         return sdfg, cached
+
+    def _without_closure(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """
+        Removes keyword arguments that only repeat the closure of this program. Objects that wrap a program can add
+        ``program.__sdfg_closure__()`` to its arguments, which is empty until the program is parsed for the first time.
+        """
+        if kwargs.keys() <= set(self.argnames):
+            return kwargs
+        closure = self.__sdfg_closure__()
+        return {
+            name: value
+            for name, value in kwargs.items()
+            if name in self.argnames or name not in closure or closure[name] is not value
+        }
 
     def _parsed_key(self, args: tuple[Any], kwargs: dict[str, Any]) -> cached_program.ProgramCacheKey:
         """The key of a parsed program, which contains the current types and values of its closure."""
@@ -1318,17 +1330,19 @@ class DaceProgram(pycommon.SDFGConvertible):
         return self._cache.make_key(argtypes, specified, self.closure_array_keys, self.closure_constant_keys, constants)
 
     def _generate_new_pdp(
-        self, args: tuple[Any], kwargs: dict[str, Any], simplify: bool | None
-    ) -> tuple[SDFG, bool, Hashable | None]:
+        self, args: tuple[Any], kwargs: dict[str, Any], simplify: bool | None, is_nested: bool = False
+    ) -> tuple[SDFG, bool, StoredSDFG | None]:
         """Generates the parsed AST representation of a DaCe program.
 
         :param args: The given arguments to the program.
         :param kwargs: The given keyword arguments to the program.
         :param simplify: Whether to apply simplification pass when parsing
                        nested dace programs.
+        :param is_nested: Whether another program calls this one. Equal
+                          nested programs are only parsed once.
         :return: A 3-tuple of (parsed SDFG object, was the SDFG retrieved
-                 from cache, a key that programs with an equal SDFG share or
-                 None if there is no such key).
+                 from cache, a stored copy of the SDFG if equal programs
+                 share it).
         """
         parsed_ast, closure, argtypes, removed_args, gvars, specified = self._preprocess_program(
             args, kwargs, next_frontend=Config.get_bool("frontend", "use_nextgen")
@@ -1353,13 +1367,39 @@ class DaceProgram(pycommon.SDFGConvertible):
             return copy.deepcopy(self._cache.get(cachekey).sdfg), True, None
 
         # Other objects of the same class can have the same attributes
-        session = parse_session.current_session()
+        session = parse_session.current_session() if is_nested else None
         key = None
         if session is not None:
             key = parse_session.preprocessed_program_key(self.name, parsed_ast, closure, argtypes, removed_args)
-            if key in session.equal_programs:
-                return session.equal_programs[key].load(), False, key
+        if key is None:
+            return self._parse_preprocessed(parsed_ast, closure, argtypes, removed_args, simplify), False, None
+        with session.lock_of_equal_programs(key):
+            stored = session.equal_programs.get(key)
+            if stored is not None:
+                return stored.load(), False, stored
+            sdfg = self._parse_preprocessed(parsed_ast, closure, argtypes, removed_args, simplify)
+            # Expressions that run in Python can use any object of the program
+            if not sdfg.callback_mapping:
+                stored = session.equal_programs[key] = StoredSDFG(sdfg)
+            return sdfg, False, stored
 
+    def _parse_preprocessed(
+        self,
+        parsed_ast: preprocessing.PreprocessedAST,
+        closure: pycommon.SDFGClosure,
+        argtypes: ArgTypes,
+        removed_args: set[str],
+        simplify: bool | None,
+    ) -> SDFG:
+        """
+        Creates the SDFG of the preprocessed program.
+
+        :param parsed_ast: The preprocessed program, which parsing modifies.
+        :param closure: The closure of the program.
+        :param argtypes: The data descriptors of the arguments.
+        :param removed_args: The arguments that are constants.
+        :param simplify: Whether the classic frontend simplifies nested programs.
+        """
         # Parsing modifies the program, so its source code is only available before
         verbose = Config.get_bool("frontend", "verbose_errors")
         source = astutils.unparse(parsed_ast.preprocessed_ast) if verbose else None
@@ -1400,4 +1440,4 @@ class DaceProgram(pycommon.SDFGConvertible):
         sdfg.regenerate_code = self.regenerate_code
         sdfg._recompile = self.recompile
 
-        return sdfg, False, key
+        return sdfg

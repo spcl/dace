@@ -81,11 +81,22 @@ class ParseSession:
     call_analysis: CallAnalysis = field(default_factory=CallAnalysis)
     _closures: dict[Hashable, _ResolvedClosure] = field(default_factory=dict)
     _locks: dict[int, threading.RLock] = field(default_factory=dict)
+    #: The locks of the programs that a thread is parsing, by their contents
+    _in_progress: dict[Hashable, threading.RLock] = field(default_factory=dict)
 
     def for_worker_thread(self) -> "ParseSession":
-        """A session for a thread. Closures do not change once they are resolved, so all threads share them."""
+        """
+        A session for a thread. All threads share closures and parsed programs, which do not change once they are
+        complete, but each has its own results of calls.
+        """
         return ParseSession(
-            workers=self.workers, call_analysis=self.call_analysis, _closures=self._closures, _locks=self._locks
+            programs=self.programs,
+            equal_programs=self.equal_programs,
+            workers=self.workers,
+            call_analysis=self.call_analysis,
+            _closures=self._closures,
+            _locks=self._locks,
+            _in_progress=self._in_progress,
         )
 
     def lock_of(self, callee: Any) -> contextlib.AbstractContextManager:
@@ -94,9 +105,21 @@ class ParseSession:
 
         The order of locks follows the calls between programs, which contain no cycles, so there is no deadlock.
         """
+        return self._lock(self._locks, id(callee))
+
+    def lock_of_equal_programs(self, key: Hashable | None) -> contextlib.AbstractContextManager:
+        """
+        Prevents that two threads parse equal programs at the same time, so that the second one finds the result.
+
+        :param key: The key of the program, see :func:`preprocessed_program_key`. Such programs do not call others, so a
+                    thread that holds this lock does not wait for a program that another thread is parsing.
+        """
+        return contextlib.nullcontext() if key is None else self._lock(self._in_progress, key)
+
+    def _lock(self, locks: dict[Hashable, threading.RLock], key: Hashable) -> contextlib.AbstractContextManager:
         if self.workers is None or self.workers[0] is not parse_workers.WorkerKind.THREAD:
             return contextlib.nullcontext()
-        return self._locks.setdefault(id(callee), threading.RLock())
+        return self.workers[1].wait_for(locks.setdefault(key, threading.RLock()))
 
     def take_call(self, callee: Any, arguments: Hashable) -> ParsedCall | None:
         """
@@ -345,7 +368,7 @@ def parse_session() -> Iterator[ParseSession]:
 @contextlib.contextmanager
 def record_parsed_program(program: "DaceProgram", args: tuple[Any, ...], kwargs: dict[str, Any]) -> Iterator[list]:
     """
-    Records a program that is parsed, if this is part of a call in a worker.
+    Records a program that is parsed or that was already parsed, if this is part of a call in a worker.
 
     :return: A context manager whose value is a list, to which the caller adds the resulting :class:`StoredSDFG`.
     """
