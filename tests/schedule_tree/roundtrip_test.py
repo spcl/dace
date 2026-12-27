@@ -644,6 +644,29 @@ def test_state_machine_loop():
         assert any(isinstance(block, LoopRegion) for block in new_sdfg.all_control_flow_blocks(recursive=True))
 
 
+def test_general_block_ends_if_no_edge_is_taken():
+    """
+    A block jumps to the end of a general block only if it is possible that none of its outgoing edges is taken.
+    """
+    for last_condition, may_end in (("N <= 0", False), ("not (N > 0)", False), ("N < 0", True)):
+        sdfg = dace.SDFG("gblock_no_edge_taken")
+        sdfg.add_symbol("N", dace.int32)
+        sdfg.add_array("A", [1], dace.float64)
+        start = sdfg.add_state("start", is_start_block=True)
+        for value, condition in ((1, "N > 0"), (2, last_condition)):
+            state = sdfg.add_state(f"write_{value}")
+            _write_tasklet(state, f"out = {value}", {}, "A[0]")
+            sdfg.add_edge(start, state, dace.InterstateEdge(condition))
+
+        (gblock,) = sdfg.as_schedule_tree().children
+        labels = [i for i, c in enumerate(gblock.children) if isinstance(c, tn.StateLabel)]
+        start_nodes = gblock.children[: labels[1]]
+        assert any(isinstance(c, tn.GotoNode) for c in start_nodes) == may_end
+
+        inputs = [dict(A=np.zeros(1), N=n) for n in (4, 0, -1)]
+        _roundtrip_and_compare(sdfg, tn.GBlock, *inputs)
+
+
 def test_state_machine_in_loop():
     loop = LoopRegion("loop", "i < 4", "i", "i = 0", "i = i + 1")
     sdfg = _inverted_loop_sdfg("tester", loop)
@@ -1364,8 +1387,9 @@ def test_general_block_sink_states_do_not_fall_through():
     assert isinstance(gblock, tn.GBlock)
     end_label = gblock.children[-1]
     assert isinstance(end_label, tn.StateLabel) and end_label.name not in ("start", "write_1", "write_2")
-    # Every block but the last one ends with a jump to the end label
-    assert sum(isinstance(c, tn.GotoNode) and c.target == end_label.name for c in gblock.children) == 2
+    # Only the first terminal state jumps to the end label: The start state always takes one of its edges, and the last
+    # block is already at the end
+    assert sum(isinstance(c, tn.GotoNode) and c.target == end_label.name for c in gblock.children) == 1
 
     _roundtrip_and_compare(sdfg, tn.GBlock, dict(A=np.zeros(1), N=4), dict(A=np.zeros(1), N=-1))
 
@@ -1422,6 +1446,7 @@ if __name__ == "__main__":
     test_break_in_conditional()
     test_state_machine_if_else()
     test_state_machine_loop()
+    test_general_block_ends_if_no_edge_is_taken()
     test_state_machine_in_loop()
     test_consume_fibonacci(False)
     test_consume_fibonacci(True)

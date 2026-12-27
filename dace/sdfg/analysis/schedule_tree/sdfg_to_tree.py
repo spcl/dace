@@ -36,6 +36,7 @@ from dace.sdfg.state import (
     UnstructuredControlFlow,
 )
 from dace.transformation.passes.analysis import StateReachability
+from dace.transformation.passes.simplification.control_flow_raising import negates_conditions
 
 NODE_TO_SCOPE_TYPE = {
     dace.nodes.MapEntry: tn.MapScope,
@@ -651,6 +652,20 @@ def _general_block_end_label(region: ControlFlowRegion) -> str:
     return utils.find_new_name(f"__end_{region.start_block.label}", existing)
 
 
+def _always_takes_an_edge(edges: list[gr.Edge[InterstateEdge]]) -> bool:
+    """
+    Whether one of the given outgoing edges of a block is always taken: one is unconditional, or the condition of the
+    last one is the negation of all others.
+
+    :param edges: All outgoing edges of a block.
+    :return: True if an edge is always taken, False if the region may end after the block.
+    """
+    if any(edge.data.is_unconditional() for edge in edges):
+        return True
+    conditions = [edge.data.condition_sympy() for edge in edges]
+    return len(conditions) > 1 and negates_conditions(conditions[-1], conditions[:-1])
+
+
 def _edge_assignments(edge: gr.Edge[InterstateEdge]) -> list[tn.ScheduleTreeNode]:
     """Returns one assignment node for each symbol that an interstate edge assigns."""
     return [tn.AssignNode(name=aname, value=CodeBlock(aval)) for aname, aval in edge.data.assignments.items()]
@@ -712,7 +727,8 @@ def _block_schedule_tree(block: ControlFlowBlock, allocations: dict[int, list[st
             # unstructured control flow. This is represented through a GBlock that wraps everything. Every block
             # starts with a label, followed by its contents and the gotos of its outgoing edges. The start block comes
             # first. If no outgoing edge is taken, the region ends, so all blocks but the last one jump to a label at
-            # the end instead of falling through to the next block.
+            # the end instead of falling through to the next block. The jump is omitted if it is unreachable, as the
+            # additional edge would keep loops from being detected after a conversion back to an SDFG.
             subnodes: list[tn.ScheduleTreeNode] = []
             start_block = block.start_block
             blocks = [start_block] + [n for n in block.nodes() if n is not start_block]
@@ -724,7 +740,7 @@ def _block_schedule_tree(block: ControlFlowBlock, allocations: dict[int, list[st
                 # Conditional transitions come first, such that an unconditional transition does not shadow them
                 for oe in sorted(oedges, key=lambda e: e.data.is_unconditional()):
                     subnodes.extend(_isedge_schedule_tree(oe))
-                if n is not blocks[-1] and not any(oe.data.is_unconditional() for oe in oedges):
+                if n is not blocks[-1] and not _always_takes_an_edge(oedges):
                     subnodes.append(tn.GotoNode(target=end_label))
             subnodes.append(tn.StateLabel(state=end_label))  # Removed below if it is unused
             gblock = tn.GBlock(children=subnodes)
