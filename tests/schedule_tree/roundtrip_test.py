@@ -806,6 +806,30 @@ def test_consume_body(in_map: bool, push: bool, multistate: bool):
     assert len(list(new_sdfg.all_sdfgs_recursive())) == 1 + int(multistate) * (1 + int(in_map))
 
 
+@pytest.mark.parametrize("wcr", (False, True))
+def test_copy_out_of_scope(wcr: bool):
+    """A copy of a scope-local value through the map exit writes the outer array, plainly or folding into it."""
+    sdfg = dace.SDFG("tester")
+    sdfg.add_array("A", [4], dace.int32)
+    sdfg.add_array("B", [1 if wcr else 4], dace.int32)
+    sdfg.add_transient("t", [1], dace.int32)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("map", dict(i="0:4"))
+    tasklet = state.add_tasklet("add", {"inp"}, {"out"}, "out = inp + 1")
+    local = state.add_access("t")
+    state.add_memlet_path(state.add_read("A"), entry, tasklet, dst_conn="inp", memlet=dace.Memlet("A[i]"))
+    state.add_edge(tasklet, "out", local, None, dace.Memlet("t[0]"))
+    memlet = dace.Memlet("B[0]", wcr="lambda a, b: a + b") if wcr else dace.Memlet("B[i]")
+    state.add_memlet_path(local, exit_node, state.add_write("B"), memlet=memlet)
+
+    new_sdfg = _roundtrip(sdfg, tn.CopyNode)
+    new_sdfg.name = "tester_roundtrip"
+    result = np.zeros(1 if wcr else 4, np.int32)
+    new_sdfg(A=np.arange(4, dtype=np.int32), B=result)
+    # Reproducer (never remove): the copy was turned around and left B untouched
+    assert np.array_equal(result, [10] if wcr else [1, 2, 3, 4])
+
+
 def test_reference_set_from_tasklet():
     sdfg = dace.SDFG("tester")
     sdfg.add_array("A", [20], dace.float64)
