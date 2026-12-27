@@ -16,8 +16,10 @@ import pytest
 
 import dace
 from dace.sdfg import nodes
+from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.loop_to_map import smt_proves_injective_write
+from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
 
 N = dace.symbol("N")
 
@@ -63,28 +65,60 @@ def stored_and_read_in_a_map(a: dace.float64[N, N], p: dace.float64[N, N], q: da
             q[b, i] = p[b, i] + 1.0
 
 
-# Reproducer (never remove): the edge that hands the store of a node in a map on to the same container outside was
-# taken for a read without a subset, AttributeError in LoopToMap (ICON solve_nh, block loop jb_1)
-def test_a_node_in_a_map_that_hands_its_store_on_is_no_read():
-    sdfg = stored_and_read_in_a_map.to_sdfg(simplify=True)
+@dace.program
+def stored_and_read_a_row_back(a: dace.float64[N, N], p: dace.float64[N, N], q: dace.float64[N, N]):
+    for b in range(1, N):
+        for i in dace.map[0:N]:
+            p[b, i] = 2.0 * a[b, i]
+            q[b, i] = p[b - 1, i] + 1.0
+
+
+def store_through_a_node_in_the_map(sdfg: dace.SDFG) -> None:
+    """Put a node of ``p`` on the edge of its store in the map, as map fusion does for the reads of the map: the memlet
+    behind it names the outer side."""
     ((state, edge),) = [
         (state, e)
         for state in sdfg.states()
         for e in state.edges()
         if isinstance(e.dst, nodes.MapExit) and e.data.data == "p"
     ]
-    # Map fusion puts a node for the reads of the map on the edge of the store, whose subset names the outer side
     inner = state.add_access("p")
     state.add_edge(edge.src, edge.src_conn, inner, None, dace.Memlet("p[b, i]"))
     state.add_edge(inner, None, edge.dst, edge.dst_conn, edge.data)
     state.remove_edge(edge)
     assert edge.data.src_subset is None
     sdfg.validate()
+
+
+# Reproducer (never remove): the edge that hands the store of a node in a map on to the same container outside was
+# taken for a read without a subset, AttributeError in LoopToMap (ICON solve_nh, block loop jb_1)
+def test_a_node_in_a_map_that_hands_its_store_on_is_no_read():
+    sdfg = stored_and_read_in_a_map.to_sdfg(simplify=True)
+    store_through_a_node_in_the_map(sdfg)
     assert sdfg.apply_transformations_repeated(LoopToMap) == 1
     a = np.random.default_rng(0).uniform(size=(6, 6))
     p, q = np.zeros_like(a), np.zeros_like(a)
     sdfg(a=a, p=p, q=q, N=6)
     assert np.array_equal(p, 2.0 * a) and np.array_equal(q, 2.0 * a + 1.0)
+
+
+# Reproducer (never remove): the second probe of a refused loop checks the recorded reason again, and raised the same
+# AttributeError there
+def test_a_refused_loop_with_such_a_node_can_be_probed_again():
+    sdfg = stored_and_read_a_row_back.to_sdfg(simplify=True)
+    store_through_a_node_in_the_map(sdfg)
+    # The node that reads the row before comes last, so that the edge without a source subset is asked about first
+    ((state, first),) = [(s, n) for s in sdfg.states() for n in s.source_nodes() if getattr(n, "data", None) == "p"]
+    last = state.add_read("p")
+    for edge in list(state.out_edges(first)):
+        state.add_edge(last, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
+    state.remove_node(first)
+    (loop,) = [region for region in sdfg.all_control_flow_regions() if isinstance(region, LoopRegion)]
+    session = ProbeSession()
+    for unused in range(2):
+        lift = LoopToMap()
+        lift.loop = loop
+        assert not session.bind(lift, sdfg).probe()
 
 
 if __name__ == "__main__":

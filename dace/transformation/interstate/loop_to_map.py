@@ -1317,7 +1317,7 @@ def read_before_written(
                 continue
             # The subset only bounds what is stored: around a map that a lifted loop left it is the whole container, and so
             # it is at a store through an index array. The stores themselves tell
-            holds = lambda cond: held is not None and guard_terms(keyed(cond)) <= guard_terms(held)
+            holds = lambda cond: held is not None and terms_imply(guard_terms(held), guard_terms(keyed(cond)))
             elements += joined(stored_in_edge(state, e, resolver.facts_at(state), holds))
             if not e.data.dynamic:
                 bounds.append(subset)
@@ -1508,7 +1508,7 @@ def read_before_written(
         """Stores made under every recorded guard whose terms are all in ``known``."""
         stores: OrderedSet[Store] = OrderedSet()
         for key, (_, made) in guarded.items():
-            if guard_terms(key) <= known:
+            if terms_imply(known, guard_terms(key)):
                 stores |= made
         return stores
 
@@ -1787,6 +1787,34 @@ def guard_terms(cond: str) -> frozenset[str]:
         return iter(parts) if len(parts) == 1 else itertools.chain.from_iterable(map(flat, parts))
 
     return frozenset(ast.unparse(term) for term in flat(ast.parse(cond.strip(), mode="eval").body))
+
+
+def alternatives(term: str) -> list[frozenset[str]]:
+    """The alternatives of ``term`` as an ``or``, each as the terms of its conjunction; one for any other term."""
+    body = ast.parse(term, mode="eval").body
+    if not (isinstance(body, ast.BoolOp) and isinstance(body.op, ast.Or)):
+        return [frozenset([term])]
+    return [guard_terms(ast.unparse(value)) for value in body.values]
+
+
+def terms_imply(known: AbstractSet[str], required: AbstractSet[str]) -> bool:
+    """Whether the conjunction of the terms ``known`` implies each term of ``required``, reading ``or`` in either:
+    ``a or (b and c)`` implies ``a or b``."""
+    missing = required - known
+    if not missing:
+        return True
+    for term in sorted(known):
+        cases = alternatives(term)
+        if len(cases) > 1:
+            return all(terms_imply(known - {term} | case, missing) for case in cases)
+    return all(any(len(alts) > 1 and terms_imply(known, alt) for alt in alts) for alts in map(alternatives, missing))
+
+
+def stays_in_container(state: SDFGState, edge: gr.MultiConnectorEdge[memlet.Memlet], name: str) -> bool:
+    """Whether ``edge``, out of a node of ``name``, moves nothing: a copy of the container onto itself, as lowering a map
+    scope leaves one, or a node in a scope that hands its write on to the same container outside."""
+    target = state.memlet_path(edge)[-1].dst if isinstance(edge.dst, nodes.ExitNode) else edge.dst
+    return isinstance(target, nodes.AccessNode) and target.data == name and edge.data.other_subset is None
 
 
 def nested_writes_first(state: SDFGState, read: gr.MultiConnectorEdge[memlet.Memlet]) -> bool:
@@ -2228,7 +2256,7 @@ class IterationStores:
     def holds(self, condition: str, terms: frozenset[str]) -> bool:
         """Whether ``condition`` is a conjunction of ``terms``, once its names are written by value."""
         keys = [self.guard_key(term) for term in guard_terms(condition)]
-        return all(key is not None and guard_terms(key) <= terms for key in keys)
+        return all(key is not None and terms_imply(terms, guard_terms(key)) for key in keys)
 
     def assigned_by(self, block: ControlFlowBlock) -> set[str]:
         """The symbols a run of ``block`` can give another value."""
@@ -4004,10 +4032,7 @@ class LoopLift:
                         if e.data is None or e.data.is_empty() or id(e) in rmw_reads:
                             continue
 
-                        # Lowering a map scope leaves a copy of a container onto itself: it moves nothing, nor does a
-                        # node in a scope that hands its write on to the same container outside.
-                        target = state.memlet_path(e)[-1].dst if isinstance(e.dst, nodes.ExitNode) else e.dst
-                        if isinstance(target, nodes.AccessNode) and target.data == data and e.data.other_subset is None:
+                        if stays_in_container(state, e, data):
                             continue
 
                         # Container read and written: only safe if locations cannot race.
@@ -4153,7 +4178,7 @@ class LoopLift:
             return None
         for st, dn in accesses:
             for e in st.out_edges(dn):
-                if e.data is None or e.data.is_empty():
+                if e.data is None or e.data.is_empty() or stays_in_container(st, e, name):
                     continue
                 src_subset = e.data.get_src_subset(e, st)
                 if not self.test_read_memlet(
@@ -4866,7 +4891,13 @@ class LoopToMap(LoopLift, xf.MultiStateTransformation):
         return [sdutil.node_path_graph(cls.loop)]
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
-        return self.can_lift(graph, sdfg, permissive)
+        if permissive:
+            return self.can_lift(graph, sdfg, permissive)
+        # avoid an import cycle
+        from dace.transformation.passes.parallelization.parallelize_loops import probe
+
+        # The question ParallelizeLoops asks, with its proof of stores the plain dependence test cannot separate
+        return probe(self, self.loop, [])
 
     def apply(self, graph: ControlFlowRegion, sdfg: sd.SDFG):
         self.lift_in(graph, sdfg)
