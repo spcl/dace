@@ -102,8 +102,8 @@ def prepare(sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], b
                 propagate_memlets_state(loop.sdfg, state)
         if folded or wide:
             changed.append(loop)
-    if changed:
-        session.forget(sdfg)
+            # Before the verdict of the next loop: the session still holds the blocks a fold removed
+            session.forget(loop.sdfg)
     return changed
 
 
