@@ -260,6 +260,29 @@ def test_a_nest_the_sink_or_collapse_would_change_is_left_untouched(builder):
     assert json.dumps(sdfg.to_json(), sort_keys=True) == before
 
 
+def level_over_block_cell_nest():
+    """``for k: for (b, l): out[b, k, l]``, the level loop around a block-by-cell plane of arrays stored (b, k, l)."""
+    sdfg = dace.SDFG("level_over_block_cell_nest")
+    sdfg.add_array("a", [K, K, L], dace.float64)
+    sdfg.add_array("out", [K, K, L], dace.float64)
+    state = sdfg.add_state()
+    (oe, ox), (ie, ix) = state.add_map("outer", dict(k="0:K")), state.add_map("inner", dict(b="0:K", l="0:L"))
+    body = state.add_tasklet("body", {"v": None}, {"o": None}, "o = 2.0 * v")
+    state.add_memlet_path(state.add_access("a"), oe, ie, body, dst_conn="v", memlet=dace.Memlet("a[b, k, l]"))
+    state.add_memlet_path(body, ix, ox, state.add_access("out"), src_conn="o", memlet=dace.Memlet("out[b, k, l]"))
+    return sdfg
+
+
+def test_the_collapsed_axes_are_in_stride_order():
+    # Reproducer (never remove): the collapse prepended the level axis to the block axis, whose stride is the larger
+    # one, and left the kernel out of memory order (icon_gather)
+    sdfg = offloaded(level_over_block_cell_nest)
+    assert ContiguousAxisToThreads().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    entry, _ = only_kernel(sdfg)
+    assert entry.map.params == ["b", "k", "l"], entry.map.params
+
+
 def reference(builder, inputs):
     a = inputs.get("a")
     return {
@@ -285,6 +308,7 @@ def test_the_collapsed_kernel_computes_what_the_nest_computed(builder):
 
 
 if __name__ == "__main__":
+    test_the_collapsed_axes_are_in_stride_order()
     import sys
 
     sys.exit(pytest.main([__file__, "-q"]))

@@ -11,7 +11,7 @@ A kernel whose outer map walks a strided axis and whose inner map walks the unit
 
 runs one thread per row, each walking its row serially, so a warp touches as many rows as it has
 lanes. This pass sinks the per-k work into the ``l`` map, recomputing it per lane, and collapses
-the two maps into one ``GPU_Device`` map over ``[k, l]``. The last parameter becomes
+the two maps into one ``GPU_Device`` map over ``[k, l]``, the axes before ``l`` in stride order. The last parameter becomes
 ``threadIdx.x``, so adjacent threads touch adjacent elements.
 
 Legality of the sink. Per-k work is either an access node that only forwards data from the outer
@@ -44,9 +44,10 @@ from dace.sdfg import nodes
 from dace.sdfg.state import SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_collapse import MapCollapse
-from dace.transformation.helpers import extract_map_dims, redirect_edge, small_map_axes
+from dace.transformation.helpers import extract_map_dims, permute_map, redirect_edge, small_map_axes
 from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
-from dace.transformation.passes.minimize_access_strides import access_begins
+from dace.transformation.passes.gpu_specialization.order_kernel_axes import depends_on_order
+from dace.transformation.passes.minimize_access_strides import access_begins, min_stride_order
 
 #: The lanes of one warp
 WARP_THREADS = 32
@@ -393,6 +394,20 @@ def isolate_short_reduced_axes(state: SDFGState, map_entry: nodes.MapEntry) -> b
     return True
 
 
+def order_collapsed_axes(state: SDFGState, kernel: nodes.MapEntry) -> None:
+    """Put the grid axes of a collapsed ``kernel`` in stride order: the collapse prepends the outer axis, which may
+    walk a smaller stride than the ones it now precedes (``for jk: for (jb, jc): a[jb, jk, jc]``). The last axis
+    stays. A block with rows of threads was chosen for its axes, so it keeps the order."""
+    block = kernel.map.gpu_block_size
+    if block is not None and any(int(threads) > 1 for threads in block[1:]):
+        return
+    params = list(kernel.map.params)
+    edges = state.scope_subgraph(kernel, include_entry=True, include_exit=True).edges()
+    order = min_stride_order(edges, state.sdfg, params)
+    if order is not None and order[-1] == len(params) - 1 and not depends_on_order(state, kernel):
+        permute_map(kernel, order)
+
+
 @properties.make_properties
 class ContiguousAxisToThreads(ppl.Pass):
     """Collapse ``GPU_Device map k { per-k work; map l }`` into ``GPU_Device map [k, l]`` when ``l``
@@ -465,7 +480,8 @@ class ContiguousAxisToThreads(ppl.Pass):
             raise RuntimeError(f"{outer.map.label}: MapCollapse refused a nest this pass made perfect")
         kernel, _ = collapse.apply(state, sdfg)
         # A SMALL outer axis left the grid for the threads to walk; the collapse brought it back
-        isolate_small_map_axes(state, kernel, resolver)
+        kernel = isolate_small_map_axes(state, kernel, resolver) or kernel
+        order_collapsed_axes(state, kernel)
         return True
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
