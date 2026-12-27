@@ -122,6 +122,26 @@ def _make_iterators(ndrange):
     return params, map_range
 
 
+def _edge_at_connector(edges: list[MultiConnectorEdge], connector: str, incoming: bool) -> MultiConnectorEdge:
+    """
+    Finds the first edge at a connector of a node. This is a simple loop because scopes can have thousands of edges.
+
+    :param edges: The incoming or outgoing edges of the node.
+    :param connector: The name of the connector.
+    :param incoming: Whether the edges enter the node.
+    :raises StopIteration: If there is no such edge.
+    """
+    if incoming:
+        for edge in edges:
+            if edge._dst_conn == connector:
+                return edge
+    else:
+        for edge in edges:
+            if edge._src_conn == connector:
+                return edge
+    raise StopIteration
+
+
 class BlockGraphView:
     """
     Read-only view interface of an SDFG control flow block, containing methods for memlet tracking, traversal, subgraph
@@ -450,7 +470,7 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
                 if curedge.src_conn is None:
                     raise ValueError(f"Source connector cannot be None for {curedge.src}")
                 assert curedge.src_conn.startswith("OUT_")
-                next_edge = next(e for e in state.in_edges(curedge.src) if e.dst_conn == "IN_" + curedge.src_conn[4:])
+                next_edge = _edge_at_connector(state.in_edges(curedge.src), "IN_" + curedge.src_conn[4:], incoming=True)
                 result.insert(0, next_edge)
                 curedge = next_edge
                 if curedge in visited:
@@ -467,7 +487,9 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
                     raise ValueError(f"Destination connector cannot be None for {curedge.dst}")
                 if not curedge.dst_conn.startswith("IN_"):  # Map variable
                     break
-                next_edge = next(e for e in state.out_edges(curedge.dst) if e.src_conn == "OUT_" + curedge.dst_conn[3:])
+                next_edge = _edge_at_connector(
+                    state.out_edges(curedge.dst), "OUT_" + curedge.dst_conn[3:], incoming=False
+                )
                 result.append(next_edge)
                 curedge = next_edge
                 if curedge in visited:
