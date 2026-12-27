@@ -1979,7 +1979,7 @@ def _unordered_access(
     :param ordered_before: IDs of the nodes ordered before the node being registered through the dataflow.
     :return: True if an access to ``memlet`` exists that is not ordered before the node.
     """
-    return memlet in accesses and any(id(a) not in ordered_before for a in accesses[memlet])
+    return any(id(access) not in ordered_before for access in accesses.get(memlet, ()))
 
 
 def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, views: dict[str, Memlet] | None = None):
@@ -2030,10 +2030,9 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
         # Nodes that write this node's inputs (transitively) are ordered before it in the state
         node_parents: set[int] = set()
         for inp in inputs:
-            if inp in writes:
-                for parent in writes[inp]:
-                    node_parents.add(id(parent))
-                    node_parents.update(parents[id(parent)])
+            for parent in writes.get(inp, ()):
+                node_parents.add(id(parent))
+                node_parents.update(parents[id(parent)])
 
         if isinstance(n, tn.AssignNode):
             # Inter-state assignment nodes with reads necessitate a state transition if they were written to.
@@ -2057,15 +2056,9 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
         # ordered with respect to them
         parents[id(n)] = node_parents
         for inp in inputs:
-            if inp not in reads:
-                reads[inp] = [n]
-            else:
-                reads[inp].append(n)
+            reads.setdefault(inp, []).append(n)
         for out in outputs:
-            if out not in writes:
-                writes[out] = [n]
-            else:
-                writes[out].append(n)
+            writes.setdefault(out, []).append(n)
 
     # Insert memory dependency state boundaries in reverse in order to keep indices intact
     for i in reversed(boundaries_to_insert):
