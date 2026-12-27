@@ -214,6 +214,9 @@ def test_serialization():
 
 if __name__ == "__main__":
     test_function_and_pass_are_equivalent()
+    for test in (test_pass_order, test_skip, test_validation):
+        with pytest.MonkeyPatch.context() as mp:
+            test(mp)
     test_gpu_passes()
     test_invalid_pass_names()
     test_parameters_reach_passes()

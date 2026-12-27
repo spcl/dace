@@ -47,6 +47,24 @@ def stencil_2d(A: dace.float64[N, M], B: dace.float64[N, M]):
         o = a[0, 1] - 2 * a[2, 1] + a[1, 2] + a[1, 0]
 
 
+@dace.program
+def stencil_in_branch(A: dace.float64[N], B: dace.float64[N], flag: dace.int64):
+    if flag > 0:
+        tmp = np.ndarray(shape=[N], dtype=dace.float64)
+
+        @dace.map
+        def first(i: _[1 : N - 1]):
+            a << A[i - 1 : i + 2]
+            o >> tmp[i]
+            o = a[0] + 2 * a[1] + 3 * a[2]
+
+        @dace.map
+        def second(i: _[2 : N - 2]):
+            a << tmp[i - 1 : i + 2]
+            o >> B[i]
+            o = a[0] - 2 * a[1] + a[2]
+
+
 def _tasklets(sdfg: dace.SDFG) -> int:
     return sum(isinstance(n, nodes.Tasklet) for n, _ in sdfg.all_nodes_recursive())
 
@@ -73,6 +91,27 @@ def test_stencil_unrolling(program, shape, copies):
     assert np.allclose(results[0], results[2])
 
 
+def test_fusion_in_branch():
+    """Maps in conditional branches are fused as well."""
+    A = np.random.rand(30)
+    results = []
+    for fuse in (False, True):
+        sdfg = stencil_in_branch.to_sdfg(simplify=True)
+        sdfg.name = f"stencil_in_branch_{fuse}"
+        if fuse:
+            greedy_fuse(sdfg, validate_all=True, recursive=False, stencil=True)
+        toplevel_maps = [
+            n for s in sdfg.states() for n in s.nodes() if isinstance(n, nodes.MapEntry) and s.entry_node(n) is None
+        ]
+        assert len(toplevel_maps) == (1 if fuse else 2)
+        B = np.zeros(30)
+        sdfg(A=A, B=B, flag=0, N=30)
+        assert np.all(B == 0)
+        sdfg(A=A, B=B, flag=1, N=30)
+        results.append(B)
+    assert np.allclose(results[0], results[1])
+
+
 def test_pipeline_unrolls_stencils_on_gpu():
     for device, unroll in ((dace.DeviceType.CPU, False), (dace.DeviceType.GPU, True)):
         fusion = next(p for p in AutoOptimizePass(device=device).passes if isinstance(p, StencilFusion))
@@ -82,4 +121,5 @@ def test_pipeline_unrolls_stencils_on_gpu():
 if __name__ == "__main__":
     test_stencil_unrolling(stencil_1d, (30,), 3)
     test_stencil_unrolling(stencil_2d, (30, 40), 9)
+    test_fusion_in_branch()
     test_pipeline_unrolls_stencils_on_gpu()

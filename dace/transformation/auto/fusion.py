@@ -8,7 +8,7 @@ from dace import SDFG, dtypes, properties
 from dace.libraries.standard.nodes import Reduce
 from dace.sdfg import nodes
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.state import ControlFlowRegion, SDFGState
+from dace.sdfg.state import AbstractControlFlowRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.auto.repetition import AlternatingPipeline
@@ -95,7 +95,7 @@ class GreedySubgraphFusion(ppl.Pass):
         """
         return self.fuse(sdfg) or None
 
-    def fuse(self, graph: ControlFlowRegion | SDFGState | SubgraphView) -> int:
+    def fuse(self, graph: AbstractControlFlowRegion | SDFGState | SubgraphView) -> int:
         """
         Fuses the maps of (a part of) an SDFG.
 
@@ -109,8 +109,8 @@ class GreedySubgraphFusion(ppl.Pass):
     def report(self, pass_retval: int) -> str:
         return f"Applied {pass_retval} {type(self).__name__}"
 
-    def _expand_reduce_nodes(self, graph: ControlFlowRegion | SDFGState | SubgraphView):
-        if isinstance(graph, ControlFlowRegion):
+    def _expand_reduce_nodes(self, graph: AbstractControlFlowRegion | SDFGState | SubgraphView):
+        if isinstance(graph, AbstractControlFlowRegion):
             reductions = [(n, s) for n, s in graph.all_nodes_recursive() if isinstance(n, Reduce)]
         else:
             state = graph.graph if isinstance(graph, SubgraphView) else graph
@@ -121,10 +121,12 @@ class GreedySubgraphFusion(ppl.Pass):
             except ValueError:  # This reduction cannot be expanded
                 continue
 
-    def _fuse(self, graph: ControlFlowRegion | SDFGState | SubgraphView) -> int:
-        if isinstance(graph, ControlFlowRegion):
+    def _fuse(self, graph: AbstractControlFlowRegion | SDFGState | SubgraphView) -> int:
+        if isinstance(graph, AbstractControlFlowRegion):
             return sum(
-                self._fuse(block) for block in graph.nodes() if isinstance(block, (SDFGState, ControlFlowRegion))
+                self._fuse(block)
+                for block in graph.nodes()
+                if isinstance(block, (SDFGState, AbstractControlFlowRegion))
             )
 
         state: SDFGState = graph.graph if isinstance(graph, SubgraphView) else graph
