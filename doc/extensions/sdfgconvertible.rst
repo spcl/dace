@@ -109,6 +109,9 @@ Caveats and recommendations
   are lost. Set the attribute ``can_parse_in_worker`` of the class to
   ``False`` if other parts of the program depend on them, or if ``__sdfg__``
   uses resources that a copy cannot, such as MPI or a GPU.
+* DaCe copies the returned SDFG, as ``__sdfg__`` could return the same one
+  again. If it creates a new SDFG for each call, or already copies it, set
+  the attribute ``creates_new_sdfg`` of the class to ``True`` to avoid this.
 * The returned SDFG must be self-contained - any state it depends on at
   runtime must either be passed through arguments or exposed via
   ``__sdfg_closure__`` / ``closure_resolver``.

@@ -22,6 +22,7 @@ import sympy
 from dace import data, dtypes, symbolic
 from dace.config import Config
 from dace.frontend.python import astutils, parse_session, preprocessing
+from dace.frontend.python.call_analysis import static_attribute
 from dace.frontend.python.common import (
     DaceSyntaxError,
     SDFGConvertible,
@@ -104,6 +105,15 @@ def can_parse_in_worker(callee: Any) -> bool:
         return callee.can_parse_in_worker
     # As everywhere in the frontend, other classes only need to define ``__sdfg__``
     return hasattr(callee, "__sdfg__") and getattr(callee, "can_parse_in_worker", True)
+
+
+def _creates_new_sdfg(callee: Any) -> bool:
+    """Whether the SDFG of a call belongs to the call, so that it does not need to be copied."""
+    from dace.frontend.python.parser import DaceProgram  # Avoid import loop
+
+    if isinstance(callee, (DaceProgram, SDFGConvertible)):
+        return isinstance(callee, DaceProgram) or callee.creates_new_sdfg
+    return static_attribute(type(callee), "creates_new_sdfg", False) is True  # See ``can_parse_in_worker``
 
 
 def _record_call(callee: Any, call: ast.Call, state: LoweringState) -> None:
@@ -933,8 +943,7 @@ def _convertible_to_sdfg(callee: Any, call: ast.Call, state: LoweringState) -> t
     :return: The SDFG, and whether only this call uses it. The SDFG is None if the arguments are unsupported or the
         method does not return an SDFG. Errors in ``__sdfg__`` propagate to the user.
     """
-    from dace.frontend.python.parser import DaceProgram  # Avoid import loop
-    from dace.sdfg import SDFG
+    from dace.sdfg import SDFG  # Avoid import loop
 
     given = sdfg_call_arguments(call, state)
     if given is None:
@@ -945,7 +954,7 @@ def _convertible_to_sdfg(callee: Any, call: ast.Call, state: LoweringState) -> t
         if result is not None and result.sdfg is not None:
             return result.sdfg.load(), True
     sdfg = create_callee_sdfg(callee, *given)
-    return (sdfg, isinstance(callee, DaceProgram)) if isinstance(sdfg, SDFG) else (None, False)
+    return (sdfg, _creates_new_sdfg(callee)) if isinstance(sdfg, SDFG) else (None, False)
 
 
 def sdfg_call_arguments(call: ast.Call, state: LoweringState) -> tuple[tuple[Any, ...], dict[str, Any]] | None:

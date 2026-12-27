@@ -156,6 +156,10 @@ class SDFGConvertible:
     #: that it makes to Python objects are then lost, so set this to False if other parts of the program depend on them.
     can_parse_in_worker: bool = True
 
+    #: Whether :meth:`__sdfg__` creates a new SDFG for each call, which nothing else refers to. The caller then uses it
+    #: instead of a copy.
+    creates_new_sdfg: bool = False
+
     def __sdfg__(self, *args, **kwargs) -> SDFG:
         """
         Returns an SDFG representation of this object.
