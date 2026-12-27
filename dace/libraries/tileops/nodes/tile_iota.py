@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``TileIota``: a per-lane affine or indirect fill of an integer tile."""
 
 from collections.abc import Sequence
@@ -58,6 +59,14 @@ class TileIota(TileOp):
         self.expr = expr
         self.extra_inputs = list(extra_inputs)
 
+    def symbolic_expressions(self) -> list[str]:
+        return [*super().symbolic_expressions(), self.expr]
+
+    @property
+    def free_symbols(self) -> set[str]:
+        lanes = {f"__l{dim}" for dim in range(len(self.widths))}
+        return super().free_symbols - lanes - set(self.extra_inputs)
+
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState) -> None:
         in_conns = {edge.dst_conn for edge in state.in_edges(self)}
         if "_dst" not in {edge.src_conn for edge in state.out_edges(self)}:
@@ -79,6 +88,14 @@ class TileIota(TileOp):
             for conn in self.extra_inputs:
                 expr = expr.replace(f"{conn}[0]", conn)
             code = f"_dst = {expr};"
+        elif lowering == SEQUENTIAL:
+            # GCC ignores ``#pragma unroll`` and then stores a tile of ``base + stride * lane`` lane by lane: ask for SIMD
+            lines = []
+            for dim, width in enumerate(widths):
+                pragma = "DACE_LANE_SIMD" if dim == len(widths) - 1 else "DACE_UNROLL"
+                lines.append(f"{pragma}\nfor (std::size_t __l{dim} = 0; __l{dim} < {width}; ++__l{dim}) {{")
+            lines.append(f"_dst[{tile_offset(widths)}] = {self.expr};")
+            code = "\n".join(lines + ["}"] * len(widths))
         else:
             code = nested_loops(widths, f"_dst[{tile_offset(widths)}] = {self.expr};", lowering=lowering)
         return nodes.Tasklet(
