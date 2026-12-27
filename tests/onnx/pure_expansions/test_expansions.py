@@ -7,6 +7,7 @@ pytest.importorskip("torch", reason="PyTorch not installed. Please install with:
 import copy
 
 import numpy as np
+from onnx import TensorProto, helper
 
 import dace
 import dace.libraries.onnx as donnx
@@ -19,6 +20,27 @@ from dace.transformation.onnx import expand_onnx_nodes
 
 def assert_allclose(a, b, rtol=1e-5, atol=1e-8):
     np.testing.assert_allclose(a, b, rtol=rtol, atol=atol)
+
+
+@pytest.mark.onnx
+@pytest.mark.parametrize("value", [None, -2.5])
+def test_constant_pad(value):
+    inputs = ["X", "pads"]
+    initializers = [helper.make_tensor("pads", TensorProto.INT64, [4], [1, 0, 2, 1])]
+    if value is not None:
+        inputs.append("fill")
+        initializers.append(helper.make_tensor("fill", TensorProto.FLOAT, [], [value]))
+    graph = helper.make_graph(
+        [helper.make_node("Pad", inputs, ["Y"])],
+        "constant_pad",
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT, [2, 3])],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [5, 4])],
+        initializer=initializers,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=10)
+    x = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32)
+    expected = np.pad(x, ((1, 2), (0, 1)), constant_values=0 if value is None else value)
+    np.testing.assert_array_equal(donnx.ONNXModel("constant_pad", model)(x), expected)
 
 
 @pytest.mark.onnx
