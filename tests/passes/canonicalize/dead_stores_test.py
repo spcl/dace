@@ -795,6 +795,43 @@ def test_one_analysis_derives_the_facts_of_each_sdfg_once():
     assert len(asked) == len(set(asked)), [sd.label for sd in asked]
 
 
+def overwritten_map_with_a_chained_body() -> dace.SDFG:
+    """``D = A * 0.5 + C`` by two tasklets in a map, then ``D = C`` before anything reads ``D``."""
+    sdfg = dace.SDFG("dead_map_with_a_chained_body")
+    for name in ("A", "C", "E"):
+        sdfg.add_array(name, [9], dace.float64)
+    sdfg.add_array("D", [9], dace.float64, transient=True)
+    sdfg.add_scalar("half", dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("first", {"i": "0:9"})
+    scale = state.add_tasklet("scale", {"a"}, {"o"}, "o = a * 0.5")
+    add = state.add_tasklet("add", {"h", "c"}, {"o"}, "o = h + c")
+    half, first = state.add_access("half"), state.add_access("D")
+    state.add_memlet_path(state.add_read("A"), entry, scale, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_edge(scale, "o", half, None, dace.Memlet("half[0]"))
+    state.add_edge(half, None, add, "h", dace.Memlet("half[0]"))
+    state.add_memlet_path(state.add_read("C"), entry, add, dst_conn="c", memlet=dace.Memlet("C[i]"))
+    state.add_memlet_path(add, exit_node, first, src_conn="o", memlet=dace.Memlet("D[i]"))
+    second = state.add_access("D")
+    state.add_nedge(first, second, dace.Memlet())
+    state.add_edge(state.add_read("C"), None, second, None, dace.Memlet("D[0:9]"))
+    state.add_edge(second, None, state.add_write("E"), None, dace.Memlet("D[0:9]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): removing a map's dead store left the tasklet that fed the stored one without a path to the
+# map exit, and the next analysis failed with "Leftover nodes in queue" (random array programs, canonicalize)
+def test_a_dead_map_store_takes_the_body_that_only_fed_it():
+    sdfg = overwritten_map_with_a_chained_body()
+    EliminateDeadStores().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert not [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, (nodes.MapEntry, nodes.Tasklet))]
+    c, e = np.arange(9.0), np.zeros(9)
+    sdfg(A=np.ones(9), C=c, E=e)
+    assert np.array_equal(e, c)
+
+
 if __name__ == "__main__":
     test_covered_write_is_dead_and_covering_writes_stay()
     test_partly_covered_write_stays()
@@ -829,3 +866,4 @@ if __name__ == "__main__":
     test_scan_sink_stores_analyses_the_parent_once_for_many_outputs()
     test_the_liveness_reads_the_control_flow_of_each_sdfg_once()
     test_one_analysis_derives_the_facts_of_each_sdfg_once()
+    test_a_dead_map_store_takes_the_body_that_only_fed_it()
