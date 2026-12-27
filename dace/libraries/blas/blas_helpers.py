@@ -598,6 +598,21 @@ def data_out_edges(node: nodes.LibraryNode, state: "dace.SDFGState") -> list:
     return [edge for edge in state.out_edges(node) if not edge.data.is_empty()]
 
 
+def check_output_holds(output: "dace.data.Data", *operands: "dace.data.Data") -> None:
+    """A product is computed in the type of its output: refuse an integer one of real operands and a real one of complex
+    operands, which would cut off every operand or term.
+
+    :raises TypeError: If the output is of a lesser kind than an operand."""
+
+    def kind(desc: "dace.data.Data") -> int:
+        dtype = desc.dtype.base_type
+        return 2 if dtype.is_complex() else 0 if dtype in dtypes.INTEGER_TYPES else 1
+
+    for operand in operands:
+        if kind(operand) > kind(output):
+            raise TypeError(f"An output of type {output.dtype} cannot hold a product of {operand.dtype} operands")
+
+
 def on_device(desc: "dace.data.Data") -> bool:
     return desc.storage == dtypes.StorageType.GPU_Global
 

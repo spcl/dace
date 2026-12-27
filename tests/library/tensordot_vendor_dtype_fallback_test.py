@@ -11,10 +11,12 @@ fp64 permute is refused at every rank. So double takes the vendor call and compl
 
 from unittest import mock
 
+import numpy as np
 import pytest
 
 import dace
 from dace import dtypes
+from dace.libraries.blas.nodes.dot import Dot
 from dace.libraries.linalg.nodes.tensordot import TensorDot, device_implementation
 from dace.libraries.linalg.nodes.transpose import Transpose
 
@@ -115,6 +117,57 @@ def test_the_device_chooser_skips_a_vendor_transpose_for_an_unsupported_type():
     assert unsupported != "cuBLAS"
 
 
+# Reproducer (never remove): the output took the type of the first operand, and the node computes in the type of its output:
+# int64 with float64 gave truncated integers (found in the review of 652ff4abbd)
+@pytest.mark.parametrize(
+    "left, right",
+    [("int64", "float64"), ("float64", "int64"), ("float32", "float64"), ("float32", "complex64"), ("int32", "int64")],
+)
+def test_numpy_tensordot_of_two_types_takes_the_type_of_numpy(left: str, right: str):
+    @dace.program
+    def contract(a, b):
+        return np.tensordot(a, b, axes=1)
+
+    a = np.array([[1, 2], [3, 4]], dtype=left)
+    b = np.array([[0.5, 1.5], [2.5, 3.5]]) * (1 + 2j if right.startswith("complex") else 1)
+    b = b.astype(right)
+    got, expected = contract(a, b), np.tensordot(a, b, axes=1)
+    assert got.dtype == expected.dtype
+    assert np.allclose(got, expected)
+
+
+@pytest.mark.parametrize(
+    "operand, output, held",
+    [
+        ("float64", "int64", False),
+        ("complex128", "float64", False),
+        ("int64", "float64", True),
+        ("float64", "float32", True),
+    ],
+)
+@pytest.mark.parametrize("contraction", ["dot", "tensordot"])
+def test_an_output_of_a_lesser_kind_is_refused(contraction: str, operand: str, output: str, held: bool):
+    """A hand-built node: every term would be cut to the type of the output."""
+    sdfg = dace.SDFG(f"kind_{contraction}_{operand}_{output}")
+    shape = [4] if contraction == "dot" else [4, 4]
+    sdfg.add_array("x", shape, dace.typeclass(operand))
+    sdfg.add_array("y", shape, dace.typeclass(operand))
+    sdfg.add_array("r", [1] if contraction == "dot" else shape, dace.typeclass(output))
+    state = sdfg.add_state()
+    if contraction == "dot":
+        node, conns = Dot("node"), ("_x", "_y", "_result")
+    else:
+        node, conns = TensorDot("node", left_axes=[1], right_axes=[0]), ("_left_tensor", "_right_tensor", "_out_tensor")
+    for name, conn in zip("xy", conns):
+        state.add_edge(state.add_read(name), None, node, conn, dace.Memlet.from_array(name, sdfg.arrays[name]))
+    state.add_edge(node, conns[2], state.add_write("r"), None, dace.Memlet.from_array("r", sdfg.arrays["r"]))
+    if held:
+        sdfg.validate()
+    else:
+        with pytest.raises(dace.sdfg.InvalidSDFGError, match="cannot hold"):
+            sdfg.validate()
+
+
 if __name__ == "__main__":
     test_a_contraction_hiptensor_cannot_do_is_refused()
     test_a_contraction_hiptensor_cannot_do_expands_to_the_pure_map()
@@ -122,3 +175,10 @@ if __name__ == "__main__":
     test_the_pure_maps_device_operands_on_the_device()
     test_a_host_contraction_keeps_the_default_schedule()
     test_the_device_chooser_skips_a_vendor_transpose_for_an_unsupported_type()
+    for types in (("int64", "float64"), ("float64", "int64"), ("float32", "float64"), ("float32", "complex64")):
+        test_numpy_tensordot_of_two_types_takes_the_type_of_numpy(*types)
+    for kind in ("dot", "tensordot"):
+        test_an_output_of_a_lesser_kind_is_refused(kind, "float64", "int64", False)
+        test_an_output_of_a_lesser_kind_is_refused(kind, "complex128", "float64", False)
+        test_an_output_of_a_lesser_kind_is_refused(kind, "int64", "float64", True)
+        test_an_output_of_a_lesser_kind_is_refused(kind, "float64", "float32", True)

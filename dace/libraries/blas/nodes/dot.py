@@ -384,6 +384,7 @@ class Dot(dace.sdfg.nodes.LibraryNode):
         sqdims1 = squeezed1.squeeze()
         sqdims2 = squeezed2.squeeze()
 
+        blas_helpers.check_output_holds(desc_res, desc_x, desc_y)
         if len(squeezed1.size()) != 1 or len(squeezed2.size()) != 1:
             raise ValueError("dot product only supported on 1-dimensional arrays")
         if out_memlet.subset.num_elements() != 1:

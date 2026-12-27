@@ -662,6 +662,8 @@ class TensorDot(nodes.LibraryNode):
         if not out_tensor:
             raise ValueError("Missing the output tensor.")
 
+        blas_helpers.check_output_holds(out_tensor, left_tensor, right_tensor)
+
         # TODO: Check disabled due to causing issues with CUDA + MPI. Revisit in the future.
         # if left_tensor.storage != right_tensor.storage or left_tensor.storage != out_tensor.storage:
         #     raise ValueError("The storage of the input and output tensors must match.")

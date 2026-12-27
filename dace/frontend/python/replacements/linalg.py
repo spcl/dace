@@ -617,7 +617,9 @@ def _tensordot(
             raise ValueError("Output axes is not a permutation of the output's modes.")
         dot_shape = [dot_shape[i] for i in out_axes]
 
-    op_c, arr_c = pv.add_temp_transient(dot_shape, arr_a.dtype, storage=arr_a.storage)
+    # The node computes in the type of its output, so the output takes the type NumPy gives the product
+    restype = result_type([arr_a, arr_b], "Mul", symbols=pv.symbol_types())[0]
+    op_c, arr_c = pv.add_temp_transient(dot_shape, restype, storage=arr_a.storage)
 
     from dace.libraries.linalg import TensorDot
 
