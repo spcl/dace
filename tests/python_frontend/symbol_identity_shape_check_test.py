@@ -24,8 +24,8 @@ from dace.frontend.python.replacements.linalg import _matmult, _tensordot, dot
 
 
 class _FakeVisitor:
-    """Minimal ProgramVisitor stand-in: only get_target_name/add_temp_transient/views are used
-    by the replacement functions below before any AST-only state is touched."""
+    """Minimal ProgramVisitor stand-in: only get_target_name/add_temp_transient/views/symbol_types are used by
+    the replacement functions below before any AST-only state is touched."""
 
     def __init__(self, sdfg):
         self.sdfg = sdfg
@@ -39,6 +39,9 @@ class _FakeVisitor:
     def add_temp_transient(self, *args, **kwargs):
         kwargs["find_new_name"] = True
         return self.sdfg.add_transient(self.get_target_name(), *args, **kwargs)
+
+    def symbol_types(self):
+        return dict(self.sdfg.symbols)
 
 
 # Reproducer: fix(frontend): shape checks compare by symbol name, not sympy identity (fa8f63814b)
