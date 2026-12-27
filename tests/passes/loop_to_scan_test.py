@@ -2427,14 +2427,14 @@ def test_multi_slot_same_array_five_carries():
         assert init_connector(c) in scan.in_connectors, f"chain {c} seed rides no init connector"
     assert _carried_writes_in_loops(sdfg, "acc") == 0, "a per-slot recurrence write to `acc` survived"
 
-    # The point of the fusion: ONE fork/join and ONE ``omp scan`` directive carrying
-    # all five accumulators, not five regions with five rounds of intermediate traffic.
+    # The point of the fusion: ONE fork/join for all five chains, not five regions with five rounds of
+    # intermediate traffic. The runtime entry opens it (``test_multi_chain_scan_is_one_runtime_call``).
     src = "\n".join(c.clean_code for c in sdfg.generate_code())
-    n_parallel = len(re.findall(r"#\s*pragma\s+omp\s+parallel", src))
-    assert n_parallel == 1, f"expected ONE parallel region; got {n_parallel}\n{src}"
-    scan_pragmas = re.findall(r"#\s*pragma\s+omp\s+scan\s+inclusive\(([^)]*)\)", src)
-    assert len(scan_pragmas) == 1, f"expected ONE omp scan directive; got {len(scan_pragmas)}"
-    assert len(scan_pragmas[0].split(",")) == 5, f"expected five inscan list items; got {scan_pragmas[0]!r}"
+    calls = re.findall(r"::dace::scan::(?!chain\b)(.*)", src)
+    assert len(calls) == 1, f"expected ONE scan call; got {calls}"
+    assert calls[0].startswith("chains<::dace::ReductionType::Sum, false>("), calls[0]
+    assert calls[0].count("::dace::scan::chain{") == 5, f"expected five chains in the call; got {calls[0]}"
+    assert not re.search(r"#\s*pragma\s+omp\s+parallel", src), "a region beside the one the scan opens"
 
     n = 24
     rng = np.random.default_rng(909)

@@ -13,6 +13,7 @@ import pytest
 
 import dace
 from dace.codegen import cpf
+from dace.sdfg.state import LoopRegion
 from tests.codegen.cpf.conftest import build_standalone, call_standalone
 
 N = dace.symbol("N", dace.int64)
@@ -168,6 +169,57 @@ def test_a_complex_sum_reduces_through_the_combiner_it_declares(language):
     assert np.allclose(out, [a.sum()], rtol=1e-12)
 
 
+def nested_total_sdfg(name: str) -> dace.SDFG:
+    """``out[k] = 1.5 + sum(t[k, :, :])``: a nested SDFG folds row after row into the one value it hands back."""
+    sizes = ("B", "L", "N")
+    rows = dace.SDFG("rows")
+    for symbol in (*sizes, "k"):
+        rows.add_symbol(symbol, dace.int64)
+    rows.add_array("t", [B, L, N], dace.float64)
+    rows.add_array("total", [1], dace.float64)
+    start = rows.add_state("start", is_start_block=True)
+    fill = start.add_tasklet("fill", {}, {"value"}, "value = 1.5")
+    start.add_edge(fill, "value", start.add_write("total"), None, dace.Memlet("total[0]"))
+    loop = LoopRegion("rows", "r < L", "r", "r = 0", "r = r + 1")
+    rows.add_edge(start, loop, dace.InterstateEdge())
+    step = loop.add_state("step", is_start_block=True)
+    reduce = step.add_reduce("lambda x, y: x + y", None)
+    step.add_edge(step.add_read("t"), None, reduce, "_in", dace.Memlet("t[k, r, 0:N]"))
+    step.add_edge(reduce, "_out", step.add_write("total"), None, dace.Memlet("total[0]"))
+
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("t", [B, L, N], dace.float64)
+    sdfg.add_array("out", [B], dace.float64)
+    sdfg.add_transient("total", [1], dace.float64)
+    state = sdfg.add_state()
+    entry, leave = state.add_map("blocks", {"k": "0:B"}, schedule=dace.ScheduleType.CPU_Multicore)
+    nested = state.add_nested_sdfg(rows, {"t": None}, {"total": None}, {symbol: symbol for symbol in (*sizes, "k")})
+    total = state.add_access("total")
+    state.add_memlet_path(state.add_read("t"), entry, nested, dst_conn="t", memlet=dace.Memlet("t[0:B, 0:L, 0:N]"))
+    state.add_edge(nested, "total", total, None, dace.Memlet("total[0]"))
+    state.add_memlet_path(total, leave, state.add_write("out"), memlet=dace.Memlet("total[0] -> [k]"))
+    return sdfg
+
+
+# Reproducer (never remove): C refused the initial value ``*zexplicit`` of a sum (cloudsc through dace-fortran)
+@pytest.mark.parametrize("language", ["c", "c++"])
+def test_a_sum_into_the_value_a_nested_sdfg_hands_back_renders_and_runs(language):
+    sdfg = nested_total_sdfg(f"cpf_reduce_nested_total_{'c' if language == 'c' else 'cpp'}")
+    t = np.random.default_rng(8).random((3, 4, 9))
+    out = np.zeros(3)
+
+    rendering = cpf.render(sdfg, language=language)
+    call_standalone(
+        build_standalone(rendering.code, sdfg.name, language=language),
+        rendering.sdfg,
+        {"t": t, "out": out, "B": 3, "L": 4, "N": 9},
+    )
+
+    if language == "c":
+        assert re.search(r"cpf_reduce_seq_sum_float64_float64\(.*, \*\w+\);", rendering.code), rendering.code
+    assert np.allclose(out, 1.5 + t.sum(axis=(1, 2)), rtol=1e-12)
+
+
 def test_a_c_reduction_is_vectorizable_and_keeps_its_value():
     """CPF's C reduce helper carries ``simd`` and a unit-stride loop: without them a strict-FP compiler keeps the
     source's order and runs the sum scalar, 2.6x slower than a raw spelling with split accumulators (E5 sum at one
@@ -201,5 +253,6 @@ if __name__ == "__main__":
             lang, slab_any, r"omp parallel for.* reduction\(\|\|:", np.bool_, lambda a: a[:, 2, :].any()
         )
         test_a_complex_sum_reduces_through_the_combiner_it_declares(lang)
+        test_a_sum_into_the_value_a_nested_sdfg_hands_back_renders_and_runs(lang)
     test_a_c_form_using_bool_builds_before_c23()
     test_a_c_reduction_is_vectorizable_and_keeps_its_value()

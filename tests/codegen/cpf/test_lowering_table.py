@@ -539,8 +539,7 @@ REDUCE_REASON = "folds a strided pointer walk, under an OpenMP reduction clause 
 NOT_CONSTEXPR = {
     **{
         cpf_lowering.reduce_name(operation, parallel): REDUCE_REASON
-        for operation in cpf_lowering.REDUCE_OPERATIONS
-        for parallel in (True, False)
+        for operation, parallel in cpf_lowering.REDUCE_ENTRIES
     },
     **dict.fromkeys(
         cpf_lowering.ARG_REDUCTION_CPP, "declares OpenMP reductions over a pair struct and folds it per thread"

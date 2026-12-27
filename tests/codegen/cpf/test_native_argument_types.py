@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The C rewrite of a native body types each helper argument from the names in scope at its site.
 
 A reduction over a column of a slice reaches ``reduce_seq_sum`` with an offset of an offset,
@@ -33,9 +34,31 @@ def test_an_offset_into_no_typed_array_still_refuses(argument):
         c_native_array_dtype(argument, SITE, "reduce_seq_sum")
 
 
-def test_an_element_of_an_offset_into_no_typed_array_still_refuses():
+@pytest.mark.parametrize("argument", ["(unknown + _loop_it_1)[0]", "*unknown", "*__rdo0 + 1", "(float)M + 1"])
+def test_a_value_of_no_known_type_still_refuses(argument):
     with pytest.raises(NotImplementedError):
-        c_native_value_dtype("(unknown + _loop_it_1)[0]", SITE, "reduce_seq_sum")
+        c_native_value_dtype(argument, SITE, "reduce_seq_sum")
+
+
+VALUES = [
+    ("*__rdo0", "float32"),
+    ("(*__rdo0)", "float32"),
+    ("*(__rdo0)", "float32"),
+    ("*(__rsrc0 + _i0)", "float64"),
+    ("(__rdo0[_i0])", "float32"),
+    ("(M)", "int64"),
+    ("(double)0", "float64"),
+    ("(float)M", "float32"),
+    ("(double)*__rdo0", "float64"),
+    ("(double)__rdo0[_i0 + 1]", "float64"),
+    ("(double)(- INFINITY)", "float64"),
+]
+
+
+# Reproducer (never remove): C refused a sum into the value a nested SDFG hands back (cloudsc's zexplicit, dace-fortran)
+@pytest.mark.parametrize(("argument", "dtype"), VALUES)
+def test_every_form_of_an_initial_value_has_the_type_it_spells(argument, dtype):
+    assert c_native_value_dtype(argument, SITE, "reduce_seq_sum") == dtype
 
 
 if __name__ == "__main__":
@@ -50,4 +73,7 @@ if __name__ == "__main__":
         test_an_element_of_an_offset_pointer_is_typed_by_the_array_it_points_into(argument)
     for argument in ["(unknown + _loop_it_0) + _i0 * M", "(M + 1) + 2"]:
         test_an_offset_into_no_typed_array_still_refuses(argument)
-    test_an_element_of_an_offset_into_no_typed_array_still_refuses()
+    for argument in ["(unknown + _loop_it_1)[0]", "*unknown", "*__rdo0 + 1", "(float)M + 1"]:
+        test_a_value_of_no_known_type_still_refuses(argument)
+    for argument, value_type in VALUES:
+        test_every_form_of_an_initial_value_has_the_type_it_spells(argument, value_type)
