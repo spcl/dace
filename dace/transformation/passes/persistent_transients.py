@@ -140,10 +140,18 @@ class MakeTransientsPersistent(ppl.Pass):
     ``symbol_mapping``). Views, references, streams and scalars are skipped -- they are not heap
     allocations to begin with -- as are registers, compile-time constants, and lifetimes that
     already outlive a Persistent one.
+
+    With the GPU as ``device``, the pass also resets the nonatomic WCR edges of the top-level states, for a pipeline
+    that does not prove them conflict-free.
     """
 
     CATEGORY: str = "Optimization Preparation"
 
+    device = properties.EnumProperty(
+        dtype=dtypes.DeviceType,
+        default=dtypes.DeviceType.CPU,
+        desc="The GPU also resets nonatomic WCR edges. Leave the default to keep them.",
+    )
     toplevel_only = properties.Property(
         dtype=bool,
         default=True,
@@ -152,11 +160,12 @@ class MakeTransientsPersistent(ppl.Pass):
         "serialize across the threads that share the state struct.",
     )
 
-    def __init__(self, toplevel_only: bool = True):
+    def __init__(self, device: dtypes.DeviceType = dtypes.DeviceType.CPU, toplevel_only: bool = True):
+        self.device = device
         self.toplevel_only = toplevel_only
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Descriptors
+        return ppl.Modifies.Descriptors | ppl.Modifies.Memlets
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
@@ -164,7 +173,7 @@ class MakeTransientsPersistent(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> dict[int, set[str]] | None:
         """
         :param sdfg: The SDFG to modify in-place.
-        :return: cfg_id -> names promoted in it, or None if nothing was promoted.
+        :return: cfg_id -> names promoted in it, or None if nothing was promoted or reset.
         """
         # The result is keyed by ``cfg_id``: a stale list can number a nested SDFG like its parent, and its empty entry
         # then overwrote the parent's promotions, which every caller reads back (finalize's register demotion missed them).
@@ -177,7 +186,12 @@ class MakeTransientsPersistent(ppl.Pass):
             for name in promoted:
                 nsdfg.arrays[name].lifetime = dtypes.AllocationLifetime.Persistent
             result[nsdfg.cfg_id] = promoted
-        return result if any(result.values()) else None
+        nonatomic = []
+        if self.device == dtypes.DeviceType.GPU:
+            nonatomic = [e for state in sdfg.states() for e in state.edges() if e.data.wcr_nonatomic]
+        for edge in nonatomic:
+            edge.data.wcr_nonatomic = False
+        return result if nonatomic or any(result.values()) else None
 
     def _promote_in(self, nsdfg: SDFG, allowed: set[str], unit_extents: dict[Any, bool]) -> set[str]:
         """The names in ``nsdfg`` that every one of their access nodes allows promoting."""

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for :class:`DemoteKernelInternalArraysToScalars`.
 
 The pass is the inverse of ``PromoteScalarOutputsToArrays(gpu)``: a length-1 ``Array``
@@ -176,7 +177,7 @@ def test_library_node_output_not_demoted():
 def test_block_reduce_output_not_scalarized_end_to_end():
     """End-to-end through the experimental GPU codegen pipeline (text-gen only, no GPU needed).
 
-    ``ExpandLibraryNodes`` runs *before* this pass, turning the cub block ``Reduce`` into a C++
+    ``ExpandLibraryNodesOutsideTileKernels`` runs *before* this pass, turning the cub block ``Reduce`` into a C++
     tasklet that writes ``tB[0]`` as raw text -- so by pass time there is no ``LibraryNode`` to key
     on, only the non-Python tasklet. ``tB`` must still be kept; otherwise codegen emits
     ``float tB; ... tB[0] = gpucub::BlockReduce...`` (the CI compile failure). This is the regression a

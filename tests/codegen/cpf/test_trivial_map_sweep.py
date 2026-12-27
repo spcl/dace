@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""``EliminateTrivialMaps`` is ``apply_transformations_repeated(TeamSafeTrivialMapElimination)`` in one sweep per
+"""``EliminateTeamSafeTrivialMaps`` is ``apply_transformations_repeated(TeamSafeTrivialMapElimination)`` in one sweep per
 state: the same maps go, the same team maps stay, and the generated code is the same.
 
 The repeated form matches the whole SDFG again after every application, which on a program with a thousand trivial
@@ -12,7 +12,7 @@ import copy
 
 import dace
 from dace.codegen import cpf
-from dace.codegen.cpf import EliminateTrivialMaps, TeamSafeTrivialMapElimination
+from dace.codegen.cpf import EliminateTeamSafeTrivialMaps, TeamSafeTrivialMapElimination
 from dace.sdfg import nodes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
@@ -46,7 +46,7 @@ def both_ways(sdfg: dace.SDFG) -> tuple[tuple[int, str], tuple[int, str]]:
     """The count and the generated code after the repeated transformation and after the sweep, on copies."""
     old, new = copy.deepcopy(sdfg), copy.deepcopy(sdfg)
     old_count = old.apply_transformations_repeated(TeamSafeTrivialMapElimination, validate=False)
-    new_count = EliminateTrivialMaps().apply_pass(new, {}) or 0
+    new_count = EliminateTeamSafeTrivialMaps().apply_pass(new, {}) or 0
     old.validate()
     new.validate()
     return (old_count, old.generate_code()[0].clean_code), (new_count, new.generate_code()[0].clean_code)
@@ -90,5 +90,5 @@ def test_a_thread_team_keeps_its_maps_and_its_rendering():
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
 def test_a_second_run_finds_nothing():
     sdfg = one_trip_outer.to_sdfg(simplify=False)
-    EliminateTrivialMaps().apply_pass(sdfg, {})
-    assert EliminateTrivialMaps().apply_pass(sdfg, {}) is None, "a second run finds nothing"
+    EliminateTeamSafeTrivialMaps().apply_pass(sdfg, {})
+    assert EliminateTeamSafeTrivialMaps().apply_pass(sdfg, {}) is None, "a second run finds nothing"
