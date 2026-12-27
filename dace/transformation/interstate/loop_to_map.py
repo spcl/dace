@@ -4866,7 +4866,13 @@ class LoopToMap(LoopLift, xf.MultiStateTransformation):
         return [sdutil.node_path_graph(cls.loop)]
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
-        return self.can_lift(graph, sdfg, permissive)
+        if permissive:
+            return self.can_lift(graph, sdfg, permissive)
+        # avoid an import cycle
+        from dace.transformation.passes.parallelization.parallelize_loops import probe
+
+        # The question ParallelizeLoops asks, with its proof of stores the plain dependence test cannot separate
+        return probe(self, self.loop, [])
 
     def apply(self, graph: ControlFlowRegion, sdfg: sd.SDFG):
         self.lift_in(graph, sdfg)
