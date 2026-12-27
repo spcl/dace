@@ -18,6 +18,8 @@ from dace.transformation.passes.gpu_specialization.order_kernel_axes import Orde
 
 N = dace.symbol("N", positive=True)
 B = dace.symbol("B", positive=True)
+L = dace.symbol("L", positive=True)
+K = dace.symbol("K", positive=True)
 GPU_CODEGENS = ("legacy", "experimental")
 
 
@@ -259,7 +261,67 @@ def test_the_launch_of_a_4d_program_has_the_block_on_its_last_three_axes(impleme
         offload_to_gpu(sdfg)
         finalize_for_target(sdfg, target="gpu")
         code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
-    assert re.search(r"dim3\(\s*16,\s*8,\s*4\s*\)", code), code
+    assert re.search(r"dim3\(\s*8,\s*8,\s*8\s*\)", code), code
+
+
+@dace.program
+def table_scatter(
+    blk: dace.int64[K, B, N],
+    idx: dace.int64[K, B, N],
+    val: dace.float64[B, L, N],
+    out: dace.float64[B, L, N],
+    out_semi: dace.float64[B, L, N],
+):
+    for jk in range(L):
+        for n in range(K):
+            for b in range(B):
+                for p in range(N):
+                    out[blk[n, b, p], jk, idx[n, b, p]] += val[b, jk, p]
+            for b in range(B):
+                for p in range(N):
+                    out_semi[0, jk, idx[n, b, p]] += val[b, jk, p]
+
+
+@dace.program
+def table_gather(
+    blk: dace.int64[K, B, N], idx: dace.int64[K, B, N], val: dace.float64[B, L, N], out: dace.float64[K, B, L, N]
+):
+    for b, p, jk, n in dace.map[0:B, 0:N, 0:L, 0:K]:
+        out[n, b, jk, p] = val[blk[n, b, p], jk, idx[n, b, p]]
+
+
+def finalized_kernel(program, name: str) -> nodes.MapEntry:
+    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+        sdfg = program.to_sdfg(simplify=True)
+        sdfg.name = name
+        canonicalize(sdfg, target="gpu")
+        offload_to_gpu(sdfg)
+        finalize_for_target(sdfg, target="gpu")
+    [kernel] = [
+        node
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Device
+    ]
+    return kernel
+
+
+def extents(kernel: nodes.MapEntry) -> list[str]:
+    """The extents of the iterations a kernel covers, per parameter, whether or not its thread blocks are cut out."""
+    return [str(end + 1) for _, end, _ in kernel.map.range]
+
+
+# Reproducer (never remove): icon_scatter walked the blocks of its cells inside the thread block, 1.6 times
+# dace-extended 1.1.10 on an RTX 3090
+def test_an_atomic_scatter_blocks_the_axis_its_target_is_indexed_by_next_to_the_contiguous_one():
+    """``out[blk[n, b, p], jk, idx[n, b, p]] += val[b, jk, p]``: ``n`` and ``b`` are the grid, ``jk, p`` the block."""
+    kernel = finalized_kernel(table_scatter, "axes_table_scatter")
+    assert extents(kernel) == ["K", "B", "L", "N"] and kernel.map.gpu_block_size == [16, 16, 1]
+
+
+def test_a_gather_through_the_same_tables_keeps_the_stride_order_and_its_3d_block():
+    """The same tables without an atomic: the block still spans the three parameters of the smallest strides."""
+    kernel = finalized_kernel(table_gather, "axes_table_gather")
+    assert extents(kernel) == ["K", "B", "L", "N"] and kernel.map.gpu_block_size == [16, 8, 4]
 
 
 if __name__ == "__main__":
@@ -284,3 +346,5 @@ if __name__ == "__main__":
         test_an_ordered_kernel_computes_every_element_once(map_rank, layout, fixed, codegen)
     for codegen in GPU_CODEGENS:
         test_the_launch_of_a_4d_program_has_the_block_on_its_last_three_axes(codegen)
+    test_an_atomic_scatter_blocks_the_axis_its_target_is_indexed_by_next_to_the_contiguous_one()
+    test_a_gather_through_the_same_tables_keeps_the_stride_order_and_its_3d_block()

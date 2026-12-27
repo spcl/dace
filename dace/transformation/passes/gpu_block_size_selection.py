@@ -23,6 +23,7 @@ axes of the smallest strides last, the contiguous one on ``x``.
     * a constant unit-stride axis from the coalesced floor to :data:`WHOLE_AXIS_LANES` -> that axis whole, padded with
       the other axes only up to one wavefront (``nblocks x 64`` -> ``[64, 1, 1]`` on AMD)
     * more than three axes    -> the box of the last three, the other axes in the grid
+    * an atomic scatter       -> the contiguous axis and those its targets are indexed by (:func:`scatter_thread_params`)
 
 The coalesced axis -- the one indexing the most accesses at unit stride, ``x`` on a tie -- starts
 at half a warp (:func:`coalesced_lane_floor`: 16 on NVIDIA, 32 on a CDNA wavefront), so a warp's
@@ -54,6 +55,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes.analysis.block_private_scatter import indirect_write
 from dace.transformation.passes.minimize_access_strides import access_begins
 
 #: Schedules whose maps derive the block size themselves; a device map wrapping
@@ -286,6 +288,30 @@ def row_block(state: SDFGState, map_entry: nodes.MapEntry) -> list[int] | None:
     return None
 
 
+def scatter_thread_params(state: SDFGState, map_entry: nodes.MapEntry) -> set[str]:
+    """The parameters, besides the contiguous one, that the thread block of an atomic scatter spans: those its targets
+    are indexed by directly. Empty unless every atomic of the map writes where data read at run time says
+    (``out[table[b, p], jk] += v``), or when none of those parameters has the extent to fill a block.
+
+    A parameter only the index tables' subscripts and the values use (``b``) then stays in the grid: with it the
+    threads of a block meet at the same targets, and a block's iterations are spread over more memory.
+    """
+    atomics = [
+        edge.data
+        for edge in state.in_edges(required(state.exit_node(map_entry)))
+        if edge.data.wcr is not None and not edge.data.wcr_nonatomic
+    ]
+    if not all(m.subset.num_elements() != 1 and (m.dynamic or indirect_write(m)) for m in atomics):
+        return set()
+    direct = {str(symbol) for memlet in atomics for symbol in memlet.subset.free_symbols}
+    fill = BLOCK_THREADS_BY_RANK[2] // coalesced_lane_floor()
+    return {
+        param
+        for param, size in zip(map_entry.map.params, map_entry.map.range.size())
+        if param in direct and (constant_extent(size) is None or constant_extent(size) >= fill)
+    }
+
+
 def owns_the_thread_block(node) -> bool:
     """True iff ``node`` is a map that gives its enclosing kernel a thread-block level of its own.
 
@@ -340,7 +366,15 @@ class SelectGPUDeviceBlockSize(ppl.Pass):
                 continue
             block_size = row_block(state, node)
             if block_size is None:
-                block_size = pick_gpu_block_size(gpu_map, unit_stride_counts(state.sdfg, state, node))
+                counts = unit_stride_counts(state.sdfg, state, node)
+                # A scatter whose thread parameters are the last ones blocks only those, the others are the grid
+                threaded = scatter_thread_params(state, node)
+                rank = len(threaded | {gpu_map.params[-1]})
+                if threaded and 1 < rank <= 3 and threaded <= set(gpu_map.params[-rank:]):
+                    block_size = domain_matched_block(gpu_map.range.size()[::-1][:rank], counts[:rank])
+                    block_size += [1] * (3 - len(block_size))
+                else:
+                    block_size = pick_gpu_block_size(gpu_map, counts)
             gpu_map.gpu_block_size = block_size
             assigned[gpu_map.label] = block_size
         return assigned or None

@@ -11,6 +11,10 @@ covers the axes of the smallest strides and the other axes are the grid::
 form by the same scores (:func:`~dace.transformation.passes.minimize_access_strides.min_stride_order`). The rewrites of
 the offload fuse, split and collapse maps after it, so the kernels are ordered once more, before their block is chosen.
 
+An atomic scatter through index tables puts the parameters its targets are indexed by directly next to the contiguous
+one, for the thread block to span them
+(:func:`~dace.transformation.passes.gpu_block_size_selection.scatter_thread_params`).
+
 A kernel keeps its order when
 
 * two of its strides do not compare, or no parameter walks an array at unit stride,
@@ -35,6 +39,7 @@ from dace.transformation.helpers import permute_map
 from dace.transformation.passes.gpu_block_size_selection import (
     constant_extent,
     row_block,
+    scatter_thread_params,
     scope_contains_threadblock_map,
 )
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import is_kernel
@@ -91,9 +96,15 @@ def order_kernel_axes(state: SDFGState, kernel: nodes.MapEntry) -> bool:
         return False
     edges = state.scope_subgraph(kernel, include_entry=True, include_exit=True).edges()
     order = min_stride_order(edges, state.sdfg, params)
-    if order is None or order == list(range(len(params))):
+    if order is None:
         return False
     last = params[order[-1]]
+    if row_block(state, kernel) is None:
+        # A scatter's thread parameters go last, next to the contiguous one, the others keep the grid
+        threaded = scatter_thread_params(state, kernel) | {last}
+        order = sorted(order, key=lambda i: params[i] in threaded)
+    if order == list(range(len(params))):
+        return False
     if stride_difference_sign(score_indexed_strides(edges, state.sdfg, [last])[last][0], 1) != 0:
         return False
     if depends_on_order(state, kernel):
