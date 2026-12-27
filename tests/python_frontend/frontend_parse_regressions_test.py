@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression tests for crashes in the Python frontend parse path."""
 
 import numpy as np
@@ -128,9 +129,29 @@ def test_symbolic_index_list():
         symbolic_index_list.to_sdfg(simplify=False)
 
 
+@dace.program
+def value_where_a_symbol_decides(x: dace.float64[10], y: dace.float64[4], out: dace.float64[4, 10], n: dace.int64):
+    for b in range(4):
+        low = n if b == 0 else 0
+        row = x if b != 2 else y[b]
+        out[b] = row + low
+
+
+# Reproducer (never remove): ``n if b == 0 else 0`` with a loop variable ``b`` and data ``n`` raised KeyError: Eq(b, 0),
+# as the condition was looked up among the containers
+def test_a_conditional_value_on_a_symbol_picks_data():
+    rng = np.random.default_rng(0)
+    x, y = rng.uniform(size=10), rng.uniform(size=4)
+    out, expected = np.zeros((4, 10)), np.zeros((4, 10))
+    value_where_a_symbol_decides.f(x, y, expected, 3)
+    value_where_a_symbol_decides(x, y, out, 3)
+    assert np.array_equal(out, expected)
+
+
 if __name__ == "__main__":
     test_symbolic_equality_in_boolop()
     test_symbolic_membership_keeps_its_branch()
     test_computed_index()
     test_literal_index_list()
     test_symbolic_index_list()
+    test_a_conditional_value_on_a_symbol_picks_data()

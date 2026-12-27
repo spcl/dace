@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Contains replacements for filtering functions. This module includes functions from both
 NumPy's Indexing Routines and Sorting, Searching, and Counting Functions.
@@ -90,7 +91,8 @@ def _array_array_where(
     if left_operand is None or right_operand is None:
         raise ValueError("numpy.where is only supported for the case where x and y are given")
 
-    cond_arr = sdfg.arrays[cond_operand]
+    # A condition on symbols alone (``b == 0`` with a loop variable) is no container: it is written into the tasklet
+    cond_arr = sdfg.arrays[cond_operand] if isinstance(cond_operand, str) else None
     try:
         left_arr = sdfg.arrays[left_operand]
     except KeyError:
@@ -107,7 +109,7 @@ def _array_array_where(
         branch_argument(visitor, sdfg, right_operand, right_arr),
     ]
     tasklet_args = [
-        "__incond",
+        "__incond" if cond_arr else branch_code(cond_operand),
         "__in1" if left_arr else branch_code(left_operand),
         "__in2" if right_arr else branch_code(right_operand),
     ]
@@ -158,7 +160,7 @@ def _array_array_where(
 
     if list(out_shape) == [1]:
         # Constant operands are inlined in the tasklet code, so they get no connector
-        in_connectors = {"__incond": None}
+        in_connectors = {"__incond": None} if cond_arr else {}
         if left_arr:
             in_connectors["__in1"] = None
         if right_arr:
@@ -167,15 +169,17 @@ def _array_array_where(
             "_where_",
             in_connectors,
             {"__out": None},
-            f"__out = {tasklet_args[1]} if __incond else {tasklet_args[2]}",
+            f"__out = {tasklet_args[1]} if {tasklet_args[0]} else {tasklet_args[2]}",
         )
-        n0 = state.add_read(cond_operand)
+        n0 = state.add_read(cond_operand) if cond_arr else None
         n3 = state.add_write(out_operand)
         if generated_nodes is not None:
             generated_nodes.add(tasklet)
-            generated_nodes.add(n0)
+            if n0:
+                generated_nodes.add(n0)
             generated_nodes.add(n3)
-        state.add_edge(n0, None, tasklet, "__incond", Memlet.from_array(cond_operand, cond_arr))
+        if n0:
+            state.add_edge(n0, None, tasklet, "__incond", Memlet.from_array(cond_operand, cond_arr))
         if left_arr:
             if left_operand_node:
                 n1 = left_operand_node
@@ -193,7 +197,7 @@ def _array_array_where(
                     generated_nodes.add(n2)
             state.add_edge(n2, None, tasklet, "__in2", Memlet.from_array(right_operand, right_arr))
         state.add_edge(tasklet, "__out", n3, None, Memlet.from_array(out_operand, out_arr))
-    elif merge_node_expresses_where(sdfg.arrays, cond_operand, left_operand, right_operand, out_operand):
+    elif cond_arr and merge_node_expresses_where(sdfg.arrays, cond_operand, left_operand, right_operand, out_operand):
         where_as_merge_node(
             state,
             cond_operand,
@@ -206,7 +210,8 @@ def _array_array_where(
         )
     else:
         inputs = {}
-        inputs["__incond"] = Memlet.simple(cond_operand, cond_idx)
+        if cond_arr:
+            inputs["__incond"] = Memlet.simple(cond_operand, cond_idx)
         if left_arr:
             inputs["__in1"] = Memlet.simple(left_operand, left_idx)
         if right_arr:
@@ -221,7 +226,7 @@ def _array_array_where(
             "_where_",
             all_idx_dict,
             inputs,
-            f"__out = {tasklet_args[1]} if __incond else {tasklet_args[2]}",
+            f"__out = {tasklet_args[1]} if {tasklet_args[0]} else {tasklet_args[2]}",
             {"__out": Memlet.simple(out_operand, out_idx)},
             external_edges=True,
             input_nodes=input_nodes,
