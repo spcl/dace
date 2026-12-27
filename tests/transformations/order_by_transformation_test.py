@@ -5,8 +5,9 @@ from unittest import mock
 import pytest
 
 import dace
-from dace.sdfg import validation
-from dace.transformation import dataflow
+from dace.sdfg import nodes, validation
+from dace.sdfg import state as sdfg_state
+from dace.transformation import dataflow, interstate
 from dace.transformation import transformation as xf
 from dace.transformation.passes import pattern_matching
 
@@ -90,6 +91,63 @@ def test_order_by_transformation() -> None:
     assert enumerations_unordered == len(applied_unordered) + 1
 
 
+def _make_nested_sdfg() -> dace.SDFG:
+    """Fusible maps in two states, one of them in a loop, and in a nested SDFG."""
+    sdfg = dace.SDFG("order_by_state")
+    for array, transient in [("a", False), ("t", True), ("u", True), ("b", False), ("v", True), ("c", False)]:
+        sdfg.add_array(array, shape=(10,), dtype=dace.float64, transient=transient)
+    first = sdfg.add_state(is_start_block=True)
+    _add_maps(first, [("a", ""), ("t", "0:10"), ("u", "0:10"), ("b", "0:10")])
+    loop = sdfg_state.LoopRegion("loop", "k < 3", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(first, loop, dace.InterstateEdge())
+    second = loop.add_state(is_start_block=True)
+    _add_maps(second, [("b", ""), ("v", "0:10"), ("c", "0:10")])
+
+    nested = dace.SDFG("nested")
+    for array, transient in [("x", False), ("w", True), ("y", False)]:
+        nested.add_array(array, shape=(10,), dtype=dace.float64, transient=transient)
+    _add_maps(nested.add_state(is_start_block=True), [("x", ""), ("w", "0:10"), ("y", "0:10")])
+    sdfg.add_array("d", shape=(10,), dtype=dace.float64)
+    node = second.add_nested_sdfg(nested, {"x"}, {"y"})
+    written = next(n for n in second.data_nodes() if n.data == "c")
+    second.add_edge(written, None, node, "x", dace.Memlet("c[0:10]"))
+    second.add_edge(node, "y", second.add_write("d"), None, dace.Memlet("d[0:10]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_order_by_state() -> None:
+    results = []
+    for order_by_state in (False, True):
+        sdfg = _make_nested_sdfg()
+        with mock.patch.object(pattern_matching, "match_patterns", side_effect=pattern_matching.match_patterns) as spy:
+            applied = pattern_matching.PatternMatchAndApplyRepeated(
+                [dataflow.MapFusionVertical()], order_by_state=order_by_state
+            ).apply_pass(sdfg, {})
+        assert len(applied["MapFusionVertical"]) == 4
+        assert all(
+            sum(isinstance(n, nodes.MapEntry) for n in each.nodes()) == 1
+            for nsdfg in sdfg.all_sdfgs_recursive()
+            for each in nsdfg.states()
+        )
+        # Ordered by state, a state is only searched again after a fusion in it, and at the end
+        searched = [call.kwargs.get("states") for call in spy.call_args_list]
+        assert len(searched) == (4 + 2 * 3 if order_by_state else 4 + 1)
+        assert all(states is None or len(states) == 1 for states in searched)
+        results.append(sdfg.hash_sdfg())
+    assert results[0] == results[1]
+
+
+def test_order_by_state_arguments() -> None:
+    with pytest.raises(ValueError, match="single-state"):
+        pattern_matching.PatternMatchAndApplyRepeated([interstate.StateFusion()], order_by_state=True)
+    with pytest.raises(ValueError, match="both"):
+        pattern_matching.PatternMatchAndApplyRepeated(
+            [dataflow.MapFusionVertical()], order_by_transformation=True, order_by_state=True
+        )
+
+
 def test_apply_first_match_per_transformation() -> None:
     # `PatternMatchAndApply` applies, for each transformation in order, the first match of that transformation.
     sdfg = _make_sdfg()
@@ -121,6 +179,8 @@ def test_validation_failure_names_last_applied_transformation(order_by_transform
 
 if __name__ == "__main__":
     test_order_by_transformation()
+    test_order_by_state()
+    test_order_by_state_arguments()
     test_apply_first_match_per_transformation()
     test_validation_failure_names_last_applied_transformation(True, "TrivialMapElimination")
     test_validation_failure_names_last_applied_transformation(False, "MapFusionVertical")

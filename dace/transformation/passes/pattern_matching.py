@@ -187,13 +187,21 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
     """
     A fixed-point pipeline that applies a list of pattern-matching transformations in repeated succession until no
     more transformations match. The order in which the transformations are applied is configurable (through
-    ``order_by_transformation``).
+    ``order_by_transformation`` or ``order_by_state``).
     """
 
     CATEGORY: str = "Helper"
 
     order_by_transformation = properties.Property(
         dtype=bool, default=False, category="Parameters", desc="Whether or not to order by transformation."
+    )
+    order_by_state = properties.Property(
+        dtype=bool,
+        default=False,
+        category="Parameters",
+        desc="Apply the transformations to one state until none match before continuing with the next state, instead of "
+        "searching the entire SDFG again after each application. Requires single-state transformations that do not "
+        "remove states.",
     )
 
     def __init__(
@@ -206,9 +214,15 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
         print_report: bool | None = None,
         progress: bool | None = None,
         order_by_transformation: bool = False,
+        order_by_state: bool = False,
     ) -> None:
         super().__init__(transformations, permissive, validate, validate_all, states, print_report, progress)
+        if order_by_state and order_by_transformation:
+            raise ValueError("Cannot order by both state and transformation")
+        if order_by_state and not all(isinstance(each, xf.SingleStateTransformation) for each in self.transformations):
+            raise ValueError("Only single-state transformations can be ordered by state")
         self.order_by_transformation = order_by_transformation
+        self.order_by_state = order_by_state
 
     # Helper function for applying and validating a transformation
     def _apply_and_validate(
@@ -305,6 +319,33 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
 
                 if apply_once:
                     break
+        elif self.order_by_state:
+            applied = True
+            while applied:
+                applied = False
+                for region in list(sdfg.all_control_flow_regions(recursive=True)):
+                    for state in region.nodes():
+                        if not isinstance(state, SDFGState) or (self.states is not None and state not in self.states):
+                            continue
+                        while True:
+                            matched_pattern = next(
+                                match_patterns(
+                                    sdfg,
+                                    permissive=self.permissive,
+                                    patterns=xforms,
+                                    states=[state],
+                                    metadata=self._metadata,
+                                    regions=[region],
+                                ),
+                                None,
+                            )
+                            if matched_pattern is None:
+                                break
+                            self._apply_and_validate(
+                                matched_pattern, sdfg, start, pipeline_results, applied_transformations
+                            )
+                            match = matched_pattern
+                            applied = True
         else:
             applied = True
             while applied:
