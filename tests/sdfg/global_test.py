@@ -15,6 +15,8 @@ from dace.codegen import codegen
 from dace.config import Config
 from dace.sdfg.validation import InvalidSDFGError
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.auto.auto_optimize import auto_optimize
+from dace.transformation.auto.data_placement import MakeTransientsPersistent
 from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG, LoopToMap, StateFusion
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 
@@ -239,6 +241,27 @@ def test_loops_do_not_privatize_global_variables():
     tasklet = state.add_tasklet("set", {}, {"out"}, "out = i")
     state.add_edge(tasklet, "out", state.add_write("last"), None, dace.Memlet("last[0]"))
     assert sdfg.apply_transformations(LoopToMap) == 0
+
+
+def test_only_private_transients_become_persistent():
+    sdfg = _copy_sdfg("global_persistent", "global_persistent_values", "output")
+    sdfg.add_transient("private", [4], dace.float64)
+    state = sdfg.add_state_after(sdfg.start_state)
+    state.add_nedge(state.add_read("output"), state.add_write("private"), dace.Memlet("output[0:4]"))
+
+    assert MakeTransientsPersistent().apply_pass(sdfg, {}) == {sdfg.cfg_id: {"private"}}
+    assert sdfg.arrays["private"].lifetime == dtypes.AllocationLifetime.Persistent
+    assert sdfg.arrays["global_persistent_values"].lifetime == GLOBAL
+
+
+def test_auto_optimize_keeps_global_variables():
+    sdfg = _increment_sdfg("global_auto_optimize", "global_auto_optimize_values")
+    auto_optimize(sdfg, dace.DeviceType.CPU)
+    assert sdfg.arrays["global_auto_optimize_values"].lifetime == GLOBAL
+    csdfg = sdfg.compile()
+    csdfg()
+    csdfg()
+    assert list(csdfg.get_global_variable("global_auto_optimize_values")) == [2, 2, 2, 2]
 
 
 def test_global_variable_survives_the_schedule_tree():
