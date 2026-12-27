@@ -27,7 +27,7 @@ class ExpandSyr2kPure(ExpandTransformation):
         i, j, k = free_parameters(["__i", "__j", "__k"], [*sdfg.arrays.values(), node])
         n = sdfg.arrays["_Cin"].shape[0]
         depth = sdfg.arrays["_A"].shape[0 if node.transA else 1]
-        sdfg.add_transient("_product", [n, n], sdfg.arrays["_Cin"].dtype, sdfg.arrays["_Cin"].storage)
+        sdfg.add_transient("_product", [n, n], sdfg.arrays["_Cout"].dtype, sdfg.arrays["_Cin"].storage)
         init = sdfg.add_state(f"{node.label}_init")
         init.add_mapped_tasklet(
             "zero",
@@ -156,6 +156,7 @@ class Syr2k(nodes.LibraryNode):
 
     #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
     operand_subsets = "squeeze"
+    promoted_operands = ("_A", "_B", "_Cin")
 
     implementations = {
         "pure": ExpandSyr2kPure,
@@ -177,7 +178,7 @@ class Syr2k(nodes.LibraryNode):
         self.alpha, self.beta = blas_helpers.real_scale(alpha), blas_helpers.real_scale(beta)
 
     def validate(self, sdfg, state):
-        blas_helpers.require_one_dtype(self, state, sdfg, "_A", "_B", "_Cin", "_Cout")
+        blas_helpers.require_complex_output(self, state, sdfg, "_Cout")
         a, b, cin, cout = (operand(self, state, sdfg, c).shape for c in ("_A", "_B", "_Cin", "_Cout"))
         if len(a) != 2 or a != b:
             raise ValueError(f"{self.label}: _A and _B must be matrices of one shape")

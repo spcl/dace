@@ -153,6 +153,7 @@ class Symv(nodes.LibraryNode):
 
     #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
     operand_subsets = "squeeze"
+    promoted_operands = ("_A", "_x", "_yin")
 
     implementations = {
         "pure": ExpandSymvPure,
@@ -172,7 +173,7 @@ class Symv(nodes.LibraryNode):
         self.uplo, self.alpha, self.beta = uplo, blas_helpers.real_scale(alpha), blas_helpers.real_scale(beta)
 
     def validate(self, sdfg, state):
-        blas_helpers.require_one_dtype(self, state, sdfg, "_A", "_x", "_yin", "_yout")
+        blas_helpers.require_complex_output(self, state, sdfg, "_yout")
         blas_helpers.reject_overlapping_output(self, state, "_yout", "_yin")
         a, x, yin, yout = (operand(self, state, sdfg, c).shape for c in ("_A", "_x", "_yin", "_yout"))
         if len(a) != 2 or not blas_helpers.extents_agree(a[:1], a[1:]):

@@ -142,6 +142,7 @@ class Symm(nodes.LibraryNode):
 
     #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
     operand_subsets = "squeeze"
+    promoted_operands = ("_A", "_B", "_Cin")
 
     implementations = {
         "pure": ExpandSymmPure,
@@ -163,7 +164,7 @@ class Symm(nodes.LibraryNode):
         self.alpha, self.beta = blas_helpers.real_scale(alpha), blas_helpers.real_scale(beta)
 
     def validate(self, sdfg, state):
-        blas_helpers.require_one_dtype(self, state, sdfg, "_A", "_B", "_Cin", "_Cout")
+        blas_helpers.require_complex_output(self, state, sdfg, "_Cout")
         blas_helpers.reject_overlapping_output(self, state, "_Cout", "_Cin")
         a, b, cin, cout = (operand(self, state, sdfg, c).shape for c in ("_A", "_B", "_Cin", "_Cout"))
         if len(cin) != 2 or not blas_helpers.extents_agree(b, cin, cout):

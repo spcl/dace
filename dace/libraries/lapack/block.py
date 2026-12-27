@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """In-kernel LAPACK: ONE thread block factors or solves ONE small matrix.
 
 Neither CUDA nor HIP has a block-level solver, so the ``'CUDA (block)'`` expansion of every LAPACK and dense
@@ -105,6 +106,9 @@ class ExpandLapackBlock(ExpandTransformation):
                 return f"{conn} is a vector type"
             if op.desc.dtype.base_type not in REAL_TYPES + (dtypes.int32,):
                 return f"{conn} is {op.desc.dtype}, not a real float type"
+        floats = {op.desc.dtype for op in ops.values() if op.desc.dtype.base_type in REAL_TYPES}
+        if len(floats) > 1:
+            return f"its operands have {len(floats)} element types, and the kernels take one"
         n = literal(ops[cls.matrix].shape[0])
         if cls.inverts and n is not None and n > ROWS_PER_LANE * BLOCK_COLLECTIVE_THREADS:
             return f"order {n} exceeds the lanes' registers"

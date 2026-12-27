@@ -258,10 +258,16 @@ def promote_operands(node, state, connectors, dtype: dtypes.typeclass) -> None:
         subset = edge.data.subset
         shape = subset.size()
         lifetime = call_scratch_lifetime(node, state, sdfg, *shape)
+        # A column-major matrix stays one: a routine needs all its matrices in one layout
+        strides = stepped_strides(src_desc, subset)
+        column_major = (
+            len(shape) == 2 and symbolic.equal_valued(1, strides[0]) and not symbolic.equal_valued(1, strides[1])
+        )
         name, desc = sdfg.add_transient(
             f"{node.label}{edge.dst_conn}_as_{dtype.to_string()}",
             shape,
             dtype,
+            strides=[1, shape[0]] if column_major else None,
             storage=scratch_storage(src_desc.storage, lifetime),
             lifetime=lifetime,
             find_new_name=True,
@@ -272,7 +278,7 @@ def promote_operands(node, state, connectors, dtype: dtypes.typeclass) -> None:
 
 
 #: The implementations that index the operands themselves, so each operand keeps its own element type.
-LOOP_IMPLEMENTATIONS = ("pure", "pure_accumulate", "rowwise", "CUDA (block strided)")
+LOOP_IMPLEMENTATIONS = ("pure", "pure_accumulate", "rowwise", "CUDA (block strided)", "CUDA (block)")
 
 
 def promote_for_call(node, state, expansion: type) -> None:
@@ -391,11 +397,14 @@ def extents_agree(*shapes: list) -> bool:
     return False not in results
 
 
-def require_one_dtype(node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace.SDFG", *connectors: str) -> None:
-    """Raise unless the data on every one of ``connectors`` has one element type: one BLAS routine reads them all."""
-    types = {connector: operand(node, state, sdfg, connector).desc.dtype for connector in connectors}
-    if len(set(types.values())) > 1:
-        raise ValueError(f"{node.label}: every operand needs one element type, got {types}")
+def require_complex_output(node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace.SDFG", output: str) -> None:
+    """Raise if an operand is complex and ``output``, whose element type the node computes in, is not."""
+    if operand(node, state, sdfg, output).desc.dtype.is_complex():
+        return
+    for connector in node.promoted_operands:
+        dtype = operand(node, state, sdfg, connector).desc.dtype
+        if dtype.is_complex():
+            raise ValueError(f"{node.label}: {connector} is {dtype}, so {output} needs a complex element type")
 
 
 class MatrixLayout(NamedTuple):
