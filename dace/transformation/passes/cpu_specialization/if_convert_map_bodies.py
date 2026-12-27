@@ -40,7 +40,9 @@ from dace.transformation.passes.vectorization.lower_interstate_conditional_assig
 )
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
     SameWriteSetIfElseToITECFG,
+    SharedWrite,
     lanes_agree,
+    shared_writes,
 )
 
 
@@ -117,6 +119,8 @@ def convertible(body: SDFG, lanes: set[str], inputs: set[str]) -> bool:
     if not blocks or not adds_no_streams(body, lanes):
         return False
     for block in blocks:
+        if shared_writes(block) != SharedWrite.NONE:
+            return False
         for branch in arms(block):
             # An arm's own symbol binding read from data could be a gather its guard protects.
             if not all(
