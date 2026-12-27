@@ -12,9 +12,11 @@ from dace.transformation.passes.finalize.finalize import canonicalize_set_fast_i
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
 
-def dots_per_row(length: int):
+def dots_per_row(length: int | str):
     """``map b (GPU_Device) { r[b] = dot(x[b, :], x[b, :]) }``."""
     sdfg = dace.SDFG(f"dots_per_row_{length}")
+    if isinstance(length, str):
+        sdfg.add_symbol(length, dace.int64, scale=dace.symbolic.Scale.SMALL)
     sdfg.add_array("x", [1000, length], dace.float64, dace.StorageType.GPU_Global)
     sdfg.add_array("r", [1000], dace.float64, dace.StorageType.GPU_Global)
     state = sdfg.add_state()
@@ -30,6 +32,14 @@ def dots_per_row(length: int):
 # Reproducer (never remove): a 3-value dot per kernel iteration took one block of 256 threads each (cfd)
 def test_a_dot_of_a_few_elements_in_a_kernel_runs_in_one_thread():
     sdfg, _, node = dots_per_row(3)
+
+    canonicalize_set_fast_implementations(sdfg, dace.DeviceType.GPU)
+    assert node.implementation == "pure_accumulate"
+
+
+# Reproducer (never remove): a length declared SMALL selected cuBLAS, a host call, inside the kernel
+def test_a_dot_of_a_small_symbolic_length_in_a_kernel_runs_in_one_thread():
+    sdfg, _, node = dots_per_row("L")
 
     canonicalize_set_fast_implementations(sdfg, dace.DeviceType.GPU)
     assert node.implementation == "pure_accumulate"
@@ -89,6 +99,7 @@ def test_the_short_sums_match_numpy():
 
 if __name__ == "__main__":
     test_a_dot_of_a_few_elements_in_a_kernel_runs_in_one_thread()
+    test_a_dot_of_a_small_symbolic_length_in_a_kernel_runs_in_one_thread()
     test_a_long_dot_in_a_kernel_keeps_its_block_reduction()
     test_a_kernel_sums_a_short_axis_in_each_thread()
     test_the_short_sums_match_numpy()

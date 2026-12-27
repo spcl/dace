@@ -296,14 +296,13 @@ def cpu_library_choice(
 
 
 def short_dot(node: nodes.LibraryNode, state: SDFGState) -> bool:
-    """Whether ``node`` is a ``Dot`` of a constant number of elements below
-    :data:`~dace.symbolic_facts.SMALL_CONSTANT_EXTENT`."""
+    """Whether ``node`` is a ``Dot`` of few elements (:func:`~dace.symbolic_facts.is_small_extent`)."""
     if not isinstance(node, Dot):
         return False
     lengths = [
         symbolic.pystr_to_symbolic(e.data.subset.num_elements()) for e in state.in_edges(node) if not e.data.is_empty()
     ]
-    return all(length.is_number and symbolic.is_small_extent(length, None) for length in lengths)
+    return all(symbolic.is_small_extent(length, state.sdfg.facts()) for length in lengths)
 
 
 def gpu_scope_implementation(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG, impls: dict) -> str | None:
@@ -377,7 +376,7 @@ def select_implementation(
     if not node.auto_select_implementation:
         return
 
-    # Inside a kernel, a dot of a few constant elements is one thread's work: a register sum, no block of lanes.
+    # Inside a kernel, a dot of a few elements is one thread's work: a register sum, no block of lanes.
     if device == dtypes.DeviceType.GPU and short_dot(node, state) and libnode_is_device_code(node, state, sdfg):
         node.implementation = "pure_accumulate"
         return
