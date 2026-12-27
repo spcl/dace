@@ -14,6 +14,7 @@ import copy
 import itertools
 import re
 from collections.abc import Iterable
+from enum import IntEnum
 from typing import Any
 
 import sympy
@@ -41,7 +42,11 @@ from dace.sdfg.state import (
 )
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.fuse_identical_connectors import fuse_identical_connectors_around_branches
-from dace.transformation.dataflow.wcr_conversion import outer_maps_vary_index
+from dace.transformation.dataflow.wcr_conversion import (
+    boundary_write_index_syms,
+    index_syms_across_nesting,
+    outer_maps_vary_index,
+)
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.passes.vectorization.utils.queries import collect_element_write_subsets
 
@@ -260,15 +265,88 @@ def arm_accesses_are_in_range_unguarded(cb: ConditionalBlock, reads_only: bool =
     return True
 
 
+def concurrent_params(cb: ConditionalBlock) -> set[str]:
+    """Parameters of the maps around ``cb`` whose iterations run at once: the lanes of the innermost map, whatever its
+    schedule, and the iterations of every outer parallel map."""
+    scopes = get_parent_map_and_loop_scopes(root_sdfg=cb.sdfg, node=cb, parent_state=None)
+    maps = [scope.map for scope in scopes if isinstance(scope, dace.nodes.MapEntry)]
+    return {p for m in maps if m is maps[0] or m.schedule != dace.ScheduleType.Sequential for p in m.params}
+
+
+class SharedWrite(IntEnum):
+    """What the iterations that run at once do with the elements an arm stores to without the other arms."""
+
+    NONE = 0  #: Each has its own element: the store may become a select of the old and the new value.
+    MAY = 1  #: The index follows the iteration, not provably one to one: only a masked store is right.
+    SAME = 2  #: One element whatever the iteration: the store stays under its ``if``.
+
+
+def private_to_scope(sdfg: dace.SDFG, name: str) -> bool:
+    """Whether ``name`` of a nested SDFG is, outside, a transient that lives inside a map scope: each iteration has its
+    own."""
+    while sdfg.parent_nsdfg_node is not None:
+        node, state = sdfg.parent_nsdfg_node, sdfg.parent
+        edges = [e for e in state.out_edges_by_connector(node, name) if not e.data.is_empty()]
+        if len(edges) != 1:
+            return False
+        sdfg, name = state.sdfg, edges[0].data.data
+        scopes = state.scope_dict()
+        if (
+            sdfg.arrays[name].transient
+            and name not in sdfg.shared_transients()
+            and all(scopes[n] is not None for n in state.data_nodes() if n.data == name)
+        ):
+            return True
+    return False
+
+
+def shared_writes(cb: ConditionalBlock) -> SharedWrite:
+    """The worst :class:`SharedWrite` of the plain stores of ``cb`` that not every path through it makes."""
+    params = concurrent_params(cb)
+    sdfg = cb.sdfg
+    stores = []
+    for _, arm in cb.branches:
+        stores.append(
+            {
+                (node.data, edge.data.get_dst_subset(edge, state))
+                for state in arm.states()
+                for node in state.data_nodes()
+                for edge in state.in_edges(node)
+                if edge.data.wcr is None and not edge.data.is_empty()
+            }
+        )
+    always = set.intersection(*stores) if cb.branches[-1][0] is None and len(stores) > 1 else set()
+    worst = SharedWrite.NONE
+    for name, subset in set().union(*stores) - always:
+        if (
+            sdfg.arrays[name].transient
+            or outer_maps_vary_index(sdfg, subset, name, params)
+            or private_to_scope(sdfg, name)
+        ):
+            continue
+        # The symbols the index follows, through the loads that bind them and out of the nested SDFGs
+        follows = {str(s) for s in subset.free_symbols}
+        size = -1
+        while size != len(follows):
+            size = len(follows)
+            for edge in sdfg.all_interstate_edges():
+                for symbol, value in edge.data.assignments.items():
+                    if symbol in follows:
+                        follows |= {str(s) for s in symbolic.pystr_to_symbolic(value).free_symbols}
+        follows = index_syms_across_nesting(sdfg, follows) | boundary_write_index_syms(sdfg, name)
+        if params - follows:
+            return SharedWrite.SAME
+        worst = SharedWrite.MAY
+    return worst
+
+
 def accumulates_across_iterations(cb: ConditionalBlock) -> bool:
     """Whether an arm accumulates into an element that several iterations of the enclosing maps update: only its WCR
     resolves that conflict, a read-modify-write of the element loses updates.
 
     The lanes of the innermost map conflict whatever its schedule, the iterations of an outer sequential map do not.
     """
-    scopes = get_parent_map_and_loop_scopes(root_sdfg=cb.sdfg, node=cb, parent_state=None)
-    maps = [scope.map for scope in scopes if isinstance(scope, dace.nodes.MapEntry)]
-    params = {p for m in maps if m is maps[0] or m.schedule != dace.ScheduleType.Sequential for p in m.params}
+    params = concurrent_params(cb)
     return any(
         edge.data.wcr is not None
         and not state.sdfg.arrays[node.data].transient
@@ -602,8 +680,8 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
         # not perform.
         if not arm_accesses_are_in_range_unguarded(cb):
             return False
-        # BranchNormalization keeps the WCR and gates it with the identity
-        if accumulates_across_iterations(cb):
+        # BranchNormalization keeps the WCR and gates it with the identity, and masks or keeps a shared store
+        if accumulates_across_iterations(cb) or shared_writes(cb) != SharedWrite.NONE:
             return False
         if len(cb.branches) == 2:
             (cond0, body0), (cond1, body1) = cb.branches

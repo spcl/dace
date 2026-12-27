@@ -9,7 +9,7 @@ import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.carry_stored_element import CarryStoredElement
-from dace.transformation.passes.finalize.finalize import finalize_for_target
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
 N = dace.symbol("N", dtype=dace.int64)
 
@@ -123,6 +123,55 @@ def test_the_cpu_target_carries_the_element() -> None:
 
 
 @dace.program
+def squared_beside_a_kernel(a: dace.float64[N], e: dace.float64[N]):
+    for i in range(1, N):
+        e[i] = e[i - 1] * e[i - 1]
+    for i in range(N):
+        a[i] = 2.0 * a[i]
+
+
+# Reproducer (never remove): the host loop of a GPU program loaded what it had just stored (tsvc_2_s222, 2.1 times
+# dace-extended 1.1.10 on an RTX 3090, since GCC host builds go without predictive commoning)
+def test_the_gpu_target_carries_the_element_of_a_host_loop() -> None:
+    sdfg = squared_beside_a_kernel.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu")
+    assert any("_carried" in name for name in sdfg.arrays)
+
+
+@pytest.mark.gpu
+def test_the_carried_host_loop_keeps_its_values() -> None:
+    import cupy
+
+    sdfg = squared_beside_a_kernel.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu")
+    a, e = np.random.default_rng(0).random(9), np.linspace(0.99, 0.1, 9)
+    expected = 2.0 * a, e[0] ** (2.0 ** np.arange(9))
+    got = cupy.asarray(a), cupy.asarray(e)
+    sdfg(a=got[0], e=got[1], N=9)
+    np.testing.assert_allclose(got[0].get(), expected[0], rtol=1e-14)
+    np.testing.assert_allclose(got[1].get(), expected[1], rtol=1e-12)
+
+
+@dace.program
+def column_sums(a: dace.float64[N, N]):
+    for i in range(N):
+        for j in range(1, N):
+            a[i, j] = a[i, j - 1] * a[i, j] + 1.0
+
+
+def test_a_loop_inside_a_kernel_keeps_its_element_in_memory() -> None:
+    sdfg = column_sums.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu")
+    assert not any("_carried" in name for nested in sdfg.all_sdfgs_recursive() for name in nested.arrays)
+
+
+@dace.program
 def scan(a: dace.float64[N], s: dace.float64[N]):
     for k in range(N):
         if k == 0:
@@ -211,6 +260,9 @@ if __name__ == "__main__":
     for case in (two_apart, one_element, by_unknown_distance):
         test_another_element_than_the_last_stored_one_stays_in_memory(case)
     test_the_cpu_target_carries_the_element()
+    test_the_gpu_target_carries_the_element_of_a_host_loop()
+    test_the_carried_host_loop_keeps_its_values()
+    test_a_loop_inside_a_kernel_keeps_its_element_in_memory()
     for size in (1, 2, 9):
         for case in (scan, switched):
             test_a_scan_that_branches_reads_the_stored_element_from_a_scalar(case, size)

@@ -995,8 +995,8 @@ class VectorizeMultiDim(ppl.Pipeline):
         passes += [
             WidenAccesses(widths=widths_t, seed_lane_symbols=not config.tile_programs),
             GenerateTileIterationMask(widths=widths_t),
-            InsertTileLoadStore(widths=widths_t, as_tile_iota=config.tile_programs),
-            ConvertTaskletsToTileOps(widths=widths_t, as_tile_iota=config.tile_programs),
+            InsertTileLoadStore(widths=widths_t),
+            ConvertTaskletsToTileOps(widths=widths_t),
             # A map the emitters skipped keeps the tiled stride; give the step back where no tile op was emitted.
             RestoreUntiledMapStride(widths=widths_t),
             # A body left scalar folds into the private partial its nesting made: nothing else starts it

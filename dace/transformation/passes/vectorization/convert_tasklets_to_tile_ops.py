@@ -25,6 +25,7 @@ from dace.libraries.tileops import (
     TileBinop,
     TileFMA,
     TileGather,
+    TileIota,
     TileITE,
     TileMaskGen,
     TileReduce,
@@ -68,7 +69,6 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
     no_memlet_dim_mismatch,
 )
 from dace.transformation.passes.vectorization.utils.tasklets import (
-    lane_loop_code,
     materialise_lane_id_index_tile,
     stripped_tasklet_body,
 )
@@ -768,24 +768,17 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         default=(8,),
         desc="Widths of the body being converted: a map tiles only its params that index no reduction target.",
     )
-    as_tile_iota = properties.Property(
-        dtype=bool,
-        default=False,
-        desc="Produce lane-dependent symbol tiles as TileIota nodes instead of CPP tasklets.",
-    )
 
-    def __init__(self, widths: tuple[int, ...] = (8,), as_tile_iota: bool = False) -> None:
+    def __init__(self, widths: tuple[int, ...] = (8,)) -> None:
         """Build the pass.
 
         :param widths: Per-tile-dim widths.
-        :param as_tile_iota: Produce lane-dependent symbol tiles as ``TileIota`` nodes.
         :raises ValueError: If ``widths`` length is not in ``{1, 2, 3}``.
         """
         super().__init__()
         check_tile_widths("ConvertTaskletsToTileOps", widths)
         self.widths = tuple(widths)
         self.body_widths = self.widths
-        self.as_tile_iota = as_tile_iota
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Nodes | ppl.Modifies.Memlets | ppl.Modifies.Tasklets
@@ -818,9 +811,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
     ) -> str:
         # Mint a per-lane tile of ``dtype`` (an index: int64) = ``expr`` at ``(iter_var_k -> iter_var_k + __l_k)``.
 
-        return materialise_lane_id_index_tile(
-            inner_state, expr, iter_vars, tuple(self.body_widths), as_tile_iota=self.as_tile_iota, dtype=dtype
-        ).data
+        return materialise_lane_id_index_tile(inner_state, expr, iter_vars, tuple(self.body_widths), dtype=dtype).data
 
     def _find_mask_an(self, inner_state: SDFGState) -> AccessNode | None:
         # Find the AccessNode that :class:`TileMaskGen` WRITES to (its ``_o`` target).
@@ -1880,16 +1871,11 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             find_new_name=True,
         )
         # No C-style cast: the destination tile's element type drives the conversion.
-        tasklet = inner_state.add_tasklet(
-            name=f"sym_broadcast_{arr_name}",
-            inputs=set(),
-            outputs={"_out"},
-            code=lane_loop_code(widths, f"({expr})"),
-            language=dtypes.Language.CPP,
-        )
+        broadcast = TileIota(name=f"sym_broadcast_{arr_name}", widths=widths, expr=f"({expr})")
+        inner_state.add_node(broadcast)
         out_an = inner_state.add_access(arr_name)
         out_subset = ", ".join(f"0:{w}" for w in widths)
-        inner_state.add_edge(tasklet, "_out", out_an, None, Memlet(f"{arr_name}[{out_subset}]"))
+        inner_state.add_edge(broadcast, "_dst", out_an, None, Memlet(f"{arr_name}[{out_subset}]"))
         return arr_name
 
     def finish_tasklet_conversion(

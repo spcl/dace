@@ -490,22 +490,15 @@ class InsertTileLoadStore(ppl.Pass):
         default=(8,),
         desc="Widths of the map whose body is being staged (map_tile_widths), narrower than ``widths`` on a short dim.",
     )
-    as_tile_iota = properties.Property(
-        dtype=bool,
-        default=False,
-        desc="Produce expression index tiles as TileIota nodes instead of CPP tasklets.",
-    )
 
-    def __init__(self, widths: tuple[int, ...] = (8,), as_tile_iota: bool = False) -> None:
+    def __init__(self, widths: tuple[int, ...] = (8,)) -> None:
         """:param widths: Per-tile-dim widths, innermost-last.
-        :param as_tile_iota: Produce expression index tiles as ``TileIota`` nodes.
         :raises ValueError: If ``widths`` length not in ``{1, 2, 3}``.
         """
         super().__init__()
         check_tile_widths("InsertTileLoadStore", widths)
         self.widths = tuple(widths)
         self.body_widths = self.widths
-        self.as_tile_iota = as_tile_iota
 
     def modifies(self) -> ppl.Modifies:
         return (
@@ -1097,8 +1090,7 @@ class InsertTileLoadStore(ppl.Pass):
             if any(str(s) in varying for index in sub.args[1:] for s in symbolic.as_basic(index).free_symbols)
         }
         if not sym_subs:
-            # Expression gather (``py_mod(i, K)``, ``i**2``, no array read): compute the per-lane index with a CPP
-            # lane loop or, for a tile program, a ``TileIota``.
+            # Expression gather (``py_mod(i, K)``, ``i**2``, no array read): compute the per-lane index with a ``TileIota``.
             free = {str(s) for s in parsed.free_symbols}
             if any(v in free for v in iter_vars):
                 return materialise_lane_id_index_tile(
@@ -1107,7 +1099,6 @@ class InsertTileLoadStore(ppl.Pass):
                     iter_vars,
                     lane_widths(self.body_widths, iter_vars),
                     name_hint=name_hint,
-                    as_tile_iota=self.as_tile_iota,
                 )
             return None  # no data-dependent symbol / not a lane expr
         sym_to_conn: dict[str, tuple[str, AccessNode]] = {}

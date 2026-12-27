@@ -13,7 +13,7 @@ costs nothing and touches no element that the loop does not store itself::
 The body has to be one state of tasklets and access nodes, or a conditional with an ``else`` whose every branch is one
 such state and stores the same element: a scan that treats its first iteration apart. Every write of the array is a
 plain store into one element, the same one within an iteration and another one in the next, and what the next iteration
-reads is that element.
+reads is that element. Loops inside GPU kernels are left alone: the device compiler builds them.
 """
 
 import copy
@@ -26,6 +26,7 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import InterstateEdge, nodes
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
@@ -196,6 +197,9 @@ class CarryStoredElement(ppl.Pass):
         """:returns: the number of elements now carried in a scalar, or ``None`` if there are none."""
         carried = 0
         for nested in list(sdfg.all_sdfgs_recursive()):
+            node = nested.parent_nsdfg_node
+            if node is not None and is_devicelevel_gpu(nested.parent_sdfg, nested.parent, node):
+                continue
             for region in list(nested.all_control_flow_regions()):
                 if isinstance(region, LoopRegion):
                     carried += self.carry_in_loop(region)

@@ -17,6 +17,7 @@ import numpy
 import pytest
 
 import dace
+from dace.libraries.tileops import TileIota
 from dace.transformation.passes.vectorization.utils.tasklets import LANE_ID_MATERIALISER_PREFIX
 from tests.passes.vectorization.helpers.harness import S, X, Y, run_vectorization_test
 
@@ -124,9 +125,9 @@ def test_cmod_gather_read_1d(remainder_strategy):
         remainder_strategy=remainder_strategy,
     )
     lane_index_code = [
-        node.code.as_string
+        node.expr
         for node, _ in vectorized.all_nodes_recursive()
-        if isinstance(node, dace.nodes.Tasklet) and node.label.startswith(LANE_ID_MATERIALISER_PREFIX)
+        if isinstance(node, TileIota) and node.label.startswith(LANE_ID_MATERIALISER_PREFIX)
     ]
     assert lane_index_code, "the CMod index was not gathered through a per-lane index tile"
     assert not any("py_mod" in code for code in lane_index_code), lane_index_code

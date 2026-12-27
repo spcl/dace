@@ -85,6 +85,7 @@ class Scal(nodes.LibraryNode):
 
     #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
     operand_subsets = "squeeze"
+    promoted_operands = ("_x",)
 
     implementations = {
         "pure": ExpandScalPure,
@@ -102,7 +103,7 @@ class Scal(nodes.LibraryNode):
         self.a = blas_helpers.real_scale(a)
 
     def validate(self, sdfg, state):
-        blas_helpers.require_one_dtype(self, state, sdfg, "_x", "_res")
+        blas_helpers.require_complex_output(self, state, sdfg, "_res")
         blas_helpers.reject_overlapping_output(self, state, "_res", "_x")
         x, res = operand(self, state, sdfg, "_x").shape, operand(self, state, sdfg, "_res").shape
         if len(x) != 1 or not blas_helpers.extents_agree(x, res):

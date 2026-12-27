@@ -181,8 +181,9 @@ def clone_shared_loads(sdfg: SDFG, state: SDFGState, outer: nodes.MapEntry, inne
     """Give the inner side of ``outer``'s body its own copy of each one-element load that work leaving the map shares
     with it: a load per lane is cheaper than the buffer and kernel fission would give it."""
     outer_exit = state.exit_node(outer)
-    members = set(state.scope_children()[outer]) - {inner, state.exit_node(inner), outer_exit}
-    for node in list(members):
+    # Ordered: the walk below names the copies, and a set of nodes iterates by memory address
+    members = OrderedSet(state.scope_children()[outer]) - {inner, state.exit_node(inner), outer_exit}
+    for node in members:
         load = outer_load(state, node, outer)
         if load is None or not reaches(state, node, outer_exit, members):
             continue
@@ -221,7 +222,7 @@ def sink_inner_prep(sdfg: SDFG, state: SDFGState, outer: nodes.MapEntry) -> None
     clone_shared_loads(sdfg, state, outer, inner)
     children = state.scope_children()[outer]
     outer_exit, inner_exit = state.exit_node(outer), state.exit_node(inner)
-    members = {c for c in children if c not in (inner, inner_exit, outer_exit)}
+    members = OrderedSet(c for c in children if c not in (inner, inner_exit, outer_exit))
     prep = [n for n in members if reaches(state, n, inner, members) and not reaches(state, n, outer_exit, members)]
     ends = (outer, inner, outer_exit)
     plan = sink_plan(state, sdfg, ends, prep) if prep else None

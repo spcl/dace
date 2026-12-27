@@ -55,13 +55,13 @@ class ExpandTriangularSolvePure(ExpandTransformation):
     @staticmethod
     def expansion(node: "TriangularSolve", state: SDFGState, sdfg: SDFG, **kwargs) -> SDFG:
         ops = Operands(node, state, sdfg)
-        dtype = ops.a.desc.dtype
+        a_type, b_type, dtype = ops.a.desc.dtype, ops.b.desc.dtype, ops.x.desc.dtype
         n, columns = ops.a.shape[0], ops.columns
         lower = node.lower != (node.trans != 0)  # the triangle of op(A)
         transposed, conjugated, unit = node.trans != 0, node.trans == 2, node.unit_diagonal
 
         @dace.program
-        def substitute(_a: dtype[n, n], _b: dtype[n, columns], _x: dtype[n, columns]):
+        def substitute(_a: a_type[n, n], _b: b_type[n, columns], _x: dtype[n, columns]):
             # op(A), so the steps below read one triangle the same way for every flag
             m = dace.define_local([n, n], dtype)
             for r, c in dace.map[0:n, 0:n]:
@@ -85,15 +85,9 @@ class ExpandTriangularSolvePure(ExpandTransformation):
 
         nsdfg = substitute.to_sdfg(simplify=True)
         rhs_shape = [n, columns]
-        restride(
-            nsdfg,
-            (
-                ("_a", ops.a.shape, ops.a.strides),
-                ("_b", rhs_shape, matrix_strides(ops.b)),
-                ("_x", rhs_shape, matrix_strides(ops.x)),
-            ),
-            dtype,
-        )
+        restride(nsdfg, (("_a", ops.a.shape, ops.a.strides),), a_type)
+        restride(nsdfg, (("_b", rhs_shape, matrix_strides(ops.b)),), b_type)
+        restride(nsdfg, (("_x", rhs_shape, matrix_strides(ops.x)),), dtype)
         return nsdfg
 
 
@@ -266,6 +260,7 @@ class TriangularSolve(dace.sdfg.nodes.LibraryNode):
 
     #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
     operand_subsets = "squeeze"
+    promoted_operands = ("_a", "_b")
 
     implementations = {
         "pure": ExpandTriangularSolvePure,
@@ -294,5 +289,4 @@ class TriangularSolve(dace.sdfg.nodes.LibraryNode):
             raise ValueError(f"{self.label}: A must be a square matrix, not {a.shape}")
         if list(b.shape) != list(x.shape) or len(b.shape) not in (1, 2) or b.shape[0] != a.shape[0]:
             raise ValueError(f"{self.label}: b {b.shape} and x {x.shape} must be {a.shape[0]} rows of one shape")
-        if len({a.desc.dtype, b.desc.dtype, x.desc.dtype}) != 1:
-            raise ValueError(f"{self.label}: A, b and x need one element type")
+        blas_helpers.require_complex_output(self, state, sdfg, "_x")

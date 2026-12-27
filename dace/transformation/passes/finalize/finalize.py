@@ -295,6 +295,16 @@ def cpu_library_choice(
     return None
 
 
+def short_dot(node: nodes.LibraryNode, state: SDFGState) -> bool:
+    """Whether ``node`` is a ``Dot`` of few elements (:func:`~dace.symbolic_facts.is_small_extent`)."""
+    if not isinstance(node, Dot):
+        return False
+    lengths = [
+        symbolic.pystr_to_symbolic(e.data.subset.num_elements()) for e in state.in_edges(node) if not e.data.is_empty()
+    ]
+    return all(symbolic.is_small_extent(length, state.sdfg.facts()) for length in lengths)
+
+
 def gpu_scope_implementation(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG, impls: dict) -> str | None:
     """A GPU ``Scan`` or ``Symmetrize`` that took no block collective: ``pure`` inside a kernel (``ExpandCUDA`` emits a host-side call; the triangular walk is cheaper there), the ``CUDA`` expansion at host level, where ``pure`` would index ``GPU_Global`` operands from the host."""
     if libnode_is_device_code(node, state, sdfg):
@@ -364,6 +374,11 @@ def select_implementation(
 
     # A specialization pass already chose this node's lowering (``SpecializeSmallGemms``).
     if not node.auto_select_implementation:
+        return
+
+    # Inside a kernel, a dot of a few elements is one thread's work: a register sum, no block of lanes.
+    if device == dtypes.DeviceType.GPU and short_dot(node, state) and libnode_is_device_code(node, state, sdfg):
+        node.implementation = "pure_accumulate"
         return
 
     # Inside a kernel, a node that can run as a block collective does: one block per outer iteration.
@@ -1045,7 +1060,7 @@ def finalize_stages(
     # anti-dependence prologue, an outlined team, an if-conversion's branches, an expansion's transposes ahead of its
     # GEMM. The GPU lane barriers are side effects and keep their states apart.
     FuseStates(aggressive_merges=True, order_array_seeds=True).apply_pass(sdfg, {})
-    if specialize and device == dtypes.DeviceType.CPU:
+    if specialize:
         # Last: the loops that are left stay sequential, and no pass has to read their dependence through the scalar
         CarryStoredElement().apply_pass(sdfg, {})
 

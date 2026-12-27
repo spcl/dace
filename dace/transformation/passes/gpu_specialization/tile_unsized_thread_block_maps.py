@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Give a thread-block map whose size is known only inside the kernel a block of a known size."""
+"""Give the thread-block maps of a kernel a block that its launch can name and the device can start."""
 
 import math
 import numbers
@@ -16,6 +16,7 @@ from dace.sdfg.state import SDFGState
 from dace.sdfg.symbol_repo import interstate_bound_names
 from dace.transformation import gpu_helpers, transformation
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.add_threadblock_map import to_3d_dims
 from dace.transformation.dataflow.tiling import MapTiling
 
 
@@ -70,10 +71,53 @@ def unsized_dimensions(
     return result
 
 
+def fits_block(shape: list) -> bool:
+    """Whether the device can start a block of ``shape`` threads."""
+    total = int(Config.get("compiler", "cuda", "block_size_limit"))
+    last = int(Config.get("compiler", "cuda", "block_size_lastdim_limit"))
+    return math.prod(shape) <= total and shape[-1] <= last
+
+
+def tile_to_one_dimension(state: SDFGState, entry: nodes.MapEntry, dimension: int, threads: int) -> None:
+    """Make ``entry`` a sequential map over tiles of a thread-block map in which only ``dimension`` spans threads."""
+    tile_sizes = [1] * len(entry.map.params)
+    tile_sizes[dimension] = threads
+    MapTiling.apply_to(
+        state.sdfg, options={"prefix": "b", "tile_sizes": tile_sizes, "tile_trivial": True}, map_entry=entry
+    )
+    state.entry_node(entry).map.schedule = dtypes.ScheduleType.Sequential
+
+
+def shrink_joint_block(maps: list[tuple[SDFGState, nodes.MapEntry]]) -> int:
+    """
+    A block takes the largest size of its thread-block maps in each dimension, which can exceed the device limit although
+    every map fits: ``[32]`` beside ``[6, 7, 5]`` asks for 1120 threads. Every map then keeps one dimension on threads,
+    its innermost one of more than one point, and runs the others in sequence.
+
+    :returns: the number of maps tiled.
+    """
+    extents = [to_3d_dims([symbolic.overapproximate(n) for n in entry.map.range.size()[::-1]]) for _, entry in maps]
+    # A size only the launch knows is checked by no one, and one map that does not fit alone stays an error
+    if not maps or any(symbolic.issymbolic(size) for extent in extents for size in extent):
+        return 0
+    extents = [[int(size) for size in extent] for extent in extents]
+    if fits_block([max(sizes) for sizes in zip(*extents)]) or not all(fits_block(extent) for extent in extents):
+        return 0
+    tiled = 0
+    for (state, entry), extent in zip(maps, extents):
+        if sum(size > 1 for size in extent) > 1:
+            sizes = [int(symbolic.overapproximate(size)) for size in entry.map.range.size()]
+            dimension = max(i for i, size in enumerate(sizes) if size != 1)
+            tile_to_one_dimension(state, entry, dimension, sizes[dimension])
+            tiled += 1
+    return tiled
+
+
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class TileUnsizedThreadBlockMaps(ppl.Pass):
-    """Tile each ``GPU_ThreadBlock`` map whose size the launch of its kernel cannot evaluate.
+    """Tile each ``GPU_ThreadBlock`` map whose size the launch of its kernel cannot evaluate, and those of a kernel whose
+    joint block exceeds the device limit (:func:`shrink_joint_block`).
 
     A launch fixes the block size, but the range of a map in a kernel may name a symbol that gets its value inside the
     kernel, on an interstate edge or from a range connector: the launch would name a symbol nothing declares there.
@@ -100,14 +144,16 @@ class TileUnsizedThreadBlockMaps(ppl.Pass):
             known = state.symbols_defined_at(kernel).keys() | owner.constants.keys() | kernel.in_connectors.keys()
             default = [int(size) for size in Config.get("compiler", "cuda", "default_block_size").split(",")]
             threads = math.prod(kernel.map.gpu_block_size or default)
-            for inner, entry, sizes in unsized_dimensions(scope, state, kernel, set(known)):
+            found = unsized_dimensions(scope, state, kernel, set(known))
+            for inner, entry, sizes in found:
                 unsized = [i for i, size in sizes.items() if size is sympy.nan]
                 if unsized:
                     # One dimension spans the block, as the last one of a kernel does: the others run in sequence
-                    sizes_of_tile = [1] * len(entry.map.params)
-                    sizes_of_tile[unsized[-1]] = threads
-                    options = {"prefix": "b", "tile_sizes": sizes_of_tile, "tile_trivial": True}
-                    MapTiling.apply_to(inner.sdfg, options=options, map_entry=entry)
-                    inner.entry_node(entry).map.schedule = dtypes.ScheduleType.Sequential
+                    tile_to_one_dimension(inner, entry, unsized[-1], threads)
                     tiled += 1
+            # A given block size names the block itself
+            if kernel.map.gpu_block_size is None:
+                scope = [node for node in state.scope_subgraph(kernel).nodes() if node is not kernel]
+                maps = unsized_dimensions(scope, state, kernel, set(known))
+                tiled += shrink_joint_block([(inner, entry) for inner, entry, _ in maps])
         return tiled or None
