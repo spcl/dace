@@ -1061,7 +1061,7 @@ def finalize_stages(
     # anti-dependence prologue, an outlined team, an if-conversion's branches, an expansion's transposes ahead of its
     # GEMM. The GPU lane barriers are side effects and keep their states apart.
     FuseStates(aggressive_merges=True, order_array_seeds=True).apply_pass(sdfg, {})
-    if specialize and device == dtypes.DeviceType.CPU:
+    if specialize:
         # Last: the loops that are left stay sequential, and no pass has to read their dependence through the scalar
         CarryStoredElement().apply_pass(sdfg, {})
 
