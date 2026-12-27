@@ -107,9 +107,32 @@ def test_cpp_same_name_rebind_emits_no_shadow():
     assert out[0] == 8, f"the tasklet must read the real symbol, got {out[0]}"
 
 
+# Reproducer (never remove): ICON's solve_nh did not compile, "redeclaration of 'int __mpi_nreq_3588'"
+def test_cpp_name_that_is_shadowed_already_is_not_renamed_again():
+    """After ``n`` became ``m``, ``n`` is a local variable of the tasklet: a later rename of the symbol ``n`` is not
+    about it."""
+    sdfg = dace.SDFG("cpp_shadow_twice")
+    for name in ("n", "m"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("out", [1], dace.int64)
+
+    state = sdfg.add_state("s", is_start_block=True)
+    tasklet = state.add_tasklet("w", {}, {"o"}, "o = n + 1;", language=dace.Language.CPP)
+    state.add_edge(tasklet, "o", state.add_write("out"), None, dace.Memlet("out[0]"))
+
+    for new in ("m", "3", "n + 5"):
+        state.replace_dict({"n": new})
+    assert tasklet.code.as_string.count("n = ") == 1, tasklet.code.as_string
+
+    out = np.zeros(1, dtype=np.int64)
+    sdfg(out=out, m=7)
+    assert out[0] == 8
+
+
 if __name__ == "__main__":
     test_cpp_shadow_declares_the_symbol_type()
     test_cpp_shadow_of_a_scalar_declares_the_descriptor_type()
     test_cpp_shadow_keeps_the_integer_semantics_of_the_symbol()
     test_cpp_shadow_of_a_map_parameter_deduces()
     test_cpp_same_name_rebind_emits_no_shadow()
+    test_cpp_name_that_is_shadowed_already_is_not_renamed_again()

@@ -297,6 +297,17 @@ def inferred_ctype(expression: Any, sdfg: Optional["dace.SDFG"]) -> str | None:
     return dtype.ctype if isinstance(dtype, dtypes.typeclass) else None
 
 
+def shadowed_names(code: str) -> set[str]:
+    """The names that the declarations :func:`replace_in_codeblock` put ahead of C++ ``code`` define."""
+    names: set[str] = set()
+    for line in code.splitlines():
+        declared = re.match(r"[A-Za-z_][\w:<>, ]* (\w+) = [^;]*;$", line)
+        if declared is None:
+            break
+        names.add(declared[1])
+    return names
+
+
 def replace_in_codeblock(
     codeblock: properties.CodeBlock,
     repl: dict[str, str],
@@ -309,9 +320,11 @@ def replace_in_codeblock(
         if lang is dtypes.Language.CPP:  # Replace in C++ code
             prefix = ""
             tokenized = tokenize_cpp.findall(code)
+            local = shadowed_names(code)
             active_replacements = set()
             for name, new_name in repl.items():
-                if name not in tokenized:
+                # A name that an earlier replacement declares ahead of the code is a local variable now
+                if name not in tokenized or name in local:
                     continue
                 new_text = cppunparse.pyexpr2cpp(new_name)
                 if new_text == name:
