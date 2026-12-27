@@ -353,6 +353,7 @@ def test_fft_vendor_expansion_strides_and_refusals(implementation: str):
         ("fft1d_ortho", [("stepped", "whole"), ("whole", "stepped")]),
         ("fft1d_real_fwd", [("box", "whole"), ("stepped", "whole"), ("whole", "box"), ("whole", "stepped")]),
         ("rfft1d_ortho", [("box", "whole"), ("stepped", "whole"), ("whole", "box"), ("whole", "stepped")]),
+        ("irfft1d_bwd", [("whole", "whole"), ("whole", "box"), ("whole", "stepped"), ("box", "whole")]),
         ("irfft1d_bwd", [("box", "whole"), ("stepped", "whole"), ("whole", "box"), ("whole", "stepped")]),
         (
             "fft2d_ax1_ortho",

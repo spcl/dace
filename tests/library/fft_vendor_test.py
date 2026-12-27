@@ -820,6 +820,42 @@ def test_vendor_expansion_types_a_scalar_factor_as_declared():
     assert inner.symbols["alpha"] == dace.float64
 
 
+# Reproducer (never remove): cuFFT wants the real side aligned as a complex number and threw (status 4) for one that
+# starts at an odd element, which aborted the program (tests/library/fft_sparse_operand_boxes_test.py on a GPU)
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("start, copied", [("0", False), ("4", False), ("1", True), ("2*K", False), ("K", True)])
+@pytest.mark.parametrize("inverse", [False, True])
+def test_the_real_side_of_a_gpu_transform_is_copied_unless_it_starts_even(
+    inverse: bool, start: str, copied: bool, nested: bool
+):
+    device = dace.StorageType.GPU_Global
+    outer = dace.SDFG("real_side_start")
+    outer.add_symbol("K", dace.int64)
+    outer.add_array("real", [40], dace.float64, storage=device)
+    outer.add_array("spectrum", [40], dace.complex128, storage=device)
+    names = ("spectrum", "real") if inverse else ("real", "spectrum")
+    memlets = {"real": dace.Memlet(f"real[{start}:{start} + 6]"), "spectrum": dace.Memlet("spectrum[0:4]")}
+    sdfg, state = outer, outer.add_state()
+    if nested:
+        # The nest sees the array from its first element on, wherever its parent starts it
+        sdfg = dace.SDFG("nest")
+        sdfg.add_array("real", [6], dace.float64, storage=device)
+        sdfg.add_array("spectrum", [4], dace.complex128, storage=device)
+        nest = state.add_nested_sdfg(sdfg, {names[0]: None}, {names[1]: None})
+        state.add_edge(state.add_read(names[0]), None, nest, names[0], memlets[names[0]])
+        state.add_edge(nest, names[1], state.add_write(names[1]), None, memlets[names[1]])
+        memlets = {"real": dace.Memlet("real[0:6]"), "spectrum": dace.Memlet("spectrum[0:4]")}
+        state = sdfg.add_state()
+    node = (IFFT if inverse else FFT)("transform", half_spectrum=True)
+    node.implementation = "cuFFT"
+    state.add_edge(state.add_read(names[0]), None, node, "_inp", memlets[names[0]])
+    state.add_edge(node, "_out", state.add_write(names[1]), None, memlets[names[1]])
+    outer.expand_library_nodes()
+    copies = {name for inner in outer.all_sdfgs_recursive() for name in inner.arrays} & {"__staged", "__result"}
+    # The inverse always reads a copy: cuFFT overwrites the spectrum
+    assert copies == ({"__staged"} if inverse or copied else set()) | ({"__result"} if inverse and copied else set())
+
+
 if __name__ == "__main__":
     test_cpu_poisson_round_trip_of_a_real_grid("pure")
     test_cpu_poisson_round_trip_of_a_real_grid("FFTW3")
@@ -893,3 +929,9 @@ if __name__ == "__main__":
     test_the_gpu_fast_library_list_names_the_vendor_fft()
     test_factor_of_a_computed_length_keeps_the_integer_division()
     test_vendor_expansion_types_a_scalar_factor_as_declared()
+    for from_start, is_copied in (("0", False), ("4", False), ("1", True), ("2*K", False), ("K", True)):
+        for is_inverse in (False, True):
+            for is_nested in (False, True):
+                test_the_real_side_of_a_gpu_transform_is_copied_unless_it_starts_even(
+                    is_inverse, from_start, is_copied, is_nested
+                )

@@ -29,6 +29,7 @@ from dace.libraries.standard.helper import (
 )
 from dace.sdfg import state as cfg_state
 from dace.sdfg import utils as sdutil
+from dace.sdfg.state import SymbolResolver
 from dace.sdfg.symbol_repo import declare_parent_symbols
 
 
@@ -298,14 +299,52 @@ def vendor_tasklet(
     return tasklet, stage
 
 
+def gpu_real_side_unaligned(node: FourierTransform, state: SDFGState, sdfg: SDFG) -> bool:
+    """Whether the real operand of a half-spectrum transform on the GPU may start at an odd element. cuFFT and hipFFT
+    want it aligned as a complex number and fail otherwise. Every nest around adds the offset it passes the array at."""
+    if not node.half_spectrum:
+        return False
+    if isinstance(node, IFFT):
+        edge = sdutil.out_edge_with_name(node, state, "_out")
+    else:
+        edge = sdutil.in_edge_with_name(node, state, "_inp")
+    name = edge.data.data
+    if sdfg.arrays[name].storage != dtypes.StorageType.GPU_Global:
+        return False
+    while True:
+        desc = sdfg.arrays[name]
+        if isinstance(desc, data.View):
+            return True
+        start = sum(begin * stride for (begin, _, _), stride in zip(edge.data.subset.ndrange(), desc.strides))
+        even = symbolic.Relation(symbolic.RelationKind.DIVIDES, 2, symbolic.simplify(start))
+        if symbolic.ask(even, SymbolResolver().facts_at(state, node)) is not symbolic.Truth.TRUE:
+            return True
+        if desc.transient or sdfg.parent_nsdfg_node is None:
+            return False
+        node, state = sdfg.parent_nsdfg_node, sdfg.parent
+        sides = [e for e in state.in_edges(node) if e.dst_conn == name]
+        edge = (sides or [e for e in state.out_edges(node) if e.src_conn == name])[0]
+        sdfg, name = sdfg.parent_sdfg, edge.data.data
+
+
+def vendor_operands(node: FourierTransform, state: SDFGState, sdfg: SDFG, transform: FFTTransform):
+    """The transform the vendor runs, into a dense copy of the output where the vendor cannot write the output itself,
+    and whether it must read a staged copy of the input."""
+    unaligned = gpu_real_side_unaligned(node, state, sdfg)
+    if unaligned and transform.real_output:
+        out = transform.out
+        transform = transform._replace(out=data.Array(out.dtype, out.shape, storage=out.storage))
+    return transform, operand_overlap(node, state) == "overlap" or (unaligned and transform.real_input)
+
+
 def vendor_unsupported(
     node: FourierTransform, state: SDFGState, sdfg: SDFG, call: VendorCall, backend: str
 ) -> str | None:
     """Why ``backend``'s plan cannot transform ``node``, or None. The half-spectrum premise, which may still serve a
     layout this refuses, is not consulted."""
     transform, complex_type, read_type, staged = vendor_transform(node, state, sdfg)
-    force_stage = operand_overlap(node, state) == "overlap"
-    if vendor_tasklet(transform, complex_type, read_type, staged, call, force_stage=force_stage)[0] is None:
+    run, force_stage = vendor_operands(node, state, sdfg, transform)
+    if vendor_tasklet(run, complex_type, read_type, staged, call, force_stage=force_stage)[0] is None:
         return (
             f"{backend} cannot transform axes {transform.axes} of {transform.src.dtype}{list(transform.src.shape)} "
             f"(strides {list(transform.src.strides)})"
@@ -336,8 +375,8 @@ def vendor_fft_sdfg(
         return checked_fft_sdfg(node, parent_state, parent_sdfg, call, backend, symmetric)
     if symmetric is not None:
         return symmetric
-    force_stage = operand_overlap(node, parent_state) == "overlap"
-    tasklet, stage = vendor_tasklet(transform, complex_type, read_type, staged, call, force_stage=force_stage)
+    run, force_stage = vendor_operands(node, parent_state, parent_sdfg, transform)
+    tasklet, stage = vendor_tasklet(run, complex_type, read_type, staged, call, force_stage=force_stage)
     if tasklet is None:
         raise NotImplementedError(
             f"{type(node).__name__} {node.label}: {backend} cannot transform axes {transform.axes} of "
@@ -374,7 +413,7 @@ def vendor_fft_sdfg(
         subset = ", ".join(ranges)
         return add_elementwise_state(sdfg, after, label, src, dst, ranges, subset, subset, code, schedule=schedule)
 
-    source, state = "_inp", None
+    source, target, state = "_inp", "_out", None
     if stage:
         lifetime = call_scratch_lifetime(node, parent_state, parent_sdfg, *staged.shape)
         storage = scratch_storage(staged.storage, lifetime)
@@ -386,9 +425,16 @@ def vendor_fft_sdfg(
         source = "__staged"
     state = sdfg.add_state("fft", is_start_block=True) if state is None else sdfg.add_state_after(state, "fft")
     state.add_edge(state.add_read(source), None, tasklet, "__in", Memlet.from_array(source, sdfg.arrays[source]))
-    state.add_edge(tasklet, "__out", state.add_write("_out"), None, Memlet.from_array("_out", sdfg.arrays["_out"]))
-    if scale and not stage:
-        elementwise(state, "normalize", "_out", "_out", outdesc.shape, f"o = i{scale}")
+    if run.out is not outdesc:
+        target = "__result"
+        lifetime = call_scratch_lifetime(node, parent_state, parent_sdfg, *run.out.shape)
+        sdfg.add_transient(
+            target, run.out.shape, run.out.dtype, scratch_storage(run.out.storage, lifetime), lifetime=lifetime
+        )
+    state.add_edge(tasklet, "__out", state.add_write(target), None, Memlet.from_array(target, sdfg.arrays[target]))
+    scale = "" if stage else scale
+    if scale or target != "_out":
+        elementwise(state, "normalize", target, "_out", outdesc.shape, f"o = i{scale}")
     declare_parent_symbols(
         sdfg,
         parent_sdfg,
