@@ -27,7 +27,8 @@ class VectorizeConfig:
         later by the caller or ``compile()``.
     :param validate: Validate the SDFG once after the whole pipeline.
     :param validate_all: Also validate between every subpass.
-    :param assume_even: Assume every tiled extent is divisible (skip the remainder).
+    :param assume_even: Assume every tiled extent is divisible (skip the remainder). A constant extent shorter than its
+        tile is still one masked tile.
     :param fuse_multiply_add: Fuse ``a*b + c`` into one FMA (native per ISA). Off by
         default: FMA rounds once vs. two roundings for separate ``*``/``+``, so results
         differ by up to 1 ULP from plain NumPy.
