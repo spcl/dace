@@ -375,5 +375,31 @@ def test_a_bound_that_is_read_under_a_guard_is_compared_only_where_it_holds():
     assert not holds([1, 6, 1, 1], [5, 1, 0, 0])
 
 
+@dace.program
+def bound_read_in_one_block_of_a_range(
+    a: dace.float64[B, N], out: dace.float64[B, N], block: dace.int64[4], index: dace.int64[4]
+):
+    """Blocks from ``index[2]`` on read; the last of them up to ``block`` at ``index[1]``."""
+    row = np.empty(N)
+    stored, k, first = index[0], index[1], index[2]
+    for b in range(B):
+        high = stored if b == B - 1 else N
+        for i in range(high):
+            row[i] = 2.0 * a[b, i]
+        if b >= first:
+            high_2 = block[k] if b == B - 1 else N
+            for i in range(high_2):
+                out[b, i] = row[i] + 1.0
+
+
+# Reproducer (never remove): a bound read under a condition on the block was left out of the test ahead of the loop, so
+# ICON's velocity_tendencies ran its blocks in order
+def test_a_bound_of_a_named_iteration_is_compared_where_that_iteration_reads():
+    holds = guard_of(bound_read_in_one_block_of_a_range)
+    assert holds([1, 5, 1, 1], [5, 1, 0, 0])
+    assert not holds([1, 6, 1, 1], [5, 1, 0, 0])
+    assert holds([1, 1, 1, 1], [5, 10**8, BLOCKS, 0])
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
