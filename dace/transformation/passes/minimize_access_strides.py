@@ -366,19 +366,25 @@ def stride_score_sign(left: tuple[object, object, object], right: tuple[object, 
 def min_stride_order(edges, sdfg: SDFG, params: list[str]) -> list[int] | None:
     """The outer-to-inner order of ``params`` by the strides they index in the memlets of ``edges``.
 
-    Descending minimal unit-coefficient stride (the smallest belongs innermost); equal minima by descending total
-    of those strides (a parameter homing on a large stride elsewhere is worse innermost: ``x[i, j, k, l] * y[l, i,
-    j, k]`` puts ``k`` inside ``l``). Equal pairs, and minima that tie with an undecidable total, keep their order (a
+    Descending minimal unit-coefficient stride (the smallest belongs innermost). Equal minima: the parameter that
+    strides over fewer accesses (:func:`strided_accesses`) goes inside (``o[i, j] = f[i*N + j] * c[j, i]`` keeps
+    ``j`` innermost), then the one with the smaller total of those strides (``x[i, j, k, l] * y[l, i, j, k]`` puts
+    ``k`` inside ``l``). Equal pairs, and minima that tie with an undecidable total, keep their order (a
     stable sort). No tie-break on the accesses' constant offsets: they say nothing about locality (lavamd's
     all-pairs nest).
 
     :returns: ``order[k]``, the index into ``params`` that belongs at depth ``k``; ``None`` if two scores compare
               undecidably (:func:`stride_difference_sign`).
     """
-    scores = score_indexed_strides(edges, sdfg, params)
+    accesses = list(access_begins(edges, sdfg))
+    scores = score_accesses(accesses, params)
+    strided = strided_accesses([(desc, begins) for desc, _, begins in accesses], params)
 
     def compare(i: int, j: int) -> int:
-        return -stride_score_sign(scores[params[i]], scores[params[j]])
+        first, second = params[i], params[j]
+        if not stride_difference_sign(scores[first][0], scores[second][0]) and strided[first] != strided[second]:
+            return -1 if strided[first] > strided[second] else 1
+        return -stride_score_sign(scores[first], scores[second])
 
     try:
         return sorted(range(len(params)), key=functools.cmp_to_key(compare))
