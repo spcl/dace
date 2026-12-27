@@ -338,8 +338,8 @@ class ContainerAccessNode(ScheduleTreeNode):
         return []
 
     def _memlets(self, names: list[str], root: Optional["ScheduleTreeRoot"]) -> list[Memlet]:
-        containers = (root if root is not None else self.get_root()).containers
-        return [Memlet.from_array(name, containers[name]) for name in dict.fromkeys(names) if name in containers]
+        root = root if root is not None else self.get_root()
+        return [root.container_memlet(name) for name in dict.fromkeys(names) if name in root.containers]
 
     @property
     def own_input_memlets(self) -> list[Memlet]:
@@ -665,6 +665,7 @@ class ScheduleTreeRoot(ScheduleTreeScope):
 
         self.name = name
         self.containers = containers if containers is not None else dict()
+        self._container_memlets: dict[str, tuple[data.Data, Any, Memlet]] = {}  #: See :meth:`container_memlet`
         self.symbols = symbols if symbols is not None else dict()
         self.constants = constants if constants is not None else dict()
         self.callback_mapping = callback_mapping if callback_mapping is not None else dict()
@@ -773,6 +774,20 @@ class ScheduleTreeRoot(ScheduleTreeScope):
 
     def get_root(self) -> "ScheduleTreeRoot":
         return self
+
+    def container_memlet(self, name: str) -> Memlet:
+        """
+        A memlet of an entire container.
+
+        All nodes that access the container share the memlet, so it must not be modified. A new one is created if the
+        container changes.
+        """
+        descriptor = self.containers[name]
+        existing = self._container_memlets.get(name)
+        if existing is None or existing[0] is not descriptor or existing[1] is not descriptor.shape:
+            existing = descriptor, descriptor.shape, Memlet.from_array(name, descriptor)
+            self._container_memlets[name] = existing
+        return existing[2]
 
 
 @dataclass

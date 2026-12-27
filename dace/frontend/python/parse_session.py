@@ -19,7 +19,7 @@ from dace.config import Config
 from dace.frontend.python import parse_workers
 from dace.frontend.python.call_analysis import CallAnalysis
 from dace.frontend.python.common import SDFGClosure, interpreter_callable
-from dace.sdfg.copying import StoredSDFG
+from dace.sdfg.copying import StoredSDFG, paused_garbage_collection
 
 if TYPE_CHECKING:
     from dace.frontend.python.cached_program import ProgramCacheKey
@@ -250,7 +250,12 @@ def current_session() -> ParseSession | None:
 
 @contextlib.contextmanager
 def parse_session() -> Iterator[ParseSession]:
-    """Starts a session for an outermost program."""
+    """
+    Starts a session for an outermost program.
+
+    Python's garbage collection is paused meanwhile. It would visit all SDFGs again and again, although nearly all of them
+    are still used. Objects without circular references are still deleted as usual.
+    """
     session = ParseSession()
     jobs = parse_workers.configured_jobs()
     kind = parse_workers.available_worker_kind() if jobs > 1 else None
@@ -258,7 +263,8 @@ def parse_session() -> Iterator[ParseSession]:
         session.workers = kind, parse_workers.WorkerBudget(jobs)
     token = _SESSION.set(session)
     try:
-        yield session
+        with paused_garbage_collection():
+            yield session
     finally:
         _SESSION.reset(token)
         if session.workers is not None:

@@ -11,7 +11,7 @@ import pytest
 
 import dace
 from dace.frontend.python import parse_session, parser, preprocessing
-from dace.frontend.python.common import SDFGClosure
+from dace.frontend.python.common import SDFGClosure, SDFGConvertible
 from dace.frontend.python.nextgen.semantics import accesses, context
 from dace.memlet import Memlet
 from dace.sdfg import dealias
@@ -398,6 +398,42 @@ def test_sdfg_of_other_objects_is_not_modified():
     assert same.sdfg.parent is None and same.sdfg.hash_sdfg() == before
 
 
+def test_new_sdfgs_are_not_copied():
+    """The SDFG becomes a part of the program if the object creates a new one for each call."""
+
+    class Converted(SDFGConvertible):
+        creates_new_sdfg = True
+
+        def __init__(self) -> None:
+            self.created: list[dace.SDFG] = []
+
+        def __sdfg__(self, *args, **kwargs) -> dace.SDFG:
+            sdfg = dace.SDFG("converted")
+            sdfg.add_array("a", [4], dace.float64)
+            state = sdfg.add_state()
+            tasklet = state.add_tasklet("set", {}, {"out"}, "out = 1")
+            state.add_edge(tasklet, "out", state.add_write("a"), None, dace.Memlet("a[0]"))
+            self.created.append(sdfg)
+            return sdfg
+
+        def __sdfg_signature__(self):
+            return ["a"], []
+
+        def __sdfg_closure__(self, reevaluate=None):
+            return {}
+
+    converted = Converted()
+
+    @dace.program
+    def program(a: dace.float64[4]):
+        converted(a)
+        converted(a)
+
+    sdfg = program.to_sdfg(simplify=False)
+    nested = [each for each in sdfg.all_sdfgs_recursive() if each.name == "converted"]
+    assert len(nested) == 2 and {id(each) for each in nested} == {id(each) for each in converted.created}
+
+
 def test_unchanged_descriptions_are_not_passed_down():
     """Nested SDFGs that already describe a container in the same way as the caller are left alone."""
     sdfg = dace.SDFG("outer")
@@ -450,6 +486,7 @@ if __name__ == "__main__":
     test_shared_closures_depend_on_the_callers()
     test_stored_sdfg_shares_callbacks()
     test_sdfg_of_other_objects_is_not_modified()
+    test_new_sdfgs_are_not_copied()
     test_unchanged_descriptions_are_not_passed_down()
     for test in (
         test_closures_are_resolved_once,
