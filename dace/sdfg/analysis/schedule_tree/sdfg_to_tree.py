@@ -7,7 +7,7 @@ import time
 from collections import defaultdict
 
 import dace
-from dace import data, symbolic, utils
+from dace import data, subsets, symbolic, utils
 from dace import graphlib as nx
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import negate_expr
@@ -407,24 +407,22 @@ def _prepare_schedule_tree_edges(
             if not isinstance(dst, (dace.nodes.AccessNode, dace.nodes.EntryNode)):
                 continue
 
-            # If the edge destination is the innermost node, it is a downward-pointing path
-            is_target_dst = e.dst is dst
-
-            innermost_node = dst if is_target_dst else src
-            outermost_node = src if is_target_dst else dst
-
-            # Normalize memlets to their innermost node, or source->destination if it is a same-scope edge
-            if e.src is src and e.dst is dst:
-                outermost_node = src
-                innermost_node = dst
-
             if isinstance(dst, dace.nodes.EntryNode):
                 # Special case: dynamic map range has no data
                 result[e] = tn.DynScopeCopyNode(target=e.dst_conn, memlet=e.data)
             else:
-                target_name = innermost_node.data
-                new_memlet = normalize_memlet(sdfg, state, e, outermost_node.data)
-                result[e] = tn.CopyNode(target=target_name, memlet=new_memlet)
+                # A copy node reads its memlet's data and writes its target, whether the path enters or leaves a scope
+                new_memlet = normalize_memlet(sdfg, state, e, src.data)
+                if new_memlet.subset is None:
+                    # The memlet does not name the source side: it starts at zero and has the shape of the target side
+                    other = new_memlet.other_subset
+                    desc = sdfg.arrays[src.data]
+                    if other.dims() == len(desc.shape):
+                        new_memlet.subset = copy.deepcopy(other)
+                        new_memlet.subset.offset(other, True)
+                    else:
+                        new_memlet.subset = subsets.Range.from_array(desc)
+                result[e] = tn.CopyNode(target=dst.data, memlet=new_memlet)
 
             scope = state.entry_node(e.dst if mtree.downwards else e.src)
             scope_to_edges[scope].append(e)
@@ -800,6 +798,12 @@ def _prepare_sdfg_for_conversion(sdfg: SDFG, *, toplevel: bool) -> None:
     xfh.split_interstate_edges(sdfg)
 
     if toplevel:  # Top-level SDFG preparation (only perform once)
+        # Flattening nested SDFGs would drop a resolution that only their output edge has
+        # Avoid import loop
+        from dace.transformation.passes.canonicalize.normalization.normalize_wcr import resolve_nested_output_wcr
+
+        resolve_nested_output_wcr(sdfg)
+
         # Handle name collisions (in arrays, state labels, symbols)
         _remove_name_collisions(sdfg)
 

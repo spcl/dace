@@ -1,13 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""A write-conflict resolution on the edge leaving a nested SDFG is resolved at the writes inside it."""
+"""A write-conflict resolution on the edge leaving a nested SDFG takes effect."""
+
+import importlib.util
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 import dace
 from dace.codegen.exceptions import CodegenError
-from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
+from dace.sdfg import dealias
 
 ADD = "lambda a, b: a + b"
 
@@ -47,12 +50,10 @@ def run_on_ten(sdfg: dace.SDFG) -> float:
 
 # Reproducer (never remove): a WCR only on a nested SDFG's output edge was dropped, the body overwrote the target
 @pytest.mark.parametrize("implementation", ["legacy", "experimental_readable"])
-@pytest.mark.parametrize("through_map", [False, True])
-def test_a_resolution_on_the_output_edge_alone_is_refused_by_code_generation(through_map, implementation):
-    sdfg = accumulate_two(None, through_map)
+@pytest.mark.parametrize("through_map, expected", [(False, 12.0), (True, 16.0)])
+def test_a_resolution_on_the_output_edge_alone_accumulates(through_map, expected, implementation):
     with dace.config.set_temporary("compiler", "cpu", "implementation", value=implementation):
-        with pytest.raises(CodegenError, match="Put the resolution on the memlet of the write inside"):
-            sdfg.generate_code()
+        assert run_on_ten(accumulate_two(None, through_map)) == expected
 
 
 @pytest.mark.parametrize("through_map, expected", [(False, 12.0), (True, 16.0)])
@@ -60,36 +61,133 @@ def test_a_resolution_on_the_write_and_on_the_output_edge_accumulates(through_ma
     assert run_on_ten(accumulate_two(ADD, through_map)) == expected
 
 
-def test_a_resolution_moved_off_the_nested_sdfg_edge_accumulates():
-    sdfg = accumulate_two(None, through_map=True)
-    NormalizeWCR().source_from_access_nodes(sdfg)
-    assert run_on_ten(sdfg) == 16.0
-
-
 def test_a_cpp_tasklet_that_updates_the_target_itself_is_accepted():
     assert run_on_ten(accumulate_two(None, through_map=False, body_code="v[0] += 2.0;")) == 12.0
 
 
-def test_a_body_that_reads_the_target_and_adds_to_it_is_accepted():
-    sdfg = accumulate_two(None, through_map=False)
-    state = sdfg.start_state
-    (node,) = [n for n in state.nodes() if isinstance(n, dace.nodes.NestedSDFG)]
-    body = node.sdfg.start_state
-    (tasklet,) = [n for n in body.nodes() if isinstance(n, dace.nodes.Tasklet)]
-    tasklet.code.as_string = "v = old + 2.0"
-    tasklet.add_in_connector("old")
-    body.add_edge(body.add_read("o"), None, tasklet, "old", dace.Memlet("o[0]"))
-    node.add_in_connector("o", force=True)
-    state.add_edge(state.add_read("A"), None, node, "o", dace.Memlet("A[0]"))
-    assert run_on_ten(sdfg) == 12.0
+def with_custom_wcr(sdfg: dace.SDFG) -> dace.SDFG:
+    """``sdfg`` with every resolution replaced by one that has no identity."""
+    for edge, _ in sdfg.all_edges_recursive():
+        if isinstance(edge.data, dace.Memlet) and edge.data.wcr is not None:
+            edge.data.wcr = "lambda a, b: a + 2 * b"
+    return sdfg
+
+
+@pytest.mark.parametrize("through_map, expected", [(False, 14.0), (True, 22.0)])
+def test_a_resolution_without_identity_folds_a_value_the_body_always_writes(through_map, expected):
+    assert run_on_ten(with_custom_wcr(accumulate_two(None, through_map))) == expected
+
+
+def test_a_resolution_without_identity_is_refused_where_the_body_may_write_nothing():
+    sdfg = with_custom_wcr(nest_over(8, body_of("if v < 4:\n    o = v"), "custom_conditional"))
+    with pytest.raises(CodegenError, match="Put the resolution on the memlet of the write inside"):
+        sdfg.generate_code()
+
+
+def nest_over(n: int, body: dace.SDFG, name: str, consume_pes: int = 0) -> dace.SDFG:
+    """``R[0]`` sums what ``body`` writes to ``y`` from each ``x`` of ``0..n-1``, in a map or a consume scope."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("R", [1], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    if consume_pes:
+        sdfg.add_stream("S", dace.float64, transient=True)
+        state.add_mapped_tasklet("fill", {"k": f"0:{n}"}, {}, "o = k", {"o": dace.Memlet("S[0]")}, external_edges=True)
+        stream = state.sink_nodes()[0]
+        entry, exit_node = state.add_consume("consume", ("p", str(consume_pes)))
+        state.add_edge(stream, None, entry, "IN_stream", dace.Memlet("S[0]"))
+        node = state.add_nested_sdfg(body, {"x"}, {"y"})
+        state.add_edge(entry, "OUT_stream", node, "x", dace.Memlet("S[0]"))
+    else:
+        sdfg.add_array("V", [n], dace.float64)
+        entry, exit_node = state.add_map("each", {"i": f"0:{n}"})
+        node = state.add_nested_sdfg(body, {"x"}, {"y"})
+        state.add_memlet_path(state.add_read("V"), entry, node, dst_conn="x", memlet=dace.Memlet("V[i]"))
+    state.add_memlet_path(node, exit_node, state.add_write("R"), src_conn="y", memlet=dace.Memlet("R[0]", wcr=ADD))
+    # The body is built with connectors that hold the one element it is given
+    dealias.convert_legacy_nested_sdfgs(sdfg)
+    sdfg.validate()
+    return sdfg
+
+
+def body_of(code: str, staged: bool = False) -> dace.SDFG:
+    """A body with ``code`` from ``v`` to ``o``. ``staged`` copies ``y`` in, adds into the copy and copies it out, the
+    form that staging a target in a scalar leaves."""
+    body = dace.SDFG("body")
+    body.add_array("x", [1], dace.float64)
+    body.add_array("y", [1], dace.float64)
+    state = body.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("use", {"v"}, {"o"}, code)
+    state.add_edge(state.add_read("x"), None, tasklet, "v", dace.Memlet("x[0]"))
+    if not staged:
+        state.add_edge(tasklet, "o", state.add_write("y"), None, dace.Memlet("y[0]", dynamic="if" in code))
+        return body
+    body.add_scalar("held", dace.float64, transient=True)
+    held = state.add_access("held")
+    state.add_edge(tasklet, "o", held, None, dace.Memlet("held[0]", wcr=ADD))
+    copy_in = body.add_state_before(state, is_start_block=True)
+    copy_in.add_nedge(copy_in.add_read("y"), copy_in.add_write("held"), dace.Memlet("y[0]"))
+    copy_out = body.add_state_after(state)
+    copy_out.add_nedge(copy_out.add_read("held"), copy_out.add_write("y"), dace.Memlet("held[0]"))
+    return body
+
+
+@pytest.mark.parametrize("implementation", ["legacy", "experimental_readable"])
+@pytest.mark.parametrize("consume_pes", [0, 4])
+@pytest.mark.parametrize("staged", [False, True])
+def test_every_iteration_of_a_parallel_scope_is_added(staged, consume_pes, implementation):
+    n = 1000
+    sdfg = nest_over(n, body_of("o = v", staged), f"sum_{int(staged)}_{consume_pes}", consume_pes)
+    result = np.zeros(1)
+    arguments = {} if consume_pes else {"V": np.arange(n, dtype=np.float64)}
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value=implementation):
+        sdfg(R=result, **arguments)
+    assert result[0] == n * (n - 1) / 2
+
+
+def test_an_iteration_that_writes_nothing_adds_nothing():
+    n = 100
+    sdfg = nest_over(n, body_of("if v < 10:\n    o = v"), "sum_below_ten")
+    result = np.full(1, 7.0)
+    sdfg(V=np.arange(n, dtype=np.float64), R=result)
+    assert result[0] == 7.0 + 45.0
+
+
+def test_a_staged_target_that_no_other_write_meets_is_left_as_it_is():
+    sdfg = dace.SDFG("staged_once")
+    sdfg.add_array("V", [1], dace.float64)
+    sdfg.add_array("R", [1], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    node = state.add_nested_sdfg(body_of("o = v", staged=True), {"x"}, {"y"})
+    state.add_edge(state.add_read("V"), None, node, "x", dace.Memlet("V[0]"))
+    state.add_edge(node, "y", state.add_write("R"), None, dace.Memlet("R[0]", wcr=ADD))
+    assert "_wcr_priv" not in sdfg.generate_code()[0].clean_code
+    result = np.full(1, 10.0)
+    sdfg(V=np.full(1, 2.0), R=result)
+    assert result[0] == 12.0
+
+
+def test_the_adaptive_quadrature_sample_integrates():
+    path = Path(__file__).parents[2] / "samples" / "simple" / "adaptive_quadrature.py"
+    spec = importlib.util.spec_from_file_location("adaptive_quadrature", path)
+    sample = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sample)
+    result = np.zeros(1)
+    sample.integrate.to_sdfg(simplify=True)(result=result, seed_depth=6, NUM_SEEDS=64)
+    assert result[0] == pytest.approx(sample.exact(), rel=1e-12)
 
 
 if __name__ == "__main__":
     for implementation in ("legacy", "experimental_readable"):
-        test_a_resolution_on_the_output_edge_alone_is_refused_by_code_generation(False, implementation)
-        test_a_resolution_on_the_output_edge_alone_is_refused_by_code_generation(True, implementation)
+        test_a_resolution_on_the_output_edge_alone_accumulates(False, 12.0, implementation)
+        test_a_resolution_on_the_output_edge_alone_accumulates(True, 16.0, implementation)
+        for consume_pes in (0, 4):
+            test_every_iteration_of_a_parallel_scope_is_added(False, consume_pes, implementation)
+            test_every_iteration_of_a_parallel_scope_is_added(True, consume_pes, implementation)
     test_a_resolution_on_the_write_and_on_the_output_edge_accumulates(False, 12.0)
     test_a_resolution_on_the_write_and_on_the_output_edge_accumulates(True, 16.0)
-    test_a_resolution_moved_off_the_nested_sdfg_edge_accumulates()
     test_a_cpp_tasklet_that_updates_the_target_itself_is_accepted()
-    test_a_body_that_reads_the_target_and_adds_to_it_is_accepted()
+    test_a_resolution_without_identity_folds_a_value_the_body_always_writes(True, 22.0)
+    test_a_resolution_without_identity_is_refused_where_the_body_may_write_nothing()
+    test_an_iteration_that_writes_nothing_adds_nothing()
+    test_a_staged_target_that_no_other_write_meets_is_left_as_it_is()
+    test_the_adaptive_quadrature_sample_integrates()

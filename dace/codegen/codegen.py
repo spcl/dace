@@ -27,6 +27,7 @@ from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.pass_pipeline import FixedPointPipeline, Pipeline
 from dace.transformation.passes import pattern_matching
 from dace.transformation.passes.analysis.scopes import ScopedSymbolResolver
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import resolve_nested_output_wcr
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 from dace.transformation.passes.canonicalize_nested_index_names import CanonicalizeNestedIndexNames
 from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
@@ -524,6 +525,8 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         UniqueNames().apply_pass(sdfg, {})
     equalize(sdfg)
 
+    resolve_nested_output_wcr(sdfg)
+
     # Decide which maps may carry an OpenMP simd clause; the CPU target only renders it.
     # The readable path marks once after its inlining (below), so it skips this pre-inline mark.
     if config.Config.get_bool("compiler", "cpu", "simd_maps") and not common.readable_cpu():
@@ -532,11 +535,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     # After expansion, run another pass of connector/type inference
     infer_types.infer_connector_types(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
-
-    # Before inlining, which would drop a resolution that only a nested SDFG's output edge has
-    for node, parent in sdfg.all_nodes_recursive():
-        if isinstance(node, dace.nodes.NestedSDFG):
-            cpp.check_nested_output_wcr(parent, node)
 
     # Readable generator: inlines nested SDFGs, promotes constants and inlines tasklet connectors
     if common.readable_cpu():

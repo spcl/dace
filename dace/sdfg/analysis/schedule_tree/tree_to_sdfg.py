@@ -1288,14 +1288,17 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         source, source_conn = self._read_source(node.memlet.data, sdfg)
         memlet = node.memlet
         target_desc = self._ctx.root.containers.get(node.target)
-        if isinstance(target_desc, data.Stream) and memlet.data != node.target:
-            # Code generation pushes into streams only if the copy is described on the stream
+        if (isinstance(target_desc, data.Stream) or memlet.wcr is not None) and memlet.data != node.target:
+            # Code generation pushes into streams, and resolves a write conflict, only if the copy is described on
+            # the target
             memlet = Memlet(
                 data=node.target,
                 subset=copy.deepcopy(memlet.other_subset)
                 if memlet.other_subset is not None
                 else subsets.Range.from_array(target_desc),
                 other_subset=copy.deepcopy(memlet.subset),
+                wcr=memlet.wcr,
+                wcr_nonatomic=memlet.wcr_nonatomic,
             )
         self._connect_output(source, source_conn, node.target, memlet, sdfg)
 

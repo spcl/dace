@@ -24,7 +24,6 @@ import dace
 from dace import cpf_lowering, data, dtypes, nodes, subsets, symbolic
 from dace import memlet as mmlt
 from dace.codegen import common, cppunparse
-from dace.codegen import exceptions as cgx
 from dace.codegen.common import codeblock_to_cpp, find_incoming_edges, sym2cpp
 from dace.codegen.dispatcher import DefinedType
 from dace.codegen.prettycode import CodeIOStream
@@ -769,24 +768,37 @@ def writes_into(state: SDFGState, written: nodes.AccessNode) -> Iterable[tuple[n
                 yield source, leaf.data
 
 
-def check_nested_output_wcr(state: SDFGState, node: nodes.NestedSDFG) -> None:
-    """Refuses an output edge of ``node`` with a write-conflict resolution that no write inside has: conflicts are
-    resolved at the write, so the nested SDFG would overwrite the target. Accepted are a connector that a C++ tasklet
-    writes and a target that the nested SDFG also reads, as it may update the target itself."""
+def lost_output_wcr(state: SDFGState, node: nodes.NestedSDFG) -> list[gr.MultiConnectorEdge]:
+    """The output edges of ``node`` with a write-conflict resolution that no write inside has: conflicts are resolved
+    at the write, so the nested SDFG would overwrite the target. Accepted are a connector that a C++ tasklet writes, a
+    target that the nested SDFG also reads, and, where no other write can meet this one, a connector whose old value
+    the nested SDFG reads first: in each, the body may update the target itself."""
     read = {edge.data.data for edge in state.in_edges(node) if not edge.data.is_empty()}
+    lost = []
     for edge in state.out_edges(node):
         if edge.data.is_empty() or edge.data.wcr is None or edge.data.data in read:
             continue
         writes = list(nested_writes(node, edge.src_conn))
-        if writes and all(
-            memlet.wcr is None and not (isinstance(source, nodes.Tasklet) and source.language == dtypes.Language.CPP)
-            for source, memlet in writes
-        ):
-            raise cgx.CodegenError(
-                f'The write-conflict resolution of edge "{edge}" is lost: no write of "{edge.src_conn}" inside nested '
-                f'SDFG "{node.label}" has one, so it would overwrite "{edge.data.data}". Put the resolution on the '
-                "memlet of the write inside the nested SDFG"
+        if (
+            writes
+            and all(
+                memlet.wcr is None
+                and not (isinstance(source, nodes.Tasklet) and source.language == dtypes.Language.CPP)
+                for source, memlet in writes
             )
+            and (is_write_conflicted(state, edge) or not reads_old_value(node.sdfg, edge.src_conn))
+        ):
+            lost.append(edge)
+    return lost
+
+
+def reads_old_value(body: SDFG, name: str) -> bool:
+    """Whether ``body`` reads ``name`` before it has written it."""
+    # Avoid import loop
+    from dace.transformation.passes.scalar_fission import Accesses, AccessIndex, CarriedDefinition
+
+    # By container, not by element: a copy that names only its destination has no source subset to compare
+    return CarriedDefinition(Accesses(name), AccessIndex(body)).exposed(body)
 
 
 def _check_range_conflicts(subset, a, itersym, b, step):
