@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Keep the element a sequential loop stored in the last iteration in a scalar, where the next iteration reads it.
+"""Keep the elements a sequential loop stored in its last iterations in scalars, where the next iterations read them.
 
 ``for j: x[j + 1] = f(x[j])`` loads in every iteration what the iteration before it stored, and waits for that store.
 GCC's predictive commoning removes the load, but it also loses writes of other threads, so host builds go without it
@@ -13,7 +13,9 @@ costs nothing and touches no element that the loop does not store itself::
 The body has to be one state of tasklets and access nodes, or a conditional with an ``else`` whose every branch is one
 such state and stores the same element: a scan that treats its first iteration apart. Every write of the array is a
 plain store into one element, the same one within an iteration and another one in the next, and what the next iteration
-reads is that element. Loops inside GPU kernels are left alone: the device compiler builds them.
+reads is that element. A loop without a conditional may also read the elements stored up to :data:`MAX_DISTANCE`
+iterations back (``x[j + 2] = f(x[j])``): one scalar for each, shifted along at the end of the iteration.
+Loops inside GPU kernels are left alone: the device compiler builds them.
 """
 
 import copy
@@ -33,15 +35,18 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
 
+#: The most iterations back a value is carried. Further back, that many independent chains hide the store's latency.
+MAX_DISTANCE: int = 8
+
 
 class Carry(NamedTuple):
-    """The array ``name`` whose element ``stored`` (in terms of the loop variable) the next iteration reads through
-    ``reads``; ``store`` is the last write of an iteration."""
+    """The array ``name`` whose element ``stored`` (in terms of the loop variable) a later iteration reads through
+    ``reads``, keyed by how many iterations later; ``store`` is the last write of an iteration."""
 
     name: str
     stored: subsets.Range
     store: MultiConnectorEdge[Memlet]
-    reads: list[MultiConnectorEdge[Memlet]]
+    reads: dict[int, list[MultiConnectorEdge[Memlet]]]
 
 
 def one_element(subset: subsets.Subset | None) -> subsets.Range | None:
@@ -79,7 +84,7 @@ def reaches(state: SDFGState, start: nodes.Node, target: nodes.Node) -> bool:
 
 
 def find_carry(state: SDFGState, name: str, variable: str, stride: Any) -> Carry | None:
-    """How ``state``, the body of a loop over ``variable``, carries an element of ``name`` into the next iteration."""
+    """How ``state``, the body of a loop over ``variable``, carries elements of ``name`` into later iterations."""
     accesses = [node for node in state.data_nodes() if node.data == name]
     writes = [edge for node in accesses for edge in data_in_edges(state, node)]
     stored = one_element(writes[0].data.get_dst_subset(writes[0], state)) if writes else None
@@ -89,17 +94,24 @@ def find_carry(state: SDFGState, name: str, variable: str, stride: Any) -> Carry
         element = one_element(edge.data.get_dst_subset(edge, state))
         if edge.data.wcr is not None or edge.data.dynamic or element is None or not same_element(element, stored):
             return None
-    before = element_at(stored, variable, symbolic.pystr_to_symbolic(variable) - stride)
-    if not never_the_same(stored, before):
-        return None
-    reads = []
+    earlier: dict[int, subsets.Range] = {}
+    for distance in range(1, MAX_DISTANCE + 1):
+        element = element_at(stored, variable, symbolic.pystr_to_symbolic(variable) - distance * stride)
+        if not never_the_same(stored, element):
+            return None
+        earlier[distance] = element
+    reads: dict[int, list[MultiConnectorEdge[Memlet]]] = {}
     for node in accesses:
         for edge in data_out_edges(state, node):
             element = one_element(edge.data.get_src_subset(edge, state))
             if edge.data.wcr is not None:
                 return None  # an update of what it writes: a plain read of the scalar would overwrite it
-            if element is not None and not edge.data.dynamic and same_element(element, before):
-                reads.append(edge)
+            if element is None or edge.data.dynamic:
+                continue
+            for distance, before in earlier.items():
+                if same_element(element, before):
+                    reads.setdefault(distance, []).append(edge)
+                    break
     # The value to keep is that of the write every other one comes before
     last = [edge for edge in writes if all(reaches(state, other.dst, edge.dst) for other in writes)]
     if len(last) != 1:
@@ -109,7 +121,7 @@ def find_carry(state: SDFGState, name: str, variable: str, stride: Any) -> Carry
     if not isinstance(source, nodes.Tasklet) and not scalar_source:
         return None
     # A reader of the old element that waits for the new one would read the scalar too late
-    if any(reaches(state, source, edge.dst) and edge.dst is not source for edge in reads):
+    if any(reaches(state, source, edge.dst) and edge.dst is not source for edges in reads.values() for edge in edges):
         return None
     return Carry(name, stored, last[0], reads)
 
@@ -138,34 +150,52 @@ def branch_at(block: ConditionalBlock, variable: str, value: Any) -> int | None:
     return None
 
 
-def rewire(state: SDFGState, scalar: str, carry: Carry) -> None:
-    """Read ``scalar`` in ``state`` in place of the element of ``carry``, and store the element through it."""
-    new = state.add_access(scalar)
-    old = state.add_access(scalar) if carry.reads else None
-    for edge in carry.reads:
-        memlet = Memlet(data=scalar, subset="0")
-        if isinstance(edge.dst, nodes.AccessNode):
-            memlet.other_subset = copy.deepcopy(edge.data.get_dst_subset(edge, state))
-        state.remove_edge(edge)
-        state.add_edge(old, None, edge.dst, edge.dst_conn, memlet)
-        if edge.dst is not carry.store.src:
-            state.add_nedge(edge.dst, new, Memlet())
-        if state.degree(edge.src) == 0:
-            state.remove_node(edge.src)
+def rewire(state: SDFGState, value: str, scalars: list[str], carry: Carry) -> None:
+    """Read ``scalars`` (the values stored one, two, ... iterations ago) in ``state`` in place of the elements of
+    ``carry``, store the element through ``value`` and shift the scalars along once everything has read them."""
+    readers: list[list[nodes.Node]] = []
+    for distance, scalar in enumerate(scalars, start=1):
+        reads = carry.reads.get(distance, [])
+        readers.append([edge.dst for edge in reads])
+        read = state.add_access(scalar) if reads else None
+        for edge in reads:
+            memlet = Memlet(data=scalar, subset="0")
+            if isinstance(edge.dst, nodes.AccessNode):
+                memlet.other_subset = copy.deepcopy(edge.data.get_dst_subset(edge, state))
+            state.remove_edge(edge)
+            state.add_edge(read, None, edge.dst, edge.dst_conn, memlet)
+            if state.degree(edge.src) == 0:
+                state.remove_node(edge.src)
+    stored = state.add_access(value)
+    # A copy is emitted where its source is, so a scalar is overwritten by a copy whose source follows every reader
+    later: nodes.AccessNode | None = None
+    for index in range(len(scalars) - 1, -1, -1):
+        source = stored if index == 0 else state.add_access(scalars[index - 1])
+        target = state.add_access(scalars[index])
+        memlet = Memlet(data=source.data, subset="0", other_subset="0")
+        state.add_edge(source, None, target, None, memlet)
+        for reader in readers[index]:
+            if reader is not carry.store.src or index > 0:
+                state.add_nedge(reader, source, Memlet())
+        if later is not None:
+            state.add_nedge(later, source, Memlet())
+        later = target
     store = carry.store
     state.remove_edge(store)
-    state.add_edge(store.src, store.src_conn, new, None, Memlet(data=scalar, subset="0"))
-    state.add_edge(new, None, store.dst, None, Memlet(data=carry.name, subset=copy.deepcopy(carry.stored)))
+    state.add_edge(store.src, store.src_conn, stored, None, Memlet(data=value, subset="0"))
+    state.add_edge(stored, None, store.dst, None, Memlet(data=carry.name, subset=copy.deepcopy(carry.stored)))
 
 
-def load_before(loop: LoopRegion, scalar: str, carry: Carry, start: Any, stride: Any) -> None:
-    """Load ``scalar`` ahead of ``loop`` with the element the first iteration reads."""
+def load_before(loop: LoopRegion, scalar: str, carry: Carry, distance: int, first_read: Any, stride: Any) -> None:
+    """Load ``scalar`` ahead of ``loop`` with the element stored ``distance`` iterations before the first one, which
+    the iteration at ``first_read`` is the first to read."""
     sdfg = loop.sdfg
-    # An empty loop may name an element outside the array
+    start = loop_analysis.get_init_assignment(loop)
+    # A loop that ends before it reads the value may name an element outside the array
     guard = ConditionalBlock(f"{loop.label}_carries")
     first = ControlFlowRegion(f"{loop.label}_first", sdfg=sdfg)
     condition = loop_analysis.header_expression(loop.loop_condition.as_string, loop)
-    guard.add_branch(CodeBlock(symbolic.symstr(at(condition, loop.loop_variable, start))), first)
+    guard.add_branch(CodeBlock(symbolic.symstr(at(condition, loop.loop_variable, first_read))), first)
     parent = loop.parent_graph
     parent.add_node(guard, is_start_block=parent.start_block is loop, ensure_unique_name=True)
     for edge in parent.in_edges(loop):
@@ -173,7 +203,7 @@ def load_before(loop: LoopRegion, scalar: str, carry: Carry, start: Any, stride:
         parent.add_edge(edge.src, guard, edge.data)
     parent.add_edge(guard, loop, InterstateEdge())
     load = first.add_state(f"{loop.label}_load", is_start_block=True)
-    element = element_at(carry.stored, loop.loop_variable, start - stride)
+    element = element_at(carry.stored, loop.loop_variable, start - distance * stride)
     load.add_nedge(
         load.add_read(carry.name),
         load.add_write(scalar),
@@ -183,7 +213,7 @@ def load_before(loop: LoopRegion, scalar: str, carry: Carry, start: Any, stride:
 
 @transformation.explicit_cf_compatible
 class CarryStoredElement(ppl.Pass):
-    """Hold the element a sequential loop stores and reads in its next iteration in a scalar (module docstring)."""
+    """Hold the elements a sequential loop stores and reads in later iterations in scalars (module docstring)."""
 
     CATEGORY: str = "CPU Specialization"
 
@@ -237,6 +267,10 @@ class CarryStoredElement(ppl.Pass):
                 continue
             if not all(same_element(carry.stored, carries[0].stored) for carry in carries):
                 continue
+            depth = max(distance for carry in carries for distance in carry.reads)
+            # A branch that does not read an element must not decide whether it exists
+            if depth > 1 and len(states) > 1:
+                continue
             # The element before the first store exists only if the first iteration reads it
             loads = all(carry.reads for carry in carries)
             if not loads:
@@ -244,12 +278,17 @@ class CarryStoredElement(ppl.Pass):
                 if first is None:
                     continue
                 loads = bool(carries[first].reads)
-            scalar, _ = loop.sdfg.add_scalar(
-                f"{name}_carried", desc.dtype, dtypes.StorageType.Register, transient=True, find_new_name=True
-            )
+            value, *scalars = [
+                loop.sdfg.add_scalar(
+                    f"{name}_{role}", desc.dtype, dtypes.StorageType.Register, transient=True, find_new_name=True
+                )[0]
+                for role in ["stored"] + ["carried"] * depth
+            ]
             for state, carry in zip(states, carries):
-                rewire(state, scalar, carry)
+                rewire(state, value, scalars, carry)
             if loads:
-                load_before(loop, scalar, carries[0], start, stride)
+                for distance, scalar in enumerate(scalars, start=1):
+                    wait = min(read for read in carries[0].reads if read >= distance) - distance if depth > 1 else 0
+                    load_before(loop, scalar, carries[0], distance, start + wait * stride, stride)
             carried += 1
         return carried
