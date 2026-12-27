@@ -55,7 +55,7 @@ from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToAr
 class GPUSpecializationOptions:
     """The choices of :func:`gpu_specialize_offloaded`.
 
-    :param auto_specialize: run ``AutoSpecializeKernels`` (each thread one 16-byte word of every unit-stride array).
+    :param auto_specialize: run ``AutoSpecializeKernels`` (each thread 16 bytes of every unit-stride array).
     :param coarsen_factor: points of an outer axis per thread of the coalesced thread block; 1 leaves the kernels
                            untiled.
     :param dynamic_maps: load-balance a row whose range is read from memory (CSR) at run time.
@@ -99,7 +99,7 @@ def gpu_specialize_offloaded(sdfg: SDFG, options: GPUSpecializationOptions = GPU
     # running the body once per lane is sound; the rest is pinned sequential below.
     BlockTileKernels().apply_pass(sdfg, {})
     SequentializeNestedDeviceScopes().apply_pass(sdfg, {})
-    # Each thread one 16-byte word of every unit-stride array, before the thread blocks below are cut.
+    # Each thread 16 bytes of every unit-stride array, before the thread blocks below are cut.
     if options.auto_specialize:
         AutoSpecializeKernels().apply_pass(sdfg, {})
     # An explicit thread block along the coalesced axis, each thread several points of an outer axis.

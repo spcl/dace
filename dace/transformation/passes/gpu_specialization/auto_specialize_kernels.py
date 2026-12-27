@@ -1,13 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Give every thread of a GPU kernel one 16-byte word of each unit-stride array it touches.
+"""Give every thread of a GPU kernel 16 bytes of each unit-stride array it touches.
 
 After the offload a kernel runs one thread per iteration of its ``GPU_Device`` map, its last parameter
 ``threadIdx.x``. When every array the kernel reads or writes along that parameter is indexed by it alone, with
 coefficient one, on the array's stride-1 dimension, the pass gives each thread ``w = 16 / e`` consecutive elements
-of it (``e`` the widest element so indexed), loaded and stored as one aligned 16-byte word per access
-(:class:`~dace.transformation.passes.vectorization.vectorize_multi_dim.VectorizeGPUMultiDim`, one register tile
-per thread)::
+of it (``e`` the widest element so indexed) as one register tile
+(:class:`~dace.transformation.passes.vectorization.vectorize_multi_dim.VectorizeGPUMultiDim`). An access is one
+16-byte word only where its alignment is proven; elsewhere (a row stride that is a runtime symbol, a neighbor
+at an odd offset) the tile is loaded and stored one element at a time, and only the index arithmetic is shared.
+A kernel with a block size keeps the elements its block spans along ``x``
+(:func:`~dace.transformation.passes.gpu_block_size_selection.widened_block`)::
 
     GPU_Device map (jc, jk):                    GPU_Device map (jc, jk = 0:N:w):
         out[jc, jk] = f(kin[idx[jc], jk])  ->       out[jc, jk:jk+w] = f(kin[idx[jc], jk:jk+w])
@@ -49,7 +52,11 @@ from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import sdfg_nesting
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import label_loops_around
-from dace.transformation.passes.gpu_block_size_selection import map_is_tree_reduction, scope_contains_threadblock_map
+from dace.transformation.passes.gpu_block_size_selection import (
+    map_is_tree_reduction,
+    scope_contains_threadblock_map,
+    widened_block,
+)
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import is_kernel
 from dace.transformation.passes.privatize_transients import privatize_interior_transients
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import unproven_strides
@@ -209,7 +216,10 @@ class AutoSpecializeKernels(ppl.Pass):
             if not privatize_interior_transients(state.sdfg, state, kernel):
                 report[key] = "it shares a temporary with another scope, and a value may pass between them through it"
             else:
-                report[key] = vectorize(state, kernel, width, key) or f"vectorized, {width} elements per thread"
+                refusal = vectorize(state, kernel, width, key)
+                if refusal is None and kernel.map.gpu_block_size is not None:
+                    kernel.map.gpu_block_size = widened_block(kernel.map, width)
+                report[key] = refusal or f"vectorized, {width} elements per thread"
         return report or None
 
 
