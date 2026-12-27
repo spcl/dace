@@ -27,6 +27,7 @@ import dace
 # Importing the pass that emits vectorized Reduce nodes registers their implementation.
 import dace.transformation.passes.vectorization.lift_map_reduction  # noqa: F401
 from dace import dtypes
+from dace.codegen import cpf
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.transformation.passes.vectorization.reduce_expansion import (
     ExpandReduceVectorized,
@@ -65,7 +66,7 @@ def test_package_import_registers_vectorized_reduce_without_lift_pass():
         sdfg.expand_library_nodes()
         assert not any(isinstance(n, Reduce) for n, _ in sdfg.all_nodes_recursive())
         codes = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
-        assert any('horizontal_reduce_add' in c for c in codes), codes
+        assert any('horizontal_fold<8>(' in c for c in codes), codes
         """
     )
     repo_root = str(Path(__file__).resolve().parents[4])
@@ -236,9 +237,15 @@ def test_1d_full_reduction_takes_vectorized_path():
     sdfg = _reduce_sdfg("lambda a, b: a + b", 0.0, dace.float64, tag="path1d")
     sdfg.expand_library_nodes()
     codes = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
-    assert any("horizontal_reduce_add" in c for c in codes), (
-        "1-D full reduction must use the vectorized horizontal_reduce kernel"
-    )
+    assert any("horizontal_fold<8>(" in c for c in codes), "1-D full reduction must use the vectorized lane fold"
+    assert not any("for (" in c for c in codes), codes
+
+
+@pytest.mark.parametrize("language", ["c", "c++"])
+def test_a_standalone_unit_renders_a_vectorized_reduce_without_the_runtime(language: str):
+    """CPF picks its own implementation of the node, so it needs no definition of ``horizontal_fold``."""
+    code = cpf.render(_sum_sdfg(dtypes.ScheduleType.Sequential), language=language).code
+    assert "horizontal_fold" not in code and "+" in code, code
 
 
 def test_2d_partial_reduction_raises():
