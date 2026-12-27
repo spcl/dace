@@ -1316,11 +1316,17 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             # Check if Array/View is dependent on non-free SDFG symbols
             # NOTE: Tuple is (SDFG, State, Node, declare, allocate, deallocate)
             fsymbols = fsyms[sdfg.cfg_id]
+            resized = written_after_resize(
+                sdfg, name, desc, [state for state, _ in access_instances[sdfg.cfg_id].get(name, [])]
+            )
             if not isinstance(curscope, nodes.EntryNode) and (
                 in_innermost_region
                 or (
                     not register_of_literal_size(desc)
-                    and utils.is_nonfree_sym_dependent(first_node_instance, desc, first_state_instance, fsymbols)
+                    and (
+                        utils.is_nonfree_sym_dependent(first_node_instance, desc, first_state_instance, fsymbols)
+                        or resized
+                    )
                 )
             ):
                 # Allocate in first State, deallocate in last State
@@ -1358,7 +1364,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         )
                         self.where_allocated[(sdfg, name)] = cursdfg
                         continue
-                    if first_block is first_state_instance and not in_innermost_region:
+                    if first_block is first_state_instance and not in_innermost_region and not resized:
                         self.to_allocate[curscope].append(
                             (sdfg, first_state_instance, first_node_instance, True, False, False)
                         )
@@ -1967,6 +1973,26 @@ def late_allocation_block(
             raise NotImplementedError(f"{desc} is sized at {len(blocks)} places: it would need a reallocation")
         return [alloc_block, *blocks], blocks
     return last, []
+
+
+def written_after_resize(sdfg: SDFG, name: str, desc: data.Data, states: list[SDFGState]) -> bool:
+    """Whether one of ``states`` may write ``name`` after a symbol it is sized by was assigned: a buffer allocated on
+    entry, with the first value, may be too short for it. A read after the assignment asks for no other buffer: the
+    elements it can use are those written at the size before (Fortran growing an array through a copy)."""
+    sizes = {str(sym) for sym in desc.free_symbols}
+    if isinstance(desc, data.View) or not sizes:
+        return False
+    writers = [s for s in states if any(n.data == name and s.in_degree(n) > 0 for n in s.data_nodes())]
+    assigned = [edge.dst for edge in sdfg.all_interstate_edges() if edge.data.assignments.keys() & sizes]
+    # A loop around both runs the write again after the assignment
+    around = {
+        block for first in assigned for block in cfg_analysis.blocks_around([first]) if isinstance(block, LoopRegion)
+    }
+    around |= {b for b in sdfg.all_control_flow_regions() if isinstance(b, LoopRegion) and b.loop_variable in sizes}
+    return any(
+        any(loop_analysis.contains(loop, state) for loop in around) or any(after(block, state) for block in assigned)
+        for state in writers
+    )
 
 
 def refuse_loops(blocks: list[ControlFlowBlock], region: ControlFlowRegion, desc: data.Data) -> None:

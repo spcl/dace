@@ -1028,6 +1028,68 @@ def test_a_transient_resized_after_its_first_use_is_refused():
         two_branches_sdfg("resized_allocation", resize=True).generate_code()
 
 
+def grown_buffer_sdfg(name: str, uses: tuple[str, ...], in_branches: bool = False) -> dace.SDFG:
+    """``t`` is sized by the argument ``n``. Each of ``uses`` is a state: ``write`` fills ``t`` from ``A``, ``read``
+    copies the first four elements to ``B``, and ``grow`` adds 4096 to ``n``. ``in_branches`` runs them twice, each time
+    in the branch of a conditional."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_array("A", [20000], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    sdfg.add_array("t", ["n"], dace.float64, transient=True)
+    previous = sdfg.add_state("init", is_start_block=True)
+    for number in range(2 if in_branches else 1):
+        region, last = sdfg, previous
+        if in_branches:
+            branches = ConditionalBlock(f"branches_{number}")
+            sdfg.add_node(branches)
+            sdfg.add_edge(previous, branches, dace.InterstateEdge())
+            region, previous = ControlFlowRegion(f"arm_{number}", sdfg=sdfg), branches
+            branches.add_branch(dace.properties.CodeBlock("n > 0"), region)
+            last = region.add_state("start", is_start_block=True)
+        size = None
+        for use in uses:
+            if use == "grow":
+                size = {"n": "n + 4096"}
+                continue
+            last, size = region.add_state_after(last, f"{use}_{number}", assignments=size), None
+            if use == "write":
+                last.add_nedge(last.add_read("A"), last.add_write("t"), dace.Memlet("A[0:n]", other_subset="0:n"))
+            else:
+                last.add_nedge(last.add_read("t"), last.add_write("B"), dace.Memlet("t[0:4]", other_subset="0:4"))
+    return sdfg
+
+
+# Reproducer (never remove): a transient sized by an argument was allocated once on entry, also where a later assignment
+# of the argument made a write longer: heap overflow without a message (ICON solve_nh, tmp(p_mrequest))
+@pytest.mark.parametrize(
+    "uses, allocations",
+    [
+        (("write", "read"), 1),
+        (("write", "grow", "read"), 1),
+        (("grow", "write", "read"), 1),
+        (("write", "read", "grow", "write", "read"), 2),
+    ],
+    ids=lambda value: "-".join(value) if isinstance(value, tuple) else str(value),
+)
+def test_a_write_after_an_argument_grew_has_a_buffer_of_the_new_size(uses: tuple[str, ...], allocations: int):
+    sdfg = grown_buffer_sdfg(f"grown_buffer_{'_'.join(uses)}", uses)
+    code = sdfg.generate_code()[0].clean_code
+    sizes = [match.start() for match in re.finditer(r"\bt = (new|dace::aligned_new_array)", code)]
+    assert len(sizes) == allocations, code
+    if uses[0] == "grow" or allocations == 2:
+        assert code.index("n = (n + 4096)") < sizes[-1], code
+    A, B = np.random.default_rng(0).uniform(size=20000), np.zeros(4)
+    sdfg(A=A, B=B, n=8)
+    assert np.array_equal(B, A[:4])
+
+
+def test_a_buffer_grown_in_two_branches_is_refused():
+    """The second branch writes at the size the first one left, and no single place allocates for both."""
+    with pytest.raises(NotImplementedError, match="would need a reallocation"):
+        grown_buffer_sdfg("grown_in_branches", ("write", "grow", "read"), in_branches=True).generate_code()
+
+
 # Reproducer: framecode must not shrink a transient's allocation past a WCR first-write (38ac0c1b93)
 def test_a_wcr_first_write_after_a_resize_refuses_to_shrink_the_allocation_lifetime():
     """``t`` is first written by a WCR after its size changes and then read: reallocating would lose the old value."""
@@ -1713,6 +1775,11 @@ def test_a_register_of_literal_size_shared_by_states_is_declared_once(lifetime: 
 
 
 if __name__ == "__main__":
+    test_a_write_after_an_argument_grew_has_a_buffer_of_the_new_size(("write", "read"), 1)
+    test_a_write_after_an_argument_grew_has_a_buffer_of_the_new_size(("write", "grow", "read"), 1)
+    test_a_write_after_an_argument_grew_has_a_buffer_of_the_new_size(("grow", "write", "read"), 1)
+    test_a_write_after_an_argument_grew_has_a_buffer_of_the_new_size(("write", "read", "grow", "write", "read"), 2)
+    test_a_buffer_grown_in_two_branches_is_refused()
     for is_structured in (False, True):
         for states in (1, 2):
             for array_size in ("4", "n + 4"):
