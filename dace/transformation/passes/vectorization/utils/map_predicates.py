@@ -692,6 +692,8 @@ def map_body_is_tile_lowerable(
                 sym_defs=sym_defs_cache[key],
             )
         except Exception:  # noqa: BLE001 -- a store we cannot classify, we cannot prove injective:
+            if write.desc.transient:
+                continue
             return False  # fail closed, keep the map scalar (bit-exact) rather than risk a race.
         # ``py_floor(i, k)``: a window of consecutive elements is right to load from and replicate, never to store to
         if PerDimKind.REPLICATE in rec.per_dim_kind:
