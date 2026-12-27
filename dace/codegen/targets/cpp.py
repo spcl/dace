@@ -24,6 +24,7 @@ import dace
 from dace import cpf_lowering, data, dtypes, nodes, subsets, symbolic
 from dace import memlet as mmlt
 from dace.codegen import common, cppunparse
+from dace.codegen import exceptions as cgx
 from dace.codegen.common import codeblock_to_cpp, find_incoming_edges, sym2cpp
 from dace.codegen.dispatcher import DefinedType
 from dace.codegen.prettycode import CodeIOStream
@@ -738,6 +739,53 @@ def cpp_ptr_expr(
         return dname
     else:
         return f"{dname} + {offset_cppstr}"
+
+
+def nested_writes(node: nodes.NestedSDFG, connector: str) -> Iterable[tuple[nodes.Node, mmlt.Memlet]]:
+    """The producer and innermost memlet of every write of output ``connector`` inside ``node``."""
+    for state in node.sdfg.states():
+        for written in state.data_nodes():
+            if written.data == connector:
+                yield from writes_into(state, written)
+
+
+def writes_into(state: SDFGState, written: nodes.AccessNode) -> Iterable[tuple[nodes.Node, mmlt.Memlet]]:
+    """:func:`nested_writes` of one access node, followed through views and nested SDFGs."""
+    for edge in state.in_edges(written):
+        if edge.data.is_empty():
+            continue
+        for leaf in state.memlet_tree(edge).leaves():
+            source = leaf.src
+            if leaf.data.wcr is None and isinstance(source, nodes.NestedSDFG):
+                yield from nested_writes(source, leaf.src_conn)
+            elif (
+                leaf.data.wcr is None
+                and isinstance(source, nodes.AccessNode)
+                and isinstance(state.sdfg.arrays[source.data], data.View)
+                and sdutil.get_view_edge(state, source) is leaf
+            ):
+                yield from writes_into(state, source)
+            else:
+                yield source, leaf.data
+
+
+def check_nested_output_wcr(state: SDFGState, node: nodes.NestedSDFG) -> None:
+    """Refuses an output edge of ``node`` with a write-conflict resolution that no write inside has: conflicts are
+    resolved at the write, so the nested SDFG would overwrite the target. A connector that a C++ tasklet writes is
+    accepted, as the tasklet may update the target itself."""
+    for edge in state.out_edges(node):
+        if edge.data.is_empty() or edge.data.wcr is None:
+            continue
+        writes = list(nested_writes(node, edge.src_conn))
+        if writes and all(
+            memlet.wcr is None and not (isinstance(source, nodes.Tasklet) and source.language == dtypes.Language.CPP)
+            for source, memlet in writes
+        ):
+            raise cgx.CodegenError(
+                f'The write-conflict resolution of edge "{edge}" is lost: no write of "{edge.src_conn}" inside nested '
+                f'SDFG "{node.label}" has one, so it would overwrite "{edge.data.data}". Put the resolution on the '
+                "memlet of the write inside the nested SDFG"
+            )
 
 
 def _check_range_conflicts(subset, a, itersym, b, step):
