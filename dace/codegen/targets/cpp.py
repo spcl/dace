@@ -771,10 +771,11 @@ def writes_into(state: SDFGState, written: nodes.AccessNode) -> Iterable[tuple[n
 
 def check_nested_output_wcr(state: SDFGState, node: nodes.NestedSDFG) -> None:
     """Refuses an output edge of ``node`` with a write-conflict resolution that no write inside has: conflicts are
-    resolved at the write, so the nested SDFG would overwrite the target. A connector that a C++ tasklet writes is
-    accepted, as the tasklet may update the target itself."""
+    resolved at the write, so the nested SDFG would overwrite the target. Accepted are a connector that a C++ tasklet
+    writes and a target that the nested SDFG also reads, as it may update the target itself."""
+    read = {edge.data.data for edge in state.in_edges(node) if not edge.data.is_empty()}
     for edge in state.out_edges(node):
-        if edge.data.is_empty() or edge.data.wcr is None:
+        if edge.data.is_empty() or edge.data.wcr is None or edge.data.data in read:
             continue
         writes = list(nested_writes(node, edge.src_conn))
         if writes and all(

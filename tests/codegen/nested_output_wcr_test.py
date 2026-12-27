@@ -70,6 +70,20 @@ def test_a_cpp_tasklet_that_updates_the_target_itself_is_accepted():
     assert run_on_ten(accumulate_two(None, through_map=False, body_code="v[0] += 2.0;")) == 12.0
 
 
+def test_a_body_that_reads_the_target_and_adds_to_it_is_accepted():
+    sdfg = accumulate_two(None, through_map=False)
+    state = sdfg.start_state
+    (node,) = [n for n in state.nodes() if isinstance(n, dace.nodes.NestedSDFG)]
+    body = node.sdfg.start_state
+    (tasklet,) = [n for n in body.nodes() if isinstance(n, dace.nodes.Tasklet)]
+    tasklet.code.as_string = "v = old + 2.0"
+    tasklet.add_in_connector("old")
+    body.add_edge(body.add_read("o"), None, tasklet, "old", dace.Memlet("o[0]"))
+    node.add_in_connector("o", force=True)
+    state.add_edge(state.add_read("A"), None, node, "o", dace.Memlet("A[0]"))
+    assert run_on_ten(sdfg) == 12.0
+
+
 if __name__ == "__main__":
     for implementation in ("legacy", "experimental_readable"):
         test_a_resolution_on_the_output_edge_alone_is_refused_by_code_generation(False, implementation)
@@ -78,3 +92,4 @@ if __name__ == "__main__":
     test_a_resolution_on_the_write_and_on_the_output_edge_accumulates(True, 16.0)
     test_a_resolution_moved_off_the_nested_sdfg_edge_accumulates()
     test_a_cpp_tasklet_that_updates_the_target_itself_is_accepted()
+    test_a_body_that_reads_the_target_and_adds_to_it_is_accepted()
