@@ -8,6 +8,7 @@ there (``a = first if i == start else 0``), one test ahead of the loop settles a
 once per named iteration and once for the others.
 """
 
+import ast
 import itertools
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -131,9 +132,54 @@ def holding_condition(loop: LoopRegion, read: MissedRead, by_value: Callable[[st
     if not least:
         return None
     met = [f"({' and '.join(f'({order})' for order in sorted(choice)) or 'True'})" for choice in least]
-    reached = [by_value(condition) for condition in reaching_conditions(loop, read)]
-    never = [f"not ({text})" for text in reached if text is not None and fixed_ahead(loop, text)]
-    return " or ".join([*met, *never])
+    never, complete = unreached(loop, read, by_value)
+    # A bound may be read from an array, where the program indexes it only under the conditions of the read: such a
+    # choice stands behind them, all of them
+    indexed = [any(may_overrun(loop.sdfg, order) for order in choice) for choice in least]
+    met = [
+        f"({' and '.join(f'({order})' for order in sorted(choice)) or 'True'})"
+        for choice, reads in zip(least, indexed)
+        if complete or not reads
+    ]
+    stated_never = [] if never is None else [never]
+    return " or ".join([*stated_never, *met] if any(indexed) else [*met, *stated_never]) or None
+
+
+def may_overrun(sdfg: SDFG, text: str) -> bool:
+    """Whether ``text`` indexes an array at a position that may lie outside of it: one that is not a number inside."""
+    for node in ast.walk(ast.parse(text, mode="eval")):
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            index = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            for position, size in zip(index, sdfg.arrays[node.value.id].shape):
+                number = isinstance(position, ast.Constant) and isinstance(position.value, int)
+                if not number or not (symbolic.pystr_to_symbolic(size) > position.value) == True:
+                    return True
+    return False
+
+
+def unreached(loop: LoopRegion, read: MissedRead, stated: Callable[[str], str | None]) -> tuple[str | None, bool]:
+    """``(test, complete)``: the test that some condition of the ``read`` fails, or ``None`` if none can be stated ahead
+    of ``loop``, and whether it tests every condition. ``stated`` writes a condition as it is tested there.
+
+    The test is one conjunction, outer condition first: an inner one may index out of bounds where an outer one fails.
+    So one that may index out of bounds is left out unless every condition around it is tested before it, and one of a nested
+    SDFG always: the maps and loops around it in there are not among the conditions."""
+    around, nested = reaching_conditions(loop, read)
+    tested: list[str] = []
+    complete = True
+    for position, condition in enumerate([*around, *nested]):
+        text = None if condition is None else stated(condition)
+        if text == "True":
+            continue
+        ordered_here = complete and position < len(around)
+        if text is not None and fixed_ahead(loop, text) and (ordered_here or not may_overrun(loop.sdfg, text)):
+            tested.append(text)
+        else:
+            complete = False
+    if not tested:
+        return None, complete
+    conjunction = tested[0] if len(tested) == 1 else " and ".join(f"({text})" for text in tested)
+    return f"not ({conjunction})", complete
 
 
 def candidates(boxes: list[subsets.Range]) -> list[tuple[subsets.Range, list[Order]]]:
@@ -178,12 +224,13 @@ def ahead_of_loop(
         # The iteration ``value`` may lie outside the loop, or skip the read
         ends = [(value, start), (last, value)]
         skipped = [f"({symbolic.symstr(a)}) < ({symbolic.symstr(b)})" for a, b in ends if a != b]
-        for condition in reaching_conditions(loop, read):
+
+        def at_iteration(condition: str) -> str | None:
             text = by_value(condition)
-            if text is not None:
-                at_value = symbolic.pystr_to_symbolic(text).subs(counter, value)
-                if at_value != sympy.true and fixed_ahead(loop, symbolic.symstr(at_value)):
-                    skipped.append(f"not ({symbolic.symstr(at_value)})")
+            return None if text is None else symbolic.symstr(symbolic.pystr_to_symbolic(text).subs(counter, value))
+
+        never, unused_complete = unreached(loop, read, at_iteration)
+        skipped += [] if never is None else [never]
         there = ordered(low.subs(counter, value), high.subs(counter, value))
         clauses.append("True" if there == "True" else " or ".join([*skipped, there]))
     clauses = [clause for clause in dict.fromkeys(clauses) if clause != "True"]
@@ -212,21 +259,36 @@ def ordered(low: sympy.Expr, high: sympy.Expr) -> str:
     return f"({' or '.join(arms)})"
 
 
-def reaching_conditions(loop: LoopRegion, read: MissedRead) -> list[str]:
-    """Conditions that hold wherever ``loop`` makes the ``read``: those of the branches around its state, and those a
-    nested SDFG tests before it."""
-    found = sorted(loop_to_map.nested_guards(read.state, [read.edge], write=False))
+def reaching_conditions(loop: LoopRegion, read: MissedRead) -> tuple[list[str | None], list[str]]:
+    """Conditions that hold wherever ``loop`` makes the ``read``: those of the branches around its state and that the
+    loops around it run, outermost first, and those a nested SDFG tests before it. ``None`` stands for a loop that no
+    condition describes."""
+    around: list[str | None] = []
     block: ControlFlowBlock = read.state
     while block is not loop:
         parent = block.parent_graph
         if isinstance(parent, ConditionalBlock):
+            level: list[str | None] = []
             for condition, branch in parent.branches:
                 if branch is block:
-                    found += [] if condition is None else [condition.as_string]
+                    level += [] if condition is None else [condition.as_string]
                     break
-                found.append(f"not ({condition.as_string})")
+                level.append(f"not ({condition.as_string})")
+            around = level + around
+        elif isinstance(parent, LoopRegion) and parent is not loop:
+            around = [runs(parent), *around]
         block = parent
-    return found
+    return around, sorted(loop_to_map.nested_guards(read.state, [read.edge], write=False))
+
+
+def runs(loop: LoopRegion) -> str | None:
+    """The condition that ``loop`` makes a trip."""
+    start, last = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
+    stride = loop_analysis.get_loop_stride(loop)
+    if start is None or last is None or stride is None or not (stride.is_positive or stride.is_negative):
+        return None
+    low, high = (start, last) if stride.is_positive else (last, start)
+    return f"({symbolic.symstr(low)}) <= ({symbolic.symstr(high)})"
 
 
 def fixed_ahead(loop: LoopRegion, text: str) -> bool:
