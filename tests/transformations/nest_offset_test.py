@@ -235,6 +235,31 @@ def test_loads_of_a_nest_name_the_container_element():
     assert "t[" not in str(access.guard)
 
 
+# Reproducer (never remove): code generation lowered a mapped load onto a connector that counts from another origin
+def test_mapped_load_reads_the_element_it_names():
+    sdfg = dace.SDFG("mapped_load")
+    sdfg.add_array("idx", [8], dace.int64)
+    sdfg.add_array("B", [8], dace.int64)
+    sdfg.add_array("C", [8], dace.int64)
+    inner = dace.SDFG("body")
+    inner.add_symbol("s", dace.int64)
+    inner.add_array("t", [8], dace.int64, offset=[1])
+    inner.add_array("o", [8], dace.int64)
+    inner.add_array("p", [8], dace.int64)
+    body = inner.add_state()
+    body.add_nedge(body.add_read("t"), body.add_write("p"), Memlet("t[0:7]", other_subset="0:7"))
+    tasklet = body.add_tasklet("t", {}, {"y"}, "y = s")
+    body.add_edge(tasklet, "y", body.add_write("o"), None, Memlet("o[0]"))
+    state = sdfg.add_state()
+    nest = state.add_nested_sdfg(inner, {"t"}, {"o", "p"}, {"s": "idx[2]"})
+    state.add_edge(state.add_read("idx"), None, nest, "t", Memlet("idx[0:8]"))
+    state.add_edge(nest, "o", state.add_write("B"), None, Memlet("B[0:8]"))
+    state.add_edge(nest, "p", state.add_write("C"), None, Memlet("C[0:8]"))
+    b = np.zeros(8, np.int64)
+    sdfg(idx=np.arange(8, dtype=np.int64) * 10, B=b, C=np.zeros(8, np.int64))
+    assert b[0] == 20
+
+
 # Reproducer (never remove): the level schedule proof took a nest's column read for the neighboring entry
 def test_level_schedule_reads_the_column_entry_the_nest_reads():
     sdfg = dace.SDFG("level_reads")
@@ -293,5 +318,6 @@ if __name__ == "__main__":
     test_kernel_read_through_a_shifted_connector_names_the_container_element()
     test_class_hint_sees_a_chain_hidden_by_offsets()
     test_loads_of_a_nest_name_the_container_element()
+    test_mapped_load_reads_the_element_it_names()
     test_level_schedule_reads_the_column_entry_the_nest_reads()
     test_inlining_a_shifted_connector_keeps_its_element()
