@@ -11,6 +11,9 @@ For an exclusive scan with identity ``e``::
 
     out[k] = e + in[0] + ... + in[k-1]      for k in 0..N-1  (out[0] == e)
 
+A wired ``_scan_init`` enters either form as the accumulator's first value: the inclusive scan folds it before
+``in[0]``, the exclusive one writes it to ``out[0]`` in place of ``e``.
+
 This is the canonical *parallel-prefix* primitive: a true scan keeps every
 partial sum visible, so a downstream consumer can read any ``out[k]``. It is
 *not* equivalent to a single ``Reduce`` -- that collapses to one scalar and
@@ -887,7 +890,8 @@ class ExpandSequential(ExpandTransformation):
                 f"{OUTPUT_CONNECTOR_NAME}, (long)({n_expr}), (long)({sym2cpp(node.stride)}){seeds});"
             )
         elif node.exclusive:
-            body = single_block_scan_call(node.op, True, n_expr, _identity_expr(node, out_desc))
+            seed = INIT_CONNECTOR_NAME if _has_init(node) else _identity_expr(node, out_desc)
+            body = single_block_scan_call(node.op, True, n_expr, seed)
         elif _has_init(node):
             # Inclusive with an explicit init: ``out[k] = init OP in[0] OP ... OP in[k]``. The seed
             # is the accumulator's entry value, which the inscan prefix carries.
@@ -974,8 +978,7 @@ def position_loop(nsdfg: dace.SDFG, node: "Scan", accs: list[str], bounds: tuple
 def chain_seed(node: "Scan", chain: int) -> str:
     """How a unit-stride chain seeds its accumulator, per :func:`seed_state`: the wired init, the identity, or
     -- inclusive ``min`` / ``max`` with neither -- the first element, which the combine then leaves alone."""
-    # a single exclusive chain seeds from its identity, not its init, exactly as the sequential loop does
-    if _has_init(node, chain) and not (node.chains == 1 and node.exclusive):
+    if _has_init(node, chain):
         return "init"
     if node.op is ScanOp.AFFINE:
         return "0"
@@ -1226,7 +1229,7 @@ class ExpandCPU(ExpandTransformation):
                 f"{INPUT_CONNECTOR_NAME}, {OUTPUT_CONNECTOR_NAME}, ({n_expr}), ({stride_expr}){seeds});"
             )
         elif node.exclusive:
-            seed = _identity_expr(node, out_desc)
+            seed = INIT_CONNECTOR_NAME if _has_init(node) else _identity_expr(node, out_desc)
             call = (
                 f"::dace::scan::exclusive_{suffix}("
                 f"{INPUT_CONNECTOR_NAME}, {INPUT_CONNECTOR_NAME} + ({n_expr}), "
@@ -1486,7 +1489,8 @@ def block_refusal(node: "Scan", state: dace.SDFGState | None = None, sdfg: dace.
         return "an exclusive scan has unit stride."
     if strided and node.op is not ScanOp.AFFINE and _has_init(node):
         return "a strided scan of a scalar op takes no ``_scan_init``."
-    if node.exclusive and node.identity is None and _OP_TO_IDENTITY_CPP[node.op] is None:
+    unseeded = any(not _has_init(node, chain) for chain in range(node.chains))
+    if node.exclusive and unseeded and node.identity is None and _OP_TO_IDENTITY_CPP[node.op] is None:
         return f"an exclusive {node.op.value!r} scan needs an ``identity``."
     if state is None:
         return None
@@ -1777,7 +1781,25 @@ class ExpandCUDA(ExpandTransformation):
         for chain in range(node.chains):
             in_conn, out_conn = in_connector(chain), out_connector(chain)
             seed_param, seed_expr, seed_actual, seed_prologue = "", "", "", ""
-            if node.exclusive:
+            if node.exclusive and _has_init(node, chain):
+                # The seed has the output's type (validated). cub takes it by value, so a device-resident one is
+                # read back on the scan's stream, after whatever wrote it
+                desc = required(seed_desc(node, state, sdfg, chain))
+                call = "ExclusiveScan"
+                extra = ", __sc_seed"
+                seed_actual = f", {init_connector(chain)}"
+                if desc.storage in GPU_RESIDENT_STORAGES:
+                    seed_param = f", const {out_ctype}* __sc_init"
+                    seed_prologue = (
+                        f"    {out_ctype} __sc_seed;\n"
+                        f"    gpuError_t _sc_read = gpuMemcpyAsync(&__sc_seed, __sc_init, sizeof({out_ctype}), "
+                        f"gpuMemcpyDeviceToHost, __sc_stream);\n"
+                        f"    if (_sc_read == gpuSuccess) _sc_read = gpuStreamSynchronize(__sc_stream);\n"
+                        f"    if (_sc_read != gpuSuccess) return _sc_read;\n"
+                    )
+                else:
+                    seed_param = f", {out_ctype} __sc_seed"
+            elif node.exclusive:
                 # The OUTPUT descriptor, not the input: this argument is what fixes cub's accumulator
                 # width, and on a widening scan the accumulator is the output's type.
                 seed_expr = _identity_expr(node, out_desc)

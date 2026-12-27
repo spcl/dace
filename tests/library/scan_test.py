@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.codegen import cpf
 from dace.libraries.standard.nodes.scan import (
     INPUT_CONNECTOR_NAME,
     OUTPUT_CONNECTOR_NAME,
@@ -24,6 +25,7 @@ from dace.libraries.standard.nodes.scan import (
     init_connector,
     out_connector,
 )
+from tests.codegen.cpf.conftest import build_standalone, call_standalone
 
 
 def _safe_label(s: str) -> str:
@@ -540,6 +542,57 @@ def test_first_gpu_auto_expansion_carries_the_cub_environment():
 
     (expanded,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.CodeNode) and n.label == "scan"]
     assert any(env.endswith("ScanScratch") for env in expanded.environments)
+
+
+def seeded_exclusive(op: ScanOp, implementation: str, n: int, storage=dace.StorageType.Default) -> dace.SDFG:
+    """One exclusive scan of ``arr_in`` with its ``_scan_init`` wired to ``seed``; ``implementation`` ``"CPU in a
+    loop"`` is ``CPU`` on a sequential schedule."""
+    sdfg = dace.SDFG(f"excl_init_{op.value}_{_safe_label(implementation).replace('(', '').replace(')', '')}_{n}")
+    for name, size in (("arr_in", n), ("arr_out", n), ("seed", 1)):
+        sdfg.add_array(name, [size], dace.float64, storage=storage)
+    state = sdfg.add_state("scan")
+    node = Scan("Scan", op=op, exclusive=True)
+    node.implementation = "CPU" if implementation == "CPU in a loop" else implementation
+    if implementation == "CPU in a loop":
+        node.schedule = dace.ScheduleType.Sequential
+    node.add_in_connector(init_connector())
+    state.add_node(node)
+    state.add_edge(state.add_read("arr_in"), None, node, INPUT_CONNECTOR_NAME, dace.Memlet(f"arr_in[0:{n}]"))
+    state.add_edge(state.add_read("seed"), None, node, init_connector(), dace.Memlet("seed[0]"))
+    state.add_edge(node, OUTPUT_CONNECTOR_NAME, state.add_write("arr_out"), None, dace.Memlet(f"arr_out[0:{n}]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): an exclusive scan wrote its identity to out[0] and dropped a wired _scan_init (1.2.0)
+@pytest.mark.parametrize("implementation", ["CPU", "CPU in a loop", "Auto", "pure", "sequential"])
+@pytest.mark.parametrize("op,expected", [(ScanOp.SUM, [10, 11, 13, 16, 20]), (ScanOp.MIN, [3, 1, 1, 1, 1])])
+@pytest.mark.parametrize("n", [1, 5])
+def test_an_exclusive_scan_starts_at_its_init(implementation: str, op: ScanOp, expected: list, n: int):
+    sut = seeded_exclusive(op, implementation, n)
+    out = np.zeros(n)
+    sut(arr_in=np.arange(1.0, n + 1), arr_out=out, seed=np.array([expected[0]], dtype=float))
+    np.testing.assert_array_equal(out, expected[:n])
+
+
+@pytest.mark.parametrize("language", ["c", "c++"])
+def test_an_exclusive_scan_in_a_standalone_unit_starts_at_its_init(language: str):
+    sut = seeded_exclusive(ScanOp.SUM, "CPU", 5)
+    library = build_standalone(cpf.render(sut, language=language).code, name=sut.name, language=language)
+    out = np.zeros(5)
+    call_standalone(library, sut, {"arr_in": np.arange(1.0, 6.0), "arr_out": out, "seed": np.array([10.0])})
+    np.testing.assert_array_equal(out, [10, 11, 13, 16, 20])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("n", [1, 5])
+def test_a_device_exclusive_scan_starts_at_its_init(n: int):
+    import cupy as cp
+
+    sut = seeded_exclusive(ScanOp.SUM, "CUDA", n, storage=dace.StorageType.GPU_Global)
+    out = cp.zeros(n)
+    sut(arr_in=cp.arange(1.0, n + 1), arr_out=out, seed=cp.array([10.0]))
+    np.testing.assert_array_equal(out.get(), [10, 11, 13, 16, 20][:n])
 
 
 if __name__ == "__main__":
