@@ -699,6 +699,13 @@ class OffloadToAccelerator(ppl.Pass):
         loads = self.entry_loads(sdfg, written)
         # The level's own interstate edges run every time: what they index is host use as well
         host |= OrderedSet(name for edge in sdfg.edges() for name in edge.data.used_arrays(sdfg.arrays))
+        # Loads that each run exactly once transfer their own elements: a whole-container copy would move more
+        once = {
+            name: edges
+            for name, edges in loads.items()
+            if name not in host and not any(self.load_shares_a_copy(state, edge) for state, edge in edges)
+        }
+        loads = {name: edges for name, edges in loads.items() if name not in once}
         moved: OrderedSet[str] = OrderedSet()
         duplicated: OrderedSet[str] = OrderedSet()
         for name, desc in sdfg.arrays.items():
@@ -711,17 +718,24 @@ class OffloadToAccelerator(ppl.Pass):
                     moved.add(name)
             elif used_on_host and name not in written:
                 duplicated.add(name)
-        if not moved and not duplicated:
+        if moved or duplicated:
+            self.stage_on_host(sdfg, moved, written, duplicated)
+            entry = sdfg.start_block
+        elif once:
+            entry = sdfg.add_state_before(sdfg.start_block, "copy_element_loads", is_start_block=True)
+        else:
             return
 
-        self.stage_on_host(sdfg, moved, written, duplicated)
-        entry = self._entry_copy_state = sdfg.start_block
+        self._entry_copy_state = entry
         self._entry_host_copies |= OrderedSet(self._get_host_name(name) for name in moved | duplicated)
         # Read on both sides and written by neither: one entry copy serves all host reads (per-state renaming).
         self._read_only_duplicates |= duplicated
         for name, edges in loads.items():
             for state, edge in edges:
                 self.load_from_host(sdfg, entry, state, edge, self._get_host_name(name))
+        for name, edges in once.items():
+            for state, edge in edges:
+                self.load_from_host(sdfg, entry, state, edge, name)
         # Copy states are new blocks, so later steps use the refreshed scope cache.
         self.cache_scopes(sdfg)
 
@@ -756,6 +770,20 @@ class OffloadToAccelerator(ppl.Pass):
                         if runs_on_every_path(state) and any(loads):
                             unconditional.add(name)
         return {name: edges for name, edges in found.items() if name in unconditional}
+
+    def load_shares_a_copy(self, state: SDFGState, edge: MultiConnectorEdge) -> bool:
+        """Whether a load behind ``edge`` can run more than once (loop, map, nested SDFG) or sits under a guard, so
+        a copy made at entry serves it."""
+        region = state.parent_graph
+        while not isinstance(region, SDFG):
+            if isinstance(region, LoopRegion):
+                return True
+            region = region.parent_graph
+        scopes = state.scope_dict()
+        return not runs_on_every_path(state) or any(
+            scopes[leaf.dst] is not None or isinstance(leaf.dst, nodes.NestedSDFG)
+            for leaf in state.memlet_tree(edge).leaves()
+        )
 
     def loads_element(
         self, state: SDFGState, path: list[MultiConnectorEdge], arguments: AbstractSet[str]
@@ -801,9 +829,9 @@ class OffloadToAccelerator(ppl.Pass):
     def load_from_host(
         self, sdfg: SDFG, entry: SDFGState, state: SDFGState, edge: MultiConnectorEdge, host_name: str
     ) -> None:
-        """Point the element loads behind ``edge`` (:meth:`entry_loads`) at ``host_name``, and move a load into a
-        scalar nothing else writes to ``entry``, where the host copy is made. A guarded load stays where it is:
-        the element it reads need not exist when its guard fails."""
+        """Point the element loads behind ``edge`` (:meth:`entry_loads`) at ``host_name`` (the argument itself for one
+        that gets no host copy), and move a load into a scalar nothing else writes to ``entry``. A guarded load stays
+        where it is: the element it reads need not exist when its guard fails."""
         tree = state.memlet_tree(edge)
         nested = [path_edge for path_edge in tree if isinstance(path_edge.dst, nodes.NestedSDFG)]
         source, target = edge.src, edge.dst
@@ -824,7 +852,8 @@ class OffloadToAccelerator(ppl.Pass):
         writers = [s for s in sdfg.states() for n in s.data_nodes() if n.data == target.data and s.in_degree(n)]
         if len(writers) != 1 or state.in_degree(target) != 1:
             return
-        copied = next(node for node in entry.data_nodes() if node.data == host_name and entry.in_degree(node))
+        copies = [node for node in entry.data_nodes() if node.data == host_name and entry.in_degree(node)]
+        copied = copies[0] if copies else entry.add_access(host_name)
         entry.add_edge(copied, None, entry.add_access(target.data), None, edge.data)
         state.remove_edge(edge)
         for node in (source, target):

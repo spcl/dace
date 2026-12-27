@@ -2007,6 +2007,40 @@ def test_an_optional_argument_is_not_read_at_entry():
     assert "table" not in copied_at_entry(sdfg)
 
 
+# Reproducer (never remove): one element of an array the kernels read was loaded through a host copy of the whole
+# array (fission_dep_then_indep, 18x slower than 1.1.10 on an RTX 3090)
+def test_an_element_load_that_runs_once_copies_no_more_than_its_element():
+    sdfg = dace.SDFG("first_element")
+    sdfg.add_array("x", [20], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("y", [20], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("first", [1], dace.float64)
+    sdfg.add_scalar("head", dace.float64, transient=True)
+    state = sdfg.add_state("s")
+    state.add_mapped_tasklet(
+        "scale",
+        {"i": "0:20"},
+        {"a": dace.Memlet("x[i]")},
+        "b = 2 * a",
+        {"b": dace.Memlet("y[i]")},
+        external_edges=True,
+        schedule=dace.ScheduleType.GPU_Device,
+    )
+    head = state.add_access("head")
+    state.add_edge(state.add_read("x"), None, head, None, dace.Memlet("x[0]"))
+    state.add_edge(head, None, state.add_write("first"), None, dace.Memlet("first[0]"))
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    copies = [
+        edge.data
+        for state in sdfg.states()
+        for edge in state.edges()
+        if isinstance(edge.src, nodes.AccessNode) and edge.src.data == "x" and isinstance(edge.dst, nodes.AccessNode)
+    ]
+    assert copies and all(memlet.subset.num_elements() == 1 for memlet in copies), copies
+
+
 def guarded_load_sdfg() -> dace.SDFG:
     """``s = A[0]`` always and ``if n > 5: t = A[5]``, beside a kernel over ``B``."""
     sdfg = dace.SDFG("guarded_load")
