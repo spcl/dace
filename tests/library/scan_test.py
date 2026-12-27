@@ -618,8 +618,11 @@ def test_one_element_affine_scan_with_a_strided_seed(implementation: str):
     node.implementation = implementation
     node.add_in_connector(init_connector())
     state.add_node(node)
-    for name, connector, size in (("arr_in", INPUT_CONNECTOR_NAME, 1), ("coef", coef_connector(), 1),
-                                  ("seed", init_connector(), 3)):
+    for name, connector, size in (
+        ("arr_in", INPUT_CONNECTOR_NAME, 1),
+        ("coef", coef_connector(), 1),
+        ("seed", init_connector(), 3),
+    ):
         state.add_edge(state.add_read(name), None, node, connector, dace.Memlet(f"{name}[0:{size}]"))
     state.add_edge(node, OUTPUT_CONNECTOR_NAME, state.add_write("arr_out"), None, dace.Memlet("arr_out[0:1]"))
     out = np.zeros(1, np.int64)

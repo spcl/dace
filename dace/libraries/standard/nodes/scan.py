@@ -608,7 +608,9 @@ def device_one_element_scan(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG
     nsdfg = dace.SDFG(f"{node.label}_one")
     seeds = nsdfg.add_state(f"{node.label}_seeds")
     kernel = nsdfg.add_state_after(seeds, f"{node.label}_kernel")
-    tasklet = degenerate_affine_tasklet(node, state) if node.op is ScanOp.AFFINE else degenerate_scan_tasklet(node, state)
+    tasklet = (
+        degenerate_affine_tasklet(node, state) if node.op is ScanOp.AFFINE else degenerate_scan_tasklet(node, state)
+    )
     kernel.add_node(tasklet)
     edges = state.in_edges(node) + state.out_edges(node)
     (one,) = free_parameters(["scan_one"], [sdfg.arrays[required(e.data.data)] for e in edges])

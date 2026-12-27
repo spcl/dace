@@ -133,7 +133,6 @@ def holding_condition(loop: LoopRegion, read: MissedRead, by_value: Callable[[st
         return None
     met = [f"({' and '.join(f'({order})' for order in sorted(choice)) or 'True'})" for choice in least]
     never, unused_complete = unreached(loop, read, by_value)
-    met = [f"({' and '.join(f'({order})' for order in sorted(choice)) or 'True'})" for choice in least]
     stated_never = [] if never is None else [never]
     # A bound read from an array for every iteration alike is indexed only behind the conditions of the read
     indexed = any(may_overrun(loop.sdfg, order) for choice in least for order in choice)
