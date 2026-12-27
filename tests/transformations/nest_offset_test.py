@@ -8,7 +8,7 @@ import dace
 from dace import Memlet, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.interstate import LoopToMap, MoveLoopIntoMap
+from dace.transformation.interstate import InlineSDFG, LoopToMap, MoveLoopIntoMap
 from dace.transformation.interstate.move_loop_into_map import map_accesses
 from dace.transformation.passes.analysis.element_ranges import element_ranges
 from dace.transformation.passes.loop_range_reduction import LoopRangeReduction
@@ -192,6 +192,25 @@ def test_kernel_read_through_a_shifted_connector_names_the_container_element():
     assert (container, [str(i) for i in index]) == ("T", ["j + 1"])
 
 
+# Reproducer (never remove): InlineSDFG made a shifted connector a view of the edge's subset, not of the container
+def test_inlining_a_shifted_connector_keeps_its_element():
+    sdfg = dace.SDFG("inline_shifted")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    inner = dace.SDFG("body")
+    inner.add_array("a", [N], dace.float64, offset=[1])
+    inner.add_array("o", [N], dace.float64)
+    add_increment(inner.add_state(), "a[5]", "o[0]")
+    state = sdfg.add_state()
+    nest = state.add_nested_sdfg(inner, {"a"}, {"o"})
+    state.add_edge(state.add_read("A"), None, nest, "a", Memlet(f"A[2:{N - 1}]"))
+    state.add_edge(nest, "o", state.add_write("B"), None, Memlet(f"B[0:{N}]"))
+    assert sdfg.apply_transformations_repeated(InlineSDFG) == 1
+    a, b = np.arange(N, dtype=np.float64), np.zeros(N)
+    sdfg(A=a, B=b)
+    assert b[0] == 7
+
+
 if __name__ == "__main__":
     test_loop_to_map_keeps_a_chain_hidden_by_offsets()
     test_loop_to_map_still_maps_an_in_place_update_through_shifted_descriptors()
@@ -200,3 +219,4 @@ if __name__ == "__main__":
     test_range_reduction_reads_a_shifted_table_where_the_nest_does()
     test_element_ranges_reads_through_a_shifted_connector()
     test_kernel_read_through_a_shifted_connector_names_the_container_element()
+    test_inlining_a_shifted_connector_keeps_its_element()
