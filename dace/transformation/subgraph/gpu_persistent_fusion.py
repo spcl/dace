@@ -274,14 +274,16 @@ class GPUPersistentKernel(SubgraphTransformation):
             else:
                 kernel_args_write.add(data)
 
-        # A kernel's thread keeps host data in a local that ends with the kernel: what only kernels touch outside this
-        # one has to live in device memory to reach them
+        # A kernel cannot address a host array: what no host code touches outside this kernel lives in device memory
+        from dace.transformation.passes.analysis.loop_analysis import control_reads  # Avoid import loop
+
+        read_by_host = control_reads(sdfg)
         for data in kernel_args_write:
             desc = sdfg.arrays[data]
             accesses = [(s, n) for s in sdfg.states() for n in s.data_nodes() if n.data == data]
             if (
-                accesses
-                and desc.transient
+                desc.transient
+                and data not in read_by_host
                 and desc.storage in (StorageType.Default, StorageType.CPU_Heap)
                 and type(desc) is dace.data.Array
                 and all(self.reached_from_kernel(s, n) for s, n in accesses)
