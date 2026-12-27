@@ -47,9 +47,7 @@ def test_independent_scans_of_a_thread_run_one_after_the_other(program, loops: i
     assert sum(isinstance(r, LoopRegion) for r in sdfg.all_control_flow_regions(recursive=True)) == loops
     entries = [node for node, state in sdfg.all_nodes_recursive() if isinstance(node, MapEntry)]
     kernels = [entry.map for entry in entries if entry.map.schedule in GPU_SCHEDULES]
-    assert [len(kernel.params) for kernel in kernels] == [2, 2], (
-        "a kernel and its thread block, over both parallel axes"
-    )
+    assert [len(kernel.params) for kernel in kernels] == [2], "one kernel over both parallel axes"
 
 
 @pytest.mark.gpu

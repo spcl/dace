@@ -325,12 +325,11 @@ def test_an_inner_reduction_runs_across_the_lanes_of_one_block():
 
 def test_an_inner_reduction_the_kernel_threads_coalesce_is_each_threads_loop():
     """GEMM's ``k`` reads ``B[k, j]`` a row apart, while the kernel's threads over ``j`` read ``B`` and ``C``
-    adjacently: the block's threads tile the output, each walks ``k`` itself, and no lanes fold partials."""
+    adjacently: the kernel's threads are the output, each walks ``k`` itself, and no lanes fold partials."""
     sdfg = canonical_gpu(gemm_abs)
     kernels = maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_Device)
-    tiles = maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
-    assert len(kernels) == 1 and len(tiles) == 1
-    assert len(tiles[0].map.params) == len(kernels[0].map.params) == 2
+    assert len(kernels) == 1 and kernels[0].map.params == ["i", "j"]
+    assert not maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
     code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
     assert "gpucub::BlockReduce" not in code
 
