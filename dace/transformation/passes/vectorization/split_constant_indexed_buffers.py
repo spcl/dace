@@ -15,6 +15,7 @@ import sympy
 from ordered_set import OrderedSet
 
 from dace import data, properties, subsets
+from dace import graphlib as nx
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState, nodes, propagation
@@ -419,6 +420,18 @@ def split_buffer(
         for (key, element), piece in per_node.items():
             if key == id(node) and state.out_degree(piece) == 0:
                 state.add_nedge(piece, state.exit_node(entry), Memlet())
+    # One access node held every element, so what wrote it ran before all that read it. The pieces order only their own
+    # readers: the order of the others may rest on the buffer (rk4_ensemble, ``u`` read before its new value is stored)
+    for state, node in accesses:
+        pieces = [piece for (key, element), piece in per_node.items() if key == id(node)]
+        readers = OrderedSet(e.dst for piece in pieces for e in state.out_edges(piece))
+        for piece in pieces:
+            if state.in_degree(piece) == 0:
+                continue
+            reached = nx.descendants(state.nx, piece)
+            for reader in readers:
+                if reader not in reached:
+                    state.add_nedge(piece, reader, Memlet())
     for state, node in accesses:
         state.remove_node(node)
     sdfg.remove_data(name, validate=False)

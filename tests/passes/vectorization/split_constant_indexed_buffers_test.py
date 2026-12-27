@@ -1,9 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``SplitConstantIndexedBuffers``: a small buffer accessed at constant elements becomes one scalar per element."""
 
 import numpy as np
 
 import dace
+from dace import graphlib as nx
 from dace.sdfg import nodes
 from dace.transformation.passes.vectorization.split_constant_indexed_buffers import (
     SplitConstantIndexedBuffers,
@@ -166,3 +168,32 @@ def test_a_compile_time_constant_buffer_is_left_alone():
     out = np.zeros(2)
     sdfg(out=out)
     np.testing.assert_array_equal(out, [3.0, 5.0])
+
+
+def test_what_wrote_the_buffer_still_runs_before_all_that_read_it():
+    """One access node held both elements, so each writer ran before each reader, and an order between the reader of one
+    element and a write elsewhere in the state may rest on it (rk4_ensemble, ``u`` read before its new value)."""
+    sdfg = dace.SDFG("split_keeps_the_order")
+    sdfg.add_array("a", [2], dace.float64)
+    sdfg.add_array("out", [2], dace.float64)
+    sdfg.add_array("B", [2], dace.float64, transient=True)
+    state = sdfg.add_state()
+    buffer = state.add_access("B")
+    writers, readers = [], []
+    for index in range(2):
+        writer = state.add_tasklet(f"write{index}", {"x"}, {"y"}, "y = x * 2.0")
+        state.add_edge(state.add_read("a"), None, writer, "x", dace.Memlet(f"a[{index}]"))
+        state.add_edge(writer, "y", buffer, None, dace.Memlet(f"B[{index}]"))
+        reader = state.add_tasklet(f"read{index}", {"x"}, {"y"}, "y = x + 1.0")
+        state.add_edge(buffer, None, reader, "x", dace.Memlet(f"B[{index}]"))
+        state.add_edge(reader, "y", state.add_write("out"), None, dace.Memlet(f"out[{index}]"))
+        writers.append(writer)
+        readers.append(reader)
+
+    assert SplitConstantIndexedBuffers().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    for writer in writers:
+        assert set(readers) <= nx.descendants(state.nx, writer)
+    out = np.zeros(2)
+    sdfg(a=np.array([3.0, 5.0]), out=out)
+    np.testing.assert_array_equal(out, [7.0, 11.0])
