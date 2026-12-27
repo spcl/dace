@@ -823,7 +823,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
             if state.degree(dnode) == 0 and dnode not in isolated_nodes:
                 state.remove_node(dnode)
 
-        sdfg._cfg_list = sdfg.reset_cfg_list()
+        sdfg.invalidate_cfg_list()
 
     def _modify_access_to_access(
         self,
