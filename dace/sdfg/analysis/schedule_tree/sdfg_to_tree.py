@@ -7,7 +7,7 @@ import time
 from collections import defaultdict
 
 import dace
-from dace import data, subsets, symbolic, utils
+from dace import data, symbolic, utils
 from dace import graphlib as nx
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import negate_expr
@@ -20,7 +20,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.memlet_utils import MemletReplacer
+from dace.sdfg.memlet_utils import MemletReplacer, unnamed_subset
 from dace.sdfg.propagation import align_memlet
 from dace.sdfg.sdfg import SDFG, InterstateEdge, scope_bound_names
 from dace.sdfg.state import (
@@ -414,14 +414,8 @@ def _prepare_schedule_tree_edges(
                 # A copy node reads its memlet's data and writes its target, whether the path enters or leaves a scope
                 new_memlet = normalize_memlet(sdfg, state, e, src.data)
                 if new_memlet.subset is None:
-                    # The memlet does not name the source side: it starts at zero and has the shape of the target side
-                    other = new_memlet.other_subset
-                    desc = sdfg.arrays[src.data]
-                    if other.dims() == len(desc.shape):
-                        new_memlet.subset = copy.deepcopy(other)
-                        new_memlet.subset.offset(other, True)
-                    else:
-                        new_memlet.subset = subsets.Range.from_array(desc)
+                    # The memlet does not name the source side
+                    new_memlet.subset = unnamed_subset(new_memlet.other_subset, sdfg.arrays[src.data])
                 result[e] = tn.CopyNode(target=dst.data, memlet=new_memlet)
 
             scope = state.entry_node(e.dst if mtree.downwards else e.src)
