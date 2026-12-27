@@ -32,19 +32,26 @@ from dace.frontend.python.nextgen.lowering import parse_cache, registry
 from dace.frontend.python.nextgen.semantics.context import ProgramContext
 from dace.sdfg.copying import StoredSDFG
 
+#: The smallest size of the callees in bytes of Python code for which workers save time. They need the arguments of all
+#: calls, for which the program is lowered twice.
+MINIMUM_CODE_SIZE = 16384
+
+#: Stands for the code of an object that creates its SDFG without a DaCe program
+_CONVERTIBLE_CODE_SIZE = 1024
+
 
 def parse_callees(
     body: list[ast.stmt], context: ProgramContext, create_state: Callable[[], registry.LoweringState]
 ) -> None:
     """
-    Parses the callees of a program in workers, if the configuration allows it and there is more than one.
+    Parses the callees of a program in workers, if the configuration allows it and there is enough work.
 
     :param body: The canonical statements of the program, which are not modified.
     :param context: The context of the program, whose cache of inlined programs is filled.
     :param create_state: Creates a separate lowering state for the program.
     """
     session = parse_session.current_session()
-    if session is None or session.workers is None:
+    if session is None or session.workers is None or _code_size(context.closure, set()) < MINIMUM_CODE_SIZE:
         return
     kind, budget = session.workers
     calls = _find_calls(body, context, create_state) if _number_of_callees(context.closure) > 1 else []
@@ -79,6 +86,24 @@ def parse_callees(
 
 def _task(call: registry.RecordedCall) -> parse_workers.Task:
     return lambda: parse_session.run_call(call.callee, call.convert)
+
+
+def _code_size(closure: SDFGClosure, visited: set[int]) -> int:
+    """
+    The size of the Python code of all programs that a program calls, directly or indirectly.
+
+    :param closure: The closure of the program.
+    :param visited: The ``id`` of each object that was already counted, as each is only parsed once for most arguments.
+    """
+    from dace.frontend.python.parser import DaceProgram  # The parser uses this package
+
+    size = 0
+    for callee, nested in closure.callee_closures.values():
+        if id(callee) not in visited:
+            visited.add(id(callee))
+            size += len(callee.f.__code__.co_code) if isinstance(callee, DaceProgram) else _CONVERTIBLE_CODE_SIZE
+            size += _code_size(nested, visited)
+    return size
 
 
 def _number_of_callees(closure: SDFGClosure) -> int:

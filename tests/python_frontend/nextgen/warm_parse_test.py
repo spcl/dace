@@ -10,6 +10,7 @@ import numpy as np
 
 import dace
 from dace.frontend.python import nextgen, parse_workers
+from dace.frontend.python.nextgen.lowering import parallel_calls
 from dace.frontend.python.nextgen.lowering.rules import calls
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -27,6 +28,7 @@ class _ParseRecorder:
         self.calls = []
         original = calls._parse_callee
         # Threads also work in an interpreter with a global interpreter lock, although they do not make it faster
+        monkeypatch.setattr(parallel_calls, "MINIMUM_CODE_SIZE", 0)
         monkeypatch.setattr(parse_workers, "available_worker_kind", lambda: parse_workers.WorkerKind.THREAD)
         monkeypatch.setattr(parse_workers, "configured_jobs", lambda: 4)
 

@@ -2,12 +2,14 @@
 """Tests of programs that do not allow callbacks to the Python interpreter (``no_callbacks=True``)."""
 
 import warnings
+from unittest import mock
 
 import numpy as np
 import pytest
 
 import dace
 from dace.frontend.python.common import CallbackNotAllowedError
+from dace.frontend.python.nextgen.lowering import parallel_calls
 
 
 def _in_python(function):
@@ -304,7 +306,11 @@ def test_parallel_parsing():
         first(A)
         second(A)
 
-    with dace.config.set_temporary("frontend", "parse_jobs", value=2):
+    with (
+        dace.config.set_temporary("frontend", "parse_jobs", value=2),
+        dace.config.set_temporary("frontend", "parse_workers", value="fork"),
+        mock.patch.object(parallel_calls, "MINIMUM_CODE_SIZE", 0),
+    ):
         with pytest.raises(CallbackNotAllowedError, match=r'strict" was created(.|\n)*_opaque'):
             strict.to_sdfg()
         with pytest.raises(CallbackNotAllowedError, match=r'second" was created(.|\n)*_other'):

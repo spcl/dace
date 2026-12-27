@@ -100,7 +100,8 @@ Caveats and recommendations
 * ``__sdfg__`` is called every time the parent program is parsed. If
   generating the SDFG is expensive, cache it on the object and key the cache
   on the relevant compile-time arguments.
-* If the ``frontend.parse_jobs`` configuration entry is not 1, the
+* If Python has no global interpreter lock, or if the
+  ``frontend.parse_workers`` configuration entry is ``fork``, the
   next-generation Python frontend can call ``__sdfg__`` in a copy of the
   process or in another thread, once per call in the program, and in order
   for calls of the same object. If ``__sdfg__`` parses a DaCe program, it

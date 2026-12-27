@@ -3,8 +3,9 @@
 Workers that run independent parts of parsing at the same time.
 
 Threads of a Python interpreter with a global interpreter lock run Python code one after the other, so the workers are
-processes there: copies of the current process (``fork``), which contain all Python objects of the program and send
-their results back in serialized form. Threads are used if the interpreter has no such lock.
+processes there, if the configuration selects them: copies of the current process (``fork``), which contain all Python
+objects of the program and send their results back in serialized form. Threads are used if the interpreter has no such
+lock.
 
 As in ``make -j``, workers can start workers of their own, and all of them share one limit (see :class:`WorkerBudget`).
 """
@@ -46,11 +47,14 @@ def available_worker_kind() -> WorkerKind | None:
     """
     Selects the kind of workers at run time, since a C extension can enable the global interpreter lock again.
 
-    :return: The kind, or None if everything has to run in the current thread. A process that has other Python threads
-             cannot be copied, as they could hold a lock that no thread releases in the copy.
+    :return: The kind, or None if everything has to run in the current thread. Processes are only used if the
+             configuration selects them (``frontend.parse_workers``). A process that has other Python threads cannot be
+             copied, as they could hold a lock that no thread releases in the copy.
     """
     if sys.version_info >= (3, 13) and not sys._is_gil_enabled():
         return WorkerKind.THREAD
+    if Config.get("frontend", "parse_workers") != "fork":
+        return None
     if sys.platform == "darwin" or "fork" not in multiprocessing.get_all_start_methods():
         return None  # System libraries of macOS do not support copies of a process
     if any(

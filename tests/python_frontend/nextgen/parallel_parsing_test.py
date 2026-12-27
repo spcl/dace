@@ -23,12 +23,20 @@ from dace.sdfg.sdfg import SDFG
 
 SIZE = 8
 
-needs_processes = pytest.mark.skipif(
-    parse_workers.available_worker_kind() is None, reason="This platform or process cannot start worker processes"
-)
+with dace.config.set_temporary("frontend", "parse_workers", value="fork"):
+    needs_processes = pytest.mark.skipif(
+        parse_workers.available_worker_kind() is None, reason="This platform or process cannot start worker processes"
+    )
 all_kinds = pytest.mark.parametrize(
     "kind", [pytest.param(WorkerKind.PROCESS, marks=needs_processes), pytest.param(WorkerKind.THREAD)]
 )
+
+
+@pytest.fixture(autouse=True)
+def use_workers_for_small_programs(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(parallel_calls, "MINIMUM_CODE_SIZE", 0)
+    with dace.config.set_temporary("frontend", "parse_workers", value="fork"):
+        yield
 
 
 class _Workers:
@@ -422,6 +430,64 @@ def test_nested_workers_share_the_limit(kind, tmp_path):
     running = [number for result in results.values() for number in result.value]
     assert len(running) == 16
     assert 1 < max(running) <= jobs
+
+
+def _count_down(field):
+    """A function that calls itself, which runs in Python."""
+    if field[0] > 0:
+        field[0] -= 1
+        _count_down(field)
+
+
+class _Countdown:
+    def __init__(self, factor: float):
+        self.scale = _Scale(factor)
+
+    @dace.method(inline=False)
+    def __call__(self, field):
+        self.scale(field)
+        _count_down(field)
+
+
+@all_kinds
+def test_recursion(monkeypatch, kind):
+    first, second = _Countdown(2.0), _Countdown(3.0)
+
+    @dace.program
+    def program(field):
+        first(field)
+        second(field)
+
+    field = np.arange(3, SIZE + 3, dtype=np.float64)
+    expected_sdfg = program.to_sdfg(field, simplify=False)
+    workers = _Workers(monkeypatch, kind)
+    sdfg = program.to_sdfg(field, simplify=False)
+    assert workers.results >= 2
+    assert len(list(sdfg.all_sdfgs_recursive())) == len(list(expected_sdfg.all_sdfgs_recursive()))
+    assert len(sdfg.callback_mapping) == len(expected_sdfg.callback_mapping) > 0
+
+    expected = field.copy()
+    for factor in (2.0, 3.0):
+        expected = expected * factor + factor / 2
+        expected[0] -= np.ceil(expected[0])
+    program(field)
+    assert np.allclose(field, expected)
+
+
+def test_small_programs_do_not_use_workers(monkeypatch):
+    monkeypatch.setattr(parallel_calls, "MINIMUM_CODE_SIZE", 10000)
+    workers = _Workers(monkeypatch, WorkerKind.THREAD)
+    _Program().__call__.to_sdfg(*_arguments(), simplify=False)
+    assert workers.results == 0
+
+
+@needs_processes
+def test_processes_are_only_used_if_selected():
+    if parse_workers.available_worker_kind() is WorkerKind.THREAD:
+        return
+    assert parse_workers.available_worker_kind() is WorkerKind.PROCESS
+    with dace.config.set_temporary("frontend", "parse_workers", value="auto"):
+        assert parse_workers.available_worker_kind() is None
 
 
 def test_other_threads_prevent_processes():

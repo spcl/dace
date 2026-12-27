@@ -127,12 +127,14 @@ removed. Consequently, a missing feature makes a program slower, but does not ch
 Parsing in parallel
 -------------------
 
-A large program mostly consists of calls to other programs and to objects that create SDFGs. With
-``DACE_frontend_parse_jobs=6``, up to six of them are parsed at the same time (0 uses all cores). The result does not
-depend on this number.
+A large program mostly consists of calls to other programs and to objects that create SDFGs. If Python has no global
+interpreter lock, they are parsed at the same time in threads, by default on all cores. Other versions of Python only do
+this with ``DACE_frontend_parse_workers=fork``. ``DACE_frontend_parse_jobs=6`` limits it to six at a time, and ``1``
+turns it off. The result does not depend on these settings.
 
-``parallel_calls.py`` first lowers the program once without these calls, to find their arguments. ``parse_workers.py``
-then runs the calls in workers: copies of the process (``fork``), or threads if Python has no global interpreter lock.
+``parallel_calls.py`` first lowers the program once without these calls, to find their arguments, unless it is so small
+that this takes longer than it saves. ``parse_workers.py`` then runs the calls in workers: threads, or copies of the
+process (``fork``).
 Workers can start workers for the calls that they find, within the same limit. When the program is lowered, it takes the
 SDFG of a call from the results. If there is none, for example because of an error in the worker, the frontend parses the
 callee as usual, so that errors are the same as well.

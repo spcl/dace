@@ -881,16 +881,26 @@ required:
             parse_jobs:
                 type: int
                 title: Number of parallel parsing jobs
-                default: 1
+                default: 0
                 description: >
                     The largest number of nested programs that are parsed at the
-                    same time, like ``make -j``. 1 parses everything in the
-                    current process, and 0 uses all available cores. Programs
-                    are parsed in copies of the current process, or in threads
-                    if Python has no global interpreter lock. Has no effect if
-                    copies are not supported (Windows and macOS) or if the
-                    program already uses other Python threads. Only used by the
-                    next-generation frontend.
+                    same time, like ``make -j``. 1 parses everything one after
+                    the other, and 0 uses all available cores. Small programs
+                    are always parsed one after the other. See
+                    ``frontend.parse_workers`` for when this has an effect. Only
+                    used by the next-generation frontend.
+
+            parse_workers:
+                type: str
+                title: Kind of parallel parsing jobs
+                default: auto
+                description: >
+                    How nested programs are parsed at the same time. With
+                    ``auto``, this only happens if Python has no global
+                    interpreter lock, in threads. With ``fork``, other versions
+                    of Python use copies of the current process. They are not
+                    used on Windows and macOS, which do not support them, and if
+                    the program already uses other Python threads.
 
             boolean_index_strategy:
                 type: str
