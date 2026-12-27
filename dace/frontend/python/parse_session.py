@@ -6,6 +6,7 @@ Programs can call each other many times and in many levels. Without a shared ses
 closures of all programs below it again, and each call would parse the called program again.
 """
 
+import ast
 import contextlib
 import threading
 import types
@@ -14,16 +15,19 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import numpy
+
 from dace import data
 from dace.config import Config
 from dace.frontend.python import parse_workers
 from dace.frontend.python.call_analysis import CallAnalysis
-from dace.frontend.python.common import SDFGClosure, interpreter_callable
+from dace.frontend.python.common import SDFGClosure, closure_array_identities, interpreter_callable
 from dace.sdfg.copying import StoredSDFG, paused_garbage_collection
 
 if TYPE_CHECKING:
     from dace.frontend.python.cached_program import ProgramCacheKey
     from dace.frontend.python.parser import DaceProgram
+    from dace.frontend.python.preprocessing import PreprocessedAST
 
 
 @dataclass
@@ -63,6 +67,8 @@ class ParseSession:
 
     #: The SDFGs of the programs that were already parsed
     programs: "dict[DaceProgram, dict[ProgramCacheKey, StoredSDFG]]" = field(default_factory=dict)
+    #: The SDFGs of the same programs by their contents, see :func:`preprocessed_program_key`
+    equal_programs: dict[Hashable, StoredSDFG] = field(default_factory=dict)
     #: The kind and number of workers, or None if everything runs in the current thread
     workers: tuple[parse_workers.WorkerKind, parse_workers.WorkerBudget] | None = None
     #: The programs that workers parsed and that were not needed yet, by the ``id`` of the program and its arguments
@@ -202,23 +208,88 @@ def _call_tree(closure: SDFGClosure) -> tuple[frozenset[int], int]:
 
 def arguments_key(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Hashable:
     """Identifies the arguments of a call: data descriptors by their properties, and other values as such."""
+    return tuple(map(_argument_key, args)), tuple(
+        (name, _argument_key(value)) for name, value in sorted(kwargs.items())
+    )
 
-    def key(value: Any) -> Hashable:
-        if isinstance(value, data.Data):
-            properties = [(name.attr_name, each) for name, each in value.properties() if name.attr_name != "debuginfo"]
-            return type(value), tuple(
-                # The members of a structure
-                (name, tuple((member, key(each[member])) for member in each) if isinstance(each, dict) else repr(each))
-                for name, each in properties
-            )
-        return value_key(value)
 
-    return tuple(map(key, args)), tuple((name, key(value)) for name, value in sorted(kwargs.items()))
+def _argument_key(value: Any) -> Hashable:
+    if isinstance(value, data.Data):
+        properties = [(name.attr_name, each) for name, each in value.properties() if name.attr_name != "debuginfo"]
+        return type(value), tuple(
+            # The members of a structure
+            (name, arguments_key((), each) if isinstance(each, dict) else repr(each))
+            for name, each in properties
+        )
+    return value_key(value)
+
+
+def preprocessed_program_key(
+    name: str,
+    program: "PreprocessedAST",
+    closure: SDFGClosure,
+    arguments: dict[str, data.Data],
+    removed_arguments: set[str],
+) -> Hashable | None:
+    """
+    Identifies a program by everything that its SDFG depends on, so that methods of different objects with the same
+    values are only parsed once.
+
+    :param name: The name of the program.
+    :param program: The preprocessed program, in which the values of constants are already part of the syntax tree.
+    :param closure: The closure of the program.
+    :param arguments: The data descriptors of the arguments.
+    :param removed_arguments: The arguments that are constants.
+    :return: The key, or None if the SDFG depends on objects that no other program has, such as callbacks.
+    """
+    if (
+        closure.callbacks
+        or closure.closure_sdfgs
+        or closure.nested_closures
+        or closure.function_args
+        or closure.fixed_values
+        or closure.depends_on_callers
+    ):
+        return None
+    names = {node.id for node in ast.walk(program.preprocessed_ast) if isinstance(node, ast.Name)}
+    if closure.closure_arrays:
+        # Other arrays could have the same names in another program, but be the same array
+        identities = closure_array_identities(closure)
+        arrays = {
+            each: (qualified_name, _argument_key(descriptor), identities.get(each))
+            for each, (qualified_name, descriptor, _, _) in closure.closure_arrays.items()
+        }
+    else:
+        arrays = {}
+    return (
+        name,
+        program.filename,
+        program.src_line,
+        _syntax_tree_key(program.preprocessed_ast),
+        # Lowering can evaluate names. Objects are only equal to themselves
+        tuple(
+            (each, value_key(program.program_globals[each])) for each in sorted(names & program.program_globals.keys())
+        ),
+        arguments_key((), arguments),
+        tuple(arguments),
+        tuple(arrays.items()),
+        tuple((each, value_key(value)) for each, value in closure.closure_constants.items()),
+        frozenset(removed_arguments),
+    )
+
+
+def _syntax_tree_key(value: Any) -> Hashable:
+    """Identifies a syntax tree, including attributes that preprocessing added to its nodes."""
+    if isinstance(value, ast.AST):
+        return type(value), tuple((name, _syntax_tree_key(each)) for name, each in value.__dict__.items())
+    if isinstance(value, list):
+        return tuple(_syntax_tree_key(each) for each in value)
+    return value_key(value)
 
 
 def value_key(value: Any) -> Hashable:
     """Identifies a compile-time value: basic types and containers by value, other objects by identity."""
-    if value is None or isinstance(value, (bool, int, float, complex, str, bytes)):
+    if value is None or isinstance(value, (bool, int, float, complex, str, bytes, numpy.generic)):
         return type(value), repr(value)  # ``0.0 == -0.0``, and NaN is not equal to itself
     if type(value) in (tuple, list):
         return type(value), tuple(value_key(each) for each in value)
