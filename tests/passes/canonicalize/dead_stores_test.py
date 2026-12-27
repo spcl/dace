@@ -33,6 +33,7 @@ from dace.transformation.passes.canonicalize.dead_stores import (
     peeled_edges,
     scan_sink_stores,
 )
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 from dace.transformation.passes.simplify import SimplifyPass
 
@@ -795,6 +796,153 @@ def test_one_analysis_derives_the_facts_of_each_sdfg_once():
     assert len(asked) == len(set(asked)), [sd.label for sd in asked]
 
 
+def overwritten_map_with_a_chained_body() -> dace.SDFG:
+    """``D = A * 0.5 + C`` by two tasklets in a map, then ``D = C`` before anything reads ``D``."""
+    sdfg = dace.SDFG("dead_map_with_a_chained_body")
+    for name in ("A", "C", "E"):
+        sdfg.add_array(name, [9], dace.float64)
+    sdfg.add_array("D", [9], dace.float64, transient=True)
+    sdfg.add_scalar("half", dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("first", {"i": "0:9"})
+    scale = state.add_tasklet("scale", {"a"}, {"o"}, "o = a * 0.5")
+    add = state.add_tasklet("add", {"h", "c"}, {"o"}, "o = h + c")
+    half, first = state.add_access("half"), state.add_access("D")
+    state.add_memlet_path(state.add_read("A"), entry, scale, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_edge(scale, "o", half, None, dace.Memlet("half[0]"))
+    state.add_edge(half, None, add, "h", dace.Memlet("half[0]"))
+    state.add_memlet_path(state.add_read("C"), entry, add, dst_conn="c", memlet=dace.Memlet("C[i]"))
+    state.add_memlet_path(add, exit_node, first, src_conn="o", memlet=dace.Memlet("D[i]"))
+    second = state.add_access("D")
+    state.add_nedge(first, second, dace.Memlet())
+    state.add_edge(state.add_read("C"), None, second, None, dace.Memlet("D[0:9]"))
+    state.add_edge(second, None, state.add_write("E"), None, dace.Memlet("D[0:9]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): removing a map's dead store left the tasklet that fed the stored one without a path to the
+# map exit, and the next analysis failed with "Leftover nodes in queue" (random array programs, canonicalize)
+def test_a_dead_map_store_takes_the_body_that_only_fed_it():
+    sdfg = overwritten_map_with_a_chained_body()
+    EliminateDeadStores().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert not [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, (nodes.MapEntry, nodes.Tasklet))]
+    c, e = np.arange(9.0), np.zeros(9)
+    sdfg(A=np.ones(9), C=c, E=e)
+    assert np.array_equal(e, c)
+
+
+# Reproducer (never remove): the same with a body that reads one element twice, through two copies ordered by an empty
+# edge, which the removal left without a path to the map exit (random array programs, seed 431)
+def test_a_dead_map_store_after_a_body_reading_one_element_twice():
+    n = dace.symbol("N")
+
+    @dace.program
+    def doubled_then_overwritten(A: dace.float64[n], C: dace.float64[n]):
+        for i in dace.map[0:n]:
+            A[i] = A[i] * 0.5 + A[i]
+        for i in dace.map[0:n]:
+            A[i] = C[i] * 0.5
+
+    sdfg = doubled_then_overwritten.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    a, c = np.ones(9), np.arange(9.0)
+    sdfg(A=a, C=c, N=9)
+    assert np.array_equal(a, c * 0.5)
+
+
+def dead_output_beside_a_live_one() -> tuple[dace.SDFG, nodes.AccessNode, nodes.AccessNode]:
+    """``C = 2 A``, then a map storing ``T = C`` (overwritten unread) and ``G = A``, then ``T = C + 1``. The second
+    read of ``C`` is ordered behind its write only through the dead store. Returns the two access nodes of ``C``."""
+    sdfg = dace.SDFG("dead_output_beside_a_live_one")
+    for name in ("A", "E", "G"):
+        sdfg.add_array(name, [9], dace.float64)
+    for name in ("C", "T"):
+        sdfg.add_array(name, [9], dace.float64, transient=True)
+    state = sdfg.add_state()
+    a = state.add_read("A")
+    written, read, dead, last = (state.add_access(name) for name in ("C", "C", "T", "T"))
+    state.add_mapped_tasklet(
+        "fill",
+        {"i": "0:9"},
+        {"a": dace.Memlet("A[i]")},
+        "c = 2 * a",
+        {"c": dace.Memlet("C[i]")},
+        input_nodes={"A": a},
+        output_nodes={"C": written},
+        external_edges=True,
+    )
+    entry, exit_node = state.add_map("both", {"j": "0:9"})
+    for source, sink, label in ((written, dead, "copy"), (a, state.add_write("G"), "keep")):
+        tasklet = state.add_tasklet(label, {"v"}, {"o"}, "o = v")
+        state.add_memlet_path(source, entry, tasklet, dst_conn="v", memlet=dace.Memlet(f"{source.data}[j]"))
+        state.add_memlet_path(tasklet, exit_node, sink, src_conn="o", memlet=dace.Memlet(f"{sink.data}[j]"))
+    state.add_nedge(dead, read, dace.Memlet())
+    state.add_mapped_tasklet(
+        "again",
+        {"k": "0:9"},
+        {"c": dace.Memlet("C[k]")},
+        "t = c + 1",
+        {"t": dace.Memlet("T[k]")},
+        input_nodes={"C": read},
+        output_nodes={"T": last},
+        external_edges=True,
+    )
+    state.add_edge(last, None, state.add_write("E"), None, dace.Memlet("T[0:9]"))
+    sdfg.validate()
+    return sdfg, written, read
+
+
+# Reproducer (never remove): removing the dead store also removed what its tasklet read, and with it the only order
+# between a write and a later read of the same data (random array programs, seed 1144)
+def test_removing_a_dead_output_keeps_the_order_of_what_its_tasklet_read():
+    sdfg, written, read = dead_output_beside_a_live_one()
+    EliminateDeadStores().apply_pass(sdfg, {})
+    sdfg.validate()
+    state = next(iter(sdfg.states()))
+    assert read in set(state.bfs_nodes(written))
+    a, e, g = np.arange(9.0), np.zeros(9), np.zeros(9)
+    sdfg(A=a, E=e, G=g)
+    assert np.array_equal(e, 2 * a + 1) and np.array_equal(g, a)
+
+
+def nest_storing_three_elements(inner_origin: int, outer_origin: int) -> dace.SDFG:
+    """A nest stores elements 0, 1, 2 of the transient ``T`` in three states, then only element 2 is read. ``T`` and
+    the nest index them from their own origin."""
+    sdfg = dace.SDFG(f"nest_origins_{inner_origin}_{outer_origin}")
+    sdfg.add_array("E", [1], dace.float64)
+    sdfg.add_array("T", [10], dace.float64, transient=True, offset=[-outer_origin])
+    inner = dace.SDFG("nest")
+    inner.add_array("o", [10], dace.float64, offset=[-inner_origin])
+    previous = None
+    for k in range(3):
+        state = inner.add_state(f"s{k}", is_start_block=k == 0)
+        tasklet = state.add_tasklet(f"t{k}", {}, {"v"}, f"v = {k + 1}.0")
+        state.add_edge(tasklet, "v", state.add_write("o"), None, dace.Memlet(f"o[{k + inner_origin}]"))
+        if previous is not None:
+            inner.add_edge(previous, state, dace.InterstateEdge())
+        previous = state
+    first = sdfg.add_state()
+    nest = first.add_nested_sdfg(inner, {}, {"o"})
+    first.add_edge(nest, "o", first.add_write("T"), None, dace.Memlet(f"T[{outer_origin}:{outer_origin + 10}]"))
+    second = sdfg.add_state_after(first)
+    second.add_edge(second.add_read("T"), None, second.add_write("E"), None, dace.Memlet(f"T[{2 + outer_origin}]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): the rows of the container were compared with the indices of the nest, which count from
+# another origin when the two descriptors differ in offset, so the store that is read was removed
+@pytest.mark.parametrize("inner_origin, outer_origin", [(1, 0), (0, 1)])
+def test_a_nest_store_is_matched_to_rows_across_index_origins(inner_origin, outer_origin):
+    sdfg = nest_storing_three_elements(inner_origin, outer_origin)
+    EliminateDeadStores().apply_pass(sdfg, {})
+    e = np.zeros(1)
+    sdfg(E=e)
+    assert e[0] == 3.0
+
+
 if __name__ == "__main__":
     test_covered_write_is_dead_and_covering_writes_stay()
     test_partly_covered_write_stays()
@@ -829,3 +977,8 @@ if __name__ == "__main__":
     test_scan_sink_stores_analyses_the_parent_once_for_many_outputs()
     test_the_liveness_reads_the_control_flow_of_each_sdfg_once()
     test_one_analysis_derives_the_facts_of_each_sdfg_once()
+    test_a_dead_map_store_takes_the_body_that_only_fed_it()
+    for origins in ((1, 0), (0, 1)):
+        test_a_nest_store_is_matched_to_rows_across_index_origins(*origins)
+    test_a_dead_map_store_after_a_body_reading_one_element_twice()
+    test_removing_a_dead_output_keeps_the_order_of_what_its_tasklet_read()

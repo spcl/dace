@@ -2059,25 +2059,41 @@ def remove_write(state: SDFGState, edge: Any) -> None:
     # A library node counts its edges and takes no ordering edge: what comes before it is ordered instead
     unordered = isinstance(last, nodes.LibraryNode)
     state.keep_order_through([last] if unordered else gone)
+    if dead and not whole:
+        # What fed only the tasklet stays for DeadDataflowElimination: until then it needs its own path to the exit
+        for producer in [e.src for e in state.in_edges(source) if e.src is not scope]:
+            if all(e.dst is source for e in state.out_edges(producer)):
+                state.add_nedge(producer, scope_exit, Memlet())
+    scopes = state.scope_dict()
+    # The writer stays for its other outputs, and what the dead tasklet read ran before the write
+    before = [last] if not gone and not unordered else []
+    if dead and not whole:
+        before += [
+            start
+            for start in (state.memlet_path(e)[0].src for e in state.in_edges(source) if not e.data.is_empty())
+            if isinstance(start, nodes.AccessNode) and scopes[start] is scopes[written]
+        ]
     state.remove_memlet_path(edge, remove_orphans=True)
-    if not gone and not unordered and last in state.nodes() and written in state.nodes():
-        # The writer stays for its other outputs: an edge only where a conflict lost its order with the write
+    if dead:
+        for incoming in state.in_edges(source):
+            if incoming.data.is_empty():
+                state.remove_edge(incoming)
+            else:
+                state.remove_memlet_path(incoming, remove_orphans=True)
+        state.remove_nodes_from(gone or [source])  # a tasklet with the empty edge that kept the scope connected
+    before = [node for node in dict.fromkeys(before) if node in state.nodes()]
+    if before and written in state.nodes():
+        # An edge only where a conflict lost its order with what is gone
         between = state.add_tasklet("removed_write", {}, {}, "")
-        state.add_order(last, between)
+        for node in before:
+            state.add_order(node, between)
         state.add_order(between, written)
-        lost = orders_a_removal_loses(state, {between}, [(last, written)])
+        lost = orders_a_removal_loses(state, {between}, [(node, written) for node in before])
         state.detach_node(between)
         for src, dst in lost:
             state.add_order(src, dst)
-    if not dead:
-        return
-    for incoming in state.in_edges(source):
-        if incoming.data.is_empty():
-            state.remove_edge(incoming)
-        else:
-            state.remove_memlet_path(incoming, remove_orphans=True)
-    state.remove_nodes_from(gone or [source])  # a tasklet with the empty edge that kept the scope connected
-    state.remove_nodes_from([n for n in state.data_nodes() if state.degree(n) == 0])
+    if dead:
+        state.remove_nodes_from([n for n in state.data_nodes() if state.degree(n) == 0])
 
 
 def stores_into(sdfg: SDFG, name: str) -> bool:
@@ -2271,6 +2287,16 @@ def nested_store_liveness(
         return []
     inner = source.src_conn
     inner_sdfg = nested.sdfg
+    inner_desc = inner_sdfg.arrays.get(inner)
+    outer_desc = state.sdfg.arrays.get(container)
+    if inner_desc is None or outer_desc is None:
+        return []
+    # ``rows`` index the container; the nest indexes it from the origin of its own descriptor (``offset``)
+    if len(inner_desc.shape) == len(outer_desc.shape):
+        shift = outer_desc.offset[axis] - inner_desc.offset[axis]
+        rows = (rows[0] + shift, rows[1] + shift)
+    elif any(offset != 0 for offset in (*inner_desc.offset, *outer_desc.offset)):
+        return []
     names = [str(s) for bound in rows for s in symbolic.pystr_to_symbolic(str(bound)).free_symbols]
     if any(str(nested.symbol_mapping.get(part)) != part for part in names):
         return []
@@ -2281,14 +2307,11 @@ def nested_store_liveness(
             if node.data == inner and is_read(inner_state, node):
                 return []
     found: list[Liveness] = []
-    inner_desc = inner_sdfg.arrays.get(inner)
     inner_facts = inner_sdfg.facts()
     outer_subset = source.data.subset
-    outer_desc = state.sdfg.arrays.get(container)
     whole_pass = (
         isinstance(outer_subset, subsets.Range)
         and isinstance(inner_desc, data.Array)
-        and outer_desc is not None
         and len(outer_subset.ranges) == len(inner_desc.shape)
         and len(outer_subset.ranges) == len(outer_desc.shape)
         and symbolic.equal(outer_subset[axis][0], 0, is_length=False) is True
