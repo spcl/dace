@@ -296,13 +296,14 @@ def test_a_short_map_stays_parallel_and_says_it_is_too_short_to_fork():
 
 
 def test_a_map_a_gpu_thread_runs_stays_parallel_and_says_so():
-    """A stencil: AutoSpecializeKernels declines it, so TileKernelsCoalesced gives each thread a loop of rows."""
+    """A four-iteration inner map is too short for lanes of its own: each thread of the kernel runs it."""
 
     @dace.program
-    def nested(a: dace.float64[M, N + 1], b: dace.float64[M, N]):
+    def nested(a: dace.float64[M, 4], b: dace.float64[M]):
         for i in dace.map[0:M]:
-            for j in dace.map[0:N]:
-                b[i, j] = a[i, j] + a[i, j + 1]
+            b[i] = a[i, 0]
+            for j in dace.map[0:4]:
+                a[i, j] = 2.0 * a[i, j]
 
     rendering = render_gpu(nested, "cpf_comment_gpu_nested", "cuda")
     lines = class_lines(rendering.code) + class_lines(rendering.device_code or "")

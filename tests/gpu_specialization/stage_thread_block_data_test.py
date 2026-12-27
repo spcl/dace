@@ -12,10 +12,10 @@ import sympy
 import dace
 from dace import dtypes
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
+from dace.transformation.dataflow.tiling import MapTiling
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.gpu_specialization.coarsen_kernel_threads import CoarsenKernelThreads
-from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUSpecializationOptions
 from dace.transformation.passes.gpu_specialization.stage_thread_block_data import StageThreadBlockData
 from dace.transformation.passes.shared_memory_synchronization import DefaultSharedMemorySync, is_barrier
 
@@ -34,14 +34,29 @@ def weighted_columns(dtype: dace.typeclass = dace.float64):
     return weighted_columns
 
 
+def give_thread_rows(sdfg: dace.SDFG, rows: int) -> None:
+    """Tile the kernel into 16 x 16 thread blocks, each thread a sequential loop of ``rows`` rows."""
+    ((kernel, state),) = [(n, s) for n, s in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    tiling = {"divides_evenly": False, "tile_trivial": False, "tile_sizes": [16 * rows, 16], "prefix": "g"}
+    MapTiling.apply_to(state.sdfg, options=tiling, map_entry=kernel)
+    grid = state.entry_node(kernel)
+    tiling |= {"tile_trivial": True, "tile_sizes": [rows, 1], "prefix": "t"}
+    MapTiling.apply_to(state.sdfg, options=tiling, map_entry=kernel)
+    grid.map.schedule, grid.map.gpu_block_size = dtypes.ScheduleType.GPU_Device, [16, 16, 1]
+    state.entry_node(kernel).map.schedule = dtypes.ScheduleType.GPU_ThreadBlock
+    kernel.map.schedule, kernel.map.gpu_block_size = dtypes.ScheduleType.Sequential, None
+
+
 def canonical_gpu(name: str, dtype: dace.typeclass = dace.float64, factor: int = 1) -> dace.SDFG:
-    """The finalized kernel; with ``factor`` 1 as the offload leaves it, above 1 tiled along its coalesced axis
-    (``TileKernelsCoalesced``), each thread ``factor`` rows."""
+    """The finalized kernel; with ``factor`` 1 as the offload leaves it, above 1 with an explicit thread block and
+    each thread ``factor`` rows."""
     sdfg = weighted_columns(dtype).to_sdfg(simplify=True)
     sdfg.name = name
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
-    finalize_for_target(sdfg, "gpu", gpu=GPUSpecializationOptions(coarsen_factor=factor))
+    if factor > 1:
+        give_thread_rows(sdfg, factor)
+    finalize_for_target(sdfg, "gpu")
     return sdfg
 
 
@@ -85,7 +100,7 @@ def test_the_default_sync_adds_no_second_barrier():
 
 
 def test_a_coarsened_kernel_is_staged_through_its_thread_block_map():
-    """A kernel tiled along its coalesced axis already has its thread-block map; its memlets carry the tile's
+    """A kernel with a thread loop already has its thread-block map; its memlets carry the tile's
     over-approximated bounds (``SymExpr``), and the copies move the exact, clipped region."""
     sdfg = canonical_gpu("stage_coarsened", factor=4)
     staged = StageThreadBlockData(stage_stores=True, cache_resident_bytes=0).apply_pass(sdfg, {})
@@ -116,7 +131,7 @@ def test_tables_the_cache_holds_are_not_staged():
 
 
 def test_a_coarsened_thread_takes_one_chunk_of_a_symbolic_axis():
-    # Reproducer: after CoarsenKernelThreads (9 levels per thread) TileKernelsCoalesced coarsened the axis again by 4,
+    # Reproducer: after CoarsenKernelThreads (9 levels per thread) a later pass coarsened the axis again by 4,
     # so a block of 16 thread rows spanned 576 levels; at NLEV 144 rows 4-15 had no work (warps active 56.6% -> 30.9%).
     nlev, nproma = dace.symbol("NLEV", dace.int64), dace.symbol("NPROMA", dace.int64)
 
