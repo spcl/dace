@@ -36,9 +36,11 @@ from dace.transformation.dataflow.fuse_identical_connectors import fuse_identica
 from dace.transformation.helpers import move_branch_cfg_up_discard_conditions
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
     SameWriteSetIfElseToITECFG,
+    SharedWrite,
     arm_accesses_are_in_range_unguarded,
     condition_guards_iteration_symbol,
     lanes_agree,
+    shared_writes,
 )
 from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
 from dace.transformation.passes.vectorization.utils.queries import collect_element_write_subsets
@@ -730,7 +732,11 @@ class BranchNormalization(ppl.Pass):
         # A guard the arm's writes alone need for their range (a compaction's ``packed[rank[i]]``) stays on them in a
         # map body: each becomes a masked write, which a lane the guard rejects does not perform. Host control flow
         # keeps its guard.
-        masked = not arm_accesses_are_in_range_unguarded(cb)
+        shared = shared_writes(cb)
+        if shared is SharedWrite.SAME:
+            return False
+        # A select stores where the guard fails too, over what another iteration stored into the same element
+        masked = shared is SharedWrite.MAY or not arm_accesses_are_in_range_unguarded(cb)
         nest = cb.sdfg.parent_nsdfg_node
         in_body = nest is not None and cb.sdfg.parent.entry_node(nest) is not None
         if masked and not (in_body and arm_accesses_are_in_range_unguarded(cb, reads_only=True)):

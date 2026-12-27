@@ -329,7 +329,7 @@ def renamed(expr: Any, rename: dict) -> Any:
     return expr.xreplace({s: rename[s.name] for s in expr.free_symbols if s.name in rename})
 
 
-def _index_syms_across_nesting(sdfg: SDFG, names: set) -> set:
+def index_syms_across_nesting(sdfg: SDFG, names: set) -> set:
     """Symbol names the write index ``names`` depends on, in ``sdfg`` and across parent symbol mappings.
 
     :param sdfg: the SDFG whose namespace ``write_subset`` uses.
@@ -362,13 +362,13 @@ def outer_maps_vary_index(
     ``ranges``, when known, enables segment-injectivity proofs (:func:`owns_segment`).
     """
     names = {str(s) for s in write_subset.free_symbols}
-    index_syms = _index_syms_across_nesting(sdfg, names) | boundary_write_index_syms(sdfg, data_name)
+    index_syms = index_syms_across_nesting(sdfg, names) | boundary_write_index_syms(sdfg, data_name)
     if any(str(it) not in index_syms for it in outer_params):
         return index_loaded_injectively(sdfg, write_subset, outer_params) or (
             ranges is not None and owns_segment(sdfg, write_subset, {str(p) for p in outer_params}, ranges)
         )
     params = {str(it) for it in outer_params}
-    varying = [name for name in names if params & _index_syms_across_nesting(sdfg, {name})]
+    varying = [name for name in names if params & index_syms_across_nesting(sdfg, {name})]
     inside = OrderedSet(inner_params)
     inside.update(r.loop_variable for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion))
     inside.update(name for edge in sdfg.all_interstate_edges(recursive=True) for name in edge.data.assignments)
@@ -407,8 +407,8 @@ def index_loaded_injectively(sdfg: SDFG, write_subset, outer_params: set) -> boo
         array, index = str(load.args[0]), load.args[1]
         if array not in sdfg.arrays or not read_only_outward(sdfg, array):
             continue
-        varying = [n for n in (str(s) for s in index.free_symbols) if params & _index_syms_across_nesting(sdfg, {n})]
-        if not params <= _index_syms_across_nesting(sdfg, set(varying)):
+        varying = [n for n in (str(s) for s in index.free_symbols) if params & index_syms_across_nesting(sdfg, {n})]
+        if not params <= index_syms_across_nesting(sdfg, set(varying)):
             continue
         if not write_subset_is_injective(subsets.Range([(index, index, 1)]), varying):
             continue
@@ -438,10 +438,10 @@ def owns_segment(sdfg: SDFG, write_subset, params: set[str], ranges: Sequence[tu
             rest = symbolic.simplify(expr - start)
             if start in rest.free_symbols:
                 continue
-            by_index = [str(n) for n in index.free_symbols if params & _index_syms_across_nesting(sdfg, {str(n)})]
-            others = params - _index_syms_across_nesting(sdfg, set(by_index))
-            by_rest = [str(n) for n in rest.free_symbols if others & _index_syms_across_nesting(sdfg, {str(n)})]
-            if not others <= _index_syms_across_nesting(sdfg, set(by_rest)):
+            by_index = [str(n) for n in index.free_symbols if params & index_syms_across_nesting(sdfg, {str(n)})]
+            others = params - index_syms_across_nesting(sdfg, set(by_index))
+            by_rest = [str(n) for n in rest.free_symbols if others & index_syms_across_nesting(sdfg, {str(n)})]
+            if not others <= index_syms_across_nesting(sdfg, set(by_rest)):
                 continue
             if by_index and not write_subset_is_injective(subsets.Range([(index, index, 1)]), by_index):
                 continue
@@ -597,11 +597,11 @@ def column_point(sdfg: SDFG, row, col, params: set[str], inside: set[str]) -> bo
     # Avoid an import loop: the vectorization package imports this module.
 
     fixed = {str(s) for s in symbolic.pystr_to_symbolic(col).free_symbols}
-    if fixed & inside or params & _index_syms_across_nesting(sdfg, fixed):
+    if fixed & inside or params & index_syms_across_nesting(sdfg, fixed):
         return False
     names = [str(s) for s in symbolic.pystr_to_symbolic(row).free_symbols]
-    varying = [n for n in names if params & _index_syms_across_nesting(sdfg, {n})]
-    if not varying or not params <= _index_syms_across_nesting(sdfg, set(varying)):
+    varying = [n for n in names if params & index_syms_across_nesting(sdfg, {n})]
+    if not varying or not params <= index_syms_across_nesting(sdfg, set(varying)):
         return False
     return write_subset_is_injective(subsets.Range([(row, row, 1)]), varying)
 
