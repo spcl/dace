@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Building blocks for ``pure`` library expansions made only of SDFG components.
 
 A ``pure`` expansion built from states, loops and Python tasklets is readable by every consumer of an SDFG: it
@@ -70,12 +71,17 @@ def counted_loop(label: str, var: str, start: str, stop: str, step: str = "1") -
 
 
 def tasklet_state(
-    sdfg: dace.SDFG, label: str, code: str, reads: dict[str, Memlet], writes: dict[str, Memlet]
+    sdfg: dace.SDFG,
+    label: str,
+    code: str,
+    reads: dict[str, Memlet],
+    writes: dict[str, Memlet],
+    language: dace.Language = dace.Language.Python,
 ) -> dace.SDFGState:
-    """A detached state of ``sdfg`` holding one Python tasklet; ``reads`` and ``writes`` map each connector to
+    """A detached state of ``sdfg`` holding one tasklet; ``reads`` and ``writes`` map each connector to
     the memlet it moves, whose data names the access node."""
     state = dace.SDFGState(label, sdfg=sdfg)
-    tasklet = state.add_tasklet(label, dict.fromkeys(reads), dict.fromkeys(writes), code)
+    tasklet = state.add_tasklet(label, dict.fromkeys(reads), dict.fromkeys(writes), code, language)
     # a memlet object is never shared between edges
     for conn, memlet in reads.items():
         state.add_edge(state.add_read(required(memlet.data)), None, tasklet, conn, copy.deepcopy(memlet))

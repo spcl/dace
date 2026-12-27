@@ -1289,6 +1289,19 @@ namespace dace {
                 return acc;
             }
 
+            // ``min`` / ``max`` with a NaN anywhere in the run as the result: the new element also wins when it is NaN.
+            template <typename T, typename U>
+            inline T min_or_nan(const U *in, long n, long s, T seed) {
+                return detail::fold(in, n, s, detail::real_seed<T, U>(seed),
+                                    [](T a, U b) { return (b != b || static_cast<T>(b) < a) ? static_cast<T>(b) : a; });
+            }
+
+            template <typename T, typename U>
+            inline T max_or_nan(const U *in, long n, long s, T seed) {
+                return detail::fold(in, n, s, detail::real_seed<T, U>(seed),
+                                    [](T a, U b) { return (b != b || a < static_cast<T>(b)) ? static_cast<T>(b) : a; });
+            }
+
             template <typename T, typename U>
             inline T bitwise_and(const U *in, long n, long s, T seed) {
                 T acc = detail::bitwise_seed<T, U>(seed);

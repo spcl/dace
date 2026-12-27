@@ -1223,6 +1223,9 @@ REDUCE_OPERATIONS: dict[str, tuple[str, str, str]] = {
     "bitwise_xor": ("^", "{a} ^ {x}", "{a} ^ {x}"),
     "logical_and": ("&&", "{a} && {x}", "{a} && {x}"),
     "logical_or": ("||", "{a} || {x}", "{a} || {x}"),
+    # Sequential entries only: a fold that keeps a NaN has no reduction identifier
+    "min_or_nan": ("", *["({x} != {x} || ({T}){x} < {a}) ? ({T}){x} : {a}"] * 2),
+    "max_or_nan": ("", *["({x} != {x} || {a} < ({T}){x}) ? ({T}){x} : {a}"] * 2),
 }
 
 
@@ -1250,7 +1253,7 @@ def reduce_body(
             % (clause, ctype, combine, complex_initial.format(identity=identity))
         ]
     modifier = "parallel for simd" if parallel and simd else "parallel for" if parallel else "simd" if simd else ""
-    pragma = ["    #pragma omp %s reduction(%s:acc)" % (modifier, clause)] if modifier else []
+    pragma = ["    #pragma omp %s reduction(%s:acc)" % (modifier, clause)] if modifier and clause else []
 
     def loop(element: str, indent: str = "    ") -> list[str]:
         return [indent + line for line in pragma] + [
@@ -1304,7 +1307,8 @@ INLINE_DEFINITIONS.update(
     {
         reduce_name(operation, parallel): cpp_reduce_definition(operation, parallel)
         for parallel in (True, False)
-        for operation in REDUCE_OPERATIONS
+        for operation, (clause, *_) in REDUCE_OPERATIONS.items()
+        if clause or not parallel
     }
 )
 
