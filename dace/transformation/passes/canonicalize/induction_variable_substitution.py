@@ -392,13 +392,26 @@ class TaskletIV(NamedTuple):
     reads_accum: bool  #: the carried read traces back to ``accum[subset]`` (a true recurrence)
 
 
+def integer_bounds(loop: LoopRegion, sdfg: SDFG) -> tuple | None:
+    """``(start, end, stride)`` when they are integers, which a trip count needs: ``i < n / 2`` has no last value."""
+    bounds = loop_analysis.loop_range(loop)
+    return bounds if bounds is not None and loop_analysis.integer_range(loop, bounds, sdfg) else None
+
+
+def symbol_bounds(loop: LoopRegion, sdfg: SDFG) -> tuple | None:
+    """:func:`integer_bounds` that a tasklet can spell: symbols only, as code there names no container."""
+    bounds = integer_bounds(loop, sdfg)
+    if bounds is None or any(name in sdfg.arrays for name in loop_analysis.read_names(bounds)):
+        return None
+    return bounds
+
+
 def has_bounded_trip_count(loop: LoopRegion, sdfg: SDFG) -> bool:
     """Whether trip count is a provable nonnegative integer."""
-    start = loop_analysis.get_init_assignment(loop)
-    end = loop_analysis.get_loop_end(loop)
-    stride = loop_analysis.get_loop_stride(loop)
-    if start is None or end is None or stride is None or stride == 0:
+    bounds = integer_bounds(loop, sdfg)
+    if bounds is None or bounds[2] == 0:
         return False
+    start, end, stride = bounds
     try:
         trips = symbolic.evaluate(trip_count(loop, start, end, stride, sdfg), sdfg.constants)
     except (TypeError, ValueError, sympy.SympifyError):
@@ -463,11 +476,10 @@ def _extract_iv(
     if tasklet is None:
         return None
 
-    start = loop_analysis.get_init_assignment(loop)
-    end = loop_analysis.get_loop_end(loop)
-    stride = loop_analysis.get_loop_stride(loop)
-    if start is None or end is None or stride is None:
+    bounds = symbol_bounds(loop, sdfg)
+    if bounds is None:
         return None
+    start, end, stride = bounds
     iv = extract_tasklet_iv(tasklet, state, loop, sdfg, sdfg_free_symbols)
     if iv is None or not iv.reads_accum or carried_closed_form(loop, iv, sdfg) != iv.op_type:
         return None
@@ -778,11 +790,10 @@ def try_substitute_use_site_iv(
     if len(tasklets) < 2:
         return False  # a single-statement body is _try_substitute's whole-loop collapse instead
 
-    start = loop_analysis.get_init_assignment(loop)
-    end = loop_analysis.get_loop_end(loop)
-    stride = loop_analysis.get_loop_stride(loop)
-    if start is None or end is None or stride is None or stride == 0:
+    bounds = symbol_bounds(loop, sdfg)
+    if bounds is None or bounds[2] == 0:
         return False
+    start, end, stride = bounds
 
     for tasklet in tasklets:
         iv = extract_tasklet_iv(tasklet, state, loop, sdfg, sdfg_free_symbols)
@@ -1073,21 +1084,19 @@ def materialize_derived_value(
     parent: ControlFlowRegion, loop: LoopRegion, sym: str, rhs_expr: symbolic.SymbolicType
 ) -> None:
     """Assign the last-iteration value after the loop, guarding empty trips."""
-    end = loop_analysis.get_loop_end(loop)
-    if end is None:
+    bounds = integer_bounds(loop, loop.sdfg)
+    if bounds is None:
         return
-    start, stride = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_stride(loop)
-    last = end if start is None or stride is None else start + symbolic.py_floor(end - start, stride) * stride
+    start, end, stride = bounds
+    last = start + symbolic.py_floor(end - start, stride) * stride
     post_val = symbolic.symstr(rhs_expr.subs(symbolic.pystr_to_symbolic(loop.loop_variable), last))
     dsym_post = parent.add_state(loop.label + "_dsym_post")
     for oe in list(parent.out_edges(loop)):
         parent.add_edge(dsym_post, oe.dst, oe.data)
         parent.remove_edge(oe)
-    spare = None if start is None or stride is None else trip_count(loop, start, end, stride, loop.sdfg) - 1
-    if (
-        spare is None
-        or symbolic.provably_nonnegative(symbolic.simplify(spare), loop.sdfg.facts())
-        or not loop_analysis.read_outside(loop.sdfg, loop, {sym}, set())
+    spare = trip_count(loop, start, end, stride, loop.sdfg) - 1
+    if symbolic.provably_nonnegative(symbolic.simplify(spare), loop.sdfg.facts()) or not loop_analysis.read_outside(
+        loop.sdfg, loop, {sym}, set()
     ):
         parent.add_edge(loop, dsym_post, InterstateEdge(assignments={sym: post_val}))
         return
@@ -1114,6 +1123,9 @@ def _try_substitute_derived_symbol(
         sym, rhs_expr = found
         body_expr = derived_body_value(parent, loop, e, sym, rhs_expr)
         if body_expr is None:
+            continue
+        # The value after the loop is that of its last iteration, so a later reader needs integer bounds
+        if integer_bounds(loop, sdfg) is None and loop_analysis.read_outside(sdfg, loop, {sym}, set()):
             continue
         e.data.assignments = {}
         loop.replace_dict({sym: symbolic.symstr(body_expr)})
@@ -1262,11 +1274,10 @@ def _try_substitute_iedge_iv(
     if sym_name in loop_analysis.loop_header_names(loop):
         return False  # the trip count reads the counter the body changes
 
-    start = loop_analysis.get_init_assignment(loop)
-    end = loop_analysis.get_loop_end(loop)
-    stride = loop_analysis.get_loop_stride(loop)
-    if start is None or end is None or stride is None or stride == 0:
+    bounds = integer_bounds(loop, sdfg)
+    if bounds is None or bounds[2] == 0:
         return False
+    start, end, stride = bounds
 
     # The IV symbol must be a counter PRIVATE to this loop.
     if _symbol_updated_in_other_loop(loop, sym_name):

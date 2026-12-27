@@ -341,12 +341,18 @@ def freshen_copied_loops(sdfg: dace.SDFG, copies: list[LoopRegion]) -> bool:
 
 
 def exit_value(loop: LoopRegion) -> symbolic.SymbolicType | None:
-    """The iterator value after a counted loop: one step past the last value it takes, ``init`` if it runs no iteration."""
+    """
+    The iterator value after a counted loop: one step past the last value it takes, ``init`` if it runs no iteration.
+    ``None`` if the header does not tell, as with a bound that is no integer.
+    """
     end = loop_analysis.get_loop_end(loop)
     if end is None:
         return None
     step = loop_analysis.get_loop_stride(loop)
     init = loop_analysis.get_init_assignment(loop)
+    bounds = (end if init is None else init, end, 1 if step is None else step)
+    if not loop_analysis.integer_range(loop, bounds, loop.sdfg):
+        return None
     if step is None:
         return end
     if init is None:
@@ -485,10 +491,15 @@ class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for inst
         done = bool(renamed)
         with memoize_facts(sdfg):
             values = []
-            for loop, old, _ in plan:
+            for loop, old, new in plan:
                 # A subscripted read of a container of that name is no read of the iterator
                 clash = old in loop.sdfg.arrays
-                value = exit_value(loop) if not clash and self.read_after(loop, old) else None
+                value = None
+                if not clash and self.read_after(loop, old):
+                    value = exit_value(loop)
+                    # Where the header does not tell it, the renamed counter itself holds it
+                    if value is None and new != old:
+                        value = symbolic.symbol(new)
                 values.append(
                     f"({symbolic.symstr(value, arrayexprs=frozenset(sdfg.arrays))})" if value is not None else None
                 )

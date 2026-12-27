@@ -270,21 +270,18 @@ def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
     return end
 
 
-def range_holds(loop: LoopRegion, bounds: tuple, sdfg: "SDFG", facts: symbolic.Facts | None = None) -> bool:
+def integer_range(loop: LoopRegion, bounds: tuple, sdfg: "SDFG") -> bool:
     """
-    Whether the ``(start, end, step)`` of ``loop`` describe its iterator in every iteration: nothing in the loop changes
-    them, and ``end`` is an integer limit reached in the direction of ``step``. A bound may read integer containers the
-    loop does not write (``range(ptr[r], ptr[r + 1])``); a symbolic step's direction is what ``facts`` prove of it.
+    Whether the ``(start, end, step)`` of ``loop`` are integers that nothing in the loop changes, so that ``end`` is the
+    last value of an integer iterator. ``get_loop_end`` of ``i < n / 2`` is ``n / 2 - 1``, which is no such value.
+    A bound may read integer containers the loop does not write (``range(ptr[r], ptr[r + 1])``).
     """
     iterator = loop.loop_variable
     start, end, step = (sympy.sympify(bound) for bound in bounds)
-    reads = {name for bound in (start, end, step) for name in symbolic.free_symbols_and_functions(bound)}
-    reads |= {name for bound in (start, end, step) for name in symbolic.arrays(bound)}
+    reads = read_names((start, end, step))
     if iterator in symbolic.free_symbols_and_functions(start):
         return False
     containers = {name for name in reads if name in sdfg.arrays}
-    if any(sdfg.arrays[name].dtype not in dtypes.INTEGER_TYPES for name in containers):
-        return False
     if containers and any(
         dn.data in containers and is_written(st, dn) for st in loop.states() for dn in st.data_nodes()
     ):
@@ -301,10 +298,35 @@ def range_holds(loop: LoopRegion, bounds: tuple, sdfg: "SDFG", facts: symbolic.F
     types = dict(sdfg.symbols)
     for outer in reversed(enclosing):
         types.update(outer.new_symbols(types))
-    if loop.new_symbols(types).get(iterator) not in dtypes.INTEGER_TYPES or end.atoms(sympy.Float):
+    if loop.new_symbols(types).get(iterator) not in dtypes.INTEGER_TYPES:
         return False
-    if any(types.get(name, dtypes.int64) not in dtypes.INTEGER_TYPES for name in reads - containers):
+    return integer_valued((start, end, step), sdfg, types)
+
+
+def integer_valued(expressions: tuple, sdfg: "SDFG", types: dict) -> bool:
+    """Whether every number, container and symbol in ``expressions`` is an integer; ``types`` types the symbols."""
+    if any(not n.is_integer for e in expressions for n in sympy.sympify(e).atoms(sympy.Number)):
         return False
+    return all(
+        (sdfg.arrays[name].dtype if name in sdfg.arrays else types.get(name, dtypes.int64)) in dtypes.INTEGER_TYPES
+        for name in read_names(expressions)
+    )
+
+
+def read_names(bounds: tuple) -> set[str]:
+    """The symbols and containers that the expressions in ``bounds`` read."""
+    names = {name for bound in bounds for name in symbolic.free_symbols_and_functions(bound)}
+    return names | {name for bound in bounds for name in symbolic.arrays(bound)}
+
+
+def range_holds(loop: LoopRegion, bounds: tuple, sdfg: "SDFG", facts: symbolic.Facts | None = None) -> bool:
+    """
+    Whether the ``(start, end, step)`` of ``loop`` describe its iterator in every iteration: an :func:`integer_range`
+    reached in the direction of ``step``. A symbolic step's direction is what ``facts`` prove of it.
+    """
+    if not integer_range(loop, bounds, sdfg):
+        return False
+    step = sympy.sympify(bounds[2])
     forward = step.is_positive
     if forward is None and facts is not None:
         truths = (
