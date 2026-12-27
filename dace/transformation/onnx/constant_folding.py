@@ -13,7 +13,11 @@ from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation
 
-# Bound materialization while allowing slices of BERT's 512 x 768 embedding table.
+# Layout operations preserve the weight's element count and dtype. Fold them
+# even for large weights to avoid rearranging the data on every inference.
+_LAYOUT_OPS = {"Flatten", "Reshape", "Squeeze", "Transpose", "Unsqueeze"}
+
+# Set the per-tensor limit to the next power of two above BERT's 512 x 768 position embedding table.
 _MAX_ELEMENTS = 512 * 1024
 
 # blocklist of nondeterministic ops
@@ -62,7 +66,7 @@ class ConstantFolding(transformation.SingleStateTransformation):
         if not isinstance(output, nd.AccessNode) or output.data != clean_onnx_name(proto.output[0]):
             return False
         desc = sdfg.arrays[output.data]
-        if graph.in_degree(output) != 1 or not desc.transient or desc.free_symbols or desc.total_size > _MAX_ELEMENTS:
+        if graph.in_degree(output) != 1 or not desc.transient or desc.free_symbols:
             return False
         inputs = graph.in_edges(node)
         names = [name for name in proto.input if name]
@@ -81,9 +85,11 @@ class ConstantFolding(transformation.SingleStateTransformation):
             dims = shape[attrs.get("start") : attrs.get("end")]
             value = np.asarray(dims if proto.op_type == "Shape" else math.prod(shape), dtype=np.int64)
         else:
-            if any(graph.in_degree(e.src) for e in inputs):
+            if any(graph.in_degree(e.src) for e in inputs) or any(n not in parent.weights for n in names):
                 return False
-            if any(n not in parent.weights or parent.weights[n].numel() > _MAX_ELEMENTS for n in names):
+            if proto.op_type not in _LAYOUT_OPS and (
+                desc.total_size > _MAX_ELEMENTS or any(parent.weights[n].numel() > _MAX_ELEMENTS for n in names)
+            ):
                 return False
 
             # A bare NodeProto uses the latest opset. Wrap it in a graph to honor the model's opset.

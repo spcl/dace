@@ -5,7 +5,7 @@ pytest.importorskip("onnx")
 pytest.importorskip("torch")
 
 import torch
-from onnx import TensorProto, helper
+from onnx import TensorProto, helper, numpy_helper
 
 from dace.libraries.onnx.nodes.onnx_op import ONNXOp
 from dace.ml import ONNXModel
@@ -85,6 +85,39 @@ def test_shared_weight():
     imported = ONNXModel("shared_weight", model)
     assert set(imported.weights) == {"w", "layer.bias"}
     torch.testing.assert_close(imported(torch.tensor([3.0, 4.0])), torch.tensor([5.0, 12.0]))
+
+
+@pytest.mark.onnx
+def test_fold_large_weight_transpose():
+    """A constant weight should only be transposed once, during import."""
+    weight = torch.arange(768 * 768, dtype=torch.float32).reshape(768, 768)
+    graph = helper.make_graph(
+        [helper.make_node("Transpose", ["w"], ["wt"]), helper.make_node("Add", ["X", "wt"], ["Y"])],
+        "weight_transpose",
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT, weight.shape)],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, weight.shape)],
+        initializer=[numpy_helper.from_array(weight.numpy(), name="w")],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=10)
+    imported = ONNXModel("weight_transpose", model)
+    assert _operators(imported) == ["Add"]
+    assert set(imported.weights) == {"wt"}
+    torch.testing.assert_close(imported.weights["wt"], weight.T)
+
+
+@pytest.mark.onnx
+def test_skip_large_constant_of_shape():
+    """A small shape tensor should not materialize a large weight during import."""
+    graph = helper.make_graph(
+        [helper.make_node("ConstantOfShape", ["shape"], ["Y"])],
+        "large_constant",
+        [],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [768, 768])],
+        initializer=[helper.make_tensor("shape", TensorProto.INT64, [2], [768, 768])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=10)
+    imported = ONNXModel("large_constant", model)
+    assert _operators(imported) == ["ConstantOfShape"]
 
 
 @pytest.mark.onnx
