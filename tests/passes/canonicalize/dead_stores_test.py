@@ -852,6 +852,61 @@ def test_a_dead_map_store_after_a_body_reading_one_element_twice():
     assert np.array_equal(a, c * 0.5)
 
 
+def dead_output_beside_a_live_one() -> tuple[dace.SDFG, nodes.AccessNode, nodes.AccessNode]:
+    """``C = 2 A``, then a map storing ``T = C`` (overwritten unread) and ``G = A``, then ``T = C + 1``. The second
+    read of ``C`` is ordered behind its write only through the dead store. Returns the two access nodes of ``C``."""
+    sdfg = dace.SDFG("dead_output_beside_a_live_one")
+    for name in ("A", "E", "G"):
+        sdfg.add_array(name, [9], dace.float64)
+    for name in ("C", "T"):
+        sdfg.add_array(name, [9], dace.float64, transient=True)
+    state = sdfg.add_state()
+    a = state.add_read("A")
+    written, read, dead, last = (state.add_access(name) for name in ("C", "C", "T", "T"))
+    state.add_mapped_tasklet(
+        "fill",
+        {"i": "0:9"},
+        {"a": dace.Memlet("A[i]")},
+        "c = 2 * a",
+        {"c": dace.Memlet("C[i]")},
+        input_nodes={"A": a},
+        output_nodes={"C": written},
+        external_edges=True,
+    )
+    entry, exit_node = state.add_map("both", {"j": "0:9"})
+    for source, sink, label in ((written, dead, "copy"), (a, state.add_write("G"), "keep")):
+        tasklet = state.add_tasklet(label, {"v"}, {"o"}, "o = v")
+        state.add_memlet_path(source, entry, tasklet, dst_conn="v", memlet=dace.Memlet(f"{source.data}[j]"))
+        state.add_memlet_path(tasklet, exit_node, sink, src_conn="o", memlet=dace.Memlet(f"{sink.data}[j]"))
+    state.add_nedge(dead, read, dace.Memlet())
+    state.add_mapped_tasklet(
+        "again",
+        {"k": "0:9"},
+        {"c": dace.Memlet("C[k]")},
+        "t = c + 1",
+        {"t": dace.Memlet("T[k]")},
+        input_nodes={"C": read},
+        output_nodes={"T": last},
+        external_edges=True,
+    )
+    state.add_edge(last, None, state.add_write("E"), None, dace.Memlet("T[0:9]"))
+    sdfg.validate()
+    return sdfg, written, read
+
+
+# Reproducer (never remove): removing the dead store also removed what its tasklet read, and with it the only order
+# between a write and a later read of the same data (random array programs, seed 1144)
+def test_removing_a_dead_output_keeps_the_order_of_what_its_tasklet_read():
+    sdfg, written, read = dead_output_beside_a_live_one()
+    EliminateDeadStores().apply_pass(sdfg, {})
+    sdfg.validate()
+    state = next(iter(sdfg.states()))
+    assert read in set(state.bfs_nodes(written))
+    a, e, g = np.arange(9.0), np.zeros(9), np.zeros(9)
+    sdfg(A=a, E=e, G=g)
+    assert np.array_equal(e, 2 * a + 1) and np.array_equal(g, a)
+
+
 def nest_storing_three_elements(inner_origin: int, outer_origin: int) -> dace.SDFG:
     """A nest stores elements 0, 1, 2 of the transient ``T`` in three states, then only element 2 is read. ``T`` and
     the nest index them from their own origin."""
@@ -926,3 +981,4 @@ if __name__ == "__main__":
     for origins in ((1, 0), (0, 1)):
         test_a_nest_store_is_matched_to_rows_across_index_origins(*origins)
     test_a_dead_map_store_after_a_body_reading_one_element_twice()
+    test_removing_a_dead_output_keeps_the_order_of_what_its_tasklet_read()
