@@ -11,7 +11,7 @@ import dace
 from dace import dtypes, subsets, symbolic
 from dace.properties import Property, ShapeProperty, make_properties
 from dace.sdfg import nodes
-from dace.sdfg.propagation import _propagate_node
+from dace.sdfg.propagation import _propagate_node, propagate_memlets_nested_sdfg
 from dace.sdfg.state import SDFGState
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_collapse import MapCollapse
@@ -586,7 +586,7 @@ class StencilTiling(transformation.SubgraphTransformation):
                     subgraph = {MapToForLoop.map_entry: graph.node_id(map)}
                     trafo_for_loop = MapToForLoop()
                     trafo_for_loop.setup_match(sdfg, graph.parent_graph.cfg_id, graph.block_id, subgraph, 0)
-                    trafo_for_loop.apply(graph, sdfg)
+                    nsdfg_node, _ = trafo_for_loop.apply(graph, sdfg)
                     nsdfg = trafo_for_loop.nsdfg
 
                     # LoopUnroll
@@ -597,6 +597,10 @@ class StencilTiling(transformation.SubgraphTransformation):
                     transformation = LoopUnroll()
                     transformation.setup_match(nsdfg, nsdfg.cfg_id, -1, subgraph, 0)
                     transformation.apply(nsdfg, nsdfg)
+
+                    # The nested SDFG is connected to entire data containers. Set the ranges that it accesses, so that
+                    # subgraph fusion can reduce the intermediate data to the size of a tile.
+                    propagate_memlets_nested_sdfg(sdfg, graph, nsdfg_node)
 
             elif self.unroll_loops:
                 warnings.warn(

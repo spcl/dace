@@ -519,7 +519,18 @@ class Pipeline(Pass):
         return any(p.should_reapply(modified) for p in self.passes)
 
     def depends_on(self) -> list[type[Pass] | Pass]:
-        return unique_dependencies(self.passes)
+        """
+        Which other passes need to run before this pipeline. Dependencies that the pipeline contains (by default, all
+        of them) are not included: it applies those itself.
+
+        :return: A list of Pass subclasses or objects that need to run prior to this pipeline.
+        """
+        contained = {type(p) for p in self.passes}
+        return [
+            dep
+            for dep in unique_dependencies(self.passes)
+            if (type(dep) if isinstance(dep, Pass) else dep) not in contained
+        ]
 
     def _make_dependency_graph(self) -> gr.OrderedDiGraph:
         """
@@ -538,6 +549,16 @@ class Pipeline(Pass):
                 result.add_edge(dep, p)
 
         return result
+
+    def pass_order(self) -> Iterable[Pass]:
+        """
+        The order in which the pipeline applies its passes. The dependencies of a pass are applied before it if they
+        have not been applied yet or need to be reapplied, regardless of their own place in this order.
+        Note that this method may be overridden by subclasses to modify pass order.
+
+        :return: The passes to apply, by default in a topological order of the dependency graph.
+        """
+        return sdutil.dfs_topological_sort(self._depgraph)
 
     def iterate_over_passes(self, sdfg: SDFG) -> Iterator[Pass]:
         """
@@ -570,9 +591,8 @@ class Pipeline(Pass):
 
             yield p
 
-        # Traverse dependency graph topologically and for every node, check if modified elements require
-        # reapplying dependencies
-        for p in sdutil.dfs_topological_sort(self._depgraph):
+        # Traverse passes in order and for every pass, check if modified elements require reapplying dependencies
+        for p in self.pass_order():
             p: Pass
 
             # If pass was visited (applied) and it (or any of its dependencies) needs reapplication
