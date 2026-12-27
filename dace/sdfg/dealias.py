@@ -532,6 +532,7 @@ def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: dat
                 # every one of those memlets by the difference. Only arrays carry a settable one.
                 if isinstance(inner_desc, data.Array) and isinstance(replacement, data.Array):
                     replacement.offset = copy.deepcopy(inner_desc.offset)
+                    replacement.may_alias = replacement.may_alias or inner_desc.may_alias
                 node.sdfg.arrays[connector] = replacement
                 restate_bare_reads(node.sdfg, connector, inner_desc, replacement)
 
@@ -1416,6 +1417,9 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
                         sdfg.arrays[connector] = copy.deepcopy(parent_sdfg.arrays[edge.data.data])
                         if inner_offset is not None and isinstance(sdfg.arrays[connector], data.Array):
                             sdfg.arrays[connector].offset = inner_offset
+                            # Aliasing is a fact of the connector as well: a pointer handed in twice
+                            if old_desc.may_alias:
+                                sdfg.arrays[connector].may_alias = True
 
                         # Make non-reference descriptor
                         if isinstance(

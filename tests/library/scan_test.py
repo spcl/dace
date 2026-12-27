@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`~dace.libraries.standard.nodes.scan.Scan`.
 
 Covers inclusive / exclusive scans, all supported ops (``SUM``, ``PRODUCT``,
@@ -6,6 +7,9 @@ Covers inclusive / exclusive scans, all supported ops (``SUM``, ``PRODUCT``,
 ``pure`` implementations. ``CUDA`` is not exercised in this CPU-only file; it
 would need a GPU test environment.
 """
+
+import re
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -263,16 +267,43 @@ def test_one_element_strided_scan_folds_the_first_class_seed(implementation: str
     assert out[0, 0] == 5.0
 
 
-def test_multi_chain_scan_opens_one_parallel_region():
-    """The point of ``chains > 1``: ONE fork/join and ONE ``omp scan`` directive
-    listing every accumulator, instead of one region per chain."""
-    import re
-
+def test_multi_chain_scan_is_one_runtime_call():
+    """The point of ``chains > 1``: ONE fork/join for all chains, which ``dace::scan::chains`` opens."""
     sdfg = _build_multi_chain_sdfg(256, 4, ScanOp.SUM, "CPU", seeded=False)
     src = "\n".join(c.clean_code for c in sdfg.generate_code())
-    assert len(re.findall(r"#\s*pragma\s+omp\s+parallel", src)) == 1, src
-    items = re.findall(r"#\s*pragma\s+omp\s+scan\s+inclusive\(([^)]*)\)", src)
-    assert len(items) == 1 and len(items[0].split(",")) == 4, items
+    assert not re.findall(r"#\s*pragma\s+omp\s+parallel", src), src
+    calls = re.findall(r"::dace::scan::chains<::dace::ReductionType::Sum, false>\((.*)\);", src)
+    assert len(calls) == 1 and calls[0].count("::dace::scan::chain{") == 4, calls
+    header = Path(dace.__file__).parent / "runtime" / "include" / "dace" / "scan.hpp"
+    body = header.read_text().split("inline void blocked_scan(")[1].split("struct affine_map")[0]
+    assert len(re.findall(r"#pragma omp parallel", body)) == 1
+
+
+def test_a_chain_overwriting_the_input_of_another_is_refused_on_a_team():
+    """A block is scanned chain by chain, so the second chain would read the first one's output."""
+    sdfg = dace.SDFG("chains_overwrite")
+    for name in ("a", "b"):
+        sdfg.add_array(name, [64], dace.float64)
+    state = sdfg.add_state("scan")
+    node = Scan("Scan", op=ScanOp.SUM, chains=2)
+    state.add_node(node)
+    for c, target in enumerate("ab"):
+        state.add_edge(state.add_read("a"), None, node, in_connector(c), dace.Memlet("a[0:64]"))
+        state.add_edge(node, out_connector(c), state.add_write(target), None, dace.Memlet(f"{target}[0:64]"))
+    assert "overwrites the operand" in (Scan.implementations["CPU"].unsupported(node, state, sdfg) or "")
+    rows = _build_multi_chain_sdfg(64, 2, ScanOp.SUM, "CPU", seeded=False)
+    for edge in rows.start_state.edges():  # in place, each chain on its own row
+        edge.data.data = "arr_in"
+        for access in (edge.src, edge.dst):
+            if isinstance(access, dace.nodes.AccessNode):
+                access.data = "arr_in"
+    scan = next(n for n in rows.start_state.nodes() if isinstance(n, Scan))
+    assert Scan.implementations["CPU"].unsupported(scan, rows.start_state, rows) is None
+    node.implementation = "pure"
+    a = np.random.default_rng(1).random(64)
+    data, out = a.copy(), np.zeros(64)
+    sdfg(a=data, b=out)
+    assert np.array_equal(data, np.add.accumulate(a)) and np.array_equal(out, data)
 
 
 def test_multi_chain_scan_refuses_unequal_chain_lengths():

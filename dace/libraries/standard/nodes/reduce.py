@@ -31,11 +31,17 @@ from dace.libraries.standard.block_reduce import (
 )
 from dace.libraries.standard.environments.cub import ReduceScratch
 from dace.libraries.standard.environments.cuda import CUDA
-from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, free_parameters, single_core_expansion
+from dace.libraries.standard.helper import (
+    GPU_RESIDENT_STORAGES,
+    connector_array,
+    free_parameters,
+    single_core_expansion,
+)
+from dace.libraries.standard.pure_components import chain, counted_loop, tasklet_state
 from dace.properties import LambdaProperty, ListProperty, Property
 from dace.sdfg import SDFG, SDFGState, dealias, devicelevel_block_size, graph, propagation, scope
 from dace.sdfg import nodes as nd
-from dace.sdfg.state import SymbolResolver
+from dace.sdfg.state import ControlFlowBlock, SymbolResolver
 from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.sdfg.utils import data_in_edges, data_out_edges, get_last_view_node
 from dace.symbolic import SymbolicType, issymbolic, simplify, symstr
@@ -765,6 +771,15 @@ def openmp_reducible_types(input_type: dtypes.typeclass, output_type: dtypes.typ
     return type(input_type) is dtypes.typeclass and type(output_type) is dtypes.typeclass
 
 
+def loops_around(block: ControlFlowBlock, variables: list[str], sizes: list) -> ControlFlowBlock:
+    """``block`` in sequential loops from zero over ``sizes``, the first the outermost."""
+    for variable, size in reversed(list(zip(variables, sizes))):
+        loop = counted_loop(f"rows{variable}", variable, "0", symstr(size, cpp_mode=False))
+        chain(loop, [block])
+        block = loop
+    return block
+
+
 @dace.library.expansion
 class ExpandReduceOpenMP(pm.ExpandTransformation):
     """CPU lowering of the ``Reduce`` node onto the ``dace::reduce`` runtime facility.
@@ -785,34 +800,21 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
     environments = []
 
     #: ReductionType -> (``dace::reduce`` entry point, seed expression, statement applying the call).
-    #: An associative op seeds from the output element and assigns back, so the ``identity`` write is
-    #: folded in by the call and an empty range is a no-op. ``Sub`` is ``initial - sum(x)`` (what
+    #: ``{s}`` is the initial value, the identity or the output element, and ``{o}`` the output element. An associative
+    #: op seeds from the initial value, so an empty range yields it. ``Sub`` is ``initial - sum(x)`` (what
     #: OpenMP's deprecated ``-`` does), ``Div`` is ``initial / prod(x)``, the only parallel ``/``.
     _REDUCTION_TYPE_TO_RUNTIME = {
-        dtypes.ReductionType.Max: ("max", "{o}", "{o} = {call};"),
-        dtypes.ReductionType.Min: ("min", "{o}", "{o} = {call};"),
-        dtypes.ReductionType.Sum: ("sum", "{o}", "{o} = {call};"),
-        dtypes.ReductionType.Product: ("product", "{o}", "{o} = {call};"),
-        dtypes.ReductionType.Bitwise_And: ("bitwise_and", "{o}", "{o} = {call};"),
-        dtypes.ReductionType.Logical_And: ("logical_and", "{o}", "{o} = {call};"),
-        dtypes.ReductionType.Bitwise_Or: ("bitwise_or", "{o}", "{o} = {call};"),
-        dtypes.ReductionType.Logical_Or: ("logical_or", "{o}", "{o} = {call};"),
-        dtypes.ReductionType.Bitwise_Xor: ("bitwise_xor", "{o}", "{o} = {call};"),
-        dtypes.ReductionType.Sub: ("sum", "({t})0", "{o} -= {call};"),
-        dtypes.ReductionType.Div: ("product", "({t})1", "{o} = {o} / {call};"),
-    }
-
-    #: ``dace::reduce`` entry point -> its OpenMP ``reduction`` identifier.
-    OPENMP_CLAUSES = {
-        "max": "max",
-        "min": "min",
-        "sum": "+",
-        "product": "*",
-        "bitwise_and": "&",
-        "logical_and": "&&",
-        "bitwise_or": "|",
-        "logical_or": "||",
-        "bitwise_xor": "^",
+        dtypes.ReductionType.Max: ("max", "{s}", "{o} = {call};"),
+        dtypes.ReductionType.Min: ("min", "{s}", "{o} = {call};"),
+        dtypes.ReductionType.Sum: ("sum", "{s}", "{o} = {call};"),
+        dtypes.ReductionType.Product: ("product", "{s}", "{o} = {call};"),
+        dtypes.ReductionType.Bitwise_And: ("bitwise_and", "{s}", "{o} = {call};"),
+        dtypes.ReductionType.Logical_And: ("logical_and", "{s}", "{o} = {call};"),
+        dtypes.ReductionType.Bitwise_Or: ("bitwise_or", "{s}", "{o} = {call};"),
+        dtypes.ReductionType.Logical_Or: ("logical_or", "{s}", "{o} = {call};"),
+        dtypes.ReductionType.Bitwise_Xor: ("bitwise_xor", "{s}", "{o} = {call};"),
+        dtypes.ReductionType.Sub: ("sum", "({t})0", "{o} = {s} - {call};"),
+        dtypes.ReductionType.Div: ("product", "({t})1", "{o} = {s} / {call};"),
     }
 
     #: Integer-only: no ``&`` / ``|`` / ``^`` exists on a floating-point operand, in C++ or in OpenMP.
@@ -850,27 +852,54 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
             cut -= 1
         return raxes[cut:]
 
-    #: How the output element ``{a}`` takes in the input element ``{x}`` in the column form, valid C and C++; min and
+    #: How the output element ``{a}`` takes in the input element ``{x}`` in the column form, as Python; min and
     #: max order NaN as ``std::min`` / ``std::max`` do, as the ``dace::reduce`` entries do.
     COLUMN_FOLDS = {
         dtypes.ReductionType.Sum: "{a} + {x}",
         dtypes.ReductionType.Product: "{a} * {x}",
-        dtypes.ReductionType.Min: "((({T}){x}) < {a}) ? (({T}){x}) : {a}",
-        dtypes.ReductionType.Max: "({a} < (({T}){x})) ? (({T}){x}) : {a}",
-    }
-
-    #: NaN-propagating folds (the :func:`nan_propagating_type` WCRs): the new element wins when it is
-    #: NaN, so an operand NaN is never swallowed the way ``std::min``/``std::max`` swallow it.
-    NAN_COLUMN_FOLDS = {
-        dtypes.ReductionType.Min: "((({x} != {x}) || (({T}){x} < {a})) ? ({T}){x} : {a})",
-        dtypes.ReductionType.Max: "((({x} != {x}) || ({a} < ({T}){x})) ? ({T}){x} : {a})",
+        dtypes.ReductionType.Min: "{x} if {x} < {a} else {a}",
+        dtypes.ReductionType.Max: "{x} if {a} < {x} else {a}",
     }
 
     #: Output elements per block of the column form: eight cache lines of doubles, one block per thread at a time.
     COLUMN_BLOCK = 64
 
     @staticmethod
-    def column_code(node: "Reduce", inedge, outedge, input_data, output_data, redtype, nan_type=None) -> str | None:
+    def operand_sdfg(node: "Reduce", state: SDFGState, sdfg: SDFG) -> SDFG:
+        """An empty SDFG over ``_in`` and ``_out``, the operands of ``node`` as its memlets see them."""
+        nsdfg = SDFG("reduce")
+        memlets = {"_in": node.input_edge(state).data, "_out": node.output_edge(state).data}
+        shapes = [memlet.subset.size() for memlet in memlets.values()]
+        strides = [sdfg.arrays[memlet.data].strides for memlet in memlets.values()]
+        steps = [[step for _, _, step in memlet.subset] for memlet in memlets.values()]
+        declare_parent_symbols(nsdfg, sdfg, [*shapes, *strides, *steps], state, node)
+        for name, memlet in memlets.items():
+            connector_array(nsdfg, name, memlet, sdfg)
+        return nsdfg
+
+    @staticmethod
+    def over_outputs(body: SDFG, ranges: dict[str, tuple], schedule: dtypes.ScheduleType, reads_output: bool) -> SDFG:
+        """``body``, an SDFG over whole ``_in`` and ``_out``, once per point of a map over ``ranges``."""
+        nsdfg = SDFG("reduce_outputs")
+        for name, dtype in body.symbols.items():
+            if name not in ranges:
+                nsdfg.add_symbol(name, dtype)
+        for name in ("_in", "_out"):
+            nsdfg.add_datadesc(name, dcpy(body.arrays[name]))
+        state = nsdfg.add_state("outputs")
+        entry, leave = state.add_map("reduce_output", ranges, schedule=schedule)
+        entry.map.collapse = len(ranges)
+        inputs = ["_in", "_out"] if reads_output else ["_in"]
+        nested = state.add_nested_sdfg(body, dict.fromkeys(inputs), {"_out": None})
+        for name in inputs:
+            whole = dace.Memlet.from_array(name, nsdfg.arrays[name])
+            state.add_memlet_path(state.add_read(name), entry, nested, dst_conn=name, memlet=whole)
+        whole = dace.Memlet.from_array("_out", nsdfg.arrays["_out"])
+        state.add_memlet_path(nested, leave, state.add_write("_out"), src_conn="_out", memlet=whole)
+        return nsdfg
+
+    @staticmethod
+    def columns(node: "Reduce", state: SDFGState, sdfg: SDFG, redtype, nan_type, parallel: bool) -> SDFG | None:
         """The column form of a partial reduction, or ``None`` where it does not apply.
 
         Reducing the strided axes of ``in[r, o]`` into a contiguous ``out[o]`` one output element at a time walks a
@@ -879,6 +908,8 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
         fold vectorizes across outputs. It applies to one kept axis of unit input stride, reduced axes that are one
         strided walk, and a sum, product, min or max.
         """
+        inedge, outedge = node.input_edge(state), node.output_edge(state)
+        input_data, output_data = sdfg.arrays[inedge.data.data], sdfg.arrays[outedge.data.data]
         if redtype not in ExpandReduceOpenMP.COLUMN_FOLDS:
             return None
         if numpy.issubdtype(output_data.dtype.type, numpy.complexfloating):
@@ -899,24 +930,50 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
         out_dims = [i for i, size in enumerate(outedge.data.subset.size()) if size != 1]
         if len(out_dims) != 1:
             return None
-        out_stride = sym2cpp(output_data.strides[out_dims[0]] * outedge.data.subset[out_dims[0]][2])
-        count = sym2cpp(functools.reduce(lambda a, b: a * b, [sizes[a] for a in group], 1))
-        width = sym2cpp(sizes[axis])
-        block = ExpandReduceOpenMP.COLUMN_BLOCK
-        # The sizes and strides are spelled inside the loops, where a loop variable of the same name would capture them
-        used = [input_data, output_data, inedge.data.subset, outedge.data.subset]
-        b, e, o, r = free_parameters(["_b", "_e", "_o", "_r"], used)
-        out = f"{_OUT}[{o} * {out_stride}]"
-        fold = (ExpandReduceOpenMP.NAN_COLUMN_FOLDS if nan_type is not None else ExpandReduceOpenMP.COLUMN_FOLDS)[
-            redtype
-        ].format(a=out, x=f"{_IN}[{r} * {sym2cpp(strides[group[-1]])} + {o}]", T=output_data.dtype.ctype)
-        code = f"for (long {b} = 0; {b} < {width}; {b} += {block}) {{\n"
-        code += f"const long {e} = ({b} + {block} < {width}) ? ({b} + {block}) : {width};\n"
-        if node.identity is not None:
-            code += f"for (long {o} = {b}; {o} < {e}; ++{o}) {out} = {sym2cpp(node.identity)};\n"
-        code += f"for (long {r} = 0; {r} < {count}; ++{r}) {{\n#pragma omp simd\n"
-        code += f"for (long {o} = {b}; {o} < {e}; ++{o}) {out} = {fold};\n"
-        return code + "}\n}\n"
+
+        body = ExpandReduceOpenMP.operand_sdfg(node, state, sdfg)
+        b, o, *rows = free_parameters(
+            ["_b", "_o", *(f"_r{i}" for i in range(len(raxes)))], [*body.arrays.values(), node]
+        )
+        index = {axis: o, **dict(zip(raxes, rows))}
+        element = dace.Memlet(f"_in[{', '.join(index.get(i, '0') for i in range(input_dims))}]")
+        out = f"_out[{', '.join(o if i == out_dims[0] else '0' for i in range(len(outedge.data.subset)))}]"
+        width = sizes[axis]
+        start = symbolic.pystr_to_symbolic(b)
+        block = {o: (start, sympy.Min(start + ExpandReduceOpenMP.COLUMN_BLOCK, width) - 1, 1)}
+
+        def outputs_map(label: str, code: str, reads: dict[str, dace.Memlet]) -> SDFGState:
+            step = SDFGState(label, sdfg=body)
+            tasklet, entry, _ = step.add_mapped_tasklet(
+                label, block, reads, code, {_OUT: dace.Memlet(out)}, dtypes.ScheduleType.Sequential, external_edges=True
+            )
+            entry.map.omp_simd = True
+            if _IN in reads and redtype in (dtypes.ReductionType.Min, dtypes.ReductionType.Max):
+                tasklet.add_in_connector(_IN, output_data.dtype, force=True)
+            return step
+
+        fold = ExpandReduceOpenMP.COLUMN_FOLDS[redtype]
+        if nan_type is not None:  # the new element also wins when it is NaN
+            fold = fold.replace(" if ", " if {x} != {x} or ")
+        step: ControlFlowBlock = outputs_map(
+            "fold", f"{_OUT} = {fold.format(a=_ACC, x=_IN)}", {_IN: element, _ACC: dace.Memlet(out)}
+        )
+        step = loops_around(step, rows, [sizes[a] for a in raxes])
+        seed = [] if node.identity is None else [outputs_map("seed", f"{_OUT} = {node.identity}", {})]
+        chain(body, [*seed, step])
+
+        schedule = dtypes.ScheduleType.CPU_Multicore if parallel else dtypes.ScheduleType.Sequential
+        nsdfg = ExpandReduceOpenMP.over_outputs(
+            body, {b: (0, width - 1, ExpandReduceOpenMP.COLUMN_BLOCK)}, schedule, node.identity is None
+        )
+        # Without ``restrict`` GCC keeps one row per pass: its unroll-and-jam folds two rows at once, which is slower on
+        # rows that come from memory (column_sum, 128 ms against 109 ms). The inner loop carries ``omp simd`` itself.
+        for desc in body.arrays.values():
+            desc.may_alias = True
+        if parallel:
+            entry = next(n for n in nsdfg.start_state.nodes() if isinstance(n, nd.MapEntry))
+            entry.map.omp_schedule = dtypes.OMPScheduleType.Static
+        return nsdfg
 
     @staticmethod
     def reduction_type(node: "Reduce") -> dtypes.ReductionType:
@@ -990,130 +1047,113 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
         from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_is_sequential
 
         reentered = libnode_is_sequential(node, state, sdfg)
-        parallel_outputs = outer_loops and not reentered
 
-        def collapse_clause(ndims):
-            return "collapse(%d) " % ndims if ndims > 1 else ""
-
-        columns = ExpandReduceOpenMP.column_code(node, inedge, outedge, input_data, output_data, redtype, nan_type)
+        columns = ExpandReduceOpenMP.columns(node, state, sdfg, redtype, nan_type, not reentered)
         if columns is not None:
-            if not reentered:
-                columns = "#pragma omp parallel for schedule(static)\n" + columns
-            tnode = dace.nodes.Tasklet(
-                "reduce",
-                {_IN: dace.pointer(input_data.dtype)},
-                {_OUT: dace.pointer(output_data.dtype)},
-                columns,
-                language=dace.Language.CPP,
+            inedge.dst_conn, outedge.src_conn = "_in", "_out"
+            return columns
+
+        # The contiguous run is one ``dace::reduce`` call. The reduced axes outside of it are loops, in order, or one
+        # parallel map where no kept axis is; the kept axes are a map around everything.
+        ctype = output_data.dtype.ctype
+        count = sym2cpp(functools.reduce(operator.mul, [sizes[a] for a in group], 1))
+        stride = sym2cpp(strides[group[-1]])
+
+        def reduce_code(out: str, element: str | None) -> str:
+            """The statement folding the run into ``out``, from ``element`` or, without one, from the identity."""
+            initial = element if element is not None else f"({ctype})({sym2cpp(node.identity)})"
+            call = "::dace::reduce::{seq}{fn}({x}, (long)({count}), (long)({stride}), {seed})".format(
+                seq="seq::" if outer_loops or reentered or outer_red or nan_type is not None else "",
+                fn=fname if nan_type is None else f"{fname}_or_nan",
+                x=_IN,
+                count=count,
+                stride=stride,
+                seed=seed_fmt.format(s=initial, t=ctype),
             )
-            inedge._dst_conn = _IN
-            outedge._src_conn = _OUT
+            return stmt.format(o=out, s=initial, call=call)
+
+        types = {_IN: dace.pointer(input_data.dtype), _ACC: output_data.dtype}
+        if not outer_loops and not outer_red:
+            code = "" if node.identity is None else f"{_OUT}[0] = {sym2cpp(node.identity)};\n"
+            inedge._dst_conn, outedge._src_conn = _IN, _OUT
             node.add_in_connector(_IN)
             node.add_out_connector(_OUT)
-            return tnode
+            return dace.nodes.Tasklet(
+                "reduce",
+                {_IN: types[_IN]},
+                {_OUT: dace.pointer(output_data.dtype)},
+                code + reduce_code(f"{_OUT}[0]", f"{_OUT}[0]"),
+                language=dace.Language.CPP,
+            )
 
-        # Output loops carry a partial reduction's parallelism; ``collapse(1)`` is the no-op default.
-        code = ""
-        out_offset = []
-        used = [input_data, output_data, inedge.data.subset, outedge.data.subset]
+        body = ExpandReduceOpenMP.operand_sdfg(node, state, sdfg)
+        used = [*body.arrays.values(), node]
         outputs = free_parameters([f"_o{i}" for i in range(output_dims)], used)
         reduced = free_parameters([f"_i{i}" for i in range(len(outer_red))], used)
-        if outer_loops:
-            if parallel_outputs:
-                code += ("#pragma omp parallel for " + collapse_clause(output_dims)).rstrip() + "\n"
-            for i, sz in enumerate(outedge.data.subset.size()):
-                code += f"for (int {outputs[i]} = 0; {outputs[i]} < {sym2cpp(sz)}; ++{outputs[i]}) {{\n"
-                out_offset.append(f"{outputs[i]} * {sym2cpp(output_data.strides[i] * outedge.data.subset[i][2])}")
-        else:
-            out_offset.append("0")
-        outexpr = "%s[%s]" % (_OUT, " + ".join(out_offset))
-
-        if node.identity is not None:
-            code += f"{outexpr} = {sym2cpp(node.identity)};\n"
-
-        # Reduced axes outside the contiguous run: the team shares THEM out, each iteration folding its run
-        # sequentially into a private accumulator. A parallel entry per iteration forks once per iteration.
-        parallel_outer_red = (
-            bool(outer_red)
-            and not outer_loops
-            and not reentered
-            and nan_type is None
-            and not numpy.issubdtype(output_data.dtype.type, numpy.complexfloating)
-        )
-        seed = seed_fmt.format(o=outexpr, t=output_data.dtype.ctype)
-        if parallel_outer_red:
-            ctype = output_data.dtype.ctype
-            code += f"{ctype} _acc = {seed};\n"
-            clause = ExpandReduceOpenMP.OPENMP_CLAUSES[fname]
-            code += f"#pragma omp parallel for {collapse_clause(len(outer_red))}reduction({clause}:_acc)\n"
-            seed = f"({ctype})(_acc)"
-        for i, axis in enumerate(outer_red):
-            code += f"for (int {reduced[i]} = 0; {reduced[i]} < {sym2cpp(sizes[axis])}; ++{reduced[i]}) {{\n"
-
-        in_offset = []
-        octr = 0
-        # A slice's kept unit dimension (``P[1, 0:M, 0:K]``) has no output dimension: its begin is in the base.
-        # Likewise an output unit dimension (a View's dropped one) is no loop an input dimension walks.
+        # A slice's kept unit dimension (``P[1, 0:M, 0:K]``) has no output dimension, and an output unit dimension (a
+        # View's dropped one) is no loop an input dimension walks.
+        in_sizes, out_sizes = inedge.data.subset.size(), outedge.data.subset.size()
         kept = [i for i in range(input_dims) if i not in axes]
-        out_sizes = outedge.data.subset.size()
-        out_loops = list(range(len(out_sizes)))
-        if len(kept) != len(out_sizes):
-            kept = [i for i in kept if inedge.data.subset.size()[i] != 1]
+        out_loops = list(range(output_dims))
+        if len(kept) != output_dims:
+            kept = [i for i in kept if in_sizes[i] != 1]
             out_loops = [i for i in out_loops if out_sizes[i] != 1]
-        for i in range(input_dims):
-            stride = sym2cpp(input_data.strides[i] * inedge.data.subset[i][2])
-            if i in axes:
-                if i in outer_red:
-                    in_offset.append(f"{reduced[outer_red.index(i)]} * {stride}")
-            elif i in kept:
-                in_offset.append(f"{outputs[out_loops[octr]]} * {stride}")
-                octr += 1
+        index = dict.fromkeys(range(input_dims), "0")
+        index.update({i: f"0:{symstr(sizes[i], cpp_mode=False)}" for i in group})
+        index.update(zip(outer_red, reduced))
+        index.update({i: outputs[dim] for i, dim in zip(kept, out_loops)} if outer_loops else {})
+        run = dace.Memlet(f"_in[{', '.join(index.values())}]")
+        out = f"_out[{', '.join(outputs if outer_loops else ['0'] * output_dims)}]"
 
-        count = functools.reduce(lambda a, b: a * b, [sizes[a] for a in group], 1)
-        base = _IN if not in_offset else "%s + %s" % (_IN, " + ".join(in_offset))
-        call = "::dace::reduce::{seq}{fn}({base}, (long)({count}), (long)({stride}), {seed})".format(
-            seq="seq::" if (outer_loops or reentered or outer_red) else "",
-            fn=fname,
-            base=base,
-            count=sym2cpp(count),
-            stride=sym2cpp(strides[group[-1]]),
-            seed=seed,
-        )
-        if nan_type is not None:
-            # The ``dace::reduce`` max/min entries and the ``reduction`` clause swallow an operand
-            # NaN (``std::max`` returns the accumulator), so fold the recognised NaN-propagating
-            # combine inline, seeded from the output element exactly as the runtime call is.
-            ctype = output_data.dtype.ctype
-            (j,) = free_parameters(["_j"], used)
-            elem = f"({base})[{j} * ({sym2cpp(strides[group[-1]])})]"
-            fold = ExpandReduceOpenMP.NAN_COLUMN_FOLDS[nan_type].format(a="_nacc", x=elem, T=ctype)
-            code += f"{ctype} _nacc = {seed};\n"
-            code += f"for (long {j} = 0; {j} < ({count}); ++{j}) _nacc = {fold};\n"
-            code += f"{outexpr} = _nacc;\n"
-            code += "}\n" * len(outer_red)
-        elif parallel_outer_red:
-            code += f"_acc = {call};\n" + "}\n" * len(outer_red)
-            code += stmt.format(o=outexpr, call="_acc") + "\n"
+        from_identity = node.identity is not None and not outer_red
+        # A NaN-propagating or complex fold has no reduction clause
+        is_complex = numpy.issubdtype(output_data.dtype.type, numpy.complexfloating)
+        if outer_loops or reentered or nan_type is not None or is_complex:
+            reads = {_IN: run} if from_identity else {_IN: run, _ACC: dace.Memlet(out)}
+            code = reduce_code(_OUT, None if from_identity else _ACC)
+            fold: ControlFlowBlock = tasklet_state(
+                body, "reduce", code, reads, {_OUT: dace.Memlet(out)}, dtypes.Language.CPP
+            )
+            tasklet = next(n for n in fold.nodes() if isinstance(n, nd.Tasklet))
+            tasklet.in_connectors = {name: types[name] for name in reads}
+            blocks = [loops_around(fold, reduced, [sizes[axis] for axis in outer_red])]
         else:
-            code += stmt.format(o=outexpr, call=call) + "\n"
-            code += "}\n" * len(outer_red)
-        if outer_loops:
-            code += "}\n" * output_dims
-
-        tnode = dace.nodes.Tasklet(
-            "reduce",
-            {_IN: dace.pointer(input_data.dtype)},
-            {_OUT: dace.pointer(output_data.dtype)},
-            code,
-            language=dace.Language.CPP,
-        )
-
-        inedge._dst_conn = _IN
-        outedge._src_conn = _OUT
-        node.add_in_connector(_IN)
-        node.add_out_connector(_OUT)
-
-        return tnode
+            # The team folds the runs into a total from the neutral element, and the output element takes the total in
+            partial, wcr = {
+                dtypes.ReductionType.Sub: (dtypes.ReductionType.Sum, "lambda x, y: x + y"),
+                dtypes.ReductionType.Div: (dtypes.ReductionType.Product, "lambda x, y: x * y"),
+            }.get(redtype, (redtype, node.wcr))
+            neutral = dtypes.reduction_identity(output_data.dtype, partial)
+            if numpy.issubdtype(output_data.dtype.type, numpy.floating):  # a run may hold nothing but infinities
+                infinities = {dtypes.ReductionType.Min: numpy.inf, dtypes.ReductionType.Max: -numpy.inf}
+                neutral = infinities.get(redtype, neutral)
+            body.add_scalar("total", output_data.dtype, transient=True)
+            total = {_OUT: dace.Memlet("total[0]")}
+            start = tasklet_state(body, "start", f"{_OUT} = {neutral}", {}, total)
+            taken = {_OUT: dace.Memlet(out, wcr=node.wcr)}
+            take = tasklet_state(body, "take_total", f"{_OUT} = {_IN}", {_IN: dace.Memlet("total[0]")}, taken)
+            fold = SDFGState("fold", sdfg=body)
+            tasklet, entry, _ = fold.add_mapped_tasklet(
+                "reduce",
+                {p: (0, sizes[axis] - 1, 1) for p, axis in zip(reduced, outer_red)},
+                {_IN: run},
+                f"{_OUT} = ::dace::reduce::seq::{fname}({_IN}, (long)({count}), (long)({stride}), ({ctype})({sym2cpp(neutral)}));",
+                {_OUT: dace.Memlet("total[0]", wcr=wcr)},
+                schedule=dtypes.ScheduleType.CPU_Multicore,
+                language=dtypes.Language.CPP,
+                external_edges=True,
+            )
+            entry.map.collapse = len(outer_red)
+            tasklet.in_connectors[_IN] = types[_IN]
+            blocks = [start, fold, take]
+        seed = tasklet_state(body, "seed", f"{_OUT} = {node.identity}", {}, {_OUT: dace.Memlet(out)})
+        chain(body, blocks if from_identity or node.identity is None else [seed, *blocks])
+        inedge.dst_conn, outedge.src_conn = "_in", "_out"
+        if not outer_loops:
+            return body
+        schedule = dtypes.ScheduleType.Sequential if reentered else dtypes.ScheduleType.CPU_Multicore
+        ranges = {p: (0, size - 1, 1) for p, size in zip(outputs, out_sizes)}
+        return ExpandReduceOpenMP.over_outputs(body, ranges, schedule, node.identity is None)
 
 
 @dace.library.expansion

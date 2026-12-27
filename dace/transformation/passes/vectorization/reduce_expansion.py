@@ -7,7 +7,6 @@ CPU_Multicore -> OpenMP expansion; any other schedule or unsupported op raises
 instead of mis-lowering.
 """
 
-from collections.abc import Callable
 from copy import deepcopy as dcpy
 
 import dace
@@ -26,18 +25,16 @@ from dace.subsets import as_range
 from dace.symbolic import symstr
 from dace.transformation import transformation as pm
 
-#: Reduction ops with an associative identity + matching ``horizontal_reduce_<op>``
-#: primitive; value = op-token suffix used by ``horizontal_reduce.h``. Sub /
-#: Div / Logical_* / *_Location / Exchange / Custom absent -- no associative-fold
-#: identity, must raise rather than mis-reduce.
-REDTYPE_TO_OP: dict[dtypes.ReductionType, str] = {
-    dtypes.ReductionType.Sum: "add",
-    dtypes.ReductionType.Product: "mul",
-    dtypes.ReductionType.Max: "max",
-    dtypes.ReductionType.Min: "min",
-    dtypes.ReductionType.Bitwise_And: "band",
-    dtypes.ReductionType.Bitwise_Or: "bor",
-    dtypes.ReductionType.Bitwise_Xor: "bxor",
+#: The associative reductions a lane fold takes: the C++ neutral element of type ``{T}`` and the fold of ``{x}`` and
+#: ``{y}``. Any other type raises.
+LANE_FOLDS: dict[dtypes.ReductionType, tuple[str, str]] = {
+    dtypes.ReductionType.Sum: ("0", "{x} + {y}"),
+    dtypes.ReductionType.Product: ("1", "{x} * {y}"),
+    dtypes.ReductionType.Max: ("-INFINITY", "std::max({x}, {y})"),
+    dtypes.ReductionType.Min: ("INFINITY", "std::min({x}, {y})"),
+    dtypes.ReductionType.Bitwise_And: ("~(({T})0)", "{x} & {y}"),
+    dtypes.ReductionType.Bitwise_Or: ("0", "{x} | {y}"),
+    dtypes.ReductionType.Bitwise_Xor: ("0", "{x} ^ {y}"),
 }
 
 _VECTORIZED_SEQUENTIAL_SCHEDULES: tuple[dtypes.ScheduleType, ...] = (
@@ -45,34 +42,11 @@ _VECTORIZED_SEQUENTIAL_SCHEDULES: tuple[dtypes.ScheduleType, ...] = (
     dtypes.ScheduleType.Sequential,
 )
 
-#: Per-op C++ binary fold ``OP(x, y)`` for the W-wide partials + scalar tail;
-#: paired with the identity element when ``Reduce`` carries no ``identity``.
-_OP_CXX: dict[str, Callable[[str, str], str]] = {
-    "add": lambda x, y: f"(({x}) + ({y}))",
-    "mul": lambda x, y: f"(({x}) * ({y}))",
-    "max": lambda x, y: f"std::max(({x}), ({y}))",
-    "min": lambda x, y: f"std::min(({x}), ({y}))",
-    "band": lambda x, y: f"(({x}) & ({y}))",
-    "bor": lambda x, y: f"(({x}) | ({y}))",
-    "bxor": lambda x, y: f"(({x}) ^ ({y}))",
-}
-_OP_IDENTITY_CXX: dict[str, str] = {
-    "add": "({T})0",
-    "mul": "({T})1",
-    "max": "(-INFINITY)",
-    "min": "(INFINITY)",
-    "band": "(~(({T})0))",
-    "bor": "({T})0",
-    "bxor": "({T})0",
-}
-
-#: horizontal-reduce primitive is templated on a compile-time lane count; use the
-#: pipeline default width (runtime header handles any width -- single instruction
-#: where the ISA has it, portable log-depth tree otherwise).
+#: Lanes of the fold, the default width of the vectorization pipeline.
 _VEC_W = 8
 
 
-def _build_vectorized_full_reduction(node: Reduce, state: SDFGState, sdfg: SDFG, opname: str) -> SDFG:
+def _build_vectorized_full_reduction(node: Reduce, state: SDFGState, sdfg: SDFG, redtype: dtypes.ReductionType) -> SDFG:
     # Vectorized 1-D full-reduction nested SDFG, ``NotImplementedError`` if out of scope.
     node.validate(sdfg, state)
     inedge = node.input_edge(state)
@@ -91,7 +65,7 @@ def _build_vectorized_full_reduction(node: Reduce, state: SDFGState, sdfg: SDFG,
         out_elems *= s
 
     # Only contiguous 1-D full-reduction-to-scalar. Non-unit step (strided input
-    # ``a[0:2N:2]``) can't use the contiguous SIMD load ``__inp[_i + _l]`` below.
+    # ``a[0:2N:2]``) can't use the contiguous SIMD load of ``horizontal_fold``.
     if (
         len(axes) != len(inedge.data.subset)
         or len(in_sizes) != 1
@@ -123,28 +97,13 @@ def _build_vectorized_full_reduction(node: Reduce, state: SDFGState, sdfg: SDFG,
     node.add_in_connector("_in")
     node.add_out_connector("_out")
 
-    neutral = _OP_IDENTITY_CXX[opname].replace("{T}", ctype)
-    initial = "__out" if node.identity is None else f"(({ctype})({sym2cpp(node.identity)}))"
-    fold = _OP_CXX[opname]
-    W = _VEC_W
-    # Per-lane loops have compile-time-constant trip (vector width): ``constexpr``
-    # + full-unroll hint -> straight-line SIMD. The ``_i`` loop over runtime ``_M``
-    # is data-dependent, stays a plain loop.
-    code = f"""{{
-constexpr int _W = {W};
-const long long _M = (long long)({m_expr});
-{ctype} _vacc[_W];
-DACE_UNROLL
-for (int _l = 0; _l < _W; ++_l) _vacc[_l] = {neutral};
-long long _i = 0;
-for (; _i + _W <= _M; _i += _W) {{
-  DACE_UNROLL
-  for (int _l = 0; _l < _W; ++_l) _vacc[_l] = {fold("_vacc[_l]", f"(({ctype})__inp[_i + _l])")};
-}}
-{ctype} _s = horizontal_reduce_{opname}<{ctype}, _W>(_vacc);
-for (; _i < _M; ++_i) _s = {fold("_s", f"(({ctype})__inp[_i])")};
-__out = {fold(initial, "_s")};
-}}"""
+    neutral, fold = LANE_FOLDS[redtype]
+    initial = f"({ctype})__out" if node.identity is None else f"({ctype})({sym2cpp(node.identity)})"
+    combined = fold.format(x="__fold_l", y="__fold_r")
+    code = (
+        f"__out = horizontal_fold<{_VEC_W}>(__inp, (long long)({m_expr}), {initial}, ({ctype})({neutral.format(T=ctype)}), "
+        f"[]({ctype} __fold_l, {ctype} __fold_r) {{ return ({ctype})({combined}); }});"
+    )
 
     nstate = nsdfg.add_state()
     r = nstate.add_read("_in")
@@ -174,10 +133,10 @@ class ExpandReduceVectorized(pm.ExpandTransformation):
             nor CPU multicore.
         """
         redtype = detect_reduction_type(node.wcr)
-        if redtype not in REDTYPE_TO_OP:
+        if redtype not in LANE_FOLDS:
             raise NotImplementedError(
                 f"ExpandReduceVectorized: reduction operator {redtype} has no associative "
-                f"horizontal-reduce lowering; supported: {sorted(t.name for t in REDTYPE_TO_OP)}. "
+                f"horizontal-reduce lowering; supported: {sorted(t.name for t in LANE_FOLDS)}. "
                 f"wcr={node.wcr!r}"
             )
 
@@ -185,7 +144,7 @@ class ExpandReduceVectorized(pm.ExpandTransformation):
         if schedule in _VECTORIZED_SEQUENTIAL_SCHEDULES:
             # Vectorized kernel for the full reduction; stage an out-edge WCR first so the builder sees a plain edge.
             stage_reduce_output_wcr(node, state)
-            return _build_vectorized_full_reduction(node, state, sdfg, REDTYPE_TO_OP[redtype])
+            return _build_vectorized_full_reduction(node, state, sdfg, redtype)
         if schedule == dtypes.ScheduleType.CPU_Multicore:
             # OpenMP owns thread split + cross-thread combine via its reduction
             # clause; per-thread chunk is the inner kernel.

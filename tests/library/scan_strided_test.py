@@ -612,11 +612,13 @@ def strided_scan_in_map(name: str, op: ScanOp, rows: int) -> dace.SDFG:
 @pytest.mark.parametrize("op", [ScanOp.SUM, ScanOp.MIN])
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
 def test_the_sequential_form_takes_one_arm_per_carry_distance(op: ScanOp):
-    """The sequential form inside a parallel map tests the symbolic carry distance once per scan and runs its arm."""
+    """The sequential form inside a parallel map is one call per scan, which takes the arm of the carry distance."""
     sdfg = strided_scan_in_map(f"sequential_arms_{op.value}", op, rows=3)
     code = "".join(o.clean_code for o in sdfg.generate_code())
-    for found in ("SS == 1", "SS == 2", "3 <= SS <= 8", "SS > 8"):
-        assert code.count(f"sequential -- scan, the runtime check found {found}:") == 1, code
+    assert code.count(f"::dace::scan::seq::strided_inclusive<::dace::ReductionType::{op.value.capitalize()}>(") == 1, (
+        code
+    )
+    assert "_j" not in code, "a loop over the positions is left in the tasklet"
     csdfg = strided_scan_in_map(f"sequential_arms_{op.value}_run", op, rows=3).compile()
     for stride in (1, 2, 3, 8, 9):
         for n in (37, 5, 4096 * 3 + 5):

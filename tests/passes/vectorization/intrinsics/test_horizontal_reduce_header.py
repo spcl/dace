@@ -1,9 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Compile and numerically validate the ``horizontal_reduce_<op>`` primitives of ``dace/horizontal_reduce.h``.
-
-The vectorized reduction expansion emits ``horizontal_reduce_<op><T, W>(buf)`` to fold a W-wide vector accumulator to a
-scalar. This test compiles the header with ``g++`` and checks every op against a reference fold, including the odd-width
-and width-1 edges.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Compile and numerically validate ``horizontal_fold`` of ``dace/horizontal_reduce.h``, which the vectorized reduction
+expansion calls. Every operator is checked against a reference fold, for runs shorter than, equal to and longer than whole
+vectors, and for odd and unit widths.
 """
 
 import subprocess
@@ -19,30 +18,38 @@ STD = f"-std=c++{dace.Config.get('compiler', 'cpp_standard')}"
 
 SRC = textwrap.dedent("""
     #include "dace/horizontal_reduce.h"
+    #include <algorithm>
     #include <cstdio>
-    #include <cmath>
+    int failures = 0;
+    template <int W, typename T, typename U, typename Op>
+    void check(const char *name, const U *in, T initial, T neutral, Op op) {
+      for (int n = 0; n <= 19; ++n) {
+        T want = initial;
+        for (int i = 0; i < n; ++i) want = op(want, (T)in[i]);
+        if (horizontal_fold<W>(in, n, initial, neutral, op) != want) { printf("%s W=%d n=%d FAIL\\n", name, W, n); ++failures; }
+      }
+    }
+    template <int W>
+    void check_width() {
+      // Small whole numbers and powers of two: every order of the fold gives the exact result
+      double a[19], p[19];
+      int b[19];
+      signed char c[19];
+      for (int i = 0; i < 19; ++i) { a[i] = (i * 7) % 11 - 5; p[i] = i % 3 ? 2 : 0.5; b[i] = (i * 37) % 64; c[i] = 100; }
+      check<W>("add", a, 3.0, 0.0, [](double x, double y) { return x + y; });
+      check<W>("mul", p, 3.0, 1.0, [](double x, double y) { return x * y; });
+      check<W>("max", a, -9.0, -1e300, [](double x, double y) { return std::max(x, y); });
+      check<W>("min", a, 9.0, 1e300, [](double x, double y) { return std::min(x, y); });
+      check<W>("band", b, 63, ~0, [](int x, int y) { return x & y; });
+      check<W>("bor", b, 64, 0, [](int x, int y) { return x | y; });
+      check<W>("bxor", b, 5, 0, [](int x, int y) { return x ^ y; });
+      check<W>("widening add", c, 0L, 0L, [](long x, long y) { return x + y; });
+    }
     int main() {
-      double a[8] = {1,3,2,5,4,0.5,8,6};
-      double s=0,p=1,mx=a[0],mn=a[0];
-      for(int i=0;i<8;i++){s+=a[i];p*=a[i];mx=std::max(mx,a[i]);mn=std::min(mn,a[i]);}
-      int ok=1;
-      if(std::fabs(horizontal_reduce_add<double,8>(a)-s)>1e-9){printf("add FAIL\\n");ok=0;}
-      if(std::fabs(horizontal_reduce_mul<double,8>(a)-p)>1e-9){printf("mul FAIL\\n");ok=0;}
-      if(horizontal_reduce_max<double,8>(a)!=mx){printf("max FAIL\\n");ok=0;}
-      if(horizontal_reduce_min<double,8>(a)!=mn){printf("min FAIL\\n");ok=0;}
-      double a5[5]={3,1,4,1,5};
-      if(horizontal_reduce_min<double,5>(a5)!=1.0){printf("min5 FAIL\\n");ok=0;}
-      if(horizontal_reduce_max<double,5>(a5)!=5.0){printf("max5 FAIL\\n");ok=0;}
-      double a1[1]={42};
-      if(horizontal_reduce_add<double,1>(a1)!=42.0){printf("w1 FAIL\\n");ok=0;}
-      int bi[4]={11,6,12,5};
-      int rb=bi[0],ro=bi[0],rx=bi[0];
-      for(int i=1;i<4;i++){rb&=bi[i];ro|=bi[i];rx^=bi[i];}
-      if(horizontal_reduce_band<int,4>(bi)!=rb){printf("band FAIL\\n");ok=0;}
-      if(horizontal_reduce_bor<int,4>(bi)!=ro){printf("bor FAIL\\n");ok=0;}
-      if(horizontal_reduce_bxor<int,4>(bi)!=rx){printf("bxor FAIL\\n");ok=0;}
-      printf(ok?"ALL OK\\n":"FAILED\\n");
-      return ok?0:1;
+      check_width<1>();
+      check_width<5>();
+      check_width<8>();
+      return failures;
     }
     """)
 
@@ -55,7 +62,6 @@ def test_scalar_horizontal_reduce_compiles_and_is_correct(tmp_path):
     assert compile_res.returncode == 0, f"compile failed:\n{compile_res.stderr}"
     run_res = subprocess.run([str(exe)], capture_output=True, text=True)
     assert run_res.returncode == 0, f"runtime check failed:\n{run_res.stdout}"
-    assert "ALL OK" in run_res.stdout, run_res.stdout
 
 
 if __name__ == "__main__":

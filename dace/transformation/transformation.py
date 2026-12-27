@@ -31,7 +31,7 @@ from typing import Any, Generic, TypeVar
 
 from dace import data as dt
 from dace import serialize, symbolic
-from dace.dtypes import ScheduleType, StorageType
+from dace.dtypes import Language, ScheduleType, StorageType
 from dace.memlet import Memlet
 from dace.properties import DictProperty, Property, SetProperty, make_properties
 from dace.sdfg import SDFG, SDFGState, dealias, infer_types, propagation
@@ -805,7 +805,23 @@ def share_out_no_small_axis(expansion: SDFG) -> None:
         nested_loop_work,
         pinned_inner_trips,
         set_parallel_work_guard,
+        small_count,
     )
+
+    def calls_over_runs(state: SDFGState, entry: nd.MapEntry, facts: symbolic.Facts) -> bool:
+        """Whether a C++ tasklet in the body of ``entry`` gets an operand of not provably few elements: a runtime call
+        that walks it (``dace::reduce::seq::sum`` over a row)."""
+        body = [(node, state) for node in children[state][entry]]
+        for node, _ in body.copy():
+            if isinstance(node, nd.NestedSDFG):
+                body.extend(node.sdfg.all_nodes_recursive())
+        return any(
+            not small_count(edge.data.num_elements(), facts)
+            for node, graph in body
+            if isinstance(node, nd.Tasklet) and node.language is Language.CPP
+            for edge in graph.in_edges(node)
+            if not edge.data.is_empty()
+        )
 
     resolver = st.SymbolResolver()
     children = {state: state.scope_children() for state in expansion.states()}
@@ -819,7 +835,8 @@ def share_out_no_small_axis(expansion: SDFG) -> None:
         count = entry.map.range.num_elements() * pinned_inner_trips(entry, children[state])
         facts = resolver.facts_at(state, entry)
         # Loops the count cannot see pay for the fork at any trip count: a state scan's 32 blocks hold all iterations
-        if not set_parallel_work_guard(state, entry, None if nested_loop_work(state, entry, facts) else count, facts):
+        unseen = nested_loop_work(state, entry, facts) or calls_over_runs(state, entry, facts)
+        if not set_parallel_work_guard(state, entry, None if unseen else count, facts):
             entry.map.schedule = ScheduleType.Sequential
             continue
         share_out_past_leading_small_axes(state, entry, resolver)

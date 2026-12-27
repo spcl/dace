@@ -1223,6 +1223,9 @@ REDUCE_OPERATIONS: dict[str, tuple[str, str, str]] = {
     "bitwise_xor": ("^", "{a} ^ {x}", "{a} ^ {x}"),
     "logical_and": ("&&", "{a} && {x}", "{a} && {x}"),
     "logical_or": ("||", "{a} || {x}", "{a} || {x}"),
+    # Sequential entries only: a fold that keeps a NaN has no reduction identifier
+    "min_or_nan": ("", *["({x} != {x} || ({T}){x} < {a}) ? ({T}){x} : {a}"] * 2),
+    "max_or_nan": ("", *["({x} != {x} || {a} < ({T}){x}) ? ({T}){x} : {a}"] * 2),
 }
 
 
@@ -1250,7 +1253,7 @@ def reduce_body(
             % (clause, ctype, combine, complex_initial.format(identity=identity))
         ]
     modifier = "parallel for simd" if parallel and simd else "parallel for" if parallel else "simd" if simd else ""
-    pragma = ["    #pragma omp %s reduction(%s:acc)" % (modifier, clause)] if modifier else []
+    pragma = ["    #pragma omp %s reduction(%s:acc)" % (modifier, clause)] if modifier and clause else []
 
     def loop(element: str, indent: str = "    ") -> list[str]:
         return [indent + line for line in pragma] + [
@@ -1304,7 +1307,8 @@ INLINE_DEFINITIONS.update(
     {
         reduce_name(operation, parallel): cpp_reduce_definition(operation, parallel)
         for parallel in (True, False)
-        for operation in REDUCE_OPERATIONS
+        for operation, (clause, *_) in REDUCE_OPERATIONS.items()
+        if clause or not parallel
     }
 )
 
@@ -2295,6 +2299,10 @@ SCAN_ENTRY_CALL: "re.Pattern" = re.compile(
 AFFINE_SCAN_ENTRY_CALL: "re.Pattern" = re.compile(r"(?:::)?dace::scan::inclusive_affine(_strided)?\s*\(")
 #: The second-order and linear-fractional recurrences, whose carries are the last two values and the last one.
 RECURRENCE_SCAN_ENTRY_CALL: "re.Pattern" = re.compile(r"(?:::)?dace::scan::inclusive_(linear2|moebius)\s*\(")
+#: The one-thread strided scan, by its ``dace::ReductionType``.
+SEQUENTIAL_STRIDED_SCAN_CALL: "re.Pattern" = re.compile(
+    r"(?:::)?dace::scan::seq::strided_inclusive<(?:::)?dace::ReductionType::(\w+)>\s*\("
+)
 #: The entry points the runtime runs in blocks and CPF renders as one sequential loop.
 SEQUENTIAL_SCAN_ENTRY_CALL: "re.Pattern" = re.compile(r"(?:::)?dace::scan::inclusive_(affine|linear2|moebius)\s*\(")
 #: The ``Reduce`` CPU lowering's ``dace::reduce`` entry points, respelled by :func:`respell_reduce_entry_points`.
@@ -2520,6 +2528,40 @@ def blocked_strided_scan(n: str, s: str, source: str, target: str, operation: st
     )
 
 
+def sequential_strided_scan(n: str, s: str, source: str, target: str, operation: str, seeds: str | None) -> str:
+    """The inclusive scan ``target[j] = target[j - s] OP source[j]`` as one pass over the positions.
+
+    Class ``k < s`` opens at its first element (through ``seeds[k]`` when given). A symbolic ``s`` is tested once:
+    ``s == 1`` is the unit-stride ``inscan`` pass, a larger one takes its arm of :func:`strided_rescan`; a constant
+    takes its arm alone.
+    """
+
+    def fold(a: str, b: str) -> str:
+        return STRIDED_SCAN_COMBINE[operation].format(a=a, b=b)
+
+    name = s.strip().removeprefix("(long)").strip("()")
+    first = "%s[_j]" % source if seeds is None else fold("%s[_j]" % seeds, "%s[_j]" % source)
+    distance = int(name) if re.fullmatch(r"\d+", name) and int(name) >= 2 else None
+    acc_type = "__typeof__(%s[0])" % target
+    rescan = strided_rescan(target, source, "_s", name, ("_s", "_n"), fold, acc_type, "sequential", distance)
+    lines = [
+        "{ long _s = %s; long _n = %s;" % (s, n),
+        "  if (_s <= 0) std::abort();",
+        "  for (long _j = 0; _j < _s && _j < _n; ++_j) %s[_j] = %s;" % (target, first),
+    ]
+    if distance is None:
+        unit = "::dace::scan::detail::scan_incl_%s(%s, %s, 1L, _n, %s[0]);" % (operation, source, target, target)
+        rescan = [
+            "if (_s == 1) {",
+            "// sequential -- scan, the runtime check found %s == 1: one chain, the unit-stride prefix scan" % name,
+            "if (_n > 1) " + unit,
+            "} else {",
+            *rescan,
+            "}",
+        ]
+    return "\n".join([*lines, *("  " + line for line in rescan), "}"])
+
+
 def respell_scan_entry_points(code: str) -> str:
     """Spell the ``Scan`` CPU lowering's ``dace::scan`` calls in CPF's vocabulary: unit-stride calls
     become ``scan_incl_*`` / ``scan_excl_*``, strided calls use :func:`blocked_strided_scan`,
@@ -2541,6 +2583,10 @@ def respell_scan_entry_points(code: str) -> str:
             parenthesized(n),
             seed,
         )
+
+    def sequential_strided(match: "re.Match", arguments: tuple[str, ...]) -> str | None:
+        source, target, n, s, *seeds = arguments
+        return sequential_strided_scan(n, s, source, target, match.group(1).lower(), seeds[0] if seeds else None)
 
     def affine(match: "re.Match", arguments: tuple[str, ...]) -> str | None:
         if match.group(1):
@@ -2570,6 +2616,7 @@ def respell_scan_entry_points(code: str) -> str:
         )
 
     code = c_rewrite_calls(code, SCAN_ENTRY_CALL, scan)
+    code = c_rewrite_calls(code, SEQUENTIAL_STRIDED_SCAN_CALL, sequential_strided)
     code = c_rewrite_calls(code, AFFINE_SCAN_ENTRY_CALL, affine)
     return c_rewrite_calls(code, RECURRENCE_SCAN_ENTRY_CALL, recurrence)
 

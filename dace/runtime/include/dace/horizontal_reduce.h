@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include <algorithm>
+#include "types.h"
 
 // Horizontal reduction of a ``vector_width``-wide array to one scalar, as a balanced pairwise tree: pairs (0,1)(2,3)...
 // with an odd last element forwarded.
@@ -23,31 +23,23 @@ static inline T horizontal_tree(const T *__restrict__ a, Op op) {
     return buf[0];
 }
 
-template <typename T, int vector_width>
-static inline T horizontal_reduce_add(const T *__restrict__ a) {
-    return horizontal_tree<T, vector_width>(a, [](T x, T y) { return x + y; });
-}
-template <typename T, int vector_width>
-static inline T horizontal_reduce_mul(const T *__restrict__ a) {
-    return horizontal_tree<T, vector_width>(a, [](T x, T y) { return x * y; });
-}
-template <typename T, int vector_width>
-static inline T horizontal_reduce_max(const T *__restrict__ a) {
-    return horizontal_tree<T, vector_width>(a, [](T x, T y) { return std::max(x, y); });
-}
-template <typename T, int vector_width>
-static inline T horizontal_reduce_min(const T *__restrict__ a) {
-    return horizontal_tree<T, vector_width>(a, [](T x, T y) { return std::min(x, y); });
-}
-template <typename T, int vector_width>
-static inline T horizontal_reduce_band(const T *__restrict__ a) {
-    return horizontal_tree<T, vector_width>(a, [](T x, T y) { return x & y; });
-}
-template <typename T, int vector_width>
-static inline T horizontal_reduce_bor(const T *__restrict__ a) {
-    return horizontal_tree<T, vector_width>(a, [](T x, T y) { return x | y; });
-}
-template <typename T, int vector_width>
-static inline T horizontal_reduce_bxor(const T *__restrict__ a) {
-    return horizontal_tree<T, vector_width>(a, [](T x, T y) { return x ^ y; });
+// Fold of ``n`` elements of ``in`` through ``W`` lanes that start at ``neutral``: the lanes combine as a tree, and the
+// elements past the last whole vector follow in order, then ``initial`` takes the total in. The constant-trip lane
+// loops unroll to straight-line SIMD.
+template <int W, typename T, typename U, typename Op>
+static inline T horizontal_fold(const U *in, long long n, T initial, T neutral, Op op) {
+    T lanes[W];
+    DACE_UNROLL
+    for (int l = 0; l < W; ++l)
+        lanes[l] = neutral;
+    long long i = 0;
+    for (; i + W <= n; i += W) {
+        DACE_UNROLL
+        for (int l = 0; l < W; ++l)
+            lanes[l] = op(lanes[l], static_cast<T>(in[i + l]));
+    }
+    T total = horizontal_tree<T, W>(lanes, op);
+    for (; i < n; ++i)
+        total = op(total, static_cast<T>(in[i]));
+    return op(initial, total);
 }
