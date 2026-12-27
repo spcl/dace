@@ -328,6 +328,21 @@ def test_inlining_a_shifted_connector_keeps_its_element():
     assert b[0] == 7
 
 
+def test_lane_accesses_are_refused_where_the_ranks_differ():
+    sdfg = dace.SDFG("lanes_of_another_rank")
+    sdfg.add_array("A", [4, 4], dace.float64, offset=[1, 1])
+    inner = dace.SDFG("body")
+    inner.add_array("a", [16], dace.float64)
+    body = inner.add_state()
+    body.add_nedge(body.add_read("a"), body.add_write("a"), Memlet("a[0]"))
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"j": "0:4"})
+    nest = state.add_nested_sdfg(inner, {"a"}, set())
+    state.add_memlet_path(state.add_read("A"), entry, nest, dst_conn="a", memlet=Memlet("A[0:4, 0:4]"))
+    state.add_nedge(nest, exit_node, Memlet())
+    assert map_accesses(state, entry) is None
+
+
 if __name__ == "__main__":
     test_loop_to_map_keeps_a_chain_hidden_by_offsets()
     test_loop_to_map_still_maps_an_in_place_update_through_shifted_descriptors()
@@ -342,3 +357,4 @@ if __name__ == "__main__":
     test_level_schedule_reads_the_column_entry_the_nest_reads()
     test_expansion_leaves_a_connector_with_its_own_origin()
     test_inlining_a_shifted_connector_keeps_its_element()
+    test_lane_accesses_are_refused_where_the_ranks_differ()

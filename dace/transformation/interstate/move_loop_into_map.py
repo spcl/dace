@@ -367,10 +367,11 @@ def ends_in_nested_sdfg(state: SDFGState, edge: gr.MultiConnectorEdge) -> nodes.
     return next((n for n in (path[0].src, path[-1].dst) if isinstance(n, nodes.NestedSDFG)), None)
 
 
-def nested_accesses(state: SDFGState, nsdfg: nodes.NestedSDFG, outer_name, subs: dict) -> list:
+def nested_accesses(state: SDFGState, nsdfg: nodes.NestedSDFG, outer_name, subs: dict) -> list | None:
     """``(container, subset, is_write)`` of the accesses inside ``nsdfg`` and every SDFG nested deeper, in the
     symbols of the scope that holds ``nsdfg``. Subsets come from the innermost memlets, which are exact; a connector
-    memlet is coarse. ``outer_name`` gives a container's name in that scope and the offset shift to it, or ``None``."""
+    memlet is coarse. ``outer_name`` gives a container's name in that scope and the offset shift to it, or ``None``.
+    ``None`` where a connector's indices cannot be restated in the container's."""
     outer = {}
     for e in state.all_edges(nsdfg):
         conn = e.dst_conn if e.dst is nsdfg else e.src_conn
@@ -383,7 +384,7 @@ def nested_accesses(state: SDFGState, nsdfg: nodes.NestedSDFG, outer_name, subs:
                 nsdfg.sdfg.arrays[conn], state.sdfg.arrays[end.data], nsdfg.symbol_mapping
             )
             if here is None:
-                raise NotImplementedError(f'Connector "{conn}" of {nsdfg.label} has another rank than "{end.data}".')
+                return None
             if any(here):
                 here = [symbolic.pystr_to_symbolic(s).subs(subs) for s in here]
                 shift = [a + b for a, b in zip(shift, here)] if shift else here
@@ -410,14 +411,18 @@ def nested_accesses(state: SDFGState, nsdfg: nodes.NestedSDFG, outer_name, subs:
                 found.append((name, subset, write))
         for node in inner.nodes():
             if isinstance(node, nodes.NestedSDFG):
-                found.extend(nested_accesses(inner, node, outer.get, inner_subs))
+                deeper = nested_accesses(inner, node, outer.get, inner_subs)
+                if deeper is None:
+                    return None
+                found.extend(deeper)
     return found
 
 
-def map_accesses(state: SDFGState, entry: nodes.MapEntry) -> list[tuple[str, sbs.Range, bool]]:
+def map_accesses(state: SDFGState, entry: nodes.MapEntry) -> list[tuple[str, sbs.Range, bool]] | None:
     """``(container, subset, is_write)`` of every access a map scope makes, nested SDFGs included. A nested
     SDFG's connector memlet bounds every access behind it, so it stands for them when it pins each
-    dimension a map parameter indexes to one point; any coarser connector memlet is looked through."""
+    dimension a map parameter indexes to one point; any coarser connector memlet is looked through. ``None``
+    where :func:`nested_accesses` is."""
     found = []
     scope = state.scope_subgraph(entry)
     params = OrderedSet(entry.map.params)
@@ -448,11 +453,10 @@ def map_accesses(state: SDFGState, entry: nodes.MapEntry) -> list[tuple[str, sbs
     for node in scope.nodes():
         if isinstance(node, nodes.NestedSDFG):
             skip = bound.get(node, OrderedSet())
-            found.extend(
-                access
-                for access in nested_accesses(state, node, lambda name: (name, []), {})
-                if (access[0], access[2]) not in skip
-            )
+            nested = nested_accesses(state, node, lambda name: (name, []), {})
+            if nested is None:
+                return None
+            found.extend(access for access in nested if (access[0], access[2]) not in skip)
     return found
 
 
@@ -764,7 +768,10 @@ def lane_refusal(loop: LoopRegion, sdfg: sd.SDFG, facts: LaneFacts, axis: bool =
     top_names = OrderedSet()
     wide = []
     for state, entry in facts.lanes:
-        for data, subset, write in map_accesses(state, entry):
+        found = map_accesses(state, entry)
+        if found is None:
+            return "a nested SDFG's indices cannot be restated in its containers'"
+        for data, subset, write in found:
             accesses.setdefault(data, []).append((write, lane_signature(subset, renames[entry], lanes, invariant)))
     # The code no lane map holds: outside the maps, or in a transparent map around them
     in_lanes = {node for state, entry in facts.lanes for node in state.scope_subgraph(entry).nodes()}
@@ -1127,10 +1134,10 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
         # of different iterations apart, the interchange runs them at once. Every access to it must stay in its lane,
         # by a map parameter, or two lanes may meet on one element (a scatter ``y[idx[i]]`` injective per color only).
         exported = OrderedSet(e.data.data for e in body.out_edges(map_exit) if e.data.data and e.data.wcr is None)
-        if symbolic.simplify(map_entry.map.range.num_elements()) != 1 and any(
-            access[0] in exported and not pins_lane(access[1], mparams) for access in map_accesses(body, map_entry)
-        ):
-            return False
+        if symbolic.simplify(map_entry.map.range.num_elements()) != 1:
+            found = map_accesses(body, map_entry)
+            if found is None or any(a[0] in exported and not pins_lane(a[1], mparams) for a in found):
+                return False
 
         return True
 
