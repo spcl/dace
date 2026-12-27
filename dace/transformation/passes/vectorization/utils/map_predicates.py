@@ -602,7 +602,7 @@ def lane_param_aliases(outer_params: tuple[str, ...], nsdfg_node: dace.nodes.Nes
 
 @dataclass(frozen=True, slots=True)
 class PerLaneWrite:
-    """One non-transient per-lane write in a map body."""
+    """One per-lane write in a map body."""
 
     subset: subsets.Range
     sdfg: dace.SDFG
@@ -613,7 +613,7 @@ class PerLaneWrite:
 
 
 def map_body_per_lane_subsets(state: SDFGState, map_entry: dace.nodes.MapEntry) -> Iterator[PerLaneWrite]:
-    """Yield every non-transient per-lane write (map-exit edges and nested-SDFG AN in-edges).
+    """Yield every per-lane write (map-exit edges and nested-SDFG AN in-edges), into transients too.
 
     :raises StopIteration: at the call, not on first iteration, when ``map_entry`` has no exit;
         surfaces as ``RuntimeError`` (PEP 479) past callers catching ``StopIteration``.
@@ -631,7 +631,7 @@ def map_body_per_lane_subsets(state: SDFGState, map_entry: dace.nodes.MapEntry) 
             subset = e.data.get_dst_subset(e, state)
             if isinstance(written, dace.nodes.AccessNode) and subset is not None:
                 desc = sdfg.arrays.get(written.data)
-                if desc is not None and not desc.transient:
+                if desc is not None:
                     yield PerLaneWrite(subset, sdfg, state, outer_params, desc, flat_aliases)
         for node in map_scope.map_body_nodes(state, map_entry):
             if isinstance(node, dace.nodes.NestedSDFG):
@@ -642,7 +642,7 @@ def map_body_per_lane_subsets(state: SDFGState, map_entry: dace.nodes.MapEntry) 
                         if not isinstance(an, dace.nodes.AccessNode):
                             continue
                         d = node.sdfg.arrays.get(an.data)
-                        if d is None or d.transient:
+                        if d is None:
                             continue
                         for e in ist.in_edges(an):  # writes into the AN, at its own side of a copy
                             subset = None if e.data is None or e.data.is_empty() else e.data.get_dst_subset(e, ist)
@@ -693,6 +693,11 @@ def map_body_is_tile_lowerable(
             )
         except Exception:  # noqa: BLE001 -- a store we cannot classify, we cannot prove injective:
             return False  # fail closed, keep the map scalar (bit-exact) rather than risk a race.
+        # ``py_floor(i, k)``: a window of consecutive elements is right to load from and replicate, never to store to
+        if PerDimKind.REPLICATE in rec.per_dim_kind:
+            return False
+        if write.desc.transient:
+            continue  # the collision rules below are about memory the program sees
         if lane_param is not None:
             # Exactly one SPELLING of the widened param may occur: two names for one lane fall
             # outside the single-variable argument the proof rests on.
