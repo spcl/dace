@@ -24,7 +24,6 @@ from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
 from dace.symbolic import as_expr
 from dace.transformation.passes.analysis import map_scope
 from dace.transformation.passes.lift_trivial_if import relaxed_bounds
-from dace.transformation.passes.vectorization.utils.tasklets import LANE_ID_MATERIALISER_PREFIX
 from dace.transformation.passes.vectorization.utils.tile_access import (
     PerDimKind,
     build_symbol_definition_map,
@@ -485,10 +484,8 @@ def tile_body_nsdfgs(
 
 
 def is_foreign_language_tasklet(node: dace.nodes.Node) -> bool:
-    """True for a non-Python tasklet the tile emitters did not mint themselves."""
-    if not isinstance(node, dace.nodes.Tasklet) or node.language == dace.dtypes.Language.Python:
-        return False
-    return not node.label.startswith(LANE_ID_MATERIALISER_PREFIX)
+    """True for a non-Python tasklet: the tile emitters mint library nodes, so it is the program's own."""
+    return isinstance(node, dace.nodes.Tasklet) and node.language != dace.dtypes.Language.Python
 
 
 def map_body_has_foreign_language_tasklet(state: SDFGState, map_entry: dace.nodes.MapEntry) -> bool:
