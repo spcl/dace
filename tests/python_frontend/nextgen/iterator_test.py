@@ -409,6 +409,67 @@ def test_next_of_exhausted_generator() -> None:
         exhausted(np.zeros(8))
 
 
+class ListOfArrays:
+    """Loops that modify the arrays in a list, together with other items."""
+
+    def __init__(self) -> None:
+        self.first, self.second = np.arange(6.0), np.arange(6.0) * 2
+        self.arrays = [self.first, self.second]
+        self.values = np.arange(5.0)
+
+    @dace.method
+    def with_values(self):
+        for value, array in zip(self.values, self.arrays):
+            array[0] = value + 1
+
+    @dace.method
+    def with_position(self):
+        for i, array in enumerate(self.arrays, 3):
+            array[i] = i
+
+    @dace.method
+    def backwards(self):
+        for i, array in enumerate(reversed(self.arrays)):
+            array[:] = array * 2 + i
+
+    @dace.method
+    def nested(self):
+        for value, (i, array) in zip(self.values, enumerate(self.arrays)):
+            array[i] = value + 7
+
+    @dace.method
+    def left_early(self):
+        for i, array in enumerate(self.arrays):
+            if array[1] > 1.5:
+                break
+            array[0] = 9
+
+
+@pytest.mark.parametrize("name", ["with_values", "with_position", "backwards", "nested", "left_early"])
+def test_modify_arrays_in_list(name: str) -> None:
+    result, expected = ListOfArrays(), ListOfArrays()
+    if name != "left_early":
+        assert not getattr(result, name).to_sdfg().callback_objects
+    getattr(result, name)()
+    getattr(ListOfArrays, name).f(expected)
+    assert np.allclose(result.first, expected.first)
+    assert np.allclose(result.second, expected.second)
+
+
+def test_items_with_strings() -> None:
+    names = []
+
+    @dace.program
+    def program(a: dace.float64[4]):
+        for name, factor in zip(["x", "y"], [2.0, 3.0]):
+            names.append(name)
+            a[:] = a * factor
+
+    a = np.ones(4)
+    program(a)
+    assert np.allclose(a, 6) and names == ["x", "y"]
+
+
 if __name__ == "__main__":
     for program in PROGRAMS:
         test_native_iteration(program)
@@ -417,3 +478,6 @@ if __name__ == "__main__":
     test_body_with_typed_iterator_is_compiled()
     test_object_changes_between_calls()
     test_next_of_exhausted_generator()
+    for method in ("with_values", "with_position", "backwards", "nested", "left_early"):
+        test_modify_arrays_in_list(method)
+    test_items_with_strings()

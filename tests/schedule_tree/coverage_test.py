@@ -29,6 +29,7 @@ from dace.sdfg.state import (
 
 #: Node types that are only used as base classes and never appear in a schedule tree
 ABSTRACT_NODE_TYPES = {
+    tn.PythonCodeNode,
     tn.ScheduleTreeNode,
     tn.ContainerAccessNode,
     tn.ScheduleTreeScope,
@@ -338,6 +339,12 @@ def _alloc() -> tn.ScheduleTreeRoot:
     return stree
 
 
+def _raise() -> tn.ScheduleTreeRoot:
+    code = CodeBlock("raise ValueError('test')")
+    node = tn.RaiseNode(code=code, reason="test", outlined_function_name="exception", description="raise ValueError")
+    return _program("raise_exception", ["A", "B"], [node])
+
+
 FACTORIES: dict[type[tn.ScheduleTreeNode], Callable[[], tn.ScheduleTreeRoot]] = {
     tn.ScheduleTreeRoot: _root,
     tn.GBlock: lambda: _unstructured_sdfg().as_schedule_tree(),
@@ -368,6 +375,7 @@ FACTORIES: dict[type[tn.ScheduleTreeNode], Callable[[], tn.ScheduleTreeRoot]] = 
     tn.FunctionCallScope: _function_call,
     tn.ReturnNode: _return,
     tn.PythonCallbackNode: _python_callback,
+    tn.RaiseNode: _raise,
     tn.ReplacementCallNode: _replacement_call,
     tn.SDFGCallNode: _sdfg_call,
 }

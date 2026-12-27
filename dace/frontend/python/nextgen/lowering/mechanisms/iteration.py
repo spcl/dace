@@ -32,10 +32,12 @@ class _Items:
 
     :param length: The number of items.
     :param item: Creates the expression of an item from the expression of its position.
+    :param is_unrolled: Whether the positions must be constants, as each item is another object, such as an array.
     """
 
     length: ast.expr
     item: Callable[[ast.expr], ast.expr]
+    is_unrolled: bool = False
 
 
 def simplify_loop(statement: ast.For, state: LoweringState) -> tuple[list[ast.stmt], ast.For | ast.While | None]:
@@ -56,6 +58,12 @@ def simplify_loop(statement: ast.For, state: LoweringState) -> tuple[list[ast.st
     items = _indexable_items(statement.iter, state)
     if items is None:
         return _loop_over_iterator(statement, state)
+    if items.is_unrolled:
+        if not isinstance(items.length, ast.Constant) or exits_loop(statement.body):
+            raise state.context.unsupported("Cannot unroll a loop over several arrays", statement, "iteration")
+        elements = [items.item(ast.Constant(i)) for i in range(items.length.value)]
+        unrolled = [[*_bind(statement.target, item, statement, state), *statement.body] for item in elements]
+        return [each for statements in unrolled for each in statements], None
 
     position = ast.Name(state.context.fresh_name("__position"), ast.Load())
     item = items.item(position)
@@ -166,6 +174,9 @@ def _indexable_items(node: ast.expr, state: LoweringState) -> _Items | None:
     """The items of an expression, or None if they cannot be computed from their position."""
     function = iterators.iteration_function(node, state.context.globals)
     if function is None:
+        elements = _sequence(node, state)
+        if elements is not None:  # The body can modify an array in a list, so the list must not become an array
+            return _Items(ast.Constant(len(elements)), lambda i: elements[i.value], is_unrolled=True)
         return _array_items(node, state)
     if function is range:
         return _range_items(*node.args)
@@ -183,14 +194,19 @@ def _indexable_items(node: ast.expr, state: LoweringState) -> _Items | None:
         return first
     if function is reversed:
         last = _binary(first.length, ast.Sub(), ast.Constant(1))
-        return _Items(first.length, lambda i: first.item(_binary(last, ast.Sub(), i)))
+        return _Items(first.length, lambda i: first.item(_binary(last, ast.Sub(), i)), first.is_unrolled)
     if function is enumerate:
-        return _Items(first.length, lambda i: ast.Tuple([_binary(start, ast.Add(), i), first.item(i)], ast.Load()))
+        return _Items(
+            first.length,
+            lambda i: ast.Tuple([_binary(start, ast.Add(), i), first.item(i)], ast.Load()),
+            first.is_unrolled,
+        )
     length = first.length
     for each in items[1:]:
         if ast.unparse(each.length) != ast.unparse(length):
             length = _evaluate(ast.Call(ast.Name("min", ast.Load()), [length, each.length], []))
-    return _Items(length, lambda i: ast.Tuple([each.item(i) for each in items], ast.Load()))
+    is_unrolled = any(each.is_unrolled for each in items)
+    return _Items(length, lambda i: ast.Tuple([each.item(i) for each in items], ast.Load()), is_unrolled)
 
 
 def _array_items(node: ast.expr, state: LoweringState) -> _Items | None:

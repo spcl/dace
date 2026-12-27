@@ -40,6 +40,9 @@ def materialize(sequence: StaticSequence, state: LoweringState, name_hint: str =
             lower_statement(ast.fix_missing_locations(ast.copy_location(assignment, element)), state)
         return DataAccess.whole(name, descriptor)
     array = numpy.array(state.inference.sequence_constants(sequence))
+    if array.dtype.kind in "OSU":
+        element = sequence.elements[0] if sequence.elements else None
+        raise state.context.unsupported("Strings and objects cannot be stored in an array", element, "static-sequence")
     descriptor = data.Array(dtypes.dtype_to_typeclass(array.dtype.type), list(array.shape))
     container_name = state.context.add_constant_container(name_hint, descriptor, array)
     # Makes the container available as a name, so that expressions can refer to it
