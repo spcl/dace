@@ -11,7 +11,7 @@ from dace.codegen import exceptions as exc
 from dace.codegen.codeobject import CodeObject
 from dace.codegen.common import warn_if_cxx_miscompiles_inline_selects
 from dace.codegen.instrumentation import InstrumentationProvider
-from dace.codegen.targets import experimental_cpu, framecode
+from dace.codegen.targets import cpp, experimental_cpu, framecode
 from dace.codegen.targets.experimental_cpu import same_constant
 from dace.codegen.tile_kernels import check_tile_toolchain, expand_outside_tile_kernels, tile_kernels
 from dace.config import Config
@@ -94,8 +94,6 @@ def generate_dummy(sdfg: SDFG, frame: framecode.DaCeCodeGenerator) -> str:
 
     for argname, arg in al.items():
         if isinstance(arg, data.Array):
-            from dace.codegen.targets import cpp
-
             dims_mul = cpp.sym2cpp(functools.reduce(lambda a, b: a * b, arg.shape, 1))
             basetype = str(arg.dtype)
             allocations += (
@@ -534,6 +532,11 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     # After expansion, run another pass of connector/type inference
     infer_types.infer_connector_types(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
+
+    # Before inlining, which would drop a resolution that only a nested SDFG's output edge has
+    for node, parent in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.NestedSDFG):
+            cpp.check_nested_output_wcr(parent, node)
 
     # Readable generator: inlines nested SDFGs, promotes constants and inlines tasklet connectors
     if common.readable_cpu():

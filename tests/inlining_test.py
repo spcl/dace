@@ -1546,7 +1546,7 @@ def _make_nested_control_flow_blocks_sdfg(level: int, size: int) -> dace.SDFG:
         nsdfg_node = state.add_nested_sdfg(nsdfg, inputs={A, B}, outputs={C})
         state.add_edge(A_node, None, nsdfg_node, A, sdfg.make_array_memlet(A))
         state.add_edge(B_node, None, nsdfg_node, B, sdfg.make_array_memlet(B))
-        state.add_edge(nsdfg_node, C, C_node, None, dace.Memlet(data=C, subset=f"0:{size}", wcr="lambda a, b: a + b"))
+        state.add_edge(nsdfg_node, C, C_node, None, dace.Memlet(data=C, subset=f"0:{size}"))
 
     sdfg.validate()
     return sdfg
