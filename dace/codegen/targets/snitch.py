@@ -311,9 +311,11 @@ class SnitchCodeGen(TargetCodeGenerator):
             # If pointer, also point to output
             defined_type, _ = self.dispatcher.defined_vars.get(edge.data.data)
             base_ptr = cpp.cpp_ptr_expr(sdfg, edge.data, defined_type, codegen=self)
-            callsite_stream.write(f"{cdtype.ctype} {edge.src_conn} = {base_ptr};", cfg, state_id, src_node)
+            callsite_stream.write(
+                f"{VariableType(cdtype).declare(edge.src_conn)} = {base_ptr};", cfg, state_id, src_node
+            )
         else:
-            callsite_stream.write(f"{cdtype.ctype} {edge.src_conn};", cfg, state_id, src_node)
+            callsite_stream.write(f"{VariableType(cdtype).declare(edge.src_conn)};", cfg, state_id, src_node)
 
     def memlet_definition(self, sdfg, memlet, output, local_name, conntype=None, allow_shadowing=False, codegen=None):
         # TODO: Robust rule set

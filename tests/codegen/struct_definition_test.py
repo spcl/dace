@@ -153,11 +153,16 @@ def test_declarations():
     array = dtypes.fixedlenarray(dace.float32, 4)
     assert array.ctype == "float[4]"
     assert array.as_arg("a") == "float a[4]"
-    assert dace.pointer(array).as_arg("a") == "float (*a)[4]"
+    assert dace.pointer(array).as_arg("a") == "float (* a)[4]"
+    assert dace.pointer(array).ctype == "float (*)[4]"
     assert dtypes.fixedlenarray(array, 3).as_arg("a") == "float a[3][4]"
     function = dace.callback(None, dace.float64)
-    assert dace.pointer(function).as_arg("f") == "void (**f)(double)"
+    assert dace.pointer(function).as_arg("f") == "void (** f)(double)"
     assert dtypes.fixedlenarray(function, 2).as_arg("f") == "void (*f[2])(double)"
+    assert dace.pointer(dtypes.fixedlenarray(function, 2)).as_arg("f") == "void (*(* f)[2])(double)"
+    assert dtypes.fixedlenarray(dace.pointer(dace.float32), 4).as_arg("a") == "float* a[4]"
+    assert dtypes.fixedlenarray(array, 3).ctype == "float[3][4]"
+    assert dtypes.fixedlenarray(function, 2).ctype == "void (*[2])(double)"
     with pytest.raises(ValueError, match="positive integer"):
         dtypes.fixedlenarray(dace.float32, dace.symbol("N"))
 

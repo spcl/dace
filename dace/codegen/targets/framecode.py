@@ -745,7 +745,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             except KeyError:  # Not allocated by the CPU code generator
                 continue
             local = "__p" + member[len("__state->") :]
-            callsite_stream.write(f"{dtype.ctype} const {local} = {member};", sdfg)
+            callsite_stream.write(f"{dtype.as_arg(f'const {local}')} = {member};", sdfg)
             self._dispatcher.defined_vars.add_global(local, defined_type, dtype)
             pointers[(sdfg, name)] = local
         return pointers

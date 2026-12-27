@@ -15,6 +15,7 @@ from dace.codegen.dispatcher import DefinedMemlets, DefinedType, VariableType
 
 POINTER = dtypes.pointer(dace.float64)
 POINTER_TO_POINTER = dtypes.pointer(POINTER)
+CALLBACK = dtypes.callback(dace.float64, dace.float64, dace.int32)
 
 
 @pytest.mark.parametrize(
@@ -33,6 +34,14 @@ POINTER_TO_POINTER = dtypes.pointer(POINTER)
         (VariableType(POINTER_TO_POINTER), "double** x"),
         (VariableType(POINTER_TO_POINTER, read_only=True), "double* const* x"),
         (VariableType(dtypes.opaque("dace::Stream<double>"), reference=True), "dace::Stream<double>& x"),
+        # The name of a function pointer is inside its type
+        (VariableType(CALLBACK), "double (*x)(double, int)"),
+        (VariableType(CALLBACK, read_only=True), "double (* const x)(double, int)"),
+        (VariableType(CALLBACK, reference=True), "double (*& x)(double, int)"),
+        (VariableType(CALLBACK, read_only=True, reference=True), "double (* const& x)(double, int)"),
+        (VariableType(dtypes.pointer(CALLBACK)), "double (** x)(double, int)"),
+        (VariableType(dtypes.pointer(CALLBACK), read_only=True), "double (* const* x)(double, int)"),
+        (VariableType(dtypes.pointer(CALLBACK), restrict=True), "double (** __restrict__ x)(double, int)"),
     ],
 )
 def test_declaration(variable_type, expected):
@@ -74,11 +83,49 @@ def test_type_names_are_rejected():
 
 
 def test_callback_type_name():
-    callback = dtypes.callback(dace.float64, dace.float64, dace.int32)
-    assert callback.ctype == "double (*)(double, int)"
-    assert callback == dtypes.callback(dace.float64, dace.float64, dace.int32)
-    assert callback != dtypes.callback(dace.float64, dace.float64)
-    assert callback != dace.float64 and dace.float64 != callback
+    assert CALLBACK.ctype == "double (*)(double, int)"
+    assert dtypes.pointer(CALLBACK).ctype == "double (**)(double, int)"
+    assert str(VariableType(CALLBACK, read_only=True)) == "double (* const)(double, int)"
+    assert CALLBACK == dtypes.callback(dace.float64, dace.float64, dace.int32)
+    assert CALLBACK != dtypes.callback(dace.float64, dace.float64)
+    assert CALLBACK != dace.float64 and dace.float64 != CALLBACK
+
+
+def test_callback_in_descriptors():
+    array = dace.data.Array(CALLBACK, [20])
+    assert dace.data.Scalar(CALLBACK).as_arg(name="x") == "double (*x)(double, int)"
+    assert array.as_arg(name="x") == "double (* * __restrict__ x)(double, int)"
+    assert VariableType.of_argument(array).declare("x") == "double (** __restrict__ x)(double, int)"
+    definition = dtypes.struct("WithCallback", function=CALLBACK, value=dace.float64).emit_definition()
+    assert "double (*function)(double, int);" in definition
+    assert "double value;" in definition
+
+
+def test_callback_as_data_and_symbol():
+    """Passes one function pointer as data and another as a symbol to a nested SDFG that calls both."""
+    function = dtypes.callback(dace.float64, dace.float64)
+    nested = dace.SDFG("call_functions")
+    nested.add_scalar("from_data", function)
+    nested.add_symbol("from_symbol", function)
+    nested.add_array("out", [1], dace.float64)
+    state = nested.add_state()
+    tasklet = state.add_tasklet("call", {"f"}, {"o"}, "o = f(2.0) + from_symbol(3.0);", dace.Language.CPP)
+    state.add_edge(state.add_read("from_data"), None, tasklet, "f", dace.Memlet("from_data[0]"))
+    state.add_edge(tasklet, "o", state.add_write("out"), None, dace.Memlet("out[0]"))
+
+    sdfg = dace.SDFG("callback_as_data_and_symbol")
+    sdfg.add_scalar("square", function)
+    sdfg.add_symbol("negate", function)
+    sdfg.add_array("out", [1], dace.float64)
+    state = sdfg.add_state()
+    node = state.add_nested_sdfg(nested, {"from_data"}, {"out"}, {"from_symbol": "negate"})
+    node.no_inline = True
+    state.add_edge(state.add_read("square"), None, node, "from_data", dace.Memlet("square[0]"))
+    state.add_edge(node, "out", state.add_write("out"), None, dace.Memlet("out[0]"))
+
+    out = np.zeros(1)
+    sdfg(square=lambda x: x * x, negate=lambda x: -x, out=out)
+    assert out[0] == 1.0
 
 
 def _nested_read_of_pointers() -> dace.SDFG:
@@ -169,6 +216,8 @@ if __name__ == "__main__":
     test_read_only_belongs_to_the_variable()
     test_type_names_are_rejected()
     test_callback_type_name()
+    test_callback_in_descriptors()
+    test_callback_as_data_and_symbol()
     test_read_only_array_of_pointers()
     test_code_generation_does_not_change_types()
     test_qualifiers_are_not_repeated_in_kernels()

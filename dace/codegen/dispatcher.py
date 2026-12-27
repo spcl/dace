@@ -65,27 +65,36 @@ class VariableType:
         return isinstance(self.dtype, dtypes.pointer) and not self.reference
 
     def __str__(self) -> str:
+        return self.declare("")
+
+    def declare(self, name: str) -> str:
+        """
+        Returns the C++ declaration of a variable of this type, without an initial value.
+
+        The name is not always at the end of a declaration: a function pointer is declared as ``double (*name)(int)``.
+        Use this method rather than writing the type in front of a name.
+
+        :param name: The name of the variable. An empty string returns the C++ type.
+        """
+        # Operators are added from the name outwards, and the data type then decides where to place the result
+        declarator = name
+        if self.restrict:
+            declarator = dtypes.prepend_to_declarator("__restrict__", declarator)
+        if self.reference:
+            declarator = dtypes.prepend_to_declarator("&", declarator)
+        if self.is_pointer:
+            declarator = dtypes.prepend_to_declarator("*", declarator)
+
         # The data that is read-only is what the variable refers to: the elements behind a pointer, the referenced
         # object, or the value itself.
         accessed = self.dtype.base_type if self.is_pointer else self.dtype
         if not self.read_only:
-            result = accessed.ctype
-        elif isinstance(accessed, dtypes.pointer):
-            # ``T* const*`` and not ``const T**``, to which C++ does not convert a ``T**``
-            result = f"{accessed.ctype} const"
-        else:
-            result = f"const {accessed.ctype}"
-        if self.is_pointer:
-            result += "*"
-        if self.reference:
-            result += "&"
-        if self.restrict:
-            result += " __restrict__"
-        return result
-
-    def declare(self, name: str) -> str:
-        """Returns the C++ declaration of a variable of this type, without an initial value."""
-        return f"{self} {name}"
+            return accessed.as_arg(declarator)
+        if isinstance(accessed, (dtypes.pointer, dtypes.callback)):
+            # The pointer is constant and not what it points to: ``T* const*`` and not ``const T**``, to which C++ does
+            # not convert a ``T**``. Similarly, ``const`` before a function pointer would refer to its return type.
+            return accessed.as_arg(dtypes.prepend_to_declarator(" const", declarator))
+        return "const " + accessed.as_arg(declarator)
 
 
 @dataclass(frozen=True)
