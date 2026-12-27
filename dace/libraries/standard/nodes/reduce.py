@@ -966,6 +966,10 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
         nsdfg = ExpandReduceOpenMP.over_outputs(
             body, {b: (0, width - 1, ExpandReduceOpenMP.COLUMN_BLOCK)}, schedule, node.identity is None
         )
+        # Without ``restrict`` GCC keeps one row per pass: its unroll-and-jam folds two rows at once, which is slower on
+        # rows that come from memory (column_sum, 128 ms against 109 ms). The inner loop carries ``omp simd`` itself.
+        for desc in body.arrays.values():
+            desc.may_alias = True
         if parallel:
             entry = next(n for n in nsdfg.start_state.nodes() if isinstance(n, nd.MapEntry))
             entry.map.omp_schedule = dtypes.OMPScheduleType.Static

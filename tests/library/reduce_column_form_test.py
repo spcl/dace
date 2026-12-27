@@ -50,6 +50,13 @@ def test_a_column_reduction_folds_rows_into_contiguous_outputs(op: str):
     np.testing.assert_allclose(out, want, rtol=1e-12)
 
 
+# Reproducer (never remove): GCC folded two rows per pass, 1.17x slower (column_sum, CPU gate of bd4ef7c29c)
+def test_the_rows_of_a_column_form_are_not_jammed():
+    code = column_sdfg("sum").generate_code()[0].clean_code
+    (head,) = re.findall(r"^inline void reduce\w*\((.*)\) \{$", code, re.MULTILINE)
+    assert "_in" in head and "__restrict__" not in head, head
+
+
 @pytest.mark.parametrize("axes", [(0, 2), (2,), (0, 1, 2)], ids=["gap", "rows", "slab"])
 def test_a_reduce_tasklet_is_a_runtime_call_without_a_loop(axes: tuple[int, ...]):
     """The axes around the contiguous run are maps and loops of the SDFG. A run of infinities stays one."""
@@ -80,6 +87,7 @@ def test_a_reduce_tasklet_is_a_runtime_call_without_a_loop(axes: tuple[int, ...]
 
 
 if __name__ == "__main__":
+    test_the_rows_of_a_column_form_are_not_jammed()
     for reduced_axes in ((0, 2), (2,), (0, 1, 2)):
         test_a_reduce_tasklet_is_a_runtime_call_without_a_loop(reduced_axes)
     for name in WCRS:
