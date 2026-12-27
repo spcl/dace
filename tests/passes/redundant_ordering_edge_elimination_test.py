@@ -450,7 +450,51 @@ def test_maps_behind_a_state_order_fuse_and_keep_the_order_of_the_write_that_may
     np.testing.assert_array_equal(c, x * 3.0)
 
 
+N = dace.symbol("N", dace.int64)
+
+
+@dace.program
+def read_before_it_is_overwritten(A: dace.float64[N], B: dace.float64[N], C: dace.float64[N]):
+    for i in range(1, N):
+        B[i] = A[i - 1]
+        A[i - 1] = C[i] * 2
+
+
+# Reproducer (never remove): in a map, the copy of ``A[i]`` into a scalar comes from the map entry, and the check of the
+# edge that orders it before the store of ``A[i]`` did not see that it reads ``A``. The edge went, and ``B`` got the new
+# values (found in the review of 1.2.1)
+def test_a_copy_from_the_map_entry_stays_ordered_before_the_store_of_its_source():
+    sdfg = dace.SDFG("copy_from_the_map_entry")
+    for name in "AB":
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    state = sdfg.add_state("main", is_start_block=True)
+    entry, exit_ = state.add_map("m", {"i": "0:N"})
+    copy, store = state.add_access("s"), state.add_tasklet("store", {}, {"out": None}, "out = i")
+    state.add_memlet_path(state.add_read("A"), entry, copy, memlet=dace.Memlet("A[i] -> [0]"))
+    state.add_memlet_path(copy, exit_, state.add_write("B"), memlet=dace.Memlet("[0] -> B[i]"))
+    state.add_nedge(copy, store, dace.Memlet())
+    state.add_nedge(entry, store, dace.Memlet())
+    state.add_memlet_path(store, exit_, state.add_write("A"), src_conn="out", memlet=dace.Memlet("A[i]"))
+    sdfg.validate()
+    drop_unguarding_edges(state)
+    assert nx.has_path(state.nx, copy, store)
+
+
+def test_a_value_read_before_its_overwrite_in_a_loop_is_the_old_one():
+    sdfg = read_before_it_is_overwritten.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    rng = np.random.default_rng(0)
+    a, b, c = rng.random(9), rng.random(9), rng.random(9)
+    got = [a.copy(), b.copy()]
+    sdfg(A=got[0], B=got[1], C=c, N=9)
+    assert np.array_equal(got[1][1:], a[:-1])
+    assert np.array_equal(got[0][:-1], 2 * c[1:])
+
+
 if __name__ == "__main__":
+    test_a_copy_from_the_map_entry_stays_ordered_before_the_store_of_its_source()
+    test_a_value_read_before_its_overwrite_in_a_loop_is_the_old_one()
     test_redundant_ordering_edge_is_removed()
     test_only_path_ordering_edge_is_kept()
     test_ordering_edge_that_guards_nothing_is_removed()

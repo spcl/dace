@@ -76,6 +76,18 @@ def stored_beyond(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> list[st
     return [name for e in beyond for name in stored_beyond(state, e)] or [None]
 
 
+def read_beyond(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> str | None:
+    """The data that ``edge``, which may leave a scope entry, is read from outside; ``None`` for a path that does not
+    reach an access node, as in a scope that is being taken apart."""
+    while isinstance(edge.src, nodes.EntryNode):
+        conn = (edge.src_conn or "").replace("OUT_", "IN_", 1)
+        beyond = [e for e in state.in_edges(edge.src) if conn and e.dst_conn == conn]
+        if len(beyond) != 1:
+            return None
+        edge = beyond[0]
+    return edge.src.data if isinstance(edge.src, nodes.AccessNode) else None
+
+
 def accesses(state: SDFGState, node: nodes.Node, roots: dict[str, str | None]) -> tuple[set[str], set[str]] | None:
     """``(touched, written)`` data of ``node``, views resolved to what they alias and :data:`ALIASED` added for a container that may alias another; ``None`` where a view does not resolve, the node accesses a ``Reference``, which may point to any container, or has an ordered side effect, which no data shows."""
     if isinstance(node, nodes.CodeNode) and node.has_side_effects(state.sdfg):
@@ -86,10 +98,15 @@ def accesses(state: SDFGState, node: nodes.Node, roots: dict[str, str | None]) -
             return None
         binding = sdutil.get_view_edge(state, node) if node.data in roots else None
         names = [node.data] if carrying else []
-        # A copy into the node runs there: the node reads the copy's source too
-        names += [
-            e.src.data for e in carrying if e.dst is node and e is not binding and isinstance(e.src, nodes.AccessNode)
+        # A copy into the node runs there: the node reads the copy's source too, outside of a scope entry as well
+        read = [
+            read_beyond(state, e)
+            for e in carrying
+            if e.dst is node and e is not binding and isinstance(e.src, (nodes.AccessNode, nodes.EntryNode))
         ]
+        if None in read:
+            return None
+        names += read
         written = [node.data] if any(e.dst is node and e is not binding for e in carrying) else []
         # A copy out of the node may run as soon as the node is there: it writes the container its path ends in, behind a
         # scope exit too (azimint_hist's ``_wcr_priv -(+)-> MapExit -> e`` adds to the ``e[i]`` a plain store of the
