@@ -295,6 +295,17 @@ def cpu_library_choice(
     return None
 
 
+def short_dot(node: nodes.LibraryNode, state: SDFGState) -> bool:
+    """Whether ``node`` is a ``Dot`` of a constant number of elements below
+    :data:`~dace.symbolic_facts.SMALL_CONSTANT_EXTENT`."""
+    if not isinstance(node, Dot):
+        return False
+    lengths = [
+        symbolic.pystr_to_symbolic(e.data.subset.num_elements()) for e in state.in_edges(node) if not e.data.is_empty()
+    ]
+    return all(length.is_number and symbolic.is_small_extent(length, None) for length in lengths)
+
+
 def gpu_scope_implementation(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG, impls: dict) -> str | None:
     """A GPU ``Scan`` or ``Symmetrize`` that took no block collective: ``pure`` inside a kernel (``ExpandCUDA`` emits a host-side call; the triangular walk is cheaper there), the ``CUDA`` expansion at host level, where ``pure`` would index ``GPU_Global`` operands from the host."""
     if libnode_is_device_code(node, state, sdfg):
@@ -364,6 +375,11 @@ def select_implementation(
 
     # A specialization pass already chose this node's lowering (``SpecializeSmallGemms``).
     if not node.auto_select_implementation:
+        return
+
+    # Inside a kernel, a dot of a few constant elements is one thread's work: a register sum, no block of lanes.
+    if device == dtypes.DeviceType.GPU and short_dot(node, state) and libnode_is_device_code(node, state, sdfg):
+        node.implementation = "pure_accumulate"
         return
 
     # Inside a kernel, a node that can run as a block collective does: one block per outer iteration.
