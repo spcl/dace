@@ -12,6 +12,7 @@ from dace.libraries.blas.blas_helpers import (
     folds_by_beta,
     operand,
     reject_overlapping_output,
+    require_complex_output,
     require_layout,
     same_memory,
     to_blastype,
@@ -374,7 +375,7 @@ class ExpandCSRMMGPUSparse(ExpandTransformation):
 
         opt["layout"] = f"{d.upper}_ORDER_ROW" if layout.row_major else f"{d.upper}_ORDER_COL"
 
-        opt["compute"] = f"{d.datatype_prefix}_R_{to_cublas_computetype(dtype)}"
+        opt["compute"] = f"{d.datatype_prefix}_{'C' if dtype.is_complex() else 'R'}_{to_cublas_computetype(dtype)}"
         opt["handle"] = f"{d.handle}"
 
         opt["alpha"] = alpha
@@ -498,6 +499,8 @@ class CSRMM(dace.sdfg.nodes.LibraryNode):
     # dependency-free CPU lowering (row map over an nnz map).
     default_implementation = "pure"
     operand_subsets = "squeeze"
+    #: The values and vectors, never the index arrays
+    promoted_operands = ("_a_vals", "_b", "_cin")
     matrix_connectors = ("_b", "_c", "_cin")
 
     # Object fields
@@ -560,3 +563,4 @@ class CSRMM(dace.sdfg.nodes.LibraryNode):
             raise ValueError("matrix-matrix product only supported on matrices")
         if list(size_out_c) != [A_rows, B_cols]:
             raise ValueError("Output to matrix-matrix product must agree in the m and n dimensions")
+        require_complex_output(self, state, sdfg, "_c")

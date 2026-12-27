@@ -402,6 +402,8 @@ def require_complex_output(node: nodes.LibraryNode, state: "dace.SDFGState", sdf
     if operand(node, state, sdfg, output).desc.dtype.is_complex():
         return
     for connector in node.promoted_operands:
+        if connector not in node.in_connectors:
+            continue
         dtype = operand(node, state, sdfg, connector).desc.dtype
         if dtype.is_complex():
             raise ValueError(f"{node.label}: {connector} is {dtype}, so {output} needs a complex element type")

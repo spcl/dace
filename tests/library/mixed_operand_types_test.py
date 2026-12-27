@@ -18,8 +18,14 @@ from dace.libraries.blas.nodes.symm import Symm
 from dace.libraries.blas.nodes.symv import Symv
 from dace.libraries.blas.nodes.syr2k import Syr2k
 from dace.libraries.blas.nodes.syrk import Syrk
+from dace.libraries.fft.nodes import FFT
+from dace.libraries.lapack.nodes.getrs import Getrs
+from dace.libraries.linalg.nodes.lu import LUSolve
+from dace.libraries.linalg.nodes.solve import Solve
 from dace.libraries.linalg.nodes.tensordot import TensorDot
 from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve
+from dace.libraries.sparse.nodes.csrmm import CSRMM
+from dace.libraries.sparse.nodes.csrmv import CSRMV
 
 PAIRS = [(np.float32, np.float64), (np.float64, np.float32), (np.float32, np.float32)]
 IMPLEMENTATIONS = [
@@ -34,7 +40,7 @@ def operands(shapes, types):
     return [rng.random(shape).astype(t) for shape, t in zip(shapes, types)]
 
 
-def check(node, inputs, output, implementation, expected, in_place=None):
+def check(node, inputs, output, implementation, expected, in_place=None, gpu=False):
     """Runs ``node`` with ``inputs`` (connector to array) and one output connector, and compares it with ``expected``.
 
     :param in_place: An input connector whose container the output writes too.
@@ -54,7 +60,7 @@ def check(node, inputs, output, implementation, expected, in_place=None):
         sdfg.add_array("out", out.shape, dace.dtype_to_typeclass(out.dtype.type))
     state.add_edge(node, connector, state.add_write(target), None, dace.Memlet.from_array(target, sdfg.arrays[target]))
     node.implementation = implementation
-    if implementation == "cuBLAS":
+    if gpu or implementation in ("cuBLAS", "cuSPARSE", "cuTENSOR", "cuSolverDn", "cuFFT"):
         sdfg.apply_gpu_transformations()
     sdfg.expand_library_nodes()
     arguments = {conn[1:]: array.copy(order="K") for conn, array in inputs.items()}
@@ -290,6 +296,157 @@ def test_frontend_solve_triangular(first, second):
     np.testing.assert_allclose(x, scipy.linalg.solve_triangular(a, b, lower=True), rtol=1e-5)
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("implementation", ["TTGT", "cuTENSOR"])
+@pytest.mark.parametrize("first, second", [*PAIRS[:2], (np.float32, np.complex64), (np.complex128, np.float64)])
+def test_tensordot_on_the_gpu(first, second, implementation):
+    a, b = operands([(3, 4, 5), (5, 2)], [first, second])
+    node = TensorDot("tensordot", left_axes=[2], right_axes=[0])
+    out = np.zeros((3, 4, 2), np.result_type(first, second))
+    expected = np.tensordot(a.astype(out.dtype), b.astype(out.dtype), axes=1)
+    check(node, {"_left_tensor": a, "_right_tensor": b}, ("_out_tensor", out), implementation, expected, gpu=True)
+
+
+SPARSE_IMPLEMENTATIONS = [
+    pytest.param("pure", id="pure"),
+    pytest.param("MKL", marks=pytest.mark.mkl, id="MKL"),
+    pytest.param("cuSPARSE", marks=pytest.mark.gpu, id="cuSPARSE"),
+]
+SPARSE_TYPES = [
+    pytest.param((np.float32, np.float64, np.float64), np.float64, id="vals32"),
+    pytest.param((np.float64, np.float32, np.float64), np.float64, id="b32"),
+    pytest.param((np.float64, np.float64, np.float32), np.float64, id="c32"),
+    pytest.param((np.float64, np.float64, np.float64), np.float32, id="out32"),
+    pytest.param((np.float64, np.complex128, np.complex128), np.complex128, id="complex"),
+    pytest.param((np.float32, np.complex128, np.complex128), np.complex128, id="vals32-complex"),
+    pytest.param((np.complex128, np.complex128, np.complex128), np.complex128, id="complex-only"),
+]
+
+
+# Reproducer (never remove): a CSR product of two element types did not compile on MKL and was wrong on cuSPARSE,
+# which also read complex values as real ones
+@pytest.mark.parametrize("implementation", SPARSE_IMPLEMENTATIONS)
+@pytest.mark.parametrize("columns", [(), (3,)], ids=["csrmv", "csrmm"])
+@pytest.mark.parametrize("types, out_type", SPARSE_TYPES)
+def test_sparse_products(types, out_type, columns, implementation):
+    dense = np.array([[1, 0, 2, 0, 0], [0, 0, 0, 0, 0], [0, 3, 0, 4, 5], [6, 0, 0, 0, 7]], np.float64) / 7
+    rows, cols = np.nonzero(dense)
+    pointers = np.searchsorted(rows, np.arange(5)).astype(np.int32)
+    vals = dense[rows, cols].astype(types[0])
+    b, cin = operands([(5,) + columns, (4,) + columns], types[1:])
+    node_type = CSRMM if columns else CSRMV
+    out = np.zeros_like(cin, dtype=out_type)
+    expected = 2 * (dense.astype(types[0]).astype(out_type) @ b.astype(out_type)) + 3 * cin.astype(out_type)
+    inputs = {"_a_rows": pointers, "_a_cols": cols.astype(np.int32), "_a_vals": vals, "_b": b, "_cin": cin}
+    check(node_type("sparse", alpha=2, beta=3), inputs, ("_c", out), implementation, expected)
+
+
+# The in-kernel product reads each operand in its own type: it can allocate no converted copy
+@pytest.mark.gpu
+@pytest.mark.parametrize("first, second", [*PAIRS[:2], (np.float32, np.complex128)])
+def test_sparse_product_in_a_kernel(first, second):
+    cupy = pytest.importorskip("cupy")
+    vals = (np.arange(1, 5) / 7).astype(first)
+    b = operands([(4,)], [second])[0]
+    out_type = np.result_type(first, second)
+    sdfg = dace.SDFG("block_csrmv_types")
+    for name, shape, dtype in (("rows", [5], np.int32), ("cols", [4], np.int32), ("vals", [4], first)):
+        sdfg.add_array(name, shape, dace.dtype_to_typeclass(dtype), storage=dace.StorageType.GPU_Global)
+    for name, dtype in (("b", second), ("out", out_type.type)):
+        sdfg.add_array(name, [2, 4], dace.dtype_to_typeclass(dtype), storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("problems", {"p": "0:2"}, schedule=dace.ScheduleType.GPU_Device)
+    node = CSRMV("spmv")
+    node.implementation = "CUDA (block strided)"
+    reads = {"_a_rows": "rows[0:5]", "_a_cols": "cols[0:4]", "_a_vals": "vals[0:4]", "_b": "b[p, 0:4]"}
+    for connector, memlet in reads.items():
+        read = state.add_read(memlet.split("[")[0])
+        state.add_memlet_path(read, entry, node, dst_conn=connector, memlet=dace.Memlet(memlet))
+    state.add_memlet_path(node, exit_node, state.add_write("out"), src_conn="_c", memlet=dace.Memlet("out[p, 0:4]"))
+    sdfg.expand_library_nodes()
+
+    rows, cols = np.arange(5, dtype=np.int32), np.array([3, 2, 1, 0], np.int32)
+    out = cupy.zeros((2, 4), out_type)
+    batch = cupy.asarray(np.stack([b, 2 * b]))
+    sdfg(rows=cupy.asarray(rows), cols=cupy.asarray(cols), vals=cupy.asarray(vals), b=batch, out=out)
+    expected = vals.astype(out_type) * np.stack([b, 2 * b]).astype(out_type)[:, cols]
+    np.testing.assert_allclose(out.get(), expected, rtol=1e-5)
+
+
+SOLVERS = [
+    pytest.param("OpenBLAS", id="OpenBLAS"),
+    pytest.param("MKL", marks=pytest.mark.mkl, id="MKL"),
+    pytest.param("cuSolverDn", marks=pytest.mark.gpu, id="cuSolverDn"),
+]
+
+
+def system(types, columns):
+    a, b = operands([(4, 4), (4,) + columns], types)
+    a += 4 * np.eye(4, dtype=a.dtype)
+    out_type = np.result_type(*types)
+    return a, b, np.zeros_like(b, dtype=out_type), np.linalg.solve(a.astype(out_type), b.astype(out_type))
+
+
+# Reproducer (never remove): a solve of a float64 and a float32 operand was refused, or read one buffer as the other
+@pytest.mark.parametrize("implementation", ["pure", *SOLVERS])
+@pytest.mark.parametrize("columns", [(), (3,)], ids=["vector", "matrix"])
+@pytest.mark.parametrize("first, second", PAIRS)
+def test_solve(first, second, columns, implementation):
+    a, b, out, expected = system([first, second], columns)
+    check(Solve("solve"), {"_ain": a, "_bin": b}, ("_bout", out), implementation, expected)
+
+
+@pytest.mark.parametrize("implementation", ["pure", *SOLVERS])
+@pytest.mark.parametrize("columns", [(), (3,)], ids=["vector", "matrix"])
+@pytest.mark.parametrize("first, second", PAIRS)
+def test_lu_solve(first, second, columns, implementation):
+    a, b, out, expected = system([first, second], columns)
+    lu, piv = scipy.linalg.lu_factor(a)
+    inputs = {"_lu": lu.astype(first), "_piv": piv.astype(np.int32), "_b": b}
+    check(LUSolve("lu_solve"), inputs, ("_x", out), implementation, expected)
+
+
+def test_getrs_refuses_two_element_types():
+    """``Getrs`` takes the factors ``Getrf`` wrote, in their type: ``LUSolve`` and ``Solve`` convert above it."""
+    sdfg = dace.SDFG("mixed_getrs")
+    sdfg.add_array("lu", [4, 4], dace.float32)
+    sdfg.add_array("piv", [4], dace.int32)
+    sdfg.add_array("b", [4], dace.float64)
+    sdfg.add_array("info", [1], dace.int32)
+    state = sdfg.add_state()
+    node = Getrs("getrs")
+    for connector, name in (("_a", "lu"), ("_ipiv", "piv"), ("_rhs_in", "b")):
+        state.add_edge(state.add_read(name), None, node, connector, dace.Memlet.from_array(name, sdfg.arrays[name]))
+    state.add_edge(node, "_rhs_out", state.add_write("b"), None, dace.Memlet.from_array("b", sdfg.arrays["b"]))
+    state.add_edge(node, "_res", state.add_write("info"), None, dace.Memlet("info[0]"))
+    with pytest.raises(ValueError, match="one element type"):
+        node.validate(sdfg, state)
+
+
+@pytest.mark.parametrize("implementation", ["pure", pytest.param("cuFFT", marks=pytest.mark.gpu, id="cuFFT")])
+@pytest.mark.parametrize(
+    "first, second", [(np.float32, np.complex128), (np.float64, np.complex64), (np.complex64, np.complex128)]
+)
+def test_fft(first, second, implementation):
+    (x,) = operands([(8,)], [first])
+    check(FFT("fft"), {"_inp": x}, ("_out", np.zeros(8, second)), implementation, np.fft.fft(x.astype(np.complex128)))
+
+
+# Reproducer (never remove): lu_solve of a float64 factorization and a float32 right-hand side was wrong
+@pytest.mark.parametrize("first, second", PAIRS)
+def test_frontend_lu_solve(first, second):
+    a_type, b_type = dace.dtype_to_typeclass(first), dace.dtype_to_typeclass(second)
+    result = dace.dtype_to_typeclass(np.result_type(first, second).type)
+
+    @dace.program
+    def lu_solve(a: a_type[4, 4], b: b_type[4], x: result[4]):
+        x[:] = scipy.linalg.lu_solve(scipy.linalg.lu_factor(a), b)
+
+    a, b, x, expected = system([first, second], ())
+    lu_solve(a=a, b=b, x=x)
+    np.testing.assert_allclose(x, expected, rtol=1e-5)
+
+
 if __name__ == "__main__":
     for implementation in ("pure", "OpenBLAS"):
         for first, second in PAIRS:
@@ -322,3 +479,16 @@ if __name__ == "__main__":
         test_in_place_update_with_an_operand_of_another_type(implementation)
         test_prior_operand_of_another_type(Gemm, implementation)
         test_prior_operand_of_another_type(Gemv, implementation)
+    for implementation in ("pure", "MKL"):
+        for columns in ((), (3,)):
+            for case in SPARSE_TYPES:
+                test_sparse_products(*case.values, columns, implementation)
+    for first, second in PAIRS:
+        test_frontend_lu_solve(first, second)
+        test_getrs_refuses_two_element_types()
+        for columns in ((), (3,)):
+            for implementation in ("pure", "OpenBLAS", "MKL"):
+                test_solve(first, second, columns, implementation)
+                test_lu_solve(first, second, columns, implementation)
+    for first, second in ((np.float32, np.complex128), (np.float64, np.complex64), (np.complex64, np.complex128)):
+        test_fft(first, second, "pure")

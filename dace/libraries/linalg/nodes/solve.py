@@ -12,7 +12,7 @@ import dace.sdfg.nodes
 from dace import SDFG, Memlet, SDFGState, symbolic
 from dace.libraries import hip_dialect
 from dace.libraries.blas import environments as blas_environments
-from dace.libraries.blas.blas_helpers import data_in_edges, data_out_edges, stepped_strides
+from dace.libraries.blas.blas_helpers import data_in_edges, data_out_edges, require_complex_output, stepped_strides
 from dace.libraries.lapack import Getrf, Getrs, environments
 from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
@@ -241,7 +241,7 @@ class ExpandSolvePure(ExpandTransformation):
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, **kwargs):
-        (shape_ain, dtype, strides_ain, shape_bin, _, strides_bin, shape_out, _, strides_out, n, rhs, _) = (
+        (shape_ain, a_type, strides_ain, shape_bin, b_type, strides_bin, shape_out, dtype, strides_out, n, rhs, _) = (
             node.validate(parent_sdfg, parent_state)
         )
 
@@ -252,7 +252,7 @@ class ExpandSolvePure(ExpandTransformation):
         if len(shape_bin) == 1:
 
             @dace.program
-            def solve_pure(_ain: dtype[n, n], _bin: dtype[n], _bout: dtype[n]):
+            def solve_pure(_ain: a_type[n, n], _bin: b_type[n], _bout: dtype[n]):
                 work = dace.define_local([n, n], dtype)
                 work[:] = _ain
                 columns = dace.define_local([n, rhs], dtype)
@@ -264,7 +264,7 @@ class ExpandSolvePure(ExpandTransformation):
         else:
 
             @dace.program
-            def solve_pure(_ain: dtype[n, n], _bin: dtype[n, rhs], _bout: dtype[n, rhs]):
+            def solve_pure(_ain: a_type[n, n], _bin: b_type[n, rhs], _bout: dtype[n, rhs]):
                 work = dace.define_local([n, n], dtype)
                 work[:] = _ain
                 columns = dace.define_local([n, rhs], dtype)
@@ -276,11 +276,9 @@ class ExpandSolvePure(ExpandTransformation):
         # ``to_sdfg`` gives the connectors contiguous strides, but they are VIEWS of the caller's
         # containers and may be strided slices of a larger array. Restating them is what makes the
         # expansion read the same elements the vendor path does.
-        restride(
-            nsdfg,
-            (("_ain", shape_ain, strides_ain), ("_bin", shape_bin, strides_bin), ("_bout", shape_out, strides_out)),
-            dtype,
-        )
+        restride(nsdfg, (("_ain", shape_ain, strides_ain),), a_type)
+        restride(nsdfg, (("_bin", shape_bin, strides_bin),), b_type)
+        restride(nsdfg, (("_bout", shape_out, strides_out),), dtype)
         return nsdfg
 
 
@@ -353,6 +351,7 @@ class ExpandSolveBlock(ExpandLapackBlock):
 @dace.library.node
 class Solve(dace.sdfg.nodes.LibraryNode):
     operand_subsets = "squeeze"
+    promoted_operands = ("_ain", "_bin")
     # Global properties
     implementations = {
         "pure": ExpandSolvePure,
@@ -423,8 +422,7 @@ class Solve(dace.sdfg.nodes.LibraryNode):
         squeezed_out = copy.deepcopy(out_memlet.subset)
         dims_out = squeezed_out.squeeze()
 
-        if desc_ain.dtype.base_type != desc_out.dtype.base_type or desc_ain.dtype.base_type != desc_bin.dtype.base_type:
-            raise ValueError("Basetype of inputs and output must be equal!")
+        require_complex_output(self, state, sdfg, "_bout")
 
         if len(squeezed_ain.size()) != 2 or len(squeezed_bin.size()) > 2 or len(squeezed_out.size()) > 2:
             raise ValueError("linalg.solve only supported with first input a  matrix and second input vector or matrix")
