@@ -560,6 +560,14 @@ def _is_length_one(node: "Scan", state: dace.SDFGState) -> bool:
     return isinstance(n, sympy.Integer) and int(n) == 1
 
 
+def one_element_seed(node: "Scan", state: dace.SDFGState, chain: int) -> str:
+    """The name of the chain's one seed in a tasklet of a one-element scan. A strided ``_scan_init`` carries one entry
+    per residue class and position 0 is class 0."""
+    conn = init_connector(chain)
+    edge = next(e for e in state.in_edges(node) if e.dst_conn == conn)
+    return conn if symbolic.equal_valued(1, required(edge.data.subset).num_elements()) else f"{conn}[0]"
+
+
 def degenerate_scan_tasklet(node: "Scan", state: dace.SDFGState) -> nodes.Tasklet:
     """The one-element scan of a scalar op, every chain, as a PYTHON tasklet.
 
@@ -572,17 +580,14 @@ def degenerate_scan_tasklet(node: "Scan", state: dace.SDFGState) -> nodes.Taskle
     for chain in range(node.chains):
         in_conn, out_conn, init_conn = in_connector(chain), out_connector(chain), init_connector(chain)
         inputs[in_conn] = None
-        init = init_conn
-        init_edge = next((e for e in state.in_edges(node) if e.dst_conn == init_conn), None)
-        if init_edge is not None:
+        init = ""
+        if _has_init(node, chain):
             inputs[init_conn] = None
-            # a strided seed carries one entry per residue class; position 0 is class 0
-            if not symbolic.equal_valued(1, required(init_edge.data.subset).num_elements()):
-                init = f"{init_conn}[0]"
+            init = one_element_seed(node, state, chain)
         if node.exclusive:
             seed = chain_seed(node, chain)
             lines.append(f"{out_conn} = {init if seed == 'init' else seed}")
-        elif init_edge is not None:
+        elif init:
             lines.append(f"{out_conn} = {COMBINE_PY[node.op].format(a=init, x=in_conn)}")
         else:
             lines.append(f"{out_conn} = {in_conn}")
@@ -601,7 +606,7 @@ def device_one_element_scan(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG
     nsdfg = dace.SDFG(f"{node.label}_one")
     seeds = nsdfg.add_state(f"{node.label}_seeds")
     kernel = nsdfg.add_state_after(seeds, f"{node.label}_kernel")
-    tasklet = degenerate_affine_tasklet(node) if node.op is ScanOp.AFFINE else degenerate_scan_tasklet(node, state)
+    tasklet = degenerate_affine_tasklet(node, state) if node.op is ScanOp.AFFINE else degenerate_scan_tasklet(node, state)
     kernel.add_node(tasklet)
     edges = state.in_edges(node) + state.out_edges(node)
     (one,) = free_parameters(["scan_one"], [sdfg.arrays[required(e.data.data)] for e in edges])
@@ -756,7 +761,7 @@ def affine_scan_call(node: "Scan", ctype: str, n_expr: str) -> str:
     return f"::dace::scan::inclusive_affine_strided({operands}, static_cast<long>({sym2cpp(node.stride)}), {seeds});"
 
 
-def degenerate_affine_tasklet(node: "Scan") -> nodes.Tasklet:
+def degenerate_affine_tasklet(node: "Scan", state: dace.SDFGState) -> nodes.Tasklet:
     """The one-element affine scan: ``out[0] = c[0]*seed + d[0]``, as a PYTHON tasklet.
 
     A statically length-1 subset arrives at the codegen scalar-typed, not as a pointer, so the
@@ -764,7 +769,7 @@ def degenerate_affine_tasklet(node: "Scan") -> nodes.Tasklet:
     same way (:func:`degenerate_scan_tasklet`); affine needs its own because the
     answer is an expression over two inputs rather than a copy.
     """
-    seed = INIT_CONNECTOR_NAME if _has_init(node) else "0"
+    seed = one_element_seed(node, state, 0) if _has_init(node) else "0"
     inputs = {INPUT_CONNECTOR_NAME: None, COEF_CONNECTOR_NAME: None}
     if _has_init(node):
         inputs[INIT_CONNECTOR_NAME] = None
@@ -866,7 +871,7 @@ class ExpandSequential(ExpandTransformation):
         if node.op is ScanOp.AFFINE:
             refuse_widening(node, in_desc, out_desc, "op=AFFINE")
             if _is_length_one(node, state):
-                return degenerate_affine_tasklet(node)
+                return degenerate_affine_tasklet(node, state)
             return pure_scan_sdfg(node, state, sdfg)
         if node.chains > 1:
             refuse_widening(node, in_desc, out_desc, "chains > 1")
@@ -1083,7 +1088,7 @@ class ExpandPure(ExpandTransformation):
         if node.op is ScanOp.AFFINE:
             refuse_widening(node, in_desc, out_desc, "op=AFFINE")
             if _is_length_one(node, state):
-                return degenerate_affine_tasklet(node)
+                return degenerate_affine_tasklet(node, state)
             return pure_scan_sdfg(node, state, sdfg)
         if node.chains > 1:
             refuse_widening(node, in_desc, out_desc, "chains > 1")
@@ -1214,7 +1219,7 @@ class ExpandCPU(ExpandTransformation):
         if node.op is ScanOp.AFFINE:
             refuse_widening(node, in_desc, out_desc, "op=AFFINE")
             if _is_length_one(node, state):
-                return degenerate_affine_tasklet(node)
+                return degenerate_affine_tasklet(node, state)
             return affine_tasklet(node, out_desc, _resolve_length(node, state, sdfg))
         if node.chains > 1:
             refuse_widening(node, in_desc, out_desc, "chains > 1")

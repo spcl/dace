@@ -21,6 +21,7 @@ from dace.libraries.standard.nodes.scan import (
     OUTPUT_CONNECTOR_NAME,
     Scan,
     ScanOp,
+    coef_connector,
     in_connector,
     init_connector,
     out_connector,
@@ -602,6 +603,28 @@ def test_a_device_exclusive_scan_starts_at_its_init(n: int):
     out = cp.zeros(n)
     sut(arr_in=cp.arange(1.0, n + 1), arr_out=out, seed=cp.array([10.0]))
     np.testing.assert_array_equal(out.get(), [10, 11, 13, 16, 20][:n])
+
+
+# Reproducer (never remove): a one-element affine scan with a strided seed multiplied the seed array's pointer and did
+# not compile (1.2.0)
+@pytest.mark.parametrize("implementation", ["CPU", "pure", "sequential"])
+def test_one_element_affine_scan_with_a_strided_seed(implementation: str):
+    sdfg = dace.SDFG(f"affine_one_{implementation}")
+    for name, size in (("arr_in", 1), ("arr_out", 1), ("coef", 1), ("seed", 3)):
+        sdfg.add_array(name, [size], dace.int64)
+    state = sdfg.add_state("scan")
+    node = Scan("Scan", op=ScanOp.AFFINE)
+    node.stride = 3
+    node.implementation = implementation
+    node.add_in_connector(init_connector())
+    state.add_node(node)
+    for name, connector, size in (("arr_in", INPUT_CONNECTOR_NAME, 1), ("coef", coef_connector(), 1),
+                                  ("seed", init_connector(), 3)):
+        state.add_edge(state.add_read(name), None, node, connector, dace.Memlet(f"{name}[0:{size}]"))
+    state.add_edge(node, OUTPUT_CONNECTOR_NAME, state.add_write("arr_out"), None, dace.Memlet("arr_out[0:1]"))
+    out = np.zeros(1, np.int64)
+    sdfg(arr_in=np.array([2]), arr_out=out, coef=np.array([5]), seed=np.array([3, 100, 100]))
+    assert out[0] == 17
 
 
 if __name__ == "__main__":
