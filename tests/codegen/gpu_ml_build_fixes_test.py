@@ -16,12 +16,11 @@ from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.libraries.tileops import TileBinop, TileGather, TileITE
 from dace.sdfg.validation import validate_sdfg
 from dace.symbolic import symbols_in_ast
-from dace.transformation.dataflow.add_threadblock_map import spill_block_threads, validate_block_size_limits
+from dace.transformation.dataflow.add_threadblock_map import spill_block_threads
 from dace.transformation.dataflow.map_fission import MapFission
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import offload_to_gpu
-from dace.transformation.passes.gpu_specialization.tile_kernels_coalesced import TileKernelsCoalesced
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import ConvertTaskletsToTileOps
 from dace.transformation.passes.vectorization.utils.map_predicates import STRIDED_MAPS_KEY, TILE_WIDTHS_KEY
@@ -64,35 +63,9 @@ def test_copy_and_fill_connector_collision_with_parent_in_out():
     np.testing.assert_allclose(out, expected)
 
 
-def test_tile_kernels_coalesced_and_spill_clamp_z_block_size():
-    """Permuting or spilling threads into ``blockDim.z`` must respect ``block_size_lastdim_limit``."""
-    sdfg = dace.SDFG("tile_coalesced_z_clamp")
-    sdfg.add_array("A", [16, 256, 64], dace.float64, storage=dtypes.StorageType.GPU_Global)
-    sdfg.add_array("B", [16, 256, 64], dace.float64, storage=dtypes.StorageType.GPU_Global)
-    state = sdfg.add_state("s0", is_start_block=True)
-    me, mx = state.add_map(
-        "kmap",
-        {"k": "0:64", "j": "0:16", "i": "0:256"},
-        schedule=dtypes.ScheduleType.GPU_Device,
-    )
-    # CUDA order is reversed map params: x=i (128), y=j (2), z=k (1).
-    # Access A[j, i, k] makes k the coalesced axis, moving i (128) into z.
-    me.map.gpu_block_size = [128, 2, 1]
-    t = state.add_tasklet("copy", {"inp"}, {"out"}, "out = inp")
-    state.add_memlet_path(state.add_read("A"), me, t, dst_conn="inp", memlet=dace.Memlet("A[j, i, k]"))
-    state.add_memlet_path(t, mx, state.add_write("B"), src_conn="out", memlet=dace.Memlet("B[j, i, k]"))
-
-    TileKernelsCoalesced().apply_pass(sdfg, {})
+def test_spill_clamps_z_block_size():
+    """Spilling threads into ``blockDim.z`` must respect ``block_size_lastdim_limit``."""
     lastdim_limit = int(Config.get("compiler", "cuda", "block_size_lastdim_limit"))
-    gpu_maps = [
-        node
-        for node, parent in sdfg.all_nodes_recursive()
-        if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Device
-    ]
-    assert len(gpu_maps) == 1
-    assert gpu_maps[0].map.gpu_block_size[2] <= lastdim_limit
-    validate_block_size_limits(gpu_maps[0], gpu_maps[0].map.gpu_block_size)
-
     spilled = spill_block_threads([1, 256, 1], [1, 1, 512])
     assert spilled[2] <= lastdim_limit
 

@@ -14,6 +14,7 @@ from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.gpu_specialization.coarsen_kernel_threads import CoarsenKernelThreads
+from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import AddThreadBlockMaps
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUSpecializationOptions
 
 M, N = (dace.symbol(s) for s in "MN")
@@ -30,8 +31,8 @@ def canonical_gpu(name: str) -> dace.SDFG:
     sdfg.name = name
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
-    # The pass under test takes the kernel as the offload leaves it, without the coalesced tiling or vector words.
-    finalize_for_target(sdfg, "gpu", gpu=GPUSpecializationOptions(auto_specialize=False, coarsen_factor=1))
+    # The pass under test takes the kernel as the offload leaves it, without vector words.
+    finalize_for_target(sdfg, "gpu", gpu=GPUSpecializationOptions(auto_specialize=False))
     return sdfg
 
 
@@ -63,13 +64,14 @@ def test_a_named_parameter_is_coarsened_and_factor_one_changes_nothing():
 
 
 def test_named_factors_on_a_kernel_finalize_tiled_into_thread_blocks_raise():
-    # Reproducer: after finalize_for_target the kernel map is g_i, g_j with a t_* thread-block map, so factors naming
+    # Reproducer: on a kernel already tiled into thread blocks (grid params renamed, a thread-block map inside) factors naming
     # i matched nothing and the pass returned None; a Beverin coarsening sweep ran the default kernel throughout.
     sdfg = scaled_columns.to_sdfg(simplify=True)
     sdfg.name = "coarsen_block_tiled"
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
     finalize_for_target(sdfg, "gpu", gpu=GPUSpecializationOptions(auto_specialize=False))
+    AddThreadBlockMaps().apply_pass(sdfg, {})
     with pytest.raises(ValueError, match="already tiled into thread blocks"):
         CoarsenKernelThreads(factors={"i": 4}).apply_pass(sdfg, {})
     assert CoarsenKernelThreads(factor=4).apply_pass(sdfg, {}) is None  # unnamed: a tiled kernel is left alone
@@ -109,7 +111,7 @@ def test_a_factor_past_a_constant_extent_stays_in_bounds():
     sdfg = species_rows.to_sdfg(simplify=True)
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
-    finalize_for_target(sdfg, "gpu", gpu=GPUSpecializationOptions(auto_specialize=False, coarsen_factor=1))
+    finalize_for_target(sdfg, "gpu", gpu=GPUSpecializationOptions(auto_specialize=False))
     applied = CoarsenKernelThreads(factor=64).apply_pass(sdfg, {})
     propagate_memlets_sdfg(sdfg)
     sdfg.validate()

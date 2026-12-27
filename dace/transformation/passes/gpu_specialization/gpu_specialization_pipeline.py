@@ -41,7 +41,6 @@ from dace.transformation.passes.gpu_specialization.sequentialize_nested_device_s
     SequentializeNestedDeviceScopes,
 )
 from dace.transformation.passes.gpu_specialization.split_thread_loops import split_thread_loops
-from dace.transformation.passes.gpu_specialization.tile_kernels_coalesced import TileKernelsCoalesced
 from dace.transformation.passes.gpu_specialization.tile_unsized_thread_block_maps import TileUnsizedThreadBlockMaps
 from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
@@ -56,13 +55,10 @@ class GPUSpecializationOptions:
     """The choices of :func:`gpu_specialize_offloaded`.
 
     :param auto_specialize: run ``AutoSpecializeKernels`` (each thread one 16-byte word of every unit-stride array).
-    :param coarsen_factor: points of an outer axis per thread of the coalesced thread block; 1 leaves the kernels
-                           untiled.
     :param dynamic_maps: load-balance a row whose range is read from memory (CSR) at run time.
     """
 
     auto_specialize: bool = True
-    coarsen_factor: int = 4
     dynamic_maps: bool = False
 
 
@@ -102,9 +98,6 @@ def gpu_specialize_offloaded(sdfg: SDFG, options: GPUSpecializationOptions = GPU
     # Each thread one 16-byte word of every unit-stride array, before the thread blocks below are cut.
     if options.auto_specialize:
         AutoSpecializeKernels().apply_pass(sdfg, {})
-    # An explicit thread block along the coalesced axis, each thread several points of an outer axis.
-    if options.coarsen_factor > 1:
-        TileKernelsCoalesced(factor=options.coarsen_factor).apply_pass(sdfg, {})
     # Every loop left in a kernel is a single thread's: independent parts of it share its cache only one at a time.
     split_thread_loops(sdfg)
     # A sum that stays one thread's loop accumulates in a register, not in the element it ends in
