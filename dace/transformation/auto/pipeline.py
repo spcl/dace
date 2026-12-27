@@ -244,7 +244,7 @@ class AutoOptimizePass(ppl.Pipeline):
             *gpu_passes,
             SimplifyAndFuseMaps(validate_all=validate_all),
             GreedySubgraphFusion(),
-            StencilFusion(tile_strides=stencil_tile_strides),
+            StencilFusion(tile_strides=stencil_tile_strides, unroll_loops=device == dtypes.DeviceType.GPU),
             MoveLoopsIntoMaps(validate_all=validate_all),
             TileWCRs(tile_size, prefer_partial_parallelism),
             CollapseOptimizedMaps(validate_all=validate_all),

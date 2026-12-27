@@ -57,7 +57,9 @@ def greedy_fuse(
     :param expand_reductions: Expand all reduce nodes before fusion
     """
     if stencil:
-        fusion = StencilFusion(tile_strides=stencil_tile or (1,), recursive=recursive)
+        fusion = StencilFusion(
+            tile_strides=stencil_tile or (1,), unroll_loops=device == dtypes.DeviceType.GPU, recursive=recursive
+        )
     else:
         fusion = GreedySubgraphFusion(recursive, permutations_only, expand_reductions)
 

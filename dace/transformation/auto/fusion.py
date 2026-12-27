@@ -168,15 +168,23 @@ class StencilFusion(GreedySubgraphFusion):
     tile_strides = properties.ShapeProperty(
         dtype=tuple, default=(1,), category="Parameters", desc="Strides of the stencil tiles in each dimension."
     )
+    unroll_loops = properties.Property(
+        dtype=bool,
+        default=False,
+        category="Parameters",
+        desc="Unroll the loops within stencil tiles, if all tile strides are one and the loops have a constant size.",
+    )
 
-    def __init__(self, tile_strides: tuple[int, ...] = (1,), recursive: bool = False):
+    def __init__(self, tile_strides: tuple[int, ...] = (1,), unroll_loops: bool = False, recursive: bool = False):
         # Stencil tiling can only permute maps
         super().__init__(recursive=recursive, permutations_only=True, expand_reductions=False)
         self.tile_strides = tile_strides
+        self.unroll_loops = unroll_loops
 
     def create_fusion(self) -> CompositeFusion:
         fusion = super().create_fusion()
         fusion.allow_tiling = True
         fusion.schedule_innermaps = dtypes.ScheduleType.Sequential
         fusion.stencil_strides = self.tile_strides
+        fusion.stencil_unroll_loops = self.unroll_loops
         return fusion
