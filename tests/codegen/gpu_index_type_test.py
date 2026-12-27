@@ -153,10 +153,10 @@ def test_each_dimension_takes_its_own_type():
             A[i, j, k] = 1.0
 
     code = _cuda_code(_gpu(mixed.to_sdfg(simplify=True)))
-    # The grid's z may exceed 65535 blocks, so it is packed into x (one block wide here), and y
-    # goes on in the free z
-    assert _declaration(code, "b_i") == "int64_t b_i = static_cast<int64_t>(blockIdx.x);"
-    assert _declaration(code, "b_j") == "int b_j = (8 * (blockIdx.y + blockIdx.z * gridDim.y));"
+    # The grid's z may exceed 65535 blocks: y takes the place of x (one block wide here), and z spreads over y and z
+    blocks = "static_cast<int64_t>(blockIdx.y) + static_cast<int64_t>(blockIdx.z) * static_cast<int64_t>(gridDim.y)"
+    assert _declaration(code, "b_i") == f"int64_t b_i = ({blocks});"
+    assert _declaration(code, "b_j") == "int b_j = (8 * blockIdx.x);"
     assert _declaration(code, "b_k").startswith("int b_k = ")
 
 

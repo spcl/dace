@@ -19,10 +19,12 @@ a fixture that merely "uses an int32 symbol" reproduces nothing.
 
 from unittest import mock
 
+import numpy as np
 import sympy
 
 import dace
 from dace import subsets, symbolic
+from dace.libraries.tileops import TileIota
 from dace.libraries.tileops.alignment import TILE_MAIN_MARKER
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import SDFG
@@ -206,22 +208,25 @@ def test_the_per_lane_clamp_does_not_prove_an_ordering_of_the_symbolic_bound_per
     assert orderings_proved_by_the_clamp(64) == orderings_proved_by_the_clamp(8)
 
 
-# utils/tasklets: the emitted cast is the descriptor's, not a repeated spelling
+# utils/tasklets: the index tile is a TileIota node into an int64 tile
 
 
-def test_the_index_tile_cast_is_read_off_the_tile_descriptor():
-    """The materialised index tile is int64 by the never-narrow rule; the cast must SAY the same."""
+def test_the_index_tile_is_never_narrowed():
+    """An index tile is int64 whatever the type of the parameter, and one node fills all its lanes."""
     sdfg = SDFG("index_tile")
-    sdfg.add_symbol("ii", dace.int64)
+    sdfg.add_symbol("ii", dace.int32)
+    sdfg.add_array("out", [W], dace.int64)
     state = sdfg.add_state("s", is_start_block=True)
 
-    out = materialise_lane_id_index_tile(state, "ii", ("ii",), (W,))
+    tile = materialise_lane_id_index_tile(state, "ii", ("ii",), (W,))
 
-    desc = sdfg.arrays[out.data]
-    assert desc.dtype == dace.int64, "an index tile must not be narrowed"
-    tasklet = next(n for n in state.nodes() if isinstance(n, nodes.Tasklet))
-    assert f"({desc.dtype.ctype})" in tasklet.code.as_string
-    assert len([line for line in tasklet.code.as_string.splitlines() if "_out[" in line]) == 1
+    assert sdfg.arrays[tile.data].dtype == dace.int64
+    (fill,) = state.in_edges(tile)
+    assert isinstance(fill.src, TileIota) and fill.data.subset.num_elements() == W
+    state.add_nedge(tile, state.add_write("out"), dace.Memlet(f"out[0:{W}]"))
+    out = np.zeros(W, np.int64)
+    sdfg(out=out, ii=-3)
+    assert np.array_equal(out, np.arange(W) - 3)
 
 
 # mask_scaffold: the mask's bound symbols threaded into the body
@@ -306,6 +311,6 @@ if __name__ == "__main__":
     test_a_free_symbol_bound_back_onto_a_body_keeps_the_map_parameters_own_dtype()
     test_per_lane_gather_planes_inherit_the_dtype_of_the_edge_that_defined_the_index()
     test_the_per_lane_clamp_does_not_prove_an_ordering_of_the_symbolic_bound_per_lane()
-    test_the_index_tile_cast_is_read_off_the_tile_descriptor()
+    test_the_index_tile_is_never_narrowed()
     test_a_mask_bound_symbol_threaded_into_a_body_keeps_the_map_parameters_own_dtype()
     test_the_fused_remainder_body_redeclares_the_fused_maps_parameter_at_its_own_dtype()
