@@ -29,8 +29,8 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
 from dace.transformation.dataflow.gpu_grid_stride_tiling import GPUGridStridedTiling
-from dace.transformation.passes.analysis import block_private_scatter as bps
 from dace.transformation.passes.analysis import scatter_privatization
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import (
     as_int,
     propagate_inside_scopes,
@@ -288,8 +288,8 @@ def lower(shape: KernelShape, name: str, slices: int | None, per_warp: bool = Fa
 
     # Fill the buffer with the identity
     block, block_exit, walk, walk_exit, k = elementwise(state, f"{buffer}_init", dims, walked)
-    literal = bps.identity_literal(desc.dtype, redtype)
-    fill = state.add_tasklet(f"{buffer}_identity", {}, {"__out"}, f"__out = {literal};", language=dtypes.Language.CPP)
+    identity = NormalizeWCR.identity_literal(dtypes.reduction_identity(desc.dtype, redtype), desc.dtype)
+    fill = state.add_tasklet(f"{buffer}_identity", {}, {"__out"}, f"__out = {identity}")
     state.add_nedge(walk, fill, Memlet())
     state.add_memlet_path(
         fill,

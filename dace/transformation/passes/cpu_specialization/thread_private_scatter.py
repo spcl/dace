@@ -28,9 +28,9 @@ from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.state import SDFGState
 from dace.transformation.helpers import nest_state_subgraph
 from dace.transformation.interstate.move_loop_into_map import wrap_code_node_in_unit_map
-from dace.transformation.passes.analysis import block_private_scatter as bps
 from dace.transformation.passes.analysis.scatter_privatization import same_layout
 from dace.transformation.passes.analysis.scatter_reductions import data_dependent_scatter_wcr_edge
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.gpu_specialization.scatter_reduce_lowering import element_subset, written_tree
 from dace.transformation.passes.loop_specialization import version_block
 
@@ -255,8 +255,8 @@ def add_copy(
     indices = [symbolic.pystr_to_symbolic(param) for param in ranges]
     indices[0] = indices[0] + lo
     subset = subsets.Range([(idx, idx, 1) for idx in indices])
-    identity = bps.identity_literal(desc.dtype, redtype)
-    fill = state.add_tasklet(f"{private}_identity", {}, {"__out"}, f"__out = {identity};", language=dtypes.Language.CPP)
+    identity = NormalizeWCR.identity_literal(dtypes.reduction_identity(desc.dtype, redtype), desc.dtype)
+    fill = state.add_tasklet(f"{private}_identity", {}, {"__out"}, f"__out = {identity}")
     initialized = state.add_access(private)
     state.add_nedge(init, fill, Memlet())
     state.add_memlet_path(fill, init_exit, initialized, src_conn="__out", memlet=Memlet(data=private, subset=subset))
