@@ -1228,6 +1228,14 @@ REDUCE_OPERATIONS: dict[str, tuple[str, str, str]] = {
     "max_or_nan": ("", *["({x} != {x} || {a} < ({T}){x}) ? ({T}){x} : {a}"] * 2),
 }
 
+#: Each ``dace::reduce`` entry, an operation and whether it runs on a team. One without a reduction identifier does not.
+REDUCE_ENTRIES: tuple[tuple[str, bool], ...] = tuple(
+    (operation, parallel)
+    for parallel in (True, False)
+    for operation, (clause, *_) in REDUCE_OPERATIONS.items()
+    if clause or not parallel
+)
+
 
 #: Complex sum/product reduction combiner: identifier, operator and identity.
 COMPLEX_REDUCE_COMBINERS: dict[str, tuple[str, str, int]] = {
@@ -1306,9 +1314,7 @@ def cpp_reduce_definition(operation: str, parallel: bool) -> str:
 INLINE_DEFINITIONS.update(
     {
         reduce_name(operation, parallel): cpp_reduce_definition(operation, parallel)
-        for parallel in (True, False)
-        for operation, (clause, *_) in REDUCE_OPERATIONS.items()
-        if clause or not parallel
+        for operation, parallel in REDUCE_ENTRIES
     }
 )
 
@@ -4117,7 +4123,7 @@ C_UNSUPPORTED: dict[str, str] = {
 C_REWRITTEN_IN_NATIVE_CODE: frozenset[str] = frozenset(
     {"min_identity", "max_identity", "find_first_index", "detect_collision"}
     | {"scan_%s_%s" % (kind, operation) for kind in ("incl", "excl") for operation in SCAN_OPERATIONS}
-    | {reduce_name(operation, parallel) for operation in REDUCE_OPERATIONS for parallel in (True, False)}
+    | {reduce_name(operation, parallel) for operation, parallel in REDUCE_ENTRIES}
     | set(ARG_REDUCTION_CPP)
     | {"cpf_atomic_max", "cpf_atomic_min", "ttranspose"}
 )
