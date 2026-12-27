@@ -300,6 +300,12 @@ def private_to_scope(sdfg: dace.SDFG, name: str) -> bool:
     return False
 
 
+def stored_subset(state: dace.SDFGState, edge: MultiConnectorEdge) -> subsets.Subset:
+    """The elements of ``edge.dst`` that ``edge`` stores to. A copy that names its source alone fills the whole
+    target."""
+    return edge.data.get_dst_subset(edge, state) or subsets.Range.from_array(state.sdfg.arrays[edge.dst.data])
+
+
 def shared_writes(cb: ConditionalBlock) -> SharedWrite:
     """The worst :class:`SharedWrite` of the plain stores of ``cb`` that not every path through it makes."""
     params = concurrent_params(cb)
@@ -308,7 +314,7 @@ def shared_writes(cb: ConditionalBlock) -> SharedWrite:
     for _, arm in cb.branches:
         stores.append(
             {
-                (node.data, edge.data.get_dst_subset(edge, state))
+                (node.data, stored_subset(state, edge))
                 for state in arm.states()
                 for node in state.data_nodes()
                 for edge in state.in_edges(node)
@@ -350,7 +356,7 @@ def accumulates_across_iterations(cb: ConditionalBlock) -> bool:
     return any(
         edge.data.wcr is not None
         and not state.sdfg.arrays[node.data].transient
-        and not outer_maps_vary_index(state.sdfg, edge.data.get_dst_subset(edge, state), node.data, params)
+        and not outer_maps_vary_index(state.sdfg, stored_subset(state, edge), node.data, params)
         for _, arm in cb.branches
         for state in arm.states()
         for node in state.data_nodes()
