@@ -12,6 +12,7 @@ from dace.transformation.interstate import InlineSDFG, LoopToMap, MoveLoopIntoMa
 from dace.transformation.interstate.loop_to_map import exact_accesses, nested_bindings
 from dace.transformation.interstate.move_loop_into_map import map_accesses
 from dace.transformation.passes.analysis.element_ranges import element_ranges
+from dace.transformation.passes.canonicalize.annotate_loop_kinds import AnnotateLoopKinds
 from dace.transformation.passes.loop_range_reduction import LoopRangeReduction
 from dace.transformation.passes.move_array_out_of_kernel import read_in_kernel_sdfg
 from dace.transformation.passes.parallelization.contracts.versioning import LevelLoop
@@ -194,6 +195,14 @@ def test_kernel_read_through_a_shifted_connector_names_the_container_element():
     assert (container, [str(i) for i in index]) == ("T", ["j + 1"])
 
 
+# Reproducer (never remove): the class hint did not prove the chain that a connector's offset hides
+def test_class_hint_sees_a_chain_hidden_by_offsets():
+    sdfg = loop_over_nest("a[i]", 0, 1)
+    AnnotateLoopKinds().apply_pass(sdfg, {})
+    loop = next(block for block in sdfg.nodes() if isinstance(block, LoopRegion))
+    assert loop.specialization_hint.startswith("sequential -- proven dependence on A[i]")
+
+
 def table_reading_nest() -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.NestedSDFG]:
     """A nest that reads ``idx`` as ``t`` from origin 1: ``k = t[i]``, and writes ``o[k]`` where ``t[i] > 0``."""
     sdfg = dace.SDFG("table_reading_nest")
@@ -282,6 +291,7 @@ if __name__ == "__main__":
     test_range_reduction_reads_a_shifted_table_where_the_nest_does()
     test_element_ranges_reads_through_a_shifted_connector()
     test_kernel_read_through_a_shifted_connector_names_the_container_element()
+    test_class_hint_sees_a_chain_hidden_by_offsets()
     test_loads_of_a_nest_name_the_container_element()
     test_level_schedule_reads_the_column_entry_the_nest_reads()
     test_inlining_a_shifted_connector_keeps_its_element()
