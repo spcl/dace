@@ -1317,7 +1317,7 @@ def read_before_written(
                 continue
             # The subset only bounds what is stored: around a map that a lifted loop left it is the whole container, and so
             # it is at a store through an index array. The stores themselves tell
-            holds = lambda cond: held is not None and guard_terms(keyed(cond)) <= guard_terms(held)
+            holds = lambda cond: held is not None and terms_imply(guard_terms(held), guard_terms(keyed(cond)))
             elements += joined(stored_in_edge(state, e, resolver.facts_at(state), holds))
             if not e.data.dynamic:
                 bounds.append(subset)
@@ -1508,7 +1508,7 @@ def read_before_written(
         """Stores made under every recorded guard whose terms are all in ``known``."""
         stores: OrderedSet[Store] = OrderedSet()
         for key, (_, made) in guarded.items():
-            if guard_terms(key) <= known:
+            if terms_imply(known, guard_terms(key)):
                 stores |= made
         return stores
 
@@ -1787,6 +1787,27 @@ def guard_terms(cond: str) -> frozenset[str]:
         return iter(parts) if len(parts) == 1 else itertools.chain.from_iterable(map(flat, parts))
 
     return frozenset(ast.unparse(term) for term in flat(ast.parse(cond.strip(), mode="eval").body))
+
+
+def alternatives(term: str) -> list[frozenset[str]]:
+    """The alternatives of ``term`` as an ``or``, each as the terms of its conjunction; one for any other term."""
+    body = ast.parse(term, mode="eval").body
+    if not (isinstance(body, ast.BoolOp) and isinstance(body.op, ast.Or)):
+        return [frozenset([term])]
+    return [guard_terms(ast.unparse(value)) for value in body.values]
+
+
+def terms_imply(known: AbstractSet[str], required: AbstractSet[str]) -> bool:
+    """Whether the conjunction of the terms ``known`` implies each term of ``required``, reading ``or`` in either:
+    ``a or (b and c)`` implies ``a or b``."""
+    missing = required - known
+    if not missing:
+        return True
+    for term in sorted(known):
+        cases = alternatives(term)
+        if len(cases) > 1:
+            return all(terms_imply(known - {term} | case, missing) for case in cases)
+    return all(any(len(alts) > 1 and terms_imply(known, alt) for alt in alts) for alts in map(alternatives, missing))
 
 
 def nested_writes_first(state: SDFGState, read: gr.MultiConnectorEdge[memlet.Memlet]) -> bool:
@@ -2228,7 +2249,7 @@ class IterationStores:
     def holds(self, condition: str, terms: frozenset[str]) -> bool:
         """Whether ``condition`` is a conjunction of ``terms``, once its names are written by value."""
         keys = [self.guard_key(term) for term in guard_terms(condition)]
-        return all(key is not None and guard_terms(key) <= terms for key in keys)
+        return all(key is not None and terms_imply(terms, guard_terms(key)) for key in keys)
 
     def assigned_by(self, block: ControlFlowBlock) -> set[str]:
         """The symbols a run of ``block`` can give another value."""
