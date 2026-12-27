@@ -69,7 +69,7 @@ def test_epilogue_zero_fill_and_wcr_access_nodes_collapse_to_nonatomic_3d_kernel
     assert len(top_maps) == 1
     kernel = top_maps[0]
     assert kernel.map.schedule == dtypes.ScheduleType.GPU_Device
-    assert kernel.map.params == ["jk", "b", "l"]
+    assert kernel.map.params == ["b", "jk", "l"], "the order of out[b, jk, l] in memory"
 
     wcr_edges = [e for e in state.edges() if e.data.wcr is not None]
     assert wcr_edges, "expected WCR edges from inner reduction"
