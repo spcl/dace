@@ -1110,10 +1110,13 @@ def test_direct_syevd_refuses_invalid_layouts(implementation: str, x_place: str,
 @pytest.mark.parametrize("x_place", COL_2D)
 @pytest.mark.parametrize("evals_place", CONTIG_1D)
 def test_direct_syevd_cusolver_fortran_on_gpu(x_place: str, evals_place: str):
+    import cupyx
+
     sdfg, arrays, x_idx, w_idx, mat_a = make_syevd_sdfg(
         x_place, evals_place, "cuSolverDn", uplo="L", complex_val=False, storage=dace.StorageType.GPU_Global
     )
-    info = arrays.pop("res")  # On the host, as the graph declares it
+    del arrays["res"]
+    info = cupyx.zeros_pinned(1, dtype=np.int32)  # Pinned, as the graph declares it: the solver writes it on the device
     dev_arrays = to_device_if_needed(arrays, dace.StorageType.GPU_Global)
     sdfg(**dev_arrays, res=info)
     got_x = to_host_if_needed(dev_arrays["x"], dace.StorageType.GPU_Global)
