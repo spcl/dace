@@ -2044,44 +2044,26 @@ def guarded(state: SDFGState, condition: str) -> bool:
     )
 
 
-def feeds_only(state: SDFGState, source: nodes.Node, scope: nodes.MapEntry) -> list[nodes.Node]:
-    """``source`` and the nodes of ``scope``'s body whose values only it takes, consumers first: side-effect free
-    tasklets, and the single access node of a transient."""
-    found = [source]
-    for node in found:  # grows while it is walked
-        for producer in [edge.src for edge in state.in_edges(node) if not edge.data.is_empty()]:
-            if producer in found or producer is scope or state.entry_node(producer) is not scope:
-                continue
-            if any(e.dst not in found for e in state.out_edges(producer) if not e.data.is_empty()):
-                continue
-            if isinstance(producer, nodes.AccessNode):
-                desc = producer.desc(state.sdfg)
-                private = desc.transient and not isinstance(desc, (data.View, data.Reference, data.Stream))
-                if not private or sum(n.data == producer.data for s in state.sdfg.states() for n in s.data_nodes()) > 1:
-                    continue
-            elif not isinstance(producer, nodes.Tasklet) or producer.has_side_effects(state.sdfg):
-                continue
-            found.append(producer)
-    return found
-
-
 def remove_write(state: SDFGState, edge: Any) -> None:
     """Remove the write ``edge`` ends, and the tasklet and map that only produced it, keeping the order they gave."""
     source, last, written = state.memlet_path(edge)[0].src, edge.src, edge.dst
     dead = isinstance(source, nodes.Tasklet) and len([e for e in state.out_edges(source) if not e.data.is_empty()]) == 1
     scope = state.entry_node(source) if dead else None
     scope_exit = state.exit_node(scope) if scope is not None else None
-    # In a map body, what only fed the tasklet goes with it: left behind, it has no path to the exit
-    body = feeds_only(state, source, scope) if scope is not None else [source]
     # A map with nothing else in it goes too
     whole = scope is None or (
-        all(e.dst is scope_exit or e.dst in body for e in state.out_edges(scope))
-        and all(e.src is scope or e.src in body for e in state.in_edges(scope_exit))
+        all(e.dst in (source, scope_exit) for e in state.out_edges(scope))
+        and all(e.src in (source, scope) for e in state.in_edges(scope_exit))
     )
-    gone = [node for node in (scope, *body, scope_exit) if node is not None] if dead and whole else []
+    gone = [node for node in (scope, source, scope_exit) if node is not None] if dead and whole else []
     # A library node counts its edges and takes no ordering edge: what comes before it is ordered instead
     unordered = isinstance(last, nodes.LibraryNode)
     state.keep_order_through([last] if unordered else gone)
+    if dead and not whole:
+        # What fed only the tasklet stays for DeadDataflowElimination: until then it needs its own path to the exit
+        for producer in [e.src for e in state.in_edges(source) if e.src is not scope]:
+            if all(e.dst is source for e in state.out_edges(producer)):
+                state.add_nedge(producer, scope_exit, Memlet())
     state.remove_memlet_path(edge, remove_orphans=True)
     if not gone and not unordered and last in state.nodes() and written in state.nodes():
         # The writer stays for its other outputs: an edge only where a conflict lost its order with the write
@@ -2099,11 +2081,7 @@ def remove_write(state: SDFGState, edge: Any) -> None:
             state.remove_edge(incoming)
         else:
             state.remove_memlet_path(incoming, remove_orphans=True)
-    for node in body[1:]:
-        for incoming in [e for e in state.in_edges(node) if not e.data.is_empty()]:
-            state.remove_memlet_path(incoming, remove_orphans=True)
-    # a tasklet with the empty edge that kept the scope connected
-    state.remove_nodes_from([node for node in gone or body if node in state.nodes()])
+    state.remove_nodes_from(gone or [source])  # a tasklet with the empty edge that kept the scope connected
     state.remove_nodes_from([n for n in state.data_nodes() if state.degree(n) == 0])
 
 

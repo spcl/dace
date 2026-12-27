@@ -33,6 +33,7 @@ from dace.transformation.passes.canonicalize.dead_stores import (
     peeled_edges,
     scan_sink_stores,
 )
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 from dace.transformation.passes.simplify import SimplifyPass
 
@@ -832,6 +833,25 @@ def test_a_dead_map_store_takes_the_body_that_only_fed_it():
     assert np.array_equal(e, c)
 
 
+# Reproducer (never remove): the same with a body that reads one element twice, through two copies ordered by an empty
+# edge, which the removal left without a path to the map exit (random array programs, seed 431)
+def test_a_dead_map_store_after_a_body_reading_one_element_twice():
+    n = dace.symbol("N")
+
+    @dace.program
+    def doubled_then_overwritten(A: dace.float64[n], C: dace.float64[n]):
+        for i in dace.map[0:n]:
+            A[i] = A[i] * 0.5 + A[i]
+        for i in dace.map[0:n]:
+            A[i] = C[i] * 0.5
+
+    sdfg = doubled_then_overwritten.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    a, c = np.ones(9), np.arange(9.0)
+    sdfg(A=a, C=c, N=9)
+    assert np.array_equal(a, c * 0.5)
+
+
 def nest_storing_three_elements(inner_origin: int, outer_origin: int) -> dace.SDFG:
     """A nest stores elements 0, 1, 2 of the transient ``T`` in three states, then only element 2 is read. ``T`` and
     the nest index them from their own origin."""
@@ -905,3 +925,4 @@ if __name__ == "__main__":
     test_a_dead_map_store_takes_the_body_that_only_fed_it()
     for origins in ((1, 0), (0, 1)):
         test_a_nest_store_is_matched_to_rows_across_index_origins(*origins)
+    test_a_dead_map_store_after_a_body_reading_one_element_twice()
