@@ -198,24 +198,6 @@ def test_mapped_update_is_carried_before_specialization():
     assert carried.read_in_body is False
 
 
-def test_identity_seed_is_recorded():
-    """``LiftReductions``: the ``s = 0`` store before the loop is the seed."""
-    sdfg = scalar_sum.to_sdfg(simplify=True)
-    (loop,) = loops_of(sdfg)
-    carried = by_container(loop)["s"]
-    assert carried.seed is not None
-    assert carried.seed.dst.data == "s"
-
-
-def test_combine_read_is_recorded():
-    """FoldCombineIntoReduce: the ``out[0] = s`` read after the loop is the combine."""
-    sdfg = scalar_sum.to_sdfg(simplify=True)
-    (loop,) = loops_of(sdfg)
-    carried = by_container(loop)["s"]
-    assert carried.combine is not None
-    assert carried.combine.src.data == "s"
-
-
 @dace.program
 def any_per_row(g: dace.bool_[KL, NC], flag: dace.bool_[KL]):
     for k in range(KL):
@@ -657,8 +639,6 @@ if __name__ == "__main__":
     test_chained_updates_share_one_carried()
     test_in_place_slice_update_is_carried()
     test_mapped_update_is_carried_before_specialization()
-    test_identity_seed_is_recorded()
-    test_combine_read_is_recorded()
     test_truth_store_is_carried_under_guard()
     test_argmax_pair_is_carried()
     test_early_exit_record_is_carried()

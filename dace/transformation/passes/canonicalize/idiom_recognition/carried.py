@@ -109,8 +109,6 @@ __all__ = [
     "edge_guard",
     "exits_under",
     "extra_read_in_body",
-    "find_combine",
-    "find_seed",
     "folds_acc",
     "fuse_chained_increments",
     "fuse_chained_state",
@@ -167,8 +165,7 @@ class Row(enum.Enum):
 @dataclass(frozen=True)
 class Carried:
     """One value a loop carries across its iterations: the container and subset, the update in terms of the previous
-    value (``acc_prev``), the guard it runs under, whether the body reads it beyond the update, and the stores
-    before (seed) and after (combine) the loop."""
+    value (``acc_prev``), the guard it runs under, and whether the body reads it beyond the update."""
 
     loop: LoopRegion
     container: str
@@ -176,8 +173,6 @@ class Carried:
     update: sympy.Basic
     guard: sympy.Basic | None
     read_in_body: bool
-    seed: MultiConnectorEdge[Memlet] | None
-    combine: MultiConnectorEdge[Memlet] | None
 
 
 def classify(c: Carried, siblings: set[str] | None = None) -> Row | None:
@@ -1361,8 +1356,6 @@ def carried_values(loop: LoopRegion) -> list[Carried]:
                 update=update,
                 guard=guard,
                 read_in_body=read,
-                seed=find_seed(loop, container),
-                combine=find_combine(loop, container),
             )
         )
     return found_values
@@ -1761,35 +1754,6 @@ def reaches_only_updates(
             return False
         stack.extend([out.dst for out in outs])
     return True
-
-
-def find_adjacent_access(loop: LoopRegion, container: str, before: bool) -> MultiConnectorEdge[Memlet] | None:
-    """The write before (or read after) ``container`` in an adjacent parent state of ``loop``."""
-    parent = loop.parent_graph
-    if parent is None:
-        return None
-    for edge in parent.in_edges(loop) if before else parent.out_edges(loop):
-        adj = edge.src if before else edge.dst
-        if isinstance(adj, SDFGState):
-            for data_edge in adj.edges():
-                endpoint = data_edge.dst if before else data_edge.src
-                if (
-                    isinstance(endpoint, nodes.AccessNode)
-                    and endpoint.data == container
-                    and not data_edge.data.is_empty()
-                ):
-                    return data_edge
-    return None
-
-
-def find_seed(loop: LoopRegion, container: str) -> MultiConnectorEdge[Memlet] | None:
-    """The write of ``container`` in the state before ``loop``, if its parent has one."""
-    return find_adjacent_access(loop, container, before=True)
-
-
-def find_combine(loop: LoopRegion, container: str) -> MultiConnectorEdge[Memlet] | None:
-    """The read of ``container`` in the state after ``loop``, if its parent has one."""
-    return find_adjacent_access(loop, container, before=False)
 
 
 #: AST binop type -> operator source string. Only associative+commutative ops.
