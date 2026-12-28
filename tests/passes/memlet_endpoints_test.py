@@ -335,22 +335,24 @@ def test_map_lowering_sees_the_indirect_index_of_an_accumulating_copy(names):
 
 @pytest.mark.parametrize("names", NAMES)
 def test_scan_body_match_reads_the_array_end_of_a_staged_carry(names):
-    """``a[i] = a[i - 1]`` through a scalar, then ``a[i] += x[i]``."""
+    """``a[i, j] = a[i - 1, j]`` through a scalar, then ``a[i, j] += x[i, j]``, over a vector axis ``j``."""
     sdfg = SDFG("composite")
-    sdfg.add_array("a", ["N"], dace.float64)
-    sdfg.add_array("x", ["N"], dace.float64)
+    sdfg.add_array("a", ["N", "M"], dace.float64)
+    sdfg.add_array("x", ["N", "M"], dace.float64)
     sdfg.add_transient("tmp", [1], dace.float64)
     loop = LoopRegion("loop", "i < N", "i", "i = 1", "i = i + 1")
     sdfg.add_node(loop, is_start_block=True)
-    carry = loop.add_state("carry", is_start_block=True)
+    lanes = LoopRegion("lanes", "j < M", "j", "j = 0", "j = j + 1")
+    loop.add_node(lanes, is_start_block=True)
+    carry = lanes.add_state("carry", is_start_block=True)
     tmp = carry.add_access("tmp")
-    copy(carry, carry.add_read("a"), tmp, "i - 1", "0", names)
-    copy(carry, tmp, carry.add_write("a"), "0", "i", names)
-    add = loop.add_state_after(carry, "add")
+    copy(carry, carry.add_read("a"), tmp, "i - 1, j", "0", names)
+    copy(carry, tmp, carry.add_write("a"), "0", "i, j", names)
+    add = lanes.add_state_after(carry, "add")
     tasklet = add.add_tasklet("add", {"u", "v"}, {"o"}, "o = u + v")
-    add.add_edge(add.add_read("a"), None, tasklet, "u", Memlet("a[i]"))
-    add.add_edge(add.add_read("x"), None, tasklet, "v", Memlet("x[i]"))
-    add.add_edge(tasklet, "o", add.add_write("a"), None, Memlet("a[i]"))
+    add.add_edge(add.add_read("a"), None, tasklet, "u", Memlet("a[i, j]"))
+    add.add_edge(add.add_read("x"), None, tasklet, "v", Memlet("x[i, j]"))
+    add.add_edge(tasklet, "o", add.add_write("a"), None, Memlet("a[i, j]"))
 
     assert loop_to_scan._match_composite_body(loop, sdfg) is not None
 
