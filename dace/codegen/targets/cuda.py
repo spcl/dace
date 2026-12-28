@@ -963,7 +963,11 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
                 result_alloc.write(f"DACE_GPU_CHECK({self.backend}Malloc((void**)&{dataname}, {arrsize_malloc}));\n")
 
             if node.setzero:
-                result_alloc.write(f"DACE_GPU_CHECK({self.backend}Memset({dataname}, 0, {arrsize_malloc}));\n")
+                # On the stream of the kernels: one queued on the default stream is not ordered before theirs
+                cudastream = common.gpu_stream_expr(getattr(node, "_cuda_stream", "nullptr"))
+                result_alloc.write(
+                    f"DACE_GPU_CHECK({self.backend}MemsetAsync({dataname}, 0, {arrsize_malloc}, {cudastream}));\n"
+                )
             if isinstance(nodedesc, dt.Array) and nodedesc.start_offset != 0:
                 result_alloc.write(f"{dataname} += {cpp.sym2cpp(nodedesc.start_offset)};\n")
         elif nodedesc.storage == dtypes.StorageType.CPU_Pinned:

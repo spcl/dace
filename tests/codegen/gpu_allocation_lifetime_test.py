@@ -172,6 +172,33 @@ def test_kernel_parameter_of_nested_program_long_array(lifetime):
     assert re.search(rf"\* __restrict__ {name}\b", parameters), parameters
 
 
+# Reproducer (never remove): a setzero GPU array was zeroed on the default stream, unordered with its kernels (gpu-codegen review F11, cf795bd247)
+@pytest.mark.parametrize("implementation", ("legacy", "experimental"))
+def test_zeroing_is_queued_on_the_stream_of_the_kernels(implementation):
+    """A zeroing on the default stream is not ordered before the kernels of a non-blocking stream."""
+    sdfg = dace.SDFG(f"zeroed_{implementation}")
+    sdfg.add_array("A", [16], dace.float64, storage=StorageType.GPU_Global)
+    sdfg.add_transient("tmp", [16], dace.float64, storage=StorageType.GPU_Global)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "add",
+        {"i": "0:16"},
+        {"a": dace.Memlet("A[i]")},
+        "t = a",
+        {"t": dace.Memlet("tmp[i]", wcr="lambda x, y: x + y")},
+        schedule=ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    tmp = next(n for n in state.data_nodes() if n.data == "tmp")
+    tmp.setzero = True
+    state.add_nedge(tmp, state.add_write("A"), dace.Memlet("A[0:16]"))
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        host, _, _ = _generate(sdfg)
+    # The old generator runs a single component's kernels on the default stream, the experimental one on stream 0
+    stream = "nullptr" if implementation == "legacy" else r"__state->gpu_context->streams\[0\]"
+    assert re.search(rf"cudaMemsetAsync\((__state->__0_)?tmp, 0, [^;]*, {stream}\)\);", host), host
+
+
 def test_array_that_kernel_cannot_allocate():
     """Arrays of symbolic size move out of the kernel, even if the lifetime chooses a scope in the kernel."""
     sdfg = _kernel("flat", StorageType.Register, LIFETIMES["scope"], "symbolic_size")

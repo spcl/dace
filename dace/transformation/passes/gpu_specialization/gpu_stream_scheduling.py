@@ -460,16 +460,16 @@ def nested_sdfgs_in(block) -> list[SDFG]:
     ]
 
 
-def pooled_gpu_access_nodes(sdfg: SDFG) -> list[nodes.AccessNode]:
-    """Access nodes of pool-allocated ``GPU_Global`` arrays (only these, not every GPU access node)."""
+def host_queued_access_nodes(sdfg: SDFG) -> list[nodes.AccessNode]:
+    """Access nodes the host queues stream work for: a ``GPU_Global`` array it allocates from the pool, or zeroes at
+    its allocation (not every GPU access node)."""
     return [
         node
         for nsdfg in sdfg.all_sdfgs_recursive()
         for state in nsdfg.states()
         for node in state.data_nodes()
-        if isinstance(node.desc(nsdfg), data.Array)
-        and node.desc(nsdfg).storage == dtypes.StorageType.GPU_Global
-        and node.desc(nsdfg).pool
+        if node.desc(nsdfg).storage == dtypes.StorageType.GPU_Global
+        and (node.setzero or (isinstance(node.desc(nsdfg), data.Array) and node.desc(nsdfg).pool))
     ]
 
 
@@ -513,9 +513,9 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
         assignments: dict[nodes.Node, int] = {}
         mixed_states = [s for block in self._mixed_blocks for s in block_states(block)]
         self._inside_mixed.assign_in_states(sdfg, mixed_states, assignments)
-        # Pooled transients allocate and free on stream 0
+        # Pooled transients allocate and free on stream 0, and zeroed ones are zeroed there
         consumers = [node for node, _, _ in find_inner_gpu_consumers(sdfg)]
-        assignments.update(pin_to_stream_zero(consumers + pooled_gpu_access_nodes(sdfg)))
+        assignments.update(pin_to_stream_zero(consumers + host_queued_access_nodes(sdfg)))
         return assignments
 
     def insert_syncs(self, sdfg: SDFG, assignments: dict[nodes.Node, int]):

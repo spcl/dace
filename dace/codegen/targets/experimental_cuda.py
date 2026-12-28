@@ -1179,8 +1179,13 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             )
 
         if node.setzero:
+            # On the stream of the kernels: one queued on the default stream is not ordered before theirs
             allocation_stream.write(
-                f"DACE_GPU_CHECK({self.backend}Memset({dataname}, 0, {arrsize_malloc}));\n", cfg, state_id, node
+                f"DACE_GPU_CHECK({self.backend}MemsetAsync({dataname}, 0, {arrsize_malloc}, "
+                f"{assigned_stream_expr(node)}));\n",
+                cfg,
+                state_id,
+                node,
             )
         if isinstance(nodedesc, dt.Array) and nodedesc.start_offset != 0:
             allocation_stream.write(f"{dataname} += {sym2cpp(nodedesc.start_offset)};\n", cfg, state_id, node)
