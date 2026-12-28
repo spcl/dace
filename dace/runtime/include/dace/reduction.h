@@ -64,6 +64,22 @@ namespace dace {
         DACE_HDFI T operator()(const T &a, const T &b) const;
     };
 
+    /// The value a location holding ``old`` takes when ``value`` is reduced into it. A floating-point minimum or
+    /// maximum is the loop ``m = max(m, x)``: a NaN ``value`` never wins and a NaN ``old`` stays. The device's
+    /// ``::min`` and ``::max`` drop both, which only suits a fold of values in any grouping, the use of ``_wcr_fixed``.
+    template <ReductionType REDTYPE, typename T>
+    struct wcr_update {
+        DACE_HDFI T operator()(const T &old, const T &value) const {
+            constexpr bool minimum = REDTYPE == ReductionType::Min, maximum = REDTYPE == ReductionType::Max;
+            if constexpr ((minimum || maximum) && std::is_same<T, half>::value)
+                return (minimum ? float(value) < float(old) : float(old) < float(value)) ? value : old;
+            else if constexpr ((minimum || maximum) && std::is_floating_point<T>::value)
+                return (minimum ? value < old : old < value) ? value : old;
+            else
+                return _wcr_fixed<REDTYPE, T>()(old, value);
+        }
+    };
+
 #ifdef DACE_USE_GPU_ATOMICS
     // HIP's atomicCAS takes 32- and 64-bit operands only, and HIP has no atomic at all on the 16-bit
     // floats: CUDA's ``atomicAdd(__half*)`` has no HIP counterpart. CUDA's 16-bit ``atomicCAS`` takes an
@@ -459,7 +475,7 @@ namespace dace {
     template <>
     struct _wcr_fixed<ReductionType::Min, float> {
         static DACE_HDFI float reduce_atomic(float *ptr, const float &value) {
-            return wcr_custom<float>::reduce_atomic(_wcr_fixed<ReductionType::Min, float>(), ptr, value);
+            return wcr_custom<float>::reduce_atomic(wcr_update<ReductionType::Min, float>(), ptr, value);
         }
 
         DACE_HDFI float operator()(const float &a, const float &b) const { return ::min(a, b); }
@@ -468,7 +484,7 @@ namespace dace {
     template <>
     struct _wcr_fixed<ReductionType::Max, float> {
         static DACE_HDFI float reduce_atomic(float *ptr, const float &value) {
-            return wcr_custom<float>::reduce_atomic(_wcr_fixed<ReductionType::Max, float>(), ptr, value);
+            return wcr_custom<float>::reduce_atomic(wcr_update<ReductionType::Max, float>(), ptr, value);
         }
 
         DACE_HDFI float operator()(const float &a, const float &b) const { return ::max(a, b); }
@@ -477,7 +493,7 @@ namespace dace {
     template <>
     struct _wcr_fixed<ReductionType::Min, double> {
         static DACE_HDFI double reduce_atomic(double *ptr, const double &value) {
-            return wcr_custom<double>::reduce_atomic(_wcr_fixed<ReductionType::Min, double>(), ptr, value);
+            return wcr_custom<double>::reduce_atomic(wcr_update<ReductionType::Min, double>(), ptr, value);
         }
 
         DACE_HDFI double operator()(const double &a, const double &b) const { return ::min(a, b); }
@@ -486,7 +502,7 @@ namespace dace {
     template <>
     struct _wcr_fixed<ReductionType::Max, double> {
         static DACE_HDFI double reduce_atomic(double *ptr, const double &value) {
-            return wcr_custom<double>::reduce_atomic(_wcr_fixed<ReductionType::Max, double>(), ptr, value);
+            return wcr_custom<double>::reduce_atomic(wcr_update<ReductionType::Max, double>(), ptr, value);
         }
 
         DACE_HDFI double operator()(const double &a, const double &b) const { return ::max(a, b); }
@@ -504,15 +520,16 @@ namespace dace {
             unsigned short int old = *iptr, assumed;
             do {
                 assumed = old;
-                old = atomicCAS(iptr, assumed,
-                                __half_as_ushort(half(::min(float(__ushort_as_half(assumed)), float(value)))));
+                old = atomicCAS(
+                    iptr, assumed,
+                    __half_as_ushort(wcr_update<ReductionType::Min, half>()(__ushort_as_half(assumed), value)));
             } while (assumed != old);
             return __ushort_as_half(old);
 #elif defined(__HIP_DEVICE_COMPILE__)
-            return wcr_custom<half>::reduce_atomic(_wcr_fixed<ReductionType::Min, half>(), ptr, value);
+            return wcr_custom<half>::reduce_atomic(wcr_update<ReductionType::Min, half>(), ptr, value);
 #else
             half old = *ptr;
-            *ptr = half(::min(float(old), float(value)));
+            *ptr = wcr_update<ReductionType::Min, half>()(old, value);
             return old;
 #endif
         }
@@ -528,15 +545,16 @@ namespace dace {
             unsigned short int old = *iptr, assumed;
             do {
                 assumed = old;
-                old = atomicCAS(iptr, assumed,
-                                __half_as_ushort(half(::max(float(__ushort_as_half(assumed)), float(value)))));
+                old = atomicCAS(
+                    iptr, assumed,
+                    __half_as_ushort(wcr_update<ReductionType::Max, half>()(__ushort_as_half(assumed), value)));
             } while (assumed != old);
             return __ushort_as_half(old);
 #elif defined(__HIP_DEVICE_COMPILE__)
-            return wcr_custom<half>::reduce_atomic(_wcr_fixed<ReductionType::Max, half>(), ptr, value);
+            return wcr_custom<half>::reduce_atomic(wcr_update<ReductionType::Max, half>(), ptr, value);
 #else
             half old = *ptr;
-            *ptr = half(::max(float(old), float(value)));
+            *ptr = wcr_update<ReductionType::Max, half>()(old, value);
             return old;
 #endif
         }
@@ -768,7 +786,7 @@ namespace dace {
     struct wcr_fixed {
         static DACE_HDFI T reduce(T *ptr, const T &value) {
             T old = *ptr;
-            *ptr = _wcr_fixed<REDTYPE, T>()(old, value);
+            *ptr = wcr_update<REDTYPE, T>()(old, value);
             return old;
         }
 
@@ -847,7 +865,7 @@ namespace dace {
     struct wcr_fixed<REDTYPE, T, EnableIfScalar<T> > {
         static DACE_HDFI T reduce(T *ptr, const T &value) {
             T old = *ptr;
-            *ptr = _wcr_fixed<REDTYPE, T>()(old, value);
+            *ptr = wcr_update<REDTYPE, T>()(old, value);
             return old;
         }
 
@@ -880,7 +898,7 @@ namespace dace {
             for (int i = 1; i < N; ++i)
                 scal = _wcr_fixed<REDTYPE, T>()(scal, value[i]);
 
-            *ptr = _wcr_fixed<REDTYPE, T>()(old, scal);
+            *ptr = wcr_update<REDTYPE, T>()(old, scal);
             return old;
         }
 

@@ -47,7 +47,7 @@ from dace.sdfg import (
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.scope import get_node_schedule
-from dace.sdfg.state import ControlFlowRegion, StateSubgraphView, SymbolResolver
+from dace.sdfg.state import ControlFlowRegion, ReturnBlock, StateSubgraphView, SymbolResolver
 from dace.transformation import gpu_helpers
 from dace.transformation import helpers as xfh
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
@@ -184,6 +184,89 @@ def mark_device_queues(sdfg: SDFG) -> None:
             if popped:
                 for alias in aliases:
                     alias._use_gpu_queue = True
+
+
+def compute_pool_release(top_sdfg: SDFG, pool_release: dict) -> bool:
+    """Record in ``pool_release`` where each pooled array is last used and released, as
+    ``(sdfg, name) -> (state, terminator nodes)``; an empty terminator set means the end of the state.
+
+    :returns: whether any SDFG in the hierarchy has pooled arrays.
+    """
+    has_pool = False
+    reachability = access_nodes = None
+    for sdfg in top_sdfg.all_sdfgs_recursive():
+        pooled = pooled_transients(sdfg)
+        if not pooled:
+            continue
+        has_pool = True
+        # Only a program-long array is released early: a persistent one lives on across calls, and an external
+        # one is not ours to free. Only device memory comes from the pool
+        pooled = OrderedSet(
+            a
+            for a in pooled
+            if sdfg.arrays[a].lifetime == dtypes.AllocationLifetime.Global
+            and sdfg.arrays[a].storage == dtypes.StorageType.GPU_Global
+        )
+        if reachability is None:
+            reachability = ap.StateReachability().apply_pass(top_sdfg, {})
+            access_nodes = ap.FindAccessStates().apply_pass(top_sdfg, {})
+        record_pool_releases(sdfg, pooled, reachability[sdfg.cfg_id], access_nodes[sdfg.cfg_id], pool_release)
+    return has_pool
+
+
+def record_pool_releases(
+    sdfg: SDFG, pooled: OrderedSet, reachable: dict, access_sets: dict, pool_release: dict
+) -> None:
+    """Release every array of ``pooled`` after the last state that accesses it. An array without such a state, or with
+    one that a call may skip or repeat, is freed at the end of its lifetime."""
+    for state in sdfg.states():
+        # Arrays no state reachable from this one accesses are released in this one. A state in a loop reaches
+        # itself, so an array its body uses is not released inside the loop, where the next iteration needs it.
+        last_state_arrays = OrderedSet(
+            s for s in access_sets if s in pooled and state in access_sets[s] and not access_sets[s] & reachable[state]
+        )
+        if last_state_arrays and not runs_once_in_every_call(state):
+            continue
+        for aname in last_state_arrays:
+            pool_release[(sdfg, aname)] = release_point(state, aname)
+
+
+def runs_once_in_every_call(state: SDFGState) -> bool:
+    """Whether every call of the program runs ``state`` exactly once if ``state`` cannot reach itself: a state of the
+    outermost SDFG that lies on each path through it."""
+    sdfg = state.sdfg
+    if state.parent_graph is not sdfg or sdfg.parent_sdfg is not None:
+        return False
+    if any(isinstance(block, ReturnBlock) for block in sdfg.all_control_flow_blocks()):
+        return False
+    if state is sdfg.start_block:
+        return True
+    others = sdfg.nx.copy()
+    others.remove_node(state)
+    skipping = nx.descendants(others, sdfg.start_block) | {sdfg.start_block}
+    return not any(sink in skipping for sink in sdfg.sink_nodes())
+
+
+def pooled_transients(sdfg: SDFG) -> OrderedSet:
+    return OrderedSet(
+        aname
+        for aname, arr in sdfg.arrays.items()
+        if isinstance(arr, (dt.Array, dt.Scalar, dt.Structure)) and arr.pool is True and arr.transient
+    )
+
+
+def release_point(state: SDFGState, aname: str) -> tuple[SDFGState, OrderedSet]:
+    """Where a pooled array last used in ``state`` is released: after the nodes reading the access node that
+    every other access of it reaches, or, without one or inside a scope, at the end of the state."""
+    ans = [an for an in state.data_nodes() if an.data == aname]
+    terminator = next(
+        (an1 for an1 in ans if all(nx.has_path(state.nx, an2, an1) for an2 in ans if an2 is not an1)), None
+    )
+    if terminator is None or state.entry_node(terminator) is not None:
+        return state, OrderedSet()
+    return state, OrderedSet(
+        state.exit_node(e.dst) if isinstance(e.dst, nodes.EntryNode) else e.dst for e in state.out_edges(terminator)
+    )
 
 
 def cpu_to_gpu_cpred(sdfg, state, src_node, dst_node):
@@ -454,98 +537,9 @@ class CUDACodeGen(TargetCodeGenerator):
         ``backendFreeAsync`` should be called to release it.
 
         :param top_sdfg: The top-level SDFG to traverse.
-        :raises ValueError: If the backend does not support memory pools.
         """
-        # Find release points for every array in every SDFG
-        reachability = access_nodes = None
-        for sdfg in top_sdfg.all_sdfgs_recursive():
-            # Skip SDFGs without memory pool hints
-            pooled = {
-                aname
-                for aname, arr in sdfg.arrays.items()
-                if isinstance(arr, (dt.Array, dt.Scalar, dt.Structure)) and arr.pool is True and arr.transient
-            }
-            if not pooled:
-                continue
+        if compute_pool_release(top_sdfg, self.pool_release):
             self.has_pool = True
-
-            # Keep only program-long arrays: a persistent one outlives the call, an external one is not ours to free
-            pooled = filter(
-                lambda aname: sdfg.arrays[aname].lifetime == dtypes.AllocationLifetime.Global,
-                pooled,
-            )
-            pooled = list(pooled)  # A filter is spent by its first membership test
-
-            # Lazily compute reachability and access nodes
-            if reachability is None:
-                reachability = ap.StateReachability().apply_pass(top_sdfg, {})
-                access_nodes = ap.FindAccessStates().apply_pass(top_sdfg, {})
-
-            reachable = reachability[sdfg.cfg_id]
-            access_sets = access_nodes[sdfg.cfg_id]
-            for state in sdfg.states():
-                # Find all data descriptors that will no longer be used after this state
-                last_state_arrays: set[str] = {
-                    s
-                    for s in access_sets
-                    if s in pooled and state in access_sets[s] and not access_sets[s] & reachable[state]
-                }
-
-                anodes = list(state.data_nodes())
-                for aname in last_state_arrays:
-                    # Find out if there is a common descendant access node.
-                    # If not, release at end of state
-                    ans = [an for an in anodes if an.data == aname]
-                    terminator = None
-                    for an1 in ans:
-                        if all(nx.has_path(state.nx, an2, an1) for an2 in ans if an2 is not an1):
-                            terminator = an1
-                            break
-
-                    # Enforce a cuda_stream field so that the state-wide deallocation would work
-                    if not hasattr(an1, "_cuda_stream"):
-                        an1._cuda_stream = "nullptr"
-
-                    # If access node was found, find the point where all its reads are complete
-                    terminators = set()
-                    if terminator is not None:
-                        parent = state.entry_node(terminator)
-                        # If within a scope, once all memlet paths going out of that scope are complete,
-                        # it is time to release the memory
-                        if parent is not None:
-                            # Just to be safe, release at end of state (e.g., if misused in Sequential map)
-                            terminators = set()
-                        else:
-                            # Otherwise, find common descendant (or end of state) following the ends of
-                            # all memlet paths (e.g., (a)->...->[tasklet]-->...->(b))
-                            for e in state.out_edges(terminator):
-                                if isinstance(e.dst, nodes.EntryNode):
-                                    terminators.add(state.exit_node(e.dst))
-                                else:
-                                    terminators.add(e.dst)
-                            # After all outgoing memlets of all the terminators have been processed, memory
-                            # will be released
-
-                    self.pool_release[(sdfg, aname)] = (state, terminators)
-
-            # If there is unfreed pooled memory, free at the end of the SDFG
-            unfreed = {arr for arr in pooled if (sdfg, arr) not in self.pool_release}
-            if unfreed:
-                # Find or make single sink node
-                sinks = sdfg.sink_nodes()
-                if len(sinks) == 1:
-                    sink = sinks[0]
-                elif len(sinks) > 1:
-                    sink = sdfg.add_state()
-                    for s in sinks:
-                        sdfg.add_edge(s, sink)
-                else:  # len(sinks) == 0:
-                    raise ValueError("End state not found when trying to free pooled memory")
-
-                # Add sink as terminator state
-                for arr in unfreed:
-                    self.pool_release[(sdfg, arr)] = (sink, set())
-
         self.pool_released_early = OrderedSet(self.pool_release)
 
     # Generate final code
@@ -2009,7 +2003,10 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 if isinstance(desc, dt.Array) and desc.start_offset != 0:
                     ptrname = f"({ptrname} - {cpp.sym2cpp(desc.start_offset)})"
 
-                callsite_stream.write(f"DACE_GPU_CHECK({backend}Free({ptrname}));\n", sd)
+                # The kernels of this state may still run, which only a release on their stream waits for
+                users = [n for n in state.data_nodes() if n.data == name]
+                stream = common.gpu_stream_expr(getattr(users[-1], "_cuda_stream", "nullptr") if users else "nullptr")
+                callsite_stream.write(f"DACE_GPU_CHECK({backend}FreeAsync({ptrname}, {stream}));\n", sd)
                 self._emit_sync(callsite_stream)
                 to_remove.add((sd, name))
             for sd, name in to_remove:

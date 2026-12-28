@@ -195,6 +195,27 @@ def test_column_into_row():
     assert np.allclose(out["b"], np.cumsum(a, axis=0).T)
 
 
+# Reproducer (never remove): a NaN on the left of a pair in CUB's tree hid the element beside it from every later
+# prefix of the block scan (found in the NaN review for 1.2.2)
+@pytest.mark.gpu
+@pytest.mark.parametrize("op", [ScanOp.MIN, ScanOp.MAX])
+def test_a_nan_hides_no_element_of_a_running_extreme(op):
+    sdfg = scan_kernel(
+        f"nan_{op.value}",
+        Scan("scan", op=op),
+        {"_scan_in": "a[i, 0:N]"},
+        {"_scan_out": "b[i, 0:N]"},
+        {"a": [R, N], "b": [R, N]},
+    )
+    block_code(sdfg)
+    a = data()
+    a[:, 3::5] = np.nan
+    out = run(sdfg, a=a, b=np.zeros_like(a))
+    skipped = np.where(np.isnan(a), np.inf if op is ScanOp.MIN else -np.inf, a)
+    accumulate = np.minimum.accumulate if op is ScanOp.MIN else np.maximum.accumulate
+    assert np.array_equal(out["b"], accumulate(skipped, axis=1))
+
+
 if __name__ == "__main__":
     test_exclusive_sum()
     test_exclusive_min_with_an_identity()
@@ -206,3 +227,5 @@ if __name__ == "__main__":
         test_affine(seeded)
     test_strided_sum()
     test_column_into_row()
+    test_a_nan_hides_no_element_of_a_running_extreme(ScanOp.MIN)
+    test_a_nan_hides_no_element_of_a_running_extreme(ScanOp.MAX)

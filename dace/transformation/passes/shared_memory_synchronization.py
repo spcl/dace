@@ -4,12 +4,13 @@
 accesses."""
 
 import warnings
-from typing import cast
+from collections.abc import Iterator
+from typing import NamedTuple, cast
 
 from ordered_set import OrderedSet
 
 import dace
-from dace import SDFG, SDFGState, dtypes, properties
+from dace import SDFG, SDFGState, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.nodes.copy.common import (
     MEMORY_ENGINE_BARRIER_INPUT_NAME,
     MEMORY_ENGINE_BARRIER_OUTPUT_NAME,
@@ -20,7 +21,8 @@ from dace.optionals import required
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.nodes import AccessNode, LibraryNode, MapEntry, MapExit, NestedSDFG, Node, Tasklet
 from dace.sdfg.scope import is_in_scope
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 
@@ -62,6 +64,11 @@ class DefaultSharedMemorySync(ppl.Pass):
     a sequential map or loop nested in a thread-block map only warns, a write-then-read inside one thread-block map
     is not synchronized, and nested thread-block maps sync at the outermost exit.
 
+    A thread-block map reading shared or published data that another map or a collaborative write of its kernel writes
+    later, or anywhere in a sequential loop or map around both, is followed by a barrier too, unless one always runs
+    between the two or each thread only reads elements it writes itself: a fast thread would overwrite what a slow one
+    still reads.
+
     Memory engine (TMA) writes get no barrier: a load completes on an mbarrier, whose wait makes the data visible to
     every waiting thread (and placing it is up to the copy or ``InsertAsyncWaits``), and the tasklets initializing
     or invalidating mbarriers synchronize themselves. They are recognized by their ``_tma_bar`` input and
@@ -91,6 +98,13 @@ class DefaultSharedMemorySync(ppl.Pass):
 
         self.insert_synchronization_after_nodes(self.identify_synchronization_tb_exits(tb_map_exits))
         self.insert_synchronization_after_nodes(collaborative_smem_copies)
+        for node, state in list(sdfg.all_nodes_recursive()):
+            if (
+                isinstance(node, MapEntry)
+                and node.map.schedule == dtypes.ScheduleType.GPU_Device
+                and node not in synchronized
+            ):
+                self.insert_synchronization_after_nodes(overwritten_readers(state, node))
 
     def is_collaborative_smem_write(self, node: AccessNode, state: SDFGState) -> bool:
         """Whether ``node`` is shared memory written in a kernel but outside any thread-block map."""
@@ -357,3 +371,148 @@ def nested_in_threadblock_map(state: SDFGState, map_entry: MapEntry) -> bool:
             return False
         parent = helpers.get_parent_map(parent_state, parent_map)
     return False
+
+
+class BlockStep(NamedTuple):
+    """A thread-block map, a collaborative write or a block barrier (no reads and writes) of a kernel."""
+
+    entry: MapEntry | None
+    state: SDFGState
+    #: ``(data, subset per thread, None if unknown)`` of the shared or published data accessed
+    reads: list[tuple[str, subsets.Subset | None]]
+    writes: list[tuple[str, subsets.Subset | None]]
+    #: the sequential maps, loops and branches around it
+    around: frozenset
+
+
+def block_steps(
+    state: SDFGState, scope: MapEntry | None, names: dict[str, str], around: frozenset
+) -> Iterator[BlockStep]:
+    """The steps in ``scope`` of ``state`` in execution order. ``names`` maps the data other threads see to the name it
+    has in the SDFG of the kernel."""
+    scopes = state.scope_dict()
+    for node in dfs_topological_sort(state, state.source_nodes()):
+        if scopes[node] is not scope:
+            continue
+        if isinstance(node, MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+            # The barriers of a tile node's threads are placed by InsertTileSync
+            if node.map.label.startswith(TILE_THREADS_MAP):
+                continue
+            reads = [(state.memlet_path(e)[0].data, e.data) for e in state.out_edges(node)]
+            writes = [
+                (state.memlet_path(e)[-1].data, e.data)
+                for e in state.in_edges(state.exit_node(node))
+                if not is_memory_engine_write(e, state)
+            ]
+            # A memlet naming data local to the map does not say which elements of the outer data a thread accesses
+            reads, writes = (
+                [
+                    (names[outer.data], inner.subset if inner.data == outer.data else None)
+                    for outer, inner in accesses
+                    if not inner.is_empty() and outer.data in names
+                ]
+                for accesses in (reads, writes)
+            )
+            yield BlockStep(node, state, reads, writes, around)
+        elif isinstance(node, MapEntry):
+            yield from block_steps(state, node, names, around | {node})
+        elif isinstance(node, NestedSDFG) and not node.sdfg.name.startswith(TILE_THREADS_MAP):
+            inner = {
+                name: f"{node.sdfg.cfg_id}.{name}"
+                for name, desc in node.sdfg.arrays.items()
+                if desc.storage == dtypes.StorageType.GPU_Shared
+            }
+            for edge in (*state.in_edges(node), *state.out_edges(node)):
+                connector = edge.dst_conn if edge.dst is node else edge.src_conn
+                if connector is not None and edge.data.data in names:
+                    inner[connector] = names[edge.data.data]
+            yield from region_steps(node.sdfg, inner, around)
+        elif is_barrier(node):
+            yield BlockStep(None, state, [], [], around)
+        elif isinstance(node, AccessNode) and node.data in names:
+            # What maps and nested SDFGs write is part of their own steps
+            if any(
+                not e.data.is_empty()
+                and not isinstance(e.src, (MapExit, NestedSDFG))
+                and not is_memory_engine_write(e, state)
+                for e in state.in_edges(node)
+            ):
+                yield BlockStep(None, state, [], [(names[node.data], None)], around)
+
+
+def region_steps(region: ControlFlowRegion, names: dict[str, str], around: frozenset) -> Iterator[BlockStep]:
+    if isinstance(region, LoopRegion):
+        around = around | {region}
+    for block in dfs_topological_sort(region, [region.start_block]):
+        if isinstance(block, SDFGState):
+            yield from block_steps(block, None, names, around)
+        elif isinstance(block, ConditionalBlock):
+            for _, branch in block.branches:
+                yield from region_steps(branch, names, around | {branch})
+        elif isinstance(block, ControlFlowRegion):
+            yield from region_steps(block, names, around)
+
+
+def own_elements(reader: BlockStep, read: subsets.Subset, writer: BlockStep, write: subsets.Subset) -> bool:
+    """Whether both access the same single element per thread: maps over one range in one SDFG, equal indices once the
+    parameters are renamed, and an index ``parameter + number`` for every parameter."""
+    if writer.entry is None or read is None or write is None or reader.state.sdfg is not writer.state.sdfg:
+        return False
+    if reader.entry.map.range != writer.entry.map.range or read.num_elements() != 1 or write.num_elements() != 1:
+        return False
+    params = reader.entry.map.params
+    rename = dict(zip(writer.entry.map.params, params, strict=True))
+    first, second = (
+        [
+            index.subs({s: symbolic.symbol(renaming.get(s.name, s.name)) for s in index.free_symbols})
+            for index in map(symbolic.pystr_to_symbolic, subset.min_element())
+        ]
+        for subset, renaming in ((read, {}), (write, rename))
+    )
+    return first == second and all(
+        size == 1 or any((index - symbolic.symbol(param)).is_number for index in first)
+        for param, size in zip(params, reader.entry.map.range.size(), strict=True)
+    )
+
+
+def separated(steps: list[BlockStep], reader: int, writer: int) -> bool:
+    """Whether a barrier always runs after ``steps[reader]`` and before a ``steps[writer]`` that follows it, in the same
+    iteration if the writer comes later, else in the next one of a loop around both. A barrier in a loop or a branch of
+    its own may not run."""
+    shared = steps[reader].around & steps[writer].around
+    for index, step in enumerate(steps):
+        if step.entry is not None or step.writes or not shared <= step.around:
+            continue
+        with_reader, with_writer = step.around <= steps[reader].around, step.around <= steps[writer].around
+        if reader < index < writer and (with_reader or with_writer):
+            return True
+        if writer < reader and ((index > reader and with_reader) or (index < writer and with_writer)):
+            return True
+    return False
+
+
+def overwritten_readers(state: SDFGState, kernel: MapEntry) -> dict[MapExit, SDFGState]:
+    """The thread-block maps of ``kernel`` that need a barrier because another thread may overwrite what they read."""
+    names = {
+        name: name
+        for name, desc in state.sdfg.arrays.items()
+        if not desc.transient or desc.storage in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.GPU_Global)
+    }
+    steps = list(block_steps(state, kernel, names, frozenset()))
+    needed: dict[MapExit, SDFGState] = {}
+    for position, reader in enumerate(steps):
+        for index, writer in enumerate(steps):
+            repeats = any(isinstance(scope, (LoopRegion, MapEntry)) for scope in reader.around & writer.around)
+            if (
+                reader.entry is not None
+                and writer.entry is not reader.entry
+                and (index > position or repeats)
+                and any(
+                    data == other and not own_elements(reader, read, writer, write)
+                    for data, read in reader.reads
+                    for other, write in writer.writes
+                )
+                and not separated(steps, position, index)
+            ):
+                needed[reader.state.exit_node(reader.entry)] = reader.state
+    return needed
