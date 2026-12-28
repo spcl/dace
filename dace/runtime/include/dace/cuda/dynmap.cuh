@@ -68,9 +68,14 @@ namespace dace {
      *     } while (more);
      *     if (LISTED) block;
      *     do { more = DynamicMap::warp_round(state, cursor, src, first, count, stride); batch(...); } while (more);
-     *     if (LISTED) warp;
-     *     do { more = DynamicMap::thread_round(state, cursor, src, first, count); batch(src, first, count, 1); }
-     *     while (more);
+     *     if (LISTED) {
+     *         warp; DynamicMap::thread_items(cursor, begin, end);
+     *         for (item = begin; item < end; item += WARP_SIZE) {
+     *             DynamicMap::thread_item(state, item, src, first); batch(src, first, 1, 1); }
+     *     } else {
+     *         do { more = DynamicMap::thread_round(cursor, src, first, count); batch(src, first, count, 1); }
+     *         while (more);
+     *     }
      *     block;
      *
      * where ``batch`` runs the body for ``first + k * stride``, ``k < count``. Ranges of at least ``BLOCK_SIZE``
@@ -194,21 +199,26 @@ namespace dace {
             return true;
         }
 
-        /// The remaining iterations: fine-grained, one round of one iteration per thread of the warp, true while
-        /// more follow (for the whole warp); otherwise the thread's own range, at once.
-        __device__ static bool thread_round(shared_type &s, cursor_type &c, INDEX_TYPE &src, INDEX_TYPE &first,
-                                            INDEX_TYPE &count) {
-            if constexpr (LISTED) {
-                // The warp's remaining items, listed in shared memory by ``fine_grained_ranges``
-                const INDEX_TYPE item = c.next + threadIdx.x % WARP_SIZE;
-                count = item < c.size ? 1 : 0;
-                if (count) {
-                    src = s.fg.src[c.start + item];
-                    first = s.fg.data[c.start + item];
-                }
-                c.next += WARP_SIZE;
-                return c.next < c.size;
-            } else if (FINE_GRAINED) {
+        /// Listed items: the positions ``begin, begin + WARP_SIZE, ... < end`` of this thread in the lists that
+        /// ``fine_grained_ranges`` wrote to shared memory.
+        __device__ static void thread_items(const cursor_type &c, INDEX_TYPE &begin, INDEX_TYPE &end) {
+            static_assert(LISTED, "The items of the warps are not listed");
+            begin = c.start + threadIdx.x % WARP_SIZE;
+            end = c.start + c.size;
+        }
+
+        /// The iteration ``first`` of the range ``src`` at a position of the lists.
+        __device__ static void thread_item(const shared_type &s, INDEX_TYPE item, INDEX_TYPE &src, INDEX_TYPE &first) {
+            static_assert(LISTED, "The items of the warps are not listed");
+            src = s.fg.src[item];
+            first = s.fg.data[item];
+        }
+
+        /// The remaining iterations, not listed: fine-grained, one round of one iteration per thread of the warp, true
+        /// while more follow (for the whole warp); otherwise the thread's own range, at once.
+        __device__ static bool thread_round(cursor_type &c, INDEX_TYPE &src, INDEX_TYPE &first, INDEX_TYPE &count) {
+            static_assert(!LISTED, "Listed items run in a loop over thread_items");
+            if (FINE_GRAINED) {
                 // The warp's remaining items, in the order of the threads that own them: the owner of the item is the
                 // first thread whose prefix exceeds it
                 const INDEX_TYPE lane = threadIdx.x % WARP_SIZE;

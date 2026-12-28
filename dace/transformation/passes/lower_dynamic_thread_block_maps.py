@@ -34,9 +34,14 @@ QUEUE_STATE = f"{PREFIX}_state"
 
 
 #: The registers of a thread in a lowered map, by role
-NAMES = {key: f"{PREFIX}_{key}" for key in ("lo", "hi", "cursor", "src", "first", "count", "stride", "more")}
+NAMES = {
+    key: f"{PREFIX}_{key}"
+    for key in ("lo", "hi", "cursor", "src", "first", "count", "stride", "more", "items_begin", "items_end")
+}
 #: The symbols through which interstate edges and the batches read the registers
-SYMBOLS = {key: f"{PREFIX}_{key}_sym" for key in ("more", "first", "count", "stride")}
+SYMBOLS = {key: f"{PREFIX}_{key}_sym" for key in ("more", "first", "count", "stride", "items_begin", "items_end")}
+#: The position of a thread in the item list of its warp
+ITEM = f"{PREFIX}_item"
 #: The kernel parameter of the thread that owns a batch
 OWNER = f"{PREFIX}_owner"
 #: What a batch reads, by the register that holds it
@@ -140,7 +145,8 @@ class LowerDynamicThreadBlockMaps(ppl.Pass):
     iteration. Each dynamic map becomes a nested SDFG in which every thread opens its range of iterations
     (``dace::DynamicMap::begin``, an empty range out of bounds) and then runs the batches the queue hands it in block,
     warp and thread rounds, each through a sequential copy of the map, with the parameter of the thread that owns the
-    batch. The barriers between the steps of the queue are :class:`~dace.libraries.standard.nodes.sync.Sync` nodes.
+    batch. Where the warps list their remaining items (fine-grained on CUDA), the thread rounds are a counted loop over
+    the list, which the compiler can unroll. The barriers between the steps of the queue are :class:`~dace.libraries.standard.nodes.sync.Sync` nodes.
     The queue's state is one ``GPU_Shared`` array per kernel, which its dynamic maps share one after the other, the
     per-thread cursor an opaque register. In a ``GPU_Persistent`` kernel, the ``GPU_Device`` maps nested in it that
     contain dynamic maps are lowered as kernels.
@@ -263,10 +269,10 @@ class QueueProgram:
     def queue_state(self) -> Memlet:
         return Memlet.from_array(QUEUE_STATE, self.sdfg.arrays[QUEUE_STATE])
 
-    def chain(self, block: ControlFlowBlock) -> ControlFlowBlock:
-        """Runs ``block``, a block of the SDFG, after the last one of the chain."""
+    def chain(self, block: ControlFlowBlock, assignments: dict[str, str] | None = None) -> ControlFlowBlock:
+        """Runs ``block``, a block of the SDFG, after the last one of the chain and the symbol ``assignments``."""
         if self.last is not None:
-            self.sdfg.add_edge(self.last, block, dace.InterstateEdge())
+            self.sdfg.add_edge(self.last, block, dace.InterstateEdge(assignments=assignments))
         self.last = block
         return block
 
@@ -453,7 +459,7 @@ class KernelLowering:
         self.move_scope(state, entry, exit_, program.batch)
         program.batch.replace(self.param, OWNER)
         self.add_block_rounds(program)
-        self.add_warp_and_thread_rounds(program)
+        self.add_warp_and_thread_rounds(program, entry)
         # The copies of the map hold copies of its nested SDFGs
         sdutil.set_nested_sdfg_parent_references(lowered)
 
@@ -483,7 +489,8 @@ class KernelLowering:
             lowered.add_datadesc(name, copy.deepcopy(sdfg.arrays[name]))
 
         register = dtypes.StorageType.Register
-        for key in ("lo", "hi", "src", "first", "count", "stride"):
+        listing = ("items_begin", "items_end") if self.listed else ()
+        for key in ("lo", "hi", "src", "first", "count", "stride", *listing):
             lowered.add_scalar(NAMES[key], self.index_type, storage=register, transient=True)
         lowered.add_scalar(NAMES["more"], dtypes.bool_, storage=register, transient=True)
         lowered.add_scalar(
@@ -573,17 +580,19 @@ class KernelLowering:
             # The lists of the warps overlap the range of the block rounds
             program.chain(add_sync(lowered, "block_rounds_sync", SyncScope.BLOCK))
 
-    def add_warp_and_thread_rounds(self, program: QueueProgram) -> None:
+    def add_warp_and_thread_rounds(self, program: QueueProgram, entry: nodes.MapEntry) -> None:
         """Warp rounds, then the remaining iterations, in thread rounds."""
         rounds = (
             ("warp", f"__more = {self.queue}::warp_round({self.shared}, __cursor, __src, __first, __count, __stride);"),
             (
                 "thread",
-                f"__more = {self.queue}::thread_round({self.shared}, __cursor, __src, __first, __count);\n"
-                "__stride = 1;",
+                f"__more = {self.queue}::thread_round(__cursor, __src, __first, __count);\n__stride = 1;",
             ),
         )
         for phase, call in rounds:
+            if self.listed and phase == "thread":
+                self.add_item_loop(program, entry)
+                continue
             loop = program.add_loop(f"{phase}_rounds")
             round_state = program.step(
                 loop,
@@ -604,6 +613,41 @@ class KernelLowering:
         # kernel resets the state, which the lists overlap
         program.chain(add_sync(program.sdfg, "thread_rounds_sync", SyncScope.BLOCK))
 
+    def add_item_loop(self, program: QueueProgram, entry: nodes.MapEntry) -> None:
+        """The thread rounds over listed items: a counted loop over the list, which the GPU compiler can unroll."""
+        items = program.step(
+            program.sdfg,
+            "thread_items",
+            f"{self.queue}::thread_items(__cursor_in, __items_begin, __items_end);",
+            ("items_begin", "items_end"),
+        )
+        program.chain(items)
+        loop = LoopRegion(
+            f"{program.label}_thread_rounds",
+            condition_expr=f"{ITEM} < {SYMBOLS['items_end']}",
+            loop_var=ITEM,
+            initialize_expr=f"{ITEM} = {SYMBOLS['items_begin']}",
+            update_expr=f"{ITEM} = {ITEM} + {common.gpu_warp_size()}",
+            sdfg=program.sdfg,
+        )
+        program.sdfg.add_node(loop)
+        program.chain(loop, {SYMBOLS[key]: NAMES[key] for key in ("items_begin", "items_end")})
+        item = program.step(
+            loop,
+            "thread_item",
+            f"{self.queue}::thread_item({self.shared}, {ITEM}, __src, __first);",
+            ("src", "first"),
+            is_start_block=True,
+        )
+        # An item is one iteration
+        iteration = entry.map.range[0][0]
+        entry.map.range = [(iteration, iteration, 1)]
+        program.batch.label = "thread_batch"
+        loop.add_node(program.batch)
+        propagation.propagate_memlets_state(program.sdfg, program.batch)
+        assignments = {SYMBOLS["first"]: NAMES["first"], OWNER: NAMES["src"]}
+        loop.add_edge(item, program.batch, dace.InterstateEdge(assignments=assignments))
+
     def replace_scope(
         self, state: SDFGState, lowered: SDFG, defined: dict[str, dtypes.typeclass], inputs: list, outputs: list
     ) -> nodes.NestedSDFG:
@@ -617,6 +661,9 @@ class KernelLowering:
                 symbol_mapping[name] = name
         for name in (OWNER, SYMBOLS["first"], SYMBOLS["count"], SYMBOLS["stride"]):
             lowered.add_symbol(name, self.index_type)
+        if self.listed:
+            for name in (ITEM, SYMBOLS["items_begin"], SYMBOLS["items_end"]):
+                lowered.add_symbol(name, self.index_type)
         lowered.add_symbol(SYMBOLS["more"], dtypes.bool_)
         sources = {}
         for edge in inputs:

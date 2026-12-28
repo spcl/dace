@@ -94,6 +94,30 @@ def test_a_block_barrier_follows_the_last_round(fine_grained: bool):
     assert [s.scope for s in syncs] == [SyncScope.BLOCK]
 
 
+# Reproducer (never remove): the listed items ran in a do-while loop with a guarded batch, which nvcc did not unroll, up
+# to 1.5x slower on an RTX 3090 (row-scaled CSR values of cage14, #2732)
+def test_the_listed_items_run_in_a_counted_loop():
+    """Fine-grained on CUDA, the last phase is a for loop over the item list with one unguarded iteration per item."""
+    sdfg = spmv_sdfg("lower_dynamic_counted_items")
+    with dace.config.temporary_config():
+        dace.config.Config.set("compiler", "cuda", "backend", value="cuda")
+        dace.config.Config.set("compiler", "cuda", "dynamic_map_fine_grained", value=True)
+        common.get_gpu_backend.cache_clear()
+        try:
+            assert LowerDynamicThreadBlockMaps().apply_pass(sdfg, {}) == 1
+        finally:
+            common.get_gpu_backend.cache_clear()
+    sdfg.validate()
+
+    regions = sdfg.all_control_flow_regions(recursive=True)
+    (loop,) = [r for r in regions if isinstance(r, LoopRegion) and r.label.endswith("_thread_rounds")]
+    assert not loop.inverted
+    assert loop.loop_variable and loop.init_statement and loop.update_statement
+    assert not any(isinstance(block, ConditionalBlock) for block in loop.nodes())
+    (batch,) = [n for s in loop.nodes() for n in s.nodes() if isinstance(n, nodes.MapEntry)]
+    assert batch.map.range.num_elements() == 1
+
+
 def test_the_dynamic_maps_of_a_kernel_share_one_queue_state():
     """Two dynamic maps of a kernel take turns on one shared state, so the kernel does not need twice the memory."""
 
@@ -152,5 +176,6 @@ if __name__ == "__main__":
     test_the_queue_follows_the_warp_size("hip", 64, 4)
     test_a_block_barrier_follows_the_last_round(False)
     test_a_block_barrier_follows_the_last_round(True)
+    test_the_listed_items_run_in_a_counted_loop()
     test_the_dynamic_maps_of_a_kernel_share_one_queue_state()
     test_what_is_ordered_after_a_dynamic_map_still_runs_after_it()
