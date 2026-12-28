@@ -75,13 +75,13 @@ def shifted_row(idx: dace.int64[R, N], k: dace.int64, x: dace.float64[N], out: d
         out[g[i] + N] = x[i]
 
 
-def check_sdfg(implementation: str, lowest: int, tags: int | None) -> dace.SDFG:
+def check_sdfg(implementation: str, lowest: int, tags: int | None, reach: int = 0) -> dace.SDFG:
     """One conflict check of ``ip`` into ``count``, with a tag array of ``tags`` elements if given."""
-    sdfg = dace.SDFG(f"check_{implementation}_{tags}".lower())
+    sdfg = dace.SDFG(f"check_{implementation}_{tags}_{reach}".lower())
     sdfg.add_array("ip", [N], dace.int64)
     sdfg.add_array("count", [1], dace.int64)
     state = sdfg.add_state()
-    node = ScatterConflictCheck("check", lowest=lowest)
+    node = ScatterConflictCheck("check", lowest=lowest, reach=reach)
     node.implementation = implementation
     state.add_node(node)
     state.add_edge(state.add_read("ip"), None, node, node.INPUT_CONNECTOR_NAME, dace.Memlet("ip[0:N]"))
@@ -150,6 +150,47 @@ def nested_scatter(write: str, read: str = "idx[i]") -> dace.SDFG:
     state.add_edge(node, "dst", state.add_write("dst"), None, dace.Memlet("dst[0:N]", volume=1))
     sdfg.validate()
     return sdfg
+
+
+def span_cases(n: int) -> list[tuple[np.ndarray, int]]:
+    """``(index values, flag)`` of a check with ``reach = n`` and ``lowest = -10 * n``."""
+    distinct = np.random.default_rng(0).permutation(n).astype(np.int64)
+    sentinel = distinct.copy()
+    sentinel[0] = 1000 * n
+    repeated = distinct - 10 * n
+    repeated[1] = repeated[0]
+    # far from 0 but close together, as under a large slot offset; then one value no slot is that far from the rest
+    return [(distinct, 0), (distinct + 1000 * n, 0), (distinct - 10 * n, 0), (repeated, 1), (sentinel, 1)]
+
+
+def test_a_span_no_slots_can_have_takes_the_in_order_arm():
+    n = 4096
+    for implementation in ("CPU", "pure"):
+        compiled = check_sdfg(implementation, -10 * n, None, n).compile()
+        for ip, expected in span_cases(n):
+            count = np.zeros(1, np.int64)
+            compiled(ip=ip, count=count, N=n)
+            assert count[0] == expected, (implementation, ip.min(), ip.max())
+
+
+def test_readable_code_bounds_the_span():
+    n = 4096
+    for language in ("c", "c++"):
+        sdfg = check_sdfg("CPU", -10 * n, None, n)
+        sdfg.name = f"cpf_reach_{language.replace('+', 'p')}"
+        rendering = render(sdfg, language=language)
+        function = build_standalone(rendering.code, sdfg.name, language=language)
+        for ip, expected in span_cases(n):
+            arguments = {"ip": ip, "count": np.zeros(1, np.int64), "N": n}
+            call_standalone(function, rendering.sdfg, arguments)
+            assert arguments["count"][0] == expected, (language, ip.min(), ip.max())
+
+
+def test_a_check_without_a_tag_array_knows_the_extent_of_the_scatter():
+    sdfg = shifted_row.to_sdfg(simplify=True)
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    (check,) = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, ScatterConflictCheck)]
+    assert check.reach == M
 
 
 def guarded(program):
@@ -297,6 +338,9 @@ def test_a_slot_inside_a_nest_that_distinct_values_do_not_separate_is_not_guarde
 
 
 if __name__ == "__main__":
+    test_a_span_no_slots_can_have_takes_the_in_order_arm()
+    test_readable_code_bounds_the_span()
+    test_a_check_without_a_tag_array_knows_the_extent_of_the_scatter()
     test_the_row_check_counts_every_slot_index_under_a_positive_offset()
     test_offset_slot_inside_a_nest_checks_every_slot_index()
     test_a_slot_inside_a_nest_that_distinct_values_do_not_separate_is_not_guarded()

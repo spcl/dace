@@ -6,6 +6,7 @@
 // Duplicate detection and find-first helpers shared by library-node expansions.
 
 #include <cmath>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <vector>
@@ -108,11 +109,14 @@ namespace dace {
         return c;
     }
 
-    // detect_collision sizing its own tag buffer over the values from `lowest` on, and from 0; costs one extra pass,
+    // detect_collision sizing its own tag buffer over the span of the values from `lowest` on; costs one extra pass,
     // and the buffer is kept per thread, grown only with that span, so a repeat call pays no allocation. A buffer that
-    // cannot be had reports a collision. Prefer the overload above when the scattered array's domain is known.
+    // cannot be had reports a collision, and so does a span over 2 * (n + reach), where `reach` (0: unknown) is the
+    // scattered array's extent: slots span at most `reach`, so only values that are no slot (a masked scatter's far
+    // sentinel) can be that far apart. Prefer the overload above when the values' range is known.
     template <typename T>
-    inline long long detect_collision(const T *idx, long long n, bool parallel = true, long long lowest = 0) {
+    inline long long detect_collision(const T *idx, long long n, bool parallel = true, long long lowest = 0,
+                                      long long reach = 0) {
 #ifdef _OPENMP
         if (parallel && omp_get_max_threads() == 1)
             return 1;
@@ -120,16 +124,20 @@ namespace dace {
         if (parallel)
             return 1;
 #endif
-        long long mn = 0;
-        long long mx = 0;
+        long long mn = INT64_MAX;
+        long long mx = INT64_MIN;
 #pragma omp parallel for simd if (parallel : parallel && n >= DETECT_OMP_MIN_ELEMENTS) reduction(min : mn) \
     reduction(max : mx)
         for (long long i = 0; i < n; ++i) {
             const long long v = static_cast<long long>(idx[i]);
             mn = v >= lowest && v < mn ? v : mn;
-            mx = v > mx ? v : mx;
+            mx = v >= lowest && v > mx ? v : mx;
         }
+        if (mx < mn)
+            return 0;  // no value is a slot
         const unsigned long long span = static_cast<unsigned long long>(mx) - static_cast<unsigned long long>(mn) + 1;
+        if (reach > 0 && span / 2 > static_cast<unsigned long long>(n) + static_cast<unsigned long long>(reach))
+            return 1;
         static thread_local std::vector<long long> owner;
         if (owner.size() < span) {
             try {

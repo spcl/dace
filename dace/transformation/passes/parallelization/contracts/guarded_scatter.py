@@ -85,6 +85,7 @@ from dace.transformation.passes.scatter_conflict_guard import (
     index_definitions,
     insert_row_injective_guard,
     insert_scatter_guard,
+    scatter_index_reach,
     scatter_index_window,
     split_definitions_from_readers,
     value_is_injective_affine,
@@ -190,6 +191,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         row_guarded: dict[tuple[int, str], str] = {}
         row_copies: dict[tuple[int, str], str] = {}
         row_lowest: dict[str, list[symbolic.SymbolicType]] = {}
+        row_reach: dict[str, list[symbolic.SymbolicType]] = {}
         for loop in scatter_loops:
             if owning_sdfg(sdfg, loop) is not sdfg:
                 continue
@@ -198,9 +200,11 @@ class ScatterToGuardedMaps(ppl.Pass):
                 if source is not None:
                     row_copies[(id(loop), idx_name)] = source
                     row_lowest.setdefault(source, []).append(scatter_index_window(sdfg, idx_name)[0])
+                    row_reach.setdefault(source, []).append(scatter_index_reach(sdfg, idx_name))
         # One check per source, counting from the lowest slot of any of its copies
         for key, source in row_copies.items():
-            row_guarded[key] = insert_row_injective_guard(sdfg, source, sympy.Min(*row_lowest[source]))
+            reach = 0 if 0 in row_reach[source] else sympy.Max(*row_reach[source])
+            row_guarded[key] = insert_row_injective_guard(sdfg, source, sympy.Min(*row_lowest[source]), reach)
 
         # An index array rewritten inside a loop that also encloses its scatter is checked right
         # before that scatter, on the window it reads: a guard hoisted to the definition would run
@@ -283,6 +287,8 @@ class ScatterToGuardedMaps(ppl.Pass):
                     derive_domain=anchor is loop,
                     # Around a map the loop's extents are not known, only whether a negative value can be a slot
                     lowest=0 if scatter_index_window(loop.sdfg, idx_name)[0] == 0 else EVERY_VALUE,
+                    # The loop's extents are in its own SDFG's terms
+                    reach=scatter_index_reach(loop.sdfg, idx_name) if anchor.sdfg is loop.sdfg else 0,
                 )
                 splice_guard_before(region, anchor, *guard)
                 counted[key] = guard[3]
