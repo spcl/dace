@@ -24,6 +24,8 @@ category in brackets, so that reports can group callbacks by their cause:
   ``type-inference``, ``undefined-name``, ``static-sequence``, ``ufunc``,
   ``array-creation``, ``reduction``, ``reference-set``, ``structure-member``,
   ``assign-target``, ``reshape`` — per-feature semantic gaps,
+- ``return-value`` — a returned value that is not one array type and shape on
+  all paths of the program,
 - ``safety-net`` — an uncategorized error reaching the totality net in
   ``registry.lower_statement`` (highest bug suspicion),
 - ``uncategorized`` — a fallback site with no assigned category yet.
@@ -34,7 +36,6 @@ import ast
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
-from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
 def fallback_to_callback(
@@ -51,37 +52,9 @@ def fallback_to_callback(
     resolved = getattr(reason, "category", None) or category or "uncategorized"
     reason_text = f"[{resolved}] {reason}"
     if isinstance(statement, ast.Return):
-        _fallback_return(statement, state, reason_text)
+        from dace.frontend.python.nextgen.lowering.rules.returns import return_objects
+
+        return_objects(statement, state, reason_text)
         return
     flow = name_flow(statement)
     lower_opaque(OpaqueStmt(statement, reason_text, flow.reads, flow.writes), state)
-
-
-def _fallback_return(statement: ast.Return, state: LoweringState, reason: str) -> None:
-    """
-    Computes the value of a ``return`` statement in the interpreter. The callback assigns it to the return containers,
-    as it cannot return from the program itself.
-    """
-    from dace.frontend.python.nextgen.lowering.rules.callbacks import lower_opaque
-
-    if statement.value is None:
-        state.emitter.emit(tn.ReturnNode())
-        return
-
-    prefix = state.context.return_prefix
-    # Tuple-ness follows the returned expression's syntax, as in ``rules.returns``
-    is_tuple = isinstance(statement.value, (ast.Tuple, ast.List))
-    values = statement.value.elts if is_tuple else [statement.value]
-    names: list[str] = []
-    for index, value in enumerate(values):
-        base_name = f"__return_{index}" if is_tuple else "__return"
-        target_name = f"{prefix}{base_name}"
-        assign = ast.copy_location(
-            ast.Assign(targets=[ast.Name(id=target_name, ctx=ast.Store())], value=value), statement
-        )
-        ast.fix_missing_locations(assign)
-        flow = name_flow(assign)
-        lower_opaque(OpaqueStmt(assign, reason, flow.reads, flow.writes), state)
-        names.append(state.context.resolve(target_name).container)
-    state.context.return_names.extend(names)
-    state.emitter.emit(tn.ReturnNode(values=names))

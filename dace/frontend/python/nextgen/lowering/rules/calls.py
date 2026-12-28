@@ -37,7 +37,7 @@ from dace.frontend.python.nextgen.lowering import call_dispatch, fallback, parse
 from dace.frontend.python.nextgen.lowering.access import DataAccess, indirect_index_reads, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, streams
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, RecordedCall, lower_statement, rule
-from dace.frontend.python.nextgen.lowering.rules.returns import always_returns
+from dace.frontend.python.nextgen.lowering.rules.returns import always_returns, is_none_constant
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.copying import copy_sdfg
@@ -240,7 +240,15 @@ def _inline_nested_call(
         with state.emitter.scope(scope):
             state.lower_body(callee_body)
         _strip_tail_returns(scope)  # The end of the scope has the same effect
+        disagree = state.context.return_form.changed
         returned = list(dict.fromkeys(return_names))
+    if disagree:
+        # The result is a Python object, so the interpreter runs the function
+        raise state.context.unsupported(
+            f'the return statements in nested dace program "{callee.name}" have different types or shapes',
+            statement,
+            "inline-fallback:return-shape",
+        )
     _bind_call_results(target, returned, statement, state)
 
 
@@ -731,7 +739,7 @@ def _unsupported_return_shape(body: list[ast.stmt]) -> str | None:
     def _scan(statements: list[ast.stmt]) -> str | None:
         for node in statements:
             if isinstance(node, ast.Return):
-                if node.value is None:
+                if node.value is None or is_none_constant(node.value):
                     arities.add(0)
                 elif isinstance(node.value, ast.Tuple):
                     arities.add(len(node.value.elts))

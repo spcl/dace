@@ -5,107 +5,284 @@ Lowering rules for canonical ``return`` statements.
 Return values are stored in containers named ``__return``, or ``__return_<index>`` for tuples, followed by a
 :class:`ReturnNode`. In an inlined ``@dace.program``, the containers are transients whose names start with
 :attr:`ProgramContext.return_prefix`, and the call rule reads them from :attr:`ProgramContext.return_names`.
+
+The caller allocates one container for each value before the call. A value that is the same type of array with the same
+shape on all paths is stored there directly. Any other value is returned as a Python object, for which a callback stores
+a reference in the container (see :class:`~dace.frontend.python.nextgen.semantics.return_form.ReturnForm`).
 """
 
 import ast
 import warnings
+from typing import Any
 
 from dace import data, dtypes, subsets
+from dace.config import Config
 from dace.frontend.python import astutils
-from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
-from dace.frontend.python.nextgen.common import RuntimeSizeError
+from dace.frontend.python.nextgen.canonical.name_flow import name_flow
+from dace.frontend.python.nextgen.common import RuntimeSizeError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import dispatch, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
-from dace.frontend.python.nextgen.lowering.mechanisms import elementwise
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
+from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, static_values
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement, rule
 from dace.frontend.python.nextgen.semantics.context import ProgramContext
 from dace.frontend.python.nextgen.semantics.joins import promoted_scalar_type
+from dace.frontend.python.nextgen.semantics.return_form import ReturnForm
 from dace.memlet import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
 @rule(ast.Return)
 def lower_return(statement: ast.Return, state: LoweringState) -> None:
-    prefix = state.context.return_prefix
-    if statement.value is None:
-        state.emitter.emit(tn.ReturnNode())
-        return
+    form = state.context.return_form
+    if not form.whole:
+        kind, values = _returned_values(statement.value, state)
+        form.join_kind(kind, len(values))
+    if form.whole:
+        kind, values = "value", [statement.value or ast.copy_location(ast.Constant(value=None), statement)]
 
-    # Containers with an index make the program return a tuple, even if it has one element (``return (x, )``)
-    is_tuple = isinstance(statement.value, (ast.Tuple, ast.List))
-    values = statement.value.elts if is_tuple else [statement.value]
-    if isinstance(statement.value, ast.Name):
-        sequence = state.context.static_value_of(statement.value.id)
-        if sequence is not None and state.inference.has_runtime_elements(sequence):
-            is_tuple, values = True, sequence.elements
-    elif isinstance(statement.value, ast.Attribute):  # For example, the shape of an array
-        inferred = state.inference.infer(statement.value)
-        if inferred.kind == "constant" and isinstance(inferred.value, tuple):
-            is_tuple = True
-            values = [astutils.symbolic_ast(element) for element in inferred.value]
     names: list[str] = []
     for index, value in enumerate(values):
-        base_name = f"__return_{index}" if is_tuple else "__return"
-        names.append(_materialize_return_value(f"{prefix}{base_name}", value, statement, state))
+        # Containers with an index make the program return a tuple, even if it has one element (``return (x, )``)
+        name = f"{state.context.return_prefix}__return" + ("" if kind == "value" else f"_{index}")
+        names.append(_store_result(name, index, value, statement, state))
     state.context.return_names.extend(names)
     state.emitter.emit(tn.ReturnNode(values=names))
 
 
-def _reject_deferred_size(shape, value: ast.expr, statement: ast.Return, state: LoweringState) -> None:
+def return_objects(statement: ast.Return, state: LoweringState, reason: str) -> None:
     """
-    Raises an error if the size of a return value is only known while the program runs, as for ``B = A[mask]``.
+    Returns all values of a statement as Python objects, if the rule for ``return`` failed.
 
-    The caller of a compiled program allocates the return value before the call. A callback would have the same problem,
-    so this is a :class:`DaceSyntaxError` instead of an unsupported feature. If the size may depend on arguments, the
-    frontend converts the program again with symbols for them.
+    :param reason: The reason for the callbacks, including its category.
     """
-    deferred = sorted(
-        {
-            symbol.name
-            for size in shape
-            if hasattr(size, "free_symbols")
-            for symbol in size.free_symbols
-            if symbol.name in state.context.deferred_symbols
-        }
-    )
+    form = state.context.return_form
+    kind, values = _returned_values(statement.value, state)
+    if form.whole or kind == "value":
+        kind, values = "value", [statement.value or ast.copy_location(ast.Constant(value=None), statement)]
+    names = [f"{state.context.return_prefix}__return" + ("" if kind == "value" else f"_{i}") for i in range(len(values))]
+    for index, (name, value) in enumerate(zip(names, values)):
+        form.widen(index)
+        _store_object(name, value, statement, state, reason)
+    state.context.return_names.extend(names)
+    state.emitter.emit(tn.ReturnNode(values=names))
+
+
+def _returned_values(value: ast.expr | None, state: LoweringState) -> tuple[str, list[ast.expr]]:
+    """
+    Finds the values that a statement returns, each of which has its own container.
+
+    :param value: The returned expression, if any.
+    :param state: The lowering state.
+    :return: The type (see :attr:`ReturnForm.kind`) and the values, of which there are none for the result ``None``.
+    """
+    if value is None or _is_none(value, state):
+        return "value", []
+    if isinstance(value, (ast.Tuple, ast.List)):
+        return "tuple" if isinstance(value, ast.Tuple) else "list", value.elts
+    if isinstance(value, ast.Name):
+        sequence = state.context.static_value_of(value.id)
+        if sequence is not None and state.inference.has_runtime_elements(sequence):
+            return sequence.kind, list(sequence.elements)
+    elif isinstance(value, ast.Attribute):  # For example, the shape of an array
+        inferred = state.inference.infer(value)
+        if inferred.kind == "constant" and isinstance(inferred.value, tuple):
+            return "tuple", [astutils.symbolic_ast(element) for element in inferred.value]
+    return "value", [value]
+
+
+def _is_none(value: ast.expr, state: LoweringState) -> bool:
+    """Whether an expression is always None."""
+    if isinstance(value, ast.Constant):
+        return value.value is None
+    if not isinstance(value, ast.Name):
+        return False
+    binding = state.context.resolve(value.id)
+    return binding is not None and binding.kind == "constant" and state.context.constant_values[value.id] is None
+
+
+class _DisagreementError(UnsupportedFeatureError):
+    """Raised if a value cannot be stored in a return container, because of another ``return`` or a type hint."""
+
+
+def _disagreement(message: str, statement: ast.Return, state: LoweringState) -> _DisagreementError:
+    return _DisagreementError(message, state.context.filename, statement, "return-value")
+
+
+def _store_result(name: str, index: int, value: ast.expr, statement: ast.Return, state: LoweringState) -> str:
+    """
+    Stores one result of the function.
+
+    :param name: The name of the return container.
+    :param index: The position of the value in the results.
+    :param value: The returned value.
+    :param statement: The statement that returns the value.
+    :param state: The lowering state.
+    :return: The name of the return container.
+    """
+    context = state.context
+    form = context.return_form
+    if form.is_object(index):
+        if _is_none(value, state):
+            reason = ""
+        else:
+            reason = f'[return-value] "{context.describe_expression(value)}" is returned as a Python object, because '
+            reason += "the program does not return the same type and shape on every path"
+        _store_object(name, value, statement, state, reason)
+        return name
+
+    mark, saved, promoted = state.emitter.checkpoint(), context.snapshot(), state.promoted_scalars
+    previous = context.containers.get(name)
+    try:
+        if _is_none(value, state):
+            raise _disagreement("None is a Python object", statement, state)
+        _store_array(name, value, statement, state)
+        form.stored.add(index)
+        return name
+    except UnsupportedFeatureError as error:
+        state.emitter.rollback(mark)
+        state.forget_index_symbols_after(mark)
+        context.restore(saved)
+        state.promoted_scalars = promoted
+        reason = f"[{error.category or 'uncategorized'}] {error}"
+        is_declared = previous is not None and name not in context.untyped_returns and index not in form.stored
+        if is_declared and not context.return_prefix and not isinstance(error, _DisagreementError):
+            # The type hint of the program defines the type of a value that is only known to Python
+            _store_declared(name, value, statement, state, reason)
+            form.stored.add(index)
+            return name
+    form.widen(index)
+    _store_object(name, value, statement, state, reason)
+    return name
+
+
+def _store_object(name: str, value: ast.expr, statement: ast.Return, state: LoweringState, reason: str) -> None:
+    """
+    Stores a result as a Python object.
+
+    :param name: The name of the return container, which may exist with another type.
+    :param value: The returned value.
+    :param statement: The statement that returns the value.
+    :param state: The lowering state.
+    :param reason: The reason for the callback, including its category.
+    """
+    context = state.context
+    is_inlined = bool(context.return_prefix)
+    descriptor = context.containers.get(name)
+    if descriptor is None or not isinstance(descriptor.dtype, dtypes.pyobject):
+        # Other statements may have stored an array, but then the function is lowered again
+        descriptor = data.Scalar(dtypes.pyobject()) if is_inlined else data.Array(dtypes.pyobject(), [1])
+        descriptor.transient = is_inlined
+        context.containers[name] = descriptor
+    target = DataAccess.whole(name, descriptor)
+
+    if _is_none(value, state) and not is_inlined:
+        # NumPy arrays represent None as a null pointer
+        tasklet = nodes.Tasklet("return_none", {}, {"__out"}, "__out = nullptr;", dtypes.Language.CPP)
+        output = Memlet(data=name, subset=target.subset)
+        state.emitter.emit(tn.TaskletNode(node=tasklet, in_memlets={}, out_memlets={"__out": output}))
+        return
+
+    # The program computes the value if it can. The callback only creates the object.
+    if isinstance(value, (ast.Tuple, ast.List)):
+        value = type(value)(elts=[_evaluate(each, statement, state) for each in value.elts], ctx=ast.Load())
+    else:
+        value = _evaluate(value, statement, state)
+    if isinstance(value, ast.Name):
+        access = resolve_access(value, state)
+        if access is not None and isinstance(access.descriptor.dtype, dtypes.pyobject):
+            elementwise.emit_copy(target, access, statement, state)
+            return
+    result = context.fresh_name("__returned_object")
+    container = context.add_container(result, data.Scalar(dtypes.pyobject()))
+    context.bind(result, container)
+    _assign_in_callback(result, value, statement, state, reason)
+    elementwise.emit_copy(target, DataAccess.whole(container, context.containers[container]), statement, state)
+
+
+def _store_declared(name: str, value: ast.expr, statement: ast.Return, state: LoweringState, reason: str) -> None:
+    """Stores a result of unknown type in a container whose type the program declares."""
+    descriptor = state.context.containers[name]
+    if isinstance(descriptor, data.Scalar):  # Programs can only return arrays
+        descriptor = data.Array(descriptor.dtype, [1])
+        descriptor.transient = False
+        state.context.containers[name] = descriptor
+    state.context.bind(name, name)
+    _assign_in_callback(name, value, statement, state, reason)
+
+
+def _evaluate(value: ast.expr, statement: ast.Return, state: LoweringState) -> ast.expr:
+    """Computes an expression, natively if possible, and returns the name of the result."""
+    if isinstance(value, (ast.Name, ast.Constant)):
+        return value
+    context = state.context
+    name = context.fresh_name("__result")
+    context.expression_sources[name] = value
+    assignment = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value)
+    promoted = state.promoted_scalars
+    lower_statement(ast.fix_missing_locations(ast.copy_location(assignment, statement)), state)
+    state.promoted_scalars = promoted
+    return ast.copy_location(ast.Name(id=name, ctx=ast.Load()), value)
+
+
+def _assign_in_callback(name: str, value: ast.expr, statement: ast.Return, state: LoweringState, reason: str) -> None:
+    from dace.frontend.python.nextgen.lowering.rules.callbacks import lower_opaque  # Avoid import loop
+
+    assignment = ast.copy_location(ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value), statement)
+    ast.fix_missing_locations(assignment)
+    flow = name_flow(assignment)
+    lower_opaque(OpaqueStmt(assignment, reason, flow.reads, flow.writes), state)
+
+
+def _check_deferred_size(shape, value: ast.expr, statement: ast.Return, state: LoweringState) -> None:
+    """
+    Raises an error if the size of a return value is only known while the program runs, as for ``B = A[mask]``, since
+    the caller allocates the return value before the call.
+
+    :raises RuntimeSizeError: If the size may depend on integer arguments. The frontend converts the program again with
+        symbols for them.
+    :raises UnsupportedFeatureError: If the size is only known while the program runs.
+    """
+    deferred = {
+        symbol.name
+        for size in shape
+        if hasattr(size, "free_symbols")
+        for symbol in size.free_symbols
+        if symbol.name in state.context.deferred_symbols
+    }
     if not deferred:
         return
-    sizes = list(dict.fromkeys(state.context.deferred_symbols[name] or name for name in deferred))
-    raise RuntimeSizeError(
-        f'Cannot return "{state.context.describe_expression(value)}": data-dependent-shaped return values are not '
-        f"supported. Data-dependent shape: its size ({', '.join(sizes)}) is only known while the program runs, and a "
-        "compiled program's caller must allocate the return value before the call. Reduce it inside the program "
-        "(``return np.sum(A[mask])``), or write into a caller-allocated output.",
-        statement,
-        state.context.constant_integer_arguments(),
-    )
+    sizes = ", ".join(dict.fromkeys(state.context.deferred_symbols[name] or name for name in sorted(deferred)))
+    message = f'The size of "{state.context.describe_expression(value)}" ({sizes}) is only known while the program runs'
+    arguments = state.context.constant_integer_arguments()
+    if arguments:
+        raise RuntimeSizeError(message, statement, arguments)
+    raise _disagreement(message, statement, state)
 
 
-def _reject_disagreeing_shape(return_name: str, shape, value: ast.expr, statement: ast.Return, state: LoweringState):
+def _check_shape(name: str, shape, value: ast.expr, statement: ast.Return, state: LoweringState) -> None:
     """
     Raises an error if a ``return`` statement has a different shape than an earlier one, since the caller allocates one
     container before the call and a larger value would be written out of bounds.
     """
-    existing = state.context.containers.get(return_name)
-    if existing is None or list(existing.shape) == list(shape):
-        return
-    raise DaceSyntaxError(
-        None,
-        statement,
-        f'Return value "{state.context.describe_expression(value)}" has shape {tuple(shape)}, but an '
-        f"earlier return in the same program has shape {tuple(existing.shape)}. A compiled program returns one "
-        "container, whose memory its caller allocates before the call, so every return must agree on the shape.",
-    )
+    existing = state.context.containers.get(name)
+    if existing is not None and list(existing.shape) != list(shape):
+        raise _disagreement(
+            f'"{state.context.describe_expression(value)}" has shape {tuple(shape)}, but another return or the type '
+            f"hint of the program has shape {tuple(existing.shape)}",
+            statement,
+            state,
+        )
 
 
-def _add_return_container(return_name: str, descriptor: data.Data, state: LoweringState) -> str:
+def _add_return_container(return_name: str, descriptor: data.Data, state: LoweringState) -> None:
     """Adds the container that stores a result of the program, or of an inlined function."""
-    container = state.context.add_container(return_name, descriptor, transient=bool(state.context.return_prefix))
+    descriptor.transient = bool(state.context.return_prefix)
+    state.context.containers[return_name] = descriptor
     if state.context.return_dtype is None:
-        state.context.untyped_returns.add(container)
-    return container
+        state.context.untyped_returns.add(return_name)
 
 
 def _set_common_type(
@@ -120,18 +297,18 @@ def _set_common_type(
     :param value: The value, for error messages.
     :param statement: The statement that returns the value.
     :param state: The lowering state.
-    :raises DaceSyntaxError: If the statements return arrays of different types.
+    :raises UnsupportedFeatureError: If the statements return arrays of different types.
     """
     descriptor = state.context.containers.get(return_name)
     if descriptor is None or return_name not in state.context.untyped_returns or descriptor.dtype == dtype:
         return
     promoted = promoted_scalar_type([descriptor, data.Scalar(dtype)], [False, False])
     if promoted is None or tuple(descriptor.shape) != (1,):
-        raise DaceSyntaxError(
-            None,
+        raise _disagreement(
+            f'"{state.context.describe_expression(value)}" has type {dtype}, but another return in the same program '
+            f"has type {descriptor.dtype}",
             statement,
-            f'Return value "{state.context.describe_expression(value)}" has type {dtype}, but an earlier return in the '
-            f"same program has type {descriptor.dtype}. Convert the values, for example with ``astype``.",
+            state,
         )
     descriptor.dtype = promoted
 
@@ -152,6 +329,39 @@ def always_returns(body: list[ast.stmt]) -> bool:
     return False
 
 
+def add_missing_return(program: ast.FunctionDef, form: ReturnForm) -> None:
+    """
+    Adds the ``return None`` that Python runs at the end of a function, if other paths return a value.
+
+    :param program: The canonical program, which is modified in place.
+    :param form: The form of the results, which is a Python object if some paths return None.
+    """
+    returns = _returns_in(program.body)
+    with_value = [node for node in returns if node.value is not None and not is_none_constant(node.value)]
+    if not with_value:
+        return
+    ends = always_returns(program.body)
+    if not ends:
+        program.body.append(ast.copy_location(ast.Return(value=None), program.body[-1]))
+    if not ends or len(with_value) < len(returns):
+        form.whole = True
+
+
+def is_none_constant(value: ast.expr) -> bool:
+    return isinstance(value, ast.Constant) and value.value is None
+
+
+def _returns_in(body: list[ast.stmt]) -> list[ast.Return]:
+    """The ``return`` statements of a function, except for those in code that Python runs."""
+    result = []
+    for node in body:
+        if isinstance(node, ast.Return):
+            result.append(node)
+        elif not isinstance(node, OpaqueStmt):
+            result += _returns_in([*getattr(node, "body", ()), *getattr(node, "orelse", ())])
+    return result
+
+
 def warn_about_missing_results(program: ast.FunctionDef, context: ProgramContext) -> None:
     """
     Warns about results that Python and compiled programs treat differently: paths without a ``return`` statement if
@@ -164,8 +374,8 @@ def warn_about_missing_results(program: ast.FunctionDef, context: ProgramContext
     if any(isinstance(node, ast.Return) and node.value is not None for node in nodes):
         if not always_returns(program.body):
             warnings.warn(
-                f'{context.filename}:{program.lineno}: "{program.name}" does not return a value on every path. Its '
-                "result is undefined on the other paths, as a compiled program cannot return None instead of a value."
+                f'{context.filename}:{program.lineno}: "{program.name}" does not return a value on every path. It '
+                "returns a Python object, which is None on the other paths, instead of an array. This needs a callback."
             )
     names = [node for node in nodes if isinstance(node, ast.Name)]
     for statement in program.body:
@@ -203,23 +413,93 @@ def convert_return_values(root: tn.ScheduleTreeRoot, return_names: set[str]) -> 
             scope.children[i] = conversion
 
 
-def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.Return, state: LoweringState) -> str:
-    hinted = state.context.containers.get(return_name)
+def remove_unused_results(root: tn.ScheduleTreeRoot) -> None:
+    """
+    Removes return containers that a type hint declares, but that no ``return`` statement uses.
+
+    :param root: The complete schedule tree, which is modified in place.
+    """
+    used = {name for node in root.preorder_traversal() if isinstance(node, tn.ReturnNode) for name in node.values}
+    for name in list(root.containers):
+        if (name == "__return" or name.startswith("__return_")) and name not in used:
+            del root.containers[name]
+
+
+def own_returned_arrays(root: tn.ScheduleTreeRoot, state: LoweringState) -> None:
+    """
+    Copies arrays in returned Python objects that refer to memory of the program, which does not exist anymore after the
+    program returned (``b = np.zeros(4); return {"b": b}``).
+
+    :param root: The complete schedule tree, which is modified in place.
+    :param state: The lowering state.
+    """
+    callbacks = [node for node in root.preorder_traversal() if isinstance(node, tn.PythonCallbackNode)]
+    inputs = {container for node in callbacks for container in node.input_names}
+    if not any(root.containers[name].transient and _has_memory(root.containers[name]) for name in inputs):
+        return
+    from dace.frontend.python.nextgen.lowering.rules.callbacks import _merge  # Avoid import loop
+
+    for scope in [node for node in root.preorder_traversal() if isinstance(node, tn.ScheduleTreeScope)]:
+        for copy in list(scope.children):
+            if not isinstance(copy, tn.CopyNode) or not _returns_object(copy, root):
+                continue
+            source = copy.memlet.data
+            result = state.context.add_container("__owned_object", data.Scalar(dtypes.pyobject()))
+            code = ast.parse(f"{result} = {tn.OWN_ARRAYS}(__value)").body
+            names = {"__value": source, result: result}
+            node = tn.PythonCallbackNode(
+                CodeBlock(code), "[return-value] memory of the program", names, ["__value"], [result], []
+            )
+            node.modifies_arrays = False
+            copy.memlet = Memlet(data=result, subset="0")
+            position = next(i for i, each in enumerate(scope.children) if each is copy)
+            previous = scope.children[position - 1] if position > 0 else None
+            if isinstance(previous, tn.PythonCallbackNode) and not Config.get_bool("frontend", "dont_fuse_callbacks"):
+                # Refer to the object by the name that the previous callback uses
+                local = next((name for name, container in previous.names.items() if container == source), None)
+                if local is not None:
+                    node.code = CodeBlock(ast.parse(f"{result} = {tn.OWN_ARRAYS}({local})").body)
+                    node.names, node.inputs = {local: source, result: result}, [local]
+                if _merge(previous, node):
+                    continue
+            node.outlined_function_name = state.context.fresh_callback_name()
+            root.callback_mapping[node.outlined_function_name] = node.outlined_function_name
+            node.parent = scope
+            scope.children.insert(position, node)
+
+
+def _has_memory(descriptor: data.Data) -> bool:
+    return isinstance(descriptor, data.Array) and not isinstance(descriptor.dtype, dtypes.pyobject)
+
+
+def _returns_object(copy: tn.CopyNode, root: tn.ScheduleTreeRoot) -> bool:
+    """Whether a node copies a Python object to a result of the program."""
+    is_result = copy.target == "__return" or copy.target.startswith("__return_")
+    is_result = is_result and not root.containers[copy.target].transient
+    return is_result and isinstance(root.containers[copy.target].dtype, dtypes.pyobject)
+
+
+def _store_array(return_name: str, value: ast.expr, statement: ast.Return, state: LoweringState) -> None:
+    """
+    Stores a result in an array, or in a scalar for inlined functions.
+
+    :raises UnsupportedFeatureError: If the value has another type or shape than the container, or an unknown type.
+    """
+    context = state.context
+    hinted = context.containers.get(return_name)
     if isinstance(hinted, data.Scalar) and not hinted.transient:
         # The type hint of the program defines a scalar, but programs can only return arrays
-        state.context.containers[return_name] = data.Array(hinted.dtype, [1])
+        context.containers[return_name] = data.Array(hinted.dtype, [1], transient=False)
 
     # Compile-time sequences are stored in a constant container first
     if isinstance(value, ast.Name):
-        sequence = state.context.static_value_of(value.id)
+        sequence = context.static_value_of(value.id)
         if sequence is not None:
-            from dace.frontend.python.nextgen.lowering.mechanisms import static_values
-
             access = static_values.materialize(sequence, state)
             value = ast.copy_location(ast.Name(id=access.container, ctx=ast.Load()), value)
 
     # The results of inlined functions are internal, as opposed to those of the program
-    transient = bool(state.context.return_prefix)
+    transient = bool(context.return_prefix)
 
     access = None
     if isinstance(value, (ast.Name, ast.Subscript)):
@@ -227,17 +507,20 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
     elif isinstance(value, ast.Attribute):
         access = resolve_access(value, state) or replacement_calls.read_attribute(value, state)
     if access is not None:
+        source = access.descriptor
+        existing = context.containers.get(return_name)
+        if isinstance(source.dtype, dtypes.pyobject) and existing is not None:
+            if not isinstance(existing.dtype, dtypes.pyobject):
+                description = context.describe_expression(value)
+                raise context.unsupported(f'The type of "{description}" is not known', statement, "pyobject-propagation")
         # As in NumPy, ``A[0:1]`` keeps its dimension of size 1
         shape = access.numpy_shape or [1]
         if not transient:
-            _reject_deferred_size(shape, value, statement, state)
-        _reject_disagreeing_shape(return_name, shape, value, statement, state)
-        _set_common_type(return_name, access.descriptor.dtype, value, statement, state)
-        if return_name not in state.context.containers:
-            source = access.descriptor
-            if transient and isinstance(source.dtype, dtypes.pyobject):
-                descriptor = data.Scalar(source.dtype)  # An object, rather than an array that contains it
-            elif transient and not access.numpy_shape:
+            _check_deferred_size(shape, value, statement, state)
+        _check_shape(return_name, shape, value, statement, state)
+        _set_common_type(return_name, source.dtype, value, statement, state)
+        if return_name not in context.containers:
+            if transient and (isinstance(source.dtype, dtypes.pyobject) or not access.numpy_shape):
                 descriptor = data.Scalar(source.dtype)
             elif (
                 isinstance(source, data.Array)
@@ -247,45 +530,46 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
                 # Returning an array in Python returns the same object, so keep its strides
                 descriptor = data.Array(source.dtype, shape, strides=list(source.strides))
             else:
-                descriptor = data.Array(access.descriptor.dtype, shape)
-            return_name = _add_return_container(return_name, descriptor, state)
-        descriptor = state.context.containers[return_name]
+                descriptor = data.Array(source.dtype, shape)
+            _add_return_container(return_name, descriptor, state)
+        descriptor = context.containers[return_name]
         elementwise.emit_copy(DataAccess.whole(return_name, descriptor), access, statement, state)
-        return return_name
+        return
 
     inferred = state.inference.infer(value)
     if inferred.is_data:
         # An expression such as ``return -A``, which is canonical. The tasklet below only supports scalar values.
         source = inferred.descriptor
         shape = list(source.shape) if isinstance(source, data.Array) else [1]
+        value = static_values.fold_static_subscripts(value, state)
+        python_object = dispatch.python_object_operand(value, state)
+        if python_object is not None:
+            description = context.describe_expression(python_object)
+            raise context.unsupported(f'The type of "{description}" is not known', statement, "pyobject-propagation")
         if not transient:
-            _reject_deferred_size(shape, value, statement, state)
-        _reject_disagreeing_shape(return_name, shape, value, statement, state)
+            _check_deferred_size(shape, value, statement, state)
+        _check_shape(return_name, shape, value, statement, state)
         _set_common_type(return_name, source.dtype, value, statement, state)
-        if return_name not in state.context.containers:
-            dtype = state.context.return_dtype or source.dtype
+        if return_name not in context.containers:
+            dtype = context.return_dtype or source.dtype
             is_scalar = transient and not isinstance(source, data.Array)
-            descriptor = data.Scalar(dtype) if is_scalar else data.Array(dtype, shape)
-            return_name = _add_return_container(return_name, descriptor, state)
-        descriptor = state.context.containers[return_name]
-        dispatch.lower_computation(DataAccess.whole(return_name, descriptor), value, statement, state)
-        return return_name
+            _add_return_container(return_name, data.Scalar(dtype) if is_scalar else data.Array(dtype, shape), state)
+        descriptor = context.containers[return_name]
+        # Another callback than that of ``dispatch.lower_computation``, which would run the entire statement
+        dispatch.compute(DataAccess.whole(return_name, descriptor), value, statement, state)
+        return
 
     dtype = state.inference.dtype_of(inferred)
     if dtype is None:
-        raise state.context.unsupported(
-            f"Cannot determine return value type: {state.context.describe_expression(value)}",
-            statement,
-            "type-inference",
+        raise context.unsupported(
+            f"Cannot determine return value type: {context.describe_expression(value)}", statement, "type-inference"
         )
-    _reject_disagreeing_shape(return_name, [1], value, statement, state)
+    _check_shape(return_name, [1], value, statement, state)
     _set_common_type(return_name, dtype, value, statement, state)
-    if return_name not in state.context.containers:
+    if return_name not in context.containers:
         # The declared return type of an inlined function takes precedence over the type of the value (``return 5``)
-        dtype = state.context.return_dtype or dtype
-        descriptor = data.Scalar(dtype) if transient else data.Array(dtype, [1])
-        return_name = _add_return_container(return_name, descriptor, state)
+        dtype = context.return_dtype or dtype
+        _add_return_container(return_name, data.Scalar(dtype) if transient else data.Array(dtype, [1]), state)
     expression = astutils.unparse(resolve_symbol_names(value, state))
     target = Memlet(data=return_name, subset=subsets.Range([(0, 0, 1)]))
     state.emitter.emit_tasklet(f"return_{statement.lineno}", f"__out = {expression}", {}, {"__out": target})
-    return return_name

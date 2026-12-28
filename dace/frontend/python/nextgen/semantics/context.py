@@ -27,6 +27,7 @@ from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.callback_graphs import parse_function_argument
 from dace.frontend.python.nextgen.semantics.replacement_results import ReplacementResults
+from dace.frontend.python.nextgen.semantics.return_form import ReturnForm
 from dace.frontend.python.nextgen.semantics.revisions import ObservedDict, ObservedNestedDict, Revision
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.analysis.intervals import Bounds, Ranges, SignFacts, proven_nonnegative
@@ -327,6 +328,8 @@ class ProgramContext:
 
         #: Names of generated return containers, in return-value order.
         self.return_names: list[str] = []
+        #: What all ``return`` statements of the current function have in common
+        self.return_form = ReturnForm()
         #: Return containers whose type is not declared, so that another ``return`` can change it
         self.untyped_returns: set[str] = set()
 
@@ -680,6 +683,7 @@ class ProgramContext:
             self.globals,
             self.return_prefix,
             self.return_names,
+            self.return_form,
             self.expression_sources,
             self.return_dtype,
             self.foldable_scalar_names,
@@ -702,6 +706,7 @@ class ProgramContext:
         self.globals = callee_globals
         self.return_prefix = return_prefix
         self.return_names = []
+        self.return_form = ReturnForm()
         self.return_dtype = return_dtype
         self.foldable_scalar_names = foldable_scalar_names(body) if body is not None else set()
         self.python_number_names = python_number_names(body) if body is not None else set()
@@ -718,6 +723,7 @@ class ProgramContext:
                 self.globals,
                 self.return_prefix,
                 self.return_names,
+                self.return_form,
                 self.expression_sources,
                 self.return_dtype,
                 self.foldable_scalar_names,
