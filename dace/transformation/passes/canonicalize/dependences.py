@@ -759,6 +759,15 @@ def statement_dependences(
     def overlapping(write: Access, read: Access) -> bool:
         return overlap_of(write, read, axis_names, frozenset(bound & (write.names | read.names)), box)
 
+    def within_iteration(write: Access, read: Access) -> bool:
+        """Whether two statements may meet in one iteration although ``box`` keeps them apart across iterations."""
+        varying = frozenset(bound & (write.names | read.names))
+        return (
+            box is not None
+            and overlap_of(write, read, axis_names, varying, None)
+            and subsets.intersects(write.subset, read.subset, symbolic.Facts.none()) is not symbolic.Truth.FALSE
+        )
+
     def distance_between(write: Access, read: Access, src: int, dst: int) -> tuple[sp.Basic, ...] | None:
         used = write.names | read.names
         write_params, read_params = params_of[src] & used, params_of[dst] & used
@@ -808,13 +817,14 @@ def statement_dependences(
                 (DepKind.OUTPUT, writes_of[src], writes_of[dst]),
             ]
             for kind, first, second in kinds:
-                distances = [
-                    distance_between(write, read, src, dst)
-                    for name in sorted(set(first) & set(second))
-                    for write in first[name]
-                    for read in second[name]
-                    if overlapping(write, read)
-                ]
+                distances: list[tuple[sp.Basic, ...] | None] = []
+                for name in sorted(set(first) & set(second)):
+                    for write in first[name]:
+                        for read in second[name]:
+                            if overlapping(write, read):
+                                distances.append(distance_between(write, read, src, dst))
+                            elif within_iteration(write, read):
+                                distances.append((sp.Integer(0),) * len(axes))
                 if not distances:
                     continue
                 distance = common_distance(distances)

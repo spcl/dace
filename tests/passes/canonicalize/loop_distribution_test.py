@@ -900,5 +900,39 @@ def test_a_loop_that_stays_whole_is_analysed_once(monkeypatch):
     assert len(asked) == 1
 
 
+@dace.program
+def range_handoff(
+    a: dace.float64[8, 5],
+    b: dace.float64[8, 5],
+    c: dace.float64[8, 5],
+    x: dace.float64[8],
+    y: dace.float64[8],
+    f: dace.int64,
+):
+    for i in range(1, 8):
+        x[i] = y[i - 1] + 1
+        if f > 0:
+            a[i, :] = b[i, :]
+        if f > 1:
+            c[i, :] = a[i, :]
+            y[i] = x[i] * 2
+
+
+# Reproducer (never remove): the solver's "apart across iterations" dropped the hand-off of ``a[i, :]`` within one
+# iteration, and the loop reading ``a`` ran before the loop writing it.
+def test_ranges_handed_over_within_an_iteration_stay_ordered():
+    reference = range_handoff.to_sdfg(simplify=True)
+    reference.name = "range_handoff_ref"
+    sdfg = range_handoff.to_sdfg(simplify=True)
+    canonicalize(sdfg)
+    b = np.arange(40.0).reshape(8, 5) + 1
+    want = {name: np.zeros((8, 5)) for name in "ac"} | {name: np.zeros(8) for name in "xy"}
+    have = {name: value.copy() for name, value in want.items()}
+    reference(**want, b=b, f=2)
+    sdfg(**have, b=b, f=2)
+    for name, value in want.items():
+        np.testing.assert_array_equal(have[name], value)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
