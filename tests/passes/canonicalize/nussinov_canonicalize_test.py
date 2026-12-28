@@ -45,6 +45,10 @@ import pytest
 import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
+from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.parallelization.wavefront.skew import SKEW_P_PREFIX
+
+N = dace.symbol("N", dace.int64)
 
 
 def _zero_trip_sdfg() -> dace.SDFG:
@@ -105,3 +109,33 @@ def test_trivial_loop_elimination_still_eliminates_single_trip_loop():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-x", "-q"])
+
+
+@dace.program
+def nussinov_fill(seq: dace.int32[N], table: dace.int32[N, N]):
+    for i in range(N - 1, -1, -1):
+        for j in range(i + 1, N):
+            table[i, j] = max(table[i, j], table[i, j - 1])
+            if i + 1 < N:
+                table[i, j] = max(table[i, j], table[i + 1, j])
+                if i < j - 1:
+                    pair = 0
+                    if seq[i] + seq[j] == 3:
+                        pair = 1
+                    table[i, j] = max(table[i, j], table[i + 1, j - 1] + pair)
+                else:
+                    table[i, j] = max(table[i, j], table[i + 1, j - 1])
+            for k in range(i + 1, j):
+                table[i, j] = max(table[i, j], table[i, k] + table[k + 1, j])
+
+
+def test_the_nussinov_table_fill_is_skewed_into_a_parallel_wavefront():
+    sdfg = nussinov_fill.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+
+    skewed = [
+        node.map
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry) and node.map.params[0].startswith(SKEW_P_PREFIX)
+    ]
+    assert skewed
