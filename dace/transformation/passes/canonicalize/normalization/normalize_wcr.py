@@ -343,6 +343,9 @@ class NormalizeWCR(ppl.Pass):
 
     def _write_runs_unconditionally_once(self, inner: SDFG, wcr_state: SDFGState, oc: str, wcr_edge) -> bool:
         """True if the body WCR write of ``oc`` executes exactly once, unconditionally, per NestedSDFG invocation -- so its accumulation can be surfaced to the boundary WITHOUT a seeded body-local ``_nnr_priv`` (see :meth:`_rewrite_nsdfg_output`)."""
+        # A dynamic write may not happen at all: ``if v > 0: w = v`` leaves its output unset
+        if wcr_edge.data.dynamic:
+            return False
         # A write leaving a map fires once per iteration of that map.
         if isinstance(wcr_edge.src, nodes.ExitNode):
             return False

@@ -827,6 +827,45 @@ def test_a_whole_array_connector_written_through_one_element_keeps_its_wcr():
     assert not any(name.startswith("_wcr_priv_") for name in sdfg.arrays), list(sdfg.arrays)
 
 
+def one_element_body(mapped: str, seeded: bool, body_code: str) -> dace.SDFG:
+    """``out[0] (+)= body(A, i)`` over ``i in mapped``; the body nested SDFG writes its connector ``o`` through a WCR
+    tasklet running ``body_code``, after a plain ``o = 5`` when ``seeded``."""
+    sdfg = dace.SDFG(f"nnr_one_element_{seeded}")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    inner = dace.SDFG("body")
+    inner.add_array("x", [8], dace.float64)
+    inner.add_array("o", [1], dace.float64)
+    inner.add_symbol("i", dace.int64)
+    state = inner.add_state(is_start_block=True)
+    if seeded:
+        seed = state.add_tasklet("z", {}, {"w"}, "w = 5.0")
+        state.add_edge(seed, "w", state.add_write("o"), None, dace.Memlet("o[0]"))
+        state = inner.add_state_after(state)
+    task = state.add_tasklet("t", {"v"}, {"w"}, body_code)
+    state.add_edge(state.add_read("x"), None, task, "v", dace.Memlet("x[i]"))
+    wcr = "lambda a, b: a + b"
+    dynamic = body_code.startswith("if")
+    state.add_edge(task, "w", state.add_write("o"), None, dace.Memlet("o[0]", wcr=wcr, dynamic=dynamic))
+    outer = sdfg.add_state()
+    entry, exit_node = outer.add_map("m", {"i": mapped})
+    nest = outer.add_nested_sdfg(inner, {"x"}, {"o"}, {"i": "i"})
+    outer.add_memlet_path(outer.add_read("A"), entry, nest, dst_conn="x", memlet=dace.Memlet("A[0:8]"))
+    boundary = dace.Memlet("out[0]", wcr=None if seeded else wcr)
+    outer.add_memlet_path(nest, exit_node, outer.add_write("out"), src_conn="o", memlet=boundary)
+    return sdfg
+
+
+# Reproducer (never remove): a conditional write lost its WCR and every iteration folded an unset value (canonicalize review)
+def test_a_dynamic_write_folds_only_where_it_happens():
+    sdfg = one_element_body("0:8", False, "if v > 0:\n    w = v")
+    NormalizeWCR().apply_pass(sdfg, {})
+    a = np.array([1.0, -2, 3, -4, 5, -6, 7, -8])
+    out = np.full(1, 100.0)
+    sdfg(A=a, out=out)
+    np.testing.assert_allclose(out, [100.0 + a[a > 0].sum()])
+
+
 if __name__ == "__main__":
     import sys
 
@@ -841,3 +880,4 @@ if __name__ == "__main__":
     test_a_seed_keeps_the_value_a_caller_wrote_into_its_transient()
     test_a_sum_folded_in_both_branches_starts_from_its_identity()
     test_a_whole_array_connector_written_through_one_element_keeps_its_wcr()
+    test_a_dynamic_write_folds_only_where_it_happens()
