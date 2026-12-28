@@ -199,6 +199,22 @@ def test_list_changed_by_nested_function():
     compare(function, 1, 3)
 
 
+def test_alias_of_list_changed_by_nested_function():
+
+    def function(n):
+        values = [1, 2]
+        other = values
+        nested = [values, n]
+
+        def change():
+            values[0] = n
+
+        change()
+        return other[0], values[0], len(nested), nested[0][0]
+
+    compare(function, 3)
+
+
 # Global variables
 
 

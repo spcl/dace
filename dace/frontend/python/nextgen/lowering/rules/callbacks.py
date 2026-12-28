@@ -209,16 +209,22 @@ def _replace_list_by_object(name: str, statement: OpaqueStmt, state: LoweringSta
     :param statement: The statement that runs in the callback.
     :param state: The active lowering state.
     """
-    # TODO(WP2): Other names and lists can refer to the same list
-    binding = state.context.resolve(name)
-    if binding is None or binding.kind != "static" or state.context.static_values[name].kind != "list":
+    # TODO(WP2): Lists that the program copied into another container, or that callbacks stored, are not updated
+    context = state.context
+    binding = context.resolve(name)
+    if binding is None or binding.kind != "static" or context.static_values[name].kind != "list":
         return
-    elements = [astutils.copy_tree(element) for element in state.context.static_values[name].elements]
+    sequence = context.static_values[name]
+    aliases = [other for other, value in context.static_values.items() if value is sequence and other != name]
+    elements = [astutils.copy_tree(element) for element in sequence.elements]
     value = ast.List(elts=elements, ctx=ast.Load())
     assign = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value)
     ast.fix_missing_locations(ast.copy_location(assign, statement.original))
     flow = name_flow(assign)
     lower_opaque(OpaqueStmt(assign, statement.reason, flow.reads, flow.writes), state)
+    for other in aliases:
+        if context.resolve(other) is not None and context.resolve(other).kind == "static":
+            context.bind(other, context.container_of(name))
 
 
 def _add_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:

@@ -23,7 +23,6 @@ import numpy
 from dace import dtypes
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils, iterators
-from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.cpa import (
