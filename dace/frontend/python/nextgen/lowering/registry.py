@@ -54,6 +54,8 @@ class LoweringState:
         #: Names that refer to a symbol instead of a scalar in the current statement, and their previous meaning. Later
         #: statements must read the scalar, as a called function can change it.
         self.promoted_scalars: list[tuple[str, Any]] = []
+        #: Names that the current statement assigns, and their containers, whose type was inferred from the statement
+        self.typed_targets: dict[str, str] = {}
         #: For each loop around the current statement, the points at which an iteration ends
         #: (``mechanisms.loop_carried.LoopExit``).
         self.loop_exits: list[list[Any]] = []
@@ -160,6 +162,7 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
     saved_bindings = state.context.snapshot()
     state.index_arrays = {}
     state.promoted_scalars = []
+    typed_targets, state.typed_targets = state.typed_targets, {}
     try:
         handler(statement, state)
         for source_name, previous in state.promoted_scalars:
@@ -175,3 +178,5 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
         state.context.restore(saved_bindings)
         # The category shows that no rule expected this error, which makes a bug more likely
         fallback.fallback_to_callback(statement, state, reason, category="safety-net")
+    finally:
+        state.typed_targets = typed_targets

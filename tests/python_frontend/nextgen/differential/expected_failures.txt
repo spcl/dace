@@ -36,7 +36,6 @@ list_ops                                             rejected     WP2
 mutate_container_arguments                           wrong        WP2
 mutate_object_argument                               rejected     WP9
 raise_and_catch_custom                               wrong        WP2
-rebinding_types                                      rejected     WP7,WP3
 return_mixed_types                                   rejected     WP9
 return_none_paths                                    wrong        WP9
 slices_and_objects                                   rejected     WP11,WP9
@@ -79,7 +78,6 @@ global_function_rebound_between_calls                wrong        WP6
 python_objects_through_native_code                   wrong        WP2
 
 # probes_reviewers
-annotation_is_not_a_cast                             wrong        WP7
 array_identity_test                                  rejected     WP1
 asarray_is_not_a_copy                                wrong        WP1
 attribute_set_by_callee                              wrong        WP6
@@ -114,7 +112,6 @@ write_seen_by_later_callback                         wrong        WP5
 # probes_findings
 architecture_f7_option_changed_between_calls         wrong        WP6
 callback_exception_stops_later_writes_reviewer       wrong        WP5
-callback_result_keeps_its_type_reviewer              wrong        WP7
 canonical_pipeline_f10_generator_header_call         wrong        WP8,WP6
 canonical_pipeline_f13_shadowed_range                wrong        WP8
 canonical_pipeline_f14_match_guard_capture           wrong        WP8
@@ -134,7 +131,6 @@ lowering_core_f8_if_array                            wrong        WP10
 lowering_mechanisms_f3_index_view_aliases_target     wrong        WP1
 lowering_mechanisms_f5_mask_rank                     wrong        WP10
 lowering_mechanisms_f6_size_one_axis                 rejected     WP10
-lowering_rules_f4_callback_result_array              wrong        WP7
 lowering_rules_f6_break_in_fallback_if               rejected     WP3
 lowering_rules_f7_range_start_from_callback          rejected     WP3
 non_frontend_f4_combiner_in_tasklet                  wrong        WP12
@@ -142,10 +138,8 @@ non_frontend_f5_schedule_tree_roundtrip              wrong        WP12
 non_frontend_f6_exception_in_map                     wrong        WP5
 overlap_through_name_alias_reviewer                  wrong        WP1
 promoted_scalar_after_branches_reviewer              wrong        WP3
-semantics_f12_cmath_sqrt                             wrong        WP7
 semantics_f7_view_of_overwritten_local               wrong        WP1
 semantics_f8_callback_return_hint                    wrong        WP5
-semantics_f8_local_hint                              wrong        WP7
 tests_f1_array_shift                                 wrong        WP13
 tests_f1_stream_shift                                crash        WP13
 tests_f7_recursive_program                           rejected     WP4
@@ -208,8 +202,6 @@ list_ops__4                                          rejected     WP2
 list_ops__5                                          rejected     WP2
 list_ops__6                                          rejected     WP2
 list_ops__7                                          rejected     WP2
-rebinding_types__0                                   rejected     WP7,WP3
-rebinding_types__1                                   rejected     WP7,WP3
 slices_and_objects__0                                rejected     WP11
 slices_and_objects__1                                rejected     WP11
 slices_and_objects__2                                rejected     WP11

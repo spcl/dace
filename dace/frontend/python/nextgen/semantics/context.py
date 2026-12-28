@@ -81,7 +81,7 @@ class Binding:
     :param container: For containers, the name in the repository, which may differ from the name in the program.
     :param symbol: For symbols, the name in the repository, which may differ from the name in the program.
     :param version: Counts how often the name was bound.
-    :param declared: Whether a type annotation (``b: dace.float64``) declares the type. Later assignments convert their
+    :param declared: Whether an annotation with a type of DaCe (``b: dace.float64``) declares the type. Later assignments convert their
         values to this type instead of changing it.
     :param literal: Whether the container only holds the value of a Python literal, whose type adapts to other values of
         the name (``x = 0 if test else a[i]`` has the type of ``a``).
@@ -132,6 +132,7 @@ class NameFacts:
         NumPy, such a number adopts the type of the other operand of an operator, as opposed to a NumPy scalar:
         ``factor = 0.5; array * factor`` has the type of ``array``.
     :param reassigned: Names that several statements assign, or one whose value the frontend cannot see.
+    :param annotations: The annotations of names (``x: float = 0``). A name with several annotations has the first one.
     :param reads: The blocks in which the function reads each name that it assigns.
     :param foldable: Names whose compile-time value may be used in place of their scalar container (see
         :func:`_foldable_names`).
@@ -142,6 +143,7 @@ class NameFacts:
     python_numbers: frozenset[str] = frozenset()
     reassigned: frozenset[str] = frozenset()
     foldable: frozenset[str] = frozenset()
+    annotations: Mapping[str, ast.expr] = field(default_factory=dict)
     reads: Mapping[str, list[tuple[int, ...]]] = field(default_factory=dict)
 
     def is_read_outside(self, name: str, statement: ast.stmt) -> bool:
@@ -174,6 +176,7 @@ def name_facts(body: list[ast.stmt] | None) -> NameFacts:
             name for name, each in summary.definitions.items() if len(each) > 1 or each[0].value is None
         ),
         frozenset(_foldable_names(summary)),
+        {name: annotations[0] for name, annotations in summary.annotations.items()},
         {name: summary.reads.get(name, []) for name in summary.definitions},
     )
 
@@ -512,7 +515,7 @@ class ProgramContext:
         """
         Makes a name refer to a container.
 
-        :param declared: Whether a type annotation declares the type of the container (see :class:`Binding`).
+        :param declared: Whether an annotation declares the type of the container (see :class:`Binding`).
         """
         existing = self.bindings.get(source_name)
         version = existing.version + 1 if existing is not None else 0
@@ -541,11 +544,35 @@ class ProgramContext:
         return self.symbols[self.bindings[source_name].symbol]
 
     def bind_static(self, source_name: str, value: StaticSequence) -> None:
-        """Bind a source-level name to a compile-time Python sequence value."""
+        """
+        Bind a source-level name to a compile-time Python sequence value.
+
+        :raises UnsupportedFeatureError: If the sequence would contain itself, because an element refers to the previous
+            value of the name.
+        """
+        if self._refers_to(value, source_name):
+            raise self.unsupported(
+                f'The new value of "{source_name}" contains its previous value', None, "static-sequence"
+            )
         existing = self.bindings.get(source_name)
         version = existing.version + 1 if existing is not None else 0
         self.bindings[source_name] = Binding(kind="static", version=version)
         self.static_values[source_name] = value
+
+    def _refers_to(self, sequence: StaticSequence, name: str) -> bool:
+        """Whether an element of a sequence reads a name, directly or through the elements of other sequences."""
+        pending, visited = list(sequence.elements), set()
+        while pending:
+            for node in ast.walk(pending.pop()):
+                if not isinstance(node, ast.Name) or node.id in visited:
+                    continue
+                if node.id == name:
+                    return True
+                visited.add(node.id)
+                nested = self.static_value_of(node.id)
+                if nested is not None:
+                    pending.extend(nested.elements)
+        return False
 
     def bind_constant(self, source_name: str, value: Any) -> None:
         """Makes a name refer to a compile-time Python value, without a container."""

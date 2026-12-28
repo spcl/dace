@@ -5,11 +5,14 @@ Every test runs the same function in Python and compares the results.
 """
 
 import copy
+from typing import Optional
 
 import numpy as np
 import pytest
 
 import dace
+from dace.frontend.python import nextgen
+from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
 def check(function, *calls, callbacks=None):
@@ -34,8 +37,8 @@ def check(function, *calls, callbacks=None):
             if isinstance(right, np.ndarray):
                 np.testing.assert_allclose(left, right)
     if callbacks is not None:
-        mapping = program.to_sdfg(*copy.deepcopy(calls[0]), simplify=False).callback_mapping
-        assert len([name for name in mapping if name.startswith("__nextgen_callback")]) == callbacks
+        nodes = nextgen.parse_program(program, *copy.deepcopy(calls[0])).preorder_traversal()
+        assert len([node for node in nodes if isinstance(node, tn.PythonCallbackNode)]) == callbacks
 
 
 # Values in statements that the interpreter runs
@@ -370,6 +373,182 @@ def test_optional_parameter_of_called_function():
         return scale(A) + scale(A, 2.0)
 
     check(program, (np.arange(4.0),), callbacks=0)
+
+
+# Tests for None whose result is only known while the program runs
+
+
+def _lookup(key):
+    return {"number": 2.5, "array": np.array([0.5, 1.5, 2.5, 3.5]), "integer": 3}.get(key)
+
+
+def test_null_test_of_python_object():
+    def program(c):
+        v = _lookup("number" if c > 0 else "missing")
+        r = 0
+        if v is None:
+            r = 1
+        missing = v is None
+        if v is not None and not missing:
+            r += 2
+        return r
+
+    check(program, (1,), (0,))
+
+
+def test_default_for_python_object():
+    def program(c):
+        v = _lookup("number" if c > 0 else "missing")
+        if v is None:
+            v = 7.0
+        return v * 2
+
+    check(program, (1,), (0,))
+
+
+@pytest.mark.parametrize("is_null", [False, True])
+def test_null_test_in_expression(is_null):
+    """An optional array can be null in a program that was compiled for an array."""
+
+    @dace.program
+    def program(A: Optional[dace.float64[4]]):
+        r = np.zeros(2)
+        r[0] = A is None
+        return r[0]
+
+    compiled = program.to_sdfg(np.ones(4)).compile()
+    assert compiled(A=None if is_null else np.ones(4)) == is_null
+
+
+# Annotations
+
+
+def test_python_annotation_is_not_a_cast():
+    def program(a):
+        x: int = 0
+        y: int = a * 0.5
+        x = a * 0.25
+        return x + y
+
+    with pytest.warns(UserWarning, match='The type hint of "y" is ignored'):
+        check(program, (3.0,), callbacks=0)
+
+
+def test_dace_annotation_is_a_declaration():
+    @dace.program
+    def program(a: dace.float64):
+        x: dace.int64 = 0
+        x = a * 0.5
+        return x
+
+    assert program(3.0) == 1
+
+
+def test_annotation_types_later_callback_result():
+    def program(A):
+        x: float = 0
+        for i in range(3):
+            x = _lookup("number")
+            A[i] = x
+        return x
+
+    check(program, (np.arange(4.0),), callbacks=1)
+
+
+# Results of callbacks
+
+
+def test_callback_result_changes_type():
+    def program(n):
+        x = n
+        x = _lookup("number")
+        return x * 2
+
+    check(program, (3,))
+
+
+def test_callback_result_changes_shape():
+    def program(n):
+        x = np.arange(3)
+        x = _lookup("array")
+        return x[3] + x[0]
+
+    check(program, (3,))
+
+
+def test_callback_reads_previous_value():
+    def scale(x, y):
+        return x * y
+
+    def program(A, n):
+        x = n
+        x = _call(scale, x, 0.5)
+        A = _call(scale, A, x)
+        return A[1]
+
+    check(program, (np.arange(4.0), 3))
+
+
+def _call(function, *arguments):
+    return function(*arguments)
+
+
+def test_callback_keeps_type_of_numbers():
+    """The container of a number does not change if all values in the interpreter statement have the same type."""
+
+    def program(A, n):
+        k = 0
+        x = 0.5
+        for i in range(3):
+            try:
+                k += int(A[i])
+                x = x * 2 if k > 1 else x + 1.5
+            except ValueError:
+                k = -1
+        return A[k] * x
+
+    check(program, (np.arange(5.0), 3), callbacks=1)
+
+
+def test_callback_reads_null_test_that_it_assigns():
+    def program(A, c):
+        present = A is None
+        try:
+            present = not present and c > 0
+        except ValueError:
+            pass
+        r = 0
+        if present:
+            r = 1
+        return r
+
+    check(program, (np.arange(5.0), 3), (np.arange(5.0), 0))
+
+
+# Functions with the name of a replacement
+
+
+def test_functions_with_names_of_replacements():
+    from cmath import sqrt
+    from math import log
+
+    def program(x):
+        return abs(sqrt(x)) + log(-x)
+
+    check(program, (-4.0,))
+
+
+# Sequences that contain the previous value of their name
+
+
+def test_sequence_of_previous_value():
+    def program(n):
+        x = n + 1
+        x = [x, x * 2]
+        x = (x[1], x[0])
+        return x[0] - x[1]
+
+    check(program, (3,))
 
 
 

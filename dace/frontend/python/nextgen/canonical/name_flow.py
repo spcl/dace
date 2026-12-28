@@ -86,6 +86,8 @@ class DefinitionSummary:
     reads: dict[str, list[tuple[int, ...]]] = field(default_factory=dict)
     #: Names that a loop reads before their first definition, so that they can have the value of the last iteration.
     read_first_in_loop: set[str] = field(default_factory=set)
+    #: The annotations of each name (``x: float = 0``).
+    annotations: dict[str, list[ast.expr]] = field(default_factory=dict)
     #: The identifiers of loops in blocks, whose statements run several times.
     loops: set[int] = field(default_factory=set)
 
@@ -114,8 +116,13 @@ def summarize_definitions(body: list[ast.stmt]) -> DefinitionSummary:
     def visit(statements: list[ast.stmt], block: tuple[int, ...]) -> None:
         for statement in statements:
             inner = (*block, id(statement))
+            annotation = getattr(statement, "annotation", None)
+            target = statement.target if isinstance(statement, ast.AnnAssign) else None
             if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
                 target = statement.targets[0]
+            if annotation is not None and isinstance(target, ast.Name):
+                summary.annotations.setdefault(target.id, []).append(annotation)
+            if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
                 record(name_flow(statement), block, statement.value if isinstance(target, ast.Name) else None)
             elif isinstance(statement, (ast.If, ast.While)):
                 if isinstance(statement, ast.While):

@@ -6,7 +6,9 @@ Types come from the replacement registry, either from a function that infers the
 """
 
 import ast
+import builtins
 import copy
+import math
 import numbers
 import types
 from typing import TYPE_CHECKING, Any
@@ -84,6 +86,17 @@ def is_registered(name: str | None) -> bool:
     return name is not None and oprepo.Replacements.get(name) is not None
 
 
+def _is_builtin_function(function: Any, name: str) -> bool:
+    """
+    Whether a function is the one that an unqualified name stands for in the replacement registry: a function of Python,
+    ``math``, ``numpy`` or DaCe with this name.
+    """
+    if any(getattr(module, name, None) is function for module in (builtins, math, numpy)):
+        return True
+    module = getattr(function, "__module__", None) or type(function).__module__
+    return module.split(".")[0] == "dace"
+
+
 class CallInference:
     """Resolves calls and infers the types of their results, as a part of :class:`.inference.InferenceService`."""
 
@@ -158,11 +171,11 @@ class CallInference:
         for name in names[:-1]:
             if is_registered(name):
                 return name
-        # A function of the program can have the name of a built-in replacement, such as ``log``
+        # Another function can have the name of a built-in replacement, such as ``log``, or ``sqrt`` from ``cmath``
         implementation = oprepo.Replacements.get(names[-1])
         if implementation is not None:
-            defined_by_program = isinstance(resolved, types.FunctionType) and "." not in names[-1]
-            if not (defined_by_program and implementation.__module__.startswith("dace.")):
+            is_builtin = implementation.__module__.startswith("dace.") and "." not in names[-1]
+            if resolved is None or not is_builtin or _is_builtin_function(resolved, names[-1]):
                 return names[-1]
         return names[0]
 

@@ -23,7 +23,7 @@ category in brackets, so that reports can group callbacks by their cause:
   ``explicit-map``, ``explicit-consume``, ``join-merge``, ``loop-stability``,
   ``type-inference``, ``undefined-name``, ``static-sequence``, ``ufunc``,
   ``array-creation``, ``reduction``, ``reference-set``, ``structure-member``,
-  ``assign-target``, ``reshape`` — per-feature semantic gaps,
+  ``assign-target``, ``reshape``, ``null-test`` — per-feature semantic gaps,
 - ``safety-net`` — an uncategorized error reaching the totality net in
   ``registry.lower_statement`` (highest bug suspicion),
 - ``uncategorized`` — a fallback site with no assigned category yet.

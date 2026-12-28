@@ -6,12 +6,9 @@ Tests of whether an operand is ``None``, which are decided at compile time if po
 import ast
 from typing import TYPE_CHECKING
 
-from dace import data
+from dace import data, dtypes
 from dace.frontend.python import astutils
-from dace.frontend.python.common import DaceSyntaxError
-from dace.frontend.python.nextgen.common import (
-    UnsupportedFeatureError,
-)
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.semantics.inferred import Inferred, is_none_literal
 
 if TYPE_CHECKING:  # Avoid import loop
@@ -23,7 +20,7 @@ def fold_none_test(node: ast.Compare, inference: "InferenceService") -> Inferred
     Evaluates ``x is None`` or ``x is not None`` at compile time.
 
     :return: The result, or None if the expression is another comparison or its result is only known at run time.
-    :raises DaceSyntaxError: If the operand is an array that can be null at run time.
+    :raises UnsupportedFeatureError: If the operand is an array that can be null at run time.
     """
     if len(node.ops) != 1 or len(node.comparators) != 1:
         return None
@@ -48,20 +45,16 @@ def fold_none_test(node: ast.Compare, inference: "InferenceService") -> Inferred
 
 def _reject_undecidable_identity(node: ast.Compare, operand: ast.expr, inference: "InferenceService") -> None:
     """
-    Reports a test of an array that can be null at run time.
+    Reports a test of an array that can be null at run time, so that the interpreter evaluates it.
 
-    Generated code can only compare the pointer in the condition of a branch. As a value, the comparison would apply to
-    each element, and read the array that may not exist.
+    Generated code can only compare the pointer in the condition of a branch, or for the value of a name. In another
+    expression, the comparison would apply to each element, and read the array that may not exist.
     """
-    if not inference.infer(operand).is_data:
+    inferred = inference.infer(operand)
+    if not inferred.is_data or inferred.is_pyobject:  # Python objects always make the statement a callback
         return
-    expression = astutils.unparse(node).strip()
-    raise DaceSyntaxError(
-        None,
-        node,
-        f'"{expression}" cannot be computed as a value: "{astutils.unparse(operand).strip()}" may be '
-        "null while the program runs, so the test has to reach generated code as a branch. Use it directly as a "
-        f'condition ("if {expression}: ...") instead of binding it to a name first.',
+    raise inference.context.unsupported(
+        f'"{astutils.unparse(node).strip()}" is only known while the program runs', node, "null-test"
     )
 
 
@@ -91,6 +84,8 @@ def _container_cannot_be_none(node: ast.expr, inference: "InferenceService") -> 
     if binding.container in inference.context.closure_containers.values():
         return True
     descriptor = inference.context.containers.get(binding.container)
+    if descriptor is not None and isinstance(descriptor.dtype, dtypes.pyobject):
+        return None  # Any object, including None
     if isinstance(descriptor, data.Scalar):
         # Scalars are passed by value
         return True
