@@ -63,7 +63,10 @@ class PromoteConstantTransients(ppl.Pass):
                         (state, e) for e in state.in_edges(node) if not e.data.is_empty()
                     )
                     # No data bound to a reference or passed by pointer to a C++ tasklet
-                    if any(e.dst_conn == "set" or pointer_read(e) for e in state.out_edges(node)):
+                    if any(
+                        e.dst_conn == "set" or any(pointer_read(leaf) for leaf in state.memlet_tree(e))
+                        for e in state.out_edges(node)
+                    ):
                         skip.add(node.data)
             for name, desc in list(sdfg.arrays.items()):
                 if (

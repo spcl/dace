@@ -1530,6 +1530,7 @@ def unparse_tasklet(
             if readable
             else DaCeKeywordRemover(sdfg, memlets, sdfg.constants, codegen, scope_symbols, old_value_reads)
         )
+        remover.struct_initializer = struct_initializer
         if isinstance(stmt, ast.Expr):
             rk = remover.visit_TopLevelExpr(stmt)
         else:
@@ -1711,6 +1712,8 @@ class DaCeKeywordRemover(ExtNodeTransformer):
         self.defined_symbols: dict[str, dtypes.typeclass] = dict(defined_symbols or {})
         #: Operand text -> dtype for each access this remover inlines; empty unless a subclass inlines.
         self.operand_dtypes: dict[str, dtypes.typeclass] = {}
+        #: Translates struct initializers, set by the caller where the tasklet may hold one.
+        self.struct_initializer: StructInitializer | None = None
         self._slice_depth = 0
         self._nested_subscripts: dict[str, str] = {}
 
@@ -1841,6 +1844,8 @@ class DaCeKeywordRemover(ExtNodeTransformer):
 
         memlet, nc, wcr, dtype = self.memlets[target]
         value = self.visit(astutils.copy_tree(node.value))
+        if self.struct_initializer is not None:
+            value = self.struct_initializer.visit(value)  # printed below, ahead of the caller's own visit
 
         if not isinstance(node.targets[-1], ast.Subscript):
             # Dynamic accesses or streams -> every access counts
