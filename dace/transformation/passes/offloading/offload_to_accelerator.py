@@ -4,8 +4,9 @@ from typing import Any
 from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
-from dace import dtypes, properties
+from dace import Memlet, dtypes, properties, subsets
 from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg.memlet_utils import memlet_to_map
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, UnstructuredControlFlow
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes import FoldConstantTables, FullMapFusion
@@ -64,6 +65,7 @@ class OffloadToAccelerator(ppl.Pass):
         for name in sdfg.constants:
             if name in sdfg.arrays:
                 sdfg.arrays[name].storage = dtypes.StorageType.Register
+        accumulating_copies_to_code(sdfg)
         wants, wrapped = self.settle(sdfg)
         placed_on_gpu = Placement(sdfg, wants).apply()
         if wrapped:
@@ -113,6 +115,35 @@ def unstructured_control_flow(sdfg: SDFG) -> list[ControlFlowBlock]:
                 if len(out_edges) > 1 or (out_edges and not out_edges[0].data.is_unconditional()):
                     found.append(block)
     return found
+
+
+def accumulating_copies_to_code(sdfg: SDFG) -> None:
+    """Turns each copy with a WCR outside every map into a kernel, or a tasklet for one element: no transfer adds."""
+    for state in sdfg.states():
+        top_level = state.scope_children()[None]
+        for edge in state.edges():
+            if edge.data.wcr is None or not all(
+                isinstance(node, nodes.AccessNode) and node in top_level for node in (edge.src, edge.dst)
+            ):
+                continue
+            if edge.data.num_elements() != 1:
+                entry, _ = memlet_to_map(edge, state, sdfg)
+                entry.map.schedule = dtypes.ScheduleType.GPU_Device
+                continue
+            # A side without a subset starts at its first element.
+            source, target = (
+                subset or subsets.Range([(0, 0, 1)] * len(node.desc(sdfg).shape))
+                for node, subset in (
+                    (edge.src, edge.data.get_src_subset(edge, state)),
+                    (edge.dst, edge.data.get_dst_subset(edge, state)),
+                )
+            )
+            add = state.add_tasklet(f"accumulate_{edge.dst.data}", ["__in"], ["__out"], "__out = __in")
+            state.remove_edge(edge)
+            state.add_edge(edge.src, edge.src_conn, add, "__in", Memlet(data=edge.src.data, subset=source))
+            state.add_edge(
+                add, "__out", edge.dst, edge.dst_conn, Memlet(data=edge.dst.data, subset=target, wcr=edge.data.wcr)
+            )
 
 
 def assign_schedules(sdfg: SDFG, host_level: bool = True) -> None:

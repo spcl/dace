@@ -1,8 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A single-element copy moves into the map that reads it, unless the map takes it as something other than data."""
 
+import pytest
+from shared_graphs import copy_that_adds_to_an_array, dots_added_up_by_a_host_map
+
 import dace
 from dace import Memlet
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.offloading import OffloadToAccelerator
 from dace.transformation.passes.offloading.single_element import single_element_copies_into_map
 
 LENGTH = 16
@@ -74,7 +79,29 @@ def test_an_ordering_edge_into_a_scalar_is_not_a_copy():
     assert edge.src.data == "s" and not edge.data.is_empty(), edge
 
 
+# Reproducer (never remove): code generation refuses to accumulate from device to device or host memory (#2553)
+@pytest.mark.parametrize("build", [copy_that_adds_to_an_array, dots_added_up_by_a_host_map])
+def test_no_copy_accumulates(build):
+    sdfg = build()
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    accumulating = [
+        edge
+        for nested in sdfg.all_sdfgs_recursive()
+        for state in nested.states()
+        for edge in state.edges()
+        if edge.data.wcr is not None
+    ]
+    assert accumulating, "the sum is lost"
+    assert not any(
+        isinstance(edge.src, dace.nodes.AccessNode) and isinstance(edge.dst, dace.nodes.AccessNode)
+        for edge in accumulating
+    )
+
+
 if __name__ == "__main__":
     test_a_copy_read_through_a_pass_through_connector_moves_into_the_map()
     test_a_copy_feeding_a_dynamic_map_input_stays_where_it_is()
     test_an_ordering_edge_into_a_scalar_is_not_a_copy()
+    test_no_copy_accumulates(copy_that_adds_to_an_array)
+    test_no_copy_accumulates(dots_added_up_by_a_host_map)

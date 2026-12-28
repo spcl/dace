@@ -250,3 +250,40 @@ def host_map_over_two_parameters() -> dace.SDFG:
     )
     sdfg.validate()
     return sdfg
+
+
+def copy_that_adds_to_an_array() -> dace.SDFG:
+    """``T = 2 * A`` in a kernel, then ``B += T`` as a copy with a WCR."""
+    sdfg = dace.SDFG("copy_that_adds_to_an_array")
+    for name in "AB":
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_transient("T", [N], dace.float64)
+    state = sdfg.add_state()
+    *_, exit_node = state.add_mapped_tasklet(
+        "double", {"i": "0:N"}, {"a": Memlet("A[i]")}, "o = 2 * a", {"o": Memlet("T[i]")}, external_edges=True
+    )
+    (filled,) = state.successors(exit_node)
+    state.add_nedge(filled, state.add_write("B"), Memlet("T[0:N] -> [0:N]", wcr="lambda x, y: x + y"))
+    sdfg.validate()
+    return sdfg
+
+
+def dots_added_up_by_a_host_map() -> dace.SDFG:
+    """``for h: B[0] += dot(A[2 * h : 2 * h + 2], A[2 * h : 2 * h + 2])`` with a dot that only the host can issue."""
+    sdfg = dace.SDFG("dots_added_up_by_a_host_map")
+    for name in "AB":
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_scalar("d", dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("rows", {"h": "0:2"}, schedule=dace.ScheduleType.Sequential)
+    dot = Dot("dot")
+    dot.implementation = "cuBLAS"
+    state.add_node(dot)
+    values = state.add_read("A")
+    for connector in ("_x", "_y"):
+        state.add_memlet_path(values, entry, dot, dst_conn=connector, memlet=Memlet("A[2 * h : 2 * h + 2]"))
+    result = state.add_access("d")
+    state.add_edge(dot, "_result", result, None, Memlet("d[0]"))
+    state.add_memlet_path(result, exit_node, state.add_write("B"), memlet=Memlet("B[0]", wcr="lambda x, y: x + y"))
+    sdfg.validate()
+    return sdfg

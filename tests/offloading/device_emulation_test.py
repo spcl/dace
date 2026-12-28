@@ -14,7 +14,9 @@ import numpy as np
 import pytest
 from shared_graphs import (
     block_bound_read_on_the_host,
+    copy_that_adds_to_an_array,
     dot_over_a_value_the_host_reads_first,
+    dots_added_up_by_a_host_map,
     host_code_on_both_sides_of_a_dot,
     host_map_over_two_parameters,
     host_work_between_the_kernels_of_a_host_map,
@@ -194,6 +196,8 @@ PROGRAMS = {
     "block_bound_read_on_an_edge": lambda: block_bound_read_on_the_host(in_condition=False),
     "block_bound_read_in_a_condition": lambda: block_bound_read_on_the_host(in_condition=True),
     "host_map_over_two_parameters": host_map_over_two_parameters,
+    "copy_that_adds_to_an_array": copy_that_adds_to_an_array,
+    "dots_added_up_by_a_host_map": dots_added_up_by_a_host_map,
 }
 
 
@@ -202,7 +206,9 @@ def build_both(name: str) -> tuple:
     """The original and the offloaded program, built once, in a folder of their own: parallel workers share names."""
     original = PROGRAMS[name]()
     with dace.config.set_temporary("default_build_folder", value=tempfile.mkdtemp(prefix=f"{name}_")):
-        return original.compile(), offloaded_on_the_host(original).compile()
+        offloaded = offloaded_on_the_host(original)
+        # The library nodes of the original may name a device implementation too.
+        return emulate_device(original).compile(), offloaded.compile()
 
 
 @pytest.mark.parametrize("program", sorted(PROGRAMS))
