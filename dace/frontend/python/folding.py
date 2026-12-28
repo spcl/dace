@@ -243,9 +243,7 @@ def compile_expression(source: str) -> tuple[types.CodeType, tuple[str, ...]]:
 class FoldedValue:
     """An expression that was evaluated when a program was parsed."""
 
-    def __init__(
-        self, source: str, namespace: Namespace, identify: Callable[[Any], Hashable] = fingerprint
-    ) -> None:
+    def __init__(self, source: str, namespace: Namespace, identify: Callable[[Any], Hashable] = fingerprint) -> None:
         """
         :param source: The source code of the expression.
         :param namespace: The names that it can use.
@@ -331,7 +329,9 @@ def _is_pure(function: Any) -> bool:
         if function.__module__ == "builtins" or issubclass(function, (enum.Enum, numbers.Number, tuple, numpy.generic)):
             return True
         return _is_in_modules(function.__module__, _PURE_MODULES)
-    if isinstance(function, types.BuiltinFunctionType) and not isinstance(function.__self__, (types.ModuleType, type(None))):
+    if isinstance(function, types.BuiltinFunctionType) and not isinstance(
+        function.__self__, (types.ModuleType, type(None))
+    ):
         owner = function.__self__
         if isinstance(owner, _CONTAINERS):
             return function.__name__ in _PURE_METHODS

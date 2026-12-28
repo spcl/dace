@@ -69,7 +69,6 @@ from dace.frontend.python.call_analysis import (
 from dace.frontend.python.common import DaceSyntaxError, SDFGClosure
 
 
-
 def _is_number(value: Any) -> bool:
     """Whether a value is a number that a program can read when it runs."""
     types_of_numbers = (bool, int, float, complex, numpy.number, numpy.bool_)
@@ -551,7 +550,11 @@ class ReboundValueReader(ast.NodeTransformer):
                 yield node
 
     def _visit_with(self, node: ast.With) -> list[ast.stmt]:
-        if any(value is dace.tasklet for item in node.items for value in self.analysis.objects_in_program(item.context_expr, self.scope)):
+        if any(
+            value is dace.tasklet
+            for item in node.items
+            for value in self.analysis.objects_in_program(item.context_expr, self.scope)
+        ):
             self._visit_fixed(node)
             return [node]
         assigned = self._assigned_in([ast.With(items=node.items, body=[])])
@@ -633,8 +636,23 @@ class ReboundValueReader(ast.NodeTransformer):
 
     def visit_AugAssign(self, node: ast.AugAssign) -> ast.AugAssign:
         node.value = self.visit(node.value)
+        if self._is_replaced_array(node.target):
+            # ``self.array += 1`` changes the current array
+            read = self.visit(astutils.as_load(node.target))
+            target = ast.Subscript(value=read, slice=ast.Constant(value=Ellipsis), ctx=ast.Store())
+            node.target = ast.copy_location(target, read)
+            return node
         node.target = self._visit_target(node.target, node)
         return node
+
+    def _is_replaced_array(self, target: ast.expr) -> bool:
+        """Whether an expression refers to an array that a function may have replaced by another array."""
+        if not isinstance(target, (ast.Attribute, ast.Name)) or self.is_fixed or self._constant_path(target)[1] is None:
+            return False
+        if not all(map(is_array, self.analysis.objects_in_program(target, self.scope))):
+            return False
+        reads = self._reads(target)
+        return not self.rebound.keys().isdisjoint(reads) or bool(self._possibly_assigned(reads))
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> ast.AnnAssign:
         if node.value is not None:
@@ -804,8 +822,7 @@ class ReboundValueReader(ast.NodeTransformer):
             raise DaceSyntaxError(
                 None,
                 node,
-                f'The program uses "{source}" after a function call that changes it: {place}. '
-                f"{advice}",
+                f'The program uses "{source}" after a function call that changes it: {place}. {advice}',
             )
         for value in reads:
             description = describe_fixed_value(value, include_numbers=is_constant)

@@ -1289,7 +1289,9 @@ class CallAnalysis:
 
     @staticmethod
     def _failure() -> Uses:
-        return Uses(assigned={ANYTHING: "a function that is too complex to analyze could change any of them"}, any_array=True)
+        return Uses(
+            assigned={ANYTHING: "a function that is too complex to analyze could change any of them"}, any_array=True
+        )
 
     # Objects that functions create. Using the same object each time ends the analysis of recursive functions.
 
@@ -1531,6 +1533,8 @@ class CallAnalysis:
         for each in walk_function(node.body, False) if not scope.is_program else self._walk_program(node, scope):
             if isinstance(each, ast.AugAssign):
                 values = scope.objects(each.target)
+                if with_reads and isinstance(each.target, (ast.Attribute, ast.Subscript, ast.Name)):
+                    self.add_read(each.target, scope, result)
                 for value in values:
                     if isinstance(value, CONTAINERS) and not self.is_literal(value):
                         self._assign(ReboundValue(value), each, scope, result)
@@ -1835,7 +1839,10 @@ class CallAnalysis:
                 if not isinstance(owner, (_Marker, types.ModuleType)):
                     names = ("__getattribute__",)
                     cls = owner.cls if isinstance(owner, _Instance) else type(owner)
-                    if isinstance(cls, type) and _static_attribute(owner if owner is not cls else cls, node.attr) is _MISSING:
+                    if (
+                        isinstance(cls, type)
+                        and _static_attribute(owner if owner is not cls else cls, node.attr) is _MISSING
+                    ):
                         names += ("__getattr__",)
                     self._add_implicit([owner], names, node, scope, result)
 
@@ -1925,7 +1932,13 @@ class CallAnalysis:
         :param value: The object, or a class.
         :param only_special: Whether to only add special methods such as ``__add__``.
         """
-        cls = value if isinstance(value, (type, _LocalClass)) else value.cls if isinstance(value, _Instance) else type(value)
+        cls = (
+            value
+            if isinstance(value, (type, _LocalClass))
+            else value.cls
+            if isinstance(value, _Instance)
+            else type(value)
+        )
         if isinstance(value, (types.FunctionType, types.MethodType, functools.partial, _LocalFunction, _Super)):
             return  # Functions are added separately
         if isinstance(cls, _LocalClass):

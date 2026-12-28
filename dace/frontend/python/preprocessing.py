@@ -2393,7 +2393,19 @@ def _record_names(
         # Other checks, such as ``dtypes.is_array``, could run ``__getattr__`` of the object
         if hasattr(builtins, name) and value is getattr(builtins, name) or is_array(value):
             continue
-        plain_types = (bool, numbers.Number, str, bytes, type(None), list, tuple, dict, set, sympy.Basic, dtypes.typeclass)
+        plain_types = (
+            bool,
+            numbers.Number,
+            str,
+            bytes,
+            type(None),
+            list,
+            tuple,
+            dict,
+            set,
+            sympy.Basic,
+            dtypes.typeclass,
+        )
         is_plain = isinstance(value, plain_types)
         if not (only_objects and is_plain):
             resolver.record(name)
