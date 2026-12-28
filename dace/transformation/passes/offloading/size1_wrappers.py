@@ -24,14 +24,12 @@ def wrap_host_code(sdfg: SDFG, state: SDFGState) -> None:
     for partition in partitions(state, boundary):
         peel_outer_access_nodes(state, partition)
         # An array can be behind a scalar: ``tasklet -> s -> A[0]`` writes ``A``.
-        if not any(
+        if any(
             helpers.get_data_used_by_access_nodes(sdfg, state, node, downstream)
             for node in partition
             for downstream in (False, True)
         ):
-            continue
-        _, map_exit = wrap_in_size1_map(state, partition)
-        insert_access_between_adjacent_maps(state, map_exit)
+            wrap_in_size1_map(state, partition)
 
 
 def partitions(state: SDFGState, boundary: OrderedSet[nodes.Node]) -> list[OrderedSet[nodes.Node]]:
@@ -78,47 +76,33 @@ def peel_outer_access_nodes(state: SDFGState, group: OrderedSet[nodes.Node]) -> 
         group -= outer
 
 
-def wrap_in_size1_map(state: SDFGState, region: OrderedSet[nodes.Node]) -> tuple[nodes.MapEntry, nodes.MapExit]:
-    label, param = helpers.new_map_identifiers(state, "size1_wrap_region", "__wrap_i")
-    map_entry, map_exit = state.add_map(name=label, ndrange={param: "0:1"}, schedule=dtypes.ScheduleType.GPU_Device)
-
-    boundary_in = [edge for node in region for edge in state.in_edges(node) if edge.src not in region]
-    boundary_out = [edge for node in region for edge in state.out_edges(node) if edge.dst not in region]
-    route_through(state, boundary_in, map_entry, "REGION_IN")
-    route_through(state, boundary_out, map_exit, "REGION_OUT")
-
+def wrap_in_size1_map(state: SDFGState, region: OrderedSet[nodes.Node]) -> None:
+    map_entry, map_exit = state.add_map(
+        "size1_wrap_region", {"__wrap_i": "0:1"}, schedule=dtypes.ScheduleType.GPU_Device
+    )
+    route_through(
+        state, [edge for node in region for edge in state.in_edges(node) if edge.src not in region], map_entry
+    )
+    route_through(
+        state, [edge for node in region for edge in state.out_edges(node) if edge.dst not in region], map_exit
+    )
     for node in region:
         if state.in_degree(node) == 0:
             state.add_nedge(map_entry, node, Memlet())
         if state.out_degree(node) == 0:
             state.add_nedge(node, map_exit, Memlet())
-    return map_entry, map_exit
 
 
-def route_through(state: SDFGState, edges: list[MultiConnectorEdge], scope_node: nodes.Node, prefix: str) -> None:
+def route_through(
+    state: SDFGState, edges: list[MultiConnectorEdge], scope_node: nodes.EntryNode | nodes.ExitNode
+) -> None:
     """Routes each edge crossing into or out of a new scope through ``scope_node``; an empty memlet takes no
     connector."""
-    index = 0
-    for edge in edges:
+    for index, edge in enumerate(edges):
         state.remove_edge(edge)
-        if edge.data.is_empty():
-            state.add_nedge(edge.src, scope_node, deepcopy(edge.data))
-            state.add_nedge(scope_node, edge.dst, deepcopy(edge.data))
-            continue
-        in_conn, out_conn = f"IN_{prefix}_{index}", f"OUT_{prefix}_{index}"
-        index += 1
-        scope_node.add_in_connector(in_conn)
-        scope_node.add_out_connector(out_conn)
-        state.add_edge(edge.src, edge.src_conn, scope_node, in_conn, deepcopy(edge.data))
-        state.add_edge(scope_node, out_conn, edge.dst, edge.dst_conn, deepcopy(edge.data))
-
-
-def insert_access_between_adjacent_maps(state: SDFGState, map_exit: nodes.MapExit) -> None:
-    """Route a direct map-exit to map-entry edge through an access node."""
-    for edge in list(state.out_edges(map_exit)):
-        if not isinstance(edge.dst, nodes.MapEntry) or edge.data.is_empty():
-            continue
-        access = state.add_access(edge.data.data)
-        state.remove_edge(edge)
-        state.add_edge(edge.src, edge.src_conn, access, None, deepcopy(edge.data))
-        state.add_edge(access, None, edge.dst, edge.dst_conn, deepcopy(edge.data))
+        into, out_of = (None, None) if edge.data.is_empty() else (f"IN_{index}", f"OUT_{index}")
+        if into:
+            scope_node.add_in_connector(into)
+            scope_node.add_out_connector(out_of)
+        state.add_edge(edge.src, edge.src_conn, scope_node, into, deepcopy(edge.data))
+        state.add_edge(scope_node, out_of, edge.dst, edge.dst_conn, deepcopy(edge.data))

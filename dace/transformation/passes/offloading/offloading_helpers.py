@@ -6,7 +6,7 @@ from collections.abc import Callable, Container, Iterable, Iterator
 
 from ordered_set import OrderedSet
 
-from dace import data, dtypes, symbolic, utils
+from dace import data, dtypes, symbolic
 from dace.libraries.standard import nodes as stdnodes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState, nodes
@@ -311,19 +311,3 @@ def kernels_touching(sdfg: SDFG) -> dict[str, OrderedSet[nodes.MapEntry | None]]
         for node in state.data_nodes():
             touching.setdefault(node.data, OrderedSet()).add(enclosing_kernel(scopes, node))
     return touching
-
-
-def new_map_identifiers(state: SDFGState, map_label: str, map_param: str) -> tuple[str, str]:
-    """A map label new to the state and a parameter new to every symbol, descriptor and map parameter of the
-    SDFG tree the state is in."""
-    root = state.sdfg
-    while root.parent_sdfg is not None:
-        root = root.parent_sdfg
-    taken = {node.label for node in state.nodes()}
-    reserved = {
-        name for scope in root.all_sdfgs_recursive() for names in (scope.symbols, scope.arrays) for name in names
-    }
-    reserved.update(
-        param for node, _ in root.all_nodes_recursive() if isinstance(node, nodes.MapEntry) for param in node.map.params
-    )
-    return utils.find_new_name(map_label, taken), utils.find_new_name(map_param, reserved)
