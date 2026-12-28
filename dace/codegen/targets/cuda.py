@@ -201,6 +201,8 @@ class CUDACodeGen(TargetCodeGenerator):
 
         # Positions at which to deallocate memory pool arrays
         self.pool_release: dict[tuple[SDFG, str], tuple[SDFGState, set[nodes.Node]]] = {}
+        # Every array with such a position, which the end of its lifetime must not free again
+        self.pool_released_early: set[tuple[SDFG, str]] = set()
         self.has_pool = False
 
         # Register dispatchers
@@ -373,6 +375,7 @@ class CUDACodeGen(TargetCodeGenerator):
 
         # Find points where memory should be released to the memory pool
         self._compute_pool_release(sdfg)
+        self.pool_released_early = set(self.pool_release)
 
         # Write GPU context to state structure
         # Deliberately declared WITHOUT an initializer: CompiledSDFG.get_state_struct() recovers
@@ -411,11 +414,9 @@ class CUDACodeGen(TargetCodeGenerator):
                 continue
             self.has_pool = True
 
-            # Keep only global arrays
-            pooled = filter(
-                lambda aname: sdfg.arrays[aname].lifetime.outlives_sdfg,
-                pooled,
-            )
+            # Only a global array is released early: a persistent one lives on across calls, and an external one is
+            # not ours to free
+            pooled = {a for a in pooled if sdfg.arrays[a].lifetime is dtypes.AllocationLifetime.Global}
 
             # Lazily compute reachability and access nodes
             if reachability is None:
@@ -1152,7 +1153,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
 
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
             if nodedesc.pool:
-                if (sdfg, dataname) not in self.pool_release:  # If pooled, will be freed somewhere else
+                if (sdfg, node.data) not in self.pool_released_early:
                     cudastream = common.gpu_stream_expr(getattr(node, "_cuda_stream", "nullptr"))
                     callsite_stream.write(
                         "DACE_GPU_CHECK(%sFreeAsync(%s, %s));\n" % (self.backend, dataname, cudastream),
