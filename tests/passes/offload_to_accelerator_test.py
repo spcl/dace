@@ -2027,13 +2027,14 @@ def loads_in_two_versions_sdfg(fallback: bool) -> dace.SDFG:
     versions.add_branch(None, other)
     body = dace.SDFG("body")
     body.add_array("table", [10], dace.int32, storage=dtypes.StorageType.GPU_Global)
-    body.add_array("out", [1], dace.int32)
-    load(body.add_state(), "out[0]")
+    body.add_array("out", [4], dace.int32)
+    body.add_symbol("k", dace.int64)
+    load(body.add_state(), "out[k]")
     blocks = parallel.add_state("blocks", is_start_block=True)
     entry, exit_ = blocks.add_map("blocks", {"k": "0:4"}, schedule=dtypes.ScheduleType.Sequential)
-    nested = blocks.add_nested_sdfg(body, {"table": None}, {"out": None})
+    nested = blocks.add_nested_sdfg(body, {"table": None}, {"out": None}, {"k": "k"})
     blocks.add_memlet_path(blocks.add_read("table"), entry, nested, dst_conn="table", memlet=dace.Memlet("table[0:10]"))
-    blocks.add_memlet_path(nested, exit_, blocks.add_write("out"), src_conn="out", memlet=dace.Memlet("out[k]"))
+    blocks.add_memlet_path(nested, exit_, blocks.add_write("out"), src_conn="out", memlet=dace.Memlet("out[0:4]"))
     if fallback:
         loop = LoopRegion("in_order", "k < 4", "k", "k = 0", "k = k + 1")
         loop.pinned_by = SPECIALIZATION_FALLBACK_PIN
@@ -2052,7 +2053,7 @@ def test_a_load_in_both_versions_of_a_loop_reads_the_copy_made_at_entry(fallback
     """Under a branch of the program itself the argument may be absent, so it is not copied ahead of the branch."""
     sdfg = loads_in_two_versions_sdfg(fallback)
 
-    OffloadToAccelerator().apply_pass(sdfg, {})
+    OffloadToAccelerator(host_maps=["blocks"]).apply_pass(sdfg, {})
     sdfg.validate()
 
     assert ("table" in copied_at_entry(sdfg)) == fallback
