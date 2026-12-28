@@ -8,7 +8,8 @@ Started from `16242854f` (`fix/base`).
 - Merge symbols by value, and treat assigned parameters and globals as local variables (rules 3, 4)
 - Hints do not cast, callback results have their own containers, None tests of objects run in Python, replacements match
   the callee (rules 4 to 8)
-- Update the test of a callback result with another size, and the documentation of annotations
+- Update the test of a callback result with another size, and the documentation of annotations (`pysupport.rst`)
+- A probe of WP3 passes without its merge; this report
 
 ## Target design
 
@@ -42,7 +43,20 @@ Fixed: `scalar_assigned_inside_try`, `none_test_joined_over_branches`, `optional
 `rebinding_types__0`, `rebinding_types__1`, `semantics_f8_local_hint`, `semantics_f12_cmath_sqrt`,
 `lowering_rules_f4_callback_result_array`. These are all lines of WP7; none is left in `expected_failures.txt`.
 
-FULLRUN
+`lowering_rules_f6_break_in_fallback_if` (WP3) passes too, because its arrays of different shapes are not used after the
+branches and no longer have to be merged. The defect behind it, a `break` in a fallback, still exists.
+
+Full run of all 497 probes (`-j 1 --timeout 300 --compare baseline.jsonl`): 263 ok (baseline 250), 15 changed, 0
+regressed.
+
+Changed callback counts of other probes:
+
+- `short_circuit_skips_callbacks` (ok, 4 to 10): each chain such as `value = A[0] > 5; if value: value = f() > 0` runs in
+  Python, as the type of `f()` is not known. Its result was stored in the old Boolean container; it is an object now, so
+  copies of it and `bool(...)` are callbacks as well.
+- `for_else_break_in_handler` (still wrong, not owned by WP7; 1 to 2).
+- `callback_result_keeps_its_type_reviewer`, `lowering_rules_f4_callback_result_array`, `rebinding_types*` and
+  `semantics_f12_cmath_sqrt` need more callbacks for the correct result.
 
 ## Tests
 
@@ -52,7 +66,16 @@ FULLRUN
   `test_callback_result_with_another_size` is new), and `control_flow_semantics_test.py` (the text of the warning about
   `x: int = a[0] / 2`, which is no longer converted).
 
-TESTRUN
+Verification:
+
+- `tests/python_frontend/nextgen` without `differential`, once in full on `2ad44d2b1`: 1300 passed, 14 failed. 8 need
+  BLAS for CMake (`test_force_callbacks`), 5 need `mpi4py` (`object_receiver_test.py`), and one was
+  `test_callback_result_with_wrong_size`, changed as described above; that file passes since. The frontend code has not
+  changed after this run.
+- 22 other files of `tests/python_frontend` (default arguments, callbacks, optional arrays, global folding, methods,
+  loops, unrolling, program cache, ...): 321 passed, 1 failed (`test_gpu_callback` needs `cupy`).
+- Not run: `tests/numpy`, the remaining files of `tests/python_frontend`, `probe_test.py`, and baseline runs of the
+  failing tests (their messages name the missing package or library).
 
 ## Files outside the ownership of WP7
 
