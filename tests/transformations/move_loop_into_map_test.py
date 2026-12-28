@@ -898,6 +898,47 @@ def test_a_condition_in_the_map_body_reading_another_lane_keeps_the_loop():
     np.testing.assert_array_equal(a, expected)
 
 
+# Reproducer (never remove): the classic interchange ran a snapshot copy beside the map once, after every iteration.
+def test_a_snapshot_beside_the_map_keeps_the_loop():
+    @dace.program
+    def snapshot(a: dace.float64[8], tot: dace.float64[8]):
+        for _ in range(5):
+            tot[:] = a[:]
+            for i in dace.map[0:8]:
+                a[i] += 1
+
+    sdfg = snapshot.to_sdfg(simplify=True)
+    MoveLoopIntoMapGated(target="cpu").apply_pass(sdfg, {})
+    a, tot = np.zeros(8), np.zeros(8)
+    sdfg(a=a, tot=tot)
+    assert np.all(a == 5.0) and np.all(tot == 4.0)
+
+
+def counted_increment() -> tuple[dace.SDFG, LoopRegion, dace.SDFGState]:
+    """``for k < 5: map i: a[i] += 1``."""
+    sdfg = dace.SDFG("counted_increment")
+    sdfg.add_array("a", [8], dace.float64)
+    sdfg.add_array("o", [1], dace.float64)
+    loop = LoopRegion("loop", "k < 5", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    body.add_mapped_tasklet(
+        "inc", {"i": "0:8"}, {"x": dace.Memlet("a[i]")}, "y = x + 1", {"y": dace.Memlet("a[i]")}, external_edges=True
+    )
+    return sdfg, loop, body
+
+
+# Reproducer (never remove): an accumulation after the map ran once instead of once per iteration.
+def test_an_accumulation_beside_the_map_keeps_the_loop():
+    sdfg, loop, body = counted_increment()
+    sdfg.add_array("tot", [1], dace.float64)
+    written = next(n for n in body.data_nodes() if body.in_degree(n))
+    add = body.add_tasklet("acc", {"x"}, {"y"}, "y = x")
+    body.add_edge(written, None, add, "x", dace.Memlet("a[0]"))
+    body.add_edge(add, "y", body.add_write("tot"), None, dace.Memlet("tot[0]", wcr="lambda p, q: p + q"))
+    assert not MoveLoopIntoMap.can_be_applied_to(sdfg, loop=loop)
+
+
 if __name__ == "__main__":
     test_forward_loops_semantic_eq()
     test_backward_loops_semantic_eq()
@@ -933,3 +974,5 @@ if __name__ == "__main__":
     test_a_read_prefix_that_grows_with_the_loop_moves_into_the_map()
     test_a_read_prefix_across_the_lanes_is_refused()
     test_a_condition_in_the_map_body_reading_another_lane_keeps_the_loop()
+    test_a_snapshot_beside_the_map_keeps_the_loop()
+    test_an_accumulation_beside_the_map_keeps_the_loop()

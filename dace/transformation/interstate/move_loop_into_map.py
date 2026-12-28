@@ -980,6 +980,9 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
                 return False
 
         # Check that everything else outside the Map is independent of the loop's itervar
+        accumulated = OrderedSet(e.dst.data for e in body.edges() if e.data.wcr and isinstance(e.dst, nodes.AccessNode))
+        accumulated.update(body.memlet_path(e)[-1].dst.data for e in body.in_edges(map_exit) if e.data.wcr)
+        after_map = OrderedSet(nx.descendants(body.nx, map_exit))
         for e in body.edges():
             if e.src in subgraph.nodes() or e.dst in subgraph.nodes():
                 continue
@@ -992,6 +995,14 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             if isinstance(e.dst, nodes.AccessNode) and e.dst.data in read_set:
                 # Outside the Map it runs once after the interchange: fine for a repeat of the same value, not for
                 # what a later iteration reads back (``x[0] += 1`` ahead of the Map). The Map's own writes count too.
+                return False
+            if e.data.is_empty():
+                continue
+            # Run once, it accumulates once instead of once per iteration, or copies a value of another iteration:
+            # only what follows the Map sees the last iteration's
+            if e.data.wcr is not None or (isinstance(e.dst, nodes.AccessNode) and e.dst.data in accumulated):
+                return False
+            if isinstance(e.src, nodes.AccessNode) and e.src.data in write_set and e.src not in after_map:
                 return False
         for n in body.nodes():
             if n in subgraph.nodes():
