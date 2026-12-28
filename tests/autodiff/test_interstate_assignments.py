@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.autodiff import AutoDiffException, add_backward_pass
+from dace.autodiff import AutoDiffException, BackwardPassGenerator, add_backward_pass
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
 
@@ -568,6 +568,49 @@ def test_interstate_multiple_loop_updates():
     assert dace.symbolic.pystr_to_symbolic(updates["offset"]) == dace.symbol("offset") - 2
 
 
+def _scalar_assignment_sdfg(value: str) -> dace.SDFG:
+    """Assign a scalar and an index on the same edge."""
+    sdfg = dace.SDFG("interstate_dtype")
+    sdfg.add_array("x", [1], dace.float64)
+    sdfg.add_array("y", [1], dace.float64)
+    start = sdfg.add_state("start", is_start_block=True)
+    body = sdfg.add_state("body")
+    sdfg.add_edge(start, body, dace.InterstateEdge(assignments={"scale": value, "k": "0"}))
+    tasklet = body.add_tasklet("sq", {"a"}, {"b"}, "b = a * a")
+    body.add_edge(body.add_read("x"), None, tasklet, "a", dace.Memlet("x[k]"))
+    body.add_edge(tasklet, "b", body.add_write("y"), None, dace.Memlet("y[0]"))
+    return sdfg
+
+
+@pytest.mark.autodiff
+def test_interstate_unknown_dtype():
+    """An unknown return type cannot safely be stored in an integer tape."""
+    sdfg = _scalar_assignment_sdfg("custom_scale(x[0])")
+    with pytest.raises(AutoDiffException, match="Cannot infer dtype of interstate symbol 'scale'"):
+        add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["y"], simplify=False)
+
+
+@pytest.mark.autodiff
+def test_interstate_tape_name_collisions():
+    """The same tape names must be available in both graphs and preserve the inferred float type."""
+    sdfg = _scalar_assignment_sdfg("x[0]")
+    sdfg.add_symbol("__ad_sym_tape_scale", dace.int32)
+    sdfg.add_array("__ad_sym_sp_scale", [1], dace.int32)
+    backward = dace.SDFG("interstate_dtype_backward")
+    backward.add_constant("__ad_sym_tape_scale_0", 13)
+    backward.add_constant("__ad_sym_sp_arr_scale", 14)
+
+    generator = BackwardPassGenerator(
+        sdfg=sdfg, backward_sdfg=backward, required_gradients=["x"], given_gradients=["y"]
+    )
+    generator.backward()
+    for graph in (sdfg, backward):
+        graph.validate()
+        assert graph.arrays["__ad_sym_tape_scale_1"].dtype == dace.float64
+        assert graph.symbols["__ad_sym_sp_scale_0"] == dace.int64
+        assert graph.arrays["__ad_sym_sp_arr_scale_0"].dtype == dace.int64
+
+
 if __name__ == "__main__":
     test_interstate_assignment_in_loop(False, True)
     test_interstate_symbol_reassigned_multiple_times()
@@ -583,3 +626,5 @@ if __name__ == "__main__":
     test_interstate_unsafe_nested_bound("K*i + 50")
     test_interstate_affine_nested_bound()
     test_interstate_multiple_loop_updates()
+    test_interstate_unknown_dtype()
+    test_interstate_tape_name_collisions()

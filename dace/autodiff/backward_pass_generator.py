@@ -580,22 +580,6 @@ class BackwardPassGenerator:
                 data=dace.InterstateEdge(condition=leftover_iterations_condition),
             )
 
-    def _infer_interstate_symbol_dtype(
-        self, sym: str, edges: list[tuple[dstate.ControlFlowRegion, dstate.Edge]]
-    ) -> dtypes.typeclass:
-        """Infer the DaCe dtype of a symbol assigned on forward interstate edges."""
-        if sym in self.sdfg.symbols:
-            return self.sdfg.symbols[sym]
-        for _, edge in edges:
-            target = edge.dst
-            while isinstance(target, dstate.ControlFlowRegion) and target.start_block is not None:
-                target = target.start_block
-            if isinstance(target, SDFGState):
-                inferred = target.defined_symbols().get(sym)
-                if isinstance(inferred, dtypes.typeclass) and inferred.type is not None:
-                    return inferred
-        return dtypes.int64
-
     @staticmethod
     def _compute_edge_execution_bound(edge: dstate.Edge[dace.InterstateEdge], allowed_syms: set[str]) -> int | sp.Expr:
         """Bound the number of executions of a forward interstate edge."""
@@ -653,6 +637,15 @@ class BackwardPassGenerator:
         w = state.add_write(arr_name)
         state.add_edge(t, "__val", w, None, Memlet(f"{arr_name}[{idx_expr}]"))
 
+    def _new_tape_name(self, base: str) -> str:
+        """Choose a name unused by arrays, symbols and constants in both passes."""
+        name = base
+        suffix = 0
+        while self.sdfg.is_name_used(name) or self.backward_sdfg.is_name_used(name):
+            name = f"{base}_{suffix}"
+            suffix += 1
+        return name
+
     def _add_tape_array(self, name: str, shape: list[int | sp.Expr], dtype: dtypes.typeclass) -> None:
         top_level_separate = self.separate_sdfgs and self.sdfg.parent_sdfg is None
         self.sdfg.add_array(name, shape, dtype, transient=not top_level_separate)
@@ -670,11 +663,10 @@ class BackwardPassGenerator:
         saved values are popped in reverse order so every reversed state and loop sees the exact symbol values that
         were active in its corresponding forward execution.
         """
-        fwd_blocks = set(self.reversed_states_map.keys()) | set(self.reversed_loops_map.keys())
-        assigned_edges: list[tuple[dstate.ControlFlowRegion, dstate.Edge]] = [
-            (cfg, edge)
-            for cfg in list(self.sdfg.all_control_flow_regions())
-            for edge in list(cfg.edges())
+        fwd_blocks = self.reversed_states_map.keys() | self.reversed_loops_map.keys()
+        assigned_edges = [
+            edge
+            for edge in self.sdfg.all_interstate_edges()
             if edge.data.assignments and edge.src in fwd_blocks and edge.dst in fwd_blocks
         ]
 
@@ -686,58 +678,50 @@ class BackwardPassGenerator:
         original_free_symbols = set(self.sdfg.free_symbols)
         allowed_bound_syms = original_free_symbols | set(self.sdfg.constants.keys())
 
-        # Group edges by symbol to determine each symbol's dtype and tape capacity.
-        edges_by_sym: dict[str, list[tuple[dstate.ControlFlowRegion, dstate.Edge]]] = {}
-        for cfg, edge in assigned_edges:
+        # Each execution pushes one value for every symbol assigned on the edge.
+        capacities: dict[str, int | sp.Expr] = {}
+        for edge in assigned_edges:
+            bound = self._compute_edge_execution_bound(edge, allowed_bound_syms)
             for sym in edge.data.assignments:
-                edges_by_sym.setdefault(sym, []).append((cfg, edge))
+                capacities[sym] = capacities.get(sym, 0) + bound
 
-        taped_syms = sorted(edges_by_sym.keys())
-        existing_arrays = set(self.sdfg.arrays.keys()) | set(self.backward_sdfg.arrays.keys())
-        existing_symbols = set(self.sdfg.symbols.keys()) | set(self.backward_sdfg.symbols.keys())
-
-        sym_dtypes: dict[str, dtypes.typeclass] = {}
-        tape_names: dict[str, str] = {}
-        sp_names: dict[str, str] = {}
-        sp_arr_names: dict[str, str] = {}
-
+        # defined_symbols() scans all interstate edges. Register every assigned symbol before naming the tapes.
+        taped_syms = sorted(capacities)
+        inferred = self.state_order[0].defined_symbols() if self.state_order else {}
         for sym in taped_syms:
-            dtype = self._infer_interstate_symbol_dtype(sym, edges_by_sym[sym])
-            sym_dtypes[sym] = dtype
+            dtype = self.sdfg.symbols.get(sym, inferred.get(sym))
+            if not isinstance(dtype, dtypes.typeclass) or dtype.type is None:
+                raise AutoDiffException(f"Cannot infer dtype of interstate symbol '{sym}'")
             if sym not in self.sdfg.symbols:
                 self.sdfg.add_symbol(sym, dtype)
             if self.separate_sdfgs and sym not in self.backward_sdfg.symbols:
                 self.backward_sdfg.add_symbol(sym, dtype)
 
-            capacity: int | sp.Expr = 1 if self.separate_sdfgs else 0
-            for _, edge in edges_by_sym[sym]:
-                capacity = capacity + self._compute_edge_execution_bound(edge, allowed_bound_syms)
+        tape_names: dict[str, str] = {}
+        sp_names: dict[str, str] = {}
+        sp_arr_names: dict[str, str] = {}
+        for sym in taped_syms:
+            capacity = capacities[sym]
+            if self.separate_sdfgs:
+                capacity += 1  # Transfer the final symbol value in the last slot.
             if isinstance(capacity, sp.Expr):
                 capacity = symbolic.simplify(capacity)
                 if capacity.is_number and capacity.is_integer:
                     capacity = int(capacity)
 
-            tape_name = dace.utils.find_new_name(f"__ad_sym_tape_{sym}", existing_arrays)
-            existing_arrays.add(tape_name)
-            tape_names[sym] = tape_name
+            tape_names[sym] = self._new_tape_name(f"__ad_sym_tape_{sym}")
+            self._add_tape_array(tape_names[sym], [capacity], self.sdfg.symbols[sym])
 
-            sp_name = dace.utils.find_new_name(f"__ad_sym_sp_{sym}", existing_symbols)
-            existing_symbols.add(sp_name)
-            sp_names[sym] = sp_name
-
-            self.sdfg.add_symbol(sp_name, dtypes.int64)
+            sp_names[sym] = self._new_tape_name(f"__ad_sym_sp_{sym}")
+            self.sdfg.add_symbol(sp_names[sym], dtypes.int64)
             if self.separate_sdfgs:
-                self.backward_sdfg.add_symbol(sp_name, dtypes.int64)
-
-            self._add_tape_array(tape_name, [capacity], dtype)
-            if self.separate_sdfgs:
-                sp_arr_name = dace.utils.find_new_name(f"__ad_sym_sp_arr_{sym}", existing_arrays)
-                existing_arrays.add(sp_arr_name)
-                sp_arr_names[sym] = sp_arr_name
-                self._add_tape_array(sp_arr_name, [1], dtypes.int64)
+                self.backward_sdfg.add_symbol(sp_names[sym], dtypes.int64)
+                sp_arr_names[sym] = self._new_tape_name(f"__ad_sym_sp_arr_{sym}")
+                self._add_tape_array(sp_arr_names[sym], [1], dtypes.int64)
 
         # Split each forward edge assigning symbols with a push state, and its mirrored backward edge with a pop state.
-        for cfg, fwd_edge in assigned_edges:
+        for fwd_edge in assigned_edges:
+            cfg = fwd_edge.src.parent_graph
             bwd_edge = self._get_backward_state_edge(fwd_edge)
             bwd_cfg = bwd_edge.dst.parent_graph
 
@@ -773,7 +757,7 @@ class BackwardPassGenerator:
         for sym in taped_syms:
             init_assignments[sp_names[sym]] = "0"
             if sym not in original_free_symbols:
-                init_assignments[sym] = self._zero_literal_for_dtype(sym_dtypes[sym])
+                init_assignments[sym] = self._zero_literal_for_dtype(self.sdfg.symbols[sym])
 
         self.sdfg.add_state_before(
             self.sdfg.start_block,
