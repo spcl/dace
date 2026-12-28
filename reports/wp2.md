@@ -53,7 +53,9 @@ Defects that the plan does not mention and that the change made visible or that 
   the two analyses. Programs that must stay native are checked for callbacks.
 - Changed: `python_semantics_test.py::test_modified_sequence_is_an_error` expected the deleted error. It is now
   `test_modified_sequence` and compares the result with CPython.
-- `expected_failures.txt`: removed all 36 lines of WP2 and `augassign_index_evaluated_once` (WP8). `rebinding_types` and
+- `expected_failures.txt`: removed all 36 lines of WP2 and the lines of
+  `augassign_index_evaluated_once` (WP8), `shape_attributes__10` (WP10), `slices_and_objects__1` and `rebinding_types__0`,
+  which pass now. `rebinding_types` and
   `rebinding_types__1` are now `wrong` instead of `rejected`.
 
 ## For other packages
@@ -84,3 +86,37 @@ Defects that the plan does not mention and that the change made visible or that 
 - `DaceProgram` analyzes its parameters once. If a function that it calls is replaced later, the result can be outdated.
 - List arguments that the program does not modify are still arrays, so `values + values` adds their elements.
 - Programs return lists that never change as tuples or arrays, as before (WP9).
+
+## Verification
+
+Probe suite, all 497 probes, `-j 1`, `--compare baseline.jsonl`: 58 changed, **0 regressed**. 250 `ok` became 290.
+This run used a snapshot of the branch from before `d20018f5f` ("Do not create lists separately ..."). With the final
+frontend code, only the 17 acceptance probes, the 5 "stay ok" probes and 4 others were run again; all are `ok`.
+
+Probes flipped to `ok` (40): all 17 of the acceptance list, all split probes of `list_ops`, `list_aliasing`,
+`augassign_side_effect_index`, `python_objects_through_native_code`, `callback_returns_varying_types__0`,
+`data_dependent_sizes__4`, and `augassign_index_evaluated_once`, `shape_attributes__10`, `slices_and_objects__1`,
+`rebinding_types__0`.
+
+Status got worse: `rebinding_types` and `rebinding_types__1`, `rejected` to `wrong` (silent garbage, see WP7 above). **WP7 has
+to be merged to fix this.**
+
+Callback count of probes that were `ok`: `callback_returns_varying_types__1`, `__2` and `data_dependent_sizes__0` to `__3` and
+`__5` to `__7` have one more, which creates the list that the program appends to. The two others in the full run
+(`dict_ops`, `itertools_functools`) have their previous count again with the final code.
+
+Existing tests:
+
+- `tests/python_frontend/nextgen` without `differential`, once, on the snapshot: 1318 passed, 17 failed.
+  - 8 in `callback_settings_test.py` need BLAS and 6 in `object_receiver_test.py` need `mpi4py`, which are not installed here.
+  - `function_call_region_test.py::test_representation_of_calls[False-True]` was a regression. It is fixed and passes.
+  - `parallel_parsing_test.py::test_nested_workers_share_the_limit[WorkerKind.PROCESS]` passes when it runs alone. It
+    compares how many workers overlap, so the load of the machine is the likely cause. This was not confirmed.
+  - `test_modified_sequence_is_an_error` expected the deleted error (see "Tests").
+- 18 files of `tests/python_frontend` and `tests/numpy` (loops, unrolling, methods, Python objects, assignments, indexing,
+  array creation) with the final code: 301 passed, 5 skipped, 2 failed (`test_gpu_callback` needs `cupy`, `test_rgf` BLAS).
+- `wp2_sequences`, `callback_budget`, `python_semantics`, `iterator` and `callback_execution` of the `nextgen` directory with the
+  final code: 190 passed, 1 expected failure.
+
+Not run: the complete `nextgen` directory with the final code, the other files of `tests/python_frontend` and `tests/numpy`,
+`tests/schedule_tree`, `probe_test.py`, and the environment failures on the base commit. The first item is left to the lead.

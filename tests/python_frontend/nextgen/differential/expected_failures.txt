@@ -179,10 +179,8 @@ generators__3                                        rejected     WP4
 generators__4                                        rejected     WP4
 import_inside_function__0                            rejected     WP9
 import_inside_function__1                            rejected     WP9
-rebinding_types__0                                   rejected     WP7,WP3
 rebinding_types__1                                   wrong        WP7,WP3
 slices_and_objects__0                                rejected     WP11
-slices_and_objects__1                                rejected     WP11
 slices_and_objects__2                                rejected     WP11
 slices_and_objects__4                                rejected     WP9
 tuple_ops__0                                         rejected     WP9
@@ -222,7 +220,6 @@ runtime_sized_creation__7                            rejected     WP9
 scalar_extraction_types__0                           rejected     WP9
 scalar_extraction_types__1                           rejected     WP11
 scalar_extraction_types__5                           rejected     WP9
-shape_attributes__10                                 rejected     WP10
 shape_attributes__5                                  rejected     WP9
 shape_attributes__6                                  rejected     WP9
 shape_attributes__7                                  rejected     WP9
