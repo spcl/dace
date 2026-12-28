@@ -5,9 +5,6 @@ from ordered_set import OrderedSet
 
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion
 
-#: Array names longer than this are left out of the IR dump.
-PRINT_NAMES = 500
-
 
 class OffloadingIRNode:
     # INVARIANT: IR-trees are always DAGs
@@ -43,28 +40,6 @@ class OffloadingIRNode:
             f"node {self.debug_name} of type {self.type} has close {self.close}"
         )
 
-    def __repr__(self) -> str:
-        return self._get_str(OrderedSet(), -4)
-
-    def __str__(self) -> str:
-        return self.__repr__()
-
-    def _get_str(self, visited_set: OrderedSet["OffloadingIRNode"], len_before: int) -> str:
-        s = f"{self.debug_name}:"
-        spaces = 40 - (len_before + len(s))
-        cpu = sorted(name for name in self.cpu_set if len(name) <= PRINT_NAMES)
-        gpu = sorted(name for name in self.gpu_set if len(name) <= PRINT_NAMES)
-        s += spaces * " " + f"cpu = {cpu}, gpu = {gpu}\n"
-
-        if self in visited_set:
-            return s
-        visited_set.add(self)
-
-        next_list = sorted(self.next, key=lambda x: x.debug_name)
-        for next in next_list:
-            s += f"{self.debug_name} => {next._get_str(visited_set, len(self.debug_name))}"
-        return s
-
     def is_open_node(self) -> bool:
         return self.type in [OffloadingIRNode.OPEN, OffloadingIRNode.OPEN_LOOP, OffloadingIRNode.OPEN_COND]
 
@@ -74,18 +49,8 @@ class OffloadingIRNode:
     def get_all_tails(self) -> list["OffloadingIRNode"]:
         assert self.is_open_node()
 
-        # ITERATIVE, and it has to be: the IR is one node per state and per interstate edge, so the
-        # chain is as long as the program has blocks and a recursive walk overran Python's stack on
-        # the first application-sized graph it met (CloudSC, ~2k blocks -- "RecursionError: maximum
-        # recursion depth exceeded" out of ``apply_gpu_transformations``, which is where the whole
-        # GPU canonicalization of that kernel stopped). Children are pushed REVERSED so they pop in
-        # ``node.next`` order, and a node that reaches the close node contributes itself and none of
-        # its remaining children.
-        #
-        # Each node is walked ONCE. Every conditional in the section is a diamond whose arms meet
-        # again at its close node, so walking the section once per ROUTE doubles the work per
-        # conditional in a row: ls3df_scf's SCF loop holds 48 of them, 2^48 routes, and the canon
-        # GPU offload never finished. How many routes there are is :meth:`has_one_route`'s question.
+        # Iterative, each node once: the chain is as long as the program has blocks, and a conditional doubles the routes.
+        # Children are pushed reversed, so they pop in ``node.next`` order. A tail gives none of its other children.
         result: list[OffloadingIRNode] = []
         seen: set = set()
         stack: list[OffloadingIRNode] = [self]

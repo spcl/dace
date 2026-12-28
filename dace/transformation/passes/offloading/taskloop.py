@@ -23,11 +23,6 @@ def is_computation(node: nodes.Node) -> bool:
     return isinstance(node, (nodes.Tasklet, nodes.LibraryNode))
 
 
-def is_copy_or_fill_libnode(node: nodes.Node) -> bool:
-    """Moves or initializes only; a type test, since nothing carries GPU storage yet."""
-    return isinstance(node, (CopyLibraryNode, FillLibraryNode))
-
-
 def is_device_wide_libnode(node: nodes.Node, state: SDFGState | None = None) -> bool:
     """A library node whose expansion is a call only host code can issue.
 
@@ -39,7 +34,7 @@ def is_device_wide_libnode(node: nodes.Node, state: SDFGState | None = None) -> 
     Given its ``state``, a node whose operands are all ``SMALL`` (:func:`~dace.libraries.standard.block_reduce.small_operands`) is
     per-iteration work too: a thread runs it whole, as the in-kernel lowering selection gives it.
     """
-    if not isinstance(node, nodes.LibraryNode) or is_copy_or_fill_libnode(node):
+    if not isinstance(node, nodes.LibraryNode) or isinstance(node, (CopyLibraryNode, FillLibraryNode)):
         return False
     expansion = type(node).implementations.get(node.implementation or type(node).default_implementation)
     if expansion is not None and expansion.runs_inside_kernel:

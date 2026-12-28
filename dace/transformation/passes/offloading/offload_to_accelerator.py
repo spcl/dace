@@ -76,8 +76,7 @@ from dace.transformation.passes.offloading.offloading_helpers import (
     add_fallthrough_branches,
     callback_symbol_names,
     enclosing_kernel,
-    get_data_used_by_incoming_access_nodes,
-    get_data_used_by_outgoing_access_nodes,
+    get_data_used_by_access_nodes,
     get_new_map_identifiers,
     get_schedule,
     has_GPU_schedule,
@@ -534,16 +533,17 @@ class OffloadToAccelerator(ppl.Pass):
             scopes = state.scope_dict()
             for node in state.nodes():
                 if isinstance(node, (nodes.MapExit, nodes.LibraryNode)) and has_GPU_schedule(node):
-                    through_the_exit |= get_data_used_by_outgoing_access_nodes(
-                        sdfg, state, node, include_scalars=True, ordering=False, through_copies=False
+                    through_the_exit |= get_data_used_by_access_nodes(
+                        sdfg, state, node, downstream=True, include_scalars=True, ordering=False, through_copies=False
                     )
                     # A kernel inside a host map writes through that map's exit to the scalar.
                     for edge in state.out_edges(node):
                         if isinstance(edge.dst, nodes.MapExit) and not edge.data.is_empty():
-                            through_the_exit |= get_data_used_by_outgoing_access_nodes(
+                            through_the_exit |= get_data_used_by_access_nodes(
                                 sdfg,
                                 state,
                                 state.memlet_path(edge)[-1].dst,
+                                downstream=True,
                                 include_scalars=True,
                                 ordering=False,
                                 through_copies=False,
@@ -707,7 +707,7 @@ class OffloadToAccelerator(ppl.Pass):
         existing = OrderedSet(sdfg.all_control_flow_blocks())
         self.create_interstate_copy(sdfg, None, sdfg.start_block, moved | duplicated, to_gpu=False)
 
-        rename = {name: self._get_host_name(name) for name in moved}
+        rename = {name: twin_name(name, "host") for name in moved}
         for block in existing:
             if isinstance(block, SDFGState):
                 self._insert_copy_names_in_state(block, rename)
@@ -766,12 +766,12 @@ class OffloadToAccelerator(ppl.Pass):
             return
 
         self._entry_copy_state = entry
-        self._entry_host_copies |= OrderedSet(self._get_host_name(name) for name in moved | duplicated)
+        self._entry_host_copies |= OrderedSet(twin_name(name, "host") for name in moved | duplicated)
         # Read on both sides and written by neither: one entry copy serves all host reads (per-state renaming).
         self._read_only_duplicates |= duplicated
         for name, edges in loads.items():
             for state, edge in edges:
-                self.load_from_host(sdfg, entry, state, edge, self._get_host_name(name))
+                self.load_from_host(sdfg, entry, state, edge, twin_name(name, "host"))
         for name, edges in once.items():
             for state, edge in edges:
                 self.load_from_host(sdfg, entry, state, edge, name)
@@ -916,7 +916,9 @@ class OffloadToAccelerator(ppl.Pass):
         # Names already converted; signature descriptors are staged beside the ABI array and copied, so
         # track attempts or they are requested forever.
         attempted: OrderedSet[str] = OrderedSet()
-        entries = self.separate_returns_and_refresh_scopes(sdfg)
+        entries = separate_early_returns(sdfg)
+        if entries:  # the cached scopes predate the new entry states
+            self.cache_scopes(sdfg)
         # An empty conditional arm falls through with the locations the conditional was entered with.
         fallthroughs = add_fallthrough_branches(sdfg)
         self._fallthrough_entries = OrderedSet(required(arm.start_block) for _, arm in fallthroughs)
@@ -959,7 +961,7 @@ class OffloadToAccelerator(ppl.Pass):
                 name
                 for name in (all_len1arrays - gpu_written) - attempted
                 # An argument copied to the host is read there already: staging it as a scalar copies it twice
-                if not name.startswith("__return") and self._get_host_name(name) not in self._entry_host_copies
+                if not name.startswith("__return") and twin_name(name, "host") not in self._entry_host_copies
             }
             attempted |= to_len1_arrays | to_scalars
             # Track what conversions REWROTE, not requests: declined descriptors stay declined each round,
@@ -1002,27 +1004,11 @@ class OffloadToAccelerator(ppl.Pass):
                 "the graph for more rounds than there are containers to move"
             )
 
-        def assert_no_scalars(node: OffloadingIRNode):
-            scalars = OrderedSet(data_name for data_name in node.gpu_set | node.cpu_set if is_scalar(data_name, sdfg))
-            assert not scalars, (
-                f"scalars {scalars} found in {node.debug_name}\n\tgpu: {node.gpu_set}\n\tcpu: {node.cpu_set}"
-            )
-
-        traverse_IR(sdfgIR, assert_no_scalars)
-
         # step 5: insert copies based on IR
         self.eval_IR(sdfg, sdfgIR)
         self.drop_copies_of_unchanged_data(sdfg)
         remove_empty_return_entries(entries)
         remove_empty_fallthrough_branches(fallthroughs)
-
-    def separate_returns_and_refresh_scopes(self, sdfg: SDFG) -> list[tuple[ControlFlowRegion, SDFGState]]:
-        """Give each return its own entry state, so the copy-backs an early return needs run on its path."""
-        entries = separate_early_returns(sdfg)
-        if entries:
-            # Analysis reads cached scopes predating the new entry states.
-            self.cache_scopes(sdfg)
-        return entries
 
     def initialize_device_tables_on_the_device(self, sdfg: SDFG) -> None:
         """Fill host-initialized tables with one size-1 kernel per state when a later kernel reads them.
@@ -1115,7 +1101,7 @@ class OffloadToAccelerator(ppl.Pass):
     ) -> OrderedSet[nodes.Tasklet]:
         """Clone the fill of ``name`` onto a device twin, point ``twin_states`` at it, return the clones;
         the twin takes the copy analysis's device name."""
-        twin = self._get_gpu_name(name)
+        twin = twin_name(name, "gpu")
         desc = deepcopy(sdfg.arrays[name])
         desc.storage = dtypes.StorageType.GPU_Global
         sdfg.add_datadesc(twin, desc)
@@ -1875,16 +1861,16 @@ class OffloadToAccelerator(ppl.Pass):
                 for n in state.data_nodes():
                     if n.data == data_name:
                         if is_out_edge:
-                            return get_data_used_by_outgoing_access_nodes(sdfg, state, n)
-                        return get_data_used_by_incoming_access_nodes(sdfg, state, n)
+                            return get_data_used_by_access_nodes(sdfg, state, n, downstream=True)
+                        return get_data_used_by_access_nodes(sdfg, state, n, downstream=False)
 
             elif is_scalar(data_name, sdfg):  # might be a scalar access of an array slice
                 if is_out_edge:
                     if isinstance(edge.dst, nodes.AccessNode):
-                        return get_data_used_by_outgoing_access_nodes(sdfg, state, edge.dst)
+                        return get_data_used_by_access_nodes(sdfg, state, edge.dst, downstream=True)
                 else:
                     if isinstance(edge.src, nodes.AccessNode):
-                        return get_data_used_by_incoming_access_nodes(sdfg, state, edge.src)
+                        return get_data_used_by_access_nodes(sdfg, state, edge.src, downstream=False)
 
             elif is_stream(data_name, sdfg):
                 # A Stream has its own device push/pop protocol and codegen allocation; it is not placed or copied here.
@@ -1944,8 +1930,8 @@ class OffloadToAccelerator(ppl.Pass):
             arrays |= self.get_arrays_used_by_edge(sdfg, state, e, True)
 
         # neighbouring access nodes
-        arrays |= get_data_used_by_incoming_access_nodes(sdfg, state, node)
-        arrays |= get_data_used_by_outgoing_access_nodes(sdfg, state, node)
+        arrays |= get_data_used_by_access_nodes(sdfg, state, node, downstream=False)
+        arrays |= get_data_used_by_access_nodes(sdfg, state, node, downstream=True)
 
         return arrays
 
@@ -1962,24 +1948,13 @@ class OffloadToAccelerator(ppl.Pass):
         def _add_data(
             data_name: str, gpu_set: OrderedSet[str], cpu_set: OrderedSet[str], is_gpu: bool, host_level: bool = False
         ) -> None:
-            if data_name in gpu_set:  # has already been accessed on GPU
-                if not is_gpu:  # is now accessed on CPU
-                    if host_level:
-                        # A launcher staging on the host for a kernel is a hybrid state, not an error.
-                        cpu_set.add(data_name)
-                        return
-                    raise RuntimeError(
-                        f"GPU->CPU inside a map ({data_name}): an inner sequential map still runs as a kernel, so "
-                        "data under a GPU map has to stay on the GPU"
-                    )
-
-            elif data_name in cpu_set:  # has already been accessed on CPU
-                if is_gpu:  # is now accessed on GPU
-                    gpu_set.add(data_name)
-
-            else:
-                assert isinstance(data_name, str), f"{data_name} -> {data_name.__class__.__name__}"
-                (gpu_set if is_gpu else cpu_set).add(data_name)
+            # A launcher staging on the host for a kernel is a hybrid state, not an error.
+            if data_name in gpu_set and not is_gpu and not host_level:
+                raise RuntimeError(
+                    f"GPU->CPU inside a map ({data_name}): an inner sequential map still runs as a kernel, so "
+                    "data under a GPU map has to stay on the GPU"
+                )
+            (gpu_set if is_gpu else cpu_set).add(data_name)
 
         # main work horse, can recurse to nested maps
         def _recursive_helper(
@@ -2000,9 +1975,9 @@ class OffloadToAccelerator(ppl.Pass):
             map_nodes = [n for n, parent in self._cached_scopes[state].items() if parent is map_entry]
 
             # input & output nodes
-            input_and_output = get_data_used_by_incoming_access_nodes(
-                sdfg, state, map_entry
-            ) | get_data_used_by_outgoing_access_nodes(sdfg, state, state.exit_node(map_entry))
+            input_and_output = get_data_used_by_access_nodes(
+                sdfg, state, map_entry, downstream=False
+            ) | get_data_used_by_access_nodes(sdfg, state, state.exit_node(map_entry), downstream=True)
             if launcher:
                 pass  # transparent for now, resolved below once the body has spoken
             elif is_gpu:
@@ -2018,20 +1993,12 @@ class OffloadToAccelerator(ppl.Pass):
                 elif isinstance(node, nodes.AccessNode):  # find accessed arrays -> add
                     # Staging between a launcher and a kernel says nothing about where data belongs.
                     if not host_level:
-                        for name in get_data_used_by_outgoing_access_nodes(sdfg, state, node):
+                        for name in get_data_used_by_access_nodes(sdfg, state, node, downstream=True):
                             _add_data(name, gpu_set, cpu_set, is_gpu, host_level)
 
                 elif isinstance(node, nodes.Tasklet):  # find accessed arrays -> add
                     for name in self.get_arrays_used_by_node(sdfg, state, node):
                         _add_data(name, gpu_set, cpu_set, is_gpu, host_level)
-
-                elif isinstance(node, (ControlFlowRegion)):
-                    g, c = self.get_data_locations_of_cfregion(sdfg, node)
-                    if not is_gpu:
-                        gpu_set |= g
-                        cpu_set |= c
-                    else:
-                        gpu_set |= g | c
 
                 elif isinstance(node, nodes.LibraryNode):
                     # Launched from the host, reading device memory: the schedule around it says nothing.
@@ -2096,9 +2063,9 @@ class OffloadToAccelerator(ppl.Pass):
                 continue
             # A view bound to the body places its aliased array; a view itself has no storage.
             if is_view(name, sdfg) and edge.dst is node and isinstance(edge.src, nodes.AccessNode):
-                names = get_data_used_by_incoming_access_nodes(sdfg, state, edge.src)
+                names = get_data_used_by_access_nodes(sdfg, state, edge.src, downstream=False)
             elif is_view(name, sdfg) and edge.src is node and isinstance(edge.dst, nodes.AccessNode):
-                names = get_data_used_by_outgoing_access_nodes(sdfg, state, edge.dst)
+                names = get_data_used_by_access_nodes(sdfg, state, edge.dst, downstream=True)
             elif is_array(name, sdfg):
                 names = OrderedSet([name])
             else:
@@ -2150,10 +2117,6 @@ class OffloadToAccelerator(ppl.Pass):
             # a nested SDFG at the top of a state is host code holding its own maps
             elif isinstance(node, nodes.NestedSDFG):
                 g, c = self.get_data_locations_of_nested_sdfg(sdfg, state, node)
-
-            # recurse if nested
-            elif isinstance(node, ControlFlowRegion):
-                g, c = self.get_data_locations_of_cfregion(sdfg, node)
 
             # all else is definitely on CPU
             elif isinstance(node, nodes.Tasklet):  # outside a map scope (else handled by locations_of_map) -> cpu
@@ -2217,13 +2180,7 @@ class OffloadToAccelerator(ppl.Pass):
         gpu_set: OrderedSet[str] = OrderedSet()
         cpu_set: OrderedSet[str] = OrderedSet()
 
-        # get array accesses in condition
-        for memlet in block.get_meta_read_memlets():
-            if not memlet:
-                continue
-            data_name = memlet.data
-            if memlet.data in sdfg.arrays and is_array(data_name, sdfg):
-                cpu_set.add(memlet.data)
+        cpu_set |= OrderedSet(name for name in header_reads(block) if is_array(name, sdfg))
 
         # add array accesses in branches
         sides = [(branch, *self.get_data_locations_of_cfregion(sdfg, branch)) for _, branch in block.branches]
@@ -2241,14 +2198,7 @@ class OffloadToAccelerator(ppl.Pass):
         return gpu_set, cpu_set
 
     def get_data_locations_of_loop(self, sdfg: SDFG, loop: LoopRegion) -> tuple[OrderedSet[str], OrderedSet[str]]:
-        # get array accesses in init_statement, update_statement, and loop_condition
-        cpu_set: OrderedSet[str] = OrderedSet()
-        for memlet in loop.get_meta_read_memlets():
-            if not memlet:
-                continue
-            data_name = memlet.data
-            if data_name in sdfg.arrays and is_array(data_name, sdfg):
-                cpu_set.add(data_name)
+        cpu_set: OrderedSet[str] = OrderedSet(name for name in header_reads(loop) if is_array(name, sdfg))
 
         # add array accesses in loop body
         gpu_set, c = self.get_data_locations_of_cfregion(sdfg, loop)
@@ -2381,44 +2331,24 @@ class OffloadToAccelerator(ppl.Pass):
                 curr_node.append_node(outer_node)
                 curr_node = outer_node
 
-                # if else
+                meta_data = header_reads(block)
+                if meta_data:
+                    curr_node = OffloadingIRNode.new_state_node(block, cpu_set=meta_data, gpu_set=OrderedSet())
+                    outer_node.append_node(curr_node)
+
                 if isinstance(block, ConditionalBlock):
-                    cond_block: ConditionalBlock = block
-
-                    # branch condition
-                    meta_data = OrderedSet(
-                        memlet.data for memlet in cond_block.get_meta_read_memlets() if memlet.data in sdfg.arrays
-                    )
-                    if meta_data:
-                        meta_data_node = OffloadingIRNode.new_state_node(block, cpu_set=meta_data, gpu_set=OrderedSet())
-                        curr_node.append_node(meta_data_node)
-                        curr_node = meta_data_node
-
                     # parse branches and connect each branch to close node
-                    for _, branch in cond_block.branches:
+                    for _, branch in block.branches:
                         branch_end: OffloadingIRNode = self._parse_to_IR(sdfg, branch, curr_node)
                         # TODO: FIND ALL TAILS
                         branch_end.append_node(required(outer_node.close))
 
                 # loop
                 elif isinstance(block, LoopRegion):
-                    loop: LoopRegion = block
-
-                    # add meta data node if needed
-                    meta_data = OrderedSet(
-                        memlet.data for memlet in loop.get_meta_read_memlets() if memlet.data in sdfg.arrays
-                    )
-                    if meta_data:
-                        meta_data_node = OffloadingIRNode.new_state_node(block, cpu_set=meta_data, gpu_set=OrderedSet())
-                        curr_node.append_node(meta_data_node)
-                        curr_node = meta_data_node
-
                     # parse body and connect to loop close node
                     # TODO: FIND ALL TAILS
                     jumps_before = len(self._loop_jump_entries)
-                    curr_node = self._parse_to_IR(
-                        sdfg, loop, curr_node
-                    )  # linked list representing all internal nodes of loop
+                    curr_node = self._parse_to_IR(sdfg, block, curr_node)
                     curr_node.append_node(required(outer_node.close))
                     # break/continue skips the body's tail copies; the entering state must reach the loop-end
                     # locations itself. Inner loops handled their jumps already.
@@ -2436,7 +2366,8 @@ class OffloadToAccelerator(ppl.Pass):
                     raise RuntimeError(f"Unknown block type: {block} of type {block.__class__.__name__}")
 
                 # finish container
-                self._populate_container_node_sets(outer_node)
+                self.__populate_open_node_sets(outer_node)
+                self.__populate_close_node_sets(outer_node)
                 curr_node = required(outer_node.close)
 
         # TODO: FIND ALL TAILS?
@@ -2466,12 +2397,8 @@ class OffloadToAccelerator(ppl.Pass):
         if stuck:
             raise RuntimeError(f"the offloading IR is not a DAG: {stuck} are never reached by all predecessors")
 
-    def _populate_container_node_sets(self, IR: OffloadingIRNode):
-        self.__populate_open_node_sets(IR)
-        self.__populate_close_node_sets(IR)
-
     def __populate_open_node_sets(self, IR: OffloadingIRNode):
-        assert IR.is_open_node(), str(IR)
+        assert IR.is_open_node(), IR.debug_name
 
         # No or multiple direct children: leave sets empty and propagate later. An added fall-through arm has
         # no say in entry location; the conditional is placed for its one real arm.
@@ -2535,10 +2462,10 @@ class OffloadToAccelerator(ppl.Pass):
         IR.cpu_set = OrderedSet(array_name for array_name in location_on_gpu if not location_on_gpu[array_name])
 
     def __populate_close_node_sets(self, IR: OffloadingIRNode):
-        assert IR.is_open_node(), str(IR)
+        assert IR.is_open_node(), IR.debug_name
 
         tails = IR.get_all_tails()
-        assert tails, f"{IR.debug_name} doesn't have any tails! {IR}"
+        assert tails, f"{IR.debug_name} has no tails"
 
         # Single route to the section's close: use the last known location of each used array; a conditional
         # inside counts as two routes even when its arms meet again.
@@ -2633,10 +2560,7 @@ class OffloadToAccelerator(ppl.Pass):
                 node.cpu_set.add(dst.data)
 
     def are_twins(self, a: str, b: str) -> bool:
-        return b in (self._get_host_name(a), self._get_gpu_name(a)) or a in (
-            self._get_host_name(b),
-            self._get_gpu_name(b),
-        )
+        return any(b == twin_name(a, side) or a == twin_name(b, side) for side in ("host", "gpu"))
 
     def _insert_copy_names_in_block(
         self, sdfg: SDFG, block: ControlFlowBlock, rename_dict: dict, interstate_only: bool = False
@@ -2651,7 +2575,7 @@ class OffloadToAccelerator(ppl.Pass):
                 # Renaming follows where an array BEGINS, not where this edge reads it; copies are inserted later.
                 for name in relevant_edge_arrays:
                     if sdfg.arrays[name].storage == dtypes.StorageType.GPU_Global:
-                        edge.data.replace(name, self._get_host_name(name))
+                        edge.data.replace(name, twin_name(name, "host"))
 
         # An EDGE node represents interstate edges reaching ``block`` (same block object as the state node);
         # do not let it fall through and apply a second rename to dataflow the state node already decided.
@@ -2695,12 +2619,12 @@ class OffloadToAccelerator(ppl.Pass):
                 if sdfg.arrays[name].storage in SCOPE_LOCAL_STORAGE:
                     continue
                 if not is_array_stored_on_GPU(sdfg, name):  # starts on CPU, but this access is on GPU
-                    rename_dict[name] = self._get_gpu_name(name)
+                    rename_dict[name] = twin_name(name, "gpu")
 
             for name in node.cpu_set:
                 assert name in sdfg.arrays
                 if is_array_stored_on_GPU(sdfg, name):  # starts on GPU, but this access is on CPU
-                    rename_dict[name] = self._get_host_name(name)
+                    rename_dict[name] = twin_name(name, "host")
 
             self._insert_copy_names_in_block(sdfg, node.block, rename_dict, node.type == OffloadingIRNode.EDGE)
 
@@ -2776,7 +2700,7 @@ class OffloadToAccelerator(ppl.Pass):
         deferred: dict[tuple[LoopRegion, str], list[tuple[Any, Any, bool]]] = {}
 
         def twin_of(name: str) -> str:
-            return self._get_host_name(name) if is_array_stored_on_GPU(sdfg, name) else self._get_gpu_name(name)
+            return twin_name(name, "host") if is_array_stored_on_GPU(sdfg, name) else twin_name(name, "gpu")
 
         def place_copy(before, after, array_names, to_gpu: bool):
             # Copies toward home only matter for a twin with writes: an unwritten twin still equals home,
@@ -2859,22 +2783,13 @@ class OffloadToAccelerator(ppl.Pass):
                 bottom = node.close  # INV: bottom.type == OffloadingIRNode.CLOSE
                 tails = OffloadingIRNode.get_all_tails(top)  # INV: all are STATE or CLOSE if there's a nested loop
 
-                gpu_copies = required(bottom).cpu_set & top.gpu_set
-
-                if gpu_copies:
-                    for tail in tails:
-                        if tail.type == OffloadingIRNode.CLOSE:  # and bottom.type == OffloadingIRNode.CLOSE:
-                            place_copy(required(tail.open).block, None, gpu_copies, to_gpu=True)
-                        else:
-                            place_copy(tail.block, None, gpu_copies, to_gpu=True)
-
-                cpu_copies = required(bottom).gpu_set & top.cpu_set
-                if cpu_copies:
-                    for tail in tails:
-                        if tail.type == OffloadingIRNode.CLOSE:
-                            place_copy(required(tail.open).block, None, cpu_copies, to_gpu=False)
-                        else:
-                            place_copy(tail.block, None, cpu_copies, to_gpu=False)
+                for names, to_gpu in (
+                    (required(bottom).cpu_set & top.gpu_set, True),
+                    (required(bottom).gpu_set & top.cpu_set, False),
+                ):
+                    for tail in tails if names else []:
+                        block = required(tail.open).block if tail.type == OffloadingIRNode.CLOSE else tail.block
+                        place_copy(block, None, names, to_gpu=to_gpu)
 
         self._correct_transient_storage_locations(sdfg, IR)
         self._insert_copy_names(sdfg, IR)
@@ -2949,59 +2864,19 @@ class OffloadToAccelerator(ppl.Pass):
 
             copy_state = target_graph.add_state_after(state1, label=label)
 
-        # 2) create the copy map with correct names
-        copy_map = {}
-        name: str
         for name in sorted(array_names):
-            assert name in sdfg.arrays
-
-            if is_array_stored_on_GPU(sdfg, name):  # original array is on GPU
-                if not to_gpu:  # copy goes to CPU: A -> A_host
-                    copy_map[name] = self._get_host_name(name)
-
-                else:  # copy goes to GPU: A_host -> A
-                    copy_map[self._get_host_name(name)] = name
-
-            else:  # original array is on CPU
-                if to_gpu:  # copy goes to GPU: A -> A_gpu
-                    copy_map[name] = self._get_gpu_name(name)
-
-                else:  # copy goes to CPU: A_gpu -> A
-                    copy_map[self._get_gpu_name(name)] = name
-
-        # 3) build all the copies inside the new state
-        for old_name, new_name in copy_map.items():
-            # a) if first copy of this array: register new copy array with sdfg
-            if new_name not in sdfg.arrays:
-                self._register_new_copy_transient(sdfg, new_name, old_name)
-            elif old_name not in sdfg.arrays:
-                self._register_new_copy_transient(
-                    sdfg,
-                    old_name,
-                    new_name,
-                    # In loops a copy-from can register before copy-to, leaving an unknown "old_name".
-                )
+            on_gpu = is_array_stored_on_GPU(sdfg, name)
+            twin = twin_name(name, "host" if on_gpu else "gpu")
+            if twin not in sdfg.arrays:
+                self._register_new_copy_transient(sdfg, twin, name)
+            source, target = (name, twin) if on_gpu != to_gpu else (twin, name)
 
             # A view needs the twin descriptor but no copy: it has no storage and re-derives from its container.
-            if isinstance(sdfg.arrays[old_name], data.View) or isinstance(sdfg.arrays[new_name], data.View):
+            if isinstance(sdfg.arrays[name], data.View):
                 continue
-
-            # c) add (Access Node -> Access Node) to state
-            copy_in = copy_state.add_access(old_name)
-            copy_out = copy_state.add_access(new_name)
-
-            src_desc = sdfg.arrays[old_name]
-            dst_desc = sdfg.arrays[new_name]
-            src_subset = subsets.Range.from_array(src_desc)
-            dst_subset = subsets.Range.from_array(dst_desc)
-
-            copy_memlet = Memlet(
-                data=old_name,
-                subset=src_subset,
-                other_subset=dst_subset,
-            )
-
-            copy_state.add_edge(copy_in, None, copy_out, None, copy_memlet)
+            whole = [subsets.Range.from_array(sdfg.arrays[side]) for side in (source, target)]
+            memlet = Memlet(data=source, subset=whole[0], other_subset=whole[1])
+            copy_state.add_edge(copy_state.add_access(source), None, copy_state.add_access(target), None, memlet)
 
         for name in optional:
             self.run_if_present(copy_state, name)
@@ -3032,7 +2907,7 @@ class OffloadToAccelerator(ppl.Pass):
             return False
         if before is entry:
             return True
-        twins = OrderedSet(self._get_host_name(name) for name in array_names)
+        twins = OrderedSet(twin_name(name, "host") for name in array_names)
         return (
             before is sdfg.start_block
             and isinstance(before, SDFGState)
@@ -3054,14 +2929,6 @@ class OffloadToAccelerator(ppl.Pass):
             sdfg.add_view(unknown_name, shape, dtype, **layout)
         else:
             sdfg.add_array(unknown_name, shape, dtype, transient=True, **layout)
-
-    def _get_host_name(self, name: str) -> str:
-        """Host-side copy of ``name``."""
-        return twin_name(name, "host")
-
-    def _get_gpu_name(self, name: str) -> str:
-        """Device-side copy of ``name``."""
-        return twin_name(name, "gpu")
 
     def twin_copies(self, sdfg: SDFG, state: SDFGState) -> list | None:
         """The edges of a state that only copies whole containers to or from their twins, each named once; else None."""
@@ -3150,19 +3017,6 @@ class OffloadToAccelerator(ppl.Pass):
 
     # OPTIMIZATION: a size-1 map is cheaper than the copies around host work beside a kernel
 
-    def _get_boundary_in_edges(self, state: SDFGState, node, bounded_set: AbstractSet[nodes.Node]):
-        # A list, not a set: the connector numbering below follows this order.
-        return [e for e in state.in_edges(node) if e.src not in bounded_set]
-
-    def _get_boundary_out_edges(self, state: SDFGState, node, bounded_set: AbstractSet[nodes.Node]):
-        return [e for e in state.out_edges(node) if e.dst not in bounded_set]
-
-    def _get_entry_nodes(self, state: SDFGState, bounded_set: AbstractSet[nodes.Node]):
-        return OrderedSet(node for node in bounded_set if all(e.src not in bounded_set for e in state.in_edges(node)))
-
-    def _get_exit_nodes(self, state: SDFGState, bounded_set: AbstractSet[nodes.Node]):
-        return OrderedSet(node for node in bounded_set if all(e.dst not in bounded_set for e in state.out_edges(node)))
-
     def _wrap_region_in_size1_map(
         self, state: SDFGState, region_nodes: AbstractSet[nodes.Node]
     ) -> tuple[nodes.MapEntry, nodes.MapExit] | None:
@@ -3173,66 +3027,31 @@ class OffloadToAccelerator(ppl.Pass):
             name=map_label, ndrange={map_param: "0:1"}, schedule=dtypes.ScheduleType.GPU_Device
         )
 
-        # MAP ENTRY
-        boundary_in_edges = []
-        for node in region_nodes:
-            boundary_in_edges += self._get_boundary_in_edges(state, node, region_nodes)
+        def route(edges: list[MultiConnectorEdge], scope: nodes.EntryNode | nodes.ExitNode, prefix: str) -> None:
+            index = 0
+            for edge in edges:
+                state.remove_edge(edge)
+                outer, inner = deepcopy(edge.data), deepcopy(edge.data)
+                # An empty memlet ORDERS; it carries no data and so may not carry a connector.
+                if edge.data.is_empty():
+                    state.add_nedge(edge.src, scope, outer)
+                    state.add_nedge(scope, edge.dst, inner)
+                    continue
+                into, out_of = f"IN_{prefix}_{index}", f"OUT_{prefix}_{index}"
+                scope.add_in_connector(into)
+                scope.add_out_connector(out_of)
+                index += 1
+                state.add_edge(edge.src, edge.src_conn, scope, into, outer)
+                state.add_edge(scope, out_of, edge.dst, edge.dst_conn, inner)
 
-        idx = 0
-        for edge in boundary_in_edges:
-            src, src_conn, dst, dst_conn = edge.src, edge.src_conn, edge.dst, edge.dst_conn
-            ext_memlet = deepcopy(edge.data)
-            int_memlet = deepcopy(edge.data)
-            state.remove_edge(edge)
-
-            # An empty memlet ORDERS; it carries no data and so may not carry a connector.
-            if ext_memlet.is_empty():
-                state.add_nedge(src, map_entry, ext_memlet)
-                state.add_nedge(map_entry, dst, int_memlet)
-                continue
-
-            in_conn = f"IN_REGION_IN_{idx}"
-            out_conn = f"OUT_REGION_IN_{idx}"
-            map_entry.add_in_connector(in_conn)
-            map_entry.add_out_connector(out_conn)
-            idx += 1
-
-            state.add_edge(src, src_conn, map_entry, in_conn, ext_memlet)
-            state.add_edge(map_entry, out_conn, dst, dst_conn, int_memlet)
-
-        # A root the rewiring missed reads nothing and stays outside the scope, invalidating its consumers'
-        # paths; order it after the entry (not else-branch: unreached roots stay dangling).
+        route([e for n in region_nodes for e in state.in_edges(n) if e.src not in region_nodes], map_entry, "REGION_IN")
+        # A root or a leaf of the region has no edge to route; ordered after the entry and before the exit, it is in scope
         for node in region_nodes:
             if state.in_degree(node) == 0:
                 state.add_nedge(map_entry, node, Memlet())
-
-        # MAP EXIT
-        boundary_out_edges = []
-        for node in region_nodes:
-            boundary_out_edges += self._get_boundary_out_edges(state, node, region_nodes)
-
-        idx = 0
-        for edge in boundary_out_edges:
-            src, src_conn, dst, dst_conn = edge.src, edge.src_conn, edge.dst, edge.dst_conn
-            int_memlet = deepcopy(edge.data)
-            ext_memlet = deepcopy(edge.data)
-            state.remove_edge(edge)
-
-            if int_memlet.is_empty():  # ordering edge, see above
-                state.add_nedge(src, map_exit, int_memlet)
-                state.add_nedge(map_exit, dst, ext_memlet)
-                continue
-
-            in_conn = f"IN_REGION_OUT_{idx}"
-            out_conn = f"OUT_REGION_OUT_{idx}"
-            map_exit.add_in_connector(in_conn)
-            map_exit.add_out_connector(out_conn)
-            idx += 1
-
-            state.add_edge(src, src_conn, map_exit, in_conn, int_memlet)
-            state.add_edge(map_exit, out_conn, dst, dst_conn, ext_memlet)
-
-        # The leaf half of the same rule.
+        route(
+            [e for n in region_nodes for e in state.out_edges(n) if e.dst not in region_nodes], map_exit, "REGION_OUT"
+        )
         for node in region_nodes:
             if state.out_degree(node) == 0:
                 state.add_nedge(node, map_exit, Memlet())
@@ -3361,7 +3180,8 @@ class OffloadToAccelerator(ppl.Pass):
                     for e in state.out_edges(node)
                 )
             )
-            outer_nodes = self._get_entry_nodes(state, group) | self._get_exit_nodes(state, group)
+            outer_nodes = OrderedSet(n for n in group if all(e.src not in group for e in state.in_edges(n)))
+            outer_nodes |= OrderedSet(n for n in group if all(e.dst not in group for e in state.out_edges(n)))
             return (
                 OrderedSet(node for node in outer_nodes if isinstance(node, nodes.AccessNode))
                 | written_outside
@@ -3651,7 +3471,6 @@ class OffloadToAccelerator(ppl.Pass):
         new_maps: OrderedSet[tuple[nodes.MapEntry, nodes.MapExit]] = OrderedSet()
 
         # each partition is wrapped into a map
-        ctr = 0
         for partition in partitions:
             # Host work touching no array needs no kernel; inspect tasklet memlets since arrays go through entry/exit.
             array_access = any(
@@ -3671,7 +3490,6 @@ class OffloadToAccelerator(ppl.Pass):
 
             # reduce partition to nodes which need to go into wrap
             self._remove_all_outer_access_nodes_from_group(state, partition)
-            ctr += 1
 
             # A partition is a dataflow component, but a map scope spans one: it can hold a lone MapEntry
             # whose body and exit went to another component.
@@ -3698,6 +3516,11 @@ def twin_name(name: str, side: str) -> str:
     if name.startswith("__return"):
         return f"buffer__return{name[len('__return') :]}_{side}"
     return f"{name}_{side}"
+
+
+def header_reads(block: ControlFlowBlock) -> OrderedSet[str]:
+    """The containers that the condition or the loop header of ``block`` reads, on the host."""
+    return OrderedSet(memlet.data for memlet in block.get_meta_read_memlets() if memlet.data in block.sdfg.arrays)
 
 
 def host_connector_data(state: SDFGState) -> OrderedSet[str]:
