@@ -33,5 +33,33 @@ def test_a_register_wcr_source_is_a_thread_level_write():
     assert "Accum" not in kernel
 
 
+# Reproducer (never remove): a thread-level reduction ran as a block-level one because its target lies outside the thread-block map (#2259 review, F10)
+def test_a_reduction_that_leaves_a_thread_block_map_is_a_thread_level_write():
+    sdfg = dace.SDFG("new_gpu_shared_wcr_in_threads")
+    sdfg.add_array("A", [64, 32], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("S", [1], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_transient("buffer", [32], dace.float64, storage=dtypes.StorageType.GPU_Shared)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("sum", {"i": "0:64"}, schedule=dtypes.ScheduleType.GPU_Device)
+    threads, threads_exit = state.add_map("threads", {"t": "0:32"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+    tasklet = state.add_tasklet("double", {"a"}, {"o"}, "o = 2 * a")
+    buffer = state.add_access("buffer")
+    state.add_memlet_path(state.add_read("A"), entry, threads, tasklet, dst_conn="a", memlet=dace.Memlet("A[i, t]"))
+    state.add_edge(tasklet, "o", buffer, None, dace.Memlet("buffer[t]"))
+    state.add_memlet_path(
+        buffer,
+        threads_exit,
+        exit_node,
+        state.add_write("S"),
+        memlet=dace.Memlet("S[0]", wcr="lambda x, y: x + y", other_subset="t"),
+    )
+    sdfg.validate()
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
+        device = next(code for code in sdfg.generate_code() if code.title == "CUDA").clean_code
+    assert "SharedToGlobal1D" not in device, device
+    assert "reduce_atomic(" in device, device
+
+
 if __name__ == "__main__":
     test_a_register_wcr_source_is_a_thread_level_write()
+    test_a_reduction_that_leaves_a_thread_block_map_is_a_thread_level_write()

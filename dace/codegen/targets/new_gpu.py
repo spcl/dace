@@ -57,7 +57,7 @@ from dace.libraries.standard.nodes.sync import SyncScope, sync_code
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.scope import is_in_scope
+from dace.sdfg.scope import is_in_scope, scope_contains_scope
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 from dace.transformation import gpu_helpers
 from dace.transformation.passes import gpu_shared_memory
@@ -85,6 +85,11 @@ UNSUPPORTED_GPU_SCHEDULES = [
 
 #: The stream parameter of a kernel wrapper
 KERNEL_STREAM_ARG = "gpu_stream"
+
+
+def copy_site(state: SDFGState, src_node: nodes.Node, dst_node: nodes.Node) -> nodes.Node:
+    """The node whose scope runs a copy: the source, or the destination if it lies inside the scope of the source."""
+    return dst_node if scope_contains_scope(state.scope_dict(), src_node, dst_node) else src_node
 
 
 @registry.autoregister_params(name="new_gpu")
@@ -512,7 +517,12 @@ class NewGPUCodeGen(TargetCodeGenerator):
             and isinstance(src_node, nodes.AccessNode)
             and isinstance(dst_node, nodes.AccessNode)
             and src_node.desc(sdfg).storage == dtypes.StorageType.GPU_Shared
-            and not is_in_scope(sdfg, cfg.state(state_id), dst_node, [dtypes.ScheduleType.GPU_ThreadBlock])
+            and not is_in_scope(
+                sdfg,
+                cfg.state(state_id),
+                copy_site(cfg.state(state_id), src_node, dst_node),
+                [dtypes.ScheduleType.GPU_ThreadBlock],
+            )
         ):
             # Every thread of the block runs block-level code, so the reduction of a shared buffer is split across
             # the block. A per-thread (register) source is a thread-level write, as everywhere else.
