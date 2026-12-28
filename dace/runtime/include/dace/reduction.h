@@ -53,6 +53,18 @@
 
 // Specializations for reductions implemented in frameworks like OpenMP, MPI
 
+#ifdef _OPENMP
+// The folds of numpy.minimum and numpy.maximum, which generated code names from the global namespace too.
+#pragma omp declare reduction(min_or_nan:float : omp_out = (omp_in != omp_in || omp_in < omp_out) ? omp_in : omp_out) \
+    initializer(omp_priv = INFINITY)
+#pragma omp declare reduction(min_or_nan:double : omp_out = (omp_in != omp_in || omp_in < omp_out) ? omp_in : omp_out) \
+    initializer(omp_priv = INFINITY)
+#pragma omp declare reduction(max_or_nan:float : omp_out = (omp_in != omp_in || omp_out < omp_in) ? omp_in : omp_out) \
+    initializer(omp_priv = -INFINITY)
+#pragma omp declare reduction(max_or_nan:double : omp_out = (omp_in != omp_in || omp_out < omp_in) ? omp_in : omp_out) \
+    initializer(omp_priv = -INFINITY)
+#endif
+
 namespace dace {
 
     // Internal type. See below for wcr_fixed external type, which selects
@@ -562,6 +574,26 @@ namespace dace {
         DACE_HDFI half operator()(const half &a, const half &b) const { return half(::max(float(a), float(b))); }
     };
     // End of specialization
+
+    // What numpy.minimum and numpy.maximum compute: NaN if an operand is NaN. The order of the operands does not matter,
+    // so an update and a fold are the same operator.
+    template <typename T>
+    struct _wcr_fixed<ReductionType::Min_Or_NaN, T> {
+        static DACE_HDFI T reduce_atomic(T *ptr, const T &value) {
+            return wcr_custom<T>::reduce_atomic(_wcr_fixed<ReductionType::Min_Or_NaN, T>(), ptr, value);
+        }
+
+        DACE_HDFI T operator()(const T &a, const T &b) const { return (b != b || b < a) ? b : a; }
+    };
+
+    template <typename T>
+    struct _wcr_fixed<ReductionType::Max_Or_NaN, T> {
+        static DACE_HDFI T reduce_atomic(T *ptr, const T &value) {
+            return wcr_custom<T>::reduce_atomic(_wcr_fixed<ReductionType::Max_Or_NaN, T>(), ptr, value);
+        }
+
+        DACE_HDFI T operator()(const T &a, const T &b) const { return (b != b || a < b) ? b : a; }
+    };
 
     template <typename T>
     struct _wcr_fixed<ReductionType::Logical_And, T> {
@@ -1178,6 +1210,46 @@ namespace dace {
             return acc;
         }
 
+        // As ``min``, and NaN if there is one. The declared reduction has no order of its operands to keep, so these carry
+        // ``simd``: GCC folds them in vectors, which it does not do for ``min`` and ``max`` above.
+        template <typename T, typename U>
+        inline T min_or_nan(const U *in, long n, long s, T seed) {
+            T acc = detail::real_seed<T, U>(seed);
+            const _wcr_fixed<ReductionType::Min_Or_NaN, T> op;
+            if constexpr (std::is_same<T, float>::value || std::is_same<T, double>::value) {
+                if (s == 1) {
+#pragma omp parallel for simd reduction(min_or_nan : acc)
+                    for (long i = 0; i < n; ++i)
+                        acc = op(acc, static_cast<T>(in[i]));
+                } else {
+#pragma omp parallel for reduction(min_or_nan : acc)
+                    for (long i = 0; i < n; ++i)
+                        acc = op(acc, static_cast<T>(in[i * s]));
+                }
+                return acc;
+            }
+            return detail::fold(in, n, s, acc, [op](T a, U b) { return op(a, static_cast<T>(b)); });
+        }
+
+        template <typename T, typename U>
+        inline T max_or_nan(const U *in, long n, long s, T seed) {
+            T acc = detail::real_seed<T, U>(seed);
+            const _wcr_fixed<ReductionType::Max_Or_NaN, T> op;
+            if constexpr (std::is_same<T, float>::value || std::is_same<T, double>::value) {
+                if (s == 1) {
+#pragma omp parallel for simd reduction(max_or_nan : acc)
+                    for (long i = 0; i < n; ++i)
+                        acc = op(acc, static_cast<T>(in[i]));
+                } else {
+#pragma omp parallel for reduction(max_or_nan : acc)
+                    for (long i = 0; i < n; ++i)
+                        acc = op(acc, static_cast<T>(in[i * s]));
+                }
+                return acc;
+            }
+            return detail::fold(in, n, s, acc, [op](T a, U b) { return op(a, static_cast<T>(b)); });
+        }
+
         // Names its own reduction: the built-in ``&`` initializes its private copy from an unsigned all-ones
         // literal that clang reports as a signedness change on signed ``T``. Same identity, spelled -1.
         template <typename T, typename U>
@@ -1310,14 +1382,32 @@ namespace dace {
             // ``min`` / ``max`` with a NaN anywhere in the run as the result: the new element also wins when it is NaN.
             template <typename T, typename U>
             inline T min_or_nan(const U *in, long n, long s, T seed) {
-                return detail::fold(in, n, s, detail::real_seed<T, U>(seed),
-                                    [](T a, U b) { return (b != b || static_cast<T>(b) < a) ? static_cast<T>(b) : a; });
+                T acc = detail::real_seed<T, U>(seed);
+                const _wcr_fixed<ReductionType::Min_Or_NaN, T> op;
+                if constexpr (std::is_same<T, float>::value || std::is_same<T, double>::value) {
+                    if (s == 1) {
+#pragma omp simd reduction(min_or_nan : acc)
+                        for (long i = 0; i < n; ++i)
+                            acc = op(acc, static_cast<T>(in[i]));
+                        return acc;
+                    }
+                }
+                return detail::fold(in, n, s, acc, [op](T a, U b) { return op(a, static_cast<T>(b)); });
             }
 
             template <typename T, typename U>
             inline T max_or_nan(const U *in, long n, long s, T seed) {
-                return detail::fold(in, n, s, detail::real_seed<T, U>(seed),
-                                    [](T a, U b) { return (b != b || a < static_cast<T>(b)) ? static_cast<T>(b) : a; });
+                T acc = detail::real_seed<T, U>(seed);
+                const _wcr_fixed<ReductionType::Max_Or_NaN, T> op;
+                if constexpr (std::is_same<T, float>::value || std::is_same<T, double>::value) {
+                    if (s == 1) {
+#pragma omp simd reduction(max_or_nan : acc)
+                        for (long i = 0; i < n; ++i)
+                            acc = op(acc, static_cast<T>(in[i]));
+                        return acc;
+                    }
+                }
+                return detail::fold(in, n, s, acc, [op](T a, U b) { return op(a, static_cast<T>(b)); });
             }
 
             template <typename T, typename U>

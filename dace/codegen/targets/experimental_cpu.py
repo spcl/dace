@@ -42,6 +42,7 @@ from dace.codegen.targets.experimental_cuda_helpers.block_reductions import (
 from dace.config import Config
 from dace.cpf_lowering import LoopClass, Reason
 from dace.frontend import operations
+from dace.frontend.operations import NAN_PROPAGATING_NAMES
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import rname
 from dace.libraries.standard.nodes.sync import omp_nowait, validate_explicit_barriers
@@ -264,7 +265,7 @@ def omp_reduction_writes(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry
                 continue
         redtype = operations.detect_reduction_type(iedge.data.wcr)
         op_str = REDUCTION_TO_OMP_OP.get(redtype)
-        if op_str is None:
+        if op_str is None or not clause_exists(op_str, desc.dtype):
             continue
         # A tasklet that reads the old value of its update needs the shared atomic, not a private partial
         producer = state.memlet_path(iedge)[0]
@@ -286,6 +287,14 @@ def omp_reduction_writes(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry
         ):
             continue
         yield iedge, oedge, desc, op_str
+
+
+def clause_exists(op_str: str, dtype: dtypes.typeclass) -> bool:
+    """Whether an OpenMP ``reduction`` clause takes ``op_str`` at ``dtype``: the folds that propagate NaN are declared in
+    ``reduction.h``, which a standalone unit does not include, for the types below."""
+    if op_str not in NAN_PROPAGATING_NAMES.values():
+        return True
+    return dtype in (dtypes.float32, dtypes.float64) and not cpf_lowering.standalone()
 
 
 def reduction_alias(sdfg: SDFG, name: str) -> str | None:
@@ -2496,6 +2505,13 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 if acc["op"] in ("min", "max"):
                     than = "<" if acc["op"] == "min" else ">"
                     return f"{acc['var']} = ({inname}) {than} {acc['var']} ? ({inname}) : {acc['var']}"
+                if acc["op"] in NAN_PROPAGATING_NAMES.values():
+                    than = "<" if acc["op"] == "min_or_nan" else ">"
+                    # A NaN operand on either side is the result
+                    return (
+                        f"{acc['var']} = ({inname}) != ({inname}) || ({inname}) {than} {acc['var']} "
+                        f"? ({inname}) : {acc['var']}"
+                    )
                 return f"{acc['var']} = {acc['var']} {acc['op']} ({inname})"
         omp_covered = any(memlet.data in frame for frame in self._omp_reduction_scope_stack)
         atomic = "" if (nc or omp_covered) else "_atomic"
@@ -3652,7 +3668,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             op_str = REDUCTION_TO_OMP_OP.get(operations.detect_reduction_type(iedge.data.wcr))
             # Integer min/max is exact in any order; floating-point min/max must respect NaN.
             if op_str not in ("+", "*", "&", "|", "^", "&&", "||") and not (
-                op_str in ("min", "max") and desc is not None and desc.dtype in dtypes.INT_TYPES
+                (op_str in ("min", "max") and desc.dtype in dtypes.INT_TYPES)
+                or (op_str in NAN_PROPAGATING_NAMES.values() and clause_exists(op_str, desc.dtype))
             ):
                 continue
             # Shared targets may be written by other threads.

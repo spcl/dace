@@ -14,13 +14,15 @@ from dace.transformation.passes.analysis.block_private_scatter import (
 )
 
 #: ReductionType -> OpenMP ``reduction(op:var)`` clause operator. Only the
-#: ops OpenMP's reduction clause natively supports are listed. ``Custom`` and
+#: ops OpenMP's reduction clause natively supports are listed, and the two that ``reduction.h`` declares. ``Custom`` and
 #: ``Sub`` / ``Div`` fall through to the atomic emission path.
 REDUCTION_TO_OMP_OP = {
     dtypes.ReductionType.Sum: "+",
     dtypes.ReductionType.Product: "*",
     dtypes.ReductionType.Min: "min",
     dtypes.ReductionType.Max: "max",
+    dtypes.ReductionType.Min_Or_NaN: "min_or_nan",
+    dtypes.ReductionType.Max_Or_NaN: "max_or_nan",
     dtypes.ReductionType.Logical_And: "&&",
     dtypes.ReductionType.Logical_Or: "||",
     dtypes.ReductionType.Bitwise_And: "&",
@@ -231,6 +233,9 @@ def standalone_wcr_expression(
         if cpf_lowering.standalone_c():
             return cpf_lowering.c_minmax_call(f"cpf_{operator}", (lhs, rhs), types)
         return f"std::{operator}({lhs}, {rhs})"
+    if operator in ("min_or_nan", "max_or_nan"):
+        better = "<" if operator == "min_or_nan" else ">"
+        return f"((({rhs}) != ({rhs}) || ({rhs}) {better} {lhs}) ? ({rhs}) : {lhs})"
     return None
 
 

@@ -24,7 +24,7 @@ from numbers import Integral, Number
 from typing import Any
 from collections.abc import Callable
 from dace.frontend.python.replacements.misc import elementwise
-from dace.frontend.python.replacements.ufunc import method_reduce_kwargs
+from dace.frontend.python.replacements.ufunc import extremum_wcr, method_reduce_kwargs
 from dace.frontend.python.replacements.array_manipulation import reshape
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
 
@@ -350,14 +350,14 @@ def _nanmean(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None
 @oprepo.replaces("numpy.amax")
 def _max(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, initial=None):
     initial = initial if initial is not None else dtypes.min_value(sdfg.arrays[a].dtype)
-    return reduce(pv, sdfg, state, "lambda x, y: max(x, y)", a, axis=axis, identity=initial)
+    return reduce(pv, sdfg, state, extremum_wcr("max", sdfg.arrays[a].dtype), a, axis=axis, identity=initial)
 
 
 @oprepo.replaces("numpy.min")
 @oprepo.replaces("numpy.amin")
 def _min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, initial=None):
     initial = initial if initial is not None else dtypes.max_value(sdfg.arrays[a].dtype)
-    return reduce(pv, sdfg, state, "lambda x, y: min(x, y)", a, axis=axis, identity=initial)
+    return reduce(pv, sdfg, state, extremum_wcr("min", sdfg.arrays[a].dtype), a, axis=axis, identity=initial)
 
 
 @oprepo.replaces_method("Array", "max")

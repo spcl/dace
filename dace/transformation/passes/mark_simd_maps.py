@@ -136,7 +136,7 @@ def body_wcr(state: SDFGState, map_entry: nodes.MapEntry):
 def map_has_minmax_wcr(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
     """True if a WCR the map body executes reduces with ``min``/``max``, whose NaN-preserving
     compare/branch combine vectorizers do not reliably fold, or with a custom combine, which is no
-    more foldable (``LiftReductions``' NaN-propagating max is a compare/branch too).
+    more foldable. A fold that propagates NaN has a declared reduction, which GCC vectorizes.
     """
     return any(
         operations.detect_reduction_type(wcr)
@@ -166,6 +166,8 @@ SIMD_REDUCTIONS = (
     dtypes.ReductionType.Bitwise_Xor,
     dtypes.ReductionType.Logical_And,
     dtypes.ReductionType.Logical_Or,
+    dtypes.ReductionType.Min_Or_NaN,
+    dtypes.ReductionType.Max_Or_NaN,
 )
 
 
