@@ -172,6 +172,23 @@ def runs_on_every_path(block) -> bool:
         region = region.parent_graph
 
 
+def runs_in_every_version(block) -> bool:
+    """:func:`runs_on_every_path`, or at the top level of the parallel arm of a guarded specialization that does: its
+    other arm runs the same loop in order, so no guard of the program decides whether ``block`` runs."""
+    arm = block.parent_graph
+    conditional = arm.parent_graph if arm is not None else None
+    if not isinstance(conditional, ConditionalBlock):
+        return runs_on_every_path(block)
+    others = [branch for _, branch in conditional.branches if branch is not arm]
+    return (
+        len(others) == 1
+        and holds_fallback_loop(others[0])
+        and not holds_fallback_loop(arm)
+        and all(edge.data.is_unconditional() for edge in arm.edges())
+        and runs_on_every_path(conditional)
+    )
+
+
 def few_trips(loop: LoopRegion, facts: symbolic.Facts) -> bool:
     """Whether ``loop`` runs few trips: a ``SMALL`` or short literal count (:func:`short_loop`), or a segment both
     of whose ends are read from data (a CSR row ``indptr[j]:indptr[j + 1]``)."""
@@ -771,7 +788,7 @@ class OffloadToAccelerator(ppl.Pass):
         A kernel reads the argument itself, so a load inside one is not among them. The argument is one no code
         writes, the element's index depends on arguments and constants only, and the argument is read on every run:
         one that only a branch or a loop reads may be absent (an optional argument, a pointer guarded by
-        ``is_associated``) and is loaded where it is.
+        ``is_associated``) and is loaded where it is. The two versions of a specialized loop are no such branch.
         """
         arguments = {str(symbol) for symbol in sdfg.free_symbols} - loop_analysis.assigned_symbols(sdfg)
         found: dict[str, list[tuple[SDFGState, MultiConnectorEdge]]] = {}
@@ -791,7 +808,7 @@ class OffloadToAccelerator(ppl.Pass):
                     loads = [self.loads_element(state, state.memlet_path(leaf), arguments) for leaf in leaves]
                     if None not in loads:
                         found.setdefault(name, []).append((state, edge))
-                        if runs_on_every_path(state) and any(loads):
+                        if runs_in_every_version(state) and any(loads):
                             unconditional.add(name)
         return {name: edges for name, edges in found.items() if name in unconditional}
 
@@ -848,7 +865,7 @@ class OffloadToAccelerator(ppl.Pass):
         loads = [self.loads_element(body_state, inner_path, bound) for body_state, inner_path in inner]
         if not loads or None in loads:
             return None
-        return runs_on_every_path(state) and any(loads)
+        return runs_in_every_version(state) and any(loads)
 
     def load_from_host(
         self, sdfg: SDFG, entry: SDFGState, state: SDFGState, edge: MultiConnectorEdge, host_name: str

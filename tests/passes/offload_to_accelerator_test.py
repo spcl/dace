@@ -1998,6 +1998,69 @@ def test_element_loads_of_arguments_nothing_writes_read_one_copy_made_at_entry()
     assert "table" in copied and "maybe" not in copied, copied
 
 
+def loads_in_two_versions_sdfg(fallback: bool) -> dace.SDFG:
+    """A kernel, then a host map under ``n > 1`` whose nested SDFG loads ``table[3]``. The other arm of the branch runs
+    the same loop in order as the fallback of a specialization, or does nothing."""
+    sdfg = dace.SDFG("loads_in_two_versions")
+    sdfg.add_array("table", [10], dace.int32, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("A", [20], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("out", [4], dace.int32)
+    sdfg.add_symbol("n", dace.int32)
+    kernel = sdfg.add_state("kernel", is_start_block=True)
+    scale = {"a": dace.Memlet("A[i]")}, "b = 2 * a", {"b": dace.Memlet("A[i]")}
+    kernel.add_mapped_tasklet(
+        "scale", {"i": "0:20"}, *scale, external_edges=True, schedule=dtypes.ScheduleType.GPU_Device
+    )
+
+    def load(graph: SDFGState, target: str) -> None:
+        owner = graph.sdfg
+        name, _ = owner.add_scalar("element", dace.int32, transient=True, find_new_name=True)
+        element = graph.add_access(name)
+        graph.add_edge(graph.add_read("table"), None, element, None, dace.Memlet("table[3]"))
+        graph.add_edge(element, None, graph.add_write("out"), None, dace.Memlet(target))
+
+    versions = ConditionalBlock("versions")
+    sdfg.add_node(versions)
+    sdfg.add_edge(kernel, versions, dace.InterstateEdge())
+    parallel, other = ControlFlowRegion("parallel", sdfg=sdfg), ControlFlowRegion("other", sdfg=sdfg)
+    versions.add_branch(dace.properties.CodeBlock("n > 1"), parallel)
+    versions.add_branch(None, other)
+    body = dace.SDFG("body")
+    body.add_array("table", [10], dace.int32, storage=dtypes.StorageType.GPU_Global)
+    body.add_array("out", [1], dace.int32)
+    load(body.add_state(), "out[0]")
+    blocks = parallel.add_state("blocks", is_start_block=True)
+    entry, exit_ = blocks.add_map("blocks", {"k": "0:4"}, schedule=dtypes.ScheduleType.Sequential)
+    nested = blocks.add_nested_sdfg(body, {"table": None}, {"out": None})
+    blocks.add_memlet_path(blocks.add_read("table"), entry, nested, dst_conn="table", memlet=dace.Memlet("table[0:10]"))
+    blocks.add_memlet_path(nested, exit_, blocks.add_write("out"), src_conn="out", memlet=dace.Memlet("out[k]"))
+    if fallback:
+        loop = LoopRegion("in_order", "k < 4", "k", "k = 0", "k = k + 1")
+        loop.pinned_by = SPECIALIZATION_FALLBACK_PIN
+        other.add_node(loop, is_start_block=True)
+        load(loop.add_state(is_start_block=True), "out[k]")
+    else:
+        other.add_state(is_start_block=True)
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): an element both versions of a specialized block loop load came off the device in every
+# iteration (ICON velocity_tendencies, get_indices_c, CI of 060f7eb148)
+@pytest.mark.parametrize("fallback", (True, False))
+def test_a_load_in_both_versions_of_a_loop_reads_the_copy_made_at_entry(fallback):
+    """Under a branch of the program itself the argument may be absent, so it is not copied ahead of the branch."""
+    sdfg = loads_in_two_versions_sdfg(fallback)
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    assert ("table" in copied_at_entry(sdfg)) == fallback
+    if fallback:
+        off_device = [state for state in sdfg.states() for node in state.data_nodes() if node.data == "table"]
+        assert off_device == [sdfg.start_block]
+
+
 def test_an_optional_argument_is_not_read_at_entry():
     sdfg = bound_loads_sdfg(optional=True)
 
