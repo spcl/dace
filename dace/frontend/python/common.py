@@ -1,6 +1,7 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import collections
+import functools
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -362,13 +363,21 @@ class SameArray:
     """
 
     def __init__(self, first: Callable[[], Any], second: Callable[[], Any]) -> None:
-        self.key = first, second
+        self.functions = first, second
+        self.key = "same array", self._identify(first), self._identify(second)
+
+    @staticmethod
+    def _identify(function: Callable[[], Any]) -> Any:
+        if not isinstance(function, functools.partial):  # An object that is a fixed part of the program
+            return id(function())
+        namespace, source = function.args[:2]
+        return source, namespace.origin_of(source)
 
     def __deepcopy__(self, memo: dict) -> "SameArray":
         return self
 
     def fingerprint(self, constants: dict[str, Any] | None = None) -> Any:
-        first, second = self.key
+        first, second = self.functions
         try:
             return first() is second()
         except Exception as error:  # An attribute that does not exist anymore, for example

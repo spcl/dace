@@ -79,6 +79,8 @@ def fingerprint(value: Any) -> Hashable:
     program = _program_of(value)
     if program is not None:  # Preprocessing copies programs
         return Identity(type(value)), fingerprint(program.f), Identity(program.methodobj)
+    if type(value) is tuple:
+        return tuple, tuple(map(fingerprint, value))
     if isinstance(value, ast.AST):  # The elements of ``*args``
         return type(value), ast.dump(value)
     if isinstance(value, (*_CONTAINERS, numpy.ndarray, types.ModuleType, type)):
@@ -203,14 +205,24 @@ class Namespace:
                 pass  # Evaluation raises an error if the name is used
         return eval(code, values)
 
+    def origin_of(self, source: str) -> Hashable:
+        """Identifies where the names of an expression are stored."""
+        return self.origin(compile_expression(source)[1])
+
     def origin(self, names: Iterable[str]) -> Hashable:
-        """Identifies where names are stored, so that functions of one module share the entries of the cache key."""
-        result = []
+        """
+        Identifies where names are stored. This is the same if the program is parsed again, and for all functions of one
+        module.
+        """
+        result: list[Hashable] = []
         for name in names:
             source, key = self._source_of(name)
-            if source is self.values:
-                # Objects such as ``self`` are the same for all methods, which each have their own namespace
-                result.append((name, "value", id(self if self.current is not None else source.get(name))))
+            if source is self.values and name in self.parameters and self.current is not None:
+                result.append((name, "constant"))
+            elif source is self.imported:
+                result.append((name, "import", id(self.function.__code__)))
+            elif source is self.values or source is self.kept:
+                result.append((name, "value", id(source[name])))
             else:
                 result.append((name, id(source), key))
         return tuple(result)
@@ -244,7 +256,7 @@ class FoldedValue:
         self.source = source
         self.namespace = namespace
         self.identify = identify
-        self.key = source, identify.__name__, namespace.origin(compile_expression(source)[1])
+        self.key = source, identify.__name__, namespace.origin_of(source)
 
     def __deepcopy__(self, memo: dict) -> "FoldedValue":
         return self

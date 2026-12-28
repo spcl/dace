@@ -316,10 +316,10 @@ class ConditionalCodeResolver(ast.NodeTransformer):
     Replaces if conditions by their bodies if can be evaluated at compile time.
     """
 
-    def __init__(self, globals: dict[str, Any], closure_resolver: "GlobalResolver"):
+    def __init__(self, globals: dict[str, Any], closure_resolver: "GlobalResolver | None" = None):
         super().__init__()
         self.globals_and_locals = copy.copy(globals)
-        self.resolver = closure_resolver
+        self.resolver = closure_resolver or GlobalResolver(globals)
 
     def visit_Name(self, node: ast.Name):
         if isinstance(node.ctx, ast.Store):
@@ -917,6 +917,9 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                 if find_disallowed_statements(sast, CALLEE_DISALLOWED_STATEMENTS if self.preserve_raises else None):
                     return newnode
 
+                if self.only_pure_calls and _uses_caller_scope(sast):
+                    return newnode
+
                 parsed = parser.DaceProgram(value, [], {}, False, dtypes.DeviceType.CPU, ignore_type_hints=True)
                 # If method, add the first argument (which disappears due to
                 # being a bound method) and the method's object
@@ -1489,7 +1492,7 @@ class LoopUnroller(ast.NodeTransformer):
     ]
 
     def __init__(
-        self, globals: dict[str, Any], filename: str, closure_resolver: GlobalResolver, keep_ranges: bool = False
+        self, globals: dict[str, Any], filename: str, closure_resolver: GlobalResolver | None, keep_ranges: bool = False
     ):
         """
         :param keep_ranges: If True, does not unroll ``enumerate``, ``zip`` and ``reversed`` of ranges implicitly.
@@ -1499,7 +1502,7 @@ class LoopUnroller(ast.NodeTransformer):
         self.filename = filename
         self.keep_ranges = keep_ranges
         self.threshold = int(Config.get("frontend", "unroll_threshold"))
-        self.resolver = closure_resolver
+        self.resolver = closure_resolver or GlobalResolver(globals)
 
     def visit_For(self, node: ast.For) -> Any:
         # Avoid import loops
@@ -2332,6 +2335,13 @@ class LocalNames:
         function.body[:0] = copies
 
 
+def _uses_caller_scope(tree: ast.AST) -> bool:
+    """Whether a function calls built-in functions that access the variables of the function that calls them."""
+    names = {"globals", "locals", "vars", "dir", "exec", "eval"}
+    calls = (node.func for node in ast.walk(tree) if isinstance(node, ast.Call))
+    return any(isinstance(function, ast.Name) and function.id in names for function in calls)
+
+
 def _array_of_closure(namespace: folding.Namespace | None, source: str, value: Any) -> Any:
     """
     The array that an expression refers to now.
@@ -2357,9 +2367,12 @@ def _record_names(
     """
     local = {*resolver.closure.namespace.kept}
     for name in names:
-        if name not in values or name in local or isinstance(values[name], (types.ModuleType, ast.AST)):
+        if name in local or name not in values and name not in resolver.closure.namespace.function.__globals__:
             continue
-        value = values[name]
+        # Names that are defined after the program are only looked up when it is lowered
+        value = values.get(name, resolver.closure.namespace.function.__globals__.get(name))
+        if isinstance(value, (types.ModuleType, ast.AST)):
+            continue
         if hasattr(builtins, name) and value is getattr(builtins, name) or dtypes.is_array(value):
             continue
         is_plain = isinstance(value, (list, tuple, dict, set, sympy.Basic)) or dtypes.isconstant(value)

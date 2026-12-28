@@ -522,7 +522,7 @@ class DaceProgram(pycommon.SDFGConvertible):
     def _preprocess(self, constant_args, given_args, parent_closure=None):
         # Parse allowed global variables
         # (for inferring types and values in the DaCe program)
-        global_vars = self.current_global_vars()
+        global_vars = self._updated_global_vars()
 
         # If exist, obtain compile-time constants
         gvars = {}
@@ -561,6 +561,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             default_args=given_default_args.keys(),
             rebound_values=self.rebound_values,
             constant_names=(*gvars, *([] if self.methodobj is None else [self.objname])),
+            current_constants=self._constants_of_call if parent_closure is None else None,
             **(preprocessing.next_frontend_options() if Config.get_bool("frontend", "use_nextgen") else {}),
         )
 
@@ -645,6 +646,19 @@ class DaceProgram(pycommon.SDFGConvertible):
     def current_global_vars(self) -> dict[str, Any]:
         """Returns the names that the function can use now, which may be defined after the program itself."""
         return {**self.global_vars, **_get_locals_and_globals(self.f)}
+
+    def _updated_global_vars(self) -> dict[str, Any]:
+        """
+        Returns the current values of the names that were defined when the function became a program. Names that are
+        defined later, such as that of the program itself, are only looked up if another program calls this one.
+        """
+        current = _get_locals_and_globals(self.f)
+        result = {}
+        for name, value in self.global_vars.items():
+            latest = current.get(name, value)
+            is_itself = isinstance(latest, DaceProgram) and latest.f is self.f
+            result[name] = value if is_itself else latest
+        return result
 
     @staticmethod
     def _as_callback(value):
@@ -1137,6 +1151,8 @@ class DaceProgram(pycommon.SDFGConvertible):
         # Perform preprocessing to obtain closure
         argtypes, _, constant_args, given_args = self._get_type_annotations(args, kwargs)
 
+        self._current_constants = dict(constant_args)
+
         # Remove None arguments and make into globals that can be folded
         removed_args = set()
         for k, v in argtypes.items():
@@ -1251,7 +1267,7 @@ class DaceProgram(pycommon.SDFGConvertible):
 
         # Parse allowed global variables
         # (for inferring types and values in the DaCe program)
-        global_vars = self.current_global_vars()
+        global_vars = self._updated_global_vars()
         if self.methodobj is not None:
             global_vars[self.objname] = self.methodobj
 
