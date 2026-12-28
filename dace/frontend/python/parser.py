@@ -234,8 +234,8 @@ class DaceProgram(pycommon.SDFGConvertible):
         self._object_arguments: set[str] = set()  #: Arguments with a warning that only callbacks can use them
         #: The locations of statements that became callbacks because of an error after lowering, with the error. None
         #: unless the program is being parsed (see :meth:`_retry_with_callbacks`).
-        self._interpreted: dict[tuple[str, int], Exception] | None = None
-        self._statement_locations: set[tuple[str, int]] = set()  #: The statements of the last parsed schedule tree
+        self._interpreted: dict[tuple[Any, ...], Exception] | None = None
+        self._statement_locations: set[tuple[Any, ...]] = set()  #: The statements of the last parsed schedule tree
         self.validate: bool = True  #: Whether to validate on code generation
         self.recreate_sdfg = recreate_sdfg
         self.regenerate_code = regenerate_code

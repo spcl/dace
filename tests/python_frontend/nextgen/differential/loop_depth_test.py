@@ -9,7 +9,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from loop_depth_parse_time import parse_time  # noqa: E402
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason='owner: WP3 (mechanisms/loop_carried.py:53-72)')
 def test_loop_depth_parse_time(tmp_path):
     with dace.config.set_temporary('frontend', 'use_nextgen', value=True):
         parse_time(2, str(tmp_path))  # imports and caches

@@ -36,6 +36,8 @@ category in brackets, so that reports can group callbacks by their cause:
 import ast
 from types import SimpleNamespace
 
+import numpy
+
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
@@ -130,7 +132,7 @@ def _fallback_with_exits(
     Runs a statement that contains ``return``, or leaves a loop around it. The callback stores what to do, and the
     program does it afterwards (see :mod:`~dace.frontend.python.nextgen.canonical.exits`).
     """
-    from dace.frontend.python.nextgen.lowering.rules.callbacks import lower_opaque
+    from dace.frontend.python.nextgen.lowering.rules.callbacks import _constant_reference, lower_opaque
 
     # Canonicalization uses the same prefixes for names that may not exist yet
     names = SimpleNamespace(fresh_name=lambda prefix: state.context.fresh_name(f"{prefix}_fallback"))
@@ -148,6 +150,12 @@ def _fallback_with_exits(
                 descriptor = results.get(name)
                 if descriptor is not None:
                     node.annotation = ast.Constant(_local_descriptor(descriptor))
+                    if isinstance(node.annotation.value, data.Array) and isinstance(node.value, ast.Constant):
+                        # The value of the variable if the callback does not return
+                        module = ast.Name(_constant_reference(numpy, state, "numpy"), ast.Load())
+                        shape = ast.Tuple([astutils.symbolic_ast(size) for size in descriptor.shape], ast.Load())
+                        zeros = ast.Call(ast.Attribute(module, "zeros", ast.Load()), [shape], [])
+                        node.value = ast.fix_missing_locations(ast.copy_location(zeros, statement))
     flow = name_flow(before)
     lower_opaque(OpaqueStmt(statement, reason, flow.reads, flow.writes, originals=before), state)
     state.lower_body(after)

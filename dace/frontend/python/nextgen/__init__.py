@@ -67,7 +67,7 @@ def build_schedule_tree(
     debug: bool = False,
     symbolic_arguments: frozenset[str] = frozenset(),
     no_callbacks: bool = False,
-    interpreted: dict[tuple[str, int], Exception] | None = None,
+    interpreted: dict[tuple[Any, ...], Exception] | None = None,
 ) -> tn.ScheduleTreeRoot:
     """
     Builds a verified schedule tree from a preprocessed Python program.

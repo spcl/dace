@@ -104,7 +104,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         not isinstance(previous, tn.PythonCallbackNode)
         or Config.get_bool("frontend", "dont_fuse_callbacks")
         and not _is_check_of_call(previous, node, state)
-        or not _merge(previous, node)
+        or not _merge(previous, node, state)
     ):
         node.outlined_function_name = state.context.fresh_callback_name()
         state.emitter.root.callback_mapping[node.outlined_function_name] = node.outlined_function_name
@@ -222,12 +222,13 @@ def _is_check_of_call(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNo
     return is_start or rebound_values.is_end_of_check(function_of(node.code.code[0]))
 
 
-def _merge(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode) -> bool:
+def _merge(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode, state: LoweringState) -> bool:
     """
     Appends a callback to the one that runs directly before it.
 
     :param previous: The callback to extend.
     :param node: The callback to append.
+    :param state: The active lowering state.
     :return: True if the callbacks were merged, or False if they refer to one container with different names, or to
              different containers or values with one name.
     """
@@ -241,6 +242,8 @@ def _merge(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode) -> bool
         return False
     if len(set(names.values())) != len(names) and (previous.outputs or node.outputs):
         return False
+    attributes = ("names", "inputs", "outputs", "symbols", "modifies_arrays", "code", "reason")
+    state.context.revision.record_attributes(previous, *attributes)
     previous.names = names
     previous.inputs += [name for name in node.inputs if name not in previous.outputs and name not in previous.inputs]
     previous.outputs += [name for name in node.outputs if name not in previous.outputs]

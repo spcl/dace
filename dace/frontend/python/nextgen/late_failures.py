@@ -8,6 +8,7 @@ can be lowered again with a callback for it (see ``DaceProgram._retry_with_callb
 """
 
 from collections.abc import Iterator
+from typing import Any
 
 from dace import dtypes
 from dace.config import Config
@@ -21,13 +22,13 @@ from dace.sdfg.validation import InvalidSDFGEdgeError, InvalidSDFGError, Invalid
 MAXIMUM_RETRIES = 8
 
 
-def statement_locations(root: tn.ScheduleTreeRoot) -> set[tuple[str, int]]:
+def statement_locations(root: tn.ScheduleTreeRoot) -> set[tuple[Any, ...]]:
     """Returns the locations of all statements that created a node of a schedule tree."""
     locations = (getattr(node, "program_location", None) for node in root.preorder_traversal())
     return {location_key(location) for location in locations if location is not None}
 
 
-def responsible_statement(error: Exception, statements: set[tuple[str, int]]) -> tuple[str, int] | None:
+def responsible_statement(error: Exception, statements: set[tuple[Any, ...]]) -> tuple[Any, ...] | None:
     """
     Finds the statement that is responsible for an error.
 

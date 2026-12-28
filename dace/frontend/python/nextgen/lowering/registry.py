@@ -128,7 +128,7 @@ class LoweringState:
         self.loop_types: dict[int, Any] = {}
         #: Statements that must run in the interpreter, because generating code for them failed before, as a mapping from
         #: their location (see :func:`location_key`) to the error
-        self.interpreted: dict[tuple[str, int], Exception] = {}
+        self.interpreted: dict[tuple[Any, ...], Exception] = {}
         #: If not None, calls that result in an SDFG are added to this list instead of creating the SDFG. This includes
         #: calls in discarded code.
         self.recorded_calls: list[RecordedCall] | None = None
@@ -247,9 +247,9 @@ class LoweringState:
         return symbol_name
 
 
-def location_key(location: dtypes.DebugInfo) -> tuple[str, int]:
-    """Identifies the statements in a line of a program."""
-    return location.filename, location.start_line
+def location_key(location: dtypes.DebugInfo) -> tuple[Any, ...]:
+    """Identifies the statements that were generated from one expression of a program."""
+    return location.filename, location.start_line, location.start_column, location.end_line, location.end_column
 
 
 def rule(*statement_types: type[ast.stmt]) -> Callable[[LoweringRule], LoweringRule]:
@@ -330,7 +330,10 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
     if hasattr(statement, "lineno"):
         functions = state.context.inline_stack
         filename = functions[-1].__code__.co_filename if functions else state.context.filename
-        state.emitter.location = dtypes.DebugInfo(statement.lineno, filename=filename)
+        start, end = (statement.lineno, statement.col_offset), (statement.end_lineno, statement.end_col_offset)
+        if end[0] is None:
+            end = start
+        state.emitter.location = dtypes.DebugInfo(*start, *end, filename=filename)
     earlier_error = state.interpreted.get(location_key(state.emitter.location)) if state.interpreted else None
     # Must precede the rule, which may need the source expression for an error message
     provenance.adopt_statement_source(statement, state.context.expression_sources)
