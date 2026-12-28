@@ -621,6 +621,22 @@ def test_an_affine_table_is_its_line():
     assert affine_table(np.array([0.0, 1.0])) is None
 
 
+# Reproducer (never remove): an int64 table element became an ``int`` literal and its square wrapped (canonicalize review)
+def test_arithmetic_on_a_read_element_of_an_int64_table_stays_int64():
+    sdfg = dace.SDFG("int64_table_square")
+    sdfg.add_array("res", [1], dace.int64)
+    sdfg.add_array("tab", [3], dace.int64, transient=True)
+    sdfg.add_constant("tab", np.array([1, 100000, 7], np.int64), sdfg.arrays["tab"])
+    state = sdfg.add_state()
+    task = state.add_tasklet("square", {"q"}, {"o"}, "o = q * q")
+    state.add_edge(state.add_read("tab"), None, task, "q", dace.Memlet("tab[1]"))
+    state.add_edge(task, "o", state.add_write("res"), None, dace.Memlet("res[0]"))
+    ConstantTables().apply_pass(sdfg, {})
+    res = np.zeros(1, np.int64)
+    sdfg(res=res)
+    np.testing.assert_array_equal(res, [10**10])
+
+
 if __name__ == "__main__":
     test_a_literal_table_becomes_a_constant_and_computes_the_same(False)
     test_a_literal_table_becomes_a_constant_and_computes_the_same(True)
@@ -660,3 +676,4 @@ if __name__ == "__main__":
     test_a_table_longer_than_the_unroll_limit_stays_read()
     test_a_map_reading_a_short_table_at_its_parameter_unrolls_that_dimension()
     test_an_affine_table_is_its_line()
+    test_arithmetic_on_a_read_element_of_an_int64_table_stays_int64()

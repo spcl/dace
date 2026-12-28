@@ -183,6 +183,30 @@ class DecidedConditions(ast.NodeTransformer):
         return rest[0] if len(rest) == 1 else ast.BoolOp(node.op, rest)
 
 
+class CastInArithmetic(ast.NodeTransformer):
+    """Cast ``value`` to ``dtype`` where it is an operand or an argument: C++ types a small literal ``int``, so what
+    was computed in a wider or unsigned type would be computed in 32 signed bits."""
+
+    def __init__(self, value: ast.expr, dtype: dtypes.typeclass) -> None:
+        self.value = value
+        self.cast = ast.Call(ast.parse(f"dace.{dtype.to_string()}", mode="eval").body, [value], [])
+
+    def operand(self, node: ast.expr) -> ast.expr:
+        return self.cast if node is self.value else self.visit(node)
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        node.left, node.right = self.operand(node.left), self.operand(node.right)
+        return node
+
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.AST:
+        node.operand = self.operand(node.operand)
+        return node
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        node.args = [self.operand(arg) for arg in node.args]
+        return node
+
+
 def disconnect(state: SDFGState, edge: MultiConnectorEdge) -> None:
     """Remove the input ``edge`` of a tasklet with its path; a tasklet left without inputs stays in its scope."""
     tasklet, entry = edge.dst, state.entry_node(edge.dst)
@@ -217,6 +241,9 @@ def read_constant_table_memlets(sdfg: SDFG) -> int:
                     continue
                 code = NameValues({edge.dst_conn: value}).visit(ast.parse(tasklet.code.as_string))
                 code = DecidedConditions().visit(code)
+                dtype = nsdfg.arrays[edge.data.data].dtype
+                if not np.can_cast(dtype.type, np.int32):
+                    code = CastInArithmetic(value, dtype).visit(code)
                 tasklet.code.as_string = ast.unparse(code)
                 read = {n.id for n in ast.walk(code) if isinstance(n, ast.Name)}
                 # The value replaces its own read; a condition it decides leaves the other operands unread
