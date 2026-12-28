@@ -62,10 +62,12 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
     if calls.is_sdfg_convertible(callee):
         calls.lower_nested_call(target, call, callee, statement, state)
         return
+    mark = state.emitter.checkpoint()
     try:
         if _lower_registry_call(target, call, qualname, statement, state):
             return
     except UnsupportedFeatureError as reason:
+        state.discard_after(mark)
         fallback.fallback_to_callback(statement, state, reason)
         return
     category = _call_gap_category(call, qualname, state)

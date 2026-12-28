@@ -399,6 +399,7 @@ def _lower_boolean_gather_assign(
     """
     if not isinstance(value.value, (ast.Name, ast.Attribute)):
         return False
+    mark = state.emitter.checkpoint()
     try:
         base = resolve_access(value.value, state)
         if base is None:
@@ -415,6 +416,7 @@ def _lower_boolean_gather_assign(
         state.context.bind(target.id, access.container)
         return True
     except UnsupportedFeatureError as reason:
+        state.discard_after(mark)
         fallback.fallback_to_callback(statement, state, reason)
         return True
 
@@ -602,6 +604,7 @@ def _lower_advanced_index_write(
         return False
     if not expr.arrdims:
         return False
+    mark = state.emitter.checkpoint()
     try:
         # An accumulation has the form ``t = t op v`` here. The functions below apply the operator to ``v`` themselves.
         operator = getattr(statement, "augmented_op", None)
@@ -624,6 +627,7 @@ def _lower_advanced_index_write(
         advanced_indexing.emit_scatter(access, accumulated, statement, state, wcr=wcr)
         return True
     except UnsupportedFeatureError as reason:
+        state.discard_after(mark)
         fallback.fallback_to_callback(statement, state, reason)
         return True
 

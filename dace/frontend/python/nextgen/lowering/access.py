@@ -191,17 +191,18 @@ def translate(access: DataAccess, state: LoweringState) -> DataAccess:
     ranges, reversed_axes = list(view.subset.ranges), set(view.reversed_axes)
     layout = view.plan.result_layout()
     sizes = access.subset.size()
-    for dimension, entry in enumerate(layout):
+    for dimension, entry in enumerate(layout):  # Of the view
         if entry.kind != SOURCE:
             continue  # An axis of size 1 that the view inserted
         axis = entry.axis
         start, end, step = view.subset.ranges[axis]
         first, _, stride = access.subset.ranges[dimension]
         last = first + (sizes[dimension] - 1) * stride
+        stride = 1 if sizes[dimension] == 1 else stride * step
         if axis in view.reversed_axes:
-            ranges[axis] = (end - last * step, end - first * step, stride * step)
+            ranges[axis] = (end - last * step, end - first * step, stride)
         else:
-            ranges[axis] = (start + first * step, start + last * step, stride * step)
+            ranges[axis] = (start + first * step, start + last * step, stride)
         if (axis in view.reversed_axes) != (dimension in access.reversed_axes) and sizes[dimension] != 1:
             reversed_axes.add(axis)
         else:

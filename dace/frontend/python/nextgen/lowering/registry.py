@@ -112,6 +112,11 @@ class LoweringState:
         self.index_symbols.pop(expression, None)
         self.index_symbol_sites.pop(expression, None)
 
+    def discard_after(self, mark: Checkpoint) -> None:
+        """Discards the nodes that were emitted into the current scope after a checkpoint, but keeps the names."""
+        self.emitter.rollback(mark)
+        self.forget_index_symbols_after(mark)
+
     def forget_index_symbols_after(self, mark: Checkpoint) -> None:
         """
         Removes the :attr:`index_symbols` entries whose definition was discarded by ``TreeEmitter.rollback(mark)``.

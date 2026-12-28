@@ -21,6 +21,7 @@ from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.nextgen.lowering.access import DataAccess, nondegenerate_shape, resolve_access, translate
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
+from dace.frontend.python.nextgen.semantics.indexing import AxisKind
 from dace.frontend.python.nextgen.semantics.inferred import Inferred
 from dace.frontend.python.nextgen.semantics.replacement_results import ReplacementResult, ResolvedCall
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
@@ -147,9 +148,9 @@ def _prepare(call: ResolvedCall, statement: ast.stmt | None, state: LoweringStat
     for name in sorted(reversed_views):  # Replacements need a container with the elements in this order
         if name in result.written or name in result.retyped or result.is_view or result.value == name:
             return None
-        copied = _copy_operand(DataAccess.whole(name, containers[name]), statement, state)
-        call.substitute(name, copied.container)
-        call.descriptors[copied.container] = containers[copied.container]
+        copied = copy_whole(name, statement, state)
+        call.substitute(name, copied)
+        call.descriptors[copied] = containers[copied]
     if reversed_views:
         return _prepare(call, statement, state)
     if not call.expressions:
@@ -258,6 +259,11 @@ def viewed_container(container: str, state: LoweringState) -> str:
     return result
 
 
+def copy_whole(container: str, statement: ast.stmt | None, state: LoweringState) -> str:
+    """Copies a container, which can be a reversed view, to a new one."""
+    return _copy_operand(DataAccess.whole(container, state.context.containers[container]), statement, state).container
+
+
 def create_view(name: str, access: DataAccess, state: LoweringState) -> DataAccess:
     """
     Creates a view of a part of a container, with the shape that NumPy gives to it.
@@ -316,14 +322,21 @@ def _create_transposed_view(
     :return: An access to the view, or None if the value is not an entire array or has other dimensions.
     """
     source = create_transposed_view(name, value, state) or resolve_access(value, state)
-    if source is not None and (source.reversed_axes or source.container in state.context.aliases.reversed):
-        return None
     if source is None or type(source.descriptor) not in (data.Array, data.ArrayView, data.ArrayReference):
         return None
     dimensions = len(source.descriptor.shape)
     axes = axes or range(dimensions)[::-1]
     if sorted(axes) != list(range(dimensions)):
         return None
+    if source.container in state.context.aliases.reversed:
+        source = translate(source, state)
+        kept = [slot for slot in source.plan.slots if slot.kind is not AxisKind.DROP]
+        dropped = [slot for slot in source.plan.slots if slot.kind is AxisKind.DROP]
+        plan = dataclasses.replace(source.plan, slots=[*(kept[i] for i in axes), *dropped])
+        container = create_reversed_view(name, dataclasses.replace(source, plan=plan), state)
+        state.context.bind(container, container)
+        state.context.live_names.add_temporary(container)
+        return DataAccess.whole(container, state.context.containers[container])
     shape, strides = [source.descriptor.shape[i] for i in axes], [source.descriptor.strides[i] for i in axes]
     view = _create_whole_view(name, source, data.ArrayView(source.descriptor.dtype, shape, strides=strides), state)
     state.emitter.transposed_views[view.container] = (state.emitter.views[view.container].data, list(axes))

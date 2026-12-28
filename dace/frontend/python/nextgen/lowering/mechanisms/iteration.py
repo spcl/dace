@@ -21,6 +21,7 @@ from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.mechanisms import static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
+from dace.frontend.python.nextgen.semantics.liveness import inherit_liveness
 from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, item_hint
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -76,7 +77,7 @@ def simplify_loop(statement: ast.For, state: LoweringState) -> tuple[list[ast.st
     header = ast.Call(ast.Name("range", ast.Load()), [ast.Constant(0), items.length, ast.Constant(1)], [])
     body = [*_bind(statement.target, item, statement, state), *statement.body]
     loop = ast.For(ast.Name(position.id, ast.Store()), header, body, [])
-    return [], ast.fix_missing_locations(ast.copy_location(loop, statement))
+    return [], inherit_liveness(ast.fix_missing_locations(ast.copy_location(loop, statement)), statement)
 
 
 def _bind(target: ast.expr, value: ast.expr, statement: ast.For, state: LoweringState) -> list[ast.stmt]:
@@ -300,7 +301,8 @@ if not {found}:
     item = ast.Tuple(elements, ast.Load()) if is_tuple else elements[0]
     body = [_python(advance, statement), stop, *_bind(statement.target, item, statement, state), *statement.body]
     loop = ast.While(ast.Constant(True), body, [])
-    return [_python(create, statement)], ast.fix_missing_locations(ast.copy_location(loop, statement))
+    loop = inherit_liveness(ast.fix_missing_locations(ast.copy_location(loop, statement)), statement)
+    return [_python(create, statement)], loop
 
 
 def _python(code: ast.stmt, statement: ast.For) -> OpaqueStmt:

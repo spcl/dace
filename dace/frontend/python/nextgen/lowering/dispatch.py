@@ -12,6 +12,7 @@ import ast
 
 from dace import dtypes
 from dace.frontend.python import astutils
+from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import (
     UnsupportedFeatureError,
 )
@@ -37,6 +38,8 @@ def lower_computation(
 
     :param wcr: Conflict-resolution lambda for the write, when the statement is an accumulation inside a dataflow scope.
     """
+    mark = state.emitter.checkpoint()
+    original = value
     try:
         value = static_values.fold_static_subscripts(value, state)
         python_object = python_object_operand(value, state)
@@ -47,7 +50,39 @@ def lower_computation(
             return
         compute(target, value, statement, state, wcr)
     except UnsupportedFeatureError as reason:
+        state.discard_after(mark)
+        if not target.is_scalar_access and _compute_from_copies(target, original, statement, state, wcr):
+            return
         fallback.fallback_to_callback(statement, state, reason)
+
+
+def _compute_from_copies(
+    target: DataAccess, value: ast.expr, statement: ast.stmt, state: LoweringState, wcr: str | None
+) -> bool:
+    """
+    Lowers an expression that reads reversed views in a form that needs a container, such as ``a[::-1][indices]``. The
+    result does not refer to the memory of its operands, so that it can be computed from copies of them.
+
+    :return: False if the expression has no native form either way. Nothing changes in this case.
+    """
+    copies: dict[str, ast.expr] = {}
+    mark = state.emitter.checkpoint()
+    for name in sorted(name_flow(value).reads):
+        binding = state.context.resolve(name)
+        if binding is None or binding.container not in state.context.aliases.reversed:
+            continue
+        container = replacement_calls.copy_whole(binding.container, statement, state)
+        state.context.bind(container, container)
+        state.context.live_names.add_temporary(container)
+        copies[name] = ast.Name(container)
+    if not copies:
+        return False
+    try:
+        compute(target, astutils.ASTFindReplace(copies).visit(astutils.copy_tree(value)), statement, state, wcr)
+        return True
+    except UnsupportedFeatureError:
+        state.discard_after(mark)
+        return False
 
 
 def compute(
