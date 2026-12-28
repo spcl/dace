@@ -19,7 +19,8 @@ def test_copy_libnode_basic_auto():
 
     state = sdfg.add_state("fwd", is_start_block=True)
     y = state.add_access("y")
-    copy = CopyLibraryNode(name="copy_x")
+    # A dotted label must also yield a valid identifier for the reverse map.
+    copy = CopyLibraryNode(name="copy.x")
     state.add_node(copy)
     state.add_edge(state.add_read("x"), None, copy, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet(f"x[0:{N}]"))
     state.add_edge(copy, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, y, None, dace.Memlet(f"y[0:{N}]"))

@@ -17,6 +17,7 @@ from dace.libraries.standard.helper import (
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.copy.common import (
     _both_packed_same_layout,
+    _copy_codegen_label,
     _copy_waives_volume_check,
     _delinearized_index,
     _is_cross_cpu_gpu,
@@ -86,7 +87,7 @@ class ReverseCopy(BackwardImplementation):
             required_grad_names={input_name: rev_out_conn},
         )
 
-        label = forward_node.label.replace(".", "_")
+        label = _copy_codegen_label(forward_node)
         in_kernel = is_devicelevel_gpu(context.forward_sdfg, context.forward_state, forward_node)
         on_gpu = inp.storage in GPU_RESIDENT_STORAGES or out.storage in GPU_RESIDENT_STORAGES
 
