@@ -598,7 +598,10 @@ def match_bilinear(outer: LoopRegion, inner: LoopRegion) -> Fold | None:
         return None
     term, scalar, leaves, acc = found
     parts = split(term, leaves, pair[1])
+    # ``x`` is read once for the pair ``(i, j)`` and ``(j, i)``: it names them only through ``s``
     if parts is None or not reads_outside(parts.rest, leaves, host, {i, j}):
+        return None
+    if not reads_outside(parts.x, leaves, outer, {pair[1]}):
         return None
     return Fold(host, outer, None, inner, pair[0], pair[1], pair[2], parts, scalar, acc)
 
