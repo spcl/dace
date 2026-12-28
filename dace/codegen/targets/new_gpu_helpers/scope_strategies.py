@@ -16,8 +16,8 @@ from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
     kernel_launch_qualifiers,
 )
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
+from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import ControlFlowRegion
-from dace.transformation import helpers
 from dace.transformation.dataflow.add_threadblock_map import product
 
 if TYPE_CHECKING:
@@ -246,9 +246,7 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
 
             ids_ctype = common.gpu_thread_id_type().ctype
 
-            self.handle_GPU_Warp_scope_guards(
-                state_dfg, node, map_range, warp_dim, num_threads_in_block, num_warps, callsite_stream, scope_manager
-            )
+            check_warp_map(sdfg, state_dfg, node, num_warps, num_threads_in_block, warpSize)
 
             flat_thread_idx_expr = flat_thread_id(block_dims)
             threadID_name = "ThreadId_%s_%d_%d_%d" % (
@@ -274,7 +272,7 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
 
             # Guard conditions for warp execution.
             if num_warps * warpSize != num_threads_in_block:
-                condition = f"{threadID_name} < {num_warps}"
+                condition = f"{threadID_name} < {sym2cpp(num_warps)}"
                 scope_manager.open(condition)
 
             warp_range = [(start, end + 1, stride) for start, end, stride in map_range.ranges]
@@ -286,77 +284,26 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
 
             self.dispatch_and_deallocate(sdfg, cfg, dfg_scope, state_id, node, function_stream, callsite_stream)
 
-    def handle_GPU_Warp_scope_guards(
-        self,
-        state_dfg: SDFGState,
-        node: nodes.MapEntry,
-        map_range: subsets.Range,
-        warp_dim: int,
-        num_threads_in_block,
-        num_warps,
-        kernel_stream: CodeIOStream,
-        scope_manager: "ScopeManager",
-    ):
 
-        warpSize = common.gpu_warp_size()
+def check_warp_map(sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, num_warps, num_threads, warp_size: int) -> None:
+    """Checks that the whole warps of the thread block run every iteration of a warp map.
 
-        parent_map, _ = helpers.get_parent_map(state_dfg, node)
-        if parent_map.schedule != dtypes.ScheduleType.GPU_ThreadBlock:
-            raise ValueError("GPU_Warp map must be nested within a GPU_ThreadBlock map.")
-
-        if warp_dim > 3:
-            raise NotImplementedError("GPU_Warp maps are limited to 3 dimensions.")
-
-        # Guard against invalid thread/block configurations.
-        # - For concrete (compile-time) values, raise Python errors early.
-        # - For symbolic values, insert runtime CUDA checks (guards) into the generated kernel.
-        #   These will emit meaningful error messages and abort execution if violated.
-        if isinstance(num_threads_in_block, symbolic.symbol):
-            condition = (
-                f"{num_threads_in_block} % {warpSize} != 0 || "
-                f"{num_threads_in_block} > 1024 || "
-                f"{num_warps} * {warpSize} > {num_threads_in_block}"
-            )
-            kernel_stream.write(f"""\
-            if ({condition}) {{
-                printf("CUDA error:\\n"
-                    "1. Block must be a multiple of {warpSize} threads (DaCe requirement for GPU_Warp scheduling).\\n"
-                    "2. Block size must not exceed 1024 threads (CUDA hardware limit).\\n"
-                    "3. Number of warps x {warpSize} must fit in the block (otherwise logic is unclear).\\n");
-                asm("trap;");
-            }}
-            """)
-
-        else:
-            if isinstance(num_warps, symbolic.symbol):
-                condition = f"{num_warps} * {warpSize} > {num_threads_in_block}"
-                scope_manager.open(condition=condition)
-
-            elif num_warps * warpSize > num_threads_in_block:
-                raise ValueError(
-                    f"Invalid configuration: {num_warps} warps x {warpSize} threads exceed "
-                    f"{num_threads_in_block} threads in the block."
-                )
-
-            if num_threads_in_block % warpSize != 0:
-                raise ValueError(
-                    f"Block must be a multiple of {warpSize} threads for GPU_Warp scheduling "
-                    f"(got {num_threads_in_block})."
-                )
-
-            if num_threads_in_block > 1024:
-                raise ValueError("CUDA does not support more than 1024 threads per block (hardware limit).")
-
-        for min_element in map_range.min_element():
-            if isinstance(min_element, symbolic.symbol):
-                kernel_stream.write(
-                    f"if ({min_element} < 0) {{\n"
-                    f'    printf("Runtime error: Warp ID symbol {min_element} must be non-negative.\\n");\n'
-                    f'    asm("trap;");\n'
-                    f"}}\n"
-                )
-            elif min_element < 0:
-                raise ValueError(f"Warp ID value {min_element} must be non-negative.")
+    :raises ValueError: The map is outside a thread-block map, or this is not known to hold when the code is generated.
+    """
+    label = node.map.label
+    if not is_in_scope(sdfg, state, node, [dtypes.ScheduleType.GPU_ThreadBlock]):
+        raise ValueError(f"GPU_Warp map {label} must be nested within a GPU_ThreadBlock map")
+    if len(node.map.params) > 3:
+        raise NotImplementedError(f"GPU_Warp map {label} has more than 3 dimensions")
+    if (num_threads % warp_size == 0) != True:
+        raise ValueError(f"GPU_Warp map {label} needs a block of whole warps of {warp_size} threads, not {num_threads}")
+    if (num_warps * warp_size <= num_threads) != True:
+        raise ValueError(
+            f"GPU_Warp map {label} needs {num_warps} warps of {warp_size} threads, more than {num_threads}"
+        )
+    for start in node.map.range.min_element():
+        if (start >= 0) != True:
+            raise ValueError(f"GPU_Warp map {label} starts at {start}, which must not be negative")
 
 
 class ScopeManager:
@@ -394,16 +341,16 @@ class ScopeManager:
 def warp_index_expr(warp_id: str, warp_dim_bounds, i: int) -> str:
     """Index of warp dimension ``i`` within the flat warp id."""
     if i == 0:
-        return f"({warp_id} % ({warp_dim_bounds[0]}))"
-    return f"(({warp_id} / {product(warp_dim_bounds[:i])}) % ({warp_dim_bounds[i]}))"
+        return f"({warp_id} % ({sym2cpp(warp_dim_bounds[0])}))"
+    return f"(({warp_id} / ({sym2cpp(product(warp_dim_bounds[:i]))})) % ({sym2cpp(warp_dim_bounds[i])}))"
 
 
 def strided_range_guard(var_name: str, start, stride) -> str:
     """Condition selecting the iterations of ``start::stride`` among ``start, start + 1, ...``; empty if all."""
     terms = []
     if start != 0:
-        terms.append(f"{var_name} >= {start}")
+        terms.append(f"{var_name} >= {sym2cpp(start)}")
     if stride != 1:
-        expr = var_name if start == 0 else f"({var_name} - {start})"
-        terms.append(f"{expr} % {stride} == 0")
+        expr = var_name if start == 0 else f"({var_name} - ({sym2cpp(start)}))"
+        terms.append(f"{expr} % ({sym2cpp(stride)}) == 0")
     return " && ".join(terms)
