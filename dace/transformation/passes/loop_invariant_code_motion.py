@@ -1062,7 +1062,28 @@ def _is_map_tasklet_invariant(
     if _has_integer_div_mod_by_possibly_zero(tasklet):
         return False
 
-    return True
+    # A map over an empty range runs nothing, so what is hoisted out of it must not be seen
+    return _private_to_map(state, me, oe.dst.data) or _map_makes_a_trip(state, me)
+
+
+def _map_makes_a_trip(state: SDFGState, me: nodes.MapEntry) -> bool:
+    """Whether the map of ``me`` provably runs its body at least once."""
+    facts = SymbolResolver().facts_in_scope(state, state.entry_node(me))
+    return all(
+        symbolic.provably_nonnegative(step - 1, facts) and symbolic.provably_le(begin, end, facts)
+        for begin, end, step in me.map.range.ranges
+    )
+
+
+def _private_to_map(state: SDFGState, me: nodes.MapEntry, name: str) -> bool:
+    """Whether ``name`` is a transient that only the scope of ``me`` accesses."""
+    sdfg = state.sdfg
+    if not sdfg.arrays[name].transient or name in loop_analysis.control_reads(sdfg):
+        return False
+    inside = state.all_nodes_between(me, required(state.exit_node(me))) or set()
+    return all(
+        other is state and node in inside for other in sdfg.states() for node in other.data_nodes() if node.data == name
+    )
 
 
 def _matching_outer_conn(src_conn: str | None) -> str | None:
