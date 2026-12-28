@@ -3550,26 +3550,30 @@ def collision_prefix_probe(tag: str, value: str) -> tuple[str, ...]:
 OPENMP_HEADER = ("#ifdef _OPENMP", "#include <omp.h>", "#endif")
 
 
-def c_detect_collision_definition(name: str, index: str, tag: str) -> str:
+def c_detect_collision_definition(name: str, index: str, tag: str, counted_from: bool) -> str:
     """The scatter guard's duplicate check in C over index and tag arrays: pass 1 tags slots, pass 2
-    verifies owners, skipping indices outside ``[lowest, lowest + capacity)``.
+    verifies owners, skipping indices outside ``[0, capacity)``, or ``[lowest, lowest + capacity)`` where
+    ``counted_from`` adds the ``lowest`` parameter.
     """
+    value = "(long long)idx[i] - lowest" if counted_from else "(long long)idx[i]"
+    low = "lowest" if counted_from else "0"
+    high = "lowest + capacity" if counted_from else "capacity"
     return "\n".join(
         (
             "// Tagged-write + verify: pass 1 writes owner[idx[i]] = i, pass 2 ORs owner[idx[i]] != i. A slot",
-            "// only one writer won reads back a different i. Indices outside [lowest, lowest + capacity) are",
-            "// skipped: the guarded scatter never writes those slots.",
+            "// only one writer won reads back a different i. Indices outside [%s, %s) are skipped: the" % (low, high),
+            "// guarded scatter never writes those slots.",
             *OPENMP_HEADER,
-            "static inline long long %s(const %s *idx, long long n, %s *owner, long long capacity, bool parallel,"
-            " long long lowest) {" % (name, C_SCALAR_SPELLINGS[index], C_SCALAR_SPELLINGS[tag]),
+            "static inline long long %s(const %s *idx, long long n, %s *owner, long long capacity, bool parallel%s) {"
+            % (name, C_SCALAR_SPELLINGS[index], C_SCALAR_SPELLINGS[tag], ", long long lowest" if counted_from else ""),
             *COLLISION_SERIAL_EXIT,
-            *collision_prefix_probe(C_SCALAR_SPELLINGS[tag], "(long long)idx[i] - lowest"),
+            *collision_prefix_probe(C_SCALAR_SPELLINGS[tag], value),
             "    long long c = 0;",
             "    // Tag stores race by design (the last writer wins): relaxed atomics, ordered before pass 2 by the",
             "    // barrier that ends the loop.",
             "    #pragma omp parallel for if (parallel : parallel && n >= 16384)",
             "    for (long long i = 0; i < n; ++i) {",
-            "        const long long v = (long long)idx[i] - lowest;",
+            "        const long long v = %s;" % value,
             "        if (v >= 0 && v < capacity) {",
             "            #pragma omp atomic write",
             "            owner[v] = (%s)i;" % C_SCALAR_SPELLINGS[tag],
@@ -3577,7 +3581,7 @@ def c_detect_collision_definition(name: str, index: str, tag: str) -> str:
             "    }",
             "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(| : c)",
             "    for (long long i = 0; i < n; ++i) {",
-            "        const long long v = (long long)idx[i] - lowest;",
+            "        const long long v = %s;" % value,
             "        if (v >= 0 && v < capacity) c |= ((long long)owner[v] != i) ? 1LL : 0LL;",
             "    }",
             "    return c;",
@@ -3634,17 +3638,14 @@ def c_detect_collision_rows_definition(name: str, index: str, tag: str) -> str:
     )
 
 
-def c_detect_collision_sized_definition(name: str, index: str, tagged: str) -> str:
-    """The duplicate check sizing its own tag buffer over the values from ``lowest`` on and from 0, kept per thread and grown
+def c_detect_collision_sized_definition(name: str, index: str, tagged: str, counted_from: bool) -> str:
+    """The duplicate check sizing its own tag buffer from ``max(idx)``, or with ``counted_from`` over the values from
+    ``lowest`` on and from 0, kept per thread and grown
     only when needed. Failed growth reports a collision (the never-unsafe answer), selecting the
     sequential path.
     """
-    return "\n".join(
-        (
-            *OPENMP_HEADER,
-            "static inline long long %s(const %s *idx, long long n, bool parallel, long long lowest) {"
-            % (name, C_SCALAR_SPELLINGS[index]),
-            *COLLISION_SERIAL_EXIT,
+    if counted_from:
+        sweep = (
             "    long long mn = 0;",
             "    long long mx = 0;",
             "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(min : mn) "
@@ -3654,17 +3655,35 @@ def c_detect_collision_sized_definition(name: str, index: str, tagged: str) -> s
             "        mn = v >= lowest && v < mn ? v : mn;",
             "        mx = v > mx ? v : mx;",
             "    }",
-            "    static _Thread_local int64_t *owner = NULL;",
-            "    static _Thread_local long long owner_size = 0;",
             "    const long long span = mx - mn + 1;",
             "    if (span <= 0 || span > INT64_MAX / 8) return 1;",
+        )
+    else:
+        sweep = (
+            "    long long mx = 0;",
+            "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(max : mx)",
+            "    for (long long i = 0; i < n; ++i) {",
+            "        const long long v = (long long)idx[i];",
+            "        mx = v > mx ? v : mx;",
+            "    }",
+            "    const long long span = mx + 1;",
+        )
+    return "\n".join(
+        (
+            *OPENMP_HEADER,
+            "static inline long long %s(const %s *idx, long long n, bool parallel%s) {"
+            % (name, C_SCALAR_SPELLINGS[index], ", long long lowest" if counted_from else ""),
+            *COLLISION_SERIAL_EXIT,
+            *sweep,
+            "    static _Thread_local int64_t *owner = NULL;",
+            "    static _Thread_local long long owner_size = 0;",
             "    if (owner_size < span) {",
             "        int64_t *grown = (int64_t *)realloc(owner, (size_t)span * sizeof(int64_t));",
             "        if (grown == NULL) return 1;",
             "        owner = grown;",
             "        owner_size = span;",
             "    }",
-            "    return %s(idx, n, owner, span, parallel, mn);" % tagged,
+            "    return %s(idx, n, owner, span, parallel%s);" % (tagged, ", mn" if counted_from else ""),
             "}",
         )
     )
@@ -3767,14 +3786,15 @@ C_DTYPE_ALTERNATION: str = "|".join(sorted(C_SCALAR_SPELLINGS, key=len, reverse=
 #: (``cpf_scan_incl_sum_int8_int64_int64``). No group captures, so it can join another alternation.
 C_INSTANCE_NAMES: str = (
     r"cpf_(?:scan_(?:incl|excl)_(?:sum|product|min|max)|reduce_(?:seq_)?(?:%s)|arg_pair_of"
-    r"|arg_(?:max|min)(?:_last)?_(?:step|combine)|atomic_max|atomic_min|detect_collision_sized"
-    r"|detect_collision_rows|detect_collision|sort)(?:_(?:%s))+" % ("|".join(REDUCE_OPERATIONS), C_DTYPE_ALTERNATION)
+    r"|arg_(?:max|min)(?:_last)?_(?:step|combine)|atomic_max|atomic_min|detect_collision_sized_from|detect_collision_sized"
+    r"|detect_collision_rows|detect_collision_from|detect_collision|sort)(?:_(?:%s))+"
+    % ("|".join(REDUCE_OPERATIONS), C_DTYPE_ALTERNATION)
 )
 
 #: :data:`C_INSTANCE_NAMES` with the family, the scan's kind and operation, and the type list captured.
 C_INSTANCE_NAME: "re.Pattern" = re.compile(
-    r"cpf_(scan_(incl|excl)_(sum|product|min|max)|detect_collision_sized"
-    r"|detect_collision_rows|detect_collision|sort)((?:_(?:%s))+)" % C_DTYPE_ALTERNATION
+    r"cpf_(scan_(incl|excl)_(sum|product|min|max)|detect_collision_sized_from|detect_collision_sized"
+    r"|detect_collision_rows|detect_collision_from|detect_collision|sort)((?:_(?:%s))+)" % C_DTYPE_ALTERNATION
 )
 
 
@@ -3916,13 +3936,14 @@ def c_instance(name: str) -> tuple[str, tuple[str, ...]] | None:
     types = tuple(match.group(4)[1:].split("_"))
     if kind is not None and len(types) == 3:
         return c_scan_definition(name, kind, operation, types[0], types[1], types[2]), ()
-    if family == "detect_collision" and len(types) == 2:
-        return c_detect_collision_definition(name, types[0], types[1]), ()
+    if family in ("detect_collision", "detect_collision_from") and len(types) == 2:
+        return c_detect_collision_definition(name, types[0], types[1], family.endswith("_from")), ()
     if family == "detect_collision_rows" and len(types) == 2:
         return c_detect_collision_rows_definition(name, types[0], types[1]), ()
-    if family == "detect_collision_sized" and len(types) == 1:
-        tagged = "cpf_detect_collision_%s_int64" % types[0]
-        return c_detect_collision_sized_definition(name, types[0], tagged), (tagged,)
+    if family in ("detect_collision_sized", "detect_collision_sized_from") and len(types) == 1:
+        counted_from = family.endswith("_from")
+        tagged = "cpf_detect_collision_%s%s_int64" % ("from_" if counted_from else "", types[0])
+        return c_detect_collision_sized_definition(name, types[0], tagged, counted_from), (tagged,)
     if family == "sort" and len(types) == 1:
         return c_sort_definition(name, types[0]), ()
     return None
@@ -6022,7 +6043,7 @@ def c_detect_collision(code: str, site: NativeSite | None) -> str:
     """Rewrite a ``detect_collision`` call into a call to the C function typed for its arrays.
 
     A caller-supplied tag array ends on ``parallel`` as its fifth argument, a per-row check on its sixth and a
-    self-sizing check on its third, the first and last each with ``lowest`` behind where it is not 0; ``site`` types
+    self-sizing check on its third, the first and last with ``lowest`` behind where it is not 0; ``site`` types
     the arrays. Other arities are left for ``dace.codegen.cpf.verify``.
 
     :raises NotImplementedError: if an array's element type is unknown at the site.
@@ -6034,8 +6055,8 @@ def c_detect_collision(code: str, site: NativeSite | None) -> str:
             return match.group(0)
         target = match.group(1).strip()
         if arguments[4:5] in (("true",), ("false",)):
-            arguments = arguments if len(arguments) == 6 else (*arguments, "0")
-            name = "cpf_detect_collision_%s_%s" % (
+            name = "cpf_detect_collision_%s%s_%s" % (
+                "from_" if len(arguments) == 6 else "",
                 c_native_array_dtype(arguments[0], site, "detect_collision"),
                 c_native_array_dtype(arguments[2], site, "detect_collision"),
             )
@@ -6045,8 +6066,10 @@ def c_detect_collision(code: str, site: NativeSite | None) -> str:
                 c_native_array_dtype(arguments[3], site, "detect_collision"),
             )
         elif arguments[2:3] in (("true",), ("false",)):
-            arguments = arguments if len(arguments) == 4 else (*arguments, "0")
-            name = "cpf_detect_collision_sized_%s" % c_native_array_dtype(arguments[0], site, "detect_collision")
+            name = "cpf_detect_collision_sized_%s%s" % (
+                "from_" if len(arguments) == 4 else "",
+                c_native_array_dtype(arguments[0], site, "detect_collision"),
+            )
         else:
             return match.group(0)
         return "%s = %s;" % (target, c_instance_call(name, arguments))
