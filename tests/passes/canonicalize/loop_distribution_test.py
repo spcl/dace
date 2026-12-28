@@ -1062,5 +1062,30 @@ def test_two_inner_iterators_of_one_name_run_apart():
     np.testing.assert_array_equal(have_y, want_y)
 
 
+@dace.program
+def mirrored_fill(a: dace.float64[12, 12], h: dace.float64[12, 12]):
+    for i in range(12):
+        for j in range(i, 12):
+            a[i, j] = h[j, i]
+        for j in range(i, 12):
+            a[j, i] = h[j, i]
+
+
+# Reproducer (never remove): a triangle and its mirror meet on the diagonal alone, in one iteration of ``i``, which the
+# points ``a[i, j]`` and ``a[j, i]`` do not show: the order of the two writes was unknown and the loop stayed whole.
+def test_a_triangle_and_its_mirror_split():
+    sdfg = mirrored_fill.to_sdfg(simplify=True)
+    assert distribute_loops(sdfg) >= 1
+    assert sum(isinstance(r, LoopRegion) and r.loop_variable == "i" for r in sdfg.all_control_flow_regions()) == 2
+    h = np.random.default_rng(3).random((12, 12))
+    want = np.zeros((12, 12))
+    for i in range(12):
+        for j in range(i, 12):
+            want[i, j] = want[j, i] = h[j, i]
+    have = np.zeros((12, 12))
+    sdfg(a=have, h=h)
+    np.testing.assert_array_equal(have, want)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
