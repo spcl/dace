@@ -19,7 +19,7 @@ from dace import data, dtypes, nodes, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import ControlFlowBlockReachability, loop_analysis
 from dace.transformation.passes.iteration_domain import executed_trip_count
@@ -343,8 +343,10 @@ def freshen_copied_loops(sdfg: dace.SDFG, copies: list[LoopRegion]) -> bool:
 def exit_value(loop: LoopRegion) -> symbolic.SymbolicType | None:
     """
     The iterator value after a counted loop: one step past the last value it takes, ``init`` if it runs no iteration.
-    ``None`` if the header does not tell, as with a bound that is no integer.
+    ``None`` if the header does not tell, as with a bound that is no integer or a loop a ``break`` may leave.
     """
+    if any(isinstance(jump, BreakBlock) for jump in loop_analysis.loop_jumps(loop)):
+        return None
     end = loop_analysis.get_loop_end(loop)
     if end is None:
         return None
@@ -389,7 +391,8 @@ class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for inst
     """Keep a loop iterator's source name when it is unique, else rename it to a readable suffixed name.
 
     A container may share an iterator's name. A subscripted use means the container and keeps its name; the iterator
-    keeps its own name where renaming would have to guess (:func:`shares_a_container_ambiguously`).
+    keeps its own name where renaming would have to guess (:func:`shares_a_container_ambiguously`), and so does a
+    loop read after it whose exit value the header does not tell (:func:`exit_value`).
 
     A source name is unique when no other loop, map parameter, symbol, container, constant, assignment or mapped
     symbol in its SDFG or nested SDFGs uses a distinct binding of that name. A C or Python keyword or library name and
@@ -480,6 +483,9 @@ class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for inst
             non_symbol, symbol_sites = indexes[id(owner)]
             conflict = loop_name_conflicts(loop, old, counts, non_symbol, symbol_sites)
             conflict = conflict and not shares_a_container_ambiguously(loop, old)
+            # A value the header does not tell is in the counter alone, and no other name can be read behind its loop
+            if conflict and old not in owner.arrays and exit_value(loop) is None and self.read_after(loop, old):
+                conflict = False
             new = fresh_loop_name(old, taken) if conflict else old
             plan.append((loop, old, new))
             if new != old:
@@ -497,9 +503,6 @@ class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for inst
                 value = None
                 if not clash and self.read_after(loop, old):
                     value = exit_value(loop)
-                    # Where the header does not tell it, the renamed counter itself holds it
-                    if value is None and new != old:
-                        value = symbolic.symbol(new)
                 values.append(
                     f"({symbolic.symstr(value, arrayexprs=frozenset(sdfg.arrays))})" if value is not None else None
                 )

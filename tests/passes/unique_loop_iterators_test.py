@@ -9,7 +9,7 @@ import pytest
 
 import dace
 from dace.libraries.tileops.nodes.tile_binop import TileBinop
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
@@ -738,6 +738,52 @@ def test_only_the_given_loops_are_renamed():
     sdfg.validate()
 
 
+def loops_left_by_break() -> dace.SDFG:
+    """Two loops over ``i`` as a Fortran ``DO`` with ``EXIT``: each leaves at the first positive entry, and the
+    iterator read after it is that of the breaking iteration."""
+    sdfg = dace.SDFG("loops_left_by_break")
+    before = sdfg.add_state("before", is_start_block=True)
+    for k, name in enumerate(("A", "B")):
+        sdfg.add_array(name, [20], dace.float64)
+        sdfg.add_array(f"out{name}", [1], dace.int64)
+        loop = LoopRegion(f"loop{k}", "i < 20", "i", "i = 0", "i = i + 1")
+        sdfg.add_node(loop)
+        sdfg.add_edge(before, loop, dace.InterstateEdge())
+        head = loop.add_state("head", is_start_block=True)
+        check = ConditionalBlock(f"check{k}")
+        loop.add_node(check)
+        loop.add_edge(head, check, dace.InterstateEdge())
+        branch = ControlFlowRegion(f"then{k}", sdfg=sdfg)
+        check.add_branch(dace.properties.CodeBlock(f"{name}[i] > 0"), branch)
+        branch.add_node(BreakBlock(f"leave{k}"), is_start_block=True)
+        before = sdfg.add_state(f"after{k}")
+        sdfg.add_edge(loop, before, dace.InterstateEdge())
+        tasklet = before.add_tasklet(f"store{k}", {}, {"o"}, "o = i")
+        before.add_edge(tasklet, "o", before.add_write(f"out{name}"), None, dace.Memlet(f"out{name}[0]"))
+    return sdfg
+
+
+# Reproducer (never remove): a loop left by ``break`` had its iterator overwritten with the full-run exit value.
+@pytest.mark.parametrize("through_canonicalize", [False, True])
+def test_a_break_keeps_the_iterator_of_the_iteration_that_broke(through_canonicalize):
+    sdfg = loops_left_by_break()
+    if through_canonicalize:
+        canonicalize(sdfg, validate=True)
+    else:
+        UniqueLoopIterators().apply_pass(sdfg, {})
+    for first_a, first_b in ((3, 7), (None, 0), (19, None), (None, None)):
+        a, b = np.zeros(20), np.zeros(20)
+        out_a, out_b = np.zeros(1, np.int64), np.zeros(1, np.int64)
+        if first_a is not None:
+            a[first_a] = 1
+        if first_b is not None:
+            b[first_b] = 1
+        sdfg(A=a, B=b, outA=out_a, outB=out_b)
+        # A loop that runs to its end leaves the exit value, 20
+        assert out_a[0] == (20 if first_a is None else first_a), (first_a, out_a)
+        assert out_b[0] == (20 if first_b is None else first_b), (first_b, out_b)
+
+
 if __name__ == "__main__":
     test_nested_sdfg_symbol_mapping()
     test_loop_var_reconstruction()
@@ -768,3 +814,5 @@ if __name__ == "__main__":
     test_a_subscripted_container_in_a_condition_keeps_its_name()
     test_a_bare_read_beside_a_scalar_of_the_name_leaves_the_iterator_alone()
     test_a_bare_read_after_the_loop_beside_a_container_leaves_the_iterator_alone()
+    test_a_break_keeps_the_iterator_of_the_iteration_that_broke(False)
+    test_a_break_keeps_the_iterator_of_the_iteration_that_broke(True)
