@@ -407,15 +407,16 @@ def pass_mapped_symbol_as_dataflow(state: SDFGState, node: nodes.NestedSDFG, sym
 
     A bare ``inner: symbol_str`` reads the scalar directly. A compound value (``symbol_str + 1``) is computed by a
     tasklet into a fresh parent scalar first, since a connector carries a container, not an expression."""
+    parsed = {inner: symbolic.pystr_to_symbolic(value) for inner, value in node.symbol_mapping.items()}
+    mapped = {inner: expr for inner, expr in parsed.items() if symbol_str in {str(s) for s in expr.free_symbols}}
+    if not mapped:
+        return
     sdict = state.scope_dict()
     structural = structural_symbols(node.sdfg)
-    for inner, value in list(node.symbol_mapping.items()):
-        expr = symbolic.pystr_to_symbolic(value)
-        if symbol_str not in {str(s) for s in expr.free_symbols}:
-            continue
+    for inner, expr in mapped.items():
         if inner in structural:
             raise NotImplementedError(
-                f"Cannot demote {symbol_str}: nested SDFG {node.label} uses {inner} (mapped from {value}) in a "
+                f"Cannot demote {symbol_str}: nested SDFG {node.label} uses {inner} (mapped from {expr}) in a "
                 f"shape, iteration space or data access, so it must stay a symbol."
             )
         dtype = node.sdfg.symbols[inner]
