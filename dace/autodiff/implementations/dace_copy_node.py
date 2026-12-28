@@ -114,8 +114,7 @@ class ReverseCopy(BackwardImplementation):
         zero_size = any(symbolic.equal(s, 0, is_length=False) is True for s in in_shape + out_shape)
         waives_vol = _copy_waives_volume_check(forward_node, context.forward_state)
 
-        same_rank = len(in_shape) == len(out_shape)
-        if same_rank:
+        if len(in_shape) == len(out_shape):
             if (
                 not zero_size
                 and not waives_vol
@@ -153,57 +152,51 @@ class ReverseCopy(BackwardImplementation):
         else:
             schedule = dtypes.ScheduleType.Default
 
-        both_contiguous = (
+        # Two packed subsets in the same layout can share a flat index, even for a reshape.
+        if (
             not zero_size
             and not waives_vol
             and _both_packed_same_layout(inp, out)
             and in_subset.is_contiguous_subset(inp)
             and out_subset.is_contiguous_subset(out)
-        )
+        ):
+            in_shape = out_shape = [total]
+            in_strides = out_strides = [1]
 
         sdfg = SDFG(f"_reverse_{label}_sdfg")
         state = sdfg.add_state(f"_reverse_{label}_state", is_start_block=True)
-        wcr = "lambda x, y: x + y"
+        sdfg.add_array(rev_in_conn, out_shape, out.dtype, out.storage, strides=out_strides)
+        sdfg.add_array(rev_out_conn, in_shape, inp.dtype, inp.storage, strides=in_strides)
 
-        if both_contiguous:
-            sdfg.add_array(rev_in_conn, [total], out.dtype, out.storage, strides=[1])
-            sdfg.add_array(rev_out_conn, [total], inp.dtype, inp.storage, strides=[1])
-            map_rng = {"__b_i": (0, total - 1, 1)}
-            inputs = {"_in": Memlet(f"{rev_in_conn}[__b_i]")}
-            outputs = {"_out": Memlet(f"{rev_out_conn}[__b_i]", wcr=wcr)}
+        # Iterate over grad_x so each iteration writes a distinct element, even for a reshape.
+        axes = range(len(in_shape))
+        write_idx = [f"__i{d}" for d in axes]
+        if len(in_shape) == len(out_shape):
+            read_idx = write_idx
+            # Keep unit-stride axes innermost, preferring contiguous writes on a tie.
+            axes = sorted(
+                axes,
+                key=lambda d: (
+                    (symbolic.equal(in_strides[d], 1) is True) + (symbolic.equal(out_strides[d], 1) is True),
+                    symbolic.equal(in_strides[d], 1) is True,
+                ),
+            )
         else:
-            sdfg.add_array(rev_in_conn, out_shape, out.dtype, out.storage, strides=out_strides)
-            sdfg.add_array(rev_out_conn, in_shape, inp.dtype, inp.storage, strides=in_strides)
-            map_params = [f"__i{i}" for i in range(len(in_shape))]
-            access_expr = ",".join(map_params)
-            outputs = {"_out": Memlet(f"{rev_out_conn}[{access_expr}]", wcr=wcr)}
-            if same_rank:
-                # Keep unit-stride axes innermost for CPU SIMD / cache locality and GPU warp coalescing.
-                axis_order = sorted(
-                    range(len(in_shape)),
-                    key=lambda d: (
-                        (symbolic.equal(in_strides[d], 1) is True) + (symbolic.equal(out_strides[d], 1) is True),
-                        symbolic.equal(in_strides[d], 1) is True,
-                        d,
-                    ),
-                )
-                map_rng = {map_params[d]: (0, in_shape[d] - 1, 1) for d in axis_order}
-                inputs = {"_in": Memlet(f"{rev_in_conn}[{access_expr}]")}
-            else:
-                # Iterate over in_shape so the WCR write stays affine (provably conflict-free, no spurious atomics).
-                map_rng = {p: (0, s - 1, 1) for p, s in zip(map_params, in_shape)}
-                flat_i = 0
-                for p, s in zip(map_params, in_shape):
-                    flat_i = flat_i * s + symbolic.symbol(p)
-                read_idx = [flat_i] if len(out_shape) == 1 else _delinearized_index(flat_i, out_shape, "C")
-                inputs = {"_in": Memlet(data=rev_in_conn, subset=subsets.Range([(e, e, 1) for e in read_idx]))}
+            flat_i = 0
+            for p, s in zip(write_idx, in_shape):
+                flat_i = flat_i * s + symbolic.symbol(p)
+            read_idx = [flat_i] if len(out_shape) == 1 else _delinearized_index(flat_i, out_shape, "C")
 
+        # Other consumers can contribute to the same grad_x. A sum WCR lets codegen
+        # use a plain addition when it can rule out conflicting writes.
+        grad_y = Memlet(data=rev_in_conn, subset=subsets.Range.from_indices(read_idx))
+        grad_x = Memlet(data=rev_out_conn, subset=subsets.Range.from_indices(write_idx), wcr="lambda x, y: x + y")
         state.add_mapped_tasklet(
             f"_reverse_{label}_tasklet",
-            map_rng,
-            inputs,
+            {write_idx[d]: (0, in_shape[d] - 1, 1) for d in axes},
+            {"_in": grad_y},
             "_out = _in",
-            outputs,
+            {"_out": grad_x},
             schedule=schedule,
             external_edges=True,
         )
