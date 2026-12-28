@@ -145,6 +145,10 @@ def demote_symbols(sdfg: SDFG, candidates: Callable[[SDFG], Iterable[str]], bool
                 assigned = assigned_values(sd)
             if not booleans and is_boolean_symbol(sd, name, assigned):
                 continue
+            # No memlet expresses ``A[I[0]]``, so such a value stays on its edge
+            values = [ast.parse(value.strip(), mode="eval") for value in assigned.get(name, ())]
+            if subscript_index_symbols(values, sd.arrays) & sd.arrays.keys():
+                continue
             if structural is None:
                 structural = StructuralSymbols()
                 extend_structural_symbols(sd, structural)
@@ -384,10 +388,11 @@ def loop_domain_symbols(loop: LoopRegion) -> set[str]:
 
 
 def nested_mapping_symbols(node: nodes.NestedSDFG) -> set[str]:
-    """The symbols ``node`` passes into its nested SDFG under a name that is structural inside it, at any depth.
+    """The symbols ``node`` passes into its nested SDFG under a name that is structural inside it, at any depth, or
+    that the nested SDFG assigns anew: a scalar input written there would be the parent's.
 
     A value mapped to a name the nested SDFG only reads as data reaches it as a scalar connector instead."""
-    structural = structural_symbols(node.sdfg)
+    structural = structural_symbols(node.sdfg) | assigned_symbols(node.sdfg)
     return {
         str(s)
         for inner, value in node.symbol_mapping.items()

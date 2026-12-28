@@ -272,6 +272,53 @@ def test_a_sum_a_later_branch_reads_folds_into_its_compute_state():
     assert len(states) == 1, "the load, the sum and the store of the accumulator sit in one state"
 
 
+def value_on_an_edge(name: str, value: str) -> tuple[dace.SDFG, dace.SDFGState]:
+    """``z = value`` on the edge into the returned state; ``A`` is data, ``I`` holds indices."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("I", [4], dace.int64)
+    sdfg.add_array("B", [1], dace.float64)
+    sdfg.add_symbol("z", dace.float64)
+    state = sdfg.add_state_after(sdfg.add_state(is_start_block=True), assignments={"z": value})
+    return sdfg, state
+
+
+def result_of(sdfg: dace.SDFG) -> float:
+    b = np.zeros(1)
+    sdfg(A=np.arange(1.0, 5.0), I=np.array([2, 0, 0, 0]), B=b)
+    return b[0]
+
+
+# Reproducer (never remove): no memlet holds ``A[I[0]]``, and the demotion stopped with a ValueError
+def test_a_value_read_through_an_index_array_stays_on_its_edge():
+    sdfg, state = value_on_an_edge("read_through_an_index_array", "A[I[0]]")
+    use = state.add_tasklet("use", {}, {"o"}, "o = z * 2")
+    state.add_edge(use, "o", state.add_write("B"), None, dace.Memlet("B[0]"))
+    assert DemoteNonStructuralSymbols().apply_pass(sdfg, {}) is None
+    sdfg.validate()
+    assert result_of(sdfg) == 6.0
+
+
+# Reproducer (never remove): the demotion declared the scalar of such a symbol twice
+def test_a_symbol_the_nested_sdfg_assigns_anew_stays_a_symbol():
+    inner = dace.SDFG("inner")
+    inner.add_array("B", [1], dace.float64)
+    inner.add_symbol("z", dace.float64)
+    first = inner.add_state(is_start_block=True)
+    store = first.add_tasklet("store", {}, {"o"}, "o = z")
+    first.add_edge(store, "o", first.add_write("B"), None, dace.Memlet("B[0]"))
+    second = inner.add_state_after(first, assignments={"z": "z + 1"})
+    scale = second.add_tasklet("scale", {"x"}, {"o"}, "o = x * z")
+    second.add_edge(second.add_read("B"), None, scale, "x", dace.Memlet("B[0]"))
+    second.add_edge(scale, "o", second.add_write("B"), None, dace.Memlet("B[0]"))
+    sdfg, state = value_on_an_edge("assigned_anew_inside", "A[2]")
+    nest = state.add_nested_sdfg(inner, {}, {"B": None}, {"z": "z"})
+    state.add_edge(nest, "B", state.add_write("B"), None, dace.Memlet("B[0]"))
+    DemoteNonStructuralSymbols().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert result_of(sdfg) == 12.0
+
+
 if __name__ == "__main__":
     test_a_counter_becomes_a_scalar_and_its_loop_maps()
     test_a_demoted_value_keeps_its_arithmetic_as_written()
@@ -286,3 +333,5 @@ if __name__ == "__main__":
     test_the_vectorizer_demotes_a_boolean_guard_reading_data()
     test_a_float_guard_becomes_a_scalar_read_before_the_guarded_write()
     test_a_sum_a_later_branch_reads_folds_into_its_compute_state()
+    test_a_value_read_through_an_index_array_stays_on_its_edge()
+    test_a_symbol_the_nested_sdfg_assigns_anew_stays_a_symbol()
