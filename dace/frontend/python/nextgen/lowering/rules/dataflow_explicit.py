@@ -20,7 +20,7 @@ from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.memlet_parser import parse_memlet
 from dace.frontend.python.nextgen.canonical.cpa import ExplicitConsume, ExplicitTasklet
-from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indirect_index_reads,

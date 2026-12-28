@@ -6,7 +6,6 @@ failed attempt to compile it does not leave anything behind.
 
 import ast
 import copy
-import time
 import warnings
 
 import numpy as np

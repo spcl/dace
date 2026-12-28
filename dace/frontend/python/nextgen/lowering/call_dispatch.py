@@ -14,9 +14,6 @@ import numpy
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils, preprocessing
 from dace.frontend.python.common import DaceSyntaxError
-from dace.frontend.python.nextgen.common import (
-    UnsupportedFeatureError,
-)
 from dace.frontend.python.nextgen.lowering import dispatch, fallback, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,

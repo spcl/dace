@@ -39,7 +39,7 @@ PROGRAM_ERRORS = (DaceSyntaxError, CallbackNotAllowedError, InvalidProgram)
 _FRONTEND_DIRECTORY = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + os.sep
 
 
-def _internal_error(error: Exception) -> UnsupportedFeatureError:
+def internal_error(error: Exception) -> UnsupportedFeatureError:
     """
     Converts an exception that is a bug in the frontend to the reason of a callback.
 
@@ -164,7 +164,7 @@ class LoweringState:
             except PROGRAM_ERRORS:
                 raise
             except Exception as error:
-                reason = _internal_error(error)
+                reason = internal_error(error)
             transaction.failed, transaction.reason = True, reason
             transaction.rollback()
 

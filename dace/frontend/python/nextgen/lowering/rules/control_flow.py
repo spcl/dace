@@ -6,7 +6,7 @@ Lowering rules for canonical control flow: ``if``, ``while`` and ``for`` stateme
 
 import ast
 import numbers
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 
 import numpy

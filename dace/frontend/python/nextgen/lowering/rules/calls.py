@@ -36,7 +36,13 @@ from dace.frontend.python.nextgen.common import UnsupportedFeatureError, sdfg_ex
 from dace.frontend.python.nextgen.lowering import call_dispatch, fallback, parse_cache
 from dace.frontend.python.nextgen.lowering.access import DataAccess, indirect_index_reads, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, streams
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, RecordedCall, lower_statement, rule
+from dace.frontend.python.nextgen.lowering.registry import (
+    LoweringState,
+    RecordedCall,
+    internal_error,
+    lower_statement,
+    rule,
+)
 from dace.frontend.python.nextgen.lowering.rules.returns import always_returns
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -176,12 +182,16 @@ def _inline_nested_call(
         )
         return
 
-    # Preparing the callee emits nothing, so any error can still lead to a callback. Later errors are frontend bugs.
-    try:
-        (callee_body, parameter_bindings, callee_globals, argument_labels, pending_views, pending_symbols) = (
-            _prepare_callee(call, callee, state)
-        )
-    except Exception as reason:  # For example, a callee that cannot be parsed, or an unsupported argument
+    prepared, reason = None, None
+    with state.transaction() as transaction:
+        try:
+            prepared = _prepare_callee(call, callee, state)
+        except Exception as error:  # For example, a callee that cannot be parsed, or an unsupported argument
+            transaction.rollback()
+            # Preprocessing reports unsupported programs with various exceptions, but not with these
+            is_bug = isinstance(error, (AssertionError, AttributeError, LookupError, NameError, RecursionError))
+            reason = internal_error(error) if is_bug else error
+    if prepared is None:
         fallback.fallback_to_callback(
             statement,
             state,
@@ -189,6 +199,7 @@ def _inline_nested_call(
             category=getattr(reason, "category", None) or "inline-fallback:parse-failure",
         )
         return
+    callee_body, parameter_bindings, callee_globals, argument_labels, pending_views, pending_symbols = prepared
     unsupported = _unsupported_return_shape(callee_body)
     if unsupported is not None:
         fallback.fallback_to_callback(
