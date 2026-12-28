@@ -262,17 +262,25 @@ def _find_start_tasklet(
     return None
 
 
+def _assigned_in(loop: LoopRegion) -> set[str]:
+    """The symbols that may take another value from one trip of ``loop`` to the next."""
+    assigned = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
+    inner = [block for block in loop.all_control_flow_blocks() if isinstance(block, LoopRegion)]
+    return assigned | {region.loop_variable for region in [loop, *inner]}
+
+
 def _read_before(loop: LoopRegion, name: str, subset) -> bool:
-    """Whether every path to ``loop`` has already read ``name[subset]``, at the index it has where the loop starts."""
+    """Whether every path to ``loop`` has already read ``name[subset]``, at the index it has where the loop starts.
+
+    Only reads in dataflow count. An interstate expression may skip its own, as in ``k < n and a[k] > 0``.
+    """
     index = {str(symbol) for symbol in subset.free_symbols}
     block: Any = loop
     while (parent := block.parent_graph) is not None:
         if not isinstance(parent, ConditionalBlock):
-            while len(edges := parent.in_edges(block)) == 1:
+            while block is not parent.start_block and len(edges := parent.in_edges(block)) == 1:
                 if index & edges[0].data.assignments.keys():
                     return False
-                if any(m.data == name and m.subset == subset for m in edges[0].data.get_read_memlets(loop.sdfg.arrays)):
-                    return True
                 block = edges[0].src
                 if not isinstance(block, SDFGState):
                     return False
@@ -288,7 +296,7 @@ def _read_before(loop: LoopRegion, name: str, subset) -> bool:
                     if not edge.data.is_empty()
                 ):
                     return True
-            if block is not parent.start_block or (isinstance(parent, LoopRegion) and parent.loop_variable in index):
+            if block is not parent.start_block or (isinstance(parent, LoopRegion) and index & _assigned_in(parent)):
                 return False
         block = parent
     return False
