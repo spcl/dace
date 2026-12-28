@@ -17,6 +17,7 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
+from dace.transformation.passes.parallelization.parallelize import Parallelize
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, ProbeSession, probes_of
 from dace.transformation.passes.parallelization.wavefront.skew import SKEW_P_PREFIX, SKEW_T_PREFIX, WavefrontSkew
 
@@ -1264,6 +1265,51 @@ def test_the_shared_probes_after_a_skew_answer_as_fresh_ones():
         ), loop.label
 
 
+M, K = dace.symbol("M"), dace.symbol("K")
+
+
+@dace.program
+def two_statements_triangular_and_square(a: dace.float64[M, M], b: dace.float64[M, M]):
+    for i in range(1, N):
+        for j in range(1, K - i):
+            a[i, j] = (a[i - 1, j] + a[i, j - 1] + b[i - 1, j]) / 3.0
+        for j in range(1, M):
+            b[i, j] = (b[i - 1, j] + b[i, j - 1] + a[i, j]) / 3.0
+
+
+@dace.program
+def anti_triangular(a: dace.float64[N, N]):
+    for i in range(1, N):
+        for j in range(1, N - i):
+            a[i, j] = a[i - 1, j] + a[i, j - 1]
+
+
+# Reproducer (never remove): the skewed front bounds dropped ``i + j < k``, a constraint on the diagonal alone, so
+# statements ran outside their domain (two statements on CPU, the tile interior on GPU).
+@pytest.mark.parametrize(
+    "program,target,arrays,sizes",
+    [
+        (two_statements_triangular_and_square, "cpu", ("a", "b"), {"N": 15, "M": 20, "K": 8}),
+        (anti_triangular, "gpu", ("a",), {"N": 40}),
+    ],
+    ids=["two", "tiled"],
+)
+def test_a_front_stays_inside_its_statements_triangular_domain(program, target, arrays, sizes):
+    sdfg = program.to_sdfg(simplify=True)
+    reference = program.to_sdfg(simplify=True)
+    reference.name = f"{reference.name}_ref"
+    Parallelize(target=target).apply_pass(sdfg, {})
+    assert any(loop.loop_variable.startswith(SKEW_T_PREFIX) for loop in _loops(sdfg))
+    side = sizes.get("M", sizes["N"])
+    rng = np.random.default_rng(0)
+    want = {name: rng.random((side, side)) for name in arrays}
+    have = {name: value.copy() for name, value in want.items()}
+    reference(**want, **sizes)
+    sdfg(**have, **sizes)
+    for name in arrays:
+        np.testing.assert_allclose(have[name], want[name], rtol=1e-12)
+
+
 if __name__ == "__main__":
     test_wavefront_skew_rewrites_to_skewed_iterators_modified_inner_lifted_to_map()
     test_wavefront_skew_accepts_symbolic_offsets()
@@ -1305,3 +1351,8 @@ if __name__ == "__main__":
     test_wavefront_skew_refuses_a_statement_loop_with_a_break()
     test_wavefront_skew_refuses_a_dynamic_map_input_in_a_statement()
     test_the_shared_probes_after_a_skew_answer_as_fresh_ones()
+    for case in (
+        (two_statements_triangular_and_square, "cpu", ("a", "b"), {"N": 15, "M": 20, "K": 8}),
+        (anti_triangular, "gpu", ("a",), {"N": 40}),
+    ):
+        test_a_front_stays_inside_its_statements_triangular_domain(*case)

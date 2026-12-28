@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ISL-backed polyhedral engine for :class:`WavefrontSkew`.
 
 Two operations power the general wavefront transform:
@@ -94,16 +95,22 @@ def constraints_from_condition(cond: Any) -> list[sp.Expr] | None:
 class SkewBounds:
     """The bound *terms* extracted for a valid skew: ``t`` in
     ``[max(t_lo_terms), min(t_hi_terms)]`` and, at fixed ``t``, ``p`` in
-    ``[max(p_lo_terms), min(p_hi_terms)]``. The pass renders these to loop
-    bounds."""
+    ``[max(p_lo_terms), min(p_hi_terms)]``. ``t_conditions`` are domain constraints on ``t`` alone (``>= 0``):
+    they bound no ``p``, so a ``t`` range wider than the domain's own must test them. The pass renders all of these."""
 
     def __init__(
-        self, t_lo_terms: list[sp.Expr], t_hi_terms: list[sp.Expr], p_lo_terms: list[sp.Expr], p_hi_terms: list[sp.Expr]
+        self,
+        t_lo_terms: list[sp.Expr],
+        t_hi_terms: list[sp.Expr],
+        p_lo_terms: list[sp.Expr],
+        p_hi_terms: list[sp.Expr],
+        t_conditions: list[sp.Expr],
     ) -> None:
         self.t_lo_terms = t_lo_terms
         self.t_hi_terms = t_hi_terms
         self.p_lo_terms = p_lo_terms
         self.p_hi_terms = p_hi_terms
+        self.t_conditions = t_conditions
 
 
 def skew_bounds(
@@ -159,12 +166,15 @@ def skew_bounds(
     # int_ceil / int_floor bound.
     p_lo_terms: list[sp.Expr] = []
     p_hi_terms: list[sp.Expr] = []
+    t_conditions: list[sp.Expr] = []
     for b_set in collect_basic_sets(s_set):
         for c in b_set.get_constraints():
             e = constraint_to_sympy(c, safe_dims, safe_params, inv)
             lo, hi, ok = classify_dim(e, psym)
             if not ok:
                 return None
+            if e.coeff(psym) == 0 and tsym in e.free_symbols:
+                t_conditions += [e, simplified(-e)] if c.is_equality() else [e]
             p_lo_terms += lo
             p_hi_terms += hi
             if c.is_equality():
@@ -194,4 +204,4 @@ def skew_bounds(
     p_hi_terms = dedupe_terms(p_hi_terms)
     if not (t_lo_terms and t_hi_terms and p_lo_terms and p_hi_terms):
         return None
-    return SkewBounds(t_lo_terms, t_hi_terms, p_lo_terms, p_hi_terms)
+    return SkewBounds(t_lo_terms, t_hi_terms, p_lo_terms, p_hi_terms, dedupe_terms(t_conditions))

@@ -131,6 +131,10 @@ def bound_str(terms: list[sympy.Expr], subs: dict[str, sympy.Expr], fn: str) -> 
     return rendered[0] if len(rendered) == 1 else f"{fn}({', '.join(rendered)})"
 
 
+def condition_str(terms: list[sympy.Expr], subs: dict[str, sympy.Expr]) -> str:
+    return " and ".join(f"(({symbolic.symstr(poly.subs_by_name(term, subs))}) >= 0)" for term in terms)
+
+
 def combine(parts: list[str], fn: str) -> str:
     unique = list(dict.fromkeys(parts))
     return unique[0] if len(unique) == 1 else f"{fn}({', '.join(unique)})"
@@ -481,17 +485,20 @@ class WavefrontSkew(ppl.Pass):
         body, (a, b) = plan.body, plan.tau
         outer, u = body.outer, body.u
         t_var, p_vars = self.fresh_names(sdfg, len(body.statements))
-        t_lo = combine(
-            [bound_str(plan.fronts[st.order].t_lo_terms, {PROBE_T: sym(t_var)}, "max") for st in body.statements], "min"
-        )
-        t_hi = combine(
-            [bound_str(plan.fronts[st.order].t_hi_terms, {PROBE_T: sym(t_var)}, "min") for st in body.statements], "max"
-        )
+        ranges = [
+            (
+                bound_str(plan.fronts[st.order].t_lo_terms, {PROBE_T: sym(t_var)}, "max"),
+                bound_str(plan.fronts[st.order].t_hi_terms, {PROBE_T: sym(t_var)}, "min"),
+            )
+            for st in body.statements
+        ]
+        t_lo = combine([lo for lo, _ in ranges], "min")
+        t_hi = combine([hi for _, hi in ranges], "max")
         set_header(outer, t_var, t_lo, t_hi)
         outer.pinned_by = WAVEFRONT_PIN
         outer.specialization_hint = WAVEFRONT_DIAGONAL.format(skew=skew_label(a, b, t_var))
         t = sym(t_var)
-        for st, p_var in zip(body.statements, p_vars):
+        for st, p_var, own_range in zip(body.statements, p_vars, ranges):
             fr = plan.fronts[st.order]
             subs = {PROBE_T: t, PROBE_P: sym(p_var)}
             p_lo, p_hi = bound_str(fr.p_lo_terms, subs, "max"), bound_str(fr.p_hi_terms, subs, "min")
@@ -502,14 +509,20 @@ class WavefrontSkew(ppl.Pass):
                 u_expr, v_expr = p, b * (t - a * p) - shift
             repl = {u: symbolic.symstr(simplified(u_expr)), st.var: symbolic.symstr(simplified(v_expr))}
             hint = WAVEFRONT_FRONT.format(skew=front_label(t_var, p_var, "column" if abs(a) == 1 else "row"))
+            # The diagonal of the union leaves this statement's own range, where its ``p`` bounds alone admit cells
+            condition = condition_str(fr.t_conditions, subs) if own_range != (t_lo, t_hi) else ""
             if st.kind == "loop":
                 loop = st.block
                 assert isinstance(loop, LoopRegion)
                 set_header(loop, p_var, p_lo, p_hi)
                 loop.replace_dict(repl)
+                if condition:
+                    guard_body(loop, sdfg, condition)
                 self.lift(outer, loop, sdfg, hint)
             else:
                 rewrite_map(st, p_var, p_lo, p_hi, repl, hint, sdfg)
+                if condition:
+                    guard_map_body(st, sdfg, condition)
 
     def rewrite_tiled(self, plan: Plan, sdfg: SDFG) -> None:
         """``outer`` becomes the tile diagonal over a parallel tile-column map over the tile rows; every statement
@@ -616,6 +629,9 @@ class WavefrontSkew(ppl.Pass):
             repl = {u: symbolic.symstr(u_expr), st.var: symbolic.symstr(v_expr)}
             here = symbolic.symstr(coord)
             condition = f"({here}) >= ({p_lo}) and ({here}) <= ({p_hi})"
+            # ``d`` runs the whole tile's range, a superset of this statement's
+            if bounds.t_conditions:
+                condition += f" and {condition_str(bounds.t_conditions, subs)}"
             if st.kind == "loop":
                 loop = st.block
                 assert isinstance(loop, LoopRegion)
