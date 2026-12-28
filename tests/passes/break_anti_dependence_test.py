@@ -885,6 +885,25 @@ def test_a_versioned_loop_takes_the_loops_nested_in_it_along():
     assert np.allclose(a, ref_a) and np.allclose(c, ref_c)
 
 
+# Reproducer (never remove): a redirected read into a map kept the old array on the memlets inside the map
+def test_a_redirected_read_into_a_map_renames_the_memlets_inside():
+    @dace.program
+    def map_in_loop(a: dace.float64[16], b: dace.float64[16, 3], c: dace.float64[16]):
+        for i in range(15):
+            for k in dace.map[0:3]:
+                b[i, k] = a[i + 1] + k
+            a[i] = c[i]
+
+    for forward_reads in (False, True):
+        sdfg = map_in_loop.to_sdfg(simplify=True)
+        BreakAntiDependence(forward_reads=forward_reads).apply_pass(sdfg, {})
+        sdfg.validate()
+        a, b, c = np.arange(16.0), np.zeros((16, 3)), -np.ones(16)
+        sdfg(a=a, b=b, c=c)
+        assert np.array_equal(b[:15], np.arange(1.0, 16.0)[:, None] + np.arange(3.0))
+        assert np.array_equal(a[:15], c[:15])
+
+
 if __name__ == "__main__":
     test_break_anti_dependence_refuses_a_backward_read_behind()
     test_break_anti_dependence_read_ahead_parallelizes()
@@ -914,3 +933,4 @@ if __name__ == "__main__":
     test_an_offset_array_the_loop_rewrites_is_not_renamed()
     test_a_read_past_every_written_index_needs_no_snapshot()
     test_a_versioned_loop_takes_the_loops_nested_in_it_along()
+    test_a_redirected_read_into_a_map_renames_the_memlets_inside()

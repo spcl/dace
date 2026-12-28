@@ -31,6 +31,7 @@ from dace.transformation.passes.canonicalize.guards import attached
 from dace.transformation.passes.loop_fission import single_compute_state
 from dace.transformation.passes.loop_specialization import specialize_loop_under_relations
 from dace.transformation.passes.parallelization.facts import SolverFacts
+from dace.transformation.passes.scalar_fission import rename_memlet_tree
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
 
 
@@ -769,8 +770,9 @@ class BreakAntiDependence(ppl.Pass):
             if isinstance(e.dst, nodes.AccessNode):
                 new_mem.other_subset = e.data.get_dst_subset(e, st)
             src = e.src
-            st.add_edge(snap_node, e.src_conn, e.dst, e.dst_conn, new_mem)
+            moved = st.add_edge(snap_node, e.src_conn, e.dst, e.dst_conn, new_mem)
             st.remove_edge(e)
+            rename_memlet_tree(st, moved, name, snap, snap_node)
             if st.degree(src) == 0:
                 st.remove_node(src)
 
@@ -897,8 +899,9 @@ class BreakAntiDependence(ppl.Pass):
                 new_mem = Memlet(data=snap, subset=e.data.get_src_subset(e, state))
                 if isinstance(e.dst, nodes.AccessNode):
                     new_mem.other_subset = e.data.get_dst_subset(e, state)
-                state.add_edge(snap_node, e.src_conn, e.dst, e.dst_conn, new_mem)
+                moved = state.add_edge(snap_node, e.src_conn, e.dst, e.dst_conn, new_mem)
                 state.remove_edge(e)
+                rename_memlet_tree(state, moved, arr, snap, snap_node)
                 if state.degree(src) == 0:
                     state.remove_node(src)
             applied += 1
