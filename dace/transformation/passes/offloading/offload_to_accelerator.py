@@ -13,9 +13,9 @@ from dace.transformation.helpers import isolate_nested_sdfg
 from dace.transformation.passes import FoldConstantTables, FullMapFusion
 from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
 from dace.transformation.passes.offloading.locations import Locations, Wants
-from dace.transformation.passes.offloading.nested_bodies import prepare_body
 from dace.transformation.passes.offloading.placement import Placement
 from dace.transformation.passes.offloading.single_element import (
+    bind_body,
     read_elements_in_kernels,
     retype_single_elements,
     stage_kernel_ranges_on_host,
@@ -60,7 +60,15 @@ class OffloadToAccelerator(ppl.Pass):
         assign_schedules(sdfg)
         self.offload_level(sdfg)
         helpers.refuse_by_value_scalars_the_device_writes(sdfg)
-        return helpers.device_resident(sdfg) or None
+        return (
+            OrderedSet(
+                f"{level.cfg_id}.{name}"
+                for level in sdfg.all_sdfgs_recursive()
+                for name in level.arrays
+                if helpers.is_array_stored_on_GPU(level, name)
+            )
+            or None
+        )
 
     def offload_level(self, sdfg: SDFG) -> None:
         """Places the data of one host level, then of every nested SDFG at it."""
@@ -73,7 +81,7 @@ class OffloadToAccelerator(ppl.Pass):
 
         for state in sdfg.states():
             for node in helpers.host_level_nested_sdfgs(state):
-                prepare_body(sdfg, state, node)
+                bind_body(sdfg, state, node)
                 self.offload_level(node.sdfg)
 
     def settle(self, sdfg: SDFG) -> dict[SDFGState, Wants]:

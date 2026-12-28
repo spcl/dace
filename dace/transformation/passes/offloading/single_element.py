@@ -91,7 +91,7 @@ def read_elements_in_kernels(sdfg: SDFG) -> None:
                 or not (read.dst_conn or "").startswith("IN_")
                 or isinstance(access.desc(sdfg), data.View)
                 or any(
-                    node.data == copy.src.data and node is not copy.src and state.in_degree(node) > 0
+                    node.data == copy.src.data and node is not copy.src and helpers.is_written(state, node)
                     for node in state.data_nodes()
                 )
             ):
@@ -105,3 +105,22 @@ def read_elements_in_kernels(sdfg: SDFG) -> None:
             state.add_edge(entry, out_conn, access, None, deepcopy(element))
             for edge in readers:
                 state.add_edge(access, None, edge.dst, edge.dst_conn, edge.data)
+
+
+def bind_body(sdfg: SDFG, state: SDFGState, node: nodes.NestedSDFG) -> None:
+    """Gives each array that ``node`` binds the storage of the outer one, and the host code in it a host copy of each
+    scalar bound to the device."""
+    for edge in state.all_edges(node):
+        name = edge.dst_conn if edge.dst is node else edge.src_conn
+        if edge.data.is_empty() or name not in node.sdfg.arrays:
+            continue
+        inner = node.sdfg.arrays[name]
+        if not isinstance(inner, data.Scalar):
+            inner.storage = sdfg.arrays[edge.data.data].storage
+        elif (
+            edge.dst is node
+            and helpers.is_array_stored_on_GPU(sdfg, edge.data.data)
+            and helpers.is_read_on_the_host(node.sdfg, name)
+        ):
+            stage_on_host(sdfg, state, edge)
+            inner.storage = dtypes.StorageType.Default

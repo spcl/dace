@@ -82,7 +82,7 @@ class Locations:
     ) -> None:
         """A library node at a host level goes where its schedule runs; a nested SDFG where its body wants its
         bound arrays. An element bound to a scalar that the body only reads can stay on the device: the host gets a
-        copy (:func:`~dace.transformation.passes.offloading.nested_bodies.prepare_body`)."""
+        copy (:func:`~dace.transformation.passes.offloading.single_element.bind_body`)."""
         if isinstance(node, nodes.LibraryNode):
             (gpu if node.schedule in dtypes.GPU_SCHEDULES else cpu).update(self.used_by_node(state, node))
             return

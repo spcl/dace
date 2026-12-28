@@ -65,8 +65,12 @@ def launching_map(sdfg: SDFG, labels: OrderedSet[str], callbacks: OrderedSet[str
         for node in state.scope_children()[None]:
             if isinstance(node, nodes.MapEntry) and (
                 node.map.label in labels
-                or helpers.scope_holds_callback(state, node, callbacks)
-                or any(helpers.holds(inner, helpers.is_device_wide_libnode) for inner in state.scope_subgraph(node))
+                or any(
+                    helpers.holds(
+                        inner, lambda n: helpers.is_callback_tasklet(n, callbacks) or helpers.is_device_wide_libnode(n)
+                    )
+                    for inner in state.scope_subgraph(node)
+                )
             ):
                 return node
     return None

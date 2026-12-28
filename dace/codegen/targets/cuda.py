@@ -3680,10 +3680,10 @@ def _get_const_params(dfg_scope):
     scope_exit = dfg_scope.sink_nodes()[0]
     input_params = {e.data.data for e in state.in_edges(scope_entry)}
     output_params = {e.data.data for e in state.out_edges(scope_exit)}
-    toplevel_params = {
+    accessed_in_scope = {
         node.data
         for node in dfg_scope.nodes()
-        if isinstance(node, nodes.AccessNode) and sdfg.arrays[node.data].toplevel
+        if isinstance(node, nodes.AccessNode) and (sdfg.arrays[node.data].toplevel or state.in_degree(node) > 0)
     }
     dynamic_inputs = {e.data.data for e in dace.sdfg.dynamic_map_inputs(state, scope_entry)}
-    return input_params - (output_params | toplevel_params | dynamic_inputs)
+    return input_params - (output_params | accessed_in_scope | dynamic_inputs)

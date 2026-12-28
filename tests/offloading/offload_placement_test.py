@@ -847,7 +847,7 @@ def test_a_device_twin_keeps_the_layout_of_its_home():
     sdfg = column_major_input()
     OffloadToAccelerator().apply_pass(sdfg, {})
     sdfg.validate()
-    home, twin = sdfg.arrays["A"], sdfg.arrays[helpers.gpu_name("A")]
+    home, twin = sdfg.arrays["A"], sdfg.arrays[helpers.twin_name("A", True)]
     assert (twin.strides, twin.total_size) == (home.strides, home.total_size), (twin.strides, home.strides)
 
 
@@ -1075,6 +1075,7 @@ def test_a_view_of_two_arrays_does_not_mix_them_up():
     sdfg.validate()
 
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
     kernels = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
     assert [entry.map.label for entry in kernels] == ["kernel_map"], "the tasklet stays on the host"
 

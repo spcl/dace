@@ -18,58 +18,48 @@ def rename_interstate_reads(sdfg: SDFG, edges: list[MultiConnectorEdge]) -> None
     for edge in edges:
         for name in edge.data.used_arrays(sdfg.arrays):
             if helpers.is_array(name, sdfg) and helpers.is_array_stored_on_GPU(sdfg, name):
-                edge.data.replace(name, helpers.host_name(name))
+                edge.data.replace(name, helpers.twin_name(name, False))
 
 
 def rename_header_reads(sdfg: SDFG, block: ControlFlowBlock, names: OrderedSet[str]) -> None:
     """Renames the device-resident ``names`` a loop or branch header reads to their host twins."""
     block.replace_meta_accesses(
-        {name: helpers.host_name(name) for name in names if helpers.is_array_stored_on_GPU(sdfg, name)}
+        {name: helpers.twin_name(name, False) for name in names if helpers.is_array_stored_on_GPU(sdfg, name)}
     )
 
 
 def rename_in_state(sdfg: SDFG, state: SDFGState, where: dict[str, bool]) -> None:
-    """Point ``state``'s accesses at the twin of every container that is on the side it does not live on."""
+    """Point ``state``'s accesses at the twin of every container that is on the side it does not live on, and those of its
+    views at a view of the twin."""
     names = OrderedSet(node.data for node in state.data_nodes())
     names |= OrderedSet(edge.data.data for edge in state.edges() if not edge.data.is_empty())
-    rename: dict[str, str] = {}
-    for name in names:
-        on_gpu = where.get(name)
-        if on_gpu is not None and name in sdfg.arrays and helpers.is_array_stored_on_GPU(sdfg, name) != on_gpu:
-            rename[name] = helpers.gpu_name(name) if on_gpu else helpers.host_name(name)
-            if rename[name] not in sdfg.arrays:  # no copy fills a twin whose first access overwrites it
-                register_twin(sdfg, rename[name], name)
-    stage_views_with_their_origin(sdfg, state, rename)
+    away = {
+        name: where[name]
+        for name in names
+        if name in where and helpers.is_array_stored_on_GPU(sdfg, name) != where[name]
+    }
     for access in state.data_nodes():
-        if access.data in rename:
-            access.data = rename[access.data]
+        if isinstance(access.desc(sdfg), data.View):
+            origin = sdutil.get_last_view_node(state, access)
+            if origin is not None and origin.data in away:
+                away[access.data] = away[origin.data]
+    rename = {name: twin(sdfg, name, on_gpu) for name, on_gpu in away.items()}
+    for access in state.data_nodes():
+        access.data = rename.get(access.data, access.data)
     for edge in state.edges():
-        if not edge.data.is_empty() and edge.data.data in rename:
-            edge.data.data = rename[edge.data.data]
+        if not edge.data.is_empty():
+            edge.data.data = rename.get(edge.data.data, edge.data.data)
 
 
-def stage_views_with_their_origin(sdfg: SDFG, state: SDFGState, rename: dict[str, str]) -> None:
-    """Gives a view of a staged container a twin on the same side: ``C -> C_gpu`` makes ``C_0 -> C_0_gpu``."""
-    for access in state.data_nodes():
-        name = access.data
-        if name in rename or name not in sdfg.arrays or not isinstance(sdfg.arrays[name], data.View):
-            continue
-        origin = sdutil.get_last_view_node(state, access)
-        if origin is None or origin.data not in rename:
-            continue
-        to_gpu = rename[origin.data] == helpers.gpu_name(origin.data)
-        twin = helpers.gpu_name(name) if to_gpu else helpers.host_name(name)
-        if twin not in sdfg.arrays:
-            desc = sdfg.arrays[name]
-            sdfg.add_view(
-                twin,
-                desc.shape,
-                desc.dtype,
-                storage=dtypes.StorageType.GPU_Global if to_gpu else dtypes.StorageType.Default,
-                strides=desc.strides,
-                offset=desc.offset,
-            )
-        rename[name] = twin
+def twin(sdfg: SDFG, name: str, on_gpu: bool) -> str:
+    """The copy of ``name`` on one side, declared if it is new."""
+    copy = helpers.twin_name(name, on_gpu)
+    if copy not in sdfg.arrays:
+        desc = sdfg.arrays[name].clone()
+        desc.storage = dtypes.StorageType.GPU_Global if on_gpu else dtypes.StorageType.Default
+        desc.transient = True
+        sdfg.add_datadesc(copy, desc)
+    return copy
 
 
 def place_views(sdfg: SDFG) -> None:
@@ -89,47 +79,8 @@ def place_views(sdfg: SDFG) -> None:
                 desc.storage = sdfg.arrays[origin.data].storage
 
 
-def insert_copy_state(
-    sdfg: SDFG, region: ControlFlowRegion, block: ControlFlowBlock, before: bool, names: OrderedSet[str], to_gpu: bool
-) -> None:
-    """Insert a state copying ``names`` before or after ``block`` of ``region``; ``to_gpu`` says which way."""
-    label = f"copy_{'_'.join(sorted(names))}_{'to_gpu' if to_gpu else 'to_host'}"
-    if before:
-        state = region.add_state_before(block, label, is_start_block=block is region.start_block)
-    else:
-        state = region.add_state_after(block, label)
-
-    for name in names:
-        twin = helpers.twin_name(sdfg, name)
-        src, dst = (name, twin) if helpers.is_array_stored_on_GPU(sdfg, name) != to_gpu else (twin, name)
-        if twin not in sdfg.arrays:
-            register_twin(sdfg, twin, name)
-        if isinstance(sdfg.arrays[name], data.View):
-            continue
-        state.add_edge(
-            state.add_access(src),
-            None,
-            state.add_access(dst),
-            None,
-            Memlet(
-                data=src,
-                subset=subsets.Range.from_array(sdfg.arrays[src]),
-                other_subset=subsets.Range.from_array(sdfg.arrays[dst]),
-            ),
-        )
-
-
-def register_twin(sdfg: SDFG, twin: str, home: str) -> None:
-    """Declare ``twin``, the copy of ``home`` on the other side."""
-    on_device = helpers.is_array_stored_on_GPU(sdfg, home)
-    desc = sdfg.arrays[home].clone()
-    desc.storage = dtypes.StorageType.Default if on_device else dtypes.StorageType.GPU_Global
-    desc.transient = True
-    sdfg.add_datadesc(twin, desc)
-
-
 class Copy(NamedTuple):
-    """Copy ``names`` to the device or back, as a new state before or after ``block`` of ``region``."""
+    """Copy ``names`` to the device or back, in a new state before or after ``block`` of ``region``."""
 
     region: ControlFlowRegion
     block: ControlFlowBlock
@@ -138,47 +89,45 @@ class Copy(NamedTuple):
     to_gpu: bool
 
 
-class CopyPlan:
-    """The copies of one SDFG, planned before any copy state exists.
-
-    Drops a copy toward a container's home when nothing writes its twin. Fills the twin of a container neither
-    side writes once, at the SDFG's entry, unless it is optional: a branch may guard it.
-    """
-
-    __slots__ = ("copies", "sdfg")
-
-    def __init__(self, sdfg: SDFG) -> None:
-        self.sdfg = sdfg
-        self.copies: list[Copy] = []
-
-    def add(
-        self, region: ControlFlowRegion, block: ControlFlowBlock, before: bool, names: OrderedSet[str], to_gpu: bool
-    ) -> None:
-        self.copies.append(Copy(region, block, before, names, to_gpu))
-
-    def insert(self) -> None:
-        """Turn the plan into states; call after every access is renamed."""
-        sdfg = self.sdfg
-        written = OrderedSet(
-            node.data for state in sdfg.states() for node in state.data_nodes() if helpers.is_written(state, node)
+def insert_copy_state(sdfg: SDFG, copy: Copy) -> None:
+    label = f"copy_{'_'.join(sorted(copy.names))}_{'to_gpu' if copy.to_gpu else 'to_host'}"
+    if copy.before:
+        state = copy.region.add_state_before(copy.block, label, is_start_block=copy.block is copy.region.start_block)
+    else:
+        state = copy.region.add_state_after(copy.block, label)
+    for name in copy.names:
+        at_home = helpers.is_array_stored_on_GPU(sdfg, name)
+        src, dst = name, twin(sdfg, name, not at_home)
+        if at_home == copy.to_gpu:
+            src, dst = dst, src
+        whole = [subsets.Range.from_array(sdfg.arrays[side]) for side in (src, dst)]
+        state.add_nedge(
+            state.add_access(src), state.add_access(dst), Memlet(data=src, subset=whole[0], other_subset=whole[1])
         )
-        fills: dict[bool, OrderedSet[str]] = {True: OrderedSet(), False: OrderedSet()}
-        for copy in self.copies:
-            names = OrderedSet(
-                name
-                for name in copy.names
-                if helpers.is_array_stored_on_GPU(sdfg, name) != copy.to_gpu or helpers.twin_name(sdfg, name) in written
-            )
-            constant = OrderedSet(
-                name
-                for name in names
-                if name not in written
-                and helpers.twin_name(sdfg, name) not in written
-                and not sdfg.arrays[name].optional
-            )
-            fills[copy.to_gpu] |= constant
-            if names - constant:
-                insert_copy_state(sdfg, copy.region, copy.block, copy.before, names - constant, copy.to_gpu)
-        for to_gpu, names in fills.items():
-            if names:
-                insert_copy_state(sdfg, sdfg, sdfg.start_block, True, names, to_gpu)
+
+
+def insert_copies(sdfg: SDFG, copies: list[Copy]) -> None:
+    """Turns the planned copies into states, after every access is renamed.
+
+    Drops a copy toward a container's home when nothing writes its twin. Fills the twin of a container neither side
+    writes once, at the SDFG's entry, unless it is optional: a branch may guard it.
+    """
+    written = OrderedSet(
+        node.data for state in sdfg.states() for node in state.data_nodes() if helpers.is_written(state, node)
+    )
+    fills: dict[bool, OrderedSet[str]] = {True: OrderedSet(), False: OrderedSet()}
+    for copy in copies:
+        needed: OrderedSet[str] = OrderedSet()
+        for name in copy.names:
+            at_home = helpers.is_array_stored_on_GPU(sdfg, name)
+            twin_written = helpers.twin_name(name, not at_home) in written
+            if name not in written and not twin_written and not sdfg.arrays[name].optional:
+                if at_home != copy.to_gpu:
+                    fills[copy.to_gpu].add(name)
+            elif at_home != copy.to_gpu or twin_written:
+                needed.add(name)
+        if needed:
+            insert_copy_state(sdfg, copy._replace(names=needed))
+    for to_gpu, names in fills.items():
+        if names:
+            insert_copy_state(sdfg, Copy(sdfg, sdfg.start_block, True, names, to_gpu))

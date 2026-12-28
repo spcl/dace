@@ -43,17 +43,6 @@ def is_callback_tasklet(node: nodes.Node, callbacks: Container[str]) -> bool:
     return any(name in code for name in callbacks)  # type: ignore[attr-defined]
 
 
-def scope_holds_callback(state: SDFGState, entry: nodes.MapEntry, callbacks: Container[str]) -> bool:
-    """``entry``'s scope contains a callback, at any depth, so the scope is host code."""
-    for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes():
-        inner = (
-            [inner for inner, _ in node.sdfg.all_nodes_recursive()] if isinstance(node, nodes.NestedSDFG) else [node]
-        )
-        if any(is_callback_tasklet(candidate, callbacks) for candidate in inner):
-            return True
-    return False
-
-
 def holds(node: nodes.Node, predicate: Callable[[nodes.Node], bool]) -> bool:
     """``predicate`` holds for ``node``, or for a node at any depth of the nested SDFG ``node`` is."""
     if isinstance(node, nodes.NestedSDFG):
@@ -75,14 +64,11 @@ def host_levels(sdfg: SDFG) -> Iterator[SDFG]:
             yield from host_levels(node.sdfg)
 
 
-def is_device_node(node: nodes.Node) -> bool:
-    """A map or library node scheduled on the device."""
-    return isinstance(node, (nodes.MapEntry, nodes.LibraryNode)) and node.schedule in dtypes.GPU_SCHEDULES
-
-
 def is_device_work(node: nodes.Node) -> bool:
     """A map or library node scheduled on the device, or a nested SDFG holding one."""
-    return holds(node, is_device_node)
+    return holds(
+        node, lambda n: isinstance(n, (nodes.MapEntry, nodes.LibraryNode)) and n.schedule in dtypes.GPU_SCHEDULES
+    )
 
 
 def is_device_wide_libnode(node: nodes.Node) -> bool:
@@ -119,23 +105,10 @@ def is_array_stored_on_GPU(sdfg: SDFG, array_name: str) -> bool:
     return sdfg.arrays[array_name].storage in GPU_RESIDENT_STORAGES
 
 
-def host_name(name: str) -> str:
-    """Host twin of ``name``; a ``__return`` twin is a buffer, so it leaves the reserved namespace."""
-    if name.startswith("__return"):
-        return f"buffer__return{name[8:]}_host"
-    return f"{name}_host"
-
-
-def gpu_name(name: str) -> str:
-    """Device twin of ``name``; see :func:`host_name`."""
-    if name.startswith("__return"):
-        return f"buffer__return{name[8:]}_gpu"
-    return f"{name}_gpu"
-
-
-def twin_name(sdfg: SDFG, name: str) -> str:
-    """The name of ``name``'s copy on the side it does not live on."""
-    return host_name(name) if is_array_stored_on_GPU(sdfg, name) else gpu_name(name)
+def twin_name(name: str, on_gpu: bool) -> str:
+    """The copy of ``name`` on one side; a ``__return`` twin is a buffer, so it leaves the reserved namespace."""
+    side = "gpu" if on_gpu else "host"
+    return f"buffer{name}_{side}" if name.startswith("__return") else f"{name}_{side}"
 
 
 def is_read_on_the_host(sdfg: SDFG, name: str) -> bool:
@@ -185,19 +158,13 @@ def is_overwritten_by_a_map(sdfg: SDFG, state: SDFGState, name: str) -> bool:
     )
 
 
-def is_unoffloadable(desc: data.Data) -> bool:
-    """A structure or container of containers: no single buffer to place."""
-    return isinstance(desc, (data.Structure, data.StructureView, data.ContainerArray, data.ContainerView))
-
-
 def is_array(data_name: str, sdfg: SDFG) -> bool:
-    """A buffer with a location of its own: not a view (placed with its container), not a container kind, and
-    not a constant (declared on both sides)."""
+    """A buffer with a location of its own: not a view (placed with its container), not a structure or container of
+    containers, and not a constant (declared on both sides)."""
     desc = sdfg.arrays[data_name]
     return (
         isinstance(desc, data.Array)
-        and not isinstance(desc, data.View)
-        and not is_unoffloadable(desc)
+        and not isinstance(desc, (data.View, data.Structure, data.ContainerArray))
         and data_name not in sdfg.constants
     )
 
@@ -262,31 +229,17 @@ def data_written_by(sdfg: SDFG, state: SDFGState, node: nodes.Node) -> OrderedSe
 
 def data_written_by_device_code(sdfg: SDFG) -> OrderedSet[str]:
     """Descriptors a kernel writes that outlive it: through its exit, or inside it and accessed elsewhere too."""
-    through_the_exit: OrderedSet[str] = OrderedSet()
-    written_inside: OrderedSet[str] = OrderedSet()
-    kernels_per_data: dict[str, OrderedSet[nodes.MapEntry | None]] = {}
+    touching, _ = kernels_touching(sdfg)
+    written: OrderedSet[str] = OrderedSet()
     for state in sdfg.states():
         scopes = state.scope_dict()
         for node in state.nodes():
             if isinstance(node, (nodes.MapExit, nodes.LibraryNode)) and node.schedule in dtypes.GPU_SCHEDULES:
-                through_the_exit |= data_written_by(sdfg, state, node)
-            if not isinstance(node, nodes.AccessNode) or node.data not in sdfg.arrays:
-                continue
-            kernel = enclosing_kernel(scopes, node)
-            kernels_per_data.setdefault(node.data, OrderedSet()).add(kernel)
-            if kernel is not None and is_written(state, node):
-                written_inside.add(node.data)
-    return through_the_exit | OrderedSet(name for name in written_inside if len(kernels_per_data[name]) > 1)
-
-
-def device_resident(sdfg: SDFG) -> OrderedSet[str]:
-    """Every container left in a GPU storage, qualified by the id of the SDFG that holds it."""
-    return OrderedSet(
-        f"{nested.cfg_id}.{name}"
-        for nested in sdfg.all_sdfgs_recursive()
-        for name, desc in nested.arrays.items()
-        if desc.storage in GPU_RESIDENT_STORAGES
-    )
+                written |= data_written_by(sdfg, state, node)
+            elif isinstance(node, nodes.AccessNode) and enclosing_kernel(scopes, node) and is_written(state, node):
+                if len(touching[node.data]) > 1:
+                    written.add(node.data)
+    return written
 
 
 def refuse_by_value_scalars_the_device_writes(sdfg: SDFG) -> None:

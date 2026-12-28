@@ -41,8 +41,6 @@ Where = dict[str, bool]
 class Placement:
     """Place the containers of one SDFG, given what each of its states wants; run it with :meth:`apply`."""
 
-    __slots__ = ("fixed_storage", "initial", "plan", "scope_local", "sdfg", "touched_by", "wants")
-
     def __init__(self, sdfg: SDFG, wants: dict[SDFGState, Wants]) -> None:
         self.sdfg = sdfg
         self.wants = wants
@@ -71,15 +69,19 @@ class Placement:
             if desc.storage == dtypes.StorageType.Default and touching[name][0] not in with_blocks:
                 desc.storage = dtypes.StorageType.Register
         self.fixed_storage = OrderedSet(self.scope_local)
-        self.plan = twins.CopyPlan(sdfg)
-        self.touched_by: dict[SDFGState, OrderedSet[str]] = {}
+        self.copies: list[twins.Copy] = []
+        # Before any renaming.
+        self.touched = {
+            state: state_wants.gpu | state_wants.cpu | OrderedSet(node.data for node in state.data_nodes())
+            for state, state_wants in wants.items()
+        }
 
     def apply(self) -> None:
         """Rename the accesses and insert the copies."""
         where, last = self.walk(self.sdfg, dict(self.initial), {})
         if where is not None:
             self.restore(where, self.initial, self.sdfg, last, before=False)
-        self.plan.insert()
+        twins.insert_copies(self.sdfg, self.copies)
         twins.place_views(self.sdfg)
 
     def walk(self, region: ControlFlowRegion, where: Where, loop_entry: Where) -> tuple[Where | None, ControlFlowBlock]:
@@ -225,7 +227,7 @@ class Placement:
                     anchor = self.hoisted_anchor(region, hoist_over, block, name)
                 grouped.setdefault((anchor, on_gpu), OrderedSet()).add(name)
         for (anchor, to_gpu), names in grouped.items():
-            self.plan.add(region, anchor, before, names, to_gpu)
+            self.copies.append(twins.Copy(region, anchor, before, names, to_gpu))
 
     def hoisted_anchor(
         self, region: ControlFlowRegion, above: list[ControlFlowBlock], block: ControlFlowBlock, name: str
@@ -235,19 +237,12 @@ class Placement:
         for previous in reversed(above):
             if (
                 not isinstance(previous, SDFGState)
-                or name in self.touched(previous)
+                or name in self.touched[previous]
                 or name in self.edge_reads(region, anchor)
             ):
                 break
             anchor = previous
         return anchor
-
-    def touched(self, state: SDFGState) -> OrderedSet[str]:
-        """The containers ``state`` wants or accesses, as its states were before any renaming."""
-        if state not in self.touched_by:
-            wants = self.wants[state]
-            self.touched_by[state] = wants.gpu | wants.cpu | OrderedSet(node.data for node in state.data_nodes())
-        return self.touched_by[state]
 
     def homes(self, names: Iterable[str]) -> Where:
         """The side each container is stored on. A loop leaves the ones it placed there."""
