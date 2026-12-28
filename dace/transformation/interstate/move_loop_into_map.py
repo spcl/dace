@@ -12,8 +12,8 @@ from dace import subsets as sbs
 from dace.sdfg import propagation
 from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import ScopeTree
-from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.transformation import helpers, transformation
 from dace.transformation.passes.analysis import loop_analysis
 
@@ -205,7 +205,7 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
         graph.remove_node(self.loop)
 
         if itervar in sdfg.symbols:
-            sdfg.drop_symbol(itervar)
+            sdfg.remove_symbol(itervar)
 
         # Add missing data/symbols
         for s in nsdfg.sdfg.free_symbols:
@@ -240,6 +240,6 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
 
         for s in to_delete:
             if helpers.is_symbol_unused(sdfg, s):
-                sdfg.drop_symbol(s)
+                sdfg.remove_symbol(s)
 
         sdfg.reset_cfg_list()

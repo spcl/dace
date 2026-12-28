@@ -1,25 +1,12 @@
-# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import collections
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
 
-import sympy
-
-from dace import data, dtypes, symbolic, utils
+from dace import data, utils
 from dace.sdfg.sdfg import SDFG
-
-
-def expression_descriptor(expr: sympy.Basic, symbols: Mapping[str, dtypes.typeclass]) -> data.Scalar:
-    """The descriptor of a symbolic expression that a program passes as an argument.
-
-    :param expr: The expression.
-    :param symbols: The types of the symbols the program knows. Other symbols keep their own type.
-    :return: A scalar with the type of the expression.
-    """
-    own = {free.name: free.declaration.dtype for free in expr.free_symbols if isinstance(free, symbolic.symbol)}
-    return data.Scalar(symbolic.symtype(expr, {**own, **symbols}))
 
 
 class DaceSyntaxError(Exception):

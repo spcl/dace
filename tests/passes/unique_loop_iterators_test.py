@@ -4,8 +4,8 @@
 import numpy as np
 
 import dace
-from dace.sdfg.scope_owners import scope_bound_names
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_scopes import scope_bound_names
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 

@@ -1,8 +1,8 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
 
 from dace.sdfg import utils as sdutil
-from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, ControlFlowRegion, SDFGState
+from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.transformation import transformation
 
 

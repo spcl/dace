@@ -9,7 +9,7 @@ from dace.properties import EnumProperty, Property, make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlets_scope
-from dace.sdfg.scope_owners import hand_over_declarations
+from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.sdfg.utils import consolidate_edges
 from dace.transformation import transformation as pm
 

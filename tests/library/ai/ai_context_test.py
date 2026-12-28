@@ -14,6 +14,7 @@ from dace.libraries.ai.nodes import AINode
 from dace.libraries.ai.prompts import build_user_prompt
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_repo import SymbolRepo
 from tests.library.ai.ai_test_utils import offline
 
 DESCRIPTION = "Copy one element, doubling it."
@@ -60,7 +61,7 @@ def _build_level1() -> dace.SDFG:
         "sweep", condition_expr="s < n", loop_var="s", initialize_expr="s = 0", update_expr="s = s + tile"
     )
     sdfg.add_node(loop, is_start_block=True)
-    sdfg.symbol_repo.add("s", dace.int64, at=loop)
+    loop.symbol_repo = SymbolRepo({"s": dace.int64})
 
     body = loop.add_state("sweep_body", is_start_block=True)
     nested = body.add_nested_sdfg(_build_level2(), {"a2"}, {"b2"}, symbol_mapping={"m": "n", "k": "tile", "off": "s"})

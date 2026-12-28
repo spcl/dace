@@ -4,51 +4,12 @@ from copy import deepcopy
 
 from dace import properties
 from dace.frontend.python import astutils
-from dace.sdfg.scope_owners import bound_names, hand_over_declarations, scope_owners
 from dace.sdfg.sdfg import SDFG, ControlFlowBlock, InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.symbol_repo import SymbolRepo
+from dace.sdfg.symbol_scopes import binding_elements, hand_over_declarations
 from dace.transformation import transformation
 from dace.transformation.interstate.loop_detection import DetectLoop
-
-
-def derived_edge(
-    old: InterstateEdge, assignments: dict[str, str], condition: properties.CodeBlock | None = None
-) -> InterstateEdge:
-    """A new edge for some assignments of ``old``. Keeps their declared types."""
-    edge = InterstateEdge(condition=condition, assignments=assignments)
-    hand_over_declarations(old, edge)
-    return edge
-
-
-def move_type_to_assignments(sdfg: SDFG, name: str) -> None:
-    """Declares the type of the symbol ``name`` at every loop and interstate edge that binds it."""
-    for owner in scope_owners(sdfg):
-        if name in bound_names(owner) and name not in sdfg.symbol_repo.declared(owner).types:
-            sdfg.symbol_repo.add(name, sdfg.symbols[name], at=owner)
-
-
-def rename_iterator(loop: LoopRegion, start: str) -> None:
-    """Gives ``loop`` a new iterator. ``start`` is its initial value, which may read the old name."""
-    iterator = loop.sdfg.find_new_symbol(loop.loop_variable)
-    loop.replace_dict({loop.loop_variable: iterator})
-    loop.init_statement = properties.CodeBlock(f"{iterator} = {start}")
-
-
-def may_read_from(block: ControlFlowBlock, graph: ControlFlowRegion, name: str) -> bool:
-    """Whether ``block`` or a later block may read the value that ``name`` has before ``block``. True if control may
-    leave ``graph`` with that value, unless ``graph`` is an SDFG."""
-    pending, visited = [block], set()
-    while pending:
-        block = pending.pop()
-        if block in visited:
-            continue
-        visited.add(block)
-        edges = graph.out_edges(block)
-        leaves = not edges and not isinstance(graph, SDFG)
-        if leaves or name in block.free_symbols or any(name in edge.data.read_symbols() for edge in edges):
-            return True
-        pending += [edge.dst for edge in edges if name not in edge.data.assignments]
-    return False
 
 
 @properties.make_properties
@@ -70,7 +31,18 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
         cond_edge = self.loop_condition_edge()
         if not cond_edge or cond_edge.data.condition is None:
             return False
-        return True
+
+        # The loop binds its iterator, so an input of that name or a later read would lose its value.
+        loop_info = self.loop_information()
+        if loop_info is None or (self.expr_index in (0, 1) and self._get_to_execute_before() is not None):
+            return True
+        after_loop = InterstateEdge(assignments=self.loop_exit_edge().data.assignments)
+        reads = after_loop.free_symbols
+        if loop_info[0] not in after_loop.assignments:
+            reads = reads.union(
+                self.exit_state.free_symbols, *(e.data.free_symbols for e in graph.out_edges(self.exit_state))
+            )
+        return loop_info[0] not in reads and not (loop_info[0] in sdfg.symbols and loop_info[0] in sdfg.free_symbols)
 
     def _get_to_execute_before(self) -> ControlFlowBlock | None:
         # Some loops may have a state that is executed before the condition check - specifically, this is the case for
@@ -110,24 +82,6 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
         guard_before_exec = self._get_to_guard_before_exec()
         exec_before_loop = self._get_to_execute_before()
 
-        # An input whose name is the iterator keeps its own value. If the last value of the iterator is read later, the
-        # iterator stays an assigned symbol.
-        name = None if loop_info is None else loop_info[0]
-        is_input = name in sdfg.symbols and name in sdfg.free_symbols
-        after_loop = derived_edge(exit_edge.data, exit_edge.data.assignments)
-        if is_input and (
-            name in after_loop.read_symbols()
-            or name not in after_loop.assignments
-            and may_read_from(after, graph, name)
-        ):
-            loop_info, is_input = None, False
-        # A guard block with dataflow also leaves the iterator to the interstate edges
-        is_rotated = exec_before_loop is not None and self.expr_index in (0, 1)
-        if loop_info is not None and not is_rotated and name in sdfg.symbols:
-            move_type_to_assignments(sdfg, name)
-            if not is_input:
-                sdfg.drop_symbol(name)
-
         # Extract the incrementation expression.
         label = "loop_" + first_state.label
         if loop_info is None:
@@ -151,7 +105,7 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
                 if k != itvar:
                     left_over_incr_assignments[k] = incr_edge.data.assignments[k]
 
-        if is_rotated:
+        if exec_before_loop is not None and self.expr_index in (0, 1):
             # A guard block with dataflow executes BEFORE each condition check and therefore runs once more than the
             # loop body: it also executes before the final, failing check - and the condition may depend on data it
             # computes. A pre-checked loop region would drop that final execution and, worse, read the condition
@@ -174,7 +128,7 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
                     if e is cond_edge:
                         # The condition is hoisted into the region; the edge's assignments execute right after a
                         # successful check, i.e., at the start of an iteration.
-                        loop.add_edge(iter_head, e.dst, derived_edge(e.data, e.data.assignments))
+                        loop.add_edge(iter_head, e.dst, InterstateEdge(assignments=dict(e.data.assignments)))
                     else:
                         loop.add_edge(e.src, e.dst, e.data)
 
@@ -189,7 +143,7 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
             graph.add_edge(
                 init_edge.src,
                 pre_block,
-                derived_edge(init_edge.data, init_edge.data.assignments, init_edge.data.condition),
+                InterstateEdge(condition=init_edge.data.condition, assignments=dict(init_edge.data.assignments)),
             )
             graph.add_edge(pre_block, loop, InterstateEdge())
             to_connect = loop
@@ -209,7 +163,6 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
                 sdfg=sdfg,
                 update_before_condition=update_before_condition,
             )
-            hand_over_declarations(init_edge.data, loop)
 
             # First state is added explicitly to mark the start of the region.
             loop.add_node(first_state, is_start_block=True)
@@ -243,13 +196,13 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
                                         incr_graph.add_edge(
                                             incr_graph.add_state(label + "_post_incr_start", is_start_block=True),
                                             incr_graph.add_state(label + "_post_incr_end"),
-                                            derived_edge(e.data, left_over_incr_assignments),
+                                            InterstateEdge(assignments=left_over_incr_assignments),
                                         )
                                         dst = left_over_incr_cond_region
                                         assignments = {}
                                     else:
                                         dst = loop.add_state(label + "_tail")
-                                loop.add_edge(e.src, dst, derived_edge(e.data, assignments))
+                                loop.add_edge(e.src, dst, InterstateEdge(assignments=assignments))
                         elif e is cond_edge:
                             if not inverted:
                                 e.data.condition = properties.CodeBlock("1")
@@ -273,7 +226,9 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
                 #   such as LoopToMap do not currently expect for lifted self loops.
                 loop_guard_conditional = ConditionalBlock(label + "_guard_conditional")
                 graph.add_node(loop_guard_conditional)
-                new_init_edge = derived_edge(init_edge.data, init_edge.data.assignments, init_edge.data.condition)
+                new_init_edge = InterstateEdge(condition=init_edge.data.condition, assignments=left_over_assignments)
+                if loop_info is not None:
+                    new_init_edge.assignments[loop_info[0]] = init_edge.data.assignments[loop_info[0]]
                 graph.add_edge(init_edge.src, loop_guard_conditional, new_init_edge)
 
                 loop_not_executed = ControlFlowRegion(label + "_loop_not_executed")
@@ -292,15 +247,22 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
                 graph.add_edge(
                     init_edge.src,
                     loop,
-                    derived_edge(init_edge.data, left_over_assignments, init_edge.data.condition),
+                    InterstateEdge(condition=init_edge.data.condition, assignments=left_over_assignments),
                 )
                 to_connect = loop
 
         # Connect the loop to everything after the loop.
-        graph.add_edge(to_connect, after, after_loop)
+        graph.add_edge(to_connect, after, InterstateEdge(assignments=exit_edge.data.assignments))
 
-        if is_input and not is_rotated:
-            rename_iterator(loop, init_edge.data.assignments[itvar])
+        # Every element that binds the iterator takes over its type
+        if loop.loop_variable in sdfg.symbols:
+            for element in binding_elements(sdfg):
+                if itvar in element.bound_names():
+                    element.symbol_repo = element.symbol_repo or SymbolRepo()
+                    element.symbol_repo.add(itvar, sdfg.symbols[itvar])
+            sdfg.remove_symbol(itvar)
+        else:
+            hand_over_declarations(init_edge.data, loop)
 
         sdfg.root_sdfg.using_explicit_control_flow = True
         sdfg.reset_cfg_list()

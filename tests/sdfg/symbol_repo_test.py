@@ -8,6 +8,8 @@ import dace
 from dace import symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SymbolResolver
+from dace.sdfg.symbol_repo import SymbolRepo
+from dace.sdfg.validation import InvalidSDFGError
 
 POSITIVE = frozenset({symbolic.Predicate.POSITIVE})
 
@@ -36,17 +38,16 @@ def loop_in_loop_sdfg() -> dace.SDFG:
         "m", {"j": "0:i"}, {}, "a = 1.0", {"a": dace.Memlet("A[j]")}, external_edges=True
     )
 
-    repo = sdfg.symbol_repo
-    repo.add("i", dace.int64, at=outer)
-    repo.add_relation(relation(symbolic.RelationKind.LT, "i", "N"), at=outer)
-    repo.add("i", dace.int32, at=inner)
-    repo.add_relation(relation(symbolic.RelationKind.LT, "i", "k"), at=inner)
-    repo.add("j", dace.int16, at=entry)
+    outer.symbol_repo = SymbolRepo({"i": dace.int64})
+    outer.symbol_repo.add_relation(relation(symbolic.RelationKind.LT, "i", "N"))
+    inner.symbol_repo = SymbolRepo({"i": dace.int32})
+    inner.symbol_repo.add_relation(relation(symbolic.RelationKind.LT, "i", "k"))
+    entry.symbol_repo = SymbolRepo({"j": dace.int16})
     sdfg.validate()
     return sdfg
 
 
-def scope_owners(sdfg: dace.SDFG):
+def scoped_elements(sdfg: dace.SDFG):
     outer = next(block for block in sdfg.nodes() if isinstance(block, LoopRegion))
     inner = next(block for block in outer.nodes() if isinstance(block, LoopRegion))
     entry = next(node for node in inner.start_block.nodes() if isinstance(node, nodes.MapEntry))
@@ -61,8 +62,8 @@ def test_params_and_facts_round_trip():
     sdfg.add_symbol_relation(relation(symbolic.RelationKind.LE, "K", "N"))
     loaded = reloaded(sdfg)
     assert loaded.symbols == {"K": dace.uint32, "N": dace.int64}
-    assert loaded.symbol_repo.params.predicates == {"N": POSITIVE}
-    assert list(loaded.symbol_repo.params.relations) == [relation(symbolic.RelationKind.LE, "K", "N")]
+    assert loaded.symbol_repo.predicates == {"N": POSITIVE}
+    assert list(loaded.symbol_repo.relations) == [relation(symbolic.RelationKind.LE, "K", "N")]
     assert json.dumps(loaded.to_json()) == json.dumps(sdfg.to_json())
 
 
@@ -75,19 +76,19 @@ def test_symbols_is_a_read_only_view_of_the_params():
     assert sdfg.symbols == {"N": dace.int64, "M": dace.int32}
 
 
-def test_scopes_round_trip_to_their_owners():
+def test_scopes_round_trip_to_their_elements():
     sdfg = loop_in_loop_sdfg()
     loaded = reloaded(sdfg)
-    outer, inner, entry = scope_owners(loaded)
-    assert outer.scoped_declarations.types == {"i": dace.int64}
-    assert inner.scoped_declarations.types == {"i": dace.int32}
-    assert entry.scoped_declarations.types == {"j": dace.int16}
+    outer, inner, entry = scoped_elements(loaded)
+    assert outer.symbol_repo.types == {"i": dace.int64}
+    assert inner.symbol_repo.types == {"i": dace.int32}
+    assert entry.symbol_repo.types == {"j": dace.int16}
     assert json.dumps(loaded.to_json()) == json.dumps(sdfg.to_json())
 
 
 def test_inner_scope_shadows_outer_after_round_trip():
     loaded = reloaded(loop_in_loop_sdfg())
-    outer, inner, entry = scope_owners(loaded)
+    outer, inner, entry = scoped_elements(loaded)
     resolver = SymbolResolver()
     i_below_n = relation(symbolic.RelationKind.LE, "i", "N - 1")
     # The outer ``i < N`` holds in the outer loop, but not in the inner one, which reopens ``i``
@@ -100,9 +101,9 @@ def test_inner_scope_shadows_outer_after_round_trip():
 def test_a_copy_has_its_own_declarations():
     sdfg = loop_in_loop_sdfg()
     copied = copy.deepcopy(sdfg)
-    for original, owner in zip(scope_owners(sdfg), scope_owners(copied), strict=True):
-        assert owner.scoped_declarations == original.scoped_declarations
-        assert owner.scoped_declarations is not original.scoped_declarations
+    for original, element in zip(scoped_elements(sdfg), scoped_elements(copied), strict=True):
+        assert element.symbol_repo == original.symbol_repo
+        assert element.symbol_repo is not original.symbol_repo
     copied.validate()
 
 
@@ -117,32 +118,38 @@ def test_nested_sdfg_round_trips_its_own_repo():
     sdfg.validate()
     loaded = reloaded(sdfg)
     loaded_inner = loaded.start_block.nodes()[0].sdfg
-    assert loaded.symbol_repo.params.types == {"M": dace.int64}
-    assert all(owner.scoped_declarations is not None for owner in scope_owners(loaded_inner))
+    assert loaded.symbol_repo.types == {"M": dace.int64}
+    assert all(element.symbol_repo is not None for element in scoped_elements(loaded_inner))
     assert json.dumps(loaded.to_json()) == json.dumps(sdfg.to_json())
 
 
-def test_removed_owners_take_their_declarations_along():
+def test_removed_elements_take_their_declarations_along():
     sdfg = loop_in_loop_sdfg()
-    outer, inner, entry = scope_owners(sdfg)
-    with pytest.raises(ValueError, match="does not bind"):
-        sdfg.symbol_repo.add("k2", dace.int64, at=entry)
-    edge = outer.edges()[0].data
+    outer, inner, _ = scoped_elements(sdfg)
     outer.remove_node(inner)
     sdfg.validate()
-    # A failed change leaves no empty scope
-    with pytest.raises(KeyError):
-        sdfg.symbol_repo.set_type("k", dace.int32, at=edge)
-    assert edge.scoped_declarations is None
-    assert inner.scoped_declarations is not None
-    assert reloaded(sdfg).start_block.scoped_declarations.types == {"i": dace.int64}
+    assert inner.symbol_repo is not None
+    assert reloaded(sdfg).start_block.symbol_repo.types == {"i": dace.int64}
 
 
-def test_edge_scopes_declare_no_facts():
+def test_validation_rejects_a_repository_that_does_not_fit_its_element():
     sdfg = loop_in_loop_sdfg()
-    edge = scope_owners(sdfg)[0].edges()[0].data
-    with pytest.raises(NotImplementedError):
-        sdfg.symbol_repo.add("k", dace.int64, POSITIVE, at=edge)
+    outer, _, entry = scoped_elements(sdfg)
+    edge = outer.edges()[0].data
+    unknown_name, contradiction = SymbolRepo({"j": dace.int16}), SymbolRepo({"j": dace.int16}, {"j": POSITIVE})
+    unknown_name.add_relation(relation(symbolic.RelationKind.LT, "j", "unknown"))
+    contradiction.relations.add(relation(symbolic.RelationKind.LT, "j", "0"))
+    for element, repo, message in (
+        (entry, SymbolRepo({"k2": dace.int64}), "does not bind"),
+        (entry, unknown_name, "undeclared names"),
+        (entry, contradiction, "Inconsistent facts"),
+        (edge, SymbolRepo({"k": dace.int64}, {"k": POSITIVE}), "Only types are supported"),
+    ):
+        previous, element.symbol_repo = element.symbol_repo, repo
+        with pytest.raises(InvalidSDFGError, match=message):
+            sdfg.validate()
+        element.symbol_repo = previous
+    sdfg.validate()
 
 
 def test_divisibility_relations_require_integer_symbols():
@@ -156,7 +163,7 @@ def test_divisibility_relations_require_integer_symbols():
     )
     with pytest.raises(TypeError, match="integer symbols"):
         sdfg.add_symbol_relation(relation)
-    assert not sdfg.symbol_repo.params.relations
+    assert not sdfg.symbol_repo.relations
 
 
 def test_shape_symbols_keep_their_predicates():
@@ -165,7 +172,7 @@ def test_shape_symbols_keep_their_predicates():
     sdfg = dace.SDFG("shape_declared_predicates")
     sdfg.add_symbol(declared)
     sdfg.add_array("A", [dace.symbol("N", positive=True)], dace.float64)
-    assert sdfg.symbol_repo.params.predicates == {"N": POSITIVE}
+    assert sdfg.symbol_repo.predicates == {"N": POSITIVE}
     assert set(sdfg.facts().relations) == {
         relation(symbolic.RelationKind.LE, "0", "N"),
         relation(symbolic.RelationKind.LT, "0", "N"),
@@ -176,7 +183,7 @@ def test_shape_symbols_keep_their_predicates():
     plain = dace.SDFG("shape_declared_plain")
     with pytest.warns(UserWarning, match="not declared"):
         plain.add_array("A", [dace.symbol("N", positive=True)], dace.float64)
-    assert plain.symbol_repo.params.predicates == {"N": POSITIVE}
+    assert plain.symbol_repo.predicates == {"N": POSITIVE}
     assert relation(symbolic.RelationKind.LT, "0", "N") in plain.facts().relations
 
 
@@ -187,7 +194,7 @@ def test_declared_loop_type_is_authoritative():
     sdfg.add_node(loop, is_start_block=True)
     body = loop.add_state("body", is_start_block=True)
     tasklet = body.add_tasklet("t", {}, {}, "pass")
-    sdfg.symbol_repo.add("i", dace.int32, at=loop)
+    loop.symbol_repo = SymbolRepo({"i": dace.int32})
     assert SymbolResolver().defined_at(body, tasklet)["i"] == dace.int32
 
 
@@ -198,7 +205,7 @@ def test_declared_consume_type_is_authoritative():
     tasklet = state.add_tasklet("t", {}, {}, "pass")
     state.add_nedge(entry, tasklet, dace.Memlet())
     state.add_nedge(tasklet, exit_node, dace.Memlet())
-    sdfg.symbol_repo.add("pe", dace.int16, at=entry)
+    entry.symbol_repo = SymbolRepo({"pe": dace.int16})
     assert SymbolResolver().defined_at(state, tasklet)["pe"] == dace.int16
 
 
@@ -215,7 +222,7 @@ def test_declared_dynamic_map_connector_type_is_authoritative():
     state.add_nedge(entry, tasklet, dace.Memlet())
     state.add_edge(tasklet, "o", dst, None, dace.Memlet("A[j]"))
     state.add_nedge(tasklet, exit_node, dace.Memlet())
-    sdfg.symbol_repo.add("n", dace.int16, at=entry)
+    entry.symbol_repo = SymbolRepo({"n": dace.int16})
     assert SymbolResolver().defined_at(state, tasklet)["n"] == dace.int16
 
 
@@ -264,12 +271,12 @@ def test_condition_before_assignment_shape_symbol_is_order_independent():
 if __name__ == "__main__":
     test_params_and_facts_round_trip()
     test_symbols_is_a_read_only_view_of_the_params()
-    test_scopes_round_trip_to_their_owners()
+    test_scopes_round_trip_to_their_elements()
     test_inner_scope_shadows_outer_after_round_trip()
     test_a_copy_has_its_own_declarations()
     test_nested_sdfg_round_trips_its_own_repo()
-    test_removed_owners_take_their_declarations_along()
-    test_edge_scopes_declare_no_facts()
+    test_removed_elements_take_their_declarations_along()
+    test_validation_rejects_a_repository_that_does_not_fit_its_element()
     test_divisibility_relations_require_integer_symbols()
     test_shape_symbols_keep_their_predicates()
     test_declared_loop_type_is_authoritative()

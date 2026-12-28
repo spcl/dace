@@ -17,6 +17,7 @@ from dace.sdfg import SDFGState, nodes
 from dace.sdfg import graph as dgraph
 from dace.sdfg import state as dstate
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_scopes import binding_elements
 from dace.utils import find_new_name
 
 if TYPE_CHECKING:
@@ -536,7 +537,8 @@ def _get_assign_tasklet(
         # First, Get the missing dimensions
         # Iterate through the subset
         sdfg = forward_state.sdfg
-        used_names = set().union(sdfg.arrays, sdfg.symbols, sdfg.constants_prop, *sdfg.cached_bound_names())
+        used_names = {name for element in binding_elements(sdfg) for name in element.bound_names()}
+        used_names.update(sdfg.arrays, sdfg.symbols, sdfg.constants_prop)
         for element in last_edge.data.subset:
             if str(element[0]) in last_edge.data.free_symbols:
                 # This is a symbol we will keep in the store memlet

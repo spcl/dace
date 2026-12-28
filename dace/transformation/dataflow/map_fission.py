@@ -14,8 +14,8 @@ from dace.sdfg import graph as gr
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlets_state, propagate_subset
-from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
+from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.symbolic import pystr_to_symbolic
 from dace.transformation import helpers, transformation
 
@@ -559,7 +559,7 @@ class MapFission(transformation.SingleStateTransformation):
                 if str(name) in nsdfg_node.symbol_mapping:
                     del nsdfg_node.symbol_mapping[str(name)]
                 if str(name) in nsdfg_node.sdfg.symbols:
-                    nsdfg_node.sdfg.drop_symbol(str(name))
+                    nsdfg_node.sdfg.remove_symbol(str(name))
 
         for state, subgraph in subgraphs:
             # Facts where edges are propagated: around the map, or inside the nested SDFG

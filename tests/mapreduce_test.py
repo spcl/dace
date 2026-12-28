@@ -468,7 +468,7 @@ def test_positive_symbol_preserves_assumptions_on_map_and_fuses():
     sdfg = prog.to_sdfg(simplify=True)
     me = next(n for st in sdfg.states() for n in st.nodes() if isinstance(n, dace.nodes.MapEntry))
     positive = {dace.symbolic.Predicate.POSITIVE}
-    assert all(sdfg.symbol_repo.params.predicates[name] == positive for name in me.map.range.free_symbols)
+    assert all(sdfg.symbol_repo.predicates[name] == positive for name in me.map.range.free_symbols)
     assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
 
     a = np.random.default_rng(1).random((6, 5))

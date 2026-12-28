@@ -7,6 +7,7 @@ import numpy as np
 
 import dace
 from dace import subsets, symbolic
+from dace.sdfg.symbol_repo import SymbolRepo
 from dace.transformation.dataflow import MapTiling
 
 
@@ -110,7 +111,7 @@ def test_explicit_map_parameter_declaration_overrides_inference():
     sdfg = _map_sdfg("map_param_type_declared", dace.int32, 0, 9, size=10)
     state = next(sdfg.states())
     entry = next(node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry))
-    sdfg.symbol_repo.add("i", dace.int16, at=entry)
+    entry.symbol_repo = SymbolRepo({"i": dace.int16})
 
     assert entry.new_symbols(sdfg, state, dict(sdfg.symbols))["i"] is dace.int16
     headers = _loop_headers(sdfg)

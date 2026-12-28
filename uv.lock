@@ -868,7 +868,7 @@ requires-dist = [
     { name = "sympy", specifier = ">=1.9" },
     { name = "torch", marker = "extra == 'ml'" },
     { name = "typing-extensions" },
-    { name = "z3-solver", specifier = ">=4.13" },
+    { name = "z3-solver", specifier = ">=5.5" },
 ]
 provides-extras = ["ml", "mpi", "gpu", "agent-anthropic", "agent-openai", "agent"]
 

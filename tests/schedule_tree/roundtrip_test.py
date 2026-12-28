@@ -15,6 +15,7 @@ from dace.sdfg import dealias
 from dace.sdfg.analysis.schedule_tree import tree_to_sdfg as t2s
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import BreakBlock, ConditionalBlock, LoopRegion, NamedRegion, ReturnBlock
+from dace.sdfg.symbol_repo import SymbolRepo
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.transformation import ExpandTransformation
@@ -536,7 +537,7 @@ def _nested_return_sdfg(in_map: bool, in_loop: bool) -> dace.SDFG:
         # for j in range(3): if j >= N: return; X[0] += 1
         loop = LoopRegion("loop", "j < 3", "j", "j = 0", "j = j + 1")
         inner.add_node(loop, is_start_block=True)
-        inner.symbol_repo.add("j", dace.int64, at=loop)
+        loop.symbol_repo = SymbolRepo({"j": dace.int64})
         loop.add_node(increment)
         _add_conditional_return(loop, "j >= N", increment)
     else:
@@ -1308,7 +1309,7 @@ def test_roundtrip_filters_only_descriptor_facts() -> None:
     stree = sdfg.as_schedule_tree()
     assert dace.symbolic.ask(extent_fact, stree.facts) is dace.symbolic.Truth.TRUE
     roundtripped = t2s.from_schedule_tree(stree)
-    assert set(roundtripped.symbol_repo.params.relations) == set(declared)
+    assert set(roundtripped.symbol_repo.relations) == set(declared)
     assert dace.symbolic.ask(extent_fact, roundtripped.facts()) is dace.symbolic.Truth.TRUE
 
 

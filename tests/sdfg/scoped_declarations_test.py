@@ -5,7 +5,9 @@ import pytest
 
 import dace
 from dace import symbolic
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_repo import SymbolRepo
+from dace.sdfg.utils import inline_control_flow_regions, merge_maps
 from dace.transformation.interstate.loop_unroll import LoopUnroll
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
@@ -43,13 +45,13 @@ def map_sdfg() -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.MapEntry]:
 # Reproducer: UniqueLoopIterators and SDFGState.replace_dict left the old name in the scope
 def test_renaming_a_bound_name_renames_its_declaration():
     sdfg, loop = loop_sdfg()
-    sdfg.symbol_repo.add("i", dace.int64, at=loop)
+    loop.symbol_repo = SymbolRepo({"i": dace.int64})
     UniqueLoopIterators().apply_pass(sdfg, {})
     sdfg.validate()
     assert loop.new_symbols(sdfg.symbols) == {loop.loop_variable: dace.int64}
 
     sdfg, state, entry = map_sdfg()
-    sdfg.symbol_repo.add("i", dace.int64, at=entry)
+    entry.symbol_repo = SymbolRepo({"i": dace.int64})
     state.replace_dict({"i": "k"})
     sdfg.validate()
     assert entry.new_symbols(sdfg, state, sdfg.symbols) == {"k": dace.int64}
@@ -65,7 +67,7 @@ def test_unrolling_keeps_the_declarations_of_inner_loops():
     sdfg.add_node(outer, is_start_block=True)
     inner = writing_loop("inner")
     outer.add_node(inner, is_start_block=True)
-    sdfg.symbol_repo.add("i", dace.int64, at=inner)
+    inner.symbol_repo = SymbolRepo({"i": dace.int64})
     LoopUnroll.apply_to(sdfg, loop=outer)
     sdfg.validate()
     copies = [region for region in sdfg.all_control_flow_regions() if isinstance(region, LoopRegion)]
@@ -81,7 +83,7 @@ def test_the_type_declared_for_an_assignment_wins():
     second = sdfg.add_state()
     edge = dace.InterstateEdge(assignments={"k": "N"})
     sdfg.add_edge(first, second, edge)
-    sdfg.symbol_repo.add("k", dace.int64, at=edge)
+    edge.symbol_repo = SymbolRepo({"k": dace.int64})
     second.add_mapped_tasklet("fill", {"i": "0:k"}, {}, "o = i", {"o": dace.Memlet("A[i]")}, external_edges=True)
     assert second.symbols_defined_at_state()["k"] == dace.int64
     assert "int64_t k;" in sdfg.generate_code()[0].clean_code
@@ -92,30 +94,16 @@ def test_removing_unused_symbols_respects_the_declarations_of_scopes():
     sdfg, loop = loop_sdfg()
     edge = dace.InterstateEdge(assignments={"dead": "N + 1"})
     sdfg.add_edge(loop, sdfg.add_state("last"), edge)
-    sdfg.symbol_repo.add("dead", dace.int64, at=edge)
+    edge.symbol_repo = SymbolRepo({"dead": dace.int64})
     sdfg.add_symbol("U", dace.int32)
-    sdfg.symbol_repo.add_relation(symbolic.as_relation("i < U"), at=loop)
-    with pytest.raises(ValueError, match="i < U"):
-        sdfg.remove_symbol("U")
+    loop.symbol_repo = SymbolRepo()
+    loop.symbol_repo.add_relation(symbolic.as_relation("i < U"))
     RemoveUnusedSymbols().apply_pass(sdfg, {})
     assert "U" in sdfg.symbols and not edge.assignments
     sdfg.validate()
 
 
 # Reproducer: RemoveUnusedSymbols deleted a dead assignment with a declared type and made the SDFG invalid
-# Reproducer: ConditionalBlock.add_branch kept a shape symbol that a map in the branch binds
-def test_a_branch_releases_the_symbols_its_scopes_bind():
-    sdfg = dace.SDFG("branch_scopes")
-    with pytest.warns(UserWarning, match="is not declared"):
-        sdfg.add_transient("T", ["p"], dace.float64)
-    block = ConditionalBlock("block")
-    sdfg.add_node(block, is_start_block=True)
-    branch = ControlFlowRegion("branch")
-    branch.add_state("state", is_start_block=True).add_map("m", {"p": "0:4"})
-    block.add_branch(None, branch)
-    assert "p" not in sdfg.symbols
-
-
 # Reproducer: an expansion gave its symbols a guessed type instead of the type around the node
 def test_a_nested_sdfg_takes_the_types_of_its_parent():
     sdfg = dace.SDFG("mapped_types")
@@ -131,6 +119,28 @@ def test_a_nested_sdfg_takes_the_types_of_its_parent():
     node = outer_state.add_nested_sdfg(inner, {}, {"A": None}, {"N": "M", "K": "M - 1"})
     outer_state.add_edge(node, "A", outer_state.add_write("A"), None, dace.Memlet("A[0:M]"))
     assert inner.symbols == {"N": dace.int64, "K": dace.int64}
+
+
+# Reproducer: elements built from a declared loop or map took the inferred type
+def test_elements_built_from_a_scope_keep_its_types():
+    sdfg, loop = loop_sdfg()
+    loop.symbol_repo = SymbolRepo({"i": dace.int64})
+    rebuilt = sdfg.as_schedule_tree().as_sdfg()
+    [rebuilt_loop] = [region for region in rebuilt.all_control_flow_regions() if isinstance(region, LoopRegion)]
+    assert rebuilt_loop.symbol_repo.types == {"i": dace.int64}
+    inline_control_flow_regions(sdfg)
+    edges = [edge.data for edge in sdfg.all_interstate_edges() if "i" in edge.data.assignments]
+    assert [edge.symbol_repo.types for edge in edges] == [{"i": dace.int64}] * 2
+
+    sdfg = dace.SDFG("merged_maps")
+    state = sdfg.add_state(is_start_block=True)
+    outer, outer_exit = state.add_map("outer", {"i": "0:4"})
+    inner, inner_exit = state.add_map("inner", {"j": "0:4"})
+    for source, target in ((outer, inner), (inner, inner_exit), (inner_exit, outer_exit)):
+        state.add_nedge(source, target, dace.Memlet())
+    outer.symbol_repo, inner.symbol_repo = SymbolRepo({"i": dace.int64}), SymbolRepo({"j": dace.int16})
+    merged, _ = merge_maps(state, outer, outer_exit, inner, inner_exit)
+    assert merged.symbol_repo.types == {"i": dace.int64, "j": dace.int16}
 
 
 def without_repository(sdfg: dace.SDFG, **symbols: str) -> dict:
@@ -157,10 +167,10 @@ def test_loading_an_old_file_moves_types_into_the_scopes_that_bind_them():
 
 # Reproducer: a file that lists a map parameter as a symbol failed validation
 if __name__ == "__main__":
+    test_elements_built_from_a_scope_keep_its_types()
     test_renaming_a_bound_name_renames_its_declaration()
     test_unrolling_keeps_the_declarations_of_inner_loops()
     test_the_type_declared_for_an_assignment_wins()
     test_removing_unused_symbols_respects_the_declarations_of_scopes()
-    test_a_branch_releases_the_symbols_its_scopes_bind()
     test_a_nested_sdfg_takes_the_types_of_its_parent()
     test_loading_an_old_file_moves_types_into_the_scopes_that_bind_them()

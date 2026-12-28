@@ -36,6 +36,7 @@ from dace.sdfg.state import (
     StateSubgraphView,
     SymbolResolver,
 )
+from dace.sdfg.symbol_scopes import hand_over_declarations
 
 
 def node_path_graph(*args) -> gr.OrderedDiGraph:
@@ -612,6 +613,8 @@ def merge_maps(
     change_edge_src(graph, outer_map_exit, merged_exit)
 
     # Clean-up
+    hand_over_declarations(outer_map_entry, merged_entry)
+    hand_over_declarations(inner_map_entry, merged_entry)
     graph.remove_nodes_from([outer_map_entry, outer_map_exit, inner_map_entry, inner_map_exit])
 
     return merged_entry, merged_exit

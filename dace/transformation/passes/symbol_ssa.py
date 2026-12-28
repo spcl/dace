@@ -3,8 +3,8 @@ from collections import defaultdict
 from typing import Any
 
 from dace import SDFG
-from dace.sdfg.scope_owners import replace_declared_names
 from dace.sdfg.state import ControlFlowBlock
+from dace.sdfg.symbol_scopes import replace_declared_names
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap

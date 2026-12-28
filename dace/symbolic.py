@@ -7,8 +7,9 @@ import pickle
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Set as AbstractSet
 from contextvars import ContextVar
-from functools import cache, lru_cache
+from functools import cache, lru_cache, wraps
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -43,6 +44,7 @@ from dace.symbolic_facts import (  # noqa: F401
     provably_nonnegative,
     provably_positive,
     relation_names,
+    relation_text,
     with_integers,
 )
 
@@ -106,11 +108,33 @@ class SymbolDeclaration(NamedTuple):
     explicit: bool = False
 
 
+def declared_predicates(name: str, assumptions: Mapping[str, bool]) -> frozenset[Predicate]:
+    """The sign predicates that the keywords of a symbol declare. Accepts the redundant ``integer`` and ``real``.
+
+    :raise TypeError: If a keyword is no sign predicate, or is not True.
+    :raise InconsistentPremisesError: If the predicates contradict each other.
+    """
+    known = {predicate.name.lower(): predicate for predicate in Predicate}
+    for keyword, value in assumptions.items():
+        if value is not True or keyword not in {*known, "integer", "real"}:
+            supported = ", ".join(f"{sign}=True" for sign in known)
+            raise TypeError(f'Symbol "{name}" does not support {keyword}={value}. Supported: {supported}')
+    predicates = frozenset(known[keyword] for keyword in assumptions if keyword in known)
+    if len(predicates) > 1:
+        Facts([predicate_relation(predicate, sympy.Symbol(name)) for predicate in predicates], frozenset())
+    return predicates
+
+
 class symbol(sympy.Symbol):
     """Defines a symbolic variable. Extends SymPy symbols with DaCe-related
-    information."""
+    information.
+
+    Only the symbol object itself carries a declaration. Arithmetic on it returns expressions over undeclared symbols.
+    """
 
     s_currentsymbol = 0
+    #: Makes SymPy expressions leave ``expression + symbol`` to the operators below
+    _op_priority = 11.0
     declaration: SymbolDeclaration
 
     def __new__(cls, name=None, dtype=None, **assumptions):
@@ -135,7 +159,7 @@ class symbol(sympy.Symbol):
         self = sympy.Symbol.__xnew__(cls, name, real=True)
         self.declaration = SymbolDeclaration(
             dtype,
-            frozenset(predicate for predicate in Predicate if assumptions.get(predicate.name.lower())),
+            declared_predicates(name, assumptions),
             explicit,
         )
         self._constraints = []
@@ -213,6 +237,33 @@ class symbol(sympy.Symbol):
         def __neg__(self) -> sympy.Expr: ...
         def __pos__(self) -> sympy.Expr: ...
         # fmt: on
+
+
+def undeclared(value: Any) -> Any:
+    """``value``, or a symbol without type and predicates if it is a declared symbol.
+
+    SymPy caches expressions by the names in them, so another program may get back the symbols of this one.
+    """
+    if type(value) is symbol and (value.declaration.explicit or value.declaration.predicates):
+        return symbol(value.name)
+    return value
+
+
+def _on_undeclared(operator: Callable[..., Any]) -> Callable[..., Any]:
+    """``operator`` applied to undeclared symbols."""
+
+    @wraps(operator)
+    def apply(*operands: Any) -> Any:
+        return operator(*map(undeclared, operands))
+
+    return apply
+
+
+for _name in ("add", "sub", "mul", "truediv", "floordiv", "mod", "pow"):
+    for _operator in (f"__{_name}__", f"__r{_name}__"):
+        setattr(symbol, _operator, _on_undeclared(getattr(sympy.Symbol, _operator)))
+for _operator in ("__neg__", "__abs__"):
+    setattr(symbol, _operator, _on_undeclared(getattr(sympy.Symbol, _operator)))
 
 
 class UndefinedSymbol(symbol):
@@ -875,7 +926,8 @@ def sympy_to_dace(exprs, symbol_map=None):
                         repl[atom] = symbol_map[atom.name]
                     except KeyError:
                         # Symbol is not in map, create a DaCe symbol with same assumptions
-                        repl[atom] = symbol(atom.name, **atom.assumptions0)
+                        signs = (predicate.name.lower() for predicate in Predicate)
+                        repl[atom] = symbol(atom.name, **{s: True for s in signs if atom.assumptions0.get(s)})
             exprs[i] = expr.subs(repl)
     if oneelem:
         return exprs[0]
@@ -1137,6 +1189,31 @@ def as_integers(expr: sympy.Expr) -> sympy.Expr:
 def is_integral(expr: sympy.Expr) -> bool:
     """Whether ``expr`` is an integer when all its symbols are. An expression does not know the types of its symbols."""
     return as_integers(expr).is_integer is True
+
+
+@lru_cache(maxsize=2048)
+def has_true_division(code: str) -> bool:
+    """Whether Python code contains ``/``. The program truncates it for integers, but SymPy folds ``i / 2 * 2`` to
+    ``i``."""
+    return any(isinstance(node, ast.Div) for node in ast.walk(ast.parse(code)))
+
+
+def provable_expression(value: Any) -> sympy.Expr | None:
+    """A program expression as an integer expression, or None if its mathematical value may differ from its value in the
+    program: a division such as ``N / 2``, a comparison, a data access, a library call or an undefined value.
+
+    :param value: The expression. Pass the text of the program where it exists: parsing it may fold a division.
+    """
+    try:
+        if isinstance(value, str) and has_true_division(value):
+            return None
+        expression = pystr_to_symbolic(value.expr if isinstance(value, SymExpr) else value)
+    except (sympy.SympifyError, SyntaxError, TypeError):
+        return None
+    # The logical functions are SymPy expressions
+    if not isinstance(expression, sympy.Expr) or expression.atoms(OR, AND, Is, IsNot, UndefinedSymbol):
+        return None
+    return expression if is_integral(expression) and not arrays(expression) else None
 
 
 def ceiling_div(numerator: sympy.Expr, step: sympy.Expr) -> sympy.Expr:
@@ -2725,30 +2802,35 @@ def fold_extrema(expr: sympy.Expr, facts: Facts) -> sympy.Expr:
     return expr.replace(lambda node: isinstance(node, (sympy.Min, sympy.Max)), fold)
 
 
-def solve_for_name(equation: sympy.Expr, defined: str) -> tuple[sympy.Symbol, sympy.Expr] | None:
-    """Solves ``equation == 0`` for a name that has a constant coefficient, or returns None. Tries ``defined`` first,
-    then the last name."""
-    for name in sorted(equation.free_symbols, key=lambda name: (str(name) == defined, str(name)), reverse=True):
+def solve_for_name(
+    equation: sympy.Expr, defined: str, kept: AbstractSet[str]
+) -> tuple[sympy.Symbol, sympy.Expr] | None:
+    """Solves ``equation == 0`` for a name that has a constant coefficient, or returns None. Tries the names outside
+    ``kept`` first, then ``defined``, then the last name."""
+    for name in sorted(
+        equation.free_symbols, key=lambda name: (str(name) not in kept, str(name) == defined, str(name)), reverse=True
+    ):
         polynomial = equation.as_poly(name)
         if polynomial is not None and polynomial.degree() == 1 and polynomial.LC().is_number:
             return name, sympy.expand(name - equation / polynomial.LC())
     return None
 
 
-def equal_values(facts: Facts) -> dict[sympy.Symbol, sympy.Expr]:
-    """The values that the equalities in ``facts`` give to names. Skips names renamed from another scope."""
+def equal_values(facts: Facts, names: AbstractSet[str]) -> dict[sympy.Symbol, sympy.Expr]:
+    """The values over ``names`` that the equalities in ``facts`` give to names. Skips names renamed from another
+    scope."""
     values: dict[sympy.Symbol, sympy.Expr] = {}
     for relation in facts.relations:
         if relation.kind is not RelationKind.EQ or any(":" in name for name in relation_names(relation)):
             continue
         difference = with_integers(sympy.sympify(relation.rhs - relation.lhs), frozenset())
         # An assignment ``name == value`` defines its left side
-        solved = solve_for_name(sympy.expand(difference.xreplace(values)), str(relation.lhs))
+        solved = solve_for_name(sympy.expand(difference.xreplace(values)), str(relation.lhs), names)
         if solved is not None:
             name, value = solved
             values = {known: sympy.expand(old.xreplace({name: value})) for known, old in values.items()}
             values[name] = value
-    return values
+    return {name: value for name, value in values.items() if {str(free) for free in value.free_symbols} <= names}
 
 
 def with_assumptions(expr: sympy.Expr, facts: Facts) -> sympy.Expr:
@@ -2764,14 +2846,14 @@ def with_assumptions(expr: sympy.Expr, facts: Facts) -> sympy.Expr:
 
 @cached_proof
 def simplify(expr: SymbolicType, facts: Facts = Facts.none()) -> SymbolicType:
-    """Simplifies ``expr`` under ``facts``. The result uses the symbols of ``expr`` where the names agree."""
+    """Simplifies ``expr`` under ``facts``. The result uses only names of ``expr``."""
     expr = fold_extrema(sympy.sympify(expr), facts)
     original = {free.name: free for free in expr.free_symbols if isinstance(free, sympy.Symbol)}
-    substituted = with_integers(expr, frozenset()).xreplace(equal_values(facts))
+    substituted = with_integers(expr, frozenset()).xreplace(equal_values(facts, original.keys()))
     result = sympy.simplify(with_assumptions(substituted, facts))
     return result.xreplace(
         {
-            free: original.get(free.name) or symbol(free.name)
+            free: undeclared(original.get(free.name, symbol(free.name)))
             for free in result.free_symbols
             if isinstance(free, sympy.Symbol) and not isinstance(free, sympy.Dummy)
         }

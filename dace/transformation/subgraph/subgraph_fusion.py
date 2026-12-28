@@ -15,8 +15,8 @@ from dace.properties import EnumProperty, ListProperty, Property, make_propertie
 from dace.sdfg import SDFG, dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import _propagate_node, propagate_subset
-from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import SDFGState, StateSubgraphView, SymbolResolver
+from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.sdfg.utils import consolidate_edges_scope
 from dace.transformation import transformation
 from dace.transformation.helpers import find_contiguous_subsets

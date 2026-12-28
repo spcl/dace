@@ -72,6 +72,8 @@ def _get_sdfg(condition: str):
     aB = s1.add_access("B")
     s1.add_edge(aA, None, aB, None, dace.memlet.Memlet.from_array("A", A))
 
+    for name in sdfg.free_symbols:
+        sdfg.add_symbol(name, dace.int64)
     return sdfg
 
 
@@ -157,6 +159,8 @@ def _get_nested_sdfg(condition1: str, condition2: str):
     aB = s1.add_access("B")
     s1.add_edge(aA, None, aB, None, dace.memlet.Memlet.from_array("A", A))
 
+    for name in sdfg.free_symbols:
+        sdfg.add_symbol(name, dace.int64)
     return sdfg
 
 
@@ -360,7 +364,8 @@ _RANGE_CONTRADICTION = ["i == 0", "i == 1", "i == 10", "i == 100", "i < 2", "i <
 _RANGE_TAUTOLOGY = ["not (i == 0)", "i != 0", "i < 10", "i <= 9", "i > 1", "i >= 2", "i != 100"]
 
 # Guards genuinely data-dependent over ``i in [2, 9]`` -- must NOT be folded.
-_RANGE_RUNTIME = ["i == 5", "i < 4", "i > 6", "i == 9"]
+# Reproducer: the last guard holds for ``i = 5`` only because the program truncates the division.
+_RANGE_RUNTIME = ["i == 5", "i < 4", "i > 6", "i == 9", "(2 * i + 1) / 2 == 5", "i / 2 * 2 == i"]
 
 
 @pytest.mark.parametrize("cond", _RANGE_CONTRADICTION)

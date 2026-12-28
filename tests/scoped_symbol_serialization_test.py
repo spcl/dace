@@ -5,6 +5,7 @@ import json
 
 import dace
 from dace import symbolic
+from dace.sdfg.symbol_repo import SymbolRepo
 
 
 def _resave(sdfg: dace.SDFG):
@@ -28,7 +29,7 @@ def test_scope_authority_overrides_and_restores():
         outputs={"b": dace.Memlet(data="A", subset="i")},
         external_edges=True,
     )[1]
-    sdfg.symbol_repo.add("i", dace.uint64, at=entry)
+    entry.symbol_repo = SymbolRepo({"i": dace.uint64})
 
     s1, s2 = _resave(sdfg)
     assert s1 == s2

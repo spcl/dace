@@ -319,7 +319,7 @@ def _drop_dead_prologue_assignments(guard: _Guard, sdfg: SDFG) -> None:
         remaining = [entry for entry in remaining if entry[1] in referenced]
     for name in dropped:
         if name in sdfg.symbols and is_symbol_unused(sdfg, name):
-            sdfg.drop_symbol(name)
+            sdfg.remove_symbol(name)
 
 
 def _rewrite_loop(loop: LoopRegion, info: IterationSpace, guard: _Guard, ranges: list[ReducedRange]) -> None:

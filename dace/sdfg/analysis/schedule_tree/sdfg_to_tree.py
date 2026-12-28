@@ -22,7 +22,6 @@ from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.memlet_utils import MemletReplacer
 from dace.sdfg.propagation import align_memlet
-from dace.sdfg.scope_owners import scope_bound_names
 from dace.sdfg.sdfg import SDFG, InterstateEdge
 from dace.sdfg.state import (
     BreakBlock,
@@ -37,7 +36,8 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
-from dace.sdfg.symbol_scope import integer_names
+from dace.sdfg.symbol_repo import integer_names
+from dace.sdfg.symbol_scopes import hand_over_declarations, scope_bound_names
 from dace.transformation.passes.analysis import StateReachability
 
 NODE_TO_SCOPE_TYPE = {
@@ -646,8 +646,9 @@ def _isedge_schedule_tree(
 ) -> list[tn.ScheduleTreeNode]:
     result: list[tn.ScheduleTreeNode] = []
     for aname, aval in edge.data.assignments.items():
-        assign_node = tn.AssignNode(name=aname, value=CodeBlock(aval), edge=InterstateEdge(assignments={aname: aval}))
-        result.append(assign_node)
+        assignment = InterstateEdge(assignments={aname: aval})
+        hand_over_declarations(edge.data, assignment)
+        result.append(tn.AssignNode(name=aname, value=CodeBlock(aval), edge=assignment))
 
     edge_body: list[tn.ScheduleTreeNode] = []
     if emit_goto_for_successors:

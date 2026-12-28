@@ -20,6 +20,7 @@ from dace.frontend.python import cached_program, newast, preprocessing
 from dace.frontend.python import common as pycommon
 from dace.sdfg import SDFG
 from dace.sdfg import utils as sdutils
+from dace.sdfg.state import SymbolResolver
 
 if TYPE_CHECKING:
     from dace.codegen.compiled_sdfg import CompiledSDFG
@@ -485,7 +486,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         """The descriptor of an argument."""
         if symbolic.issymbolic(value) and not isinstance(value, symbolic.symbol):
             symbols = {k: v.declaration.dtype for k, v in self.global_vars.items() if isinstance(v, symbolic.symbol)}
-            return pycommon.expression_descriptor(value, symbols)
+            return data.Scalar(symbolic.symtype(value, symbols))
         return create_datadescriptor(value)
 
     def _create_sdfg_args(self, sdfg: SDFG, args: tuple[Any], kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -634,6 +635,13 @@ class DaceProgram(pycommon.SDFGConvertible):
         sdfg.using_explicit_control_flow = self.use_explicit_cf
 
         sdfg.reset_cfg_list()
+
+        # Simplification inlines nested SDFGs, and their premises are lost with them
+        if not cached:
+            resolver = SymbolResolver()
+            for nsdfg in sdfg.all_sdfgs_recursive():
+                if nsdfg.parent_nsdfg_node is not None:
+                    nsdfg.parent_nsdfg_node.validate_premises(nsdfg.parent, resolver)
 
         # Apply simplification pass automatically
         if not cached and (

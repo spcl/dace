@@ -4,7 +4,7 @@
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlet
-from dace.sdfg.scope_owners import hand_over_declarations
+from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.symbolic import symlist
 from dace.transformation import transformation
 

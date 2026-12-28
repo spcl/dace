@@ -7,7 +7,13 @@ from dace import nodes, symbolic
 from dace import sdfg as sd
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.sdfg.state import (
+    ConditionalBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SDFGState,
+    SymbolResolver,
+)
 from dace.subsets import intersects
 from dace.transformation import helpers, transformation
 from dace.transformation.passes.analysis import loop_analysis
@@ -53,16 +59,13 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
         start = loop_analysis.get_init_assignment(self.loop)
         end = loop_analysis.get_loop_end(self.loop)
         stride = loop_analysis.get_loop_stride(self.loop)
-        if start is None or end is None or stride is None:
+        if start is None or end is None or stride is None or loop_analysis.header_has_true_division(self.loop):
             return False
-        # Requires a loop that provably runs
+        if None in [symbolic.provable_expression(bound) for bound in (start, end, stride)]:
+            return False
+        # Keeping the last iteration runs the body once, so the loop must provably run at least once.
         resolver = SymbolResolver()
-        facts = resolver.facts_at(graph)
-        if not any(
-            symbolic.provably_nonnegative(sign * stride, facts)
-            and symbolic.provably_le(sign * start, sign * end, facts)
-            for sign in (1, -1)
-        ):
+        if not symbolic.provably_nonnegative((end - start) * stride, resolver.facts_at(graph)):
             return False
 
         # Check if any continue, break, or return statements are present in the loop.
@@ -220,4 +223,4 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
         # Remove loop and if necessary also the loop variable.
         graph.remove_node(self.loop)
         if itervar in sdfg.symbols and helpers.is_symbol_unused(sdfg, itervar):
-            sdfg.drop_symbol(itervar)
+            sdfg.remove_symbol(itervar)

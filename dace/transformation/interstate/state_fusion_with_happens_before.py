@@ -8,8 +8,8 @@ from dace import memlet, properties, sdfg, subsets, symbolic
 from dace.config import Config
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import ControlFlowRegion, SDFGState, SymbolResolver
+from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.sdfg.validation import InvalidSDFGEdgeError, validate_state
 from dace.transformation import transformation
 from dace.transformation.interstate.state_fusion import StateFusion

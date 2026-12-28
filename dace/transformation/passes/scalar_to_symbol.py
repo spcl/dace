@@ -19,9 +19,9 @@ from dace.frontend.python import astutils
 from dace.sdfg import SDFG
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutils
-from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import SymbolResolver
+from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as passes
 from dace.transformation.transformation import explicit_cf_compatible

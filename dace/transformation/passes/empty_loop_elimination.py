@@ -1,9 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 
-from dace import SDFG, InterstateEdge, properties
-from dace.sdfg.scope_owners import hand_over_declarations
+from dace import SDFG, properties
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, ReturnBlock
+from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 
@@ -81,13 +81,9 @@ class EmptyLoopElimination(ppl.Pass):
             and after.is_unconditional()
             and not after.read_symbols() & before.assignments.keys()
         ):
-            new_assignments = dict()
-            new_assignments.update(before.assignments)
-            new_assignments.update(after.assignments)
-            merged = InterstateEdge(condition="1", assignments=new_assignments)
-            hand_over_declarations(before, merged)
-            hand_over_declarations(after, merged)
-            parent_graph.add_edge(ies[0].src, oes[0].dst, merged)
+            before.assignments.update(after.assignments)
+            hand_over_declarations(after, before)
+            parent_graph.add_edge(ies[0].src, oes[0].dst, before)
         else:
             empty = parent_graph.add_state(f"{node.label}_empty")
             parent_graph.add_edge(ies[0].src, empty, before)

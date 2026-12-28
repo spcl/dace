@@ -1,317 +1,294 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The symbol repository is the central store for the types and premises of symbols, such as ``N`` is nonnegative.
+"""The symbol repository stores the types and premises of symbols, such as ``N`` is nonnegative.
 
-Every SDFG owns one repository. Loops, scope entries and interstate edges carry the declarations of the names they bind
-in ``scoped_declarations``. They hide outer declarations of the same name.
+Every SDFG has one. A loop, scope entry or interstate edge may have one for the names it binds. It hides outer
+declarations of the same names. A repository does not know the graph: ``dace.sdfg.symbol_scopes`` walks the graph.
 """
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import Any, NamedTuple
 
 import sympy
 from ordered_set import OrderedSet
 
 from dace import dtypes, symbolic
 from dace.dtypes import validate_name
-from dace.sdfg import nodes
-from dace.sdfg.scope_owners import ScopeOwner, bound_names, opens_name_scope, scope_owners
-from dace.sdfg.state import LoopRegion
-from dace.sdfg.symbol_scope import (
-    NO_PREDICATES,
-    SymbolScope,
-    replaced_scope,
-    scope_facts,
-    scope_from_json,
-    scope_to_json,
-    without_constant_relations,
+from dace.properties import Property
+from dace.symbolic_facts import (
+    Facts,
+    InconsistentPremisesError,
+    Predicate,
+    Relation,
+    RelationKind,
+    connected_relations,
+    predicate_relation,
+    relation_names,
+    relation_text,
 )
-from dace.sdfg.validation import InvalidSDFGError
-from dace.symbolic_facts import Facts, InconsistentPremisesError, Predicate, Relation, relation_names, relation_text
 
-if TYPE_CHECKING:
-    from dace.sdfg.sdfg import SDFG
+UNSIGNED_TYPES = (dtypes.uint8, dtypes.uint16, dtypes.uint32, dtypes.uint64)
+
+NO_PREDICATES: frozenset[Predicate] = frozenset()
 
 
-def require_same_declaration(
-    name: str, scope: SymbolScope, dtype: dtypes.typeclass, predicates: frozenset[Predicate]
-) -> None:
-    """Raises ``InconsistentPremisesError`` if ``scope`` declares ``name`` with another type or other predicates."""
-    declared = (scope.types[name], scope.predicates.get(name, NO_PREDICATES))
-    if declared == (dtype, predicates):
-        return
-    old, new = (
-        f"{some_type} {sorted(predicate.name for predicate in some_predicates)}"
-        for some_type, some_predicates in (declared, (dtype, predicates))
+def is_integer_type(dtype: dtypes.typeclass | None) -> bool:
+    """Whether ``dtype`` is an integer type other than bool."""
+    return dtype in dtypes.INTEGER_TYPES and dtype != dtypes.bool_
+
+
+def is_widening(source: dtypes.typeclass | None, target: dtypes.typeclass | None) -> bool:
+    """Whether both types are integers of the same signedness and ``target`` is wider."""
+    return (
+        is_integer_type(source)
+        and is_integer_type(target)
+        and (source in UNSIGNED_TYPES) == (target in UNSIGNED_TYPES)
+        and target.bytes > source.bytes
     )
-    raise InconsistentPremisesError(name, [f"declared {old}", f"re-added as {new}"])
 
 
-def require_premises_supported(at: ScopeOwner | None) -> None:
-    """Raises ``NotImplementedError`` if ``at`` is an interstate edge, whose scope only declares types."""
-    if not isinstance(at, (LoopRegion, nodes.EntryNode, type(None))):
-        raise NotImplementedError("Premises about names that an interstate edge assigns are not supported")
+def integer_names(types: Mapping[str, dtypes.typeclass | None]) -> frozenset[str]:
+    """The names with an integer type other than bool."""
+    return frozenset(name for name, dtype in types.items() if is_integer_type(dtype))
+
+
+def predicate_relations(predicates: Iterable[Predicate], expr: sympy.Expr) -> list[Relation]:
+    """The predicates of ``expr`` as relations, in a fixed order."""
+    return [predicate_relation(p, expr) for p in sorted(predicates, key=lambda predicate: predicate.name)]
 
 
 @dataclass(slots=True)
 class SymbolRepo:
-    """The symbol declarations of one SDFG.
+    """The types, sign predicates and relations declared for the names of one scope.
 
-    Stores the parameters. Every method takes a scope owner ``at`` to work on the declarations that the owner carries.
     A method that raises changes nothing.
     """
 
-    params: SymbolScope = field(default_factory=SymbolScope)
-    #: The parameters that only the shape of a data container declares. An explicit declaration replaces their type.
-    shape_declared: OrderedSet[str] = field(default_factory=lambda: OrderedSet[str]([]))
+    types: dict[str, dtypes.typeclass] = field(default_factory=dict)
+    predicates: dict[str, frozenset[Predicate]] = field(default_factory=dict)
+    relations: OrderedSet[Relation] = field(default_factory=lambda: OrderedSet[Relation]([]))
 
-    def declared(self, at: ScopeOwner | None) -> SymbolScope:
-        """The declarations of ``at``, or of the parameters if ``at`` is None. Do not modify the result."""
-        return self.params if at is None else at.scoped_declarations or SymbolScope()
+    def declared_relations(self) -> list[Relation]:
+        """The sign predicates as relations, then the relations."""
+        signs = [r for name, ps in self.predicates.items() for r in predicate_relations(ps, symbolic.symbol(name))]
+        return [*signs, *self.relations]
 
     def facts(self) -> Facts:
-        """The facts declared for the parameters."""
-        return scope_facts(self.params)
+        """The declared facts. Unsigned types imply nonnegative names.
 
-    def add(
-        self,
-        name: str,
-        dtype: dtypes.typeclass,
-        predicates: frozenset[Predicate] = NO_PREDICATES,
-        at: ScopeOwner | None = None,
-    ) -> None:
+        :raise TypeError: If a divisibility relation uses a name that is not an integer.
+        :raise InconsistentPremisesError: If the facts contradict each other.
+        """
+        integers = integer_names(self.types)
+        for relation in self.relations:
+            if relation.kind is RelationKind.DIVIDES and not relation_names(relation) <= integers:
+                raise TypeError(f"Divisibility relations require integer symbols: {relation_text(relation)}")
+        unsigned = [
+            predicate_relation(Predicate.NONNEGATIVE, symbolic.symbol(name))
+            for name, dtype in self.types.items()
+            if dtype in UNSIGNED_TYPES
+        ]
+        return Facts((*unsigned, *self.declared_relations()), integers)
+
+    def connected_to(self, names: Iterable[str]) -> "SymbolRepo":
+        """The declarations that ``names`` reach through shared names in relations."""
+        relations, reached = connected_relations(self.relations, frozenset(names))
+        return SymbolRepo(
+            {name: self.types[name] for name in sorted(reached) if name in self.types},
+            {name: self.predicates[name] for name in sorted(reached) if name in self.predicates},
+            OrderedSet(relations),
+        )
+
+    def add(self, name: str, dtype: dtypes.typeclass, predicates: frozenset[Predicate] = NO_PREDICATES) -> None:
         """Declares a name. Declaring it again with the same type and predicates does nothing.
 
         :param name: The name.
         :param dtype: The type of the name.
         :param predicates: The signs of the name.
-        :param at: The scope that binds the name, or None for a parameter.
-        :raise ValueError: If ``at`` does not bind the name.
-        :raise InconsistentPremisesError: If the scope declares the name differently, or its facts contradict the
-                                          predicates.
+        :raise InconsistentPremisesError: If the name is declared differently, or the predicates contradict the facts.
         """
         if dtype.type is None:
             raise TypeError(f'Cannot declare symbol "{name}" with no type')
-        if at is not None and name not in bound_names(at):
-            raise ValueError(f'{at} does not bind "{name}"')
-        only_by_shape = at is None and name in self.shape_declared
-        if only_by_shape:
-            predicates = predicates | self.params.predicates.get(name, NO_PREDICATES)
-        if name in self.declared(at).types and not only_by_shape:
-            require_same_declaration(name, self.declared(at), dtype, predicates)
-            return
-        self.declare(name, dtype, predicates, at)
-        if only_by_shape:
-            self.shape_declared.remove(name)
+        old = (self.types.get(name), self.predicates.get(name, NO_PREDICATES))
+        if name not in self.types:
+            self.declare(name, dtype, predicates)
+        elif old != (dtype, predicates):
+            before, after = (f"{t} {sorted(p.name for p in ps)}" for t, ps in (old, (dtype, predicates)))
+            raise InconsistentPremisesError(
+                name, [f"declared {before}", f"re-added as {after}. Call add_symbol before a shape uses the symbol"]
+            )
 
-    def add_from_shape(self, name: str, declaration: symbolic.SymbolDeclaration) -> None:
-        """Declares a parameter that sizes a data container, or adds the predicates to its declaration.
-
-        An explicit type replaces the default type of an earlier shape declaration.
-
-        :raise InconsistentPremisesError: If the predicates contradict the facts of the parameters.
-        """
-        is_new = name not in self.params.types
-        dtype = declaration.dtype if is_new else self.params.types[name]
-        if name in self.shape_declared and declaration.explicit and dtype == symbolic.DEFAULT_SYMBOL_TYPE:
-            dtype = declaration.dtype
-        predicates = self.params.predicates.get(name, NO_PREDICATES) | declaration.predicates
-        if is_new:
-            self.declare(name, dtype, predicates, None)
-            self.shape_declared.add(name)
-        elif (dtype, predicates) != (self.params.types[name], self.params.predicates.get(name, NO_PREDICATES)):
-            self.declare(name, dtype, predicates, None)
-
-    def move_params_into_scopes(self, sdfg: "SDFG") -> None:
-        """Moves the type of every parameter that scopes of ``sdfg`` bind into those scopes.
-
-        SDFG files without a repository list loop iterators and map parameters as symbols.
-        """
-        moved: set[str] = set()
-        for owner in scope_owners(sdfg):
-            names = bound_names(owner) & self.params.types.keys() if opens_name_scope(owner) else set()
-            for name in sorted(names):
-                self.add(name, self.params.types[name], at=owner)
-            moved |= names
-        for name in sorted(moved):
-            self.remove(name, sdfg)
-
-    def set_type(self, name: str, dtype: dtypes.typeclass, at: ScopeOwner | None = None) -> None:
+    def set_type(self, name: str, dtype: dtypes.typeclass) -> None:
         """Changes the type of a declared name and keeps its facts."""
-        self.require_declared(name, at)
-        self.declare(name, dtype, self.declared(at).predicates.get(name, NO_PREDICATES), at)
+        self.require_declared(name)
+        self.declare(name, dtype, self.predicates.get(name, NO_PREDICATES))
 
-    def set_predicates(self, name: str, predicates: frozenset[Predicate], at: ScopeOwner | None = None) -> None:
+    def set_predicates(self, name: str, predicates: frozenset[Predicate]) -> None:
         """Replaces the sign predicates of a declared name."""
-        self.require_declared(name, at)
-        self.declare(name, self.declared(at).types[name], predicates, at)
+        self.require_declared(name)
+        self.declare(name, self.types[name], predicates)
 
-    def require_declared(self, name: str, at: ScopeOwner | None) -> None:
-        """Raises ``KeyError`` if ``at`` does not declare ``name``."""
-        if name not in self.declared(at).types:
+    def require_declared(self, name: str) -> None:
+        """Raises ``KeyError`` if ``name`` is not declared."""
+        if name not in self.types:
             raise KeyError(f'Symbol "{name}" is not declared in this scope')
 
-    def declare(
-        self, name: str, dtype: dtypes.typeclass, predicates: frozenset[Predicate], at: ScopeOwner | None
-    ) -> None:
+    def declare(self, name: str, dtype: dtypes.typeclass, predicates: frozenset[Predicate]) -> None:
         """Checks a declaration against the facts connected to it and stores it."""
+        candidate = self.connected_to([name])
+        candidate.types[name] = dtype
+        candidate.predicates[name] = predicates
+        candidate.facts()
+        self.types[name] = dtype
+        self.predicates.pop(name, None)
         if predicates:
-            require_premises_supported(at)
-        candidate = self.declared(at).connected_to([name])
-        candidate.declare(name, dtype, predicates)
-        scope_facts(candidate)
-        self.scope(at).declare(name, dtype, predicates)
+            self.predicates[name] = predicates
 
-    def scope(self, at: ScopeOwner | None) -> SymbolScope:
-        """The declarations of ``at`` for modification. Creates them on first use."""
-        if at is None:
-            return self.params
-        if at.scoped_declarations is None:
-            at.scoped_declarations = SymbolScope()
-        return at.scoped_declarations
-
-    def add_relation(self, relation: Relation, at: ScopeOwner | None = None) -> None:
+    def add_relation(self, relation: Relation) -> None:
         """Assumes a relation. Assuming a known relation again does nothing.
 
-        :param relation: The relation.
-        :param at: The scope in which the relation holds, or None for the whole SDFG.
-        :raise KeyError: If a relation of the whole SDFG uses an undeclared parameter.
         :raise TypeError: If a divisibility relation uses a name that is not an integer.
-        :raise InconsistentPremisesError: If the relation contradicts the facts of the scope.
+        :raise InconsistentPremisesError: If the relation contradicts the facts.
         """
-        require_premises_supported(at)
-        undeclared = sorted(relation_names(relation) - self.params.types.keys()) if at is None else []
-        if undeclared:
-            raise KeyError(f'Symbol "{undeclared[0]}" is not declared')
-        candidate = self.declared(at).connected_to(relation_names(relation))
+        candidate = self.connected_to(relation_names(relation))
         candidate.relations.add(relation)
-        scope_facts(candidate)
-        self.scope(at).relations.add(relation)
+        candidate.facts()
+        self.relations.add(relation)
 
-    def remove(self, name: str, sdfg: "SDFG") -> None:
-        """Removes a parameter.
+    def drop_relations(self, name: str) -> None:
+        """Removes the relations that use ``name``."""
+        self.relations = OrderedSet(r for r in self.relations if name not in relation_names(r))
 
-        :param name: The name.
-        :param sdfg: The SDFG that owns the repository.
-        :raise KeyError: If the parameter is not declared.
-        :raise ValueError: If a relation of the parameters or of a scope uses the name.
-        """
-        self.require_declared(name, None)
-        users = [relation_text(relation) for relation, names in self.relations_with_names(sdfg) if name in names]
-        if users:
-            raise ValueError(f'Cannot remove symbol "{name}": the relations {users} use it')
-        self.params.predicates.pop(name, None)
-        del self.params.types[name]
-        self.shape_declared.discard(name)
+    def remove(self, name: str) -> None:
+        """Removes a declared name. Keeps relations that use it."""
+        self.require_declared(name)
+        self.predicates.pop(name, None)
+        del self.types[name]
 
-    def drop_symbol(self, name: str, sdfg: "SDFG") -> None:
-        """Removes a parameter together with the relations that use it.
+    def replace(self, names: Mapping[str, str], replacements: Mapping[str, sympy.Basic], check: bool = False) -> None:
+        """Replaces names.
 
-        :param name: The name.
-        :param sdfg: The SDFG that owns the repository.
-        :raise KeyError: If the parameter is not declared.
-        """
-        self.require_declared(name, None)
-        carried = [
-            o.scoped_declarations for o in scope_owners(sdfg) if o.scoped_declarations and name not in bound_names(o)
-        ]
-        for scope in (self.params, *carried):
-            scope.relations = OrderedSet(r for r in scope.relations if name not in relation_names(r))
-        self.remove(name, sdfg)
-
-    def relations_with_names(self, sdfg: "SDFG") -> list[tuple[Relation, frozenset[str]]]:
-        """The relations in ``sdfg`` and the parameters each one uses. A name that the owner of a scope binds is no
-        parameter there."""
-        own = [(relation, relation_names(relation)) for relation in self.params.relations]
-        owners = (owner for owner in scope_owners(sdfg) if owner.scoped_declarations is not None)
-        return own + [
-            (relation, relation_names(relation) - bound_names(owner))
-            for owner in owners
-            for relation in owner.scoped_declarations.relations
-        ]
-
-    def replace(
-        self, names: Mapping[str, str], replacements: Mapping[str, symbolic.SymbolicType], reserved: Collection[str]
-    ) -> None:
-        """Replaces names in the parameters, see ``SDFG.replace_dict``.
+        A renamed name keeps its declaration. If the new name is declared already, it keeps its type and gains the
+        predicates as relations. A name replaced by an expression passes its predicates on as relations over the
+        expression.
 
         :param names: The new name or expression of each name, as text.
         :param replacements: The same as symbolic expressions.
-        :param reserved: Names in the new expressions that are not parameters. Other undeclared names become
-                         parameters with the type of the name they replace.
-        :raise InconsistentPremisesError: If a new value contradicts the facts of the parameters.
+        :param check: Whether to reject new facts that contradict each other.
+        :raise InconsistentPremisesError: If ``check`` is set and the new facts contradict each other.
         """
-        symbols = {name: sympy.sympify(value) for name, value in replacements.items()}
-        params = replaced_scope(self.params, names, symbols)
-        for name, dtype in self.introduced_names(names, symbols, reserved).items():
-            params.types.setdefault(name, dtype)
-        scope_facts(params)
-        self.shape_declared = self.replaced_shape_declared(names)
-        self.params.assign(without_constant_relations(params))
-
-    def introduced_names(
-        self, names: Mapping[str, str], replacements: Mapping[str, sympy.Basic], reserved: Collection[str]
-    ) -> dict[str, dtypes.typeclass]:
-        """The names that expressions bring in for parameters, with the type of the parameter each one replaces."""
-        introduced: dict[str, dtypes.typeclass] = {}
-        for name, new_name in names.items():
-            if name in self.params.types and not validate_name(new_name):
-                for free in sorted(str(free) for free in replacements[name].free_symbols):
-                    if free not in reserved:
-                        introduced.setdefault(free, self.params.types[name])
-        return introduced
-
-    def replaced_shape_declared(self, names: Mapping[str, str]) -> OrderedSet[str]:
-        """``shape_declared`` after renaming. A new name that is declared explicitly stays explicit."""
-        explicit = self.params.types.keys() - self.shape_declared - names.keys()
-        renamed = (names.get(name, name) for name in self.shape_declared)
-        return OrderedSet(name for name in renamed if validate_name(name) and name not in explicit)
-
-    def validate(self, sdfg: "SDFG") -> None:
-        """Checks the declarations of the parameters and of every scope owner.
-
-        :param sdfg: The SDFG that owns the repository.
-        :raise InvalidSDFGError: If an owner declares a name it does not bind, a fact uses an undeclared symbol, or
-                                 facts contradict each other.
-        """
-        owners = list(scope_owners(sdfg))
-        params = self.params.types.keys()
-        bound = {name for owner in owners for name in bound_names(owner)}
-        try:
-            require_known_names(self.params, params)
-            self.facts()
-            for owner in owners:
-                if owner.scoped_declarations is not None:
-                    require_bound_names(owner)
-                    require_known_names(owner.scoped_declarations, params | bound)
-                    scope_facts(owner.scoped_declarations)
-        except (ValueError, TypeError) as error:
-            raise InvalidSDFGError(str(error), sdfg, None) from error
+        new = SymbolRepo(
+            {name: dtype for name, dtype in self.types.items() if name not in names},
+            {name: predicates for name, predicates in self.predicates.items() if name not in names},
+            OrderedSet(relation.replaced(replacements) for relation in self.relations),
+        )
+        for name in (name for name in names if name in self.types):
+            predicates = self.predicates.get(name, NO_PREDICATES)
+            target = names[name]
+            if validate_name(target) and target not in new.types:
+                new.types[target] = self.types[name]
+                if predicates:
+                    new.predicates[target] = predicates
+            else:
+                gained = predicates - new.predicates.get(target, NO_PREDICATES)
+                new.relations.update(predicate_relations(gained, replacements[name]))
+        if check:
+            new.facts()
+        # ``SDFG.symbols`` is a view of the types
+        self.types.clear()
+        self.types.update(new.types)
+        self.predicates = new.predicates
+        # A relation without names says nothing anymore
+        self.relations = OrderedSet(relation for relation in new.relations if relation_names(relation))
 
     def to_json(self) -> dict[str, Any]:
-        """Serializes the parameters. Scope owners serialize their own declarations."""
-        result: dict[str, Any] = {"params": scope_to_json(self.params)}
-        if self.shape_declared:
-            result["shape_declared"] = list(self.shape_declared)
+        """Serializes the repository. Leaves out what is empty, except the types."""
+        result: dict[str, Any] = {"types": {name: dtype.to_json() for name, dtype in sorted(self.types.items())}}
+        if self.predicates:
+            result["predicates"] = {name: sorted(p.name for p in ps) for name, ps in sorted(self.predicates.items())}
+        if self.relations:
+            result["relations"] = [
+                {
+                    "kind": relation.kind.name,
+                    "lhs": symbolic.serialize_symbolic(relation.lhs),
+                    "rhs": symbolic.serialize_symbolic(relation.rhs),
+                }
+                for relation in self.relations
+            ]
         return result
 
     @classmethod
     def from_json(cls, obj: dict[str, Any], context: dict[str, Any] | None = None) -> "SymbolRepo":
-        """Loads the parameters."""
-        return cls(scope_from_json(obj["params"], context), OrderedSet(obj.get("shape_declared", [])))
+        """Loads a repository."""
+        return cls(
+            {name: dtypes.json_to_typeclass(dtype, context) for name, dtype in obj["types"].items()},
+            {name: frozenset(Predicate[p] for p in signs) for name, signs in obj.get("predicates", {}).items()},
+            OrderedSet(
+                Relation(
+                    RelationKind[relation["kind"]],
+                    symbolic.deserialize_symbolic(relation["lhs"]),
+                    symbolic.deserialize_symbolic(relation["rhs"]),
+                )
+                for relation in obj.get("relations", [])
+            ),
+        )
 
 
-def require_bound_names(owner: ScopeOwner) -> None:
-    """Raises ``ValueError`` if a loop or scope entry declares a name it does not bind. Interstate edges may keep the
-    type of an assignment that is gone."""
-    unbound = sorted(owner.scoped_declarations.types.keys() - bound_names(owner)) if opens_name_scope(owner) else []
-    if unbound:
-        raise ValueError(f"{owner} does not bind the symbols {unbound} its scope declares")
+def symbol_repo_property() -> Property:
+    """The property ``symbol_repo`` of a loop, scope entry or interstate edge. None without declarations."""
+    return Property(
+        dtype=SymbolRepo,
+        default=None,
+        allow_none=True,
+        category="Semantics",
+        desc="The types and premises of the names this element binds. They hide outer declarations.",
+        to_json=lambda repo: None if repo is None else repo.to_json(),
+        from_json=lambda obj, context=None: None if obj is None else SymbolRepo.from_json(obj, context),
+    )
 
 
-def require_known_names(scope: SymbolScope, known: Collection[str]) -> None:
-    """Raises ``ValueError`` if a fact of ``scope`` uses a name outside ``known``."""
-    used = {name for relation in scope.declared_relations() for name in relation_names(relation)}
-    unknown = sorted(used - set(known))
-    if unknown:
-        raise ValueError(f"Premises use the undeclared symbols {unknown}")
+class VisibleFacts(NamedTuple):
+    """The relations, integer names and names of other types visible in a scope. Immutable, so inner scopes share it."""
+
+    relations: tuple[Relation, ...]
+    integers: frozenset[str]
+    nonintegers: frozenset[str]
+
+    def with_types(self, types: Mapping[str, dtypes.typeclass | None]) -> "VisibleFacts":
+        """These facts with new types for names."""
+        integers = integer_names(types)
+        others = {name for name, dtype in types.items() if dtype is not None and name not in integers}
+        return self._replace(
+            integers=self.integers.difference(types).union(integers),
+            nonintegers=self.nonintegers.difference(types).union(others),
+        )
+
+    def with_relations(self, relations: Iterable[Relation]) -> "VisibleFacts":
+        """These facts with more relations."""
+        return self._replace(relations=(*self.relations, *relations))
+
+    def enter(
+        self,
+        types: Mapping[str, dtypes.typeclass | None],
+        ranges: Collection[tuple[str, sympy.Expr, sympy.Expr, sympy.Expr]],
+        repo: SymbolRepo | None,
+    ) -> "VisibleFacts":
+        """What is known inside an inner scope.
+
+        :param types: The types of the names the scope binds. They hide what the names meant outside.
+        :param ranges: The iterators of the scope, each with its first and last value and its step.
+        :param repo: The declarations of the scope.
+        """
+        outer = (relation for relation in self.relations if relation_names(relation).isdisjoint(types))
+        inside = self._replace(relations=tuple(outer)).with_types(types)
+        for name, low, high, step in ranges:
+            # A noninteger name cannot bound an integer range
+            reads = {str(free) for bound in (low, high, step) for free in bound.free_symbols}
+            if name in inside.integers and inside.nonintegers.isdisjoint(reads):
+                if step.is_negative:
+                    low, high = high, low
+                iterator = symbolic.symbol(name)
+                inside = inside.with_relations(
+                    [Relation(RelationKind.LE, low, iterator), Relation(RelationKind.LE, iterator, high)]
+                )
+        return inside if repo is None else inside.with_relations(repo.facts().relations)

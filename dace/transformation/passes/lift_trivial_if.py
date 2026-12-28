@@ -110,31 +110,31 @@ class LiftTrivialIf(ppl.Pass):
         :param val: Truth value to test the condition against.
         :returns: ``True`` only if the condition statically reduces to ``val``.
         """
-        if code.language != dace.dtypes.Language.Python:
+        if code.language != dace.dtypes.Language.Python or symbolic.has_true_division(code.as_string):
             return False
         return _trivial_cond_check_cached(code.as_string, val)
 
-    def condition_truth(self, code: CodeBlock, cfb: ConditionalBlock, resolver: SymbolResolver) -> symbolic.Truth:
-        """Whether ``code`` is a constant, or a comparison that the facts at ``cfb`` decide."""
-        if self._trivial_cond_check(code, True):
-            return symbolic.Truth.TRUE
-        if self._trivial_cond_check(code, False):
-            return symbolic.Truth.FALSE
-        return self.facts_verdict(code, cfb, resolver)
+    def _trivially_true(self, code: CodeBlock, cfb: ConditionalBlock) -> bool:
+        return self._trivial_cond_check(code, True) or self._facts_verdict(code, cfb) is symbolic.Truth.TRUE
+
+    def _trivially_false(self, code: CodeBlock, cfb: ConditionalBlock) -> bool:
+        return self._trivial_cond_check(code, False) or self._facts_verdict(code, cfb) is symbolic.Truth.FALSE
 
     @staticmethod
-    def facts_verdict(code: CodeBlock, cfb: ConditionalBlock, resolver: SymbolResolver) -> symbolic.Truth:
-        """Whether a comparison guard holds under the facts at ``cfb``."""
-        if code.language != dace.dtypes.Language.Python:
+    def _facts_verdict(code: CodeBlock, cfb: ConditionalBlock) -> symbolic.Truth:
+        """Whether a comparison of integer expressions holds under the facts at ``cfb``."""
+        if code.language != dace.dtypes.Language.Python or symbolic.has_true_division(code.as_string):
             return symbolic.Truth.UNKNOWN
         try:
-            condition = symbolic.pystr_to_symbolic(code.as_string)
+            relation = symbolic.comparison_relation(symbolic.pystr_to_symbolic(code.as_string))
         except Exception:
             return symbolic.Truth.UNKNOWN
-        relation = symbolic.comparison_relation(condition)
-        if relation is None:
+        if relation is None or None in (
+            symbolic.provable_expression(relation.lhs),
+            symbolic.provable_expression(relation.rhs),
+        ):
             return symbolic.Truth.UNKNOWN
-        return symbolic.ask(relation, resolver.facts_at(cfb))
+        return symbolic.ask(relation, SymbolResolver().facts_at(cfb))
 
     @staticmethod
     def _is_conjunction(expr) -> bool:
@@ -186,7 +186,6 @@ class LiftTrivialIf(ppl.Pass):
         """
         cfb_to_rm_cfg_to_keep = set()
         rmed_count = 0
-        resolver = SymbolResolver()
         for cfb in graph.nodes():
             if isinstance(cfb, ConditionalBlock):
                 # Longer if/elif/.../else chains (beyond the simple if and
@@ -201,9 +200,7 @@ class LiftTrivialIf(ppl.Pass):
                     for cnd, cfg in list(cfb.branches):
                         if len(cfb.branches) <= 2:
                             break
-                        if cnd is not None and (
-                            self.condition_truth(cnd, cfb, resolver) is symbolic.Truth.FALSE or self._unsatisfiable(cnd)
-                        ):
+                        if cnd is not None and (self._trivially_false(cnd, cfb) or self._unsatisfiable(cnd)):
                             cfb.remove_branch(cfg)
                             rmed_count += 1
 
@@ -215,10 +212,9 @@ class LiftTrivialIf(ppl.Pass):
                 conditions_and_cfgs = cfb.branches
                 if len(conditions_and_cfgs) == 1:
                     cond, cfg = conditions_and_cfgs[0]
-                    truth = self.condition_truth(cond, cfb, resolver)
-                    if truth is symbolic.Truth.TRUE:
+                    if self._trivially_true(cond, cfb):
                         cfb_to_rm_cfg_to_keep.add((cfb, cfg))
-                    elif truth is symbolic.Truth.FALSE:
+                    elif self._trivially_false(cond, cfb):
                         _cfg = ControlFlowRegion(label=f"empty_cfg_of_{cfb.label}", sdfg=cfb.sdfg, parent=cfb)
                         _cfg.add_state(label="empty_placholder", is_start_block=True)
                         cfb.add_branch(condition=None, branch=_cfg)
@@ -233,10 +229,9 @@ class LiftTrivialIf(ppl.Pass):
                         ((cond1, cfg1), (cond2, cfg2)) if cond1 is not None else ((cond2, cfg2), (cond1, cfg1))
                     )
 
-                    truth = self.condition_truth(not_none_cond, cfb, resolver)
-                    if truth is symbolic.Truth.TRUE:  # 2.1
+                    if self._trivially_true(not_none_cond, cfb):  # 2.1
                         cfb_to_rm_cfg_to_keep.add((cfb, not_none_cfg))
-                    elif truth is symbolic.Truth.FALSE:  # 2.2
+                    elif self._trivially_false(not_none_cond, cfb):  # 2.2
                         cfb_to_rm_cfg_to_keep.add((cfb, none_cfg))
 
         for cfb, cfg in cfb_to_rm_cfg_to_keep:

@@ -1496,7 +1496,20 @@ def test_descending_strided_loop_visits_the_same_elements():
     assert list(np.flatnonzero(A)) == [2, 6, 10]
 
 
+def test_single_iteration_loop_whose_iterator_is_read_later_is_refused():
+    """Reproducer: the map dropped the iterator that the exit edge reads."""
+    sdfg = dace.SDFG("single_iteration_read_later")
+    sdfg.add_array("A", [4], dace.int64)
+    loop = LoopRegion("loop", "i < 1", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state(is_start_block=True)
+    body.add_edge(body.add_tasklet("fill", {}, {"o"}, "o = 7"), "o", body.add_access("A"), None, dace.Memlet("A[i]"))
+    sdfg.add_edge(loop, sdfg.add_state(), dace.InterstateEdge(assignments={"k": "i + 1"}))
+    assert sdfg.apply_transformations(LoopToMap) == 0
+
+
 if __name__ == "__main__":
+    test_single_iteration_loop_whose_iterator_is_read_later_is_refused()
     test_transient_read_only_on_interstate_edges_of_two_loops()
     test_symbol_assigned_in_every_branch_before_its_read()
     test_ranges_written_by_two_iterations_stay_a_loop(scale_growing_range, 0)

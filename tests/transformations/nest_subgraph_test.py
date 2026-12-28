@@ -9,8 +9,9 @@ from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import sdfg_to_tree
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.scope_owners import scope_owners
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, StateSubgraphView
+from dace.sdfg.symbol_repo import SymbolRepo
+from dace.sdfg.symbol_scopes import binding_elements
 from dace.transformation.helpers import nest_sdfg_control_flow, nest_sdfg_subgraph, nest_state_subgraph
 from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
@@ -499,7 +500,7 @@ def test_inlining_keeps_the_declared_type_of_a_loop_variable():
     inner.add_array("A", [10], dace.float64)
     loop = LoopRegion("fill", "i < 10", "i", "i = 0", "i = i + 1")
     inner.add_node(loop, is_start_block=True)
-    inner.symbol_repo.add("i", dace.int32, at=loop)
+    loop.symbol_repo = SymbolRepo({"i": dace.int32})
     body = loop.add_state("body", is_start_block=True)
     tasklet = body.add_tasklet("store", {}, {"out"}, "out = i")
     body.add_edge(tasklet, "out", body.add_write("A"), None, dace.Memlet("A[i]"))
@@ -511,7 +512,7 @@ def test_inlining_keeps_the_declared_type_of_a_loop_variable():
 
     InlineMultistateSDFG.apply_to(sdfg, nested_sdfg=nested)
 
-    assert loop.scoped_declarations.types["i"] == dace.int32
+    assert loop.symbol_repo.types["i"] == dace.int32
     code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
     assert "int64_t i;" not in code
     data = np.zeros(10)
@@ -530,19 +531,19 @@ def loop_with_declared_scopes() -> tuple[dace.SDFG, LoopRegion, nodes.MapEntry]:
     tasklet = body.add_tasklet("store", {}, {"out"}, "out = i + j")
     body.add_nedge(entry, tasklet, dace.Memlet())
     body.add_memlet_path(tasklet, exit_node, body.add_write("A"), src_conn="out", memlet=dace.Memlet("A[i, j]"))
-    sdfg.symbol_repo.add("i", dace.int32, at=loop)
-    sdfg.symbol_repo.add("j", dace.int32, frozenset({dace.symbolic.Predicate.NONNEGATIVE}), at=entry)
+    loop.symbol_repo = SymbolRepo({"i": dace.int32})
+    entry.symbol_repo = SymbolRepo({"j": dace.int32}, {"j": frozenset({dace.symbolic.Predicate.NONNEGATIVE})})
     return sdfg, loop, entry
 
 
 def declared_scopes(sdfg: dace.SDFG) -> dict:
-    """The declarations each scope owner in ``sdfg`` carries."""
-    return {owner: owner.scoped_declarations for owner in scope_owners(sdfg) if owner.scoped_declarations is not None}
+    """The repository of each element in ``sdfg`` that has one."""
+    return {element: element.symbol_repo for element in binding_elements(sdfg) if element.symbol_repo is not None}
 
 
 def test_nesting_and_inlining_control_flow_move_scope_declarations():
     sdfg, loop, entry = loop_with_declared_scopes()
-    declared = {owner: owner.scoped_declarations for owner in (loop, entry)}
+    declared = {element: element.symbol_repo for element in (loop, entry)}
 
     state = nest_sdfg_subgraph(sdfg, SubgraphView(sdfg, [loop]))
     nested = next(n for n in state.nodes() if isinstance(n, nodes.NestedSDFG))
@@ -555,7 +556,7 @@ def test_nesting_and_inlining_control_flow_move_scope_declarations():
 
 def test_nesting_and_inlining_a_state_subgraph_move_scope_declarations():
     sdfg, loop, entry = loop_with_declared_scopes()
-    declared = entry.scoped_declarations
+    declared = entry.symbol_repo
     body = loop.start_block
 
     nested = nest_state_subgraph(sdfg, body, body.scope_subgraph(entry))

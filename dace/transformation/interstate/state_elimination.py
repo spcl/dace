@@ -8,9 +8,9 @@ from dace import sdfg, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ControlFlowRegion
+from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.transformation import transformation
 
 
@@ -59,7 +59,7 @@ class EndStateElimination(transformation.MultiStateTransformation):
         # Remove orphan symbols
         for sym in sym_assign:
             if sym in sdfg.free_symbols:
-                sdfg.drop_symbol(sym)
+                sdfg.remove_symbol(sym)
 
 
 @transformation.explicit_cf_compatible
@@ -211,7 +211,7 @@ class StateAssignElimination(transformation.MultiStateTransformation):
                 # If removed assignment does not appear in any other edge,
                 # replace and remove symbol
                 if varname in sdfg.symbols:
-                    sdfg.drop_symbol(varname)
+                    sdfg.remove_symbol(varname)
                 # if assignments_to_consider[varname] in sdfg.symbols:
                 if varname in sdfg.free_symbols:
                     repl_dict[varname] = assignments_to_consider[varname]

@@ -63,4 +63,4 @@ class TrivialLoopElimination(transformation.MultiStateTransformation):
         # Remove loop and if necessary also the loop variable.
         graph.remove_node(self.loop)
         if itervar in sdfg.symbols and helpers.is_symbol_unused(sdfg, itervar):
-            sdfg.drop_symbol(itervar)
+            sdfg.remove_symbol(itervar)

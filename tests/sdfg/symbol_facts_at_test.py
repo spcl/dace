@@ -7,7 +7,7 @@ import sympy
 
 import dace
 from dace import symbolic
-from dace.sdfg.state import LoopRegion, SymbolResolver, numeric_expression
+from dace.sdfg.state import LoopRegion, SymbolResolver, exact_value
 
 ZERO = symbolic.pystr_to_symbolic("0")
 
@@ -117,7 +117,7 @@ def test_nested_sdfg_premise_provable_from_the_mapping_is_valid():
 
 
 def test_nested_sdfg_premise_unprovable_from_the_mapping_is_invalid():
-    with pytest.raises(dace.sdfg.InvalidSDFGError, match="not provable"):
+    with pytest.raises(dace.sdfg.InvalidSDFGError, match="assumed_inner needs 0 < j. Declare it on the caller"):
         nested_with_positive_k("j").validate()
 
 
@@ -302,10 +302,12 @@ def test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact():
     assert symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, zero, n), SymbolResolver().facts_at(second))
 
 
-@pytest.mark.parametrize("text", ["la[k - 1] != 0 or k == 2", "k == 2 and la[0] > 0", "la is None", "la is not None"])
-def test_a_condition_is_no_numeric_expression(text: str):
-    """A boolean condition is no numeric expression."""
-    assert numeric_expression(text) is None
+@pytest.mark.parametrize(
+    "text", ["la[k - 1] != 0 or k == 2", "k == 2 and la[0] > 0", "la is None", "la is not None", "N / 2", "N / 2 * 2"]
+)
+def test_a_condition_is_no_provable_expression(text: str):
+    """A boolean condition or a truncating division is no provable expression."""
+    assert symbolic.provable_expression(text) is None
 
 
 def test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact():
@@ -367,9 +369,76 @@ def test_an_assignment_is_a_fact_if_its_value_is_a_constant_integer():
     assert symbolic.ask(le("i", "M - 1"), SymbolResolver().facts_at(body)) is symbolic.Truth.UNKNOWN
 
 
+# Reproducer: ``i = N / 2`` gave a loop and a map the exact lower bound ``N / 2``, which the program truncates
+# Reproducer: SymPy folded ``N / 2 * 2`` to ``N`` before the division was seen
+@pytest.mark.parametrize("scope, start", [("loop", "N / 2"), ("loop", "N / 2 * 2"), ("map", "N / 2")])
+def test_a_truncated_start_bounds_no_iterator(scope: str, start: str):
+    sdfg = dace.SDFG("truncated_start")
+    sdfg.add_symbol("N", dace.int64)
+    if scope == "loop":
+        loop = LoopRegion("loop", "i < 4", "i", f"i = {start}", "i = i + 1")
+        sdfg.add_node(loop, is_start_block=True)
+        facts = SymbolResolver().facts_at(loop.add_state("body", is_start_block=True))
+    else:
+        state = sdfg.add_state(is_start_block=True)
+        tasklet, _, _ = state.add_mapped_tasklet("m", {"i": f"{start}:4"}, {}, "pass", {}, external_edges=True)
+        facts = SymbolResolver().facts_at(state, tasklet)
+    assert (
+        symbolic.ask(symbolic.as_relation("i >= N" if "* 2" in start else "2 * i >= N"), facts)
+        is symbolic.Truth.UNKNOWN
+    )
+
+
+# Reproducer: a mapped or assigned value was a fact although the type of its name changes it
+@pytest.mark.parametrize(
+    "target, source, value, is_exact",
+    [
+        (dace.int64, dace.int32, "S + 1", True),
+        (dace.uint64, dace.uint32, "S", True),
+        (dace.uint32, dace.uint32, "S - 1", False),
+        (dace.uint32, dace.int32, "S", False),
+        (dace.int32, dace.int64, "S", False),
+        (dace.int64, dace.float64, "S", False),
+        (dace.bool_, dace.int32, "S", False),
+        (dace.uint32, dace.int32, "-1", False),
+    ],
+)
+def test_a_value_is_a_fact_only_if_its_name_can_hold_it(target, source, value, is_exact):
+    assert (exact_value(value, target, {"S": source}) is not None) == is_exact
+
+
+# Reproducer: the premise of the callee was lost if simplification inlined it, so only one mode reported it
+@pytest.mark.parametrize("simplify", [False, True])
+def test_a_caller_declares_the_premises_of_its_callee(simplify: bool):
+    N, M = dace.symbol("N", positive=True), dace.symbol("M")
+
+    @dace.program
+    def callee(A: dace.float64[N]):
+        A[:] = 1
+
+    @dace.program
+    def caller(A: dace.float64[M]):
+        callee(A)
+
+    with pytest.raises(ValueError, match=r'callee needs 0 < M.*dace.symbol\("M", positive=True\)'):
+        caller.to_sdfg(simplify=simplify)
+    M = dace.symbol("M", positive=True)
+
+    @dace.program
+    def declared_caller(A: dace.float64[M]):
+        callee(A)
+
+    declared_caller.to_sdfg(simplify=simplify).validate()
+
+
 # Reproducer: a name with a float value counted as an integer loop bound
 # Reproducer: ``k == s`` held in a state that writes the scalar ``s``
 if __name__ == "__main__":
+    test_a_truncated_start_bounds_no_iterator("loop", "N / 2 * 2")
+    test_a_truncated_start_bounds_no_iterator("map", "N / 2")
+    test_a_value_is_a_fact_only_if_its_name_can_hold_it(dace.int32, dace.int64, "S", False)
+    test_a_caller_declares_the_premises_of_its_callee(False)
+    test_a_caller_declares_the_premises_of_its_callee(True)
     test_an_assignment_is_a_fact_if_its_value_is_a_constant_integer()
     test_loop_body_knows_the_iterator_range()
     test_loop_header_does_not_know_the_iterator_range()
@@ -407,10 +476,10 @@ if __name__ == "__main__":
     test_two_undefined_mappings_are_not_one_value()
     test_an_edge_assigning_an_array_read_does_not_create_a_stable_fact()
     test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact()
-    test_a_condition_is_no_numeric_expression("la[k - 1] != 0 or k == 2")
-    test_a_condition_is_no_numeric_expression("k == 2 and la[0] > 0")
-    test_a_condition_is_no_numeric_expression("la is None")
-    test_a_condition_is_no_numeric_expression("la is not None")
+    test_a_condition_is_no_provable_expression("la[k - 1] != 0 or k == 2")
+    test_a_condition_is_no_provable_expression("k == 2 and la[0] > 0")
+    test_a_condition_is_no_provable_expression("la is None")
+    test_a_condition_is_no_provable_expression("la is not None")
     test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact()
     test_the_start_block_trusts_no_assignment_of_a_back_edge()
     test_an_assigned_division_is_no_exact_fact()

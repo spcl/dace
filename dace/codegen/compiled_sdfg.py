@@ -442,11 +442,11 @@ class CompiledSDFG:
 
     def _initialize(self, argtuple):
         if self._init is not None:
-            handle = self._init(*argtuple)
-            if handle is None:
+            res = ctypes.c_void_p(self._init(*argtuple))
+            if res == ctypes.c_void_p(0):
                 raise RuntimeError("DaCe application failed to initialize")
 
-            self._libhandle = ctypes.c_void_p(handle)
+            self._libhandle = res
             self._initialized = True
 
     def initialize(self, *args, **kwargs):

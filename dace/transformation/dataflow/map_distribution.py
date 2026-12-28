@@ -11,7 +11,6 @@ import dace
 from dace import data, subsets, symbolic
 from dace.sdfg import dealias, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.scope_owners import hand_over_declarations
 from dace.transformation import transformation as pm
 from dace.transformation.subgraph.helpers import subgraph_from_maps
 
@@ -103,7 +102,7 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
         map_entry = self.map_entry
         map_exit = graph.exit_node(map_entry)
 
-        sz = dace.symbol("commsize", dtype=dace.int32, positive=True)
+        sz = dace.symbol("commsize", dtype=dace.int32)
         sdfg.add_symbol(sz)
 
         def _prod(sequence):
@@ -227,7 +226,6 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
                 raise NotImplementedError
 
         map_entry.map.params = params
-        hand_over_declarations(map_entry)
         map_entry.map.range = subsets.Range(ranges)
 
 
@@ -315,9 +313,9 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
         map_entry = self.map_entry
         map_exit = graph.exit_node(map_entry)
 
-        sz = dace.symbol("commsize", dtype=dace.int32, positive=True)
-        Px = dace.symbol("Px", dtype=dace.int32, positive=True)
-        Py = dace.symbol("Py", dtype=dace.int32, positive=True)
+        sz = dace.symbol("commsize", dtype=dace.int32, integer=True, positive=True)
+        Px = dace.symbol("Px", dtype=dace.int32, integer=True, positive=True)
+        Py = dace.symbol("Py", dtype=dace.int32, integer=True, positive=True)
         sdfg.add_symbol(Px)
         sdfg.add_symbol(Py)
 
@@ -492,7 +490,6 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
                 raise NotImplementedError
 
         map_entry.map.params = params
-        hand_over_declarations(map_entry)
         map_entry.map.range = subsets.Range(ranges)
 
 

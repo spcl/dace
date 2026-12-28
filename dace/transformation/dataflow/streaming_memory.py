@@ -13,7 +13,6 @@ from dace.libraries.standard import Gearbox
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
-from dace.sdfg.scope_owners import hand_over_declarations
 from dace.transformation import transformation as xf
 
 
@@ -591,7 +590,6 @@ class StreamingMemory(xf.SingleStateTransformation):
                                 )
 
                 maps.append(state.add_map(f"__s{opname}_{mapname}", ranges, map.schedule))
-                hand_over_declarations(entry, maps[-1][0])
             tasklet = state.add_tasklet(
                 f"{opname}_{mapname}",
                 {m[1] for m in rmemlets},

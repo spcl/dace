@@ -17,7 +17,6 @@ from dace.properties import CodeBlock
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, graph, nodes, utils
 from dace.sdfg.graph import Edge, MultiConnectorEdge, SubgraphView
 from dace.sdfg.scope import ScopeSubgraphView, ScopeTree
-from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     ConditionalBlock,
@@ -224,7 +223,7 @@ def nest_sdfg_subgraph(sdfg: SDFG, subgraph: SubgraphView, start: SDFGState | No
         cnode = new_state.add_nested_sdfg(nsdfg, read_set, write_set, mapping)
         for s in assigned - used_elsewhere - incoming:
             if s in sdfg.symbols:
-                sdfg.drop_symbol(s)
+                sdfg.remove_symbol(s)
 
         # Connect input/output data of the subgraph to the NestedSDFG node.
         for name in read_set:
@@ -1145,9 +1144,8 @@ def split_interstate_edges(cfg: ControlFlowRegion) -> None:
             if e.data.assignments and not e.data.is_unconditional():
                 tmpstate = cfg.add_state()
                 cfg.add_edge(e.src, tmpstate, InterstateEdge(condition=e.data.condition))
-                assigning = InterstateEdge(assignments=e.data.assignments)
-                hand_over_declarations(e.data, assigning)
-                cfg.add_edge(tmpstate, e.dst, assigning)
+                e.data.condition = CodeBlock("1")
+                cfg.add_edge(tmpstate, e.dst, e.data)
                 cfg.remove_edge(e)
 
 

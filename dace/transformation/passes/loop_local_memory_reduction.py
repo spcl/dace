@@ -296,7 +296,11 @@ class LoopLocalMemoryReduction(ppl.Pass):
                 cond = self._writes_precede_reads(array_name, loop)
 
             if issymbolic(cond):
-                cond = self.condition_holds(cond, facts)
+                known = facts
+                if self.assume_positive_symbols:
+                    positive = [symbolic.predicate_relation(symbolic.Predicate.POSITIVE, s) for s in cond.free_symbols]
+                    known = facts.with_relations(positive, check=False)
+                cond = symbolic.holds(symbolic.as_relation(cond), known)
 
             # Take maximum from previous accesses into account
             try:
@@ -325,16 +329,6 @@ class LoopLocalMemoryReduction(ppl.Pass):
             else:
                 k_values.append(k + 1)  # +1 because k is the highest index accessed, so size is k+1
         return k_values
-
-    def condition_holds(self, condition: sp.Basic, facts: symbolic.Facts) -> bool:
-        """Whether the facts prove a symbolic comparison. Assumes positive symbols if the pass is set to."""
-        relation = symbolic.comparison_relation(condition)
-        if relation is None:
-            return False
-        if self.assume_positive_symbols:
-            positive = [symbolic.predicate_relation(symbolic.Predicate.POSITIVE, s) for s in condition.free_symbols]
-            facts = facts.with_relations(positive, check=False)
-        return symbolic.holds(relation, facts)
 
     def _writes_precede_reads(self, array_name: str, loop: LoopRegion) -> bool:
         """Whether, within one iteration of ``loop``, every read of ``array_name`` happens after every write."""

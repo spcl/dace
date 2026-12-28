@@ -14,7 +14,7 @@ import shutil
 import sys
 import types
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from hashlib import md5, sha256
 from numbers import Integral
@@ -47,22 +47,22 @@ from dace.properties import (
 from dace.sdfg import nodes as nd
 from dace.sdfg.graph import SubgraphView, generate_element_id
 from dace.sdfg.replace import replace_properties_dict
-from dace.sdfg.scope_owners import (
-    bound_names,
-    interstate_bound_names,
-    replace_declared_names,
-    scope_bound_names,
-)
 from dace.sdfg.state import (
-    AbstractControlFlowRegion,
     ConditionalBlock,
     ControlFlowBlock,
     ControlFlowRegion,
     LoopRegion,
     SDFGState,
 )
-from dace.sdfg.symbol_repo import SymbolRepo
-from dace.sdfg.symbol_scope import integer_names, scoped_declarations_property
+from dace.sdfg.symbol_repo import SymbolRepo, integer_names, symbol_repo_property
+from dace.sdfg.symbol_scopes import (
+    binding_elements,
+    interstate_bound_names,
+    move_symbols_into_scopes,
+    replace_declared_names,
+    repos_with_symbol,
+    scope_bound_names,
+)
 from dace.sdfg.type_inference import infer_expr_type
 from dace.sdfg.validation import InvalidSDFGError, validate_sdfg
 
@@ -349,7 +349,7 @@ class InterstateEdge:
         ),
     )
     condition = CodeProperty(category="Semantics", desc="Transition condition", default=CodeBlock("1"))
-    scoped_declarations = scoped_declarations_property()
+    symbol_repo = symbol_repo_property()
     guid = Property(dtype=str, allow_none=False, category="(Debug)")
 
     def __init__(
@@ -531,6 +531,10 @@ class InterstateEdge:
         """
         self.replace_dict({name: new_name}, replace_keys)
 
+    def bound_names(self) -> set[str]:
+        """The names this edge assigns."""
+        return set(self.assignments)
+
     def new_symbols(self, sdfg, symbols) -> dict[str, dtypes.typeclass]:
         """Returns the types of the symbols this edge assigns. A type declared for the edge wins over the inferred one."""
 
@@ -562,7 +566,7 @@ class InterstateEdge:
             if lhs not in rhs_symbols:
                 lhs_symbols.add(lhs)
 
-        declared = sdfg.symbol_repo.declared(self).types if sdfg is not None else {}
+        declared = self.symbol_repo.types if self.symbol_repo is not None else {}
         return {
             name: declared.get(name, inferred)
             for name, inferred in inferred_lhs_symbols.items()
@@ -634,9 +638,6 @@ class SDFG(ControlFlowRegion):
     the multigraph represent data movement using memlets, as described in
     the `Memlet` class documentation.
     """
-
-    #: The names the scopes and the interstate edges of this SDFG bind. See ``cached_bound_names``.
-    bound_names_cache: tuple[frozenset[str], frozenset[str]] | None = None
 
     name = Property(dtype=str, category="General", desc="Name of the SDFG")
     arg_names = ListProperty(
@@ -782,15 +783,12 @@ class SDFG(ControlFlowRegion):
                 "_cfg_list",
                 "_transformation_hist",
                 "guid",
-                "_symbol_repo",
             ):
                 continue
             setattr(result, k, copy.deepcopy(v, memo))
         # Copy edges and nodes
         result._edges = copy.deepcopy(self._edges, memo)
         result._nodes = copy.deepcopy(self._nodes, memo)
-        # Copied after the graph: scopes are keyed by the copied owners
-        result._symbol_repo = copy.deepcopy(self._symbol_repo, memo)
         result._cached_start_block = copy.deepcopy(self._cached_start_block, memo)
         # Copy parent attributes
         result._parent = memo.get(id(self._parent))
@@ -887,7 +885,7 @@ class SDFG(ControlFlowRegion):
         tmp = super().to_json()
         repo_json = self._symbol_repo.to_json()
         # Readers of SDFG files, such as the viewer, find the types under ``symbols``
-        tmp["attributes"]["symbols"] = repo_json["params"].pop("types")
+        tmp["attributes"]["symbols"] = repo_json.pop("types")
         tmp["attributes"]["symbol_repo"] = repo_json
         if is_root:
             tmp["source_files"] = source_files
@@ -933,8 +931,7 @@ class SDFG(ControlFlowRegion):
 
         attrs = dict(json_obj["attributes"])
         has_repository = "symbol_repo" in attrs
-        repo_json = attrs.pop("symbol_repo", {"params": {}})
-        repo_json = {**repo_json, "params": {"types": attrs.pop("symbols", {}), **repo_json["params"]}}
+        repo_json = {"types": attrs.pop("symbols", {}), **attrs.pop("symbol_repo", {})}
         json_obj = dict(json_obj)
         json_obj["attributes"] = attrs
         nodes = json_obj["nodes"]
@@ -970,7 +967,7 @@ class SDFG(ControlFlowRegion):
 
         ret._symbol_repo = SymbolRepo.from_json(repo_json, context)
         if not has_repository:
-            ret._symbol_repo.move_params_into_scopes(ret)
+            move_symbols_into_scopes(ret)
         ret.reset_cfg_list()
 
         if "source_files" in json_obj:  # This will only happen on the root SDFG, once deserialization is complete
@@ -1096,7 +1093,7 @@ class SDFG(ControlFlowRegion):
         if replace_keys:
             self.replace_declared_names(repldict, symrepl)
 
-        token = symbolic.substituted_integers.set(integer_names(self._symbol_repo.params.types))
+        token = symbolic.substituted_integers.set(integer_names(self.symbols))
         try:
             # Replace inside data descriptors
             for array in self.arrays.values():
@@ -1116,19 +1113,14 @@ class SDFG(ControlFlowRegion):
         renames = {name: value for name, value in names.items() if validate_name(value)}
         self._symbol_repo.replace(
             names,
-            {name: symrepl[symbolic.pystr_to_symbolic(name)] for name in names},
-            self.names_not_symbols(renames) if len(renames) < len(names) else set(),
+            {name: sympy.sympify(symrepl[symbolic.pystr_to_symbolic(name)]) for name in names},
+            check=True,
         )
         for entries in (self._arrays, self.constants_prop, self.callback_mapping):
             _replace_dict_keys(entries, renames)
             for name in names.keys() - renames.keys():
                 _remove_dict_keys(entries, name)
         _replace_dict_values(self.callback_mapping, renames)
-
-    def names_not_symbols(self, renames: Mapping[str, str]) -> set[str]:
-        """The names of data containers, and the names that scopes and interstate edges bind after ``renames``."""
-        bound = scope_bound_names(self) | interstate_bound_names(self)
-        return self.arrays.keys() | {renames.get(name, name) for name in bound}
 
     def add_symbol(
         self,
@@ -1165,17 +1157,8 @@ class SDFG(ControlFlowRegion):
         elif name in self.arrays:
             # Data constants are not checked, as they are linked to the data descriptors.
             raise FileExistsError(f'Cannot create symbol "{name}", the name is used by a data descriptor.')
-        elif name not in self.symbols and self.is_scope_bound(name):
-            raise FileExistsError(
-                f'Cannot create symbol "{name}", a loop or map scope binds it; its facts come from the scope.'
-            )
         self._symbol_repo.add(name, dtype, predicates)
         return name
-
-    def is_scope_bound(self, name: str) -> bool:
-        """Whether a loop, map or consume scope binds ``name``."""
-        # A cached name may be gone after an edit in place
-        return name in self.cached_bound_names()[0] and name in scope_bound_names(self)
 
     def set_symbol_type(self, name: str, dtype: dtypes.typeclass) -> None:
         """Changes the type of a declared symbol and keeps its predicates.
@@ -1193,17 +1176,21 @@ class SDFG(ControlFlowRegion):
         self._symbol_repo.set_predicates(name, predicates)
 
     def add_symbol_relation(self, relation: symbolic.Relation | sympy.Basic | str) -> None:
-        """Assumes a relation between declared symbols; adding a known relation again does nothing.
+        """Assumes a relation between declared symbols. Adding a known relation again does nothing.
 
         For example, ``sdfg.add_symbol_relation(A > B)``, ``sdfg.add_symbol_relation(A > 2)`` or
-        ``sdfg.add_symbol_relation("A == B")``. The compiled program checks it on entry.
+        ``sdfg.add_symbol_relation("A == B")``. Python checks it on every call. The generated code does not.
 
         :param relation: A comparison of two symbolic expressions, its text, or a ``Relation``.
         :raise ValueError: If ``relation`` is not a comparison.
         :raise KeyError: If the relation names an undeclared symbol.
         :raise InconsistentPremisesError: If the relation contradicts the SDFG's facts.
         """
-        self._symbol_repo.add_relation(symbolic.as_relation(relation))
+        relation = symbolic.as_relation(relation)
+        undeclared = sorted(symbolic.relation_names(relation) - self.symbols.keys())
+        if undeclared:
+            raise KeyError(f'Symbol "{undeclared[0]}" is not declared')
+        self._symbol_repo.add_relation(relation)
 
     def facts(self) -> symbolic.Facts:
         """The facts declared for this SDFG's symbols. Every symbol that scales a dimension is nonnegative. Excludes
@@ -1234,41 +1221,27 @@ class SDFG(ControlFlowRegion):
 
     @property
     def symbol_repo(self) -> SymbolRepo:
-        """The dtypes and facts of this SDFG's symbols and of the names its scopes open."""
+        """The types and premises of this SDFG's symbols."""
         return self._symbol_repo
 
     @property
     def symbols(self) -> Mapping[str, dtypes.typeclass]:
         """Read-only view of the symbol types. Change symbols with ``add_symbol``, ``remove_symbol``,
         ``set_symbol_type``, ``set_symbol_predicates`` and ``add_symbol_relation``."""
-        return types.MappingProxyType(self._symbol_repo.params.types)
+        return types.MappingProxyType(self._symbol_repo.types)
 
     def remove_symbol(self, name):
-        """Removes a symbol from the SDFG.
+        """Removes a symbol from the SDFG, together with the relations that use it.
 
         :param name: Symbol name.
-        :raise ValueError: If a declared relation still names the symbol.
         """
-        self._symbol_repo.remove(name, self)
+        for repo in repos_with_symbol(self, name):
+            repo.drop_relations(name)
+        self._symbol_repo.remove(name)
         # Clean up from symbol mapping if this SDFG is nested
         nsdfg = self.parent_nsdfg_node
         if nsdfg is not None and name in nsdfg.symbol_mapping:
             del nsdfg.symbol_mapping[name]
-
-    def drop_symbol(self, name: str) -> None:
-        """Removes a symbol from the SDFG together with the relations that use it.
-
-        :param name: Symbol name.
-        """
-        self._symbol_repo.drop_symbol(name, self)
-        nsdfg = self.parent_nsdfg_node
-        if nsdfg is not None:
-            nsdfg.symbol_mapping.pop(name, None)
-
-    def release_scope_bound_symbols(self, names: Iterable[str]) -> None:
-        """Removes the shape-declared symbols in ``names``. Keeps explicitly declared symbols."""
-        for name in sorted(self._symbol_repo.shape_declared.intersection(set(names))):
-            self.remove_symbol(name)
 
     @property
     def start_state(self):
@@ -2183,42 +2156,7 @@ class SDFG(ControlFlowRegion):
         if name in self.constants_prop:
             return True
         # Scopes and interstate edges bind names the symbol table does not declare
-        scoped, assigned = self.cached_bound_names()
-        return name in scoped or name in assigned
-
-    def cached_bound_names(self) -> tuple[frozenset[str], frozenset[str]]:
-        """The names the scopes and the interstate edges of this SDFG bind.
-
-        The cache follows added and removed graph elements and ``replace_dict``. It does not see a changed loop variable,
-        map parameter or assignment of an element that is in the graph already. Report it with ``extend_bound_names`` or
-        ``forget_bound_names``.
-        """
-        if self.bound_names_cache is None:
-            self.bound_names_cache = (frozenset(scope_bound_names(self)), frozenset(interstate_bound_names(self)))
-        return self.bound_names_cache
-
-    def register_scoped_names(self, names: AbstractSet[str]) -> None:
-        """Records names that a new scope binds. They replace symbols that only a shape declares."""
-        self.release_scope_bound_symbols(names)
-        self.extend_bound_names(scoped=names)
-
-    def register_bound_names(self, block: ControlFlowBlock) -> None:
-        """Records the names that the scopes and interstate edges in a new block bind."""
-        if isinstance(block, SDFGState):
-            self.register_scoped_names({name for entry in block.scope_entries() for name in bound_names(entry)})
-        elif isinstance(block, AbstractControlFlowRegion):
-            self.register_scoped_names(scope_bound_names(block))
-            self.extend_bound_names(assigned=interstate_bound_names(block))
-
-    def extend_bound_names(self, scoped: Iterable[str] = (), assigned: Iterable[str] = ()) -> None:
-        """Adds the names bound by a new scope or interstate edge to the cached ones."""
-        if self.bound_names_cache is not None:
-            old_scoped, old_assigned = self.bound_names_cache
-            self.bound_names_cache = (old_scoped.union(scoped), old_assigned.union(assigned))
-
-    def forget_bound_names(self) -> None:
-        """Drops the cached bound names."""
-        self.bound_names_cache = None
+        return any(name in element.bound_names() for element in binding_elements(self))
 
     def is_name_free(self, name: str) -> bool:
         """Test if `name` is free, i.e. is not used by anything else."""
@@ -2584,9 +2522,8 @@ class SDFG(ControlFlowRegion):
             #   same behavior and is maintained for compatibility. This behavior is
             #   triggered by tests/python_frontend/structures/structure_python_test.py::test_rgf`.
             name = self._find_new_name(name)
-            name = name.replace(".", "_")
-            if self.is_name_used(name):
-                name = self._find_new_name(name)
+            if "." in name:
+                name = self._find_new_name(name.replace(".", "_"))
         else:
             # We do not check for data constant, because there is a link between the constants and
             #  the data descriptors.
@@ -2603,32 +2540,32 @@ class SDFG(ControlFlowRegion):
         """Declares the symbols that size a data container, with the type and predicates of their symbol objects.
 
         Only a dimension or stride that is a symbol, such as ``N``, declares it. Other expressions, such as ``N + 1``,
-        declare nothing. A symbol that is declared already keeps its type and gains the predicates.
+        declare nothing. A declared symbol keeps its type and gains the predicates.
 
         :param name: The name of the data container.
         :param desc: The descriptor of the data container.
         :param bound_names: Names that scopes will bind.
-        :raise InconsistentPremisesError: If the predicates contradict the SDFG's facts.
+        :raise InconsistentPremisesError: If a symbol object disagrees with the declaration of its name.
         """
-        sizes = {size.name: size for size in _dimensions_and_strides(desc) if isinstance(size, symbolic.symbol)}
         others = self._arrays.keys() | self.constants_prop.keys() | bound_names | set(self.arg_names)
-        undeclared = sizes.keys() - self.symbols.keys() - others
-        if undeclared:
-            others |= self.names_bound_before_use(undeclared)
-        for size in sorted(sizes.keys() - others):
-            declaration = sizes[size].declaration
-            if size in undeclared and not declaration.explicit:
+        sizes = {size.name: size.declaration for size in _dimensions_and_strides(desc) if type(size) is symbolic.symbol}
+        for size, new in sizes.items():
+            if size in others or (size not in self.symbols and size in scope_bound_names(self)):
+                continue
+            dtype = self.symbols.get(size, new.dtype)
+            signs = self._symbol_repo.predicates.get(size, frozenset())
+            if new.explicit and dtype != new.dtype:
+                raise symbolic.InconsistentPremisesError(
+                    size,
+                    [f"declared {dtype}", f'the shape of "{name}" uses {new.dtype}. Use one type'],
+                )
+            if size not in self.symbols and not new.explicit:
                 warnings.warn(
                     f'Symbol "{size}" of data descriptor "{name}" is not declared, so it gets the default type '
-                    f"{declaration.dtype}; declare it with add_symbol first."
+                    f"{dtype}; declare it with add_symbol first."
                 )
-            self._symbol_repo.add_from_shape(size, declaration)
-
-    def names_bound_before_use(self, names: AbstractSet[str]) -> set[str]:
-        """The names among ``names`` that a scope binds, or that an interstate edge assigns before anything reads them."""
-        assigned = names & interstate_bound_names(self)
-        read_first = self.used_symbols(all_symbols=False) if assigned else set()
-        return (names & scope_bound_names(self)) | (assigned - read_first)
+            if size not in self.symbols or not new.predicates <= signs:
+                self._symbol_repo.declare(size, dtype, new.predicates | signs)
 
     def add_datadesc_view(self, name: str, datadesc: dt.Data, find_new_name=False) -> str:
         """Adds a view of a given data descriptor to the SDFG array store.

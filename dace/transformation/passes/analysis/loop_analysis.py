@@ -1,5 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Analyses of loop regions: bounds, stride, assignments and trip count."""
+"""
+Various analyses concerning LopoRegions, and utility functions to get information about LoopRegions for other passes.
+"""
 
 import ast
 from collections.abc import Mapping
@@ -8,8 +10,8 @@ import sympy
 
 from dace import dtypes, symbolic
 from dace.frontend.python import astutils
-from dace.sdfg.scope_owners import interstate_bound_names
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_scopes import interstate_bound_names
 
 
 def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
@@ -40,30 +42,36 @@ def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
     return end
 
 
-def range_holds(
-    loop: LoopRegion,
-    bounds: tuple[symbolic.SymbolicType, symbolic.SymbolicType, symbolic.SymbolicType],
-    types: Mapping[str, dtypes.typeclass],
-) -> bool:
-    """Whether the iterator stays within its bounds in every iteration. False if the body changes a bound or the iterator.
+def header_has_true_division(loop: LoopRegion) -> bool:
+    """Whether a statement or the condition of the loop contains ``/``. See ``symbolic.has_true_division``."""
+    header = (loop.init_statement, loop.loop_condition, loop.update_statement)
+    return any(code is not None and symbolic.has_true_division(code.as_string) for code in header)
+
+
+def iterator_range(
+    loop: LoopRegion, types: Mapping[str, dtypes.typeclass]
+) -> tuple[sympy.Expr, sympy.Expr, sympy.Expr] | None:
+    """The first value, inclusive last value and step of the iterator, or None if it may leave this range.
 
     :param loop: The loop.
-    :param bounds: The start, the inclusive end and the step of the loop.
     :param types: The types of the names visible around the loop.
     """
+    if loop.inverted or header_has_true_division(loop):
+        return None
     iterator = loop.loop_variable
-    start, end, step = (sympy.sympify(bound) for bound in bounds)
-    reads = {name for bound in (start, end, step) for name in symbolic.free_symbols_and_functions(bound)}
-    reads |= {name for bound in (start, end, step) for name in symbolic.arrays(bound)}
-    if iterator in symbolic.free_symbols_and_functions(start) or reads & loop.sdfg.arrays.keys():
-        return False
-    if interstate_bound_names(loop, loop) & (reads | {iterator}):
-        return False
-    if loop.new_symbols(types).get(iterator) not in dtypes.INTEGER_TYPES or end.atoms(sympy.Float):
-        return False
-    if any(types.get(name, symbolic.DEFAULT_SYMBOL_TYPE) not in dtypes.INTEGER_TYPES for name in reads):
-        return False
-    return step.is_positive == ("<" in symbolic.pystr_to_symbolic(loop.loop_condition.as_string).rel_op)
+    values = (get_init_assignment(loop), get_loop_end(loop), get_loop_stride(loop))
+    start, end, step = (None if value is None else symbolic.provable_expression(value) for value in values)
+    if start is None or end is None or step is None:
+        return None
+    reads = {str(free) for bound in (start, end, step) for free in bound.free_symbols}
+    known = {**types, **loop.new_symbols(types)}
+    if not all(known.get(name) in dtypes.INTEGER_TYPES for name in {iterator} | reads):
+        return None
+    # The body may change a bound or the iterator
+    if iterator in map(str, start.free_symbols) or interstate_bound_names(loop, loop) & (reads | {iterator}):
+        return None
+    ascends = "<" in symbolic.pystr_to_symbolic(loop.loop_condition.as_string).rel_op
+    return (start, end, step) if (step.is_positive if ascends else step.is_negative) else None
 
 
 def get_assignments(statement) -> dict[str, str]:
@@ -157,7 +165,7 @@ def get_loop_stride(loop: LoopRegion) -> symbolic.SymbolicType | None:
     return None
 
 
-def loop_provably_at_most_one_iteration(loop: LoopRegion) -> bool:
+def loop_provably_at_most_one_iteration(loop: LoopRegion, facts: symbolic.Facts) -> bool:
     """Whether ``loop`` provably runs at most once (zero or one iterations).
 
     Such a loop carries no cross-iteration dependence by construction, so it is trivially DOALL --
@@ -168,7 +176,6 @@ def loop_provably_at_most_one_iteration(loop: LoopRegion) -> bool:
     start = get_init_assignment(loop)
     end = get_loop_end(loop)  # inclusive
     step = get_loop_stride(loop)
-    facts = loop.sdfg.facts()
-    if start is None or end is None or step is None or symbolic.simplify(step, facts) != 1:
+    if step != 1 or start is None or end is None or not symbolic.is_integral(start - end):
         return False
-    return symbolic.provably_le(symbolic.simplify(end, facts), symbolic.simplify(start, facts), facts)
+    return symbolic.provably_le(end, start, facts)

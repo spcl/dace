@@ -249,6 +249,49 @@ def validate_control_flow_region(
     _no_writes_to_scalars_or_arrays_on_interstate_edges(sdfg)
 
 
+def _validate_symbol_repos(sdfg: "dace.sdfg.SDFG") -> None:
+    """Raises ``InvalidSDFGError`` if a symbol repository in the SDFG does not fit the graph.
+
+    A name is either a symbol of the SDFG or bound by scopes. A scope declares only names it binds. Premises use only
+    known names and do not contradict each other. Interstate edges carry no premises.
+    """
+    from dace.sdfg.sdfg import InterstateEdge  # Avoid import loop
+    from dace.sdfg.symbol_scopes import binding_elements, opens_scope
+
+    elements = list(binding_elements(sdfg))
+    names = {id(element): element.bound_names() for element in elements}
+    known = sdfg.symbols.keys() | {name for bound in names.values() for name in bound}
+    repos = [(f'SDFG "{sdfg.name}"', sdfg.symbol_repo)]
+    for element in elements:
+        both = sorted(names[id(element)] & sdfg.symbols.keys()) if opens_scope(element) else []
+        if both:
+            raise InvalidSDFGError(
+                f'{element} binds "{both[0]}", which is also a symbol of the SDFG. Rename one of them. If the shape of '
+                f"a data container declared the symbol, pass bound_names to add_datadesc.",
+                sdfg,
+                None,
+            )
+        repo = element.symbol_repo
+        if repo is None:
+            continue
+        repos.append((str(element), repo))
+        unbound = sorted(repo.types.keys() - names[id(element)]) if opens_scope(element) else []
+        if unbound:
+            raise InvalidSDFGError(f"{element} declares {unbound}, but does not bind them", sdfg, None)
+        if isinstance(element, InterstateEdge) and repo.declared_relations():
+            raise InvalidSDFGError(f"Interstate edge {element} has premises. Only types are supported", sdfg, None)
+    for owner, repo in repos:
+        used = {name for relation in repo.declared_relations() for name in symbolic.relation_names(relation)}
+        if used - known:
+            raise InvalidSDFGError(
+                f"The premises of {owner} use the undeclared names {sorted(used - known)}", sdfg, None
+            )
+        try:
+            repo.facts()
+        except (ValueError, TypeError) as error:
+            raise InvalidSDFGError(f"{owner}: {error}", sdfg, None) from error
+
+
 def _validate_declared_symbols(sdfg: "dace.sdfg.SDFG") -> None:
     """Raises ``InvalidSDFGError`` if the SDFG uses a symbol that nothing declares."""
     undeclared = sorted(name for name in sdfg.free_symbols - sdfg.symbols.keys() if not name.startswith("__dace"))
@@ -277,7 +320,6 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
     # Avoid import loop
     from dace import data as dt
     from dace.sdfg.scope import is_devicelevel_gpu
-    from dace.sdfg.scope_owners import scope_bound_names
     from dace.sdfg.state import ConditionalBlock, SymbolResolver
 
     references = references or set()
@@ -318,13 +360,8 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
                 )
             seen_names.update(obj_names)
 
-        sdfg.symbol_repo.validate(sdfg)
+        _validate_symbol_repos(sdfg)
         _validate_declared_symbols(sdfg)
-        scoped = sorted(scope_bound_names(sdfg) & sdfg.symbols.keys())
-        if scoped:
-            raise InvalidSDFGError(
-                f"Symbols {scoped} are bound by a loop or map scope, so they cannot also be SDFG symbols", sdfg, None
-            )
 
         # Ensure that there is a mentioning of constants in either the array or symbol.
         for const_name, (const_type, _) in sdfg.constants_prop.items():

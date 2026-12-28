@@ -79,7 +79,7 @@ def replace_dict(
     :param repl: Dictionary of replacements (key -> value).
     :param symrepl: Optional cached dictionary of ``repl`` as symbolic expressions.
     """
-    from dace.sdfg.scope_owners import replace_declared_names  # Avoid import loop
+    from dace.sdfg.symbol_scopes import replace_declared_names  # Avoid import loop
 
     if symrepl is None:
         symrepl = {

@@ -51,9 +51,14 @@ class Relation(NamedTuple):
 
 
 class Truth(enum.Enum):
+    """The answer to a question about facts. Compare it with ``is``, it has no truth value of its own."""
+
     TRUE = enum.auto()
     FALSE = enum.auto()
     UNKNOWN = enum.auto()
+
+    def __bool__(self) -> bool:
+        raise TypeError("Compare a Truth with 'is Truth.TRUE' or 'is Truth.FALSE'")
 
 
 class InconsistentPremisesError(ValueError):

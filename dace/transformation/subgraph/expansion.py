@@ -9,8 +9,8 @@ from copy import deepcopy as dcpy
 from dace import dtypes, subsets, symbolic
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, dynamic_map_inputs, nodes, replace
-from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import SDFGState, StateSubgraphView
+from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.transformation import transformation
 from dace.transformation.subgraph import helpers
 

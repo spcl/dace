@@ -29,7 +29,6 @@ from dace.frontend.python.common import (
     SDFGClosure,
     SDFGConvertible,
     StringLiteral,
-    expression_descriptor,
     inverse_dict_lookup,
 )
 from dace.frontend.python.memlet_parser import DaceSyntaxError, MemletExpr, ParseMemlet, inner_eval_ast, parse_memlet
@@ -45,7 +44,6 @@ from dace.sdfg.propagation import (
     propagate_subset,
 )
 from dace.sdfg.replace import replace_datadesc_names
-from dace.sdfg.scope_owners import scope_bound_names
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -57,6 +55,7 @@ from dace.sdfg.state import (
     NamedRegion,
     SymbolResolver,
 )
+from dace.sdfg.symbol_scopes import scope_bound_names
 from dace.sdfg.type_inference import infer_iteration_symbol_type
 from dace.symbolic import inequal_symbols, pystr_to_symbolic
 from dace.utils import until
@@ -725,7 +724,7 @@ def add_indirection_subgraph(
 
 def declare_program_symbol(sdfg: SDFG, declared: symbolic.symbol) -> None:
     """Declares a global symbol of the program with its declaration. Skips declared and scope-bound names."""
-    if declared.name not in sdfg.symbols and declared.name not in sdfg.cached_bound_names()[0]:
+    if declared.name not in sdfg.symbols and declared.name not in scope_bound_names(sdfg):
         sdfg.add_symbol(declared)
 
 
@@ -742,7 +741,7 @@ def defined_type(defined: Any) -> dtypes.typeclass:
 
 def declare_read_symbol(sdfg: SDFG, name: str, dtype: dtypes.typeclass) -> None:
     """Declares a read symbol on the SDFG. Skips declared, scope-bound and edge-assigned names."""
-    if name not in sdfg.symbols and not any(name in bound for bound in sdfg.cached_bound_names()):
+    if not sdfg.is_name_used(name):
         sdfg.add_symbol(name, dtype)
 
 
@@ -2600,24 +2599,10 @@ class ProgramVisitor(ExtNodeVisitor):
             shadowed = self.variables.pop(sym_name) if self.variables.get(sym_name) in self.sdfg.arrays else None
             variable = shadowed
             loop_var = sym_name if variable is None else self.sdfg.find_new_symbol(sym_name)
-            nonnegative = None
-            positive = None
-
             start = self._replace_with_global_symbols(symbolic.pystr_to_symbolic(ranges[0][0]))
             stop = self._replace_with_global_symbols(symbolic.pystr_to_symbolic(ranges[0][1]))
             step = self._replace_with_global_symbols(symbolic.pystr_to_symbolic(ranges[0][2]))
-            eoff = -1
-            if (step < 0) == True:
-                eoff = 1
-            try:
-                conditions = [s >= 0 for s in (start, stop, step)]
-                ascending = conditions == [True, True, True]
-                if ascending or (start > stop and step < 0 and stop >= -1):
-                    nonnegative = True
-                    if start != 0 and (ascending or stop >= 0):
-                        positive = True
-            except:
-                pass
+            eoff = 1 if (step < 0) == True else -1
 
             data_dtypes = {
                 k: defined_type(v)
@@ -2628,8 +2613,6 @@ class ProgramVisitor(ExtNodeVisitor):
             sym_obj = symbolic.symbol(
                 loop_var,
                 infer_iteration_symbol_type(ranges[0][0], ranges[0][1], ranges[0][2], symbols=data_dtypes),
-                nonnegative=nonnegative,
-                positive=positive,
             )
 
             extra_syms = {sym_name: sym_obj, loop_var: sym_obj}
@@ -2887,7 +2870,6 @@ class ProgramVisitor(ExtNodeVisitor):
         did_break_symbol = "__dace_did_break_" + loop_region.label
         for iedge in self.cfg_target.in_edges(loop_region):
             iedge.data.assignments[did_break_symbol] = "0"
-        self.sdfg.extend_bound_names(assigned=[did_break_symbol])
         oedges = self.cfg_target.out_edges(loop_region)
         if len(oedges) > 1:
             raise DaceSyntaxError("Multiple exits to a loop with for-else syntax")
@@ -4168,7 +4150,7 @@ class ProgramVisitor(ExtNodeVisitor):
         if not isinstance(arg, str):
             if not constant and symbolic.issymbolic(arg) and not isinstance(arg, symbolic.symbol):
                 # Passes an expression as a scalar typed by this program's symbols
-                return expression_descriptor(arg, self.symbol_types())
+                return data.Scalar(symbolic.symtype(arg, self.symbol_types()))
             return arg
         if arg in self.defined:
             return self.defined[arg]
@@ -4552,7 +4534,6 @@ class ProgramVisitor(ExtNodeVisitor):
                     isedge.data.assignments[newsym] = f"{local}[0]"
                 else:
                     isedge.data.assignments[newsym] = local
-                self.sdfg.extend_bound_names(assigned=[newsym])
 
                 # Replace mapping with symbol
                 mapping[sym] = newsym
@@ -4798,7 +4779,7 @@ class ProgramVisitor(ExtNodeVisitor):
                     elif isinstance(parsed_arg, (Number, numpy.number, type(None))):
                         atype = data.create_datadescriptor(type(parsed_arg))
                     elif symbolic.issymbolic(parsed_arg):
-                        atype = expression_descriptor(parsed_arg, self.symbol_types())
+                        atype = data.Scalar(symbolic.symtype(parsed_arg, self.symbol_types()))
                     else:
                         atype = data.create_datadescriptor(parsed_arg)
 
@@ -5865,7 +5846,6 @@ class ProgramVisitor(ExtNodeVisitor):
                     state = self._add_state(f"promote_{scalar}_to_{str(sym)}")
                     edge = state.parent_graph.in_edges(state)[0]
                     edge.data.assignments = {str(sym): scalar}
-                    self.sdfg.extend_bound_names(assigned=[str(sym)])
                     return sym
             return scalar
 

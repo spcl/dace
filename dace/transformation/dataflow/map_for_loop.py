@@ -5,8 +5,8 @@ import dace
 from dace import symbolic
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.transformation import transformation
 
 

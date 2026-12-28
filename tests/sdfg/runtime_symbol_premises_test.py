@@ -71,6 +71,8 @@ def test_every_relation_kind_is_checked_exactly():
         (Relation(RelationKind.LT, M / 2, N - M / 2), (1, 5), (3, 3)),
         (Relation(RelationKind.EQ, symbolic.int_floor(M, 2), N), (-3, -1), (-3, -2)),
         (Relation(RelationKind.EQ, symbolic.py_floor(M, 2), N), (-3, -2), (-3, -1)),
+        # Reproducer: ``N * N`` overflowed for NumPy integers
+        (Relation(RelationKind.LT, M, N * N), (np.int32(1), np.int32(65536)), (1, 1)),
     ]
     for premise, good, bad in cases:
         check = PremiseCheck(premise)

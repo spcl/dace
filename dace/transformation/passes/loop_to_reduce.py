@@ -26,7 +26,6 @@ import sympy
 
 from dace import SDFG, SDFGState, data, dtypes, nodes, properties, subsets, symbolic
 from dace import memlet as mm
-from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.symbolic import AND, OR, Subscript, bitwise_and, bitwise_or
 from dace.transformation import pass_pipeline as ppl
@@ -102,18 +101,20 @@ class LoopToReduce(ppl.Pass):
         return count or None
 
 
-def _one_elem(subset, facts: symbolic.Facts) -> int | None:
+def _one_elem(subset) -> int | None:
     """Integer number of elements in ``subset``, or ``None`` if non-constant."""
     if subset is None:
         return None
     try:
-        s = symbolic.simplify(subset.num_elements(), facts)
+        s = symbolic.simplify(subset.num_elements())
     except Exception:
         return None
     return int(s) if s.is_Integer else None
 
 
 def _uses(subset: subsets.Subset, sym: sympy.Symbol) -> bool:
+    # By name: ``free_symbols`` already yields names, and re-minting them would compare a default-typed
+    # instance against one carrying the loop variable's own dtype.
     return subset is not None and str(sym) in subset.free_symbols
 
 
@@ -131,9 +132,7 @@ def _scalar_equiv(sdfg: SDFG, a: str, b: str) -> bool:
     return scalar_like(da) and scalar_like(db)
 
 
-def _expand_over_loop(
-    subset: subsets.Subset, loop_var: sympy.Symbol, start, end, facts: symbolic.Facts
-) -> subsets.Range | None:
+def _expand_over_loop(subset: subsets.Subset, loop_var: sympy.Symbol, start, end) -> subsets.Range | None:
     """Widen ``subset`` -- which uses ``loop_var`` linearly -- over the
     iteration range ``[start, end]``."""
     if not isinstance(subset, subsets.Range):
@@ -142,10 +141,10 @@ def _expand_over_loop(
     for rb, re_, rs in subset.ndrange():
         if rb != re_ or rs != 1:
             return None
-        offset = symbolic.simplify(rb - loop_var, facts)
+        offset = symbolic.simplify(rb - loop_var)
         if offset.has(loop_var):
             return None
-        ranges.append((symbolic.simplify(start + offset, facts), symbolic.simplify(end + offset, facts), 1))
+        ranges.append((symbolic.simplify(start + offset), symbolic.simplify(end + offset), 1))
     return subsets.Range(ranges)
 
 
@@ -180,7 +179,7 @@ def _cmp_to_wcr(cond, target: str, array: str) -> str | None:
 
 
 def _extract_any_pattern(
-    cond, const_rhs: int, target: str, sdfg: SDFG, loop_var_sym, start, end, facts: symbolic.Facts
+    cond, const_rhs: int, target: str, sdfg: SDFG, loop_var_sym, start, end
 ) -> Optional["_Reduction"]:
     """Match ``{sym: const}`` conditional-interstate-edge "any"/"all".
 
@@ -243,7 +242,7 @@ def _extract_any_pattern(
                 return None
             axis_for_iter = i
             try:
-                off = symbolic.simplify(a - loop_var_sym, facts)
+                off = symbolic.simplify(a - loop_var_sym)
             except Exception:
                 return None
             if off.has(loop_var_sym):
@@ -255,7 +254,7 @@ def _extract_any_pattern(
     ranges = []
     for i, a in enumerate(sym_args):
         if i == axis_for_iter:
-            ranges.append((symbolic.simplify(start + offset, facts), symbolic.simplify(end + offset, facts), 1))
+            ranges.append((symbolic.simplify(start + offset), symbolic.simplify(end + offset), 1))
         else:
             ranges.append((a, a, 1))
     return _Reduction(
@@ -275,7 +274,6 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
     stride = loop_analysis.get_loop_stride(loop)
     if start is None or end is None or stride is None or stride != 1:
         return None
-    facts = sdfg.facts()
 
     blocks = loop.nodes()
     loop_var = loop.loop_variable
@@ -332,7 +330,7 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
         if accum not in sdfg.arrays:
             return None
         write_subset = write_edge.data.subset
-        if _one_elem(write_subset, facts) != 1 or _uses(write_subset, loop_var_sym):
+        if _one_elem(write_subset) != 1 or _uses(write_subset, loop_var_sym):
             return None
 
         # Resolve each tasklet input.
@@ -350,7 +348,7 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
                     not isinstance(pred.src, nodes.AccessNode)
                     or pred.data is None
                     or pred.data.subset is None
-                    or _one_elem(e.data.subset, facts) != _one_elem(pred.data.subset, facts)
+                    or _one_elem(e.data.subset) != _one_elem(pred.data.subset)
                 ):
                     return None
                 resolved.append((pred.src.data, _copy.deepcopy(pred.data.subset)))
@@ -364,14 +362,14 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
                 if array is not None:
                     return None
                 array, arr_subset = name, sub
-            elif _one_elem(sub, facts) == 1 and (
+            elif _one_elem(sub) == 1 and (
                 (name == accum and sub == write_subset) or (name != accum and _scalar_equiv(sdfg, name, accum))
             ):
                 accum_ok = True
         if not accum_ok or array is None or array == accum:
             return None
 
-        expanded = _expand_over_loop(arr_subset, loop_var_sym, start, end, facts)
+        expanded = _expand_over_loop(arr_subset, loop_var_sym, start, end)
         if expanded is None:
             return None
         return _Reduction(wcr, accum, write_subset, array, expanded)
@@ -447,7 +445,7 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
             # if the guard array happens to hold only 0/1 values, which the
             # pass cannot verify statically.
             if permissive and isinstance(expr, sympy.Integer) and int(expr) in (0, 1):
-                return _extract_any_pattern(cond, int(expr), target, sdfg, loop_var_sym, start, end, facts)
+                return _extract_any_pattern(cond, int(expr), target, sdfg, loop_var_sym, start, end)
             # Pure copy ``sym = arr[f(i)]`` gated by a max/min comparison.
             if not (isinstance(expr, Subscript) and symbolic.arrays(expr) & sdfg.arrays.keys()):
                 return None
@@ -460,7 +458,7 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
         # ``Subscript`` carries the head plus indices, so a 1-D access has two args.
         if len(sdfg.arrays[array].shape) != 1 or len(arr_call.args) != 2:
             return None
-        offset = symbolic.simplify(arr_call.args[1] - loop_var_sym, facts)
+        offset = symbolic.simplify(arr_call.args[1] - loop_var_sym)
         if offset.has(loop_var_sym):
             return None
 
@@ -469,9 +467,7 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
             accum=target,
             accum_subset=subsets.Range([(0, 0, 1)]),
             array=array,
-            array_subset=subsets.Range(
-                [(symbolic.simplify(start + offset, facts), symbolic.simplify(end + offset, facts), 1)]
-            ),
+            array_subset=subsets.Range([(symbolic.simplify(start + offset), symbolic.simplify(end + offset), 1)]),
         )
 
     return None
@@ -519,12 +515,8 @@ def _lift(parent: ControlFlowRegion, loop: LoopRegion, info: _Reduction):
     for e in in_edges:
         parent.add_edge(e.src, entry, e.data)
     for e in out_edges:
-        assigns = dict(e.data.assignments or {})
-        assigns.update(extra_assignments)
-        cond = e.data.condition.as_string if e.data.condition is not None else "1"
-        exit_edge = dace.InterstateEdge(condition=cond, assignments=assigns)
-        hand_over_declarations(e.data, exit_edge)
-        parent.add_edge(red_state, e.dst, exit_edge)
+        e.data.assignments.update(extra_assignments)
+        parent.add_edge(red_state, e.dst, e.data)
     parent.remove_node(loop)
 
     arr = red_state.add_read(info.array)

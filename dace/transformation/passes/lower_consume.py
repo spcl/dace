@@ -9,8 +9,8 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, InterstateEdge, SDFGState
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.helpers import nest_state_subgraph
@@ -337,7 +337,7 @@ def _build_pe_loop(
     # A body reads the chunk length by name, which nesting took for a free symbol
     for name in (count_name(consume), pending_name(consume)):
         if name in nsdfg.symbols:
-            nsdfg.drop_symbol(name)
+            nsdfg.remove_symbol(name)
         if nsdfg.parent_nsdfg_node is not None:
             nsdfg.parent_nsdfg_node.symbol_mapping.pop(name, None)
 

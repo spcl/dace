@@ -89,6 +89,7 @@ def _loop_copy(loop: tn.ForScope, suffix: str, body: list[tn.ScheduleTreeNode]) 
         initialize_expr=copy.deepcopy(old.init_statement),
         update_expr=copy.deepcopy(old.update_statement),
     )
+    header.symbol_repo = copy.deepcopy(old.symbol_repo)
     return tn.ForScope(loop=header, children=body)
 
 

@@ -39,7 +39,7 @@ from dace.properties import (
 )
 from dace.sdfg import graph
 from dace.sdfg import tasklet_validation as tval
-from dace.sdfg.symbol_scope import scoped_declarations_property
+from dace.sdfg.symbol_repo import is_widening, symbol_repo_property
 from dace.sdfg.type_inference import infer_expr_type, infer_iteration_symbol_type, infer_types
 from dace.symbolic import issymbolic, pystr_to_symbolic
 
@@ -1016,27 +1016,22 @@ class NestedSDFG(CodeNode):
             self.sdfg.validate(references, **context)
 
     def declare_mapped_symbols(self, outer_types: Mapping[str, dtypes.typeclass]) -> None:
-        """Declares the mapped symbols in the nested SDFG, with the types of their values.
-
-        A symbol that only a shape declares takes the type of its value too.
+        """Declares the mapped symbols that the nested SDFG does not declare, with the types of their values. Widens
+        declared integers that are narrower than their value.
 
         :param outer_types: The types of the names visible at this node.
         """
-        repo = self.sdfg.symbol_repo
         for name, value in self.symbol_mapping.items():
-            if name in repo.params.types and name not in repo.shape_declared:
-                continue
-            is_typed = {str(free) for free in pystr_to_symbolic(value).free_symbols} <= outer_types.keys()
-            dtype = infer_expr_type(value, outer_types) if is_typed else None
-            if name not in repo.params.types and dtype is not None:
-                self.sdfg.add_symbol(name, dtype)
-            elif dtype is not None and issymbolic(value):  # A number does not know its width
-                self.sdfg.set_symbol_type(name, dtype)
+            declared, needed = self.sdfg.symbols.get(name), infer_expr_type(value, outer_types)
+            if declared is None:
+                self.sdfg.add_symbol(name, needed or dace.symbolic.DEFAULT_SYMBOL_TYPE)
+            elif issymbolic(value) and is_widening(declared, needed):  # A number does not know its width
+                self.sdfg.set_symbol_type(name, needed)
 
     def validate_premises(self, state: "dace.sdfg.SDFGState", symbols: "dace.sdfg.state.SymbolResolver") -> None:
         """Raises ``ValueError`` if a premise of the nested SDFG is not provable here. Accepts any premise where no execution
         reaches the node."""
-        premises = self.sdfg.symbol_repo.params.declared_relations()
+        premises = self.sdfg.symbol_repo.declared_relations()
         mapped = {name: pystr_to_symbolic(value) for name, value in self.symbol_mapping.items()}
         checked = [r for r in premises if dace.symbolic.relation_names(r) <= mapped.keys()]
         if not checked:
@@ -1046,10 +1041,19 @@ class NestedSDFG(CodeNode):
             return
         for relation in checked:
             outer = relation.replaced(mapped)
-            if not dace.symbolic.holds(outer, facts):
-                raise ValueError(
-                    f"{self.label} assumes {relation}, which is not provable for the mapped values {outer}"
-                )
+            if dace.symbolic.holds(outer, facts):
+                continue
+            text = dace.symbolic.relation_text(outer)
+            examples = [
+                f'dace.symbol("{name}", {predicate.name.lower()}=True)'
+                for name in dace.symbolic.relation_names(outer)
+                for predicate in dace.symbolic.Predicate
+                if dace.symbolic.predicate_relation(predicate, dace.symbolic.symbol(name)) == outer
+            ]
+            examples.append(f'sdfg.add_symbol_relation("{text}")')
+            raise ValueError(
+                f"{self.label} needs {text}. Declare it on the caller, for example {' or '.join(examples)}."
+            )
 
 
 # ------------------------------------------------------------------------------
@@ -1060,10 +1064,14 @@ class NestedSDFG(CodeNode):
 class EntryNode(Node):
     """A type of node that opens a scope (e.g., Map or Consume)."""
 
-    scoped_declarations = scoped_declarations_property()
+    symbol_repo = symbol_repo_property()
 
     def validate(self, sdfg, state):
         self.map.validate(sdfg, state, self)
+
+    def bound_names(self) -> set[str]:
+        """The iterators and dynamic inputs of this scope."""
+        return {*self.map.params, *(connector for connector in self.in_connectors if not connector.startswith("IN_"))}
 
     add_scope_connectors = Node._add_scope_connectors
 
@@ -1088,9 +1096,8 @@ def dynamic_input_type(
     entry: "EntryNode", sdfg: "dace.sdfg.SDFG", edge: "graph.MultiConnectorEdge"
 ) -> dtypes.typeclass:
     """The declared, connector, or source-data type of a dynamic scope input."""
-    declared = sdfg.symbol_repo.declared(entry).types.get(edge.dst_conn)
-    if declared is not None:
-        return declared
+    if entry.symbol_repo is not None and edge.dst_conn in entry.symbol_repo.types:
+        return entry.symbol_repo.types[edge.dst_conn]
     connector = entry.in_connectors[edge.dst_conn]
     return connector if connector is not None and connector.type is not None else sdfg.arrays[edge.data.data].dtype
 
@@ -1163,7 +1170,7 @@ class MapEntry(EntryNode):
 
         # Add map params
         known = {**symbols, **_constant_types(sdfg), **result}
-        declared = sdfg.symbol_repo.declared(self).types
+        declared = self.symbol_repo.types if self.symbol_repo is not None else {}
         for p, rng in zip(self._map.params, self._map.range):
             result[p] = declared[p] if p in declared else infer_iteration_symbol_type(rng[0], rng[1], symbols=known)
 
@@ -1557,7 +1564,7 @@ class ConsumeEntry(EntryNode):
     def new_symbols(self, sdfg, state, symbols) -> dict[str, dtypes.typeclass]:
         result = {}
         # Add PE index
-        declared = sdfg.symbol_repo.declared(self).types
+        declared = self.symbol_repo.types if self.symbol_repo is not None else {}
         result[self._consume.pe_index] = declared.get(
             self._consume.pe_index,
             infer_iteration_symbol_type(self._consume.num_pes, symbols={**symbols, **_constant_types(sdfg)}),

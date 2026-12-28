@@ -6,7 +6,7 @@ from dace.memlet import Memlet
 from dace.properties import make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.scope_owners import hand_over_declarations
+from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.transformation import transformation
 
 

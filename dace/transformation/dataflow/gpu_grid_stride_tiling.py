@@ -11,7 +11,7 @@ from dace import dtypes, subsets, symbolic
 from dace.properties import Property, SymbolicProperty, make_properties
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.scope_owners import hand_over_declarations
+from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.transformation import transformation
 from dace.transformation.dataflow import MapInterchange
 from dace.transformation.dataflow.strip_mining import calc_set_image, calc_set_union
@@ -109,7 +109,7 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
         tile_o_dim_new = self._find_new_dim(sdfg, graph, o_entry, new_dim_prefix, o_entry.map.params[0])
         tile_i_dim_new = self._find_new_dim(sdfg, graph, i_entry, new_dim_prefix, i_entry.map.params[0])
 
-        grid_dim = sympy.Min(max_grid_dim, dace.symbolic.int_floor(o_to + 1 - o_from, o_step))
+        grid_dim = sympy.Min(max_grid_dim, (o_to + 1 - o_from) // o_step)
 
         # TODO: how to deal with approximated values?
         # begin, end, step of all four maps

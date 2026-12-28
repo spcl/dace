@@ -266,6 +266,7 @@ def make_scope(
         unroll=old.unroll,
         unroll_factor=old.unroll_factor,
     )
+    header.symbol_repo = copy.deepcopy(old.symbol_repo)
     return tn.ForScope(loop=header, children=body)
 
 

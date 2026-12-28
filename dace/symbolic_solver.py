@@ -5,6 +5,7 @@ This is the only module that uses Z3. ``dace.symbolic_facts`` provides the inter
 """
 
 import functools
+import os
 import threading
 from collections.abc import Callable, Iterable
 
@@ -22,6 +23,12 @@ MAX_EXPANDED_EXPONENT = 8
 
 #: Guards the global Z3 context, which is not thread-safe.
 Z3_LOCK = threading.RLock()
+if hasattr(os, "register_at_fork"):  # Not on Windows
+    # A child must not inherit a lock that another thread of the parent holds
+    os.register_at_fork(before=Z3_LOCK.acquire, after_in_parent=Z3_LOCK.release, after_in_child=Z3_LOCK.release)
+
+# Python may free terms while another thread uses Z3
+z3.Z3_enable_concurrent_dec_ref(z3.main_ctx().ref())
 
 
 def as_real(term: z3.ArithRef) -> z3.ArithRef:

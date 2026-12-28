@@ -188,4 +188,4 @@ class PruneSymbols(pm.SingleStateTransformation):
 
             # If not used in SDFG, remove from symbols as well
             if candidate not in unremovable_symbols:
-                nsdfg.sdfg.drop_symbol(candidate)
+                nsdfg.sdfg.remove_symbol(candidate)

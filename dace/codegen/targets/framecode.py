@@ -633,8 +633,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             states_generated.add(state)  # For sanity check
             return stream.getvalue()
 
-        code = cflow.control_flow_region_to_code(sdfg, dispatch_state, self, dict(sdfg.symbols))
-        callsite_stream.write(code, sdfg)
+        callsite_stream.write(cflow.control_flow_region_to_code(sdfg, dispatch_state, self, dict(sdfg.symbols)), sdfg)
 
         opbar.done()
 

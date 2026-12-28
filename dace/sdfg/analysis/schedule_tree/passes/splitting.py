@@ -27,6 +27,7 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
 )
 from dace.sdfg.analysis.schedule_tree.passes.folding import RangeFacts, facts_at, fold_scope
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_repo import SymbolRepo
 from dace.transformation.passes.analysis.iteration_space import IterationSpace, Repository, atom_intervals
 
 
@@ -383,6 +384,8 @@ def _concatenate(
             unroll=old.unroll,
             unroll_factor=old.unroll_factor,
         )
+        if old.symbol_repo is not None:  # The premises of ``a`` may not hold in ``b``
+            header.symbol_repo = SymbolRepo(dict(old.symbol_repo.types))
         return tn.ForScope(loop=header, children=a.children)
     if isinstance(a, tn.MapScope) and isinstance(b, tn.MapScope):
         ma, mb = a.node.map, b.node.map
