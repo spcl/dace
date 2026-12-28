@@ -1018,14 +1018,6 @@ required:
                 description: >
                     Check for potential race conditions during validation.
 
-            check_memlet_normalization:
-                type: bool
-                default: false
-                title: Check memlet normalization
-                description: >
-                    Check during validation that memlets between two access nodes are in the normal form
-                    established by the ``NormalizeMemlets`` pass.
-
     #############################################
     # Features for unit testing
 

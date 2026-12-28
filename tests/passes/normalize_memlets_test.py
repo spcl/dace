@@ -7,7 +7,6 @@ import pytest
 import dace
 from dace import subsets
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.validation import InvalidSDFGEdgeError
 from dace.transformation.interstate import LoopToMap, StateFusionExtended
 from dace.transformation.passes.normalize_memlets import NormalizeMemlets
 
@@ -17,8 +16,7 @@ SUM = "lambda x, y: x + y"
 def normalize(sdfg: dace.SDFG) -> int:
     """Normalizes ``sdfg``, checks that validation accepts the result and that a second run changes nothing."""
     modified = NormalizeMemlets().apply_pass(sdfg, {}) or 0
-    with dace.config.set_temporary("experimental", "check_memlet_normalization", value=True):
-        sdfg.validate()
+    sdfg.validate()
     assert NormalizeMemlets().apply_pass(sdfg, {}) is None
     return modified
 
@@ -212,14 +210,6 @@ def test_view_memlet_is_unchanged():
     assert normalize(sdfg) == 0
 
 
-def test_validation_rejects_a_memlet_that_is_not_normalized():
-    sdfg, _, _ = map_sdfg("normalize_validation")
-    sdfg.validate()
-    with dace.config.set_temporary("experimental", "check_memlet_normalization", value=True):
-        with pytest.raises(InvalidSDFGEdgeError, match="not normalized"):
-            sdfg.validate()
-
-
 def test_simplify_normalizes():
     sdfg, memlet = copy_sdfg("normalize_simplify", dace.Memlet("B[6:9] -> [2:5]"))
     sdfg.simplify()
@@ -244,5 +234,4 @@ if __name__ == "__main__":
     test_container_that_passes_through_a_scope_has_no_other_subset()
     test_nested_sdfg()
     test_view_memlet_is_unchanged()
-    test_validation_rejects_a_memlet_that_is_not_normalized()
     test_simplify_normalizes()

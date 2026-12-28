@@ -624,9 +624,6 @@ def validate_state(
 
     # Hoisted out of the per-edge loop below: the config cannot change mid-validation
     validate_undefs = Config.get_bool("experimental", "validate_undefs")
-    check_normalization = Config.get_bool("experimental", "check_memlet_normalization")
-    if check_normalization:
-        from dace.transformation.passes.normalize_memlets import is_memlet_normalized
 
     # Reference check
     if id(state) in references:
@@ -978,14 +975,6 @@ def validate_state(
         path = state.memlet_path(e)
         src_node = path[0].src
         dst_node = path[-1].dst
-
-        if check_normalization and not is_memlet_normalized(state, e):
-            raise InvalidSDFGEdgeError(
-                f'Memlet "{e.data}" is not normalized (see the NormalizeMemlets pass)',
-                state.parent_graph,
-                state_id,
-                eid,
-            )
 
         # Set up memlet-specific SDFG context
         memlet_context = copy.copy(context)
