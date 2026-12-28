@@ -6,6 +6,7 @@ Every canonical type of statement has exactly one lowering rule. Statements that
 become :class:`OpaqueStmt`, which lowers to a Python callback::
 
     stmt := Assign(target, flat)         # single target: dataref | Subscript(dataref, idx)
+          | Assign(Tuple[Name], atom)    # unpacks a value, whose type decides how
           | AnnAssign(Name, T)           # declaration without a value
           | Expr(Call)                   # call without a result
           | Expr(BinOp(operand, << | >>, operand))          # stream access
@@ -29,7 +30,7 @@ become :class:`OpaqueStmt`, which lowers to a Python callback::
 
     atomexpr := operand
               | BinOp(operand, op, operand)
-              | Compare(operand, [op], [operand])
+              | Compare(operand, op, operand)
 
     test := atomexpr | BoolOp([test...]) | UnaryOp(Not, test)
 
@@ -161,7 +162,7 @@ class NamedRegionStmt(ast.stmt):
     """
     Marker for a group of statements with a label (``with dace.named("phase 1"):``).
 
-    The body is ordinary program code. Its attribute is called ``body``, so that canonicalization passes transform it.
+    The body is ordinary program code, which is visible to all traversals of the syntax tree.
 
     :param label: The label of the region.
     :param body: The statements in the region.
@@ -169,7 +170,8 @@ class NamedRegionStmt(ast.stmt):
     :param original: The original ``with`` statement, which is used if the surrounding code becomes a callback.
     """
 
-    _fields = ()
+    _fields = ("body",)
+    _field_types = {"body": list[ast.stmt]}
 
     def __init__(
         self,
@@ -179,9 +181,8 @@ class NamedRegionStmt(ast.stmt):
         original: ast.stmt | None = None,
     ):
         # See :class:`OpaqueStmt` for the default values
-        super().__init__()
+        super().__init__(body=body if body is not None else [])
         self.label = label
-        self.body = body if body is not None else []
         self.original = original
         if location is not None:
             ast.copy_location(self, location)
@@ -271,6 +272,56 @@ def copy_expressions(statement: ast.stmt) -> ast.stmt:
 CANONICAL_LEAVES = (OpaqueStmt, ExplicitTasklet, ExplicitConsume)
 
 
+def walk(code: ast.AST | Iterable[ast.AST]) -> Iterable[ast.AST]:
+    """
+    Visits all nodes of syntax trees like ``ast.walk``, including the contents of the :data:`CANONICAL_LEAVES`.
+
+    Passes have to use this function if they need to know where a name is used. The contents must not be changed.
+    """
+    remaining = [code] if isinstance(code, ast.AST) else list(code)
+    while remaining:
+        node = remaining.pop()
+        yield node
+        remaining.extend(ast.iter_child_nodes(node))
+        if isinstance(node, OpaqueStmt):
+            remaining.extend(node.originals)
+        elif isinstance(node, (ExplicitTasklet, ExplicitConsume)):
+            remaining.extend(node.statements)
+            if isinstance(node, ExplicitConsume) and node.stream is not None:
+                remaining.append(node.stream)
+
+
+def statement_lists(statement: ast.stmt) -> list[list[ast.stmt]]:
+    """
+    The lists of statements directly in a compound statement, such as branches, the handlers of ``try`` and the cases of
+    ``match``. The bodies of functions and classes are not included, as they do not run as a part of the statement.
+    """
+    if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return []
+    result = []
+    for _, value in ast.iter_fields(statement):
+        if not isinstance(value, list) or not value:
+            continue
+        if isinstance(value[0], ast.stmt):
+            result.append(value)
+        elif isinstance(value[0], (ast.ExceptHandler, ast.match_case)):
+            result.extend(each.body for each in value)
+    return result
+
+
+def loop_exit_lists(body: list[ast.stmt]) -> Iterable[list[ast.stmt]]:
+    """
+    All lists of statements in the body of a loop in which ``break`` and ``continue`` refer to this loop, including the
+    body itself.
+    """
+    yield body
+    for statement in list(body):
+        # Statements in the ``else`` clause of a nested loop belong to the loop around it
+        is_loop = isinstance(statement, (ast.For, ast.AsyncFor, ast.While))
+        for each in [statement.orelse] if is_loop else statement_lists(statement):
+            yield from loop_exit_lists(each)
+
+
 def is_atom(node: ast.AST) -> bool:
     """Check whether an expression is a canonical atom."""
     if isinstance(node, (ast.Name, ast.Constant)):
@@ -309,7 +360,7 @@ def is_atomexpr(node: ast.AST) -> bool:
     if isinstance(node, ast.BinOp):
         return is_operand(node.left) and is_operand(node.right)
     if isinstance(node, ast.Compare):
-        return is_operand(node.left) and all(is_operand(c) for c in node.comparators)
+        return len(node.ops) == 1 and is_operand(node.left) and is_operand(node.comparators[0])
     return False
 
 
@@ -463,16 +514,17 @@ def is_iterable(node: ast.AST, global_vars: dict[str, Any] | None = None) -> boo
     )
 
 
-def exits_loop(body: Iterable[ast.stmt]) -> bool:
+def exits_loop(body: list[ast.stmt]) -> bool:
     """Check whether statements contain a ``break`` or ``continue`` of the loop around them."""
-    for statement in body:
-        if isinstance(statement, (ast.Break, ast.Continue)):
-            return True
-        if isinstance(statement, (ast.For, ast.While)):
-            continue
-        if any(exits_loop([child]) for child in ast.iter_child_nodes(statement) if isinstance(child, ast.stmt)):
-            return True
-    return False
+    return any(isinstance(each, (ast.Break, ast.Continue)) for block in loop_exit_lists(body) for each in block)
+
+
+def is_unpacking(node: ast.stmt) -> bool:
+    """Check whether a statement has the canonical form of unpacking (``a, b = value``), without starred targets."""
+    if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+        return False
+    target = node.targets[0]
+    return isinstance(target, (ast.Tuple, ast.List)) and all(isinstance(each, ast.Name) for each in target.elts)
 
 
 def is_return_value(node: ast.AST) -> bool:
@@ -492,6 +544,10 @@ def _violations_in_statement(node: ast.stmt, global_vars: dict[str, Any] | None 
     if isinstance(node, ast.Assign):
         if len(node.targets) != 1:
             yield "Assign must have exactly one target"
+        elif is_unpacking(node):
+            if not is_atom(node.value):
+                yield f"Unsupported value to unpack: {_shorten(node.value)}"
+            return
         elif not is_assign_target(node.targets[0]):
             yield f"Unsupported assignment target: {_shorten(node.targets[0])}"
         if not is_flat(node.value):

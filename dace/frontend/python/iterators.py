@@ -227,7 +227,10 @@ def closure_value(node: ast.expr, global_vars: dict[str, Any]) -> Any:
     header must never *call* anything, since a header that turns out not to be
     an iteration construct is one this module was only asking about.
     """
-    if not isinstance(node, (ast.Name, ast.Attribute, ast.Constant)):
+    root = node
+    while isinstance(root, ast.Attribute):
+        root = root.value
+    if not isinstance(root, (ast.Name, ast.Constant)):
         return UNRESOLVED
     try:
         return astutils.evalnode(node, global_vars)

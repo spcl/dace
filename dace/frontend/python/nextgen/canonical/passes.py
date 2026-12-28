@@ -10,6 +10,7 @@ Canonicalization passes, which reduce a preprocessed Python AST to the Canonical
   ``b = b + x`` out of the statement.
 - :class:`DesugarStatements` and :class:`NormalizeLoops` leave fewer forms of statements for :class:`ANFTransform`,
   which hoists compound subexpressions into temporaries.
+- All of them keep the order of evaluation (see :mod:`~dace.frontend.python.nextgen.canonical.effects`).
 - :class:`MarkOpaque` wraps whatever is still not canonical, which makes the stage total, and :class:`BatchOpaque`
   merges the results.
 """
@@ -17,6 +18,8 @@ Canonicalization passes, which reduce a preprocessed Python AST to the Canonical
 import ast
 import builtins
 import copy
+import sys
+from collections.abc import Callable
 
 import numpy
 
@@ -33,6 +36,7 @@ from dace.frontend.python.nextgen.canonical.cpa import (
     NamedRegionStmt,
     OpaqueStmt,
 )
+from dace.frontend.python.nextgen.canonical.effects import is_settled, let, let_parts, may_have_effects
 from dace.frontend.python.nextgen.canonical.exits import extract_exits
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.replacements.array_creation import index_grid
@@ -342,6 +346,9 @@ class InlineLambdas(_BodyTransformer):
 
     Other calls to lambdas become callbacks, which dataflow scopes do not support. The name must be assigned once, and
     the lambda must only have plain positional parameters. Bindings that are not used anymore are removed.
+
+    Arguments that cannot be moved or repeated are assigned to new names first (see
+    :func:`~dace.frontend.python.nextgen.canonical.effects.let`), in the order of the call.
     """
 
     name = "inline-lambdas"
@@ -352,7 +359,7 @@ class InlineLambdas(_BodyTransformer):
         definitions = self._collect(tree)
         if not definitions:
             return tree
-        _LambdaSubstituter(definitions).visit(tree)
+        _LambdaInliner(definitions, context).generic_visit(tree)
         _drop_unused_bindings(tree, definitions)
         return tree
 
@@ -368,19 +375,11 @@ class InlineLambdas(_BodyTransformer):
         return _located(_assign(statement.name, ast.Lambda(statement.args, body[0].value), statement), statement)
 
     def _collect(self, tree: ast.FunctionDef) -> dict[str, ast.Lambda]:
-        """Finds the names that are assigned exactly once, to a lambda that can be inlined."""
-        assignment_counts: dict[str, int] = {}
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.NamedExpr)):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for target in targets:
-                    for name in ast.walk(target):
-                        if isinstance(name, ast.Name):
-                            assignment_counts[name.id] = assignment_counts.get(name.id, 0) + 1
-            elif isinstance(node, (ast.For, ast.comprehension)):
-                for name in ast.walk(node.target):
-                    if isinstance(name, ast.Name):
-                        assignment_counts[name.id] = assignment_counts.get(name.id, 0) + 1
+        """Finds the names that are bound exactly once in all scopes, to a lambda that can be inlined."""
+        counts: dict[str, int] = {}
+        for node in cpa.walk(tree):
+            for name in _bound_names(node):
+                counts[name] = counts.get(name, 0) + 1
 
         definitions: dict[str, ast.Lambda] = {}
         for node in ast.walk(tree):
@@ -392,9 +391,29 @@ class InlineLambdas(_BodyTransformer):
             ):
                 continue
             name = node.targets[0].id
-            if assignment_counts.get(name) == 1 and _is_inlinable_lambda(node.value):
+            is_recursive = name in name_flow(node.value).reads
+            if counts.get(name) == 1 and not is_recursive and _is_inlinable_lambda(node.value):
                 definitions[name] = node.value
         return definitions
+
+
+def _bound_names(node: ast.AST) -> list[str]:
+    """The names that a node binds in any scope, without its children."""
+    if isinstance(node, ast.Name):
+        return [] if isinstance(node.ctx, ast.Load) else [node.id]
+    if isinstance(node, ast.arg):
+        return [node.arg]
+    if isinstance(node, ast.alias):
+        return [node.asname or node.name.split(".")[0]]
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return [node.name] if node.name is not None else []
+    if isinstance(node, ast.MatchMapping):
+        return [node.rest] if node.rest is not None else []
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return node.names
+    return []
 
 
 def _is_docstring(statement: ast.stmt) -> bool:
@@ -427,7 +446,7 @@ def _is_inlinable_lambda(node: ast.Lambda) -> bool:
 
 def _drop_unused_bindings(tree: ast.FunctionDef, definitions: dict[str, ast.Lambda]) -> None:
     """Removes ``name = lambda ...`` statements if nothing reads the name anymore."""
-    still_read = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
+    still_read = {node.id for node in cpa.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
     removable = {name for name in definitions if name not in still_read}
     if not removable:
         return
@@ -446,25 +465,161 @@ def _drop_unused_bindings(tree: ast.FunctionDef, definitions: dict[str, ast.Lamb
     _Remover().visit(tree)
 
 
-class _LambdaSubstituter(ast.NodeTransformer):
-    """Replaces calls to the collected lambdas by their bodies, innermost first."""
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 
-    def __init__(self, definitions: dict[str, ast.Lambda]) -> None:
-        self.definitions = definitions
+
+def _names_of_scope(node: ast.AST) -> set[str]:
+    """The names that a function, class or comprehension defines for the code in it."""
+    if isinstance(node, _COMPREHENSIONS):
+        return set().union(*(name_flow(generator.target).bound for generator in node.generators))
+    parameters = set() if isinstance(node, ast.ClassDef) else {each.arg for each in _parameters(node.args)}
+    return parameters if isinstance(node, ast.Lambda) else parameters | name_flow(node.body).bound
+
+
+def _parameters(arguments: ast.arguments) -> list[ast.arg]:
+    result = [*arguments.posonlyargs, *arguments.args, arguments.vararg, *arguments.kwonlyargs, arguments.kwarg]
+    return [parameter for parameter in result if parameter is not None]
+
+
+class _ScopedReplacer(ast.NodeTransformer):
+    """Replaces names by expressions, except where a nested scope defines another variable with the same name."""
+
+    def __init__(self, replacements: dict[str, ast.expr]) -> None:
+        self.replacements = replacements
+
+    def visit_Name(self, node: ast.Name) -> ast.expr:
+        replacement = self.replacements.get(node.id)
+        if replacement is None:
+            return node
+        result = astutils.copy_tree(replacement)
+        if isinstance(result, ast.Name):
+            result.ctx = node.ctx
+        return result
+
+    def _visit_scope(self, node: ast.AST) -> ast.AST:
+        inner = _names_of_scope(node)
+        first = node.generators[0] if isinstance(node, _COMPREHENSIONS) else None
+        if first is not None:  # Evaluated outside of the scope
+            first.iter = self.visit(first.iter)
+        outside, iterable = self.replacements, first.iter if first is not None else None
+        self.replacements = {name: value for name, value in outside.items() if name not in inner}
+        self.generic_visit(node)
+        self.replacements = outside
+        if first is not None:
+            first.iter = iterable
+        return node
+
+    visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = visit_Lambda = _visit_scope
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _visit_scope
+
+
+class _LambdaInliner(ast.NodeTransformer):
+    """Replaces calls to the collected lambdas by their bodies."""
+
+    def __init__(self, definitions: dict[str, ast.Lambda], context) -> None:
+        self.definitions = {name: astutils.copy_tree(definition) for name, definition in definitions.items()}
+        self.context = context
+        self.active: list[str] = []  #: The lambdas that are currently inlined, which may call each other
+        #: The names that each lambda uses from the scope that defines it
+        self.free_names = {name: name_flow(definition).reads for name, definition in definitions.items()}
+        self.hidden: list[set[str]] = []  #: The names that each scope around the current expression defines
+        self.may_bind = True  #: Whether Python allows ``:=`` in the current expression
+
+    def _visit_function(self, node: ast.AST) -> ast.AST:
+        self.hidden.append(_names_of_scope(node))
+        self.generic_visit(node)
+        self.hidden.pop()
+        return node
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_Lambda = _visit_function
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.ClassDef:
+        previous, self.may_bind = self.may_bind, False
+        self._visit_function(node)
+        self.may_bind = previous
+        return node
+
+    def _visit_comprehension(self, node: ast.expr) -> ast.expr:
+        used = {each.id for each in ast.walk(node) if isinstance(each, ast.Name)} & self.definitions.keys()
+        conflicts = _names_of_scope(node).intersection(*[set().union(*(self.free_names[name] for name in used))])
+        if conflicts:
+            # The lambda refers to a variable outside of the comprehension with the same name
+            names = {name: ast.Name(self.context.fresh_name(f"__{name}_"), ast.Load()) for name in conflicts}
+            node = self._rename_variables(node, names)
+        for index, generator in enumerate(node.generators):
+            previous, self.may_bind = self.may_bind, False
+            generator.iter = self.visit(generator.iter)
+            self.may_bind = previous
+            generator.ifs = [self.visit(test) for test in generator.ifs]
+        for field in ("elt", "key", "value"):
+            if getattr(node, field, None) is not None:
+                setattr(node, field, self.visit(getattr(node, field)))
+        return node
+
+    visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = _visit_comprehension
+
+    @staticmethod
+    def _rename_variables(node: ast.expr, names: dict[str, ast.expr]) -> ast.expr:
+        """Renames variables that a comprehension defines."""
+        replacer = _ScopedReplacer(names)
+        for index, generator in enumerate(node.generators):
+            generator.target = replacer.visit(generator.target)
+            if index > 0:
+                generator.iter = replacer.visit(generator.iter)
+            generator.ifs = [replacer.visit(test) for test in generator.ifs]
+        for field in ("elt", "key", "value"):
+            if getattr(node, field, None) is not None:
+                setattr(node, field, replacer.visit(getattr(node, field)))
+        return ast.fix_missing_locations(node)
 
     def visit_Call(self, node: ast.Call) -> ast.expr:
         self.generic_visit(node)
         if not isinstance(node.func, ast.Name) or node.func.id not in self.definitions:
             return node
-        if node.keywords or any(isinstance(argument, ast.Starred) for argument in node.args):
+        if node.func.id in self.active or node.keywords:
+            return node
+        if any(isinstance(argument, ast.Starred) for argument in node.args):
             return node
         definition = self.definitions[node.func.id]
         parameters = [argument.arg for argument in definition.args.args]
         if len(parameters) != len(node.args):
             return node
-        bindings = dict(zip(parameters, node.args))
-        substituted = astutils.ASTFindReplace(bindings).visit(astutils.copy_tree(definition.body))
-        return ast.copy_location(substituted, node)
+        if any(names & self.free_names[node.func.id] for names in self.hidden):
+            return node  # The lambda refers to other variables with these names
+
+        body, arguments = definition.body, dict(zip(parameters, node.args))
+        global_vars = self.context.global_vars
+        nested = [each for each in ast.walk(body) if isinstance(each, (*_COMPREHENSIONS, *_FUNCTIONS))]
+        hidden = set().union(*(_names_of_scope(each) for each in nested))
+        repeated = {each.id for scope in nested for each in ast.walk(scope) if isinstance(each, ast.Name)}
+        uses = [each.id for each in ast.walk(body) if isinstance(each, ast.Name)]
+        has_effects = any(may_have_effects(each, global_vars) for each in (body, *node.args))
+
+        bindings = []
+        for parameter, argument in arguments.items():
+            if isinstance(argument, ast.Name):
+                is_movable = argument.id not in hidden
+            elif is_settled(argument, global_vars):
+                is_movable = hidden.isdisjoint(name_flow(argument).reads)
+            else:
+                is_movable = not has_effects and parameter not in repeated and uses.count(parameter) <= 1
+            if not is_movable:
+                name = self.context.fresh_name("__argument")
+                bindings.append((name, argument))
+                arguments[parameter] = _name_load(name, node)
+        if bindings and not self.may_bind:
+            return node
+        # The inlined body appears to be at the position of the call
+        body = astutils.copy_tree(body)
+        for each in ast.walk(body):
+            ast.copy_location(each, node)
+            if isinstance(each, ast.NamedExpr):  # Defines a variable of the lambda
+                arguments.setdefault(each.target.id, _name_load(self.context.fresh_name(f"__{each.target.id}_"), node))
+        self.active.append(node.func.id)
+        body = self.visit(_ScopedReplacer(arguments).visit(body))
+        self.active.pop()
+        return let(bindings, body, node)
 
 
 class SplitComparisonChains(_BodyTransformer):
@@ -499,7 +654,8 @@ class _ChainSplitter(ast.NodeTransformer):
         for index, (operation, right) in enumerate(zip(node.ops, node.comparators)):
             following = right
             is_last = index == len(node.ops) - 1
-            if not is_last and any(isinstance(child, (ast.Call, ast.NamedExpr)) for child in ast.walk(right)):
+            has_calls = any(isinstance(child, ast.Call) for child in ast.walk(right))
+            if not is_last and (has_calls or may_have_effects(right, self.context.global_vars)):
                 # Evaluated only once
                 name = self.context.fresh_name("__compared")
                 right, following = ast.NamedExpr(_name_store(name, node), right), _name_load(name, node)
@@ -521,30 +677,49 @@ class DesugarMatch(_BodyTransformer):
             return statement
         if not isinstance(statement, ast.Match):
             return self._recurse(statement)
-        setup, subject = self._name_subject(statement.subject)
+        captured = {
+            node.name for case in statement.cases for node in ast.walk(case.pattern) if isinstance(node, ast.MatchAs)
+        }
+        setup, subject = self._name_subject(statement.subject, captured)
         cases = [(self._match(case.pattern, subject), case) for case in statement.cases]
         if any(match is None for match, _ in cases):
             return statement
 
         result: list[ast.stmt] = []
         for (tests, captures), case in reversed(cases):
-            if case.guard is not None:
-                tests = [*tests, astutils.ASTFindReplace(captures).visit(astutils.copy_tree(case.guard))]
-            body = [_assign(name, astutils.copy_tree(value), case.pattern) for name, value in captures.items()]
-            body += case.body
-            if tests:
-                test = tests[0] if len(tests) == 1 else ast.BoolOp(ast.And(), tests)
-                result = [_located(ast.If(test, body, result), case.pattern)]
+            assignments = [_assign(name, astutils.copy_tree(value), case.pattern) for name, value in captures.items()]
+            if case.guard is None or not assignments:
+                tests = [*tests, case.guard] if case.guard is not None else tests
+                result = self._branch(tests, [*assignments, *case.body], result, case)
+            elif not tests:
+                result = [*assignments, *self._branch([case.guard], case.body, result, case)]
             else:
-                result = body
+                # The pattern binds its names even if the guard fails, after which the next case is tested
+                name = self.context.fresh_name("__matched")
+                matched = _assign(name, ast.Constant(True), case.pattern)
+                result = [
+                    _assign(name, ast.Constant(False), case.pattern),
+                    *self._branch(tests, [*assignments, *self._branch([case.guard], [matched], [], case)], [], case),
+                    *self._branch([_name_load(name, case.pattern)], case.body, result, case),
+                ]
         return self._transform_body([ast.fix_missing_locations(each) for each in (*setup, *result)])
 
-    def _name_subject(self, subject: ast.expr) -> tuple[list[ast.stmt], ast.expr]:
-        """Assigns the subject to a name if evaluating it repeatedly matters."""
-        if isinstance(subject, (ast.Name, ast.Constant)):
+    @staticmethod
+    def _branch(
+        tests: list[ast.expr], body: list[ast.stmt], orelse: list[ast.stmt], case: ast.match_case
+    ) -> list[ast.stmt]:
+        """Creates the statements that run the body if all tests succeed."""
+        if not tests:
+            return body
+        test = tests[0] if len(tests) == 1 else ast.BoolOp(ast.And(), tests)
+        return [_located(ast.If(test, body, orelse), case.pattern)]
+
+    def _name_subject(self, subject: ast.expr, captured: set[str | None]) -> tuple[list[ast.stmt], ast.expr]:
+        """Assigns the subject to a name if evaluating it repeatedly matters, or if a pattern captures its name."""
+        if isinstance(subject, ast.Constant) or (isinstance(subject, ast.Name) and subject.id not in captured):
             return [], subject
         if isinstance(subject, (ast.Tuple, ast.List)):
-            elements = [self._name_subject(element) for element in subject.elts]
+            elements = [self._name_subject(element, captured) for element in subject.elts]
             tree = ast.Tuple([element for _, element in elements], ast.Load())
             return [each for setup, _ in elements for each in setup], _located(tree, subject)
         name = self.context.fresh_name("__subject")
@@ -610,10 +785,12 @@ class InlineGeneratorExpressions(_BodyTransformer):
         generator = statement.iter.generators[0]
         # The names of the generator are not visible outside of it
         names = {node.id for node in ast.walk(generator.target) if isinstance(node, ast.Name)}
-        rename = astutils.ASTFindReplace({name: self.context.fresh_name(f"__{name}_") for name in names})
+        rename = _ScopedReplacer({name: ast.Name(self.context.fresh_name(f"__{name}_"), ast.Load()) for name in names})
         target, value, *tests = (
             rename.visit(node) for node in (generator.target, statement.iter.elt, *reversed(generator.ifs))
         )
+        for node in (target, value, *tests):
+            ast.fix_missing_locations(_located(node, statement))
         body = [_located(ast.Assign(targets=[statement.target], value=value), statement), *statement.body]
         for test in tests:
             body = [_located(ast.If(test=test, body=body, orelse=[]), statement)]
@@ -624,9 +801,11 @@ class DesugarStatements(_BodyTransformer):
     """
     Replaces statements that have a direct canonical equivalent:
 
-    - ``a = b = expr`` becomes ``a = expr; b = a``.
+    - ``a = b = expr`` becomes ``a = expr; b = a``, or ``t = expr; a = t; b = t`` if ``a`` is not a plain name.
     - ``a, b = c, d`` becomes ``t0 = c; t1 = d; a = t0; b = t1``, as Python evaluates all values before it assigns.
-    - ``x += expr`` becomes ``x = x + expr``.
+    - ``a, b = value`` stays, as unpacking depends on the type of the value. Targets that are not names are assigned
+      from temporaries: ``a[0], (b, c) = value`` becomes ``t0, t1 = value; a[0] = t0; b, c = t1``.
+    - ``x += expr`` becomes ``x = x + expr``. Parts of the target that must only be evaluated once are named before.
     - ``x: T = expr`` becomes ``x = expr`` with the type in the ``annotation`` attribute of the node. Declarations
       without a value (``x: T``) stay, as they describe the first assignment to the name.
     - ``else`` clauses of loops become explicit flags.
@@ -638,8 +817,15 @@ class DesugarStatements(_BodyTransformer):
 
     name = "desugar-statements"
 
+    #: How often each name of the program is bound
+    _bindings: dict[str, int] = {}
+
     def apply(self, tree: ast.FunctionDef, context) -> ast.FunctionDef:
         self._check_declarations(tree)
+        self._bindings = {}
+        for node in cpa.walk(tree):
+            for name in _bound_names(node):
+                self._bindings[name] = self._bindings.get(name, 0) + 1
         return super().apply(tree, context)
 
     @staticmethod
@@ -663,31 +849,26 @@ class DesugarStatements(_BodyTransformer):
         if _is_docstring(statement) or _is_ellipsis(statement) or isinstance(statement, ast.Global):
             return None
         if isinstance(statement, ast.Assign) and len(statement.targets) > 1:
-            first, *rest = statement.targets
-            statements: list[ast.stmt] = [
-                _located(ast.Assign(targets=[first], value=statement.value), statement),
-            ]
-            source = astutils.as_load(first)
-            statements.extend(
-                _located(ast.Assign(targets=[target], value=astutils.copy_tree(source)), statement) for target in rest
-            )
-            return self._transform_body(statements)
+            return self._transform_body(self._desugar_chain(statement))
         if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
             unpacked = self._desugar_tuple_swap(statement)
             if unpacked is None:
-                unpacked = self._desugar_sequence_unpack(statement)
+                unpacked = self._name_unpacked_targets(statement)
             if unpacked is not None:
                 return self._transform_body(unpacked)
             with_storage = self._separate_storage(statement)
             if with_storage is not None:
                 return self._transform_body(with_storage)
+        if isinstance(statement, ast.For):
+            return self._transform_loop(statement)
         if isinstance(statement, ast.AugAssign):
+            setup = self._name_target_parts(statement)
             read_target = astutils.as_load(statement.target)
             value = _located(ast.BinOp(left=read_target, op=statement.op, right=statement.value), statement)
             assign = _located(ast.Assign(targets=[statement.target], value=value), statement)
             # Writes in dataflow scopes need the operator for conflict resolution
             assign.augmented_op = statement.op
-            return assign
+            return [*setup, assign]
         if isinstance(statement, ast.AnnAssign):
             if statement.value is None:
                 # Describes the first assignment to the name, e.g., as a reference
@@ -704,6 +885,73 @@ class DesugarStatements(_BodyTransformer):
             if statement.value.value is None:
                 statement.value = None
         return self._recurse(statement)
+
+    def _transform_loop(self, loop: ast.For) -> ast.stmt | list[ast.stmt]:
+        """Transforms a loop, and keeps track of whether statements run in a map."""
+        was_in_dataflow_scope = self.context.in_dataflow_scope
+        self.context.in_dataflow_scope |= _is_parallel_loop(loop, self.context.global_vars)
+        result = self._desugar_loop_else(loop) if loop.orelse else self._recurse(loop)
+        self.context.in_dataflow_scope = was_in_dataflow_scope
+        return result
+
+    def _desugar_chain(self, statement: ast.Assign) -> list[ast.stmt]:
+        """Assigns one value to several targets from left to right."""
+        value, targets = statement.value, statement.targets
+        rebound = name_flow(targets).bound
+        first, statements = targets[0], []
+        if isinstance(first, ast.Name) and self._bindings.get(first.id) == 1:
+            # The name has no other value that could determine its type
+            statements.append(_located(ast.Assign(targets=[first], value=value), statement))
+            value, targets = astutils.as_load(first), targets[1:]
+        elif not isinstance(value, ast.Constant) and not (isinstance(value, ast.Name) and value.id not in rebound):
+            name = self.context.fresh_name("__chained")
+            statements.append(_assign(name, value, statement))
+            value = _name_load(name, statement)
+        for target in targets:
+            statements.append(_located(ast.Assign(targets=[target], value=astutils.copy_tree(value)), statement))
+        return statements
+
+    def _name_target_parts(self, statement: ast.AugAssign) -> list[ast.stmt]:
+        """
+        Assigns the parts of the target of an augmented assignment to names, if evaluating them for both the read and
+        the write could matter: ``A[f()] += 1`` becomes ``t = f(); A[t] += 1``.
+
+        Iterations of maps have no order, so that the value of the statement does not matter there. The target stays as
+        it is, such that conflict resolution recognizes the update.
+        """
+        target, global_vars = statement.target, self.context.global_vars
+        if isinstance(target, ast.Name):
+            return []
+        changes_after_read = may_have_effects(statement.value, global_vars) and not self.context.in_dataflow_scope
+        if not changes_after_read and not may_have_effects(target, global_vars):
+            return []
+        result: list[ast.stmt] = []
+
+        def name(part: ast.expr | None) -> ast.expr | None:
+            if part is None or is_settled(part, global_vars):
+                return part
+            result.append(_assign(self.context.fresh_name("__anf"), part, part))
+            return _name_load(result[-1].targets[0].id, part)
+
+        def name_index(part: ast.expr | None) -> ast.expr | None:
+            if isinstance(part, ast.Tuple):
+                part.elts = [name_index(each) for each in part.elts]
+                return part
+            if isinstance(part, ast.Slice):
+                part.lower, part.upper, part.step = name(part.lower), name(part.upper), name(part.step)
+                return part
+            return name(part)
+
+        is_view = isinstance(target.value, ast.Subscript) and not may_have_effects(target.value, global_vars)
+        target.value = name(target.value)
+        for each in result:
+            each.aliasing_required = is_view  # See ANFTransform._flatten_target
+        if isinstance(target, ast.Subscript):
+            count = len(result)
+            target.slice = name_index(target.slice)
+            for each in result[count:]:
+                each.index_temporary = True
+        return result
 
     def _separate_storage(self, statement: ast.Assign) -> list[ast.stmt] | None:
         """
@@ -781,48 +1029,35 @@ class DesugarStatements(_BodyTransformer):
             statements.append(_located(ast.Assign(targets=[element], value=bound), statement))
         return statements
 
-    def _desugar_sequence_unpack(self, statement: ast.Assign) -> list[ast.stmt] | None:
+    def _name_unpacked_targets(self, statement: ast.Assign) -> list[ast.stmt] | None:
         """
-        Unpacks a single value (``b, c = a``) into reads along its first axis (``b = a[0]; c = a[1]``). Calls to plain
-        Python functions do not change and become one callback with several outputs.
+        Unpacks a single value into temporaries, if a target is not a name (``a[0], (b, c) = value``) or if unpacking
+        changes the name of the value (``a, b = a``). Python takes all elements out of the value before it assigns them.
 
-        If there are too many targets, lowering reports an index that is out of range, since shapes are unknown here.
-
-        :return: The new statements, or None if the statement has another form.
+        :return: The new statements, or None if the statement does not need to change.
         """
-        target = statement.targets[0]
-        value = statement.value
+        target, value = statement.targets[0], statement.value
         if not isinstance(target, (ast.Tuple, ast.List)) or isinstance(value, (ast.Tuple, ast.List)):
             return None
         if any(isinstance(element, ast.Starred) for element in target.elts):
             return None
-        if isinstance(value, ast.Call) and _is_python_callback_callee(value.func, self.context.global_vars):
+        names = {element.id for element in target.elts if isinstance(element, ast.Name)}
+        if all(isinstance(element, ast.Name) for element in target.elts) and names.isdisjoint(name_flow(value).reads):
             return None
-
-        statements: list[ast.stmt] = []
-        source = value
-        if not isinstance(value, ast.Name):
-            # Evaluate the sequence only once
-            temp = self.context.fresh_name("__unpack")
-            statements.append(_assign(temp, value, statement))
-            statements[0].unpacked_length = len(target.elts)  # Checked by callbacks
-            source = _name_load(temp, statement)
-        for index, element in enumerate(target.elts):
-            item = _located(
-                ast.Subscript(
-                    value=_located(astutils.copy_tree(source), statement),
-                    slice=_located(ast.Constant(value=index), statement),
-                    ctx=ast.Load(),
-                ),
-                statement,
-            )
-            statements.append(_located(ast.Assign(targets=[element], value=item), statement))
-        return statements
+        temporaries = [self.context.fresh_name("__unpack") for _ in target.elts]
+        elements = _located(ast.Tuple([_name_store(name, target) for name in temporaries], ast.Store()), target)
+        result: list[ast.stmt] = [_located(ast.Assign(targets=[elements], value=value), statement)]
+        for name, element in zip(temporaries, target.elts):
+            result.append(_located(ast.Assign(targets=[element], value=_name_load(name, statement)), statement))
+        return result
 
     def _desugar_loop_else(self, loop: ast.For | ast.While) -> list[ast.stmt]:
         """Rewrites the ``else`` clause of a loop using a flag that is set before each ``break``."""
         flag = self.context.fresh_name("__did_break")
-        self._flag_breaks(loop.body, flag, loop)
+        for block in list(cpa.loop_exit_lists(loop.body)):
+            for index, statement in reversed(list(enumerate(block))):
+                if isinstance(statement, ast.Break):
+                    block.insert(index, _assign(flag, _located(ast.Constant(value=True), loop), loop))
         else_body = loop.orelse
         loop.orelse = []
         else_if = _located(
@@ -839,23 +1074,6 @@ class DesugarStatements(_BodyTransformer):
             else_if,
         ]
         return self._transform_body(result)
-
-    def _flag_breaks(self, body: list[ast.stmt], flag: str, template: ast.AST) -> None:
-        """Inserts an assignment to the flag before every ``break`` that belongs to this loop."""
-        for i, statement in enumerate(list(body)):
-            if isinstance(statement, ast.Break):
-                index = body.index(statement)
-                body.insert(index, _assign(flag, _located(ast.Constant(value=True), template), template))
-            elif isinstance(statement, (ast.For, ast.While)):
-                self._flag_breaks(statement.orelse, flag, template)  # Breaks in its body belong to the nested loop
-            elif isinstance(statement, ast.If):
-                self._flag_breaks(statement.body, flag, template)
-                self._flag_breaks(statement.orelse, flag, template)
-            elif isinstance(statement, (ast.With, ast.Try)):
-                for field in ("body", "orelse", "finalbody"):
-                    child = getattr(statement, field, None)
-                    if child:
-                        self._flag_breaks(child, flag, template)
 
 
 class DetectAccumulations(_BodyTransformer):
@@ -881,7 +1099,7 @@ class DetectAccumulations(_BodyTransformer):
 
         value = statement.value
         key = _reference_key(statement.targets[0])
-        if key is None:
+        if key is None or may_have_effects(statement.targets[0], self.context.global_vars):
             return statement
         # ``b = b`` is not an accumulation
         if _reference_key(value) == key or not _reads_reference(value, key):
@@ -1080,21 +1298,26 @@ class NormalizeMapUpdates(_BodyTransformer):
 
     def _is_repeatable(self, expression: ast.expr) -> bool:
         """Whether an expression has the same value and no other effects if it is evaluated once or several times."""
-        for node in ast.walk(expression):
-            if isinstance(node, (ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
-                return False
-            if isinstance(node, ast.Call):
-                function = iterators.closure_value(node.func, {**vars(builtins), **self.context.global_vars})
-                if function not in (abs, min, max, int, float) and not isinstance(function, numpy.ufunc):
-                    return False
-        return True
+        return not may_have_effects(expression, self.context.global_vars)
 
 
 def _is_parallel_loop(loop: ast.For, global_vars: dict) -> bool:
     """Whether a loop is a map, or one of the ranges that :class:`NormalizeLoops` turns into a map."""
-    if isinstance(loop.iter, ast.Call) and astutils.rname(loop.iter.func) in NormalizeLoops.PARALLEL_RANGES:
-        return True
-    return cpa.is_dace_map_iterator(loop.iter, global_vars)
+    return _is_parallel_range(loop.iter, global_vars) or cpa.is_dace_map_iterator(loop.iter, global_vars)
+
+
+def _is_parallel_range(node: ast.expr, global_vars: dict) -> bool:
+    """
+    Whether an expression is a call of ``prange`` or ``parrange``. DaCe does not define such objects, so that these names
+    have a meaning of their own only if the program does not define them. Otherwise, they must refer to ``numba.prange``.
+    """
+    if not isinstance(node, ast.Call) or node.keywords or not 1 <= len(node.args) <= 3:
+        return False
+    function = iterators.closure_value(node.func, global_vars)
+    if function is iterators.UNRESOLVED:
+        return isinstance(node.func, ast.Name) and node.func.id in ("prange", "parrange")
+    numba = sys.modules.get("numba")
+    return numba is not None and function is getattr(numba, "prange", None)
 
 
 def _reference_key(expression: ast.AST) -> str | None:
@@ -1164,11 +1387,6 @@ class FoldSliceCalls(_BodyTransformer):
         self.context = context
         if context.global_vars.get("slice", builtins.slice) is not builtins.slice:
             return tree
-        if any(
-            isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == "slice"
-            for node in ast.walk(tree)
-        ):
-            return tree
         _SliceCallFolder().visit(tree)
         return tree
 
@@ -1222,20 +1440,10 @@ class NormalizeLoops(_BodyTransformer):
 
     name = "normalize-loops"
 
-    #: Aliases of a one-dimensional ``dace.map``. They are matched by name, since DaCe does not define such objects.
-    PARALLEL_RANGES = ("prange", "parrange")
-
     def transform_statement(self, statement: ast.stmt) -> ast.stmt | list[ast.stmt] | None:
         if isinstance(statement, CANONICAL_LEAVES):
             return statement
-        if (
-            isinstance(statement, ast.For)
-            and isinstance(statement.iter, ast.Call)
-            and isinstance(statement.iter.func, ast.Name)
-            and statement.iter.func.id in self.PARALLEL_RANGES
-            and not statement.iter.keywords
-            and 1 <= len(statement.iter.args) <= 3
-        ):
+        if isinstance(statement, ast.For) and _is_parallel_range(statement.iter, self.context.global_vars):
             statement.iter = _parallel_range_map(statement.iter)
             return self._recurse(statement)
         if isinstance(statement, ast.For):
@@ -1316,6 +1524,8 @@ class KeepLoopVariables:
                 branches = (statement.body, statement.orelse)
                 reads = [self._visit_body(branch, live, live_in_loop, change) for branch in branches]
                 live = name_flow(statement.test).reads.union(*reads)
+            elif isinstance(statement, NamedRegionStmt):
+                live = self._visit_body(statement.body, live, live_in_loop, change)
             elif isinstance(statement, (ast.Break, ast.Continue)):
                 live = live_in_loop
             elif isinstance(statement, ast.Return):
@@ -1374,9 +1584,9 @@ class InlineRanges:
 
     def apply(self, tree: ast.FunctionDef, context) -> ast.FunctionDef:
         self.context = context
-        names = [node for node in ast.walk(tree) if isinstance(node, ast.Name)]
+        names = [node for node in cpa.walk(tree) if isinstance(node, ast.Name)]
         assigned = [node.id for node in names if not isinstance(node.ctx, ast.Load)]
-        assigned += [node.arg for node in ast.walk(tree) if isinstance(node, ast.arg)]
+        assigned += [node.arg for node in cpa.walk(tree) if isinstance(node, ast.arg)]
         in_headers = [
             name for node in ast.walk(tree) if isinstance(node, ast.For) for name in self._iterable_names(node.iter)
         ]
@@ -1451,6 +1661,9 @@ class ANFTransform(_BodyTransformer):
 
     Expressions that Python only evaluates under a condition (``a if test else b``, and ``b`` in ``a and b``) are
     assigned in the branches of an ``if`` statement. Statements without a canonical form do not change.
+
+    Subexpressions that stay in the statement are evaluated after those that move out of it. If one of the latter may
+    have effects, everything that Python evaluates before it has to move as well (see :meth:`_flatten_in_order`).
     """
 
     name = "anf"
@@ -1467,9 +1680,10 @@ class ANFTransform(_BodyTransformer):
         try:
             _check_named_expressions(statement)
             if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
-                statement.value = self._flatten(statement.value, hoisted, level="flat")
-                statement.targets[0] = self._flatten_target(statement.targets[0], hoisted)
-            elif isinstance(statement, ast.Expr) and isinstance(statement.value, (ast.Call, ast.BinOp)):
+                self._flatten_assignment(statement, hoisted)
+            elif isinstance(statement, ast.Expr) and (
+                isinstance(statement.value, (ast.Call, ast.BinOp)) or let_parts(statement.value) is not None
+            ):
                 statement.value = self._flatten(statement.value, hoisted, level="flat")
             elif isinstance(statement, ast.If):
                 statement.test = self._flatten_test(statement.test, hoisted)
@@ -1485,10 +1699,13 @@ class ANFTransform(_BodyTransformer):
                     for subscript in ast.walk(statement.iter):
                         if isinstance(subscript, ast.Subscript):
                             subscript.slice = self._flatten_index(subscript.slice, hoisted)
+                was_in_dataflow_scope = self.context.in_dataflow_scope
+                self.context.in_dataflow_scope |= cpa.is_dace_map_iterator(statement.iter, self.context.global_vars)
                 self._recurse(statement)
+                self.context.in_dataflow_scope = was_in_dataflow_scope
             elif isinstance(statement, ast.Return) and statement.value is not None:
                 if isinstance(statement.value, ast.Tuple):
-                    statement.value.elts = [self._flatten(e, hoisted, level="atom") for e in statement.value.elts]
+                    statement.value.elts = self._flatten_all(statement.value.elts, hoisted, "atom")
                 else:
                     statement.value = self._flatten(statement.value, hoisted, level="atom")
             else:
@@ -1498,6 +1715,77 @@ class ANFTransform(_BodyTransformer):
             _restore_expressions(statement, snapshot)
             return statement  # MarkOpaque handles it
         return hoisted + [statement] if hoisted else statement
+
+    def _flatten_assignment(self, statement: ast.Assign, hoisted: list[ast.stmt]) -> None:
+        """Flattens an assignment. Python evaluates the value before the parts of the target."""
+        target, value = statement.targets[0], statement.value
+        if cpa.is_unpacking(statement):
+            # A callback can call a Python function and unpack its result at once
+            is_callback = isinstance(value, ast.Call) and _is_python_callback_callee(
+                value.func, self.context.global_vars
+            )
+            value = self._flatten(value, hoisted, level="flat")
+            if not is_callback and not cpa.is_atom(value):
+                name = self.context.fresh_name("__unpack")
+                hoisted.append(_assign(name, value, statement))
+                value = _name_load(name, statement)
+            statement.value = value
+            return
+        operator = getattr(statement, "augmented_op", None)
+        if operator is not None and isinstance(value, ast.BinOp):
+            # The operand that reads the target. In a map, conflict resolution applies the update to the latest value,
+            # because its iterations have no order.
+            side = getattr(statement, "accumulator_side", "left")
+            later = [value.right] if side == "left" and not self.context.in_dataflow_scope else []
+            is_separate = self._have_effects(later) and not is_settled(value.left, self.context.global_vars)
+            value.left = self._flatten_part(value.left, hoisted, "operand", later)
+            value.right = self._flatten(value.right, hoisted, level="operand")
+            if is_separate:
+                # The statement does not read its target anymore
+                del statement.augmented_op
+                if hasattr(statement, "accumulator_side"):
+                    del statement.accumulator_side
+                else:
+                    statement.separate_update = operator
+        else:
+            statement.value = self._flatten_part(value, hoisted, "flat", [target])
+        statement.targets[0] = self._flatten_target(target, hoisted)
+
+    def _have_effects(self, expressions: list[ast.expr]) -> bool:
+        return any(may_have_effects(expression, self.context.global_vars) for expression in expressions)
+
+    def _keep_value(self, expr: ast.expr, hoisted: list[ast.stmt]) -> ast.expr:
+        """Assigns a flat expression to a temporary, if effects of later expressions could change its value."""
+        return expr if is_settled(expr, self.context.global_vars) else self._hoist(expr, hoisted)
+
+    def _flatten_part(
+        self, expr: ast.expr, hoisted: list[ast.stmt], level: str, later: list[ast.expr]
+    ) -> ast.expr:
+        """
+        Flattens a part of an expression or statement.
+
+        :param later: The original expressions of the other parts that Python evaluates after this one.
+        """
+        has_later_effects = self._have_effects(later)
+        result = self._flatten(expr, hoisted, level)
+        return self._keep_value(result, hoisted) if has_later_effects else result
+
+    def _flatten_all(self, expressions: list[ast.expr], hoisted: list[ast.stmt], level: str) -> list[ast.expr]:
+        """Flattens expressions that Python evaluates from left to right."""
+        return self._flatten_in_order(expressions, hoisted, lambda expr: self._flatten(expr, hoisted, level))
+
+    def _flatten_in_order(
+        self, expressions: list[ast.expr], hoisted: list[ast.stmt], flatten: Callable[[ast.expr], ast.expr]
+    ) -> list[ast.expr]:
+        """
+        Applies a function that flattens an expression to several expressions that Python evaluates from left to right.
+        """
+        has_effects = [self._have_effects([expression]) for expression in expressions]
+        result = []
+        for index, expression in enumerate(expressions):
+            flat = flatten(expression)
+            result.append(self._keep_value(flat, hoisted) if any(has_effects[index + 1 :]) else flat)
+        return result
 
     def _hoist(self, expr: ast.expr, hoisted: list[ast.stmt]) -> ast.Name:
         """
@@ -1521,6 +1809,11 @@ class ANFTransform(_BodyTransformer):
         """
         if isinstance(expr, ast.IfExp):
             return self._hoist_conditional(expr.test, expr.body, expr.orelse, hoisted)
+        bound = let_parts(expr)
+        if bound is not None:
+            for binding in bound[0]:
+                self._flatten(binding, hoisted, level="atom")
+            return self._flatten(bound[1], hoisted, level)
         if isinstance(expr, ast.NamedExpr):
             value = self._flatten(expr.value, hoisted, level="flat")
             hoisted.append(_assign(expr.target.id, value, expr))
@@ -1534,12 +1827,10 @@ class ANFTransform(_BodyTransformer):
             expr.operand = self._flatten(expr.operand, hoisted, level="atom" if level == "atom" else "operand")
             return expr
         if isinstance(expr, ast.BinOp):
-            expr.left = self._flatten(expr.left, hoisted, level="operand")
-            expr.right = self._flatten(expr.right, hoisted, level="operand")
+            expr.left, expr.right = self._flatten_all([expr.left, expr.right], hoisted, "operand")
             return expr if level not in ("atom", "operand") else self._hoist(expr, hoisted)
         if isinstance(expr, ast.Compare):
-            expr.left = self._flatten(expr.left, hoisted, level="operand")
-            expr.comparators = [self._flatten(c, hoisted, level="operand") for c in expr.comparators]
+            expr.left, *expr.comparators = self._flatten_all([expr.left, *expr.comparators], hoisted, "operand")
             return expr if level not in ("atom", "operand") else self._hoist(expr, hoisted)
         if isinstance(expr, ast.Subscript) and isinstance(expr.ctx, ast.Load):
             if not cpa.is_dataref(expr.value):
@@ -1547,6 +1838,8 @@ class ANFTransform(_BodyTransformer):
                 expr.value = self._flatten(expr.value, hoisted, level="atom")
             if not cpa.is_dataref(expr.value):
                 raise _ShortCircuitHazard
+            if self._have_effects([expr.slice]):
+                expr.value = self._keep_value(expr.value, hoisted)
             expr.slice = self._flatten_index(expr.slice, hoisted)
             return expr if level != "atom" else self._hoist(expr, hoisted)
         if isinstance(expr, ast.Call):
@@ -1558,24 +1851,36 @@ class ANFTransform(_BodyTransformer):
                 expr.func = self._as_dataref(expr.func, hoisted)
             if not cpa.is_atom(expr.func):
                 raise _ShortCircuitHazard
-            if astutils.rname(expr.func).startswith("numpy."):  # Accepts any sequence
-                expr.args = [self._hoist_comprehension(a, hoisted) for a in expr.args]
-            expr.args = [self._flatten_call_argument(a, hoisted) for a in expr.args]
-            for keyword in expr.keywords:
-                if keyword.arg is None:
-                    raise _ShortCircuitHazard
-                keyword.value = self._flatten_call_argument(keyword.value, hoisted)
+            if any(keyword.arg is None for keyword in expr.keywords):
+                raise _ShortCircuitHazard
+            accepts_sequences = astutils.rname(expr.func).startswith("numpy.")
+            count = len(expr.args)
+
+            def flatten_argument(argument: ast.expr) -> ast.expr:
+                if accepts_sequences:
+                    argument = self._hoist_comprehension(argument, hoisted)
+                return self._flatten_call_argument(argument, hoisted)
+
+            arguments = [*expr.args, *(keyword.value for keyword in expr.keywords)]
+            is_nested = isinstance(expr.func, ast.Attribute) and not isinstance(expr.func.value, ast.Name)
+            if is_nested and self._have_effects(arguments) and not is_settled(expr.func, self.context.global_vars):
+                expr.func.value = self._keep_value(expr.func.value, hoisted)
+            arguments = self._flatten_in_order(arguments, hoisted, flatten_argument)
+            expr.args = arguments[:count]
+            for keyword, value in zip(expr.keywords, arguments[count:]):
+                keyword.value = value
             return expr if level == "flat" else self._hoist(expr, hoisted)
         if isinstance(expr, (ast.List, ast.Tuple)) and isinstance(getattr(expr, "ctx", ast.Load()), ast.Load):
             # Literals of sequences are compile-time values and only need a name if they are not assigned directly
-            expr.elts = [self._flatten(element, hoisted, level="atom") for element in expr.elts]
+            expr.elts = self._flatten_all(expr.elts, hoisted, "atom")
             return expr if level == "flat" else self._hoist(expr, hoisted)
         if isinstance(expr, ast.Dict):
             # A key that is None represents ``**expansion``
             if any(key is None for key in expr.keys):
                 raise _ShortCircuitHazard
-            expr.keys = [self._flatten(key, hoisted, level="atom") for key in expr.keys]
-            expr.values = [self._flatten(value, hoisted, level="atom") for value in expr.values]
+            # Python evaluates each value directly after its key
+            items = self._flatten_all([each for item in zip(expr.keys, expr.values) for each in item], hoisted, "atom")
+            expr.keys, expr.values = items[::2], items[1::2]
             return expr if level == "flat" else self._hoist(expr, hoisted)
         if isinstance(expr, ast.Attribute) and not cpa.is_dataref(expr):
             # Nested structure members (``outer.inner.leaf``)
@@ -1590,9 +1895,15 @@ class ANFTransform(_BodyTransformer):
         if function is None:
             return self._flatten(expr, hoisted, level="atom")
         if function is range:
-            expr.args = [self._flatten(argument, hoisted, level="atom") for argument in expr.args]
+            expr.args = self._flatten_all(expr.args, hoisted, "atom")
         else:
-            expr.args = [self._flatten_iterable(argument, hoisted) for argument in expr.args]
+            has_effects = [self._have_effects([argument]) for argument in expr.args]
+            for index, argument in enumerate(expr.args):
+                flat = self._flatten_iterable(argument, hoisted)
+                # Nested functions such as ``range`` stay in the loop header, and only have atoms as arguments
+                is_object = iterators.iteration_function(flat, self.context.global_vars) is None
+                keep = is_object and any(has_effects[index + 1 :])
+                expr.args[index] = self._keep_value(flat, hoisted) if keep else flat
         for keyword in expr.keywords:
             keyword.value = self._flatten(keyword.value, hoisted, level="atom")
         return expr
@@ -1682,7 +1993,7 @@ class ANFTransform(_BodyTransformer):
         node = astutils.copy_tree(node)
         loop = ast.For(ast.Name(item, ast.Store()), ast.GeneratorExp(node.elt, node.generators), body, [])
         statements = [_located(loop, node)]
-        for each in (InlineGeneratorExpressions(), DesugarStatements(), NormalizeLoops()):
+        for each in (InlineGeneratorExpressions(), SplitComparisonChains(), DesugarStatements(), NormalizeLoops()):
             each.context = self.context
             statements = each._transform_body(statements)
         return self._transform_body(statements)
@@ -1725,6 +2036,8 @@ class ANFTransform(_BodyTransformer):
                 target.value = self._flatten(target.value, hoisted, level="atom")
                 for lifted in hoisted[already_hoisted:]:
                     lifted.aliasing_required = True
+            elif self._have_effects([target.slice]):
+                target.value = self._keep_value(target.value, hoisted)
             target.slice = self._flatten_index(target.slice, hoisted)
         return target
 
@@ -1756,30 +2069,43 @@ class ANFTransform(_BodyTransformer):
         symbols instead of scalars.
         """
         already_hoisted = len(hoisted)
-        result = self._flatten_index_parts(index, hoisted)
+        result = self._flatten_index_parts(index, hoisted, [])
         for lifted in hoisted[already_hoisted:]:
             lifted.index_temporary = True
         return result
 
-    def _flatten_index_parts(self, index: ast.expr, hoisted: list[ast.stmt]) -> ast.expr:
+    def _flatten_index_parts(self, index: ast.expr, hoisted: list[ast.stmt], later: list[ast.expr]) -> ast.expr:
+        """
+        Flattens all parts of an index.
+
+        :param later: The original expressions that Python evaluates after this part.
+        """
         if isinstance(index, ast.Tuple):
-            index.elts = [self._flatten_index_parts(e, hoisted) for e in index.elts]
+            elements = list(index.elts)
+            index.elts = [
+                self._flatten_index_parts(element, hoisted, [*elements[i + 1 :], *later])
+                for i, element in enumerate(elements)
+            ]
             return index
         if isinstance(index, ast.Slice):
-            for field in ("lower", "upper", "step"):
-                part = getattr(index, field)
-                if part is not None:
-                    setattr(index, field, self._flatten_index_expr(part, hoisted))
+            fields = [field for field in ("lower", "upper", "step") if getattr(index, field) is not None]
+            parts = [getattr(index, field) for field in fields]
+            for i, field in enumerate(fields):
+                setattr(index, field, self._flatten_index_expr(parts[i], hoisted, [*parts[i + 1 :], *later]))
             return index
-        return self._flatten_index_expr(index, hoisted)
+        return self._flatten_index_expr(index, hoisted, later)
 
-    def _flatten_index_expr(self, node: ast.expr, hoisted: list[ast.stmt]) -> ast.expr:
+    def _flatten_index_expr(self, node: ast.expr, hoisted: list[ast.stmt], later: list[ast.expr]) -> ast.expr:
         """Flattens the operands of an index expression. A binary operation itself stays, as in ``A[i + 1]``."""
+        has_later_effects = self._have_effects(later)
         if isinstance(node, ast.BinOp):
-            node.left = self._flatten_operand(node.left, hoisted)
-            node.right = self._flatten_operand(node.right, hoisted)
-            return node
-        return self._flatten_operand(node, hoisted)
+            operands = [node.left, node.right]
+            node.left, node.right = self._flatten_in_order(
+                operands, hoisted, lambda operand: self._flatten_operand(operand, hoisted)
+            )
+        else:
+            node = self._flatten_operand(node, hoisted)
+        return self._keep_value(node, hoisted) if has_later_effects else node
 
     def _flatten_operand(self, node: ast.expr, hoisted: list[ast.stmt]) -> ast.expr:
         """Flattens an expression in an index to an operand. Data subscripts (``columns[j]``) stay in place."""

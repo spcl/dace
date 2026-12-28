@@ -17,6 +17,7 @@ Arrays are passed by reference and the called functions may modify them, unless 
 
 import ast
 import builtins
+import operator
 import types
 from typing import Any
 
@@ -47,6 +48,23 @@ MODIFYING_FUNCTIONS = frozenset(
 #: Reasons for a callback that assigns arrays of different shapes to one name
 _CHANGING_SHAPES = ("[loop-stability]", "[join-merge]")
 
+#: What Python calls for augmented assignments
+_IN_PLACE_OPERATORS = {
+    ast.Add: operator.iadd,
+    ast.Sub: operator.isub,
+    ast.Mult: operator.imul,
+    ast.MatMult: operator.imatmul,
+    ast.Div: operator.itruediv,
+    ast.FloorDiv: operator.ifloordiv,
+    ast.Mod: operator.imod,
+    ast.Pow: operator.ipow,
+    ast.LShift: operator.ilshift,
+    ast.RShift: operator.irshift,
+    ast.BitOr: operator.ior,
+    ast.BitXor: operator.ixor,
+    ast.BitAnd: operator.iand,
+}
+
 #: Names in explicit dataflow, which has a different meaning if Python runs it
 _EXPLICIT_DATAFLOW = frozenset({"tasklet", "consume", "mapscope", "consumescope"})
 
@@ -62,7 +80,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
             _leave_program(state)
             return
     _report_callback(statement, state)
-    statements = [_check_length(_reconstitute_source(original, state)) for original in statement.originals]
+    statements = [_reconstitute_source(original, state) for original in statement.originals]
     flow = name_flow(statements)
 
     # Conditionally assigned names keep their value, or are None if they had none
@@ -124,18 +142,6 @@ def _leave_program(state: LoweringState) -> None:
     """
     if not state.emitter.in_dataflow_scope and not state.context.return_prefix:
         state.emitter.emit(tn.ReturnNode())
-
-
-def _check_length(statement: ast.stmt) -> ast.stmt:
-    """Raises an exception in a callback if a sequence to unpack (``a, b = f()``) does not have the right length."""
-    length = getattr(statement, "unpacked_length", None)
-    if length is None:
-        return statement
-    names = [f"__element{i}" for i in range(length)]
-    code = f"[({', '.join(names)},) for ({', '.join(names)},) in (__value,)][0]"
-    value = ast.parse(code, mode="eval").body
-    statement.value = astutils.ASTFindReplace({"__value": statement.value}).visit(value)
-    return ast.fix_missing_locations(statement)
 
 
 def _separate_array(name: str, is_read: bool, state: LoweringState) -> None:
@@ -621,22 +627,30 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
     - Objects that preprocessing embedded as constants become names again.
     - Markers of canonicalization, such as :class:`OpaqueStmt`, become their original statements.
     - Fields of containers with a struct type (``a.x``) become subscripts (``a['x']``), as in NumPy.
-    - ``A = A + b`` becomes ``A += b`` if it was one, since Python updates an array ``A`` in place.
+    - ``A = A + b`` becomes ``A += b`` if it was one, since Python updates an array ``A`` in place. If canonicalization
+      had to read ``A`` before (``t = A; A = t + b``), it becomes ``A = operator.iadd(t, b)``.
     """
     from dace.frontend.python.nextgen.canonical.cpa import ExplicitTasklet, NamedRegionStmt, OpaqueStmt
     from dace.frontend.python.nextgen.semantics.inferred import is_literal_constant
 
     class _Restorer(ast.NodeTransformer):
         def visit_Assign(self, node: ast.Assign) -> ast.stmt:
-            operator, value = getattr(node, "augmented_op", None), node.value
+            update, value = getattr(node, "augmented_op", None), node.value
             self.generic_visit(node)
-            if operator is None or hasattr(node, "accumulator_side"):
+            separate = getattr(node, "separate_update", None)
+            if separate is not None and isinstance(node.value, ast.BinOp):
+                # The previous value was read before a function call, and may be an object that changes in place
+                function = _constant_reference(_IN_PLACE_OPERATORS[type(separate)], state)
+                arguments = [node.value.left, node.value.right]
+                node.value = ast.Call(func=ast.Name(id=function, ctx=ast.Load()), args=arguments, keywords=[])
+                return node
+            if update is None or hasattr(node, "accumulator_side"):
                 return node  # Not an augmented assignment in the program (``A = A + x``)
-            if not isinstance(value, ast.BinOp) or type(value.op) is not type(operator):
+            if not isinstance(value, ast.BinOp) or type(value.op) is not type(update):
                 return node
             if astutils.unparse(value.left) != astutils.unparse(node.targets[0]):
                 return node
-            return ast.copy_location(ast.AugAssign(target=node.targets[0], op=operator, value=value.right), node)
+            return ast.copy_location(ast.AugAssign(target=node.targets[0], op=update, value=value.right), node)
 
         def visit_Attribute(self, node: ast.Attribute) -> ast.expr:
             # In Python, fields of these containers are not attributes, and the error could not leave the callback

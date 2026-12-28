@@ -123,7 +123,11 @@ def data_sourced_scalar_names(body: list[ast.stmt]) -> set[str]:
     sourced: set[str] = set()
     for statement in body:
         for node in ast.walk(statement):
-            if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Subscript):
+            if not isinstance(node, ast.Assign):
+                continue
+            if cpa.is_unpacking(node):  # Reads the elements of an array
+                sourced.update(target.id for target in node.targets[0].elts)
+            if not isinstance(node.value, ast.Subscript):
                 continue
             for target in node.targets:
                 if isinstance(target, ast.Name):

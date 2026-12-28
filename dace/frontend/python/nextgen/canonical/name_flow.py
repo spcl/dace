@@ -184,6 +184,16 @@ class _NameFlowVisitor(ast.NodeVisitor):
         connections = tasklet_connections(node)
         self.reads |= connections.reads
         self.modified |= connections.modified
+        local = {node.element, node.pe_index} if isinstance(node, cpa.ExplicitConsume) else set()
+        # The code and the memlets (``local << A[i]``) can also use variables and symbols of the program
+        for statement in node.statements:
+            memlet = statement.value if isinstance(statement, ast.Expr) else None
+            if isinstance(memlet, ast.BinOp) and isinstance(memlet.op, (ast.LShift, ast.RShift)):
+                if isinstance(memlet.left, ast.Name):
+                    local.add(memlet.left.id)
+        inner = _NameFlowVisitor()
+        inner.visit_all(node.statements)
+        self.reads |= inner.reads - inner.bound - local - connections.modified
 
     visit_ExplicitTasklet = _visit_dataflow
 
@@ -193,6 +203,3 @@ class _NameFlowVisitor(ast.NodeVisitor):
             self._visit_scope((node.element, node.pe_index), node.statements)
         else:
             self._visit_dataflow(node)
-
-    def visit_NamedRegionStmt(self, node: cpa.NamedRegionStmt) -> None:
-        self.visit_all(node.body)

@@ -12,7 +12,7 @@ import inspect
 import types
 from typing import Any
 
-from dace.frontend.python import astutils
+from dace.frontend.python import astutils, iterators
 from dace.frontend.python.nextgen.canonical.cpa import exits_loop
 
 #: Statements that an inlined generator can contain
@@ -82,7 +82,10 @@ class GeneratorInliner(ast.NodeTransformer):
         names = {name: ast.Name(prefix + name) for name in function.__code__.co_varnames}
         names.update({name: ast.Name(new_name) for name, new_name in global_names.items()})
         body: list[ast.stmt] = []
-        for name, value in bound.arguments.items():
+        # Python evaluates the arguments in the order of the call
+        order = [id(value) for value in (*arguments[0], *arguments[1].values())]
+        in_order = sorted(bound.arguments.items(), key=lambda item: order.index(id(item[1])) if id(item[1]) in order else -1)
+        for name, value in in_order:
             if value is not None and value is instance:
                 names[name] = node.iter.func.value if isinstance(node.iter, ast.Call) else node.iter
             else:
@@ -105,10 +108,10 @@ class GeneratorInliner(ast.NodeTransformer):
         keywords: dict[str, Any] = {}
         try:
             if isinstance(node, ast.Call):
-                function = astutils.evalnode(node.func, self.global_vars)
+                function = self._closure_value(node.func)
                 positional, keywords = list(node.args), {keyword.arg: keyword.value for keyword in node.keywords}
             else:
-                value = astutils.evalnode(node, self.global_vars)
+                value = self._closure_value(node)
                 function = types.MethodType(type(value).__iter__, value)
         except Exception:  # Not known before the program runs, or not an iterable object
             return None, None, ([], {})
@@ -117,6 +120,21 @@ class GeneratorInliner(ast.NodeTransformer):
         if isinstance(function, types.MethodType):
             return function.__func__, function.__self__, ([function.__self__, *positional], keywords)
         return function, None, (positional, keywords)
+
+    def _closure_value(self, node: ast.expr) -> Any:
+        """
+        The object that a name or an attribute refers to. Other expressions, such as the call in ``f().items()``, must
+        not be evaluated here, as the program evaluates them when it runs.
+
+        :raises NameError: If the object is only known when the program runs.
+        """
+        root = node
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        value = iterators.closure_value(node, self.global_vars)
+        if value is iterators.UNRESOLVED or (isinstance(root, ast.Name) and root.id in self.local_names):
+            raise NameError(ast.unparse(node))
+        return value
 
     def _can_inline(self, function: Any, tree: ast.FunctionDef, loop: ast.For) -> bool:
         """Whether the code of a generator can be lowered, and has the same meaning if it is inlined."""
