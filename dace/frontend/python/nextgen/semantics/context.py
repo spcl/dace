@@ -392,6 +392,8 @@ class ProgramContext:
         #: :func:`~dace.frontend.python.nextgen.lowering.mechanisms.reachable_arrays.connect_accessed_arrays`)
         self.callback_accesses: list[tuple[Any, list[tuple[Any, ...] | None]]] = []
 
+        self.escaped_containers: set[str] = set()  #: See :meth:`record_escape`
+
         self._name_counter = 0
         self._map_label_counters: dict[str, int] = {}
 
@@ -559,6 +561,18 @@ class ProgramContext:
         if not descriptor.transient:
             return True
         return any(name != source_name and binding.container == container for name, binding in self.bindings.items())
+
+    def record_escape(self, container: str) -> None:
+        """
+        Records that a callback received an array of the program, so that a Python object can refer to it from now on.
+        Assigning a new value to its name must not overwrite it.
+        """
+        # TODO(WP1): Record this in the alias registry, including the arrays that views refer to
+        self.escaped_containers.add(container)
+
+    def is_escaped_array(self, source_name: str) -> bool:
+        """Whether a Python object can refer to the array that a name refers to (see :meth:`record_escape`)."""
+        return self.bindings[source_name].container in self.escaped_containers
 
     def static_value_of(self, source_name: str) -> StaticSequence | None:
         """Return the static value a name is bound to, if any."""

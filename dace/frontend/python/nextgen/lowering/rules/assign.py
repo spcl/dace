@@ -854,10 +854,11 @@ def _check_type_of_update(existing: data.Data, inferred: Inferred, statement: as
 
 def _is_shared_array(name: str, statement: ast.Assign, state: LoweringState) -> bool:
     """
-    Whether an array is visible outside of the program, or another name refers to it, so that assigning a new value to a
-    name must not overwrite it.
+    Whether an array is visible outside of the program, or another name or a Python object refers to it, so that assigning
+    a new value to a name must not overwrite it.
     """
-    return not _updates_in_place(statement) and state.context.is_shared_array(name)
+    context = state.context
+    return not _updates_in_place(statement) and (context.is_shared_array(name) or context.is_escaped_array(name))
 
 
 def _is_literal(inferred: Inferred) -> bool:

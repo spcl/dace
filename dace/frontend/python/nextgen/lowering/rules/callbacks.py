@@ -145,6 +145,9 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         previous = node
     if accesses:
         state.context.callback_accesses.append((previous, accesses))
+    for container in inputs.containers.values():
+        if type(state.context.containers[container]) is data.Array:
+            state.context.record_escape(container)
 
     if statement.always_raises:
         _leave_program(state)
