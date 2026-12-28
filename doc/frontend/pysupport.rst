@@ -225,7 +225,10 @@ Supported with the same constraints for targets as in assignment statements.
 
 7.2.2 Annotated assignment statements:
 
-Supported. The annotation determines the type of the underlying data container.
+Supported. A DaCe type (``x: dace.float32 = 0``, ``x: dace.float64[20]``) determines the type of the underlying data
+container, and the values that are assigned to the name are converted to it. Python ignores other annotations, such as
+``x: int = 0``, and so do programs: the type of the name is the type of its value. They are only used for the results of
+callbacks, whose type is not known otherwise (``x: float = f(a)``).
 
 Note that annotated assignments to *compile-time constants* in the closure are
 rejected by ``DisallowedAssignmentChecker`` during preprocessing.
