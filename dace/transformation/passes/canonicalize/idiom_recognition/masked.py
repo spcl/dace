@@ -149,6 +149,32 @@ def readers_follow_writer(
     return write_state not in readers and all(write_state in dominators.get(state, ()) for state in readers)
 
 
+def carried_scalars(
+    states: list[SDFGState], dominators: dict[ControlFlowBlock, set[ControlFlowBlock]]
+) -> OrderedSet[str]:
+    """The transient scalars ``states`` write and may read (or add to by WCR) before they wrote them: their value
+    comes from an earlier run of the guarded body."""
+    written: dict[str, list[SDFGState]] = {}
+    read: list[tuple[str, SDFGState]] = []
+    for state in states:
+        read += [(name, state) for name in sorted(loop_analysis.upward_exposed_reads(state))]
+        for node in state.data_nodes():
+            for edge in state.in_edges(node):
+                if edge.data.wcr is not None:
+                    read.append((node.data, state))
+                elif not edge.data.is_empty():
+                    written.setdefault(node.data, []).append(state)
+    arrays = states[0].sdfg.arrays
+    return OrderedSet(
+        name
+        for name, state in read
+        if arrays[name].transient
+        and arrays[name].total_size == 1
+        and name in written
+        and not any(writer is not state and writer in dominators.get(state, ()) for writer in written[name])
+    )
+
+
 #: Per SDFG, its interstate edges by the symbol they assign, and the dominators of its blocks
 GuardFlow = dict[SDFG, tuple[dict[str, list[Any]], dict[ControlFlowBlock, set[ControlFlowBlock]]]]
 
@@ -279,6 +305,7 @@ def vanishes(
     loaded: set[str],
     assigned: dict[str, sympy.Basic] | None = None,
     written: set[str] | None = None,
+    carried: OrderedSet[str] | None = None,
 ) -> bool:
     """Whether every store in ``state`` keeps its element when the coefficient is zero; a loaded index is read
     only when access-checked (:func:`access_checked`). A copy that does not say what it reads or writes may not."""
@@ -302,7 +329,8 @@ def vanishes(
         return False  # a map, nested SDFG or library node: not checked
     for node in state.data_nodes():
         desc = state.sdfg.arrays[node.data]
-        if not is_written(state, node) or (desc.transient and desc.total_size == 1):
+        staged_scalar = desc.transient and desc.total_size == 1 and node.data not in (carried or ())
+        if not is_written(state, node) or staged_scalar:
             continue  # a read, or a staged value
         for edge in state.in_edges(node):
             if edge.data.is_empty():
@@ -535,7 +563,8 @@ def unguard(sdfg: SDFG, cond: ConditionalBlock, flow: GuardFlow) -> ControlFlowR
     assigned = {
         name: symbolic.pystr_to_symbolic(value) for edge in in_edges for name, value in edge.data.assignments.items()
     }
-    if not all(vanishes(state, coeff, staged, loaded, assigned, written) for state in states):
+    carried = carried_scalars(states, flow_of(sdfg, flow)[1])
+    if not all(vanishes(state, coeff, staged, loaded, assigned, written, carried) for state in states):
         return None
     if any(node.data == coeff[0] and is_written(state, node) for state in states for node in state.data_nodes()):
         return None  # the body writes the coefficient array
