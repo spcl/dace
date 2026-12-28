@@ -254,6 +254,29 @@ def test_gemver_matvecs_are_lifted_and_overwrite_their_outputs():
         assert np.allclose(args[k], ref[k]), k
 
 
+@dace.program
+def diagonal_zero_then_matmul(A: dace.float64[N, N], B: dace.float64[N, N], C: dace.float64[N, N]):
+    for i in dace.map[0:N]:
+        C[i, i] = 0.0
+    for i in range(N):
+        for j in range(N):
+            for k in range(N):
+                C[i, j] += A[i, k] * B[k, j]
+
+
+# Reproducer (never remove): a zeroed diagonal counted as a zeroed matrix, so beta went to 0 (canonicalize review)
+def test_a_zeroed_diagonal_is_folded_onto():
+    sdfg = diagonal_zero_then_matmul.to_sdfg(simplify=True)
+    LiftContractions().apply_pass(sdfg, {})
+    rng = np.random.default_rng(0)
+    a, b, c = rng.random((5, 5)), rng.random((5, 5)), rng.random((5, 5))
+    want = c.copy()
+    np.fill_diagonal(want, 0.0)
+    want += a @ b
+    sdfg(A=a, B=b, C=c, N=5)
+    np.testing.assert_allclose(c, want, rtol=1e-12)
+
+
 if __name__ == "__main__":
     test_zero_fill_ahead_of_the_sum_becomes_an_overwrite()
     test_observed_zeros_stay_and_the_sum_still_overwrites()
@@ -263,3 +286,4 @@ if __name__ == "__main__":
     test_zeros_ahead_of_an_accumulate_loop_become_an_overwrite()
     test_strided_zeros_ahead_of_an_accumulate_loop_are_folded_onto()
     test_gemver_matvecs_are_lifted_and_overwrite_their_outputs()
+    test_a_zeroed_diagonal_is_folded_onto()

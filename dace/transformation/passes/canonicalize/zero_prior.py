@@ -11,6 +11,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState
 from dace.sdfg.utils import data_in_edges
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize.dead_stores import certain_boxes
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest, replace_loop_with_state
 
 
@@ -142,6 +143,10 @@ def zero_store(state: SDFGState, node: nodes.AccessNode) -> ZeroStore | None:
     if state.out_degree(tasklet) != 1 or any(not e.data.is_empty() for e in state.in_edges(tasklet)):
         return None
     if not is_zero_tasklet(tasklet):
+        return None
+    # The exit's memlet bounds the stores: a map storing a diagonal or every other element zeroes only those
+    facts = state.sdfg.facts()
+    if not any(box.covers_precise(edge.data.subset, facts) for box in certain_boxes(state, edge)):
         return None
     return ZeroStore(state, node, tasklet, edge.data.subset, observed)
 
