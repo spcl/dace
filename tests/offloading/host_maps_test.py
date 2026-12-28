@@ -169,6 +169,45 @@ def test_a_map_around_a_callback_becomes_a_loop():
     assert not map_schedules(sdfg) and loop_variables(sdfg) == ["i"]
 
 
+def callback_beside_kernels_sdfg() -> dace.SDFG:
+    """``B = 2 * A; B[1] = host_only(B[0]); A = B`` in one state, a kernel on each side of the callback."""
+    sdfg = dace.SDFG("callback_beside_kernels")
+    for name in "AB":
+        sdfg.add_array(name, [8], dace.float64)
+    sdfg.add_symbol("host_only", dace.dtypes.callback(dace.float64, dace.float64))
+    state = sdfg.add_state()
+    task = state.add_tasklet("call_host", ["__inp"], ["__out"], "__out = host_only(__inp)")
+    for name, source, target in (("before", "A", "B"), ("after", "B", "A")):
+        access = state.add_access("B")
+        state.add_mapped_tasklet(
+            name,
+            {"i": "0:8"},
+            {"a": dace.Memlet(f"{source}[i]")},
+            "o = 2 * a",
+            {"o": dace.Memlet(f"{target}[i]")},
+            input_nodes={"B": access},
+            output_nodes={"B": access},
+            external_edges=True,
+        )
+        if name == "before":
+            state.add_edge(access, None, task, "__inp", dace.Memlet("B[0]"))
+        else:
+            state.add_edge(task, "__out", access, None, dace.Memlet("B[1]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): the placement never settled on a callback and a kernel with a common array (#2553)
+def test_a_callback_beside_kernels_reads_and_writes_host_memory():
+    sdfg = callback_beside_kernels_sdfg()
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    ((task, state),) = [(n, s) for n, s in sdfg.all_nodes_recursive() if n.label == "call_host"]
+    assert state.entry_node(task) is None
+    assert all(sdfg.arrays[e.data.data].storage == dace.StorageType.Default for e in state.all_edges(task))
+    assert list(map_schedules(sdfg).values()) == [dace.ScheduleType.GPU_Device] * 2
+
+
 def test_a_sequential_scan_in_a_loop_region_is_not_offloaded():
     """``__1d_scan`` carries its value across iterations, so nothing in it becomes a map or a kernel."""
     sdfg = dace.SDFG("scan_1d")
@@ -246,6 +285,7 @@ if __name__ == "__main__":
     test_host_maps_rejects_anything_that_is_not_a_list_of_labels()
     test_a_frontend_callback_is_never_offloaded()
     test_a_map_around_a_callback_becomes_a_loop()
+    test_a_callback_beside_kernels_reads_and_writes_host_memory()
     test_a_sequential_scan_in_a_loop_region_is_not_offloaded()
     test_a_named_host_map_hands_its_kernels_device_memory()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":

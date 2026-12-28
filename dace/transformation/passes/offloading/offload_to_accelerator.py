@@ -10,6 +10,7 @@ from dace.sdfg.memlet_utils import memlet_to_map
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, UnstructuredControlFlow
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes import FoldConstantTables, FullMapFusion
+from dace.transformation.passes.offloading.isolate_callbacks import IsolateCallbacks
 from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
 from dace.transformation.passes.offloading.locations import Locations, Wants
 from dace.transformation.passes.offloading.nested_bodies import prepare_body
@@ -43,7 +44,7 @@ class OffloadToAccelerator(ppl.Pass):
         return False
 
     def depends_on(self) -> OrderedSet[type[ppl.Pass]]:
-        return OrderedSet([ControlFlowRaising, LaunchingMapsToLoops])
+        return OrderedSet([ControlFlowRaising, LaunchingMapsToLoops, IsolateCallbacks])
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> OrderedSet[str] | None:
         """

@@ -16,14 +16,11 @@ from dace.sdfg.graph import MultiConnectorEdge
 def wrap_host_code(sdfg: SDFG, state: SDFGState) -> None:
     """Wrap every partition of ``state`` between its device work that touches an array in a size-1 map.
 
-    Kernels and nested SDFGs launching kernels bound the partitions, and so does a callback, which only the host can
-    run.
+    Kernels and nested SDFGs launching kernels bound the partitions.
     """
     top_level = state.scope_children()[None]
     boundary = OrderedSet(node for node in top_level if helpers.is_device_work(node))
     boundary |= OrderedSet(state.exit_node(node) for node in boundary if isinstance(node, nodes.MapEntry))
-    callbacks = helpers.callback_symbol_names(sdfg)
-    boundary |= OrderedSet(node for node in top_level if helpers.is_callback_tasklet(node, callbacks))
 
     for partition in partitions(state, boundary):
         peel_outer_access_nodes(state, partition)
