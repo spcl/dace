@@ -265,3 +265,22 @@ if __name__ == "__main__":
     test_a_scalar_multi_bumped_counter_closes()
     test_an_ssa_intermediate_read_before_its_assignment_is_not_collapsed()
     test_an_ssa_intermediate_read_after_the_loop_is_not_collapsed()
+
+
+@dace.program
+def running_sum_a_condition_reads(a: dace.float64[8], b: dace.float64[8], out: dace.float64[1]):
+    acc = 0.0
+    for i in range(8):
+        acc = acc + a[i]
+        b[i] = acc
+    if acc > 5:
+        out[0] = 1.0
+
+
+def test_a_scan_writes_back_the_total_a_later_condition_reads():
+    sdfg = running_sum_a_condition_reads.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True)
+    a, b, out = np.arange(8.0), np.zeros(8), np.zeros(1)
+    sdfg(a=a, b=b, out=out)
+    assert np.array_equal(b, np.cumsum(a))
+    assert out[0] == 1

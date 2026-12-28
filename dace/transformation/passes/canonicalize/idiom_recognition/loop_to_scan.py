@@ -466,7 +466,7 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
         if not all(_same_other_indices(s[3], w_others) and s[2] == w_axis for s in accumulates):
             continue
         # The accumulates keep adding onto the slot, but into the delta buffer: its other reads would see the delta.
-        if _read_survives_rewrite(loop, sdfg, {carrier}, [s[7] for s in sites]):
+        if _read_survives_rewrite(loop, {carrier}, [s[7] for s in sites]):
             continue
         return _CompositeBodyScan(
             out_name=carrier,
