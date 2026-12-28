@@ -193,10 +193,21 @@ def line(a: dace.float64[NI], b: dace.float64[NI]):
         b[i] = 2.0 * a[i]
 
 
+@dace.program
+def single_plane(a: dace.float32[NI, NJ], b: dace.float32[NI, NJ]):
+    for i, j in dace.map[0:NI, 0:NJ]:
+        b[i, j] = a[i, j] * dace.float32(2.0)
+
+
 @pytest.mark.parametrize(
     "program, scalar, widened",
-    [(cube, [16, 8, 4], [8, 8, 8]), (short_rows, [64, 1, 1], [32, 2, 1]), (line, [256, 1, 1], [128, 1, 1])],
-    ids=["cube", "literal_x_extent", "line"],
+    [
+        (cube, [16, 8, 4], [8, 8, 8]),
+        (short_rows, [64, 1, 1], [32, 2, 1]),
+        (line, [256, 1, 1], [128, 1, 1]),
+        (single_plane, [16, 16, 1], [8, 32, 1]),
+    ],
+    ids=["cube", "literal_x_extent", "line", "four_byte_plane"],
 )
 def test_a_widened_block_spans_the_elements_the_unwidened_one_did(program, scalar, widened):
     # Reproducer (never remove): a widened block kept its x threads and spanned twice the elements (hdiff)
@@ -209,7 +220,8 @@ def test_a_widened_block_spans_the_elements_the_unwidened_one_did(program, scala
         ]
         assert kernel.map.gpu_block_size == scalar
         AutoSpecializeKernels().apply_pass(sdfg, {})
-    assert kernel_steps(sdfg) == [2]
+    assert kernel_steps(sdfg) == [16 // sdfg.arrays["a"].dtype.bytes]
+    # Reproducer (never remove): 4 threads of 16 bytes walked 64 bytes of each of 64 rows (floyd_warshall)
     assert kernel.map.gpu_block_size == widened
 
 
@@ -528,6 +540,7 @@ if __name__ == "__main__":
     test_a_widened_block_spans_the_elements_the_unwidened_one_did(cube, [16, 8, 4], [8, 8, 8])
     test_a_widened_block_spans_the_elements_the_unwidened_one_did(short_rows, [64, 1, 1], [32, 2, 1])
     test_a_widened_block_spans_the_elements_the_unwidened_one_did(line, [256, 1, 1], [128, 1, 1])
+    test_a_widened_block_spans_the_elements_the_unwidened_one_did(single_plane, [16, 16, 1], [8, 32, 1])
     test_a_coarsened_kernel_is_reported()
     test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported()
     test_a_copy_inside_one_array_is_out_of_scope()
