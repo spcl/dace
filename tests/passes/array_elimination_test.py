@@ -600,6 +600,33 @@ def test_a_snapshot_stays_when_its_source_is_rewritten_and_read_again(fold_order
     assert np.array_equal(D, np.arange(4.0))
 
 
+@pytest.mark.parametrize("fold_ordered_copies", [False, True])
+def test_a_buffer_flushed_into_an_array_read_again_folds_when_the_old_value_is_read_first(fold_ordered_copies):
+    sdfg = dace.SDFG(f"flush_and_read_{fold_ordered_copies}")
+    for name in "AE":
+        sdfg.add_array(name, [4], dace.float64)
+    sdfg.add_transient("B", [4], dace.float64)
+    state = sdfg.add_state()
+
+    def mapped(label, source, target, code, read):
+        write = state.add_access(target)
+        state.add_mapped_tasklet(label, {"i": "0:4"}, {"x": dace.Memlet(f"{source}[i]")}, code,
+                                 {"y": dace.Memlet(f"{target}[i]")}, input_nodes={source: read},
+                                 output_nodes={target: write}, external_edges=True)  # fmt: skip
+        return write
+
+    buffer = mapped("double", "A", "B", "y = x * 2", state.add_access("A"))
+    rewritten = state.add_access("A")
+    state.add_nedge(buffer, rewritten, dace.Memlet("B[0:4]"))
+    mapped("out", "A", "E", "y = x + 1", rewritten)
+
+    Pipeline([ArrayElimination(fold_ordered_copies=fold_ordered_copies)]).apply_pass(sdfg, {})
+    assert "B" not in sdfg.arrays
+    A, E = np.arange(4.0), np.zeros(4)
+    sdfg(A=A, E=E)
+    assert np.array_equal(A, 2 * np.arange(4.0)) and np.array_equal(E, A + 1)
+
+
 if __name__ == "__main__":
     test_redundant_simple()
     test_merge_simple()
@@ -615,3 +642,5 @@ if __name__ == "__main__":
     test_a_stepped_copy_back_is_not_an_in_place_update()
     test_a_snapshot_stays_when_its_source_is_rewritten_and_read_again(False)
     test_a_snapshot_stays_when_its_source_is_rewritten_and_read_again(True)
+    test_a_buffer_flushed_into_an_array_read_again_folds_when_the_old_value_is_read_first(False)
+    test_a_buffer_flushed_into_an_array_read_again_folds_when_the_old_value_is_read_first(True)
