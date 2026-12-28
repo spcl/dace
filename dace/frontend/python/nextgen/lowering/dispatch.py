@@ -9,13 +9,14 @@ statement. Expressions with operands of unknown type run in the interpreter (see
 """
 
 import ast
+import contextlib
 
 from dace import dtypes
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.common import (
     UnsupportedFeatureError,
 )
-from dace.frontend.python.nextgen.lowering import fallback, normalize, replacement_calls
+from dace.frontend.python.nextgen.lowering import normalize, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
 )
@@ -37,17 +38,15 @@ def lower_computation(
 
     :param wcr: Conflict-resolution lambda for the write, when the statement is an accumulation inside a dataflow scope.
     """
-    try:
+    # A ``return`` statement also has to end the program after the callback, so it becomes a callback as a whole
+    with contextlib.nullcontext() if isinstance(statement, ast.Return) else state.attempt(statement):
         value = static_values.fold_static_subscripts(value, state)
         python_object = python_object_operand(value, state)
         if python_object is not None:
             opaque_values.reject_opaque_slice(value, statement, state)
             reason = f'the type of "{state.context.describe_expression(python_object)}" is not known'
-            fallback.fallback_to_callback(statement, state, reason, category="pyobject-propagation")
-            return
+            raise UnsupportedFeatureError(reason, category="pyobject-propagation")
         compute(target, value, statement, state, wcr)
-    except UnsupportedFeatureError as reason:
-        fallback.fallback_to_callback(statement, state, reason)
 
 
 def compute(

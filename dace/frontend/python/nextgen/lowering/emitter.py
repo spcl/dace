@@ -7,11 +7,12 @@ import itertools
 import warnings
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any, NamedTuple
+from typing import Any
 
 from dace import dtypes, subsets, symbolic
 from dace.frontend.python.common import CallbackNotAllowedError, DaceSyntaxError
 from dace.frontend.python.nextgen.common import TreeVerificationError
+from dace.frontend.python.nextgen.semantics.revisions import Observed, Revision, observed
 from dace.frontend.python.preprocessing import ModuloConverter
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -81,18 +82,18 @@ def _to_sdfg_semantics(node: tn.ScheduleTreeNode) -> None:
         node.node.consume.condition = _convert_modulo(node.node.consume.condition)
 
 
-class Checkpoint(NamedTuple):
-    """A point in the lowering of a scope."""
-
-    position: int  #: The number of nodes in the scope
-    warnings: int  #: The number of warnings
-    rejected_callbacks: int  #: The number of callbacks that are not allowed
-
-
-class TreeEmitter:
+class TreeEmitter(Observed):
     """Appends frontend-legal nodes to the current scope of a schedule tree."""
 
-    def __init__(self, root: tn.ScheduleTreeRoot):
+    _unrecorded = frozenset({"root", "_scope_stack"})  # Scopes are left on every path
+
+    def __init__(self, root: tn.ScheduleTreeRoot, revision: Revision | None = None):
+        """
+        :param root: The tree.
+        :param revision: Records the changes of the context and the emitter, or None if nothing can be discarded.
+        """
+        self.revision = revision or Revision()
+        root.callback_mapping = observed(self.revision, root.callback_mapping)
         self.root = root
         self._scope_stack: list[tn.ScheduleTreeScope] = [root]
         #: The innermost dataflow scope in which each container was created, if any
@@ -266,14 +267,11 @@ class TreeEmitter:
         if self._rejected_callbacks:
             raise CallbackNotAllowedError("\n".join(dict.fromkeys(self._rejected_callbacks)))
 
-    def checkpoint(self) -> Checkpoint:
-        """Returns a mark for the current scope (see :meth:`rollback`)."""
-        return Checkpoint(len(self.current_scope.children), len(self._warnings), len(self._rejected_callbacks))
+    @property
+    def position(self) -> int:
+        """The number of nodes in the current scope."""
+        return len(self.current_scope.children)
 
-    def rollback(self, mark: Checkpoint) -> None:
-        """
-        Discards the nodes that were emitted into the current scope after a checkpoint, but keeps their containers.
-        """
-        del self.current_scope.children[mark.position :]
-        del self._warnings[mark.warnings :]
-        del self._rejected_callbacks[mark.rejected_callbacks :]
+    def discard_nodes(self, position: int) -> None:
+        """Removes the nodes at the end of the current scope. Only transactions should use this method."""
+        del self.current_scope.children[position:]

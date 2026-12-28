@@ -61,11 +61,11 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
     if calls.is_sdfg_convertible(callee):
         calls.lower_nested_call(target, call, callee, statement, state)
         return
-    try:
+    with state.attempt(statement, keep_type=True) as attempt:
         if _lower_registry_call(target, call, qualname, statement, state):
             return
-    except UnsupportedFeatureError as reason:
-        fallback.fallback_to_callback(statement, state, reason)
+        attempt.rollback()
+    if attempt.failed:
         return
     category = _call_gap_category(call, qualname, state)
     error = state.context.replacement_results.errors.get(qualname)
@@ -124,10 +124,17 @@ def _promote_scalar_arguments(call: ast.Call, state: LoweringState) -> Inferred 
     if not candidates:
         return None
 
-    mark = state.emitter.checkpoint()
-    before = state.context.snapshot()
-    restore_from = len(state.promoted_scalars)
-    defined: list[tuple[str, str]] = []
+    with state.transaction() as transaction:
+        inferred = _infer_with_symbols(call, candidates, state)
+        if inferred is None:
+            transaction.rollback()
+        return inferred
+
+
+def _infer_with_symbols(
+    call: ast.Call, candidates: list[tuple[str, DataAccess]], state: LoweringState
+) -> Inferred | None:
+    """Defines a symbol for each candidate (see :func:`_promote_scalar_arguments`)."""
     promoted = False
     for name, access in candidates:
         read = scalar_read_expression(access, state)
@@ -140,7 +147,6 @@ def _promote_scalar_arguments(call: ast.Call, state: LoweringState) -> Inferred 
             state.context.deferred_symbols[symbol_name] = f'the value of "{state.context.describe_expression(read)}"'
             state.emitter.define_symbol(symbol_name, read, access.descriptor.dtype)
             state.record_index_symbol(read, symbol_name, (access.container,))
-            defined.append((read, symbol_name))
         previous = state.context.bindings.get(name)
         state.context.bind_symbol(name, access.descriptor.dtype, symbol_name=symbol_name)
         state.promoted_scalars.append((name, previous, state.context.bindings[name]))
@@ -149,13 +155,6 @@ def _promote_scalar_arguments(call: ast.Call, state: LoweringState) -> Inferred 
     inferred = state.inference.calls.infer_call(call) if promoted else None
     if inferred is not None and not _undefined_result_symbols(inferred, state):
         return inferred
-    state.emitter.rollback(mark)
-    state.context.restore(before)
-    del state.promoted_scalars[restore_from:]
-    for read, symbol_name in defined:
-        state.forget_index_symbol(read)
-        state.context.symbols.pop(symbol_name, None)
-        state.context.deferred_symbols.pop(symbol_name, None)
     return None
 
 

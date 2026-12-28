@@ -52,8 +52,7 @@ _EXITS = (tn.BreakNode, tn.ContinueNode, tn.ReturnNode)
 def lower_if(statement: ast.If, state: LoweringState) -> None:
     """
     Lowers a chain of ``if``/``elif``/``else`` branches. Each branch starts with the meaning of names before the chain,
-    and the results are merged afterwards (see :mod:`~dace.frontend.python.nextgen.semantics.joins`). If this is not
-    possible, the whole chain becomes a callback.
+    and the results are merged afterwards (see :mod:`~dace.frontend.python.nextgen.semantics.joins`).
     """
 
     condition = _lower_condition(statement, state)
@@ -61,23 +60,14 @@ def lower_if(statement: ast.If, state: LoweringState) -> None:
         state.lower_body(statement.body if condition.value else statement.orelse)
         return
 
-    mark = state.emitter.checkpoint()
     before = state.context.snapshot()
-    exits = [len(points) for points in state.loop_exits]
-    try:
-        branch_scopes, branch_ends = _lower_if_chain(statement, condition, before, state)
-        state.context.restore(before)
-        merge_branches(before, branch_ends, branch_scopes, statement, state)
-        last = statement.body[-1] if statement.body else None  # Ignored statements leave an empty body
-        raises = isinstance(last, cpa.OpaqueStmt) and last.always_raises  # For example, an ``assert`` statement
-        if raises or (branch_scopes[0].children and isinstance(branch_scopes[0].children[-1], _EXITS)):
-            branch_facts.assume_false_from_here(condition, state)
-    except UnsupportedFeatureError as reason:
-        state.emitter.rollback(mark)
-        state.context.restore(before)
-        for points, count in zip(state.loop_exits, exits):
-            del points[count:]
-        fallback.fallback_to_callback(statement, state, reason)
+    branch_scopes, branch_ends = _lower_if_chain(statement, condition, before, state)
+    state.context.restore(before)
+    merge_branches(before, branch_ends, branch_scopes, statement, state)
+    last = statement.body[-1] if statement.body else None  # Ignored statements leave an empty body
+    raises = isinstance(last, cpa.OpaqueStmt) and last.always_raises  # For example, an ``assert`` statement
+    if raises or (branch_scopes[0].children and isinstance(branch_scopes[0].children[-1], _EXITS)):
+        branch_facts.assume_false_from_here(condition, state)
 
 
 def _lower_if_chain(
@@ -189,55 +179,34 @@ def _check_names(expression: ast.expr, state: LoweringState) -> None:
 
 @rule(ast.While)
 def lower_while(statement: ast.While, state: LoweringState) -> None:
-    _lower_loop(statement, lambda s: _lower_while_loop(statement, s), state, set())
+    loop_carried.lower_loop(statement, lambda s: _lower_while_loop(statement, s), state, set())
 
 
 @rule(ast.For)
 def lower_for(statement: ast.For, state: LoweringState) -> None:
     if cpa.is_range_iterator(statement.iter, state.context.globals):
-        statement.iter.args = [
-            _convert_python_object(argument, "int", dtypes.int64, state) for argument in statement.iter.args
-        ]
+        arguments = [_convert_python_object(argument, "int", dtypes.int64, state) for argument in statement.iter.args]
+        # Surrounding loops can lower the statement again, so it must not change
+        header = ast.copy_location(ast.Call(statement.iter.func, arguments, []), statement.iter)
+        loop = ast.copy_location(ast.For(statement.target, header, statement.body, statement.orelse), statement)
         # The loop variable keeps its value after a loop, and is assigned in every iteration
-        _lower_loop(statement, lambda s: _lower_range_loop(statement, s), state, {statement.target.id})
+        loop_carried.lower_loop(statement, lambda s: _lower_range_loop(loop, s), state, {statement.target.id})
     elif cpa.is_dace_map_iterator(statement.iter, state.context.globals):
         parameters = name_flow(statement.target).bound
-        _lower_loop(statement, lambda s: _lower_map_loop(statement, s), state, parameters)
+        loop_carried.lower_loop(statement, lambda s: _lower_map_loop(statement, s), state, parameters)
     else:
         _lower_iteration(statement, state)
 
 
 def _lower_iteration(statement: ast.For, state: LoweringState) -> None:
-    """Lowers a loop over an iterable object, or runs it in Python (see :mod:`~...mechanisms.iteration`)."""
+    """Lowers a loop over an iterable object (see :mod:`~...mechanisms.iteration`)."""
 
-    mark = state.emitter.checkpoint()
-    before = state.context.snapshot()
-    try:
-        setup, loop = iteration.simplify_loop(statement, state)
-        state.lower_body(setup)
-        if isinstance(loop, ast.For):
-            loop_carried.lower_loop(loop, lambda s: _lower_range_loop(loop, s), state, {loop.target.id})
-        elif loop is not None:
-            loop_carried.lower_loop(loop, lambda s: _lower_while_loop(loop, s), state, set())
-    except UnsupportedFeatureError as reason:
-        state.emitter.rollback(mark)
-        state.context.restore(before)
-        fallback.fallback_to_callback(statement, state, reason)
-
-
-def _lower_loop(
-    statement: ast.stmt, emit_loop: Callable[[LoweringState], None], state: LoweringState, owned_names: set[str]
-) -> None:
-    """Lowers a loop, or runs it in Python if that is not possible (see :mod:`~...mechanisms.loop_carried`)."""
-
-    mark = state.emitter.checkpoint()
-    before = state.context.snapshot()
-    try:
-        loop_carried.lower_loop(statement, emit_loop, state, owned_names)
-    except UnsupportedFeatureError as reason:
-        state.emitter.rollback(mark)
-        state.context.restore(before)
-        fallback.fallback_to_callback(statement, state, reason)
+    setup, loop = iteration.simplify_loop(statement, state)
+    state.lower_body(setup)
+    if isinstance(loop, ast.For):
+        loop_carried.lower_loop(loop, lambda s: _lower_range_loop(loop, s), state, {loop.target.id})
+    elif loop is not None:
+        loop_carried.lower_loop(loop, lambda s: _lower_while_loop(loop, s), state, set())
 
 
 def _lower_while_loop(statement: ast.While, state: LoweringState) -> None:

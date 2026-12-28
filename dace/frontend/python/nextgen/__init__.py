@@ -130,7 +130,7 @@ def build_schedule_tree(
             callback_mapping=dict(callback_mapping or {}),
             arg_names=list(arg_names or argtypes.keys()),
         )
-        return LoweringState(context, TreeEmitter(root))
+        return LoweringState(context, TreeEmitter(root, context.revision))
 
     def create_separate_state() -> LoweringState:
         used = [*argtypes.values(), *(descriptor for _, descriptor, _ in (closure_arrays or {}).values())]
@@ -196,10 +196,12 @@ def build_schedule_tree(
     insert_allocations(root, state.emitter.created_in)
 
     # The tree does not need to record changes anymore
-    root.containers, root.symbols, root.constants = (
+    root.containers, root.symbols, root.constants, root.callback_mapping, root.folded_constants = (
         NestedDict(root.containers),
         dict(root.symbols),
         dict(root.constants),
+        dict(root.callback_mapping),
+        set(root.folded_constants),
     )
 
     # Verification

@@ -112,8 +112,7 @@ def collect_items(comprehension: CollectedItems, state: LoweringState) -> bool:
     :param state: The lowering state.
     :return: False if only the interpreter can create the list. Nothing changes in that case.
     """
-    mark, before = state.emitter.checkpoint(), state.context.snapshot()
-    try:
+    with state.speculate() as attempt:
         *setup, loop = comprehension.statements
         state.lower_body(setup)
         setup, loop = simplify_loop(loop, state)
@@ -123,11 +122,10 @@ def collect_items(comprehension: CollectedItems, state: LoweringState) -> bool:
             raise state.context.unsupported("The size of a list is only known at run time", loop, "iteration")
 
         # Lowers the loop once to find the type of the items
-        loop_mark, loop_before = state.emitter.checkpoint(), state.context.snapshot()
-        _lower_natively([loop], state)
-        item = state.context.containers[state.context.container_of(comprehension.item)]
-        state.emitter.rollback(loop_mark)
-        state.context.restore(loop_before)
+        with state.transaction() as trial:
+            _lower_natively([loop], state)
+            item = state.context.containers[state.context.container_of(comprehension.item)]
+            trial.rollback()
 
         shape = [size.value, *(item.shape if isinstance(item, data.Array) else ())]
         container = state.context.add_container(comprehension.name, data.Array(item.dtype, shape))
@@ -137,11 +135,7 @@ def collect_items(comprehension: CollectedItems, state: LoweringState) -> bool:
         store = ast.Assign(targets=[element], value=ast.Name(comprehension.item, ast.Load()))
         loop.body = [*loop.body, ast.fix_missing_locations(ast.copy_location(store, loop))]
         _lower_natively([loop], state)
-        return True
-    except UnsupportedFeatureError:
-        state.emitter.rollback(mark)
-        state.context.restore(before)
-        return False
+    return not attempt.failed
 
 
 def _lower_natively(body: list[ast.stmt], state: LoweringState) -> None:
@@ -150,9 +144,9 @@ def _lower_natively(body: list[ast.stmt], state: LoweringState) -> None:
 
     :raises UnsupportedFeatureError: If they need the interpreter.
     """
-    mark = state.emitter.checkpoint()
+    position = state.emitter.position
     state.lower_body(body)
-    for node in state.emitter.current_scope.children[mark.position :]:
+    for node in state.emitter.current_scope.children[position:]:
         if any(isinstance(child, tn.PythonCallbackNode) for child in node.preorder_traversal()):
             raise state.context.unsupported("Needs the interpreter", body[0], "iteration")
 

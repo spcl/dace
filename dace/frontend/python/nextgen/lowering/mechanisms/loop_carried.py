@@ -51,23 +51,22 @@ def lower_loop(
                                      nodes.
     """
     while True:
-        mark = state.emitter.checkpoint()
         before = state.context.snapshot()
-        state.loop_exits.append([])
-        try:
-            emit_loop(state)
-        finally:
-            exits = state.loop_exits.pop()
-        names = [name for name in _rebound_names(before, exits, state.context.loop_results) if name not in owned_names]
-        containers = {name: _container_for(name, before, exits, statement, state) for name in names}
-        missing = [name for name, container in containers.items() if container is not None]
-        if not missing:
-            _check_references(state.emitter.current_scope.children[mark.position :], before, statement, state)
-            _write_back(names, before, exits, statement, state)
-            return
-        state.emitter.rollback(mark)
-        state.forget_index_symbols_after(mark)
-        state.context.restore(before)
+        with state.transaction() as transaction:
+            state.loop_exits.append([])
+            try:
+                emit_loop(state)
+            finally:
+                exits = state.loop_exits.pop()
+            names = _rebound_names(before, exits, state.context.loop_results)
+            names = [name for name in names if name not in owned_names]
+            containers = {name: _container_for(name, before, exits, statement, state) for name in names}
+            missing = [name for name, container in containers.items() if container is not None]
+            if not missing:
+                _check_references(transaction.emitted, before, statement, state)
+                _write_back(names, before, exits, statement, state)
+                return
+            transaction.rollback()
         for name in missing:
             _define_before_loop(name, containers[name], before, statement, state)
 

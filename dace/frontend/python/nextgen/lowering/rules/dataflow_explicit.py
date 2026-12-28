@@ -126,10 +126,8 @@ def lower_explicit_tasklet(
         ):
             # C++ code by default
             if intrinsic_code is not None:
-                raise FrontendError(
-                    "Cannot provide more than one intrinsic implementation for a tasklet",
-                    state.context.filename,
-                    body_statement,
+                raise DaceSyntaxError(
+                    None, body_statement, "Cannot provide more than one intrinsic implementation for a tasklet"
                 )
             intrinsic_code = body_statement.value.value
             continue
@@ -493,9 +491,7 @@ def _check_connector(
     if connector is None:
         raise state.context.unsupported("Memlet statements require a local connector name", statement, "memlet-parse")
     if connector in in_memlets or connector in out_memlets:
-        raise FrontendError(
-            f'Local variable "{connector}" is already a tasklet input or output', state.context.filename, statement
-        )
+        raise DaceSyntaxError(None, statement, f'Local variable "{connector}" is already a tasklet input or output')
 
 
 def _to_repository(memlet: Memlet, state: LoweringState, statement: ast.stmt) -> Memlet:
@@ -568,5 +564,5 @@ def _language(statement: ExplicitTasklet, intrinsic_code: str | None, state: Low
         try:
             return dtypes.Language[statement.language]
         except KeyError:
-            raise FrontendError(f'Unknown tasklet language "{statement.language}"', state.context.filename, statement)
+            raise DaceSyntaxError(None, statement, f'Unknown tasklet language "{statement.language}"')
     return dtypes.Language.CPP if intrinsic_code is not None else dtypes.Language.Python

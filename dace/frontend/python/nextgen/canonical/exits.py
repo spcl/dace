@@ -10,6 +10,7 @@ import ast
 
 from dace import dtypes
 from dace.frontend.python import astutils
+from dace.frontend.python.nextgen.canonical import cpa
 
 _RETURN, _BREAK, _CONTINUE = 1, 2, 3
 
@@ -58,9 +59,18 @@ def extract_exits(
     return before, after
 
 
+def leaves_statement(statement: ast.stmt) -> bool:
+    """Whether a compound statement can return from the function, or leave or continue a loop around it."""
+    replacer = _ExitReplacer("", [], False)
+    replacer.replace([astutils.copy_tree(statement)])
+    return bool(replacer.used)
+
+
 def _statements_of(node: ast.stmt) -> list[ast.stmt]:
     """All statements in a statement, except for the contents of nested functions and classes."""
     result = [node]
+    if isinstance(node, cpa.NamedRegionStmt):
+        return result + [each for child in node.body for each in _statements_of(child)]
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.stmt, ast.ExceptHandler, ast.match_case)):
@@ -129,3 +139,7 @@ class _ExitReplacer(ast.NodeTransformer):
         return [node, ast.If(_compare(self.exit_name, ast.NotEq(), 0), [ast.Break()], [])] if has_return else [node]
 
     visit_For = visit_While = visit_AsyncFor = _visit_loop
+
+    def visit_NamedRegionStmt(self, node: cpa.NamedRegionStmt) -> ast.stmt:
+        node.body = self.replace(node.body)  # Not visible to traversals
+        return node

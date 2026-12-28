@@ -22,12 +22,12 @@ from dace.frontend.python.common import SDFGClosure
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow, tasklet_connections
-from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.callback_graphs import parse_function_argument
 from dace.frontend.python.nextgen.semantics.replacement_results import ReplacementResults
-from dace.frontend.python.nextgen.semantics.revisions import ObservedDict, ObservedNestedDict, Revision
+from dace.frontend.python.nextgen.semantics.revisions import Observed, ObservedDict, Revision
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.analysis.intervals import Bounds, Ranges, SignFacts, proven_nonnegative
 from dace.sdfg.sdfg import NestedDict
@@ -36,8 +36,8 @@ from dace.sdfg.sdfg import NestedDict
 @dataclass
 class BindingSnapshot:
     """
-    The meaning of all names at one point of the program, which can be restored. Containers are not included, so those
-    that were created on a discarded path stay in the repository, which is harmless.
+    The meaning of all names at one point of the program, which can be restored for another path that starts there. To
+    discard what was lowered, use a :class:`~dace.frontend.python.nextgen.lowering.registry.Transaction` instead.
     """
 
     bindings: dict[str, "Binding"]
@@ -253,11 +253,15 @@ def index_sign(
     return None
 
 
-class ProgramContext:
+class ProgramContext(Observed):
     """
     State that all lowering rules share. The schedule tree receives the containers, symbols and constants of this
     object.
     """
+
+    #: Generated names stay unique if the code that uses them is discarded, as caches can contain them
+    _unrecorded = frozenset({"parse_cache", "_name_counter"})
+    _shared = frozenset({"globals"})  # Functions share their globals
 
     def __init__(
         self,
@@ -268,7 +272,7 @@ class ProgramContext:
         constants: dict[str, tuple[data.Data, Any]],
         symbolic_arguments: Collection[str] = (),
     ):
-        #: Increases when an attribute is set or one of the dictionaries changes. Results of analyses are valid until then
+        #: Records when an attribute is set or a container in one changes. Results of analyses are valid until then
         self.revision = Revision()
         self.name = name
         self.filename = filename
@@ -378,6 +382,7 @@ class ProgramContext:
 
         #: Results of library functions
         self.replacement_results = ReplacementResults(self.containers, partial(parse_function_argument, self))
+        self.replacement_results.handles = ObservedDict(self.revision)
 
         #: The closure of the outermost program
         self.closure = SDFGClosure()
@@ -773,21 +778,12 @@ class ProgramContext:
         """
         Returns the name of the container that a name refers to.
 
-        :raises FrontendError: If the name does not refer to a container.
+        :raises UnsupportedFeatureError: If the name does not refer to a container.
         """
         binding = self.bindings.get(source_name)
         if binding is None or binding.kind != "container" or binding.container not in self.containers:
-            raise FrontendError(f'Name "{source_name}" is not bound to a data container', self.filename, node)
+            raise self.unsupported(f'Name "{source_name}" is not bound to a data container', node, "undefined-name")
         return binding.container
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name != "revision":
-            self.revision.number += 1
-            if type(value) is dict and name != "globals":  # Functions share their globals
-                value = ObservedDict(self.revision, value)
-            elif type(value) is NestedDict:
-                value = ObservedNestedDict(self.revision, value)
-        super().__setattr__(name, value)
 
     def is_nonnegative(self, index: symbolic.SymbolicType, extent: symbolic.SymbolicType) -> bool | None:
         """

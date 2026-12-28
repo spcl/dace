@@ -49,23 +49,16 @@ def lower_raise(statement: OpaqueStmt, state: LoweringState) -> bool:
         return False
     if not all(isinstance(each, ast.Assign) and isinstance(each.targets[0], ast.Name) for each in setup):
         return False
-    mark, before = state.emitter.checkpoint(), state.context.snapshot()
-    try:
+    with state.speculate(DaceSyntaxError, InvalidProgram) as attempt:  # Python reports errors in the message itself
         node = _raise_node(statement, state)
-    except (UnsupportedFeatureError, DaceSyntaxError, InvalidProgram):  # Python reports an error in the message itself
-        node = None
-    emitted = state.emitter.current_scope.children[mark.position :]
-    if node is None or any(
-        isinstance(each, tn.PythonCallbackNode) for new in emitted for each in new.preorder_traversal()
-    ):
-        state.emitter.rollback(mark)
-        state.forget_index_symbols_after(mark)
-        state.context.restore(before)
-        return False
-    node.outlined_function_name = state.context.fresh_callback_name()
-    state.emitter.root.callback_mapping[node.outlined_function_name] = node.outlined_function_name
-    state.emitter.emit(node)
-    return True
+        emitted = [each for new in attempt.emitted for each in new.preorder_traversal()]
+        if node is None or any(isinstance(each, tn.PythonCallbackNode) for each in emitted):
+            attempt.rollback()
+            return False
+        node.outlined_function_name = state.context.fresh_callback_name()
+        state.emitter.root.callback_mapping[node.outlined_function_name] = node.outlined_function_name
+        state.emitter.emit(node)
+    return not attempt.failed
 
 
 def _raise_node(statement: OpaqueStmt, state: LoweringState) -> tn.RaiseNode | None:

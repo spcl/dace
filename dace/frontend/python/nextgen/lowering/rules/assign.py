@@ -23,7 +23,7 @@ from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError, InvalidOperandTypes
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering import dispatch, fallback, normalize, replacement_calls
+from dace.frontend.python.nextgen.lowering import dispatch, normalize, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indirect_index_reads,
@@ -118,14 +118,9 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
             # The memlet parser only accepts array indices that are names, unlike ``A[ind[0, 0:3]]``
             rewritten = normalize.materialize_array_indices(value, state)
         if rewritten is value:
-            fallback.fallback_to_callback(statement, state, reason)
-            return
+            raise reason
         value = statement.value = rewritten
-        try:
-            inferred = state.inference.infer(value)
-        except UnsupportedFeatureError as retried:
-            fallback.fallback_to_callback(statement, state, retried)
-            return
+        inferred = state.inference.infer(value)
     if (
         isinstance(target, ast.Name)
         and _index_temporary(statement)
@@ -303,7 +298,8 @@ def _lower_name_assign(
         source_access = resolve_access(value.left, state) if isinstance(storage, dtypes.StorageType) else None
         is_array = source_access is not None and type(source_access.descriptor) is data.Array
         if is_array and source_access.descriptor.transient:
-            state.context.containers[source_access.container].storage = storage
+            state.context.revision.record_attributes(source_access.descriptor, "storage")
+            source_access.descriptor.storage = storage
             state.context.bind(target.id, source_access.container)
             return
 
@@ -397,24 +393,20 @@ def _lower_boolean_gather_assign(
     """
     if not isinstance(value.value, (ast.Name, ast.Attribute)):
         return False
-    try:
-        base = resolve_access(value.value, state)
-        if base is None:
-            return False
-        expr = state.inference.accesses.parse_access(value)
-        if not expr.arrdims or not advanced_indexing.has_boolean_index(expr, state.context):
-            return False
-        mask_container = advanced_indexing.resolve_single_boolean_mask(
-            value, expr, base.container, state.context, state.inference
-        )
-        access = advanced_indexing.emit_boolean_gather(
-            target.id, base.container, base.descriptor, mask_container, statement, state, base_subset=expr.subset
-        )
-        state.context.bind(target.id, access.container)
-        return True
-    except UnsupportedFeatureError as reason:
-        fallback.fallback_to_callback(statement, state, reason)
-        return True
+    base = resolve_access(value.value, state)
+    if base is None:
+        return False
+    expr = state.inference.accesses.parse_access(value)
+    if not expr.arrdims or not advanced_indexing.has_boolean_index(expr, state.context):
+        return False
+    mask_container = advanced_indexing.resolve_single_boolean_mask(
+        value, expr, base.container, state.context, state.inference
+    )
+    access = advanced_indexing.emit_boolean_gather(
+        target.id, base.container, base.descriptor, mask_container, statement, state, base_subset=expr.subset
+    )
+    state.context.bind(target.id, access.container)
+    return True
 
 
 def _lower_member_assign(
@@ -538,8 +530,7 @@ def _lower_subscript_assign(
         # Possibly an indirect access. As in NumPy, any one of several writes to the same element may remain.
         if lower_indirect_write(target, value, statement, state):
             return
-        fallback.fallback_to_callback(statement, state, reason)
-        return
+        raise reason
     if target_access is None:
         _reject_unbound_target(target, statement, state)
         raise state.context.unsupported(
@@ -600,30 +591,26 @@ def _lower_advanced_index_write(
         return False
     if not expr.arrdims:
         return False
-    try:
-        # An accumulation has the form ``t = t op v`` here. The functions below apply the operator to ``v`` themselves.
-        operator = getattr(statement, "augmented_op", None)
-        symbol = conflict.WCR_OPERATORS.get(type(operator)) if operator is not None else None
-        accumulated = value
-        if symbol is not None and isinstance(value, ast.BinOp):
-            accumulated = value.left if getattr(statement, "accumulator_side", "left") == "right" else value.right
+    # An accumulation has the form ``t = t op v`` here. The functions below apply the operator to ``v`` themselves.
+    operator = getattr(statement, "augmented_op", None)
+    symbol = conflict.WCR_OPERATORS.get(type(operator)) if operator is not None else None
+    accumulated = value
+    if symbol is not None and isinstance(value, ast.BinOp):
+        accumulated = value.left if getattr(statement, "accumulator_side", "left") == "right" else value.right
 
-        # In ``A[i1] = A[i2]``, the map iterates over the target, so the value has to be read into a container first
-        accumulated = normalize.materialize_advanced_index_reads(accumulated, statement, state)
+    # In ``A[i1] = A[i2]``, the map iterates over the target, so the value has to be read into a container first
+    accumulated = normalize.materialize_advanced_index_reads(accumulated, statement, state)
 
-        if advanced_indexing.has_boolean_index(expr, state.context):
-            # Every element is written at most once, so this does not need conflict resolution
-            advanced_indexing.emit_masked_write(
-                target, expr, base.container, base.descriptor, accumulated, statement, state
-            )
-            return True
-        access = advanced_indexing.analyze(target, base, state)
-        wcr = f"lambda x, y: x {symbol} y" if symbol is not None else None
-        advanced_indexing.emit_scatter(access, accumulated, statement, state, wcr=wcr)
+    if advanced_indexing.has_boolean_index(expr, state.context):
+        # Every element is written at most once, so this does not need conflict resolution
+        advanced_indexing.emit_masked_write(
+            target, expr, base.container, base.descriptor, accumulated, statement, state
+        )
         return True
-    except UnsupportedFeatureError as reason:
-        fallback.fallback_to_callback(statement, state, reason)
-        return True
+    access = advanced_indexing.analyze(target, base, state)
+    wcr = f"lambda x, y: x {symbol} y" if symbol is not None else None
+    advanced_indexing.emit_scatter(access, accumulated, statement, state, wcr=wcr)
+    return True
 
 
 @rule(ast.AnnAssign)
