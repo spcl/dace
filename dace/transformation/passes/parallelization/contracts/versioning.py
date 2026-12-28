@@ -2098,6 +2098,10 @@ def add_level_check(
         taken.add(name)
         return name
 
+    def inside(name: str) -> str:
+        # A row or column index read from the arrays, kept inside the per-row ones
+        return f"Min(Max({name}, 0), {rows} - 1)"
+
     def array(size: Any) -> str:
         return sdfg.add_transient(sdfg.temp_data_name(), (size,), dtypes.int64, find_new_name=True)[0]
 
@@ -2161,15 +2165,22 @@ def add_level_check(
     scheduled = fresh("__lvl_rows")
     found[scheduled] = f"{levels}[{count}] - {levels}[0]"
     cutoff = f"{scheduled} >= {ROWS_PER_LEVEL} * {list(found)[0]}"
+    listed = symbolic.simplify(sdfg.arrays[order].shape[0])
     positions: dict[str, str] = {}
     if validity:
         validate = ControlFlowRegion("lvl_check_valid_body", sdfg=sdfg)
         # The O(nnz) check runs only when the O(levels) cut-off admits the doall
+        # The checks index by position and by row: the level pointers must run forward within the listed positions, or
+        # the sequential arm runs
+        low, high = fresh("__lvl_low"), fresh("__lvl_high")
+        found[low], found[high] = f"{levels}[0]", f"{levels}[{count}]"
+        cutoff = f"{cutoff} and {low} >= 0 and {high} <= {listed}"
+        falls = fresh("__lvl_falls")
         branch = ConditionalBlock("lvl_check_valid", sdfg=sdfg, parent=check)
-        branch.add_branch(cutoff, validate)
+        branch.add_branch(f"{cutoff} and {falls} == 0", validate)
         check.add_node(branch)
-        check.add_edge(occupied, branch, InterstateEdge(assignments=dict(found)))
-        level, owner = array(rows), array(rows)
+        check.add_edge(occupied, branch, InterstateEdge(assignments={**found, falls: f"{bad}[0]"}))
+        level, owner = array(rows), array(listed)
         # A level pointer that falls lets two levels claim one position
         monotone = occupied.start_block
         count_if(monotone, "lvl_falls", bad, "__hi < __lo", {"__lo": f"{levels}[{lv}]", "__hi": f"{levels}[{lv} + 1]"})
@@ -2196,26 +2207,33 @@ def add_level_check(
         bind = assign.add_state("bind", is_start_block=True)
         mark = assign.add_state("mark")
         assign.add_edge(bind, mark, InterstateEdge(assignments={row: f"{order}[{t}]"}))
-        compute(mark, "lvl_mark", "__out = __lv", {"__lv": f"{owner}[{t}]"}, {"__out": f"{level}[{row}]"})
+        compute(mark, "lvl_mark", "__out = __lv", {"__lv": f"{owner}[{t}]"}, {"__out": f"{level}[{inside(row)}]"})
         # A row in two levels disagrees on one position; a duplicate in one level is idempotent.
         t, r, k, col = fresh("__lvl_t"), fresh("__lvl_r"), fresh("__lvl_k"), fresh("__lvl_col")
         depend = counted(validate, "lvl_check_depend", t, first, last)
         bind = depend.add_state("bind", is_start_block=True)
         once = depend.add_state("once")
         depend.add_edge(bind, once, InterstateEdge(assignments={r: f"{order}[{t}]"}))
-        count_if(once, "lvl_once", bad, "__got != __own", {"__got": f"{level}[{r}]", "__own": f"{owner}[{t}]"})
-        entry, nonzeros = bound_loop(depend, "lvl_check_nonzeros", k, indptr, r)
+        count_if(
+            once,
+            "lvl_once",
+            bad,
+            f"{r} < 0 or {r} >= {rows} or __got != __own",
+            {"__got": f"{level}[{inside(r)}]", "__own": f"{owner}[{t}]"},
+        )
+        entry, nonzeros = bound_loop(depend, "lvl_check_nonzeros", k, indptr, inside(r))
         depend.add_edge(once, entry, InterstateEdge())
         bind = nonzeros.add_state("bind", is_start_block=True)
         earlier = nonzeros.add_state("earlier")
         nonzeros.add_edge(bind, earlier, InterstateEdge(assignments={col: f"{indices}[{k}]"}))
-        # Every dependence of a scheduled row lies in an earlier level (an unscheduled one, -1, too)
+        # Every dependence of a scheduled row lies in an earlier level (an unscheduled one, -1, too). A column past
+        # the rows (a halo) is written by none
         count_if(
             earlier,
             "lvl_earlier",
             bad,
-            f"{col} != {r} and __dep >= __own",
-            {"__own": f"{owner}[{t}]", "__dep": f"{level}[{col}]"},
+            f"{col} >= 0 and {col} < {rows} and {col} != {r} and __dep >= __own",
+            {"__own": f"{owner}[{t}]", "__dep": f"{level}[{inside(col)}]"},
         )
         validate.add_edge(clear, spread, InterstateEdge())
         positions = {first: f"{levels}[0]", last: f"{levels}[{count}]"}
@@ -2232,7 +2250,7 @@ def add_level_check(
         parent.remove_edge(edge)
     nbad = fresh("__lvl_bad")
     after = {nbad: f"{bad}[0]"} if validity else found
-    for name in {**found, **after, **positions}:
+    for name in {**found, **after, **positions, **({falls: None} if validity else {})}:
         sdfg.add_symbol(name, dtypes.int64)
     parent.add_edge(check, anchor, InterstateEdge(assignments=after))
     loops = [occupied, *([clear, spread, assign, depend] if validity else [])]
