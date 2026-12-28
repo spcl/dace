@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.transformation.dataflow import GPUTransformLocalStorage
+from dace.transformation.dataflow import GPUTransformLocalStorage, GPUTransformMap
 
 
 @pytest.mark.gpu
@@ -250,6 +250,40 @@ def test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output():
     sdfg.validate()
 
 
+# Reproducer (never remove): each thread took a tile of its own in memory the block shares (test_gpu_2shared_for, #2553)
+def test_the_maps_in_a_transformed_map_run_on_the_threads_of_a_block():
+    sdfg = dace.SDFG("tile_in_shared_memory")
+    sdfg.add_array("A", [64], dace.float64)
+    state = sdfg.add_state()
+    body = dace.SDFG("body")
+    body.add_array("A", [64], dace.float64)
+    body.add_symbol("b", dace.int64)
+    body.add_transient("tile", [32], dace.float64, storage=dace.StorageType.GPU_Shared)
+    work = body.add_state()
+    tile = work.add_access("tile")
+    work.add_nedge(work.add_read("A"), tile, dace.Memlet("A[b:b + 32] -> [0:32]"))
+    work.add_mapped_tasklet(
+        "threads",
+        {"i": "0:32"},
+        {"t": dace.Memlet("tile[i]")},
+        "o = 2 * t",
+        {"o": dace.Memlet("A[b + i]")},
+        input_nodes={"tile": tile},
+        external_edges=True,
+    )
+    entry, exit_node = state.add_map("blocks", {"b": "0:64:32"})
+    call = state.add_nested_sdfg(body, {"A"}, {"A"}, symbol_mapping={"b": "b"})
+    state.add_memlet_path(state.add_read("A"), entry, call, dst_conn="A", memlet=dace.Memlet("A[0:64]"))
+    state.add_memlet_path(call, exit_node, state.add_write("A"), src_conn="A", memlet=dace.Memlet("A[0:64]"))
+    assert sdfg.apply_transformations(GPUTransformMap) == 1
+    schedules = {
+        node.map.label: node.map.schedule
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry)
+    }
+    assert schedules == {"blocks": dace.ScheduleType.GPU_Device, "threads_map": dace.ScheduleType.GPU_ThreadBlock}
+
+
 if __name__ == "__main__":
     test_scalar_to_symbol_in_nested_sdfg()
     test_write_subset()
@@ -261,5 +295,6 @@ if __name__ == "__main__":
     for scalar in [False, True]:
         for transient in [False, True]:
             test_free_tasklet(transient, scalar)
+    test_the_maps_in_a_transformed_map_run_on_the_threads_of_a_block()
     test_gpu_local_storage_of_a_nested_sdfg_row()
     test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output()

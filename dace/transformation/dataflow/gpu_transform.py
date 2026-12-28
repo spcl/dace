@@ -84,6 +84,7 @@ class GPUTransformMap(transformation.SingleStateTransformation):
     def apply(self, graph: SDFGState, sdfg: SDFG):
         if self.expr_index == 0:
             map_entry = self.map_entry
+            maps_in_kernel_to_thread_blocks(graph, map_entry)
             nsdfg_node = helpers.nest_state_subgraph(sdfg, graph, graph.scope_subgraph(map_entry))
         else:
             cnode = self.reduce
@@ -93,3 +94,14 @@ class GPUTransformMap(transformation.SingleStateTransformation):
 
         # Inline back as necessary
         sdfg.simplify()
+
+
+def maps_in_kernel_to_thread_blocks(state: SDFGState, kernel: nodes.MapEntry | None) -> None:
+    """Gives the outermost maps in the scope of ``kernel``, nested SDFGs included, to the threads of a block, as code
+    generation does for ``Default`` maps. A body that keeps a tile in ``GPU_Shared`` memory needs it."""
+    for node in state.scope_children()[kernel]:
+        if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.Default:
+            node.map.schedule = dtypes.ScheduleType.GPU_ThreadBlock
+        elif isinstance(node, nodes.NestedSDFG):
+            for inner in node.sdfg.states():
+                maps_in_kernel_to_thread_blocks(inner, None)
