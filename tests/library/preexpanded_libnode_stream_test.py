@@ -56,8 +56,8 @@ def stream_sync_nodes(sdfg):
 
 @pytest.mark.gpu
 @pytest.mark.new_gpu_codegen_only
-def test_per_component_strategy_wires_stream_connector_on_pre_expanded_tasklet():
-    """The per-component strategy wires a ``stream`` in-connector on each pre-expanded ``cudaMemcpyAsync`` tasklet."""
+def test_pipeline_wires_stream_connector_on_pre_expanded_tasklet():
+    """The pipeline wires a ``stream`` in-connector on each pre-expanded ``cudaMemcpyAsync`` tasklet."""
     sdfg = build_h2d_d2h_pre_expanded_sdfg()
     runtime_calls = runtime_tasklets(sdfg)
     assert len(runtime_calls) == 2
@@ -73,8 +73,8 @@ def test_per_component_strategy_wires_stream_connector_on_pre_expanded_tasklet()
 
 @pytest.mark.gpu
 @pytest.mark.new_gpu_codegen_only
-def test_per_component_strategy_emits_state_end_sync_for_pre_expanded_tasklets():
-    """The per-component strategy emits a ``cudaStreamSynchronize`` after the pre-expanded runtime tasklets."""
+def test_pipeline_emits_state_end_sync_for_pre_expanded_tasklets():
+    """The pipeline emits a ``cudaStreamSynchronize`` after the pre-expanded runtime tasklets."""
     sdfg = build_h2d_d2h_pre_expanded_sdfg()
     GPUStreamPipeline().apply_pass(sdfg, {})
 
@@ -95,5 +95,5 @@ def test_pipeline_wires_connector_for_pre_expanded_runtime_tasklet():
 
 if __name__ == "__main__":
     test_pipeline_wires_connector_for_pre_expanded_runtime_tasklet()
-    test_per_component_strategy_wires_stream_connector_on_pre_expanded_tasklet()
-    test_per_component_strategy_emits_state_end_sync_for_pre_expanded_tasklets()
+    test_pipeline_wires_stream_connector_on_pre_expanded_tasklet()
+    test_pipeline_emits_state_end_sync_for_pre_expanded_tasklets()

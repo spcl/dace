@@ -7,13 +7,9 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.sdfg.state import LoopRegion
-from dace.transformation.pass_pipeline import Pipeline
+from dace.transformation.passes.gpu_specialization.drop_exit_stream_sync import DropExitStreamSync
 from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
-    AutoGPUStreamScheduler,
-    PerComponentGPUStreamScheduler,
-)
-from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring, allocate_stream_array
+from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import allocate_stream_array
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import STREAM_CONNECTOR
 from dace.transformation.passes.gpu_specialization.split_state_by_gpu_class import SplitStateByGPUClass
 from tests.utils import stream_syncs
@@ -22,8 +18,8 @@ GLOBAL = dace.StorageType.GPU_Global
 PINNED = dace.StorageType.CPU_Pinned
 
 
-def schedule(sdfg: dace.SDFG, strategy) -> None:
-    Pipeline([strategy, GPUStreamWiring(strategy)]).apply_pass(sdfg, {})
+def schedule(sdfg: dace.SDFG) -> None:
+    GPUStreamPipeline().apply_pass(sdfg, {})
 
 
 def add_kernel(state: dace.SDFGState, array: str, size: int = 8, schedule=dace.ScheduleType.GPU_Device):
@@ -69,7 +65,10 @@ def test_same_state_host_read_waits_right_after_the_gpu_write(through_copy: bool
     """Reproducer: a host read of a D2H copy or of a kernel's pinned output waited only at the state end."""
     sdfg = dace.SDFG(f"same_state_host_read_{through_copy}")
     sdfg.add_array("O", [1], dace.float64)
-    state = sdfg.add_state("s")
+    # In a loop, whose states are not split into host and GPU states
+    loop = LoopRegion("loop", "k < 2", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("s", is_start_block=True)
     if through_copy:
         sdfg.add_array("G", [8], dace.float64, storage=GLOBAL)
         sdfg.add_array("H", [8], dace.float64)
@@ -93,7 +92,7 @@ def test_same_state_host_read_waits_right_after_the_gpu_write(through_copy: bool
         )
     reader = add_host_read(state, host, "O")
 
-    schedule(sdfg, PerComponentGPUStreamScheduler())
+    schedule(sdfg)
 
     assert waits_before(state, reader)
 
@@ -112,7 +111,7 @@ def test_host_access_after_an_unrelated_host_state_waits():
     reader = sdfg.add_state_after(unrelated, "reader")
     add_host_read(reader, reader.add_read("P"), "O")
 
-    schedule(sdfg, AutoGPUStreamScheduler())
+    schedule(sdfg)
 
     assert sync_state_between(sdfg, gpu, reader)
 
@@ -126,7 +125,7 @@ def test_gpu_loop_condition_waits_every_iteration():
     body = loop.add_state("body", is_start_block=True)
     add_kernel(body, "P", size=1)
 
-    schedule(sdfg, AutoGPUStreamScheduler())
+    schedule(sdfg)
 
     assert any(stream_syncs(state) for state in loop.nodes() if state is not body)
 
@@ -161,7 +160,7 @@ def test_two_nested_sdfgs_in_one_sequential_map_share_the_stream_edge():
     assert len([e for e in state.in_edges(entry) if e.dst_conn == f"IN_{STREAM_CONNECTOR}"]) == 1
 
 
-def test_exit_waits_for_a_loop_writing_host_output_with_synchronize_on_exit_off():
+def test_exit_waits_for_a_loop_writing_host_output_without_the_exit_sync():
     """Reproducer: only a sink state, not a sink loop, counted as writing host-visible output."""
     sdfg = dace.SDFG("loop_host_output")
     sdfg.add_array("P", [8], dace.float64, storage=PINNED)
@@ -169,8 +168,8 @@ def test_exit_waits_for_a_loop_writing_host_output_with_synchronize_on_exit_off(
     sdfg.add_node(loop, is_start_block=True)
     add_kernel(loop.add_state("body", is_start_block=True), "P")
 
-    with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
-        schedule(sdfg, AutoGPUStreamScheduler())
+    schedule(sdfg)
+    assert DropExitStreamSync().apply_pass(sdfg, {}) is None
 
     assert any(stream_syncs(state) for state in sdfg.nodes() if isinstance(state, dace.SDFGState))
 
@@ -180,7 +179,7 @@ def test_auto_puts_a_persistent_kernel_on_stream_zero():
     sdfg.add_array("G", [8], dace.float64, storage=GLOBAL)
     entry = add_kernel(sdfg.add_state("s"), "G", schedule=dace.ScheduleType.GPU_Persistent)
 
-    schedule(sdfg, AutoGPUStreamScheduler())
+    schedule(sdfg)
 
     assert entry.gpu_stream_id == 0
     assert STREAM_CONNECTOR in entry.in_connectors
@@ -245,7 +244,7 @@ def test_early_return_block_after_gpu_work_syncs_before_returning():
     cond.add_branch(dace.properties.CodeBlock("early != 0"), arm)
     sdfg.add_state_after(cond, "after")
 
-    GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(sdfg, {})
+    GPUStreamPipeline().apply_pass(sdfg, {})
     syncs_in_arm = [b for b in arm.nodes() if isinstance(b, dace.SDFGState) and stream_syncs(b)]
     assert len(syncs_in_arm) == 1 and arm.start_block is syncs_in_arm[0]
     assert list(arm.successors(syncs_in_arm[0])) == [ret]
@@ -276,7 +275,7 @@ def test_conditional_continue_in_gpu_loop_syncs_before_retesting_condition():
     arm.add_node(cont, is_start_block=True)
     cond.add_branch(dace.properties.CodeBlock("skip != 0"), arm)
 
-    GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(sdfg, {})
+    GPUStreamPipeline().apply_pass(sdfg, {})
     syncs_in_arm = [b for b in arm.nodes() if isinstance(b, dace.SDFGState) and stream_syncs(b)]
     assert len(syncs_in_arm) == 1 and arm.start_block is syncs_in_arm[0]
     assert list(arm.successors(syncs_in_arm[0])) == [cont]
@@ -307,7 +306,7 @@ def test_consecutive_host_reads_of_gpu_output_sync_only_once():
         "r2", {"i": "0:4"}, {"x": dace.Memlet("h[i]")}, "o = x + 2", {"o": dace.Memlet("o2[i]")}, external_edges=True
     )
 
-    GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(sdfg, {})
+    GPUStreamPipeline().apply_pass(sdfg, {})
     sync_blocks = [b for b in sdfg.nodes() if isinstance(b, dace.SDFGState) and stream_syncs(b)]
     assert len(sync_blocks) == 1
     assert list(sdfg.predecessors(sync_blocks[0])) == [s0] and list(sdfg.successors(sync_blocks[0])) == [s1]
@@ -322,7 +321,7 @@ def test_pure_cpu_sdfg_does_not_allocate_zero_length_gpu_streams():
         "t", {"i": "0:4"}, {"x": dace.Memlet("A[i]")}, "o = x + 1", {"o": dace.Memlet("A[i]")}, external_edges=True
     )
 
-    GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(sdfg, {})
+    GPUStreamPipeline().apply_pass(sdfg, {})
     assert "gpu_streams" not in sdfg.arrays
 
 
@@ -332,7 +331,7 @@ if __name__ == "__main__":
     test_host_access_after_an_unrelated_host_state_waits()
     test_gpu_loop_condition_waits_every_iteration()
     test_two_nested_sdfgs_in_one_sequential_map_share_the_stream_edge()
-    test_exit_waits_for_a_loop_writing_host_output_with_synchronize_on_exit_off()
+    test_exit_waits_for_a_loop_writing_host_output_without_the_exit_sync()
     test_auto_puts_a_persistent_kernel_on_stream_zero()
     test_interleaved_gpu_host_gpu_state_is_not_split()
     test_early_return_block_after_gpu_work_syncs_before_returning()

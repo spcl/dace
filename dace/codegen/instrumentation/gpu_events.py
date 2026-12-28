@@ -46,8 +46,7 @@ class GPUEventProvider(InstrumentationProvider):
         return f"{self.backend}EventDestroy(__dace_ev_{id});"
 
     def _record_event(self, id, stream):
-        concurrent_streams = int(config.Config.get("compiler", "cuda", "max_concurrent_streams"))
-        if concurrent_streams < 0 or stream == -1:
+        if stream == -1:
             streamstr = "nullptr"
         else:
             streamstr = f"__state->gpu_context->streams[{stream}]"
@@ -221,4 +220,6 @@ def gpu_stream_of(node: nodes.Node, state: SDFGState) -> int:
             return entry.gpu_stream_id
     if node.gpu_stream_id is not None:
         return node.gpu_stream_id
+    if int(config.Config.get("compiler", "cuda", "max_concurrent_streams")) < 0:
+        return -1  # the old GPU codegen runs everything on the default stream
     return getattr(node, "_cuda_stream", -1)

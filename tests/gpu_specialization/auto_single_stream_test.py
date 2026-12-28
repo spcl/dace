@@ -15,14 +15,10 @@ through the pipeline so we can inspect the *real* shape the strategy sees in pro
 import warnings
 
 import numpy as np
-import pytest
 
 import dace
-from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline, GPUStreamScheduler
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
-    AutoGPUStreamScheduler,
-    PerComponentGPUStreamScheduler,
-)
+from dace.transformation.passes.gpu_specialization.drop_exit_stream_sync import DropExitStreamSync
+from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
 from tests.utils import gpu_stream_sdfg, stream_syncs
 
 N = dace.symbol("N")
@@ -79,12 +75,12 @@ def add_gpu_state(sdfg: dace.SDFG, label: str, array: str) -> dace.SDFGState:
 
 
 def test_mixed_block_waits_inside_itself_on_stream_zero():
-    """A MIXED NestedSDFG keeps the auto strategy: no fallback warning, everything on stream 0, and the mixed state
+    """A MIXED NestedSDFG runs without a warning, everything on stream 0, and the mixed state
     waits for its kernel before it ends."""
     outer = mixed_host_gpu_sdfg()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(outer, {})
+        GPUStreamPipeline().apply_pass(outer, {})
 
     assert not [w for w in caught if "falling back" in str(w.message)]
     streams = {
@@ -109,7 +105,7 @@ def test_gpu_states_around_a_mixed_block_keep_the_auto_rule():
     outer.add_edge(g3, g4, dace.InterstateEdge())
     outer.start_block = outer.node_id(g1)
 
-    GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(outer, {})
+    GPUStreamPipeline().apply_pass(outer, {})
 
     for src, dst in ((g1, g2), (g3, g4)):
         assert outer.out_edges(src)[0].dst is dst, f"no sync state between the GPU states {src} and {dst}"
@@ -121,34 +117,6 @@ def test_gpu_states_around_a_mixed_block_keep_the_auto_rule():
         for n, _ in outer.all_nodes_recursive()
         if isinstance(n, dace.nodes.Node) and n.gpu_stream_id is not None
     } == {0}
-
-
-def test_pipeline_builds_the_named_or_configured_strategy():
-    assert isinstance(GPUStreamPipeline(GPUStreamScheduler.PER_COMPONENT).passes[0], PerComponentGPUStreamScheduler)
-    assert isinstance(GPUStreamPipeline(GPUStreamScheduler.PER_STATE).passes[0], PerComponentGPUStreamScheduler)
-    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="auto"):
-        assert isinstance(GPUStreamPipeline().passes[0], AutoGPUStreamScheduler)
-    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="per_kernel"):
-        with pytest.raises(ValueError, match="'per_kernel' is not a valid GPUStreamScheduler"):
-            GPUStreamPipeline()
-
-
-def test_per_state_puts_every_component_on_stream_zero():
-    """``per_state`` is the per-component rule on one stream: two independent kernels share stream 0."""
-    outer = dace.SDFG("two_components")
-    outer.add_array("A", [16], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
-    outer.add_array("B", [16], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
-    state = add_gpu_state(outer, "both", "A")
-    me, mx = state.add_map("b_map", dict(i="0:16"), schedule=dace.dtypes.ScheduleType.GPU_Device)
-    body = state.add_tasklet("b_body", {"_x": dace.float32}, {"_y": dace.float32}, "_y = _x + 1.0")
-    state.add_memlet_path(state.add_read("B"), me, body, dst_conn="_x", memlet=dace.Memlet("B[i]"))
-    state.add_memlet_path(body, mx, state.add_write("B"), src_conn="_y", memlet=dace.Memlet("B[i]"))
-
-    GPUStreamPipeline(GPUStreamScheduler.PER_STATE).apply_pass(outer, {})
-
-    streams = {n.gpu_stream_id for n in state.nodes() if n.gpu_stream_id is not None}
-    assert streams == {0}
-    assert stream_syncs(state), "the state waits for its kernels before it ends"
 
 
 # GPU -> GPU with no host iedge work: no sync state spliced between consecutive GPU states.
@@ -212,14 +180,14 @@ def test_sync_count_independent_of_kernel_count():
     assert len(syncs) == 1, f"sync count must be independent of kernel count (expected 1, got {len(syncs)})"
 
 
-# compiler.cuda.synchronize_on_exit -- drop the per-SDFG exit sync for GPU-resident pipelines.
+# DropExitStreamSync -- drop the per-SDFG exit sync for GPU-resident pipelines.
 # The exit sync is what serializes the host across back-to-back stencil calls; for a host app that
-# shares one GPU stream and syncs at its own boundaries (e.g. icon4py) it is pure overhead. Opting
-# out removes it for sinks whose outputs stay GPU-resident, while sinks that write host-visible
-# (numpy / copy-out) outputs are always synchronized so correctness is preserved.
+# shares one GPU stream and syncs at its own boundaries (e.g. icon4py) it is pure overhead. The
+# pass removes it for sinks whose outputs stay GPU-resident, while sinks that write host-visible
+# (numpy / copy-out) outputs keep it.
 
 
-def _build_gpu_resident_pipeline(strategy=None):
+def _build_gpu_resident_pipeline():
     """Hand-built pure-GPU pipeline with GPU_Global, non-transient I/O (no copy-out) -- the
     icon4py shape where outputs stay on the device."""
     GPU = dace.dtypes.StorageType.GPU_Global
@@ -236,22 +204,25 @@ def _build_gpu_resident_pipeline(strategy=None):
     t1 = s1.add_tasklet("b1", {"a": None}, {"o": None}, "o = a + 1.0")
     s1.add_memlet_path(s1.add_read("B"), me1, t1, dst_conn="a", memlet=dace.Memlet("B[i]"))
     s1.add_memlet_path(t1, mx1, s1.add_write("C"), src_conn="o", memlet=dace.Memlet("C[i]"))
-    GPUStreamPipeline(strategy or AutoGPUStreamScheduler()).apply_pass(sdfg, {})
+    GPUStreamPipeline().apply_pass(sdfg, {})
     return sdfg
 
 
 def test_gpu_resident_sink_synced_by_default():
-    """Default (synchronize_on_exit=True): a GPU-resident sink still gets its exit sync."""
+    """A GPU-resident sink gets its exit sync."""
     sdfg = _build_gpu_resident_pipeline()
     assert len(all_sync_states(sdfg)) == 1, "default must keep the exit sync"
 
 
-def test_gpu_resident_sink_exit_sync_dropped_when_opted_out():
-    """synchronize_on_exit=False: a GPU-resident sink (no host-visible output) gets NO exit sync;
-    stream-0 ordering still covers the GPU->GPU hand-off. This removes the per-stencil host stall."""
-    with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
-        sdfg = _build_gpu_resident_pipeline()
-    assert len(all_sync_states(sdfg)) == 0, "opted-out GPU-resident sink must get no exit sync"
+def test_drop_exit_stream_sync_removes_the_wait_of_a_gpu_resident_sink():
+    """The wait goes; stream 0 still orders the kernels of this call and of the next one."""
+    sdfg = _build_gpu_resident_pipeline()
+    assert DropExitStreamSync().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert not all_sync_states(sdfg)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
+        code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
+    assert "LaunchKernel(" in code and "StreamSynchronize" not in code
     streams = {
         n.gpu_stream_id
         for nsdfg in sdfg.all_sdfgs_recursive()
@@ -262,11 +233,20 @@ def test_gpu_resident_sink_exit_sync_dropped_when_opted_out():
     assert streams == {0}, f"streams must still be wired for ordering, got {streams}"
 
 
+def test_drop_exit_stream_sync_keeps_the_wait_after_a_host_visible_output():
+    """The caller reads pinned host memory that a kernel writes, so the program still waits."""
+    sdfg = dace.SDFG("host_visible_output")
+    sdfg.add_array("P", [16], dace.float32, storage=dace.StorageType.CPU_Pinned)
+    add_gpu_state(sdfg, "k", "P")
+    GPUStreamPipeline().apply_pass(sdfg, {})
+    assert DropExitStreamSync().apply_pass(sdfg, {}) is None
+    assert len(all_sync_states(sdfg)) == 1
+
+
 if __name__ == "__main__":
     test_mixed_block_waits_inside_itself_on_stream_zero()
     test_gpu_states_around_a_mixed_block_keep_the_auto_rule()
-    test_pipeline_builds_the_named_or_configured_strategy()
-    test_per_state_puts_every_component_on_stream_zero()
     test_sync_count_independent_of_kernel_count()
     test_gpu_resident_sink_synced_by_default()
-    test_gpu_resident_sink_exit_sync_dropped_when_opted_out()
+    test_drop_exit_stream_sync_removes_the_wait_of_a_gpu_resident_sink()
+    test_drop_exit_stream_sync_keeps_the_wait_after_a_host_visible_output()

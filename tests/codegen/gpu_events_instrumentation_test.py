@@ -34,9 +34,7 @@ def test_gpu_events_instrumentation_resolves_a_real_stream_index():
 
     State-level events hardcode stream 0, so only the per-node ids isolate the stream lookup.
     """
-    # With the default of -1 streams every event records on nullptr, hiding a lookup that resolves to -1.
-    with dace.config.set_temporary("compiler", "cuda", "max_concurrent_streams", value=4):
-        code = instrumented_code()
+    code = instrumented_code()
 
     node_streams = {m.group(1) for m in re.finditer(r"EventRecord\(__dace_ev_[be]\d+_\d+_\d+, (\S+)\);", code)}
     assert node_streams, "no per-node EventRecord call was emitted"

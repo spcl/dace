@@ -1002,15 +1002,9 @@ class NewGPUCodeGen(TargetCodeGenerator):
             raise NotImplementedError(f"Deallocation not implemented for storage type: {nodedesc.storage.name}")
 
     def get_generated_codeobjects(self):
-        stream_create = stream_destroy = None
-        if int(Config.get("compiler", "cuda", "max_concurrent_streams")) == -1:
-            # Every stream is the default (null) stream.
-            stream_create = "__state->gpu_context->internal_streams[i] = nullptr"
-            stream_destroy = "{ /* no action needed */ }"
         self._codeobject.code = gpu_runtime_code(
             self._frame,
             self._global_sdfg,
-            "new_gpu",
             self.backend,
             self.has_pool,
             self._initcode,
@@ -1018,9 +1012,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
             self._globalcode.getvalue(),
             self._localcode.getvalue(),
             self._num_gpu_streams,
-            0,
-            stream_create,
-            stream_destroy,
         )
         return [self._codeobject]
 

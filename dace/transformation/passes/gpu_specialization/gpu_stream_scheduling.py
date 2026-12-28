@@ -1,11 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""GPU stream scheduling strategies: each sets ``Node.gpu_stream_id`` on the root SDFG and later inserts its waits.
+"""Puts the GPU work of an SDFG on one stream and places the waits of the host.
 
-A strategy's ``assign_streams`` picks the stream of every node that issues GPU work (the per-component strategy stamps
-every node of a GPU component, access nodes included); ``gpu_stream_id is None`` means the node is on no stream.
-``insert_syncs``, which :class:`GPUStreamWiring` calls once the streams are wired, adds the host waits where the host
-reads GPU results or overwrites data queued GPU work may still use. :class:`GPUStreamPipeline` runs everything; its
-module shows the pass order and the strategies.
+:class:`AutoGPUStreamScheduler` sets ``Node.gpu_stream_id`` on every node that issues GPU work (``None``: the node is on
+no stream) and, once :class:`GPUStreamWiring` has wired the stream, adds a wait where the host reads GPU results or
+overwrites data queued GPU work may still use.
 """
 
 from typing import Any
@@ -14,7 +12,6 @@ from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, SDFGState, data, dtypes, properties
-from dace.config import Config
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.libraries.standard.nodes.sync import GPU_STREAM, Sync, SyncScope
 from dace.libraries.standard.nodes.sync import STREAM_CONNECTOR as SYNC_STREAM_CONNECTOR
@@ -46,37 +43,6 @@ from dace.transformation.passes.gpu_specialization.split_state_by_gpu_class impo
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 
 
-class GPUStreamSchedulingStrategy(ppl.Pass):
-    """Base of the GPU stream strategies; :class:`GPUStreamWiring` calls :meth:`insert_syncs`."""
-
-    def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
-        # Requires explicit GPU copies
-        return {InsertExplicitCopies}
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Nodes
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[nodes.Node, int] | None:
-        if sdfg.parent_sdfg is not None:
-            raise ValueError(
-                f"{type(self).__name__}: stream scheduling must run on the root SDFG. "
-                f"Got nested SDFG '{sdfg.name}' (parent '{sdfg.parent_sdfg.name}'). "
-                "Nested SDFGs share the root's decisions; do not invoke the strategy on them."
-            )
-        return self.assign_streams(sdfg)
-
-    def assign_streams(self, sdfg: SDFG) -> dict[nodes.Node, int]:
-        """Sets ``gpu_stream_id`` on the nodes the strategy puts on a stream; returns the assignment."""
-        raise NotImplementedError(f"{type(self).__name__} did not implement assign_streams(sdfg).")
-
-    def insert_syncs(self, sdfg: SDFG, assignments: dict[nodes.Node, int]):
-        """Adds the :class:`Sync` nodes and sync states the strategy needs, after the streams are wired."""
-        raise NotImplementedError(f"{type(self).__name__} did not implement insert_syncs(sdfg, assignments).")
-
-
 def is_gpu_global_access(node, state: SDFGState) -> bool:
     """Whether ``node`` is an access node of a ``GPU_Global`` array."""
     return isinstance(node, nodes.AccessNode) and node.desc(state.parent).storage == dtypes.StorageType.GPU_Global
@@ -100,113 +66,58 @@ def both_within_gpu_kernel(state: SDFGState, src: nodes.Node, dst: nodes.Node) -
     return in_scope_of(state, src, dtypes.GPU_SCHEDULES) and in_scope_of(state, dst, dtypes.GPU_SCHEDULES)
 
 
-@properties.make_properties
-@transformation.explicit_cf_compatible
-class PerComponentGPUStreamScheduler(GPUStreamSchedulingStrategy):
-    """One stream per weakly connected component of a root state (wrapping at
-    ``compiler.cuda.max_concurrent_streams``); nested SDFGs inherit it. Syncs follow :func:`edge_needs_state_end_sync`."""
-
-    def __init__(self, max_concurrent_streams: int | None = None):
-        # ``None`` reads ``compiler.cuda.max_concurrent_streams``; -1 puts every component on stream 0
-        self._max_concurrent_streams = max_concurrent_streams
-
-    def assign_streams(self, sdfg: SDFG) -> dict[nodes.Node, int]:
-        """Sets ``gpu_stream_id`` on every node of each component that needs a stream; returns the assignment."""
-        assignments: dict[nodes.Node, int] = dict()
-        self.assign_in_states(sdfg, sdfg.states(), assignments)
-        return assignments
-
-    def assign_in_states(self, sdfg: SDFG, states, assignments: dict[nodes.Node, int]) -> None:
-        """Assign the components of ``states``, root states of ``sdfg``, into ``assignments``."""
-        for state in states:
-            self.assign_in_state(sdfg, False, state, assignments, 0)
-
-    def assign_in_state(
-        self, sdfg: SDFG, in_nested_sdfg: bool, state: SDFGState, assignments: dict[nodes.Node, int], gpu_stream: int
-    ):
-        """Gives each GPU component of ``state`` the next stream; a nested SDFG's components inherit ``gpu_stream``."""
+def assign_gpu_components(states: list[SDFGState], assignments: dict[nodes.Node, int]) -> None:
+    """Puts every node of each weakly connected component of ``states`` with GPU work on stream 0, in ``assignments`` and
+    in ``gpu_stream_id``, through host-level nested SDFGs."""
+    for state in states:
         for component in weakly_connected_node_sets(state):
-            if not self.requires_gpu_stream(state, component):
+            if not requires_gpu_stream(state, component):
                 continue
-            # A component with a stream id is settled; later components still move past that stream
-            preassigned = next((n.gpu_stream_id for n in component if n.gpu_stream_id is not None), None)
-            if preassigned is not None:
-                for node in component:
-                    assignments[node] = preassigned
-                if not in_nested_sdfg:
-                    gpu_stream = self.next_stream(max(gpu_stream, preassigned))
-                continue
-            assigned_before = len(assignments)
             for node in component:
-                assignments[node] = gpu_stream
-                node.gpu_stream_id = gpu_stream
+                assignments[node] = node.gpu_stream_id = 0
                 if isinstance(node, nodes.NestedSDFG):
-                    for nested_state in node.sdfg.states():
-                        self.assign_in_state(node.sdfg, True, nested_state, assignments, gpu_stream)
-            if not in_nested_sdfg and len(assignments) > assigned_before:
-                gpu_stream = self.next_stream(gpu_stream)
+                    assign_gpu_components(node.sdfg.states(), assignments)
 
-    def next_stream(self, gpu_stream: int) -> int:
-        """The stream after ``gpu_stream``: unbounded (0), always 0 (-1), else wrapping at the configured maximum."""
-        limit = self._max_concurrent_streams
-        if limit is None:
-            limit = int(Config.get("compiler", "cuda", "max_concurrent_streams"))
-        if limit == 0:
-            return gpu_stream + 1
-        if limit == -1:
-            # Every stream is the default (null) stream
-            return 0
-        return (gpu_stream + 1) % limit
 
-    def requires_gpu_stream(self, state: SDFGState, component: set[NodeT]) -> bool:
-        """Whether ``component`` issues GPU work or touches ``GPU_Global`` data, in nested SDFGs included."""
-        sdfg = state.parent
-        for node in component:
-            if isinstance(node, nodes.NestedSDFG):
-                if any(is_gpu_relevant_node(n, parent.sdfg, parent) for n, parent in node.sdfg.all_nodes_recursive()):
-                    return True
-            elif is_gpu_relevant_node(node, sdfg, state):
+def requires_gpu_stream(state: SDFGState, component: set[NodeT]) -> bool:
+    """Whether ``component`` issues GPU work or touches ``GPU_Global`` data, in nested SDFGs included."""
+    for node in component:
+        if isinstance(node, nodes.NestedSDFG):
+            if any(is_gpu_relevant_node(n, parent.sdfg, parent) for n, parent in node.sdfg.all_nodes_recursive()):
                 return True
-        return False
+        elif is_gpu_relevant_node(node, state.sdfg, state):
+            return True
+    return False
 
-    def insert_syncs(self, sdfg: SDFG, assignments: dict[nodes.Node, int]):
-        """Ends each state with a wait on its streams; a host read of a GPU-to-host copy waits right after it."""
-        state_end, per_node = self.classify_sync_points(sdfg, assignments)
-        insert_state_end_syncs(state_end, assignments)
-        insert_per_node_syncs(per_node, assignments)
 
-    def classify_sync_points(
-        self, sdfg: SDFG, assignments: dict[nodes.Node, int], blocks=None
-    ) -> tuple[dict[SDFGState, OrderedSet], dict[nodes.Node, SDFGState]]:
-        """Returns ``state_end``, the streams each state ends with a :class:`Sync` on, and ``per_node``, the nodes
-        receiving a GPU-to-host copy that a host node of the same state reads, so a :class:`Sync` follows them.
-
-        :param blocks: Root blocks of ``sdfg`` to look in, with everything nested in them; ``None`` for all of
-            ``sdfg``."""
-        state_end: dict[SDFGState, OrderedSet] = {}
-        per_node: dict[nodes.Node, SDFGState] = {}
-        scopes = [sdfg] if blocks is None else blocks
-        for edge, parent in (pair for scope in scopes for pair in scope.all_edges_recursive()):
-            if not isinstance(parent, SDFGState):
-                continue
-            if not edge_needs_state_end_sync(edge, parent):
-                continue
-            if edge.src not in assignments:
-                raise NotImplementedError(
-                    f"Cannot synchronize state {parent.label}: {edge.src} queues GPU work but has no stream"
-                )
-            state_end.setdefault(parent, OrderedSet()).add(assignments[edge.src])
-            # GPU work wrote host memory (a copy, a kernel on pinned memory) that a node of this state reads next:
-            # the host waits right after the write
-            if (
-                isinstance(edge.dst, nodes.AccessNode)
-                and not edge.data.is_empty()  # an empty edge orders the stream chain, it writes no data
-                and edge.dst.desc(parent).storage not in GPU_RESIDENT_STORAGES
-                and not in_scope_of(parent, edge.dst, dtypes.GPU_SCHEDULES)
-                and parent.out_degree(edge.dst) > 0
-            ):
-                per_node[edge.dst] = parent
-        return state_end, per_node
+def classify_sync_points(
+    assignments: dict[nodes.Node, int], blocks: list[Any]
+) -> tuple[dict[SDFGState, OrderedSet], dict[nodes.Node, SDFGState]]:
+    """Returns ``state_end``, the streams each state in ``blocks`` ends with a :class:`Sync` on, and ``per_node``, the
+    nodes receiving a GPU-to-host copy that a host node of the same state reads, so a :class:`Sync` follows them."""
+    state_end: dict[SDFGState, OrderedSet] = {}
+    per_node: dict[nodes.Node, SDFGState] = {}
+    for edge, parent in (pair for block in blocks for pair in block.all_edges_recursive()):
+        if not isinstance(parent, SDFGState):
+            continue
+        if not edge_needs_state_end_sync(edge, parent):
+            continue
+        if edge.src not in assignments:
+            raise NotImplementedError(
+                f"Cannot synchronize state {parent.label}: {edge.src} queues GPU work but has no stream"
+            )
+        state_end.setdefault(parent, OrderedSet()).add(assignments[edge.src])
+        # GPU work wrote host memory (a copy, a kernel on pinned memory) that a node of this state reads next:
+        # the host waits right after the write
+        if (
+            isinstance(edge.dst, nodes.AccessNode)
+            and not edge.data.is_empty()  # an empty edge orders the stream chain, it writes no data
+            and edge.dst.desc(parent).storage not in GPU_RESIDENT_STORAGES
+            and not in_scope_of(parent, edge.dst, dtypes.GPU_SCHEDULES)
+            and parent.out_degree(edge.dst) > 0
+        ):
+            per_node[edge.dst] = parent
+    return state_end, per_node
 
 
 def gpu_to_host_copy(edge, state: SDFGState) -> bool:
@@ -334,7 +245,7 @@ def _loop_continue_blocks(loop: LoopRegion) -> list[tuple[AbstractControlFlowReg
     return found
 
 
-def _pending_gpu_before_nested(region: AbstractControlFlowRegion, block, root: SDFG, sync_states) -> list[Any]:
+def pending_gpu_before(region: AbstractControlFlowRegion, block, root: SDFG, sync_states) -> list[Any]:
     """Unsynchronized GPU blocks reaching ``block`` inside ``region``, climbing through enclosing regions up to ``root``."""
     pending: list[Any] = []
     cur_reg, cur_blk = region, block
@@ -383,7 +294,7 @@ def append_program_end_sync_state(parent_region, gpu_state):
 
 
 def sink_writes_host_visible_output(state) -> bool:
-    """Whether ``state`` writes a non-transient host array: its exit sync ignores ``synchronize_on_exit``."""
+    """Whether ``state`` writes a non-transient host array."""
     for node in state.data_nodes():
         if state.in_degree(node) == 0:
             continue
@@ -394,10 +305,9 @@ def sink_writes_host_visible_output(state) -> bool:
 
 
 def pin_to_stream_zero(stream_users: list[nodes.Node]) -> dict[nodes.Node, int]:
-    """Assign stream 0 to every node without a persisted stream, and report every node on stream 0."""
+    """Puts every node on stream 0; returns the assignment."""
     for node in stream_users:
-        if node.gpu_stream_id is None:
-            node.gpu_stream_id = 0
+        node.gpu_stream_id = 0
     return dict.fromkeys(stream_users, 0)
 
 
@@ -432,23 +342,35 @@ def pooled_gpu_access_nodes(sdfg: SDFG) -> list[nodes.AccessNode]:
 
 @properties.make_properties
 @transformation.explicit_cf_compatible
-class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
+class AutoGPUStreamScheduler(ppl.Pass):
     """Stream 0 everywhere, with sync states where the host waits for GPU work.
 
     A ``MIXED`` root block (host and GPU work in one state, or a control-flow region holding both) is synchronized
-    inside itself by the per-state rule (:func:`per_state_stream_scheduler`): each of its states ends with a wait on
-    the GPU work it issued, and a host read of a GPU-to-host copy waits right after the copy. Nothing GPU is pending when such a
-    block ends, so every other block keeps the rule of waiting only before a host read."""
+    inside itself: each of its states ends with a wait on the GPU work it issued, and a host read of a GPU-to-host copy
+    waits right after the copy. Nothing GPU is pending when such a block ends, so every other block keeps the rule of
+    waiting only before a host read."""
 
     def __init__(self):
         self._state_kinds: dict[SDFGState, NodeKind] = {}
         self._gpu_written: OrderedSet[str] = OrderedSet()
-        # The ``MIXED`` root blocks, synchronized inside by ``_inside_mixed``
+        # The ``MIXED`` root blocks
         self._mixed_blocks: list[Any] = []
-        self._inside_mixed = per_state_stream_scheduler()
 
     def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
-        return super().depends_on() | {SplitStateByGPUClass}
+        return {InsertExplicitCopies, SplitStateByGPUClass}
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Nodes
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[nodes.Node, int]:
+        if sdfg.parent_sdfg is not None:
+            raise ValueError(
+                f"Stream scheduling must run on the root SDFG, which decides for its nested SDFGs, not on {sdfg.name}"
+            )
+        return self.assign_streams(sdfg)
 
     def assign_streams(self, sdfg: SDFG) -> dict[nodes.Node, int]:
         """Classifies the root blocks and puts every GPU stream consumer on stream 0; returns the assignment."""
@@ -468,7 +390,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
         self._mixed_blocks = [block for block, kind in self._state_kinds.items() if kind == NodeKind.MIXED]
         assignments: dict[nodes.Node, int] = {}
         mixed_states = [s for block in self._mixed_blocks for s in block_states(block)]
-        self._inside_mixed.assign_in_states(sdfg, mixed_states, assignments)
+        assign_gpu_components(mixed_states, assignments)
         # Pooled transients allocate and free on stream 0
         consumers = [node for node, _, _ in find_inner_gpu_consumers(sdfg)]
         assignments.update(pin_to_stream_zero(consumers + pooled_gpu_access_nodes(sdfg)))
@@ -481,7 +403,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
             return
 
         if self._mixed_blocks:
-            state_end, per_node = self._inside_mixed.classify_sync_points(sdfg, assignments, self._mixed_blocks)
+            state_end, per_node = classify_sync_points(assignments, self._mixed_blocks)
             insert_state_end_syncs(state_end, assignments)
             insert_per_node_syncs(per_node, assignments)
 
@@ -586,11 +508,9 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
     def append_exit_syncs(self, sdfg: dace.SDFG, sync_states):
         """Sync after each sink block that GPU work, its own or queued before it, leaves unfinished.
 
-        At the end of the program the host returns to the caller. It must wait first if that GPU work wrote a
-        non-transient host array (the caller reads it), or if ``compiler.cuda.synchronize_on_exit`` asks for
-        synchronous SDFG calls.
+        The program returns after its GPU work. An application that waits itself runs
+        :class:`~dace.transformation.passes.gpu_specialization.drop_exit_stream_sync.DropExitStreamSync`.
         """
-        sync_on_exit = Config.get_bool("compiler", "cuda", "synchronize_on_exit")
         for block in list(sdfg.nodes()):
             if sdfg.out_degree(block) > 0:
                 continue
@@ -598,17 +518,15 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
             pending = own + unsynced_gpu_predecessors(sdfg, block, sync_states)
             if not pending:
                 continue
-            host_visible = any(sink_writes_host_visible_output(state) for b in pending for state in block_states(b))
-            if host_visible or sync_on_exit:
-                if isinstance(block, ReturnBlock):
-                    in_edges = list(sdfg.in_edges(block))
-                    if in_edges:
-                        for edge in in_edges:
-                            splice_sync_state_on_edge(sdfg, edge)
-                    else:
-                        _prepend_sync_state(sdfg, block)
+            if isinstance(block, ReturnBlock):
+                in_edges = list(sdfg.in_edges(block))
+                if in_edges:
+                    for edge in in_edges:
+                        splice_sync_state_on_edge(sdfg, edge)
                 else:
-                    append_program_end_sync_state(sdfg, block)
+                    _prepend_sync_state(sdfg, block)
+            else:
+                append_program_end_sync_state(sdfg, block)
 
         # Early ReturnBlocks inside nested control-flow regions bypass root sinks and return directly to the caller
         for region in sdfg.all_control_flow_regions(recursive=True):
@@ -617,22 +535,15 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
             for block in list(region.nodes()):
                 if not isinstance(block, ReturnBlock):
                     continue
-                pending = _pending_gpu_before_nested(region, block, sdfg, sync_states)
+                pending = pending_gpu_before(region, block, sdfg, sync_states)
                 if not pending:
                     continue
-                host_visible = any(sink_writes_host_visible_output(state) for b in pending for state in block_states(b))
-                if host_visible or sync_on_exit:
-                    in_edges = list(region.in_edges(block))
-                    if in_edges:
-                        for edge in in_edges:
-                            splice_sync_state_on_edge(region, edge)
-                    else:
-                        _prepend_sync_state(region, block)
-
-
-def per_state_stream_scheduler() -> PerComponentGPUStreamScheduler:
-    """Every state waits for the GPU work it issued, all on stream 0: the per-component rule on one stream."""
-    return PerComponentGPUStreamScheduler(max_concurrent_streams=-1)
+                in_edges = list(region.in_edges(block))
+                if in_edges:
+                    for edge in in_edges:
+                        splice_sync_state_on_edge(region, edge)
+                else:
+                    _prepend_sync_state(region, block)
 
 
 def add_stream_sync(state: SDFGState, sources: dict[int, nodes.AccessNode]) -> Sync:

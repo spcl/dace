@@ -30,7 +30,7 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         #     memory back into arrays
         #   * SynchronizeStreamUnawareGPUCallbacks after GPUStreamWiring
         #   * ReinferConnectorTypes last
-        strategy = AutoGPUStreamScheduler()
+        scheduler = AutoGPUStreamScheduler()
         scalar_promotion = PromoteScalarOutputsToArrays()
         scalar_promotion.gpu = True
         super().__init__(
@@ -40,8 +40,8 @@ class GPUCodegenPreprocessPipeline(Pipeline):
                 scalar_promotion,
                 MoveArrayOutOfKernel(),
                 InsertExplicitCopies(),
-                strategy,
-                GPUStreamWiring(strategy),
+                scheduler,
+                GPUStreamWiring(scheduler),
                 ExpandLibraryNodes(),
                 SynchronizeStreamUnawareGPUCallbacks(),
                 AddThreadBlockMaps(),

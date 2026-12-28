@@ -20,18 +20,10 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.transformation.passes import analysis as ap
 from dace.transformation.passes import gpu_shared_memory
 
-#: How a GPU runtime source creates and destroys its non-blocking streams, unless told otherwise.
-DEFAULT_STREAM_CREATE = (
-    "DACE_GPU_CHECK({backend}StreamCreateWithFlags(&__state->gpu_context->internal_streams[i], "
-    "{backend}StreamNonBlocking))"
-)
-DEFAULT_STREAM_DESTROY = "DACE_GPU_CHECK({backend}StreamDestroy(__state->gpu_context->internal_streams[i]))"
-
 
 def gpu_runtime_code(
     frame,
     sdfg: SDFG,
-    target: str,
     backend: str,
     has_pool: bool,
     own_initcode: CodeIOStream,
@@ -39,12 +31,9 @@ def gpu_runtime_code(
     globalcode: str,
     localcode: str,
     nstreams: int,
-    nevents: int,
-    stream_create: str | None = None,
-    stream_destroy: str | None = None,
 ) -> str:
-    """The GPU runtime translation unit of a CUDA target: device selection, context, streams, events, error
-    handling and the target's ``__dace_init_<target>``/``__dace_exit_<target>`` pair around its code."""
+    """The GPU runtime translation unit: device selection, context, streams, error handling and the
+    ``__dace_init_new_gpu``/``__dace_exit_new_gpu`` pair around the generated code."""
     fileheader = CodeIOStream()
 
     frame.generate_fileheader(sdfg, fileheader, "cuda")
@@ -92,8 +81,8 @@ def gpu_runtime_code(
 
 {file_header}
 
-DACE_EXPORTED int __dace_init_{target}({sdfg_state_name} *__state{params});
-DACE_EXPORTED int __dace_exit_{target}({sdfg_state_name} *__state);
+DACE_EXPORTED int __dace_init_new_gpu({sdfg_state_name} *__state{params});
+DACE_EXPORTED int __dace_exit_new_gpu({sdfg_state_name} *__state);
 DACE_EXPORTED int __dace_gpu_last_error({sdfg_state_name} *__state);
 DACE_EXPORTED void __dace_gpu_drain_error({sdfg_state_name} *__state);
 DACE_EXPORTED bool __dace_gpu_set_stream({sdfg_state_name} *__state, int streamid, gpuStream_t stream);
@@ -101,7 +90,7 @@ DACE_EXPORTED void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStr
 
 {other_globalcode}
 
-int __dace_init_{target}({sdfg_state_name} *__state{params}) {{
+int __dace_init_new_gpu({sdfg_state_name} *__state{params}) {{
     int count;
 
     // Check that we are able to run {backend} code
@@ -133,18 +122,15 @@ int __dace_init_{target}({sdfg_state_name} *__state{params}) {{
     DACE_GPU_CHECK({backend}Malloc((void **) &dev_X, 1));
     DACE_GPU_CHECK({backend}Free(dev_X));
 
-    __state->gpu_context = new dace::cuda::Context({nstreams}, {nevents});
+    __state->gpu_context = new dace::cuda::Context({nstreams}, 0);
 
     // After the context exists: DACE_GPU_CHECK records into it.
     {pool_header}
 
-    // Create {backend} streams and events
+    // Create {backend} streams
     for(int i = 0; i < {nstreams}; ++i) {{
-        {stream_create};
+        DACE_GPU_CHECK({backend}StreamCreateWithFlags(&__state->gpu_context->internal_streams[i], {backend}StreamNonBlocking));
         __state->gpu_context->streams[i] = __state->gpu_context->internal_streams[i]; // Allow for externals to modify streams
-    }}
-    for(int i = 0; i < {nevents}; ++i) {{
-        DACE_GPU_CHECK({backend}EventCreateWithFlags(&__state->gpu_context->events[i], {backend}EventDisableTiming));
     }}
 
     {initcode}
@@ -152,7 +138,7 @@ int __dace_init_{target}({sdfg_state_name} *__state{params}) {{
     return 0;
 }}
 
-int __dace_exit_{target}({sdfg_state_name} *__state) {{
+int __dace_exit_new_gpu({sdfg_state_name} *__state) {{
     {exitcode}
 
     // Synchronize and check for CUDA errors
@@ -160,12 +146,9 @@ int __dace_exit_{target}({sdfg_state_name} *__state) {{
     if (__err == 0)
         __err = static_cast<int>({backend}DeviceSynchronize());
 
-    // Destroy {backend} streams and events
+    // Destroy {backend} streams
     for(int i = 0; i < {nstreams}; ++i) {{
-        {stream_destroy};
-    }}
-    for(int i = 0; i < {nevents}; ++i) {{
-        DACE_GPU_CHECK({backend}EventDestroy(__state->gpu_context->events[i]));
+        DACE_GPU_CHECK({backend}StreamDestroy(__state->gpu_context->internal_streams[i]));
     }}
 
     delete __state->gpu_context;
@@ -218,13 +201,9 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
         localcode=localcode,
         file_header=fileheader.getvalue(),
         nstreams=nstreams,
-        nevents=nevents,
         backend=backend,
         backend_header=backend_header,
         pool_header=pool_header,
-        target=target,
-        stream_create=stream_create or DEFAULT_STREAM_CREATE.format(backend=backend),
-        stream_destroy=stream_destroy or DEFAULT_STREAM_DESTROY.format(backend=backend),
     )
 
 

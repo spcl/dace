@@ -5,7 +5,7 @@ import pytest
 
 import dace
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
-    PerComponentGPUStreamScheduler,
+    AutoGPUStreamScheduler,
 )
 
 
@@ -14,7 +14,7 @@ def test_apply_pass_rejects_non_root_sdfg():
     inner = dace.SDFG("inner")
     inner._parent_sdfg = outer
     with pytest.raises(ValueError, match="root SDFG"):
-        PerComponentGPUStreamScheduler().apply_pass(inner, {})
+        AutoGPUStreamScheduler().apply_pass(inner, {})
 
 
 if __name__ == "__main__":

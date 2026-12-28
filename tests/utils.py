@@ -11,7 +11,6 @@ import dace
 from dace.libraries.standard.nodes.sync import STREAM_CONNECTOR, Sync, SyncScope
 from dace.transformation.auto.auto_optimize import auto_optimize
 from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import GPUStreamSchedulingStrategy
 
 
 def get_data_file(url, directory_name=None) -> str:
@@ -79,9 +78,9 @@ def synced_streams(state: dace.SDFGState, sync: Sync) -> list[int]:
     ]
 
 
-def gpu_stream_sdfg(program, strategy: GPUStreamSchedulingStrategy | None = None) -> dace.SDFG:
+def gpu_stream_sdfg(program) -> dace.SDFG:
     """``program`` optimized for the GPU, with its streams scheduled and wired."""
 
     sdfg = auto_optimize(program.to_sdfg(), dace.dtypes.DeviceType.GPU)
-    GPUStreamPipeline(strategy).apply_pass(sdfg, {})
+    GPUStreamPipeline().apply_pass(sdfg, {})
     return sdfg

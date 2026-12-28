@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Wires the streams a :class:`GPUStreamSchedulingStrategy` assigned: allocates ``gpu_streams``, connects each
-consumer to ``gpu_streams[i]`` and has the strategy insert its syncs. Applied once: see :func:`is_stream_wiring_applied`.
+"""Wires the streams :class:`AutoGPUStreamScheduler` assigned: allocates ``gpu_streams``, connects each
+consumer to ``gpu_streams[i]`` and has the scheduler insert its syncs. Applied once: see :func:`is_stream_wiring_applied`.
 """
 
 import copy
@@ -19,7 +19,7 @@ from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
-    GPUStreamSchedulingStrategy,
+    AutoGPUStreamScheduler,
     is_gpu_device_exit,
 )
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
@@ -38,13 +38,13 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
 
 @transformation.explicit_cf_compatible
 class GPUStreamWiring(ppl.Pass):
-    """Allocate ``gpu_streams``, wire the connectors and insert the strategy's syncs."""
+    """Allocate ``gpu_streams``, wire the connectors and insert the scheduler's syncs."""
 
-    def __init__(self, strategy: GPUStreamSchedulingStrategy):
-        self.strategy = strategy
+    def __init__(self, scheduler: AutoGPUStreamScheduler):
+        self.scheduler = scheduler
 
     def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
-        return {type(self.strategy)}
+        return {type(self.scheduler)}
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.AccessNodes | ppl.Modifies.Memlets | ppl.Modifies.Tasklets
@@ -53,7 +53,7 @@ class GPUStreamWiring(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """Wires the strategy's streams on the root SDFG once; returns the stream count, None if already wired."""
+        """Wires the assigned streams on the root SDFG once; returns the stream count, None if already wired."""
         if sdfg.parent_sdfg is not None:
             raise ValueError(
                 f"GPUStreamWiring: must run on the root SDFG. Got nested SDFG "
@@ -68,7 +68,7 @@ class GPUStreamWiring(ppl.Pass):
 
         allocate_stream_array(sdfg, num_streams)
         wire_stream_connectors(sdfg, assignments, num_streams)
-        self.strategy.insert_syncs(sdfg, assignments)
+        self.scheduler.insert_syncs(sdfg, assignments)
         return num_streams
 
 

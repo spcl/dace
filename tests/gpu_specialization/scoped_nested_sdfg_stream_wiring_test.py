@@ -87,7 +87,7 @@ def test_gpu_kernel_inside_cpu_multicore_map_threads_stream_through_scope():
 
 def test_two_streams_inside_one_sequential_map_widen_outer_memlet():
     """Two kernels on different streams inside one ``Sequential`` map thread ``gpu_streams[0:2]`` through the map."""
-    from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import PerComponentGPUStreamScheduler
+    from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
     from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 
     sdfg = dace.SDFG("seq_two_streams")
@@ -102,7 +102,7 @@ def test_two_streams_inside_one_sequential_map_widen_outer_memlet():
         state.add_memlet_path(state.add_read(inp), seq_entry, me, tk, dst_conn="x", memlet=dace.Memlet(f"{inp}[i]"))
         state.add_memlet_path(tk, mx, seq_exit, state.add_write(out), src_conn="y", memlet=dace.Memlet(f"{out}[i]"))
 
-    GPUStreamWiring(PerComponentGPUStreamScheduler()).apply_pass(sdfg, {})
+    GPUStreamWiring(AutoGPUStreamScheduler()).apply_pass(sdfg, {})
     sdfg.validate()
     outer_edges = [e for e in state.in_edges(seq_entry) if e.dst_conn == f"IN_{STREAM_CONNECTOR}"]
     assert len(outer_edges) == 1 and str(outer_edges[0].data.subset) == "0:2"
