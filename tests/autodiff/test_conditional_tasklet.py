@@ -29,22 +29,29 @@ def _make_generator() -> BackwardPassGenerator:
 
 @pytest.mark.autodiff
 @pytest.mark.parametrize(
-    "code,language,expected",
+    "code,expected",
     [
-        ("y_out = difcoef_in * x_in", dace.dtypes.Language.Python, False),
-        ("diff_out = shift_in + 1.0", dace.dtypes.Language.Python, False),
-        ("# if positive, double\ny_out = 2.0 * x_in", dace.dtypes.Language.Python, False),
-        ("", dace.dtypes.Language.Python, False),
-        ("if (c) y_out = x_in;", dace.dtypes.Language.CPP, False),
-        ("if cond:\n    y_out = 0.0", dace.dtypes.Language.Python, True),
-        ("y_out = (0.0 if cond else x_in)", dace.dtypes.Language.Python, True),
-        ("if c1:\n    y_out = a_in\nelif c2:\n    y_out = b_in", dace.dtypes.Language.Python, True),
+        ("y_out = difcoef_in * x_in", False),
+        ("diff_out = shift_in + 1.0", False),
+        ("# if positive, double\ny_out = 2.0 * x_in", False),
+        ("", False),
+        ("if cond:\n    y_out = 0.0", True),
+        ("y_out = (0.0 if cond else x_in)", True),
+        ("if c1:\n    y_out = a_in\nelif c2:\n    y_out = b_in", True),
     ],
 )
-def test_conditional_tasklet_detection(code, language, expected):
+def test_conditional_tasklet_detection(code, expected):
     gen = _make_generator()
-    tasklet = nodes.Tasklet("t", code=code, language=language)
+    tasklet = nodes.Tasklet("t", code=code)
     assert gen._conditional_tasklet(tasklet) is expected
+
+
+@pytest.mark.autodiff
+def test_conditional_tasklet_rejects_cpp():
+    gen = _make_generator()
+    tasklet = nodes.Tasklet("t", code="if (c) y_out = x_in;", language=dace.dtypes.Language.CPP)
+    with pytest.raises(AutoDiffException, match="Python tasklets"):
+        gen._conditional_tasklet(tasklet)
 
 
 @pytest.mark.autodiff

@@ -1429,10 +1429,14 @@ class BackwardPassGenerator:
         if not isinstance(tasklet_node, nodes.Tasklet):
             raise AutoDiffException(f"Expected Tasklet node, got {type(tasklet_node)}")
 
-        if tasklet_node.code is None or tasklet_node.language != dtypes.Language.Python or not tasklet_node.code.code:
+        if tasklet_node.code is None:
             return False
+        if tasklet_node.language is not dtypes.Language.Python:
+            raise AutoDiffException(f"Autodiff only supports Python tasklets, got {tasklet_node.language}")
 
         code = tasklet_node.code.code
+        if not code:
+            return False
         if isinstance(code, str):
             stmts = ast.parse(code).body
         elif isinstance(code, list):
