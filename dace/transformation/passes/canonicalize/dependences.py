@@ -798,8 +798,8 @@ def swept(subset: subsets.Range, block: object) -> subsets.Range | None:
             ends = []
             for bound, ascending in zip(dim, ((first, last), (last, first))):
                 parts = symbolic.affine_coefficients(bound, name)
-                if parts is None or not (parts[0] == 0 or parts[0].is_nonzero):
-                    return None
+                if parts is None or not (parts[0].is_nonnegative or parts[0].is_negative):
+                    return None  # the end a bound of unknown direction takes is unknown too
                 slope, offset = parts
                 ends.append(symbolic.simplify(slope * ascending[0 if slope.is_nonnegative else 1] + offset))
             widened.append(tuple(ends))
