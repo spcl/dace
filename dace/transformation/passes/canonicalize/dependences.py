@@ -567,6 +567,20 @@ def pair_distance(
         return None
     axis_names = set(axes)
     used_dims: set[int] = set()
+    # A statement's own iterator takes its values on each side by itself: one value on both only where a dimension
+    # is the same function of it alone on both
+    pinned: set[str] = set()
+    for (wrb, wre, _), (rrb, rre, _) in zip(write_dims, read_dims):
+        write_expr = parsed_bound(wrb)
+        if wrb != wre or rrb != rre or write_expr != apply_aliases(parsed_bound(rrb), aliases):
+            continue
+        names = bound_names(write_expr) & (params | axis_names)
+        if len(names) != 1 or not names <= params:
+            continue
+        parts = symbolic.affine_coefficients(write_expr, next(iter(names)))
+        if parts is not None and parts[0] != 0:
+            pinned |= names
+    unpinned = params - pinned - axis_names
     result: list[sp.Basic] = []
     for axis in axes:
         # Every point dimension naming the axis, as (write, read) index
@@ -583,7 +597,8 @@ def pair_distance(
             if axis not in bound_names(write_expr) | bound_names(read_expr):
                 continue
             used_dims.add(dim)
-            hits.append((write_expr, read_expr))
+            if not (bound_names(write_expr) | bound_names(read_expr)) & unpinned:
+                hits.append((write_expr, read_expr))
         distance = forced_shift(hits, axis)
         if distance is None or bound_names(distance) & (axis_names | params):
             return None
@@ -759,6 +774,39 @@ def loop_direction(loop: LoopRegion) -> int | None:
     return None
 
 
+def swept(subset: subsets.Range, block: object) -> subsets.Range | None:
+    """``subset`` over every iteration of the loops of ``block`` its bounds name, or ``None`` where one has no
+    unit-stride range or moves a bound non-affinely."""
+    if not isinstance(block, LoopRegion):
+        return None
+    dims = [(parsed_bound(lo), parsed_bound(hi)) for lo, hi, _ in subset.ndrange()]
+    loops = [r for r in block.all_control_flow_regions() if isinstance(r, LoopRegion)]
+    # Two loops of one name have two ranges, and the subset does not say which one it is under
+    if len({r.loop_variable for r in loops}) != len(loops):
+        return None
+    # Inner loops first: their ranges may name the iterators of the loops around them
+    for loop in reversed(loops):
+        name = loop.loop_variable
+        if not any(name in bound_names(bound) for dim in dims for bound in dim):
+            continue
+        domain = loop_domain(loop)
+        if domain is None or domain[2] != 1:
+            return None
+        first, last = parsed_bound(domain[0]), parsed_bound(domain[1])
+        widened = []
+        for dim in dims:
+            ends = []
+            for bound, ascending in zip(dim, ((first, last), (last, first))):
+                parts = symbolic.affine_coefficients(bound, name)
+                if parts is None or not (parts[0].is_nonnegative or parts[0].is_negative):
+                    return None  # the end a bound of unknown direction takes is unknown too
+                slope, offset = parts
+                ends.append(symbolic.simplify(slope * ascending[0 if slope.is_nonnegative else 1] + offset))
+            widened.append(tuple(ends))
+        dims = widened
+    return subsets.Range([(lo, hi, 1) for lo, hi in dims])
+
+
 def writes_every_iteration(block: ControlFlowBlock, name: str) -> bool:
     """Whether every run of ``block`` writes all it may write of ``name``: no branch, empty loop or scope decides."""
     if isinstance(block, SDFGState):
@@ -814,6 +862,16 @@ def statement_dependences(
             and overlap_of(write, read, axis_names, varying, None)
             and subsets.intersects(write.subset, read.subset, symbolic.Facts.none()) is not symbolic.Truth.FALSE
         )
+
+    def apart_across_iterations(first: Access, second: Access, src: int, dst: int) -> bool:
+        """Whether all the elements two statements' loops write meet within one iteration alone."""
+        if box is None:
+            return False
+        one, two = swept(first.subset, statements[src].node), swept(second.subset, statements[dst].node)
+        if one is None or two is None:
+            return False
+        one_box, two_box = access_of(one), access_of(two)
+        return not overlapping(one_box, two_box)
 
     def distance_between(write: Access, read: Access, src: int, dst: int) -> tuple[sp.Basic, ...] | None:
         used = write.names | read.names
@@ -873,6 +931,9 @@ def statement_dependences(
                     for write in first[name]:
                         for read in second[name]:
                             if overlapping(write, read):
+                                if kind == DepKind.OUTPUT and apart_across_iterations(write, read, src, dst):
+                                    distances.append((sp.Integer(0),) * len(axes))
+                                    continue
                                 if kind == DepKind.OUTPUT and not varies:
                                     # A first write that moves is harmless only where nothing reads between the two,
                                     # a later one only where it happens in every iteration
