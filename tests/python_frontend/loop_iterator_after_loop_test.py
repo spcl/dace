@@ -24,13 +24,14 @@ def test_iterator_after_loop_holds_its_last_value():
             A[i] = 1
         for i in range(0):
             A[i] = 2
+        for j, k in dace.map[0:1, 0:1]:
+            A[7 + j + k] = 3
         A[0] = i
 
-    for function in (plain, broken, second_loop_never_runs):
-        expected, actual = np.zeros(8), np.zeros(8)
-        function(expected)
-        dace.program(function)(actual)
-        assert np.array_equal(actual, expected), function.__name__
+    for function, last, tail in ((plain, 3, 1), (broken, 3, 0), (second_loop_never_runs, 2, 3)):
+        A = np.zeros(8)
+        dace.program(function)(A)
+        assert (A[0], A[7]) == (last, tail), function.__name__
 
 
 if __name__ == "__main__":

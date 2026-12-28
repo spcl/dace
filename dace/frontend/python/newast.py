@@ -2658,7 +2658,7 @@ class ProgramVisitor(ExtNodeVisitor):
             node = pending.pop()
             if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load):
                 return True
-            if isinstance(node, ast.For) and astutils.rname(node.target) == name:
+            if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and node.target.id == name:
                 pending += [node.iter, *node.orelse]
             else:
                 pending += ast.iter_child_nodes(node)
