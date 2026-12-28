@@ -5,7 +5,7 @@ import pytest
 
 import dace
 from dace.codegen import common
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 
 
 def count_frees_on_stream_zero(code: str, name: str) -> int:
@@ -262,8 +262,7 @@ def pooled_through_two_states(lifetime: dace.AllocationLifetime) -> dace.SDFG:
     return sdfg
 
 
-# Reproducer (never remove): pooled global arrays had no release point, as a consumed iterator hid them, or were freed twice
-# (#2259 review)
+# Reproducer (never remove): pooled global arrays had no release point or were freed twice (#2259 review)
 @pytest.mark.parametrize("lifetime", (dace.AllocationLifetime.Global, dace.AllocationLifetime.Persistent))
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_pooled_array_is_freed_once(implementation, lifetime):
@@ -281,57 +280,106 @@ def test_pooled_array_is_freed_once(implementation, lifetime):
         assert frees[0] > code.index("__dace_exit_"), "a persistent pooled array is released before exit"
 
 
+def add_pooled_kernels(state: dace.SDFGState) -> None:
+    """``pooled[j] = j`` and ``A[j] = pooled[j]``, in one kernel each."""
+    pooled = state.add_access("pooled")
+    for name, inputs, code, output, nodes in (
+        ("write", {}, "o = j", "pooled[j]", {"output_nodes": {"pooled": pooled}}),
+        ("read", {"v": dace.Memlet("pooled[j]")}, "o = v", "A[j]", {"input_nodes": {"pooled": pooled}}),
+    ):
+        state.add_mapped_tasklet(
+            name,
+            dict(j="0:20"),
+            inputs,
+            code,
+            {"o": dace.Memlet(output)},
+            schedule=dace.ScheduleType.GPU_Device,
+            external_edges=True,
+            **nodes,
+        )
+
+
+def block_end(code: str, header: str) -> int:
+    """The position of the brace that closes the block after the first match of ``header``."""
+    match = re.search(header, code)
+    assert match, f"{header!r} was not emitted, so this test is anchored on nothing"
+    depth = 0
+    for position in range(code.index("{", match.start()), len(code)):
+        depth += {"{": 1, "}": -1}.get(code[position], 0)
+        if depth == 0:
+            return position
+    raise ValueError(f"the block after {header!r} is not closed")
+
+
+def add_program_long_pooled_array(sdfg: dace.SDFG) -> None:
+    _, desc = sdfg.add_transient(
+        "pooled", [20], dace.float64, storage=dace.StorageType.GPU_Global, lifetime=dace.AllocationLifetime.Global
+    )
+    desc.pool = True
+
+
+def assert_allocated_and_released_around(sdfg: dace.SDFG, header: str, implementation: str) -> None:
+    """``pooled`` is allocated once before the block after ``header``, and released once after it."""
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        code = sdfg.generate_code()[0].clean_code
+    allocations = [m.start() for m in re.finditer(r"MallocAsync\(", code)]
+    releases = [m.start() for m in re.finditer(r"Free(Async)?\((__state->)?\w*pooled\b", code)]
+    assert len(allocations) == 1 and len(releases) == 1, code
+    assert allocations[0] < re.search(header, code).start() and releases[0] > block_end(code, header), code
+
+
 # Reproducer (never remove): a pooled array used by a single state in a loop was freed in every iteration (#2259 review)
 @pytest.mark.parametrize("state_after_loop", (False, True))
 @pytest.mark.parametrize("implementation", ("old", "new"))
-def test_memory_pool_single_state_loop(implementation, state_after_loop):
-    """The array is allocated once before the loop, so the release belongs behind the loop."""
-    N = 20
-    sdfg = dace.SDFG(f"memory_pool_single_state_loop_{state_after_loop}")
-    sdfg.add_array("A", [N], dace.float64, storage=dace.StorageType.GPU_Global)
-    _, pooled_desc = sdfg.add_transient(
-        "pooled", [N], dace.float64, storage=dace.StorageType.GPU_Global, lifetime=dace.AllocationLifetime.Global
-    )
-    pooled_desc.pool = True
-    loop = LoopRegion("loop", "i < 5", "i", "i = 0", "i = i + 1")
+def test_pooled_array_of_a_single_state_in_a_loop(implementation, state_after_loop):
+    """The program allocates the array once, before the loop, also if the loop is the last block."""
+    sdfg = dace.SDFG(f"pooled_in_a_loop_{state_after_loop}")
+    sdfg.add_array("A", [20], dace.float64, storage=dace.StorageType.GPU_Global)
+    add_program_long_pooled_array(sdfg)
+    loop = LoopRegion("loop", "k < 3", "k", "k = 0", "k = k + 1")
     sdfg.add_node(loop, is_start_block=True)
-    state = loop.add_state("body", is_start_block=True)
-    pooled = state.add_access("pooled")
-    state.add_mapped_tasklet(
-        "write",
-        dict(j=f"0:{N}"),
-        {},
-        "o = i",
-        {"o": dace.Memlet("pooled[j]")},
-        schedule=dace.ScheduleType.GPU_Device,
-        output_nodes={"pooled": pooled},
-        external_edges=True,
-    )
-    state.add_mapped_tasklet(
-        "read",
-        dict(j=f"0:{N}"),
-        {"v": dace.Memlet("pooled[j]")},
-        "o = v",
-        {"o": dace.Memlet("A[j]")},
-        schedule=dace.ScheduleType.GPU_Device,
-        input_nodes={"pooled": pooled},
-        external_edges=True,
-    )
+    add_pooled_kernels(loop.add_state("use", is_start_block=True))
     if state_after_loop:
         sdfg.add_state_after(loop, "after")
 
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
-        code = sdfg.generate_code()[0].clean_code
-    assert code.count("MallocAsync") == 1
-    frees = [m.start() for m in re.finditer(r"Free(Async)?\(pooled\b", code)]
-    assert len(frees) == 1, code
-    loop_start = code.index("for (i = 0")
-    depth = 0
-    for loop_end in range(code.index("{", loop_start), len(code)):
-        depth += {"{": 1, "}": -1}.get(code[loop_end], 0)
-        if depth == 0:
-            break
-    assert code.index("MallocAsync") < loop_start < loop_end < frees[0]
+    assert_allocated_and_released_around(sdfg, r"for \(k = 0", implementation)
+
+
+# Reproducer (never remove): a pooled array of a nested SDFG was freed in every iteration of the host loop that calls it (#2259 review)
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_pooled_array_of_a_nested_sdfg_in_a_host_loop(implementation):
+    """The program allocates the array once, before the loop. A release in the nested SDFG leaves freed memory to the
+    second iteration."""
+    sdfg = dace.SDFG("pooled_in_a_looped_nested_sdfg")
+    inner = dace.SDFG("inner")
+    for owner in (sdfg, inner):
+        owner.add_array("A", [20], dace.float64, storage=dace.StorageType.GPU_Global)
+    add_program_long_pooled_array(inner)
+    add_pooled_kernels(inner.add_state("use"))
+    loop = LoopRegion("loop", "k < 3", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    call = loop.add_state("call", is_start_block=True)
+    node = call.add_nested_sdfg(inner, {}, {"A"})
+    call.add_edge(node, "A", call.add_write("A"), None, dace.Memlet("A[0:20]"))
+
+    assert_allocated_and_released_around(sdfg, r"for \(k = 0", implementation)
+
+
+# Reproducer (never remove): a pooled array used only in a branch was never freed if a call skips the branch (#2259 review)
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_pooled_array_of_a_skipped_branch(implementation):
+    """The program allocates the array in every call, so a release in the branch leaks it when the branch is skipped."""
+    sdfg = dace.SDFG("pooled_in_a_branch")
+    sdfg.add_symbol("flag", dace.int32)
+    sdfg.add_array("A", [20], dace.float64, storage=dace.StorageType.GPU_Global)
+    add_program_long_pooled_array(sdfg)
+    choice = ConditionalBlock("choice")
+    branch = ControlFlowRegion("branch", sdfg=sdfg)
+    choice.add_branch(dace.properties.CodeBlock("flag > 0"), branch)
+    sdfg.add_node(choice, is_start_block=True)
+    add_pooled_kernels(branch.add_state("use", is_start_block=True))
+
+    assert_allocated_and_released_around(sdfg, r"if \(+flag > 0", implementation)
 
 
 # Reproducer (never remove): pooled memory was released with a free that does not wait for running kernels (#2259 review, F2)
@@ -345,15 +393,18 @@ def test_early_release_is_queued_on_the_stream():
 
 
 if __name__ == "__main__":
+    # These need no GPU
+    for codegen in ("old", "new"):
+        for allocation_lifetime in (dace.AllocationLifetime.Global, dace.AllocationLifetime.Persistent):
+            test_pooled_array_is_freed_once(codegen, allocation_lifetime)
+        for state_after in (False, True):
+            test_pooled_array_of_a_single_state_in_a_loop(codegen, state_after)
+        test_pooled_array_of_a_nested_sdfg_in_a_host_loop(codegen)
+        test_pooled_array_of_a_skipped_branch(codegen)
+    test_early_release_is_queued_on_the_stream()
     test_memory_pool()
     test_memory_pool_state()
     test_memory_pool_tasklet()
     test_memory_pool_multistate()
-    for cnd in [0, 1]:
-        test_memory_pool_if_states(cnd)
-    for generator in ["old", "new"]:
-        for allocation_lifetime in [dace.AllocationLifetime.Global, dace.AllocationLifetime.Persistent]:
-            test_pooled_array_is_freed_once(generator, allocation_lifetime)
-        for state_after in [False, True]:
-            test_memory_pool_single_state_loop(generator, state_after)
-    test_early_release_is_queued_on_the_stream()
+    for branch_condition in (0, 1):
+        test_memory_pool_if_states(branch_condition)

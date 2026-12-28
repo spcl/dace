@@ -12,7 +12,14 @@ from dace import dtypes, subsets, symbolic
 from dace.codegen import common
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.targets.cpp import codeblock_to_cpp, mangle_dace_state_struct_name, sym2cpp
-from dace.codegen.targets.cuda import _DYNAMIC_SHARED_MEMORY_SYMBOL, _named_idx, _topy, _widen_register, prod
+from dace.codegen.targets.cuda import (
+    _DYNAMIC_SHARED_MEMORY_SYMBOL,
+    _named_idx,
+    _topy,
+    _widen_register,
+    prod,
+    runs_once_in_every_call,
+)
 from dace.config import Config
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.transformation.passes import analysis as ap
@@ -209,8 +216,8 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
 def pool_release_states(top_sdfg: SDFG) -> dict[tuple[SDFG, str], SDFGState]:
     """The last state that uses each pooled array of lifetime ``Global``, after which the host releases it.
 
-    An array without such a state, such as one that a loop uses in every iteration, is not in the result. It is freed at
-    the end of its lifetime. A persistent array lives on across calls, and an external one is not ours to free.
+    An array without such a state, or with one that a call may skip or repeat, is not in the result. It is freed at the
+    end of its lifetime. A persistent array lives on across calls, and an external one is not ours to free.
     """
     released: dict[tuple[SDFG, str], SDFGState] = {}
     reachability = access_states = None
@@ -224,7 +231,11 @@ def pool_release_states(top_sdfg: SDFG) -> dict[tuple[SDFG, str], SDFGState]:
         for name in pooled:
             users = access_states[sdfg.cfg_id].get(name, ())
             # A state in a loop reaches itself
-            last = [state for state in users if not users & reachability[sdfg.cfg_id][state]]
+            last = [
+                state
+                for state in users
+                if not users & reachability[sdfg.cfg_id][state] and runs_once_in_every_call(state)
+            ]
             for state in last:
                 released[(sdfg, name)] = state
     return released
