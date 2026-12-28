@@ -253,33 +253,28 @@ def test_copy_libnode_reshape():
 
 @pytest.mark.autodiff
 def test_copy_libnode_symbolic_size():
-    """CopyLibraryNode with symbolic extent propagates symbols into the backward nested SDFG."""
+    """A standalone backward copy takes the symbolic extent and accumulates into an existing gradient."""
     N = dace.symbol("N")
     sdfg = dace.SDFG("copy_libnode_symbolic")
     sdfg.add_array("x", [N], dace.float64)
-    sdfg.add_array("y", [N], dace.float64, transient=True)
-    sdfg.add_array("loss", [1], dace.float64)
+    sdfg.add_array("y", [N], dace.float64)
 
     state = sdfg.add_state("fwd", is_start_block=True)
-    y = state.add_access("y")
     copy = CopyLibraryNode(name="copy_sym")
     state.add_node(copy)
     state.add_edge(state.add_read("x"), None, copy, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("x[0:N]"))
-    state.add_edge(copy, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, y, None, dace.Memlet("y[0:N]"))
-    red = state.add_reduce("lambda a, b: a + b", axes=None, identity=0.0)
-    state.add_edge(y, None, red, None, dace.Memlet("y[0:N]"))
-    state.add_edge(red, None, state.add_write("loss"), None, dace.Memlet("loss[0]"))
+    state.add_edge(copy, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("y"), None, dace.Memlet("y[0:N]"))
 
-    add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["loss"])
-    sdfg.validate()
+    backward = add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["y"], separate_sdfgs=True)
+    backward.validate()
+    assert "reduce_atomic" not in backward.generate_code()[0].code
 
-    n_val = 5
-    x = np.arange(1.0, n_val + 1)
-    gx = np.zeros(n_val)
-    loss = np.zeros(1)
-    sdfg(x=x, loss=loss, gradient_x=gx, gradient_loss=np.ones(1), N=n_val)
-    assert np.allclose(loss, np.sum(x))
-    assert np.allclose(gx, np.ones(n_val))
+    seed = np.arange(1.0, 6.0)
+    gy = seed.copy()
+    gx = np.full_like(seed, 3.0)
+    backward(gradient_x=gx, gradient_y=gy, N=len(seed))
+    np.testing.assert_array_equal(gx, 3.0 + seed)
+    np.testing.assert_array_equal(gy, seed)
 
 
 @pytest.mark.autodiff

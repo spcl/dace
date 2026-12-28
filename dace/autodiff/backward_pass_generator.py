@@ -946,9 +946,9 @@ class BackwardPassGenerator:
         # only the grads of the inputs and the outputs are not transient
         cloned_datadesc.transient = data_name not in self.input_names and data_name not in self.output_names
 
-        # Store references
+        # A separate backward SDFG also needs the symbols in the gradient shape and strides.
+        self.backward_sdfg.add_datadesc(grad_name, cloned_datadesc)
         self.backward_grad_arrays[grad_name] = cloned_datadesc
-        self.backward_sdfg.arrays[grad_name] = cloned_datadesc
         return cloned_datadesc
 
     def _reverse_loop_conditional(self, loop: LoopRegion) -> str:
