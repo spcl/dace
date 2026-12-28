@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import numpy as np
+import pytest
 
 import dace
 from dace.sdfg import utils as sdutil
@@ -568,6 +570,36 @@ def test_a_stepped_copy_back_is_not_an_in_place_update():
     assert a[4] == 101.0
 
 
+# Reproducer (never remove): a snapshot folded onto an array that is rewritten and then read again (arrays-motion-6)
+@pytest.mark.parametrize("fold_ordered_copies", [False, True])
+def test_a_snapshot_stays_when_its_source_is_rewritten_and_read_again(fold_ordered_copies):
+    sdfg = dace.SDFG(f"rewritten_and_read_{fold_ordered_copies}")
+    for name in "ADE":
+        sdfg.add_array(name, [4], dace.float64)
+    for name in "BC":
+        sdfg.add_transient(name, [4], dace.float64)
+    state = sdfg.add_state()
+
+    def mapped(label, source, target, code, read):
+        write = state.add_access(target)
+        state.add_mapped_tasklet(label, {"i": "0:4"}, {"x": dace.Memlet(f"{source}[i]")}, code,
+                                 {"y": dace.Memlet(f"{target}[i]")}, input_nodes={source: read},
+                                 output_nodes={target: write}, external_edges=True)  # fmt: skip
+        return write
+
+    snapshot = state.add_access("B")
+    state.add_nedge(state.add_access("A"), snapshot, dace.Memlet("A[0:4]"))
+    c = mapped("plus", "B", "C", "y = x + 1", snapshot)
+    rewritten = mapped("twice", "C", "A", "y = x * 2", c)
+    mapped("out", "A", "E", "y = x", rewritten)
+    mapped("late", "B", "D", "y = x", snapshot)
+
+    Pipeline([ArrayElimination(fold_ordered_copies=fold_ordered_copies)]).apply_pass(sdfg, {})
+    D = np.zeros(4)
+    sdfg(A=np.arange(4.0), D=D, E=np.zeros(4))
+    assert np.array_equal(D, np.arange(4.0))
+
+
 if __name__ == "__main__":
     test_redundant_simple()
     test_merge_simple()
@@ -581,3 +613,5 @@ if __name__ == "__main__":
     test_merging_views_with_different_bindings_keeps_the_second_node()
     test_remove_unused_scalars()
     test_a_stepped_copy_back_is_not_an_in_place_update()
+    test_a_snapshot_stays_when_its_source_is_rewritten_and_read_again(False)
+    test_a_snapshot_stays_when_its_source_is_rewritten_and_read_again(True)

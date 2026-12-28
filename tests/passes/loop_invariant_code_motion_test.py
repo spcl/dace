@@ -397,8 +397,7 @@ def test_tsvc2_s000_inner_loop_hoisted_leaves_hull():
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("b", [N], dace.float64)
 
-    sdfg.add_symbol("K", dace.int64)
-    outer = LoopRegion("outer", "nl < K", "nl", "nl = 0", "nl = nl + 1")
+    outer = LoopRegion("outer", "nl < 3", "nl", "nl = 0", "nl = nl + 1")
     sdfg.add_node(outer, is_start_block=True)
     inner = LoopRegion("inner", "i < N", "i", "i = 0", "i = i + 1")
     outer.add_node(inner, is_start_block=True)
@@ -443,7 +442,7 @@ def test_middle_child_hoist_keeps_body_chain_connected():
     sdfg.add_array("c", [K], dace.float64)
     sdfg.add_array("d", [K], dace.float64)
 
-    outer = LoopRegion("outer", "nl < K", "nl", "nl = 0", "nl = nl + 1")
+    outer = LoopRegion("outer", "nl < 3", "nl", "nl = 0", "nl = nl + 1")
     sdfg.add_node(outer, is_start_block=True)
 
     pre = outer.add_state("pre", is_start_block=True)
@@ -548,8 +547,7 @@ def test_hull_is_not_rehoisted():
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("b", [N], dace.float64)
 
-    sdfg.add_symbol("K", dace.int64)
-    outer = LoopRegion("outer", "nl < K", "nl", "nl = 0", "nl = nl + 1")
+    outer = LoopRegion("outer", "nl < 3", "nl", "nl = 0", "nl = nl + 1")
     sdfg.add_node(outer, is_start_block=True)
     inner = LoopRegion("inner", "i < N", "i", "i = 0", "i = i + 1")
     outer.add_node(inner, is_start_block=True)
@@ -583,8 +581,7 @@ def test_tsvc2_s451_like_inner_loop_with_sin_cos_hoisted():
     sdfg.add_array("b", [N], dace.float64)
     sdfg.add_array("c", [N], dace.float64)
 
-    sdfg.add_symbol("K", dace.int64)
-    outer = LoopRegion("outer", "nl < K", "nl", "nl = 0", "nl = nl + 1")
+    outer = LoopRegion("outer", "nl < 3", "nl", "nl = 0", "nl = nl + 1")
     sdfg.add_node(outer, is_start_block=True)
     inner = LoopRegion("inner", "i < N", "i", "i = 0", "i = i + 1")
     outer.add_node(inner, is_start_block=True)
@@ -842,8 +839,7 @@ def test_tsvc2_s452_like_loop_body_uses_index_blocks_hoist():
     sdfg.add_array("b", [N], dace.float64)
     sdfg.add_array("c", [N], dace.float64)
 
-    sdfg.add_symbol("K", dace.int64)
-    outer = LoopRegion("outer", "nl < K", "nl", "nl = 0", "nl = nl + 1")
+    outer = LoopRegion("outer", "nl < 3", "nl", "nl = 0", "nl = nl + 1")
     sdfg.add_node(outer, is_start_block=True)
     inner = LoopRegion("inner", "i < N", "i", "i = 0", "i = i + 1")
     outer.add_node(inner, is_start_block=True)
@@ -1690,7 +1686,7 @@ def loop_reading(name: str, written_in_loop: bool) -> tuple[dace.SDFG, LoopRegio
     sdfg.add_array("A", [N], dace.float64)
     sdfg.add_array("outp", [N], dace.float64)
     sdfg.add_transient("t", [1], dace.float64)
-    loop = _build_loop(sdfg, "i", "N")
+    loop = _build_loop(sdfg, "i", "4")
     body = loop.add_state("body", is_start_block=True)
     load = body.add_tasklet("ld", {"x": None}, {"y": None}, "y = x")
     t = body.add_access("t")
@@ -1826,6 +1822,41 @@ def test_a_hoisted_read_stays_after_the_write_of_its_data():
     np.testing.assert_array_equal(b, a / 2.0)
 
 
+# Reproducer (never remove): LICM stored ahead of a loop that makes no trip, changing what its own condition reads
+def test_a_visible_store_stays_in_a_loop_that_may_make_no_trip():
+    @dace.program
+    def no_trip(s: dace.float64[1], b: dace.float64[1], out: dace.float64[N], n: dace.int32):
+        while s[0] < 1.0:
+            s[0] = 2.0
+            b[0] = b[0] + 1.0
+        for i in range(n):
+            for k in range(N):
+                out[k] = 3.0
+
+    sdfg = no_trip.to_sdfg(simplify=True)
+    LoopInvariantCodeMotion().apply_pass(sdfg, {})
+    s, b, out = np.full(1, 5.0), np.zeros(1), np.zeros(4)
+    sdfg(s=s, b=b, out=out, n=0, N=4)
+    assert s[0] == 5.0 and b[0] == 0.0 and not out.any()
+
+
+# Reproducer (never remove): LICM moved a loop nest from behind a ``break`` to before the loop
+def test_a_block_behind_a_break_stays_behind_it():
+    @dace.program
+    def behind_break(a: dace.float64[N], out: dace.float64[N]):
+        for i in range(8):
+            if a[i] > 0:
+                break
+            for k in range(N):
+                out[k] = 1.0
+
+    sdfg = behind_break.to_sdfg(simplify=True)
+    LoopInvariantCodeMotion().apply_pass(sdfg, {})
+    out = np.full(8, -7.0)
+    sdfg(a=np.ones(8), out=out, N=8)
+    assert np.array_equal(out, np.full(8, -7.0))
+
+
 if __name__ == "__main__":
     test_the_loop_query_answers_as_the_hoist_does_and_changes_nothing()
     test_the_map_query_answers_as_the_hoist_does_and_changes_nothing()
@@ -1874,3 +1905,5 @@ if __name__ == "__main__":
     test_a_constant_inside_a_map_in_a_loop_leaves_through_the_map()
     test_a_tasklet_reading_a_value_the_enclosing_map_writes_keeps_its_producer()
     test_a_hoisted_read_stays_after_the_write_of_its_data()
+    test_a_visible_store_stays_in_a_loop_that_may_make_no_trip()
+    test_a_block_behind_a_break_stays_behind_it()

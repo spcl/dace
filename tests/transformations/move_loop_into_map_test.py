@@ -13,6 +13,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate import MoveLoopIntoMap
 from dace.transformation.interstate.move_loop_into_map import analyze_lanes
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
 
@@ -875,6 +876,24 @@ def test_a_read_prefix_across_the_lanes_is_refused():
     assert not MoveLoopIntoMap.can_be_applied_to(sdfg, loop=loop)
 
 
+# Reproducer (never remove): the loop moved into the map names the iterator of a loop around it (a find-first chunk)
+def test_an_enclosing_loop_iterator_is_declared_in_the_nested_sdfg():
+    @dace.program
+    def behind_break(a: dace.float64[N], out: dace.float64[N]):
+        for i in range(N):
+            if a[i] > 0:
+                break
+            for k in range(N):
+                out[k] = 1.0
+
+    sdfg = behind_break.to_sdfg(simplify=True)
+    canonicalize(sdfg)
+    for sign, expected in ((1.0, -7.0), (-1.0, 1.0)):
+        out = np.full(4, -7.0)
+        sdfg(a=np.full(4, sign), out=out, N=4)
+        assert np.array_equal(out, np.full(4, expected))
+
+
 if __name__ == "__main__":
     test_forward_loops_semantic_eq()
     test_backward_loops_semantic_eq()
@@ -909,3 +928,4 @@ if __name__ == "__main__":
     test_a_read_window_that_slides_with_the_loop_moves_into_the_map()
     test_a_read_prefix_that_grows_with_the_loop_moves_into_the_map()
     test_a_read_prefix_across_the_lanes_is_refused()
+    test_an_enclosing_loop_iterator_is_declared_in_the_nested_sdfg()

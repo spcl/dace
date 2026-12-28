@@ -15,9 +15,9 @@ A tasklet is invariant w.r.t. a loop iff
      WCR output, and is not an integer div/mod by a possibly-zero invariant
      divisor.
 
-Loops with symbolic bounds are assumed to execute at least one iteration and
-floating-point operations are assumed non-trapping, so speculative execution is
-not a concern.
+A loop may make no trip, and a ``break``, ``continue`` or ``return`` may come first. Work is hoisted there only if
+running it is unobservable: it stores into transients nothing outside the loop accesses, and cannot trap.
+Floating-point operations are assumed non-trapping.
 """
 
 import ast
@@ -26,6 +26,7 @@ import re
 from typing import Any
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, properties, symbolic
+from dace import graphlib as nx
 from dace.optionals import required
 from dace.sdfg import InterstateEdge, nodes
 from dace.sdfg.graph import MultiConnectorEdge
@@ -34,11 +35,15 @@ from dace.sdfg.state import (
     ConditionalBlock,
     ControlFlowRegion,
     LoopRegion,
+    ReturnBlock,
+    SymbolResolver,
     is_read,
     is_written,
 )
+from dace.symbolic_facts import Relation, RelationKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
+from dace.transformation.passes.analysis import loop_analysis
 
 
 @properties.make_properties
@@ -150,7 +155,7 @@ def hoist_loop_region(loop: LoopRegion) -> int:
     start = loop.start_block
     if isinstance(start, SDFGState):
         while True:
-            tasklet = _find_one_invariant_tasklet(start, variant_syms, variant_data, region_writers)
+            tasklet = _find_start_tasklet(loop, start, variant_syms, variant_data, region_writers)
             if tasklet is None:
                 break
             preheader = _get_or_create_preheader(loop)
@@ -161,15 +166,10 @@ def hoist_loop_region(loop: LoopRegion) -> int:
     # (4) Speculative hoist out of the body's other states, conditional branches included: only a tasklet computing
     # a transient scalar nothing outside the loop touches, so running it once whether or not its branch is taken
     # is unobservable (warpx's ``xmin * dinvx`` under ``if rz_modes`` kept the particle loop from mapping).
-    outside: set[str] | None = None
     for state in _speculation_states(loop):
         while True:
             tasklet = _find_one_invariant_tasklet(state, variant_syms, variant_data, region_writers)
-            if tasklet is None:
-                break
-            if outside is None:
-                outside = _accessed_outside(loop)
-            if not _scalar_private_to_loop(state, tasklet, outside) or not _reads_in_bounds(state, tasklet):
+            if tasklet is None or not _speculable_scalar(loop, state, tasklet):
                 break
             preheader = _get_or_create_preheader(loop)
             if not _hoist_tasklet_to_preheader(state, tasklet, preheader):
@@ -197,23 +197,70 @@ def _speculation_states(loop: LoopRegion) -> list[SDFGState]:
     return [state for state in found if state is not loop.start_block]
 
 
-def _accessed_outside(loop: LoopRegion) -> set[str]:
-    """The containers an access node in a state of ``loop``'s SDFG outside ``loop`` names."""
-    inside = set(loop.all_control_flow_blocks())
-    return {node.data for other in loop.sdfg.states() if other not in inside for node in other.data_nodes()}
+def facts_before(loop: LoopRegion) -> symbolic.Facts:
+    """What holds ahead of ``loop``, where hoisted work runs: the loops around it are running, ``loop`` may not."""
+    parent = loop.parent_graph
+    return parent.facts() if isinstance(parent, SDFG) else SymbolResolver().facts_at(parent)
 
 
-def _scalar_private_to_loop(state: SDFGState, tasklet: nodes.Tasklet, outside: set[str]) -> bool:
-    """Whether ``tasklet`` writes a transient scalar not in ``outside`` (:func:`_accessed_outside`)."""
+def makes_a_trip(loop: LoopRegion) -> bool:
+    """Whether ``loop`` provably runs its body at least once."""
+    return loop.inverted or loop_analysis.provably_runs(loop, 1, loop.sdfg.facts())
+
+
+def private_to_loop(loop: LoopRegion, names: set[str]) -> bool:
+    """Whether ``names`` are transients that neither the header of ``loop`` nor anything outside it accesses."""
+    return (
+        all(loop.sdfg.arrays[name].transient for name in names)
+        and names.isdisjoint(loop_analysis.loop_header_names(loop))
+        and not loop_analysis.read_outside(loop.sdfg, loop, names, names)
+    )
+
+
+def _speculable_scalar(loop: LoopRegion, state: SDFGState, tasklet: nodes.Tasklet) -> bool:
+    """Whether ``tasklet`` writes a scalar private to ``loop`` and can run where its branch would not have run it."""
     (edge,) = state.out_edges(tasklet)
-    desc = state.sdfg.arrays[edge.dst.data]
-    return desc.transient and isinstance(desc, data.Scalar) and edge.dst.data not in outside
+    return (
+        isinstance(state.sdfg.arrays[edge.dst.data], data.Scalar)
+        and private_to_loop(loop, {edge.dst.data})
+        and _reads_in_bounds(state, tasklet, facts_before(loop))
+    )
 
 
-def _reads_in_bounds(state: SDFGState, tasklet: nodes.Tasklet) -> bool:
-    """Whether every array ``tasklet`` reads is read inside its extents under the SDFG's facts alone: hoisted out of
-    its branch, the read also runs where the branch's condition (``if n > 0: s = a[n - 1]``) would have kept it out."""
-    facts = state.sdfg.facts()
+def _find_start_tasklet(
+    loop: LoopRegion,
+    start: SDFGState,
+    variant_syms: set[str],
+    variant_data: set[str],
+    region_writers: dict[str, int],
+) -> nodes.Tasklet | None:
+    """An invariant tasklet of the body's start state that may run ahead of ``loop``."""
+    trips = None
+    header = loop_analysis.loop_header_names(loop)
+    scope = start.scope_dict()
+    for tasklet in start.nodes():
+        if not isinstance(tasklet, nodes.Tasklet) or scope[tasklet] is not None:
+            continue
+        if not _is_tasklet_invariant(start, tasklet, variant_syms, variant_data, region_writers):
+            continue
+        (edge,) = start.out_edges(tasklet)
+        if edge.dst.data in header:
+            continue
+        trips = makes_a_trip(loop) if trips is None else trips
+        if trips:
+            return tasklet
+        if private_to_loop(loop, {edge.dst.data}):
+            facts = facts_before(loop)
+            if _reads_in_bounds(start, tasklet, facts) and subset_in_bounds(
+                edge.data.subset, start.sdfg.arrays[edge.dst.data], facts
+            ):
+                return tasklet
+    return None
+
+
+def _reads_in_bounds(state: SDFGState, tasklet: nodes.Tasklet, facts: symbolic.Facts) -> bool:
+    """Whether every array ``tasklet`` reads is read inside its extents under ``facts``, which hold where it lands:
+    hoisted, the read also runs where a branch or a loop bound (``if n > 0: s = a[n - 1]``) would have kept it out."""
     for edge in state.in_edges(tasklet):
         if edge.data.is_empty():
             continue
@@ -283,6 +330,10 @@ def hoistable_child_regions(loop: LoopRegion) -> list[Any]:
         child_reads[ch] = r
         child_writes[ch] = w
 
+    header = loop_analysis.loop_header_names(loop)
+    leaving = _leaving_blocks(loop)
+    trips = makes_a_trip(loop)
+
     # A child is hoistable if (a) it has no free symbol in variant_syms, and
     # (b) its read-set does not intersect any OTHER child's write-set, and
     # (c) its write-set does not intersect any OTHER child's read-or-write
@@ -318,6 +369,12 @@ def hoistable_child_regions(loop: LoopRegion) -> list[Any]:
         if _region_has_side_effect(ch):
             continue
         if not _region_has_work(ch):
+            continue
+        # The header is evaluated first, and a jump out of the body cannot leave it
+        if w & header or ch in leaving:
+            continue
+        runs = trips and not any(nx.has_path(loop.nx, block, ch) for block in leaving)
+        if not runs and not _speculable_region(loop, ch, w):
             continue
         hoistable.append(ch)
     return hoistable
@@ -372,6 +429,57 @@ def _move_region_before(parent: ControlFlowRegion, loop: Any, child: Any) -> int
         parent.add_edge(e.src, child, e.data)
     parent.add_edge(child, loop, InterstateEdge())
     return 1
+
+
+def _leaving_blocks(loop: LoopRegion) -> list[Any]:
+    """The direct children of ``loop`` holding a jump that leaves the iteration."""
+    jumps = loop_analysis.loop_jumps(loop) + [b for b in loop.all_control_flow_blocks() if isinstance(b, ReturnBlock)]
+    children: dict[Any, None] = {}
+    for block in jumps:
+        while block.parent_graph is not loop:
+            block = block.parent_graph
+        children[block] = None
+    return list(children)
+
+
+def _speculable_region(loop: LoopRegion, child: Any, writes: set[str]) -> bool:
+    """Whether running ``child`` when ``loop`` would not have is unobservable: it writes what is private to ``loop``,
+    ends, and neither leaves an array nor divides by zero."""
+    if not private_to_loop(loop, writes):
+        return False
+    arrays = loop.sdfg.arrays
+    if not isinstance(child, SDFGState):
+        named = child.used_symbols(all_symbols=True) & arrays.keys()
+        if any(not isinstance(arrays[name], data.Scalar) for name in named):
+            return False
+    before = facts_before(loop)
+    for state in [child] if isinstance(child, SDFGState) else child.states():
+        facts = before
+        region = state
+        while region is not child:
+            region = region.parent_graph
+            if not isinstance(region, LoopRegion):
+                continue
+            first, last = loop_analysis.get_init_assignment(region), loop_analysis.get_loop_end(region)
+            if first is None or last is None or loop_analysis.get_loop_stride(region) != 1:
+                return False
+            var = symbolic.pystr_to_symbolic(region.loop_variable)
+            facts = facts.with_relations([Relation(RelationKind.LE, first, var), Relation(RelationKind.LE, var, last)])
+        for edge in state.edges():
+            if edge.data.is_empty():
+                continue
+            for node, subset in (
+                (edge.src, edge.data.get_src_subset(edge, state)),
+                (edge.dst, edge.data.get_dst_subset(edge, state)),
+            ):
+                if not isinstance(node, nodes.AccessNode) or isinstance(node.desc(state), data.Scalar):
+                    continue
+                if edge.data.dynamic or not subset_in_bounds(subset, node.desc(state), facts):
+                    return False
+        for node in state.nodes():
+            if isinstance(node, nodes.Tasklet) and _has_integer_div_mod_by_possibly_zero(node):
+                return False
+    return True
 
 
 def _region_free_symbols(region: Any) -> set[str]:
@@ -848,17 +956,12 @@ def loop_has_invariant_code(loop: LoopRegion) -> bool:
     region_writers = _region_writer_counts(loop)
     start = loop.start_block
     if isinstance(start, SDFGState) and (
-        _find_one_invariant_tasklet(start, variant_syms, variant_data, region_writers) is not None
+        _find_start_tasklet(loop, start, variant_syms, variant_data, region_writers) is not None
     ):
         return True
-    outside: set[str] | None = None
     for state in _speculation_states(loop):
         tasklet = _find_one_invariant_tasklet(state, variant_syms, variant_data, region_writers)
-        if tasklet is None:
-            continue
-        if outside is None:
-            outside = _accessed_outside(loop)
-        if _scalar_private_to_loop(state, tasklet, outside) and _reads_in_bounds(state, tasklet):
+        if tasklet is not None and _speculable_scalar(loop, state, tasklet):
             return True
     return False
 

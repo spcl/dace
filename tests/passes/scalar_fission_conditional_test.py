@@ -19,6 +19,7 @@ import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes import PrivatizeScalarsAndArrays
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
 
@@ -223,6 +224,29 @@ def test_privatize_keeps_loop_condition_scalar():
             assert post.get(nm, 0) == pre[nm], (
                 f"loop-condition scalar {nm!r} lost its writer to privatization ({pre[nm]} -> {post.get(nm, 0)})"
             )
+
+
+@dace.program
+def set_if_positive(x: dace.float64[1], s: dace.float64[1]):
+    if x[0] > 0:
+        s[0] = 1.0
+
+
+# Reproducer (never remove): a write a nested SDFG makes only under a condition started a new scalar version
+def test_a_conditional_write_from_a_nested_sdfg_keeps_the_earlier_value():
+    @dace.program
+    def zero_then_maybe_set(a: dace.float64[N], out: dace.float64[N]):
+        for i in dace.map[0:N]:
+            t = np.zeros([1], dtype=np.float64)
+            set_if_positive(a[i : i + 1], t)
+            out[i] = t[0]
+
+    sdfg = zero_then_maybe_set.to_sdfg(simplify=False)
+    canonicalize(sdfg)
+    a = np.array([-1.0, 1.0, -1.0, 1.0])
+    out = np.full(4, -7.0)
+    sdfg(a=a, out=out, N=4)
+    assert np.array_equal(out, [0.0, 1.0, 0.0, 1.0])
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.passes.canonicalize import value_forwarding as vf
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.value_forwarding import Copy, Fill, ForwardValues, Store
 
 N = dace.symbol("N")
@@ -539,6 +540,25 @@ def test_forwarding_in_one_nest_keeps_a_same_named_transient_of_another():
     assert y[0] == 6.0 and z[0] == 1.0
 
 
+# Reproducer (never remove): a forwarded read crossed the write of its source, taken as done through the map exit
+# they share (arrays-motion-6)
+def test_a_read_beside_a_write_of_the_source_in_one_map_is_not_forwarded():
+    @dace.program
+    def snapshot(A: dace.float64[4], D: dace.float64[4], E: dace.float64[4]):
+        B = np.zeros(4)
+        B[:] = A
+        C = B + 1.0
+        A[:] = C * 2.0
+        E[:] = A
+        D[:] = B
+
+    sdfg = snapshot.to_sdfg(simplify=False)
+    canonicalize(sdfg)
+    D, E = np.zeros(4), np.zeros(4)
+    sdfg(A=np.arange(4.0), D=D, E=E)
+    assert np.array_equal(D, np.arange(4.0)) and np.array_equal(E, (np.arange(4.0) + 1.0) * 2.0)
+
+
 if __name__ == "__main__":
     test_offset_copy_finds_shifted_source()
     test_copy_map_finds_column_source()
@@ -567,3 +587,4 @@ if __name__ == "__main__":
     test_a_map_filling_a_forwarded_transient_keeps_its_write_whole()
     test_a_read_moves_to_the_source_node_its_copy_reads()
     test_forwarding_in_one_nest_keeps_a_same_named_transient_of_another()
+    test_a_read_beside_a_write_of_the_source_in_one_map_is_not_forwarded()

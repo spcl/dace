@@ -30,6 +30,23 @@ WHOLE = "whole"
 ANY_ELEMENT = "any_element"
 
 
+def surely_stores(state: SDFGState, edge) -> bool:
+    """Whether the write ``edge`` into an access node happens on every run: no store that reaches it is dynamic, and a
+    nested SDFG handing it out writes its connector on every path through its body."""
+    leaves = state.memlet_tree(edge).leaves() if isinstance(edge.src, nd.ExitNode) else [edge]
+    for leaf in leaves:
+        if isinstance(leaf.src, nd.NestedSDFG):
+            body = leaf.src.sdfg
+            if any(isinstance(block, ReturnBlock) for block in body.all_control_flow_blocks()):
+                continue
+            # The outer memlet is dynamic whenever the body branches, also when every branch writes
+            if WHOLE in MustDefinition(Accesses(leaf.src_conn), AccessIndex(body)).defined_at_exit(body):
+                return True
+        elif not leaf.data.dynamic:
+            return True
+    return False
+
+
 class AccessIndex:
     """Where each data container of one SDFG is accessed; built once per pass run, refreshed per state.
 
@@ -300,8 +317,8 @@ def edge_subset(state: SDFGState, edge, node: nd.AccessNode):
 class Accesses:
     """What the access nodes of one container read and definitely write, as :class:`MustDefinition` asks.
 
-    This base class is the whole-container view (scalars): a node with a non-empty incoming memlet
-    writes the container, a node with an outgoing edge reads it, and any write covers any read.
+    This base class is the whole-container view (scalars): a node with a non-empty incoming memlet that
+    :func:`surely_stores` writes the container, a node with an outgoing edge reads it, and any write covers any read.
     :class:`SlotAccesses` and :class:`SubsetAccesses` narrow it to one element and to memlet subsets.
     """
 
@@ -309,7 +326,8 @@ class Accesses:
         self.name = name
 
     def writes(self, state: SDFGState, node: nd.AccessNode) -> list:
-        return [WHOLE] if any(not e.data.is_empty() for e in state.in_edges(node)) else []
+        stored = any(not e.data.is_empty() and surely_stores(state, e) for e in state.in_edges(node))
+        return [WHOLE] if stored else []
 
     def reads(self, state: SDFGState, node: nd.AccessNode) -> list:
         return [WHOLE] if state.out_degree(node) > 0 else []
@@ -914,6 +932,15 @@ class ScalarFission(ppl.Pass):
             # privatization above is unaffected: it renames a loop's entire access group at once,
             # a pure alpha-rename that stays correct for an accumulator.)
             if any(w is not None and has_wcr_write(w[0], w[1]) for w in write_scope_dict):
+                continue
+
+            # Nor does a write that may not happen: the analysis takes each write for one that does, so a container
+            # with such a write is left whole too
+            if any(
+                any(not e.data.is_empty() for e in state.in_edges(node)) and not Accesses(name).writes(state, node)
+                for state in index.states(name)
+                for node in index.nodes(state, name)
+            ):
                 continue
 
             # One dominating scope needs no fission unless undominated accesses share its name: a dead

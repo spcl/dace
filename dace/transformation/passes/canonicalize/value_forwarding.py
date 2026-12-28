@@ -120,6 +120,18 @@ def writers(state: SDFGState, name: str) -> list[nodes.Node]:
     return [node for node in state.data_nodes() if node.data == name and is_written(state, node)]
 
 
+def write_points(state: SDFGState, node: nodes.AccessNode) -> list[nodes.Node]:
+    """The nodes after which the writes into ``node`` are done. A write that leaves a map is done inside it: reaching
+    ``node`` through the map's exit says nothing about its order against the rest of the map body."""
+    points: OrderedSet[nodes.Node] = OrderedSet()
+    for edge in state.in_edges(node):
+        if isinstance(edge.src, nodes.ExitNode) and not edge.data.is_empty():
+            points.update(leaf.src for leaf in state.memlet_tree(edge).leaves())
+        else:
+            points.add(node)
+    return list(points)
+
+
 def block_in(region: ControlFlowRegion, state: SDFGState) -> ControlFlowBlock | None:
     """The block of ``region`` that is or encloses ``state``, or ``None`` when ``state`` lies outside ``region``."""
     block: ControlFlowBlock = state
@@ -494,11 +506,12 @@ def element_readers(state: SDFGState, node: nodes.AccessNode, source: str) -> li
 def copy_ordered(state: SDFGState, found: CopyMap, roots: list[MultiConnectorEdge[Memlet]]) -> bool:
     """Whether every write of the source in ``state`` lands before the copy reads it or after every reader."""
     before = reachable_nodes(state, found.source, forward=False)
-    afters = [reachable_nodes(state, scope_end(state, root)) for root in roots]
+    ends = [scope_end(state, root) for root in roots]
+    afters = [reachable_nodes(state, end) | OrderedSet([end]) for end in ends]
     for node in state.data_nodes():
         if node.data != found.source.data or not is_written(state, node) or node in before:
             continue
-        if not all(node in after for after in afters):
+        if not all(point in after for after in afters for point in write_points(state, node)):
             return False
     return True
 
@@ -916,12 +929,16 @@ def source_stable_for_consumers(
     """Whether every write of the copy's source lands before the copy or after all its consumers."""
     before = reachable_nodes(state, copy_edge.src, forward=False)
     before.add(copy_edge.src)
-    after = reachable_nodes(state, consumer_end(state, consumers[0].dst))
-    for consumer in consumers[1:]:
-        after.intersection_update(reachable_nodes(state, consumer_end(state, consumer.dst)))
+    after = None
+    for consumer in consumers:
+        end = consumer_end(state, consumer.dst)
+        behind = reachable_nodes(state, end) | OrderedSet([end])
+        after = behind if after is None else after & behind
     viewed = sdutil.get_last_view_node(state, root).data if isinstance(source, data.View) else root.data
     if any(
-        writer not in before and writer not in after and not written_apart(state, writer, subset, resolver)
+        writer not in before
+        and not all(point in after for point in write_points(state, writer))
+        and not written_apart(state, writer, subset, resolver)
         for writer in writers(state, viewed)
     ):
         return False
@@ -1069,11 +1086,14 @@ def reads_in_a_later_state(
         return None
     if not all(reads_in_place(sdfg, later, edge.dst, source.storage) for edge in reads):
         return None
-    behind = OrderedSet(reachable_nodes(later, reads[0].dst))
-    for edge in reads[1:]:
-        behind.intersection_update(reachable_nodes(later, edge.dst))
+    behind = None
+    for edge in reads:
+        after = reachable_nodes(later, edge.dst) | OrderedSet([edge.dst])
+        behind = after if behind is None else behind & after
     for writer_state, writer in accesses[root.data]:
-        if is_written(writer_state, writer) and (writer_state is not later or writer not in behind):
+        if is_written(writer_state, writer) and (
+            writer_state is not later or not all(point in behind for point in write_points(later, writer))
+        ):
             return None
     return Copy(src=root.data, subset=subset), reads
 

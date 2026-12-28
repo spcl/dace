@@ -52,11 +52,12 @@ def _state_has_read_write_sibling_carrier(state: SDFGState, exclude_data: str) -
 
 
 def _is_war_carrier(state: SDFGState, data_name: str) -> bool:
-    """Whether ``data_name`` has distinct read-only and write-only access nodes in ``state``."""
+    """Whether ``data_name`` has a read-only access node and another one that is written in ``state``. The written one
+    may be read again, the old value the first one holds is gone all the same."""
     anodes = [n for n in state.nodes() if isinstance(n, nodes.AccessNode) and n.data == data_name]
     has_read_only = any(state.in_degree(n) == 0 and state.out_degree(n) > 0 for n in anodes)
-    has_write_only = any(state.in_degree(n) > 0 and state.out_degree(n) == 0 for n in anodes)
-    return has_read_only and has_write_only
+    has_written = any(any(not e.data.is_empty() for e in state.in_edges(n)) for n in anodes)
+    return has_read_only and has_written
 
 
 def _ordered_before(state: SDFGState, sources: list[nodes.Node], targets: list[nodes.Node]) -> bool:

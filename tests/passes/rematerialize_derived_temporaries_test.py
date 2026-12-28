@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``RematerializeDerivedTemporaries``: it must fire on the fusion artifact and refuse otherwise."""
 
 import numpy as np
@@ -468,6 +469,37 @@ def test_heat3d_after_loop_to_map_and_fusion_is_bit_exact():
         assert np.array_equal(got.view(np.uint64), want.view(np.uint64)), "vs numpy oracle: " + name
 
 
+# Reproducer (never remove): a transposed read substituted the indices one after the other and matched the diagonal
+def test_a_transposed_read_beside_a_diagonal_read_keeps_its_value():
+    sdfg = dace.SDFG("remat_transposed")
+    for name in ("A", "X", "Y"):
+        sdfg.add_array(name, [3, 3], dace.float64)
+    sdfg.add_transient("T", [3, 3], dace.float64)
+    sdfg.add_scalar("v", dace.float64, transient=True, storage=dace.StorageType.Register)
+    state = sdfg.add_state()
+    ranges = {"i": "0:3", "j": "0:3"}
+    entry, exit_node = state.add_map("producer", ranges)
+    double = state.add_tasklet("double", {"a"}, {"o"}, "o = a * 2.0")
+    increment = state.add_tasklet("increment", {"a"}, {"o"}, "o = a + 1.0")
+    value = state.add_access("v")
+    x, t = state.add_access("X"), state.add_access("T")
+    state.add_memlet_path(state.add_read("A"), entry, double, dst_conn="a", memlet=dace.Memlet("A[i, j]"))
+    state.add_edge(double, "o", value, None, dace.Memlet("v[0]"))
+    state.add_edge(value, None, increment, "a", dace.Memlet("v[0]"))
+    state.add_memlet_path(value, exit_node, x, memlet=dace.Memlet("X[i, j]"))
+    state.add_memlet_path(increment, exit_node, t, src_conn="o", memlet=dace.Memlet("T[i, j]"))
+    entry2, exit2 = state.add_map("consumer", ranges)
+    add = state.add_tasklet("add", {"t", "d"}, {"o"}, "o = t + d")
+    state.add_memlet_path(t, entry2, add, dst_conn="t", memlet=dace.Memlet("T[j, i]"))
+    state.add_memlet_path(x, entry2, add, dst_conn="d", memlet=dace.Memlet("X[i, i]"))
+    state.add_memlet_path(add, exit2, state.add_write("Y"), src_conn="o", memlet=dace.Memlet("Y[i, j]"))
+
+    RematerializeDerivedTemporaries().apply_pass(sdfg, {})
+    A, X, Y = np.arange(9.0).reshape(3, 3), np.zeros((3, 3)), np.zeros((3, 3))
+    sdfg(A=A, X=X, Y=Y)
+    assert np.array_equal(Y, (2.0 * A + 1.0).T + 2.0 * np.diag(A)[:, None])
+
+
 if __name__ == "__main__":
     test_removes_stencil_temporary()
     test_removes_stencil_temporary_bit_exactly()
@@ -489,3 +521,4 @@ if __name__ == "__main__":
     test_refuses_a_temporary_named_by_control_flow()
     test_heat3d_after_loop_to_map_and_fusion_drops_transients()
     test_heat3d_after_loop_to_map_and_fusion_is_bit_exact()
+    test_a_transposed_read_beside_a_diagonal_read_keeps_its_value()
