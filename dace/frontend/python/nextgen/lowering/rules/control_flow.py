@@ -219,6 +219,9 @@ def _lower_iteration(statement: ast.For, state: LoweringState) -> None:
             loop_carried.lower_loop(loop, lambda s: _lower_range_loop(loop, s), state, {loop.target.id})
         elif loop is not None:
             loop_carried.lower_loop(loop, lambda s: _lower_while_loop(loop, s), state, set())
+        for name in [name for name in state.context.bindings if name.startswith(iteration.ITERABLE_PREFIX)]:
+            if name not in before.bindings:  # Nothing uses the iterable after the loop
+                del state.context.bindings[name]
     except UnsupportedFeatureError as reason:
         state.emitter.rollback(mark)
         state.context.restore(before)

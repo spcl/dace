@@ -84,6 +84,10 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
             _replace_array_by_object(name, name in flow.reads | unassigned, inputs, statement, state)
     for name in sorted(flow.reads | unassigned):
         inputs.add(name)
+    for name in sorted(flow.bound & inputs.symbols.keys()):  # The result has another type than the symbol
+        previous = state.context.fresh_name(f"__previous_{name}")
+        inputs.symbols[previous] = inputs.symbols.pop(name)
+        inputs.values[name] = ast.Name(id=previous, ctx=ast.Load())
     initialized = [
         ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value) for name, value in inputs.values.items()
     ]
@@ -94,6 +98,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         if binding is None or binding.kind != "container":
             _add_result(name, statement, state)
         names[name] = state.context.container_of(name)
+    _record_references(flow.bound, inputs, state)
 
     node = tn.PythonCallbackNode(
         code=CodeBlock([ast.fix_missing_locations(each) for each in (*initialized, *statements)]),
@@ -124,6 +129,20 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
 
     if statement.always_raises:
         _leave_program(state)
+
+
+def _record_references(results: set[str], inputs: "_CallbackInputs", state: LoweringState) -> None:
+    """Records that the objects that a callback assigns can refer to the arrays and objects that it receives."""
+    context = state.context
+
+    def is_object(container: str) -> bool:
+        return isinstance(context.containers[container].dtype, dtypes.pyobject)
+
+    given = [each for each in inputs.containers.values() if isinstance(context.containers[each], data.Array) or is_object(each)]
+    for name in results:
+        container = context.container_of(name)
+        if given and is_object(container):
+            context.aliases.record_reference(container, *given)
 
 
 def _leave_program(state: LoweringState) -> None:
@@ -190,7 +209,7 @@ def _replace_array_by_object(
         return
     if is_read:
         previous = context.fresh_name(f"__previous_{name}")
-        inputs.containers[previous] = binding.container
+        inputs.add_container(previous, binding.container)
         # The object must not refer to memory of the program, unless something else refers to the array as well
         code = previous if context.is_captured(name) else f"{previous}.copy()"
         inputs.values[name] = ast.parse(code, mode="eval").body
@@ -347,7 +366,7 @@ class _CallbackInputs:
         elif binding.kind == "container" and binding.container in context.aliases.reversed:
             self._add_reversed_view(name, context.aliases.reversed[binding.container])
         elif binding.kind == "container":
-            self.containers[name] = binding.container
+            self.add_container(name, binding.container)
         elif binding.kind == "symbol":
             self.symbols[name] = str(context.symbol_of(name))
         elif binding.kind == "constant":
@@ -361,6 +380,15 @@ class _CallbackInputs:
             display = ast.Tuple if sequence.kind == "tuple" else ast.List
             elements = [astutils.copy_tree(element) for element in sequence.elements]
             self.values[name] = display(elts=elements, ctx=ast.Load())
+
+    def add_container(self, name: str, container: str) -> None:
+        """Adds a name that refers to a container. An array with several names is one object (``a is b``)."""
+        if isinstance(self.state.context.containers[container], data.Array):
+            existing = next((each for each, other in self.containers.items() if other == container), None)
+            if existing is not None:
+                self.values[name] = ast.Name(id=existing, ctx=ast.Load())
+                return
+        self.containers[name] = container
 
     def _add_reversed_view(self, name: str, view: DataAccess) -> None:
         """Adds a name that refers to an array in the opposite direction, which is a view in Python as well."""

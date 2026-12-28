@@ -298,6 +298,11 @@ def _lower_name_assign(
         if source_access is not None and structure_support.supports_member_access(source_access.descriptor):
             state.context.bind(target.id, source_access.container)
             return
+        # The callee does not assign another object to the name after it returned
+        if source_access is not None and getattr(statement, "is_result", False):
+            if isinstance(source_access.descriptor.dtype, dtypes.pyobject):
+                state.context.bind(target.id, source_access.container)
+                return
         # Arrays are mutable, so both names must refer to the same container
         if source_access is not None and isinstance(source_access.descriptor, data.Array):
             state.context.bind(target.id, source_access.container)

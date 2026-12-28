@@ -26,6 +26,10 @@ from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, i
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
+#: The prefix of names for the arrays that loops iterate over
+ITERABLE_PREFIX = "__iterable"
+
+
 @dataclass
 class _Items:
     """
@@ -212,7 +216,7 @@ def _indexable_items(node: ast.expr, state: LoweringState) -> _Items | None:
 
 def _array_items(node: ast.expr, state: LoweringState) -> _Items | None:
     """The elements of an array along its first dimension."""
-    name = state.context.fresh_name("__iterable")
+    name = state.context.fresh_name(ITERABLE_PREFIX)
     binding = state.context.resolve(node.id) if isinstance(node, ast.Name) else None
     if binding is not None and binding.kind == "container":
         state.context.bindings[name] = binding  # The loop may assign another object to the original name

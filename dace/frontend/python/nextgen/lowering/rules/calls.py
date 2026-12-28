@@ -924,6 +924,7 @@ def _merge_returns(body: list[ast.stmt], dtype: dtypes.typeclass | None, state: 
         assignments = []
         for name, value in zip(names, statement.value.elts if is_tuple else [statement.value]):
             assignment = ast.Assign(targets=[ast.Name(name, ast.Store())], value=value)
+            assignment.is_result = True
             if dtype is not None and not isinstance(value, (ast.Name, ast.Subscript, ast.Attribute)):
                 assignment.annotation = ast.Constant(dtype)
             assignments.append(ast.fix_missing_locations(ast.copy_location(assignment, statement)))
