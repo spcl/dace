@@ -363,8 +363,7 @@ on whether ``A > B``. DaCe uses the following terms for what it knows about symb
    * - Term
      - Meaning
    * - Premise
-     - What the user declares about a symbol. A premise on a symbol of the SDFG holds when the program starts. A premise
-       declared for a loop or map holds inside it.
+     - What the user declares about a symbol of the SDFG. It holds when the program starts.
    * - Fact
      - What is known at a point in the program. Facts come from premises and from the program itself, such as the range
        of an enclosing loop or map.
@@ -403,9 +402,12 @@ The design follows these rules:
   such as ``[N + 1]`` needs :func:`~dace.sdfg.sdfg.SDFG.add_symbol` first.
 * **Nothing is assumed without a premise.** The exceptions are unsigned symbols and symbols that give the size of a data
   container. Both are nonnegative.
-* **Scopes bind names.** A loop, a map or consume entry, and a state transition bind names. Their types follow from the
-  range or the assigned value, and are the default type if neither gives one. An inner name hides an outer one. Write a
-  wider type into the range: ``i = dace.int64(0)`` makes ``i`` a 64-bit integer. A nested SDFG has its own repository.
+* **Only SDFGs store types and premises.** A nested SDFG has its own repository. Loops, maps, consume scopes and state
+  transitions bind names but store nothing about them, so a changed range never leaves an outdated fact behind.
+* **Bound names get their types from the graph.** The type follows from the range or the assigned value, and is the
+  default type if neither gives one. Write a wider type into the range: ``i = dace.int64(0)`` makes ``i`` a 64-bit
+  integer. A dynamic map input has the type of its connector or its data, and its value is unknown.
+* **Inner names hide outer names.**
 * **Python calls check premises.** A call raises a ``ValueError`` if a premise on a symbol that the program takes does
   not hold. Set ``frontend.check_premises`` to false for faster calls. The generated code contains no checks, so C and
   C++ callers must pass valid values. A premise on a symbol that the program does not take is not checked.
