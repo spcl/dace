@@ -174,6 +174,40 @@ def test_run(kind, storage, lifetime):
     assert result.tolist() == [i + 2 for i in range(16)]
 
 
+# Reproducer (never remove): the kernel parameter of a nested SDFG's global array was named unlike in the kernel body (#2259 review, F12)
+@pytest.mark.parametrize("lifetime", (AllocationLifetime.Global, AllocationLifetime.Persistent))
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_kernel_parameter_of_a_nested_program_long_array(implementation, lifetime):
+    nested = dace.SDFG("inner")
+    nested.add_array("A", [16], dace.float64, storage=StorageType.GPU_Global)
+    nested.add_transient("tmp", [16], dace.float64, storage=StorageType.GPU_Global, lifetime=lifetime)
+    fill = nested.add_state()
+    fill.add_mapped_tasklet(
+        "fill",
+        {"i": "0:16"},
+        {"a": dace.Memlet("A[i]")},
+        "t = a + 1",
+        {"t": dace.Memlet("tmp[i]")},
+        schedule=ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    # Two states and a host map around the nested SDFG keep it from being inlined
+    drain = nested.add_state_after(fill)
+    drain.add_nedge(drain.add_read("tmp"), drain.add_write("A"), dace.Memlet("A[0:16]"))
+    sdfg = dace.SDFG(f"nested_{lifetime.name.lower()}_parameter")
+    sdfg.add_array("A", [16], dace.float64, storage=StorageType.GPU_Global)
+    state = sdfg.add_state()
+    node = state.add_nested_sdfg(nested, {"A"}, {"A"})
+    entry, exit_node = state.add_map("repeat", {"k": "0:2"}, schedule=ScheduleType.Sequential)
+    state.add_memlet_path(state.add_read("A"), entry, node, dst_conn="A", memlet=dace.Memlet("A[0:16]"))
+    state.add_memlet_path(node, exit_node, state.add_write("A"), src_conn="A", memlet=dace.Memlet("A[0:16]"))
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        _, device, _ = _generate(sdfg)
+    ((parameters, body),) = re.findall(r"__global__ void[^\n]*?fill_map\w*\(([^\n]*)\) \{(.*?)\n\}", device, re.DOTALL)
+    name = re.search(r"(\w*tmp)\[", body).group(1)
+    assert re.search(rf"\* (__restrict__ )?{name}\b", parameters), parameters
+
+
 if __name__ == "__main__":
     for lifetime_name in LIFETIMES:
         test_kernel_memory_stays_in_kernel(lifetime_name, StorageType.Register)
@@ -184,3 +218,7 @@ if __name__ == "__main__":
     test_array_that_kernel_cannot_allocate()
     test_run("flat", StorageType.GPU_Global, "sdfg")
     test_run("carried", StorageType.Register, "automatic")
+    for generator, lasting in itertools.product(
+        ("old", "new"), (AllocationLifetime.Global, AllocationLifetime.Persistent)
+    ):
+        test_kernel_parameter_of_a_nested_program_long_array(generator, lasting)

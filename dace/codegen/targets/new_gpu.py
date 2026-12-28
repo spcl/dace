@@ -1165,11 +1165,9 @@ class KernelSpec:
         ]
 
         args_typed = []
-        for name, data in self.arglist.items():
-            if data.lifetime is dtypes.AllocationLifetime.Persistent:
-                arg_name = ptr(name, data, sdfg, cudaCodeGen._frame)
-            else:
-                arg_name = name
+        for (name, data), device_name in zip(self.arglist.items(), self.args_as_input):
+            # The name the kernel body uses. Only a structure member's is an expression (``s->x``)
+            arg_name = name if "." in name else device_name
             if name in self.kernel_constants:
                 args_typed.append("const " + data.as_arg(name=arg_name))
             elif self.threads_communicate and isinstance(data, dt.Array):
