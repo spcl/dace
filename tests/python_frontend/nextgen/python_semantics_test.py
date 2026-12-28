@@ -15,7 +15,7 @@ import pytest
 
 import dace
 from dace.frontend.python import nextgen
-from dace.frontend.python.nextgen.common import TreeVerificationError, UnsupportedFeatureError
+from dace.frontend.python.nextgen.common import TreeVerificationError
 from dace.frontend.python.nextgen.verify import verify_tree
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -193,14 +193,14 @@ def test_compile_time_sequence():
     _check(program, _vector())
 
 
-def test_modified_sequence_is_an_error():
+def test_modified_sequence():
 
     def program(a: Vector):
         values = [a[0], a[1]]
         values[0] = str(a[2])
+        a[3] = len(values[0]) + values[1]
 
-    with pytest.raises(UnsupportedFeatureError, match="contents are only known at compile time"):
-        _callbacks(program)
+    _check(program, _vector())
 
 
 def test_loop_over_literal_tuples():
