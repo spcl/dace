@@ -349,7 +349,7 @@ class ParallelizeLoops(ppl.Pass):
     def version_updates(sdfg: SDFG, session: ProbeSession) -> int:
         """Version the nests that hold a loop refused on updates under the premises that make them maps with no
         reduction: segments that do not overlap, distinct columns, a nonzero stride or a carried distance. The outermost
-        loop a premise covers is versioned, whatever it was refused on itself. :returns: how many were versioned."""
+        loop a premise covers is versioned, whatever it was refused on itself. :returns: how many loops changed."""
         # avoid an import cycle (the versioning passes lift through this module)
         from dace.transformation.passes.parallelization.contracts.versioning import (
             VersionUnderColumnPremises,

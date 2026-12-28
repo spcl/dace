@@ -3367,7 +3367,8 @@ class PremisePass(ppl.Pass):
         return set()
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """:returns: how many loops were versioned or lifted, or ``None`` if none were."""
+        """:returns: how many loops were versioned or lifted (or else only brought to another form), or ``None`` if
+        nothing changed."""
         # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
         from dace.transformation.passes.parallelization.parallelize_loops import probes_of
 
@@ -3375,7 +3376,7 @@ class PremisePass(ppl.Pass):
 
     def version(self, sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool] | None = None) -> int:
         """Version or lift the loops of ``sdfg`` (those ``among`` admits, when given) that are parallel under the
-        premise; return how many."""
+        premise; return how many, or how many loops changed otherwise when there is none."""
         context = ContractContext(session)
         # Declared nests need no check: the row's declared lift runs first, and the session forgets what it changed.
         lifted = [] if self.contract.declared is None else lift_declared(sdfg, self.contract.declared, among)
@@ -3453,7 +3454,8 @@ class VersionUnderConstraintPremises(PremisePass):
         owner = constraint_owner(sdfg)
         known = OrderedSet(node for node, unused in owner.all_nodes_recursive())
         lifted = 0
-        for loop in prepare(sdfg, session, among or (lambda loop: True)):
+        prepared = prepare(sdfg, session, among or (lambda loop: True))
+        for loop in prepared:
             # The exact form can be all the proof missed
             if session.verdict(loop).accepted:
                 lifted += parallelize_loop(constraint_owner(loop.sdfg), loop, propagate=False)
@@ -3470,4 +3472,5 @@ class VersionUnderConstraintPremises(PremisePass):
                 ):
                     propagate_memlets_state(owner, state)
             session.forget(sdfg)
-        return versioned
+        # A loop that stays refused keeps the form ``prepare`` gave it: a change too
+        return versioned or len(prepared)
