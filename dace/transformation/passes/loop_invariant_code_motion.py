@@ -1062,8 +1062,11 @@ def _is_map_tasklet_invariant(
     if _has_integer_div_mod_by_possibly_zero(tasklet):
         return False
 
-    # A map over an empty range runs nothing, so what is hoisted out of it must not be seen
-    return _private_to_map(state, me, oe.dst.data) or _map_makes_a_trip(state, me)
+    # A map over an empty range runs nothing, so what is hoisted out of it must not be seen and must not trap
+    if _map_makes_a_trip(state, me):
+        return True
+    before = SymbolResolver().facts_in_scope(state, state.entry_node(me))
+    return _private_to_map(state, me, oe.dst.data) and _reads_in_bounds(state, tasklet, before)
 
 
 def _map_makes_a_trip(state: SDFGState, me: nodes.MapEntry) -> bool:
