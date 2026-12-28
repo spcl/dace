@@ -167,11 +167,11 @@ class SplitLocalTransients(ppl.Pass):
                 # Every access node is a use
                 for node in state.data_nodes():
                     users.setdefault(node.data, []).append(state)
-            read_on_edges = OrderedSet(name for edge in sd.all_interstate_edges() for name in edge.data.free_symbols)
+            control = loop_analysis.control_reads(sd)
             # Each candidate splits when its users span two or more branches of one conditional
             for name, states in users.items():
                 desc = sd.arrays[name]
-                if not self.candidate(desc) or name in read_on_edges:
+                if not self.candidate(desc) or name in control:
                     continue
                 found = enclosing_branch(states[0])
                 arms: OrderedSet[int] | None = None
@@ -277,7 +277,8 @@ class SplitLocalTransients(ppl.Pass):
         loops = [
             r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion) and r.sdfg is sdfg
         ]
-        mentioned = {str(s) for e in sdfg.all_interstate_edges() for s in e.data.free_symbols}
+        # An edge, loop header or branch condition reads by name: a copy would leave it behind
+        mentioned = set(loop_analysis.control_reads(sdfg))
         for loop in loops:
             mentioned |= {str(s) for s in loop.free_symbols}
         # A rename below moves uses of its own name only, to a fresh one that is not visited

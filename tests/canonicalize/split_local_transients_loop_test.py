@@ -4,10 +4,12 @@
 velocity tendencies' ``acc_dwa``), and a level map CPU specialization runs in order keeps its proof in the comment."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace.codegen.cpf import render
-from dace.sdfg.state import LoopRegion
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 from dace.transformation.passes.finalize.finalize import finalize_for_target
@@ -163,3 +165,47 @@ if __name__ == "__main__":
     test_a_demoted_level_loop_keeps_its_proof()
     test_a_row_carried_from_one_loop_into_the_next_stays_one_row()
     test_facts_derived_once()
+
+
+def add_tasklet(state, code, source, source_memlet, target, target_memlet):
+    tasklet = state.add_tasklet("t", {"x"} if source else set(), {"y"}, code)
+    if source:
+        state.add_edge(source, None, tasklet, "x", dace.Memlet(source_memlet))
+    state.add_edge(tasklet, "y", target, None, dace.Memlet(target_memlet))
+
+
+def two_owning_loops_then_a_condition_on_the_scalar() -> dace.SDFG:
+    sdfg = dace.SDFG("split_condition_reads")
+    sdfg.add_symbol("p", dace.int64)
+    for name in ("a", "b", "c"):
+        sdfg.add_array(name, [8], dace.float64)
+    sdfg.add_array("o", [1], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    chosen = ConditionalBlock("chosen")
+    sdfg.add_node(chosen, is_start_block=True)
+    for k, (condition, target, code) in enumerate((("p > 0", "b", "y = x"), ("p <= 0", "c", "y = x * 2"))):
+        branch = ControlFlowRegion(f"branch{k}", sdfg=sdfg)
+        chosen.add_branch(CodeBlock(condition), branch)
+        loop = LoopRegion(f"l{k}", f"i{k} < 8", f"i{k}", f"i{k} = 0", f"i{k} = i{k} + 1")
+        branch.add_node(loop, is_start_block=True)
+        state = loop.add_state(f"w{k}", is_start_block=True)
+        value = state.add_access("t")
+        add_tasklet(state, code, state.add_read("a"), f"a[i{k}]", value, "t[0]")
+        add_tasklet(state, "y = x", value, "t[0]", state.add_write(target), f"{target}[i{k}]")
+    after = ConditionalBlock("after")
+    sdfg.add_node(after)
+    sdfg.add_edge(chosen, after, dace.InterstateEdge())
+    branch = ControlFlowRegion("large", sdfg=sdfg)
+    after.add_branch(CodeBlock("t > 5"), branch)
+    state = branch.add_state("flag", is_start_block=True)
+    add_tasklet(state, "y = 1", None, None, state.add_write("o"), "o[0]")
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("p", [0, 1])
+def test_a_transient_a_later_condition_reads_keeps_one_container(p):
+    sdfg = two_owning_loops_then_a_condition_on_the_scalar()
+    o = np.zeros(1)
+    sdfg(a=np.arange(8.0), b=np.zeros(8), c=np.zeros(8), o=o, p=p)
+    assert o[0] == 1
