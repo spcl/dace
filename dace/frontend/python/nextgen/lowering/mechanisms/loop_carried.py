@@ -9,16 +9,24 @@ that fits all of its values before the loop starts:
 
 - a scalar of the promoted type, or an array, that is written before each point at which an iteration can end;
 - a reference, if the loop only exchanges arrays that existed before (``a, b = b, a``).
+
+An iteration can also use memory of the previous one through other names (``b = a[1:3]`` after ``a = a + 1``). The loop
+is lowered again if this shows that an assignment must not overwrite an array, or that a reference can refer to another
+one. It becomes a callback if every iteration would have to create a new array.
 """
 
 import ast
+import dataclasses
+import itertools
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from dace import data, dtypes
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
+from dace.frontend.python.nextgen.semantics.aliases import UNKNOWN
 from dace.frontend.python.nextgen.semantics.context import Binding, BindingSnapshot
 from dace.frontend.python.nextgen.semantics.joins import assignment_node, promoted_scalar_type
+from dace.frontend.python.nextgen.semantics.liveness import live_after, live_in_next_iteration
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -50,9 +58,18 @@ def lower_loop(
     :raises UnsupportedFeatureError: If no container fits all values of a name. The caller has to remove the emitted
                                      nodes.
     """
+    aliases = state.context.aliases
+    exchanged: list[list[str]] = []  # References that this loop only exchanges with each other
+    distinct = aliases.distinct
     while True:
         mark = state.emitter.checkpoint()
         before = state.context.snapshot()
+        existing, first_reuse = set(state.context.containers), len(aliases.reuses)
+        known_roots = {name: aliases.roots(name) for name in aliases.references}
+        aliases.distinct = distinct
+        for references in exchanged:
+            aliases.record_distinct(references)
+        at_start = aliases.distinct
         state.loop_exits.append([])
         try:
             emit_loop(state)
@@ -62,14 +79,93 @@ def lower_loop(
         containers = {name: _container_for(name, before, exits, statement, state) for name in names}
         missing = [name for name, container in containers.items() if container is not None]
         if not missing:
-            _check_references(state.emitter.current_scope.children[mark.position :], before, statement, state)
-            _write_back(names, before, exits, statement, state)
-            return
+            changed = _changed_aliases(names, before, existing, known_roots, first_reuse, exits, statement, state)
+            # An iteration must not rely on a difference between references that the previous one may have changed
+            changed_references = distinct - aliases.distinct
+            if not changed and not changed_references:
+                _check_references(state.emitter.current_scope.children[mark.position :], before, statement, state)
+                _write_back(names, before, exits, statement, state)
+                aliases.distinct = at_start  # Zero or more exchanges lead to different arrays again
+                return
+            distinct = distinct - changed_references
         state.emitter.rollback(mark)
         state.forget_index_symbols_after(mark)
         state.context.restore(before)
         for name in missing:
-            _define_before_loop(name, containers[name], before, statement, state)
+            values = {point.names.bindings[name].container for point in exits if name in point.names.bindings}
+            _define_before_loop(name, containers[name], values, before, statement, state)
+        if _only_exchanges(missing, before, exits, state):
+            exchanged.append([state.context.bindings[name].container for name in missing])
+
+
+def _changed_aliases(
+    names: list[str],
+    before: BindingSnapshot,
+    existing: set[str],
+    known_roots: dict[str, frozenset[str]],
+    first_reuse: int,
+    exits: list[LoopExit],
+    statement: ast.stmt,
+    state: LoweringState,
+) -> bool:
+    """
+    Records relations between containers that an iteration of a loop leaves to the next one.
+
+    :param names: The names whose value is written to their container at the end of an iteration.
+    :param before: The names before the loop.
+    :param existing: The containers before the loop.
+    :param known_roots: The arrays that each reference could refer to when the loop was lowered.
+    :param first_reuse: The position of the first entry of ``AliasRegistry.reuses`` that belongs to the loop.
+    :return: True if there are new ones, so that the loop has to be lowered again.
+    :raises UnsupportedFeatureError: If an iteration would overwrite an array that it created in the previous one and
+        that is still in use.
+    """
+    aliases, changed = state.context.aliases, False
+    for name, roots in known_roots.items():
+        added = aliases.roots(name) - roots
+        if added - existing:  # Each iteration creates a new array for the reference
+            aliases.record_reference(name, UNKNOWN)
+        changed |= bool(added & existing) or (bool(added) and UNKNOWN not in roots)
+
+    written = {name: before.bindings[name] for name in names}
+    ends = [
+        dataclasses.replace(point.names, bindings={**point.names.bindings, **written})
+        for point in exits
+        if not isinstance(point.node, tn.BreakNode)
+    ]
+    for reuse in dict.fromkeys(aliases.reuses[first_reuse:]):
+        if reuse.container in aliases.pinned:
+            continue
+        live = live_in_next_iteration(statement)
+        if live is not None and reuse.live is not None and reuse.function == len(state.context.inline_stack):
+            live &= reuse.live  # Other names are assigned before the array is overwritten, or not used after it
+        if not any(state.context.is_reachable(reuse.container, reuse.name, names, live) for names in ends):
+            continue
+        if reuse.container not in existing:
+            raise state.context.unsupported(
+                f'An iteration of a loop uses the array of "{reuse.name}" from the previous one',
+                statement,
+                "loop-stability",
+            )
+        aliases.pinned.add(reuse.container)
+        changed = True
+    return changed
+
+
+def _only_exchanges(names: list[str], before: BindingSnapshot, exits: list[LoopExit], state: LoweringState) -> bool:
+    """
+    Whether references for the given names always refer to different arrays at the start of an iteration, because each
+    iteration assigns their arrays to each other.
+    """
+    context = state.context
+    if len(names) < 2 or not all(name in before.bindings for name in names):
+        return False
+    if not all(isinstance(context.containers[context.bindings[name].container], data.Reference) for name in names):
+        return False
+    containers = [before.bindings[name].container for name in names]
+    if any(context.aliases.may_alias(*pair) for pair in itertools.combinations(containers, 2)):
+        return False
+    return all({point.names.bindings[name].container for name in names} == set(containers) for point in exits)
 
 
 def lower_loop_body(body: list[ast.stmt], state: LoweringState) -> None:
@@ -137,7 +233,7 @@ def _container_for(
                 return None
             existing = {binding.container for binding in before.bindings.values()}
             has_views = any(isinstance(value, data.View) for value in values)
-            if start is not None and (has_views or all(end.container in existing for end in ends)):
+            if (start is not None and has_views) or all(end is None or end.container in existing for end in ends):
                 if all(tuple(value.strides) == tuple(first.strides) for value in values):
                     return data.Reference.view(data.Array(first.dtype, list(first.shape), strides=first.strides))
             elif not has_views:
@@ -181,9 +277,18 @@ def _check_references(
 
 
 def _define_before_loop(
-    name: str, descriptor: data.Data, before: BindingSnapshot, statement: ast.stmt, state: LoweringState
+    name: str,
+    descriptor: data.Data,
+    values: set[str],
+    before: BindingSnapshot,
+    statement: ast.stmt,
+    state: LoweringState,
 ) -> None:
-    """Binds a name to a new container that contains its current value."""
+    """
+    Binds a name to a new container that contains its current value.
+
+    :param values: The containers that the loop assigns to the name.
+    """
     binding = before.bindings.get(name)
     if binding is not None and binding.kind != "container":
         value = ast.Constant(before.constant_values[name]) if binding.kind == "constant" else ast.Name(name, ast.Load())
@@ -195,6 +300,8 @@ def _define_before_loop(
     container = state.context.add_container(name, descriptor)
     if binding is not None:
         state.emitter.emit(assignment_node(container, binding.container, state.context.containers))
+    if isinstance(descriptor, data.Reference):  # Statements at the start of the loop depend on assignments at its end
+        state.context.aliases.record_reference(container, *(values & state.context.containers.keys()))
     state.context.bindings[name] = Binding("container", container, loop_carried=True)
 
 
@@ -213,11 +320,40 @@ def _write_back(
                 "loop-stability",
             )
         for name, binding in changed.items():
+            _check_copy(name, targets[name], binding.container, point, statement, state)
             node = assignment_node(targets[name], binding.container, state.context.containers)
             position = len(point.scope.children)
             if point.node is not None:
                 position = next(i for i, child in enumerate(point.scope.children) if child is point.node)
             node.parent = point.scope
             point.scope.children.insert(position, node)
+            if isinstance(node, tn.RefSetNode):
+                state.context.aliases.record_reference(targets[name], binding.container)
     for name in names:
         state.context.bindings[name] = before.bindings[name]
+
+
+def _check_copy(
+    name: str, target: str, source: str, point: LoopExit, statement: ast.stmt, state: LoweringState
+) -> None:
+    """
+    Checks that the copy of an array to the container of a name, at the end of an iteration, has the same effect as
+    assigning the array to the name.
+
+    :raises UnsupportedFeatureError: If something else refers to the previous array, which the copy overwrites, or to the
+        new one, which would not be the array that the name refers to.
+    """
+    context = state.context
+    if not isinstance(context.containers[target], data.Array) or isinstance(context.containers[target], data.Reference):
+        return
+    live = live_after(statement)
+    if not isinstance(point.node, tn.BreakNode):
+        next_iteration = live_in_next_iteration(statement)
+        live = None if live is None or next_iteration is None else live | next_iteration
+    if not context.owns_private_memory(source) or any(
+        context.is_reachable(container, name, point.names, live) for container in (source, target)
+    ):
+        raise context.unsupported(
+            f'Another name refers to an array of "{name}" at the end of a loop iteration', statement, "loop-stability"
+        )
+    context.record_reuse(name, target, live)

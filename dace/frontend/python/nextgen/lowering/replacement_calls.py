@@ -11,6 +11,7 @@ are views of an argument (``numpy.reshape``) become views in the schedule tree i
 
 import ast
 import copy
+import dataclasses
 from collections.abc import Sequence
 
 import numpy
@@ -118,6 +119,7 @@ def read_attribute(value: ast.Attribute, state: LoweringState, writable: bool = 
     if container is None:
         return None
     state.context.bind(container, container)
+    state.context.live_names.add_temporary(container)
     descriptor = state.context.containers[container]
     return DataAccess.whole(container, descriptor)
 
@@ -206,6 +208,26 @@ def _copy_operand(access: DataAccess, statement: ast.stmt | None, state: Lowerin
     return result
 
 
+def viewed_container(container: str, state: LoweringState) -> str:
+    """
+    Returns the container that a new view of a container has to refer to. Views are evaluated where they are used, so a
+    view of a reference that can be set again needs a reference that keeps its current array.
+    """
+    if not state.context.can_be_set(container):
+        return container
+    descriptor = state.context.containers[container]
+    result = state.context.add_container(container, copy.deepcopy(descriptor))
+    state.emitter.emit(
+        tn.RefSetNode(
+            target=result,
+            memlet=Memlet.from_array(container, descriptor),
+            src_desc=descriptor,
+            ref_desc=copy.deepcopy(descriptor),
+        )
+    )
+    return result
+
+
 def create_view(name: str, access: DataAccess, state: LoweringState) -> DataAccess:
     """
     Creates a view of a part of a container, with the shape that NumPy gives to it.
@@ -215,6 +237,7 @@ def create_view(name: str, access: DataAccess, state: LoweringState) -> DataAcce
     :param state: The lowering state.
     :return: An access to the entire view.
     """
+    access = dataclasses.replace(access, container=viewed_container(access.container, state))
     strides = None
     if isinstance(access.descriptor, data.Array):
         strides = [stride * step for stride, (_, _, step) in zip(access.descriptor.strides, access.subset.ranges)]
@@ -271,7 +294,7 @@ def _create_transposed_view(
         return None
     shape, strides = [source.descriptor.shape[i] for i in axes], [source.descriptor.strides[i] for i in axes]
     view = _create_whole_view(name, source, data.ArrayView(source.descriptor.dtype, shape, strides=strides), state)
-    state.emitter.transposed_views[view.container] = (source.container, list(axes))
+    state.emitter.transposed_views[view.container] = (state.emitter.views[view.container].data, list(axes))
     return view
 
 
@@ -298,8 +321,10 @@ def create_component_view(value: ast.expr, state: LoweringState) -> DataAccess |
 def _create_whole_view(name: str, source: DataAccess, view: data.ArrayView, state: LoweringState) -> DataAccess:
     """Defines a view of an entire array."""
     container = state.context.add_container(name, view)
-    state.emitter.emit_view(container, source.container, Memlet(data=source.container, subset=source.subset))
+    viewed = viewed_container(source.container, state)
+    state.emitter.emit_view(container, viewed, Memlet(data=viewed, subset=source.subset))
     state.context.bind(container, container)
+    state.context.live_names.add_temporary(container)
     return DataAccess.whole(container, view)
 
 
@@ -309,7 +334,9 @@ def _create_result_view(name: str, result: ReplacementResult, state: LoweringSta
         return None
     ((source, memlet),) = result.views.values()
     container = state.context.add_container(name, copy.deepcopy(result.descriptors[0]))
-    state.emitter.emit_view(container, source, copy.deepcopy(memlet))
+    memlet = copy.deepcopy(memlet)
+    memlet.data = viewed_container(source, state)
+    state.emitter.emit_view(container, memlet.data, memlet)
     return container
 
 

@@ -46,6 +46,7 @@ from dace.frontend.python.nextgen.semantics.context import (
     foldable_scalar_names,
     python_number_names,
 )
+from dace.frontend.python.nextgen.semantics.liveness import LiveNames, annotate_liveness
 from dace.frontend.python.nextgen.verify import verify_tree
 from dace.sdfg.sdfg import NestedDict
 
@@ -97,6 +98,8 @@ def build_schedule_tree(
     pipeline = CanonicalizationPipeline(default_passes(), debug=debug)
     program = pipeline.run(program, pipeline_context)
 
+    known_names = annotate_liveness(program.body)
+
     def create_context(descriptors: dict[int, data.Data]) -> ProgramContext:
         """Creates the semantic context, with copies of the given descriptors (by ``id``) instead of themselves."""
         types = {name: descriptors.get(id(descriptor), descriptor) for name, descriptor in argtypes.items()}
@@ -105,6 +108,7 @@ def build_schedule_tree(
         )
         context.closure = closure or context.closure
         context.no_callbacks = name if no_callbacks else None
+        context.live_names = LiveNames(known_names)
         context.foldable_scalar_names = foldable_scalar_names(program.body)
         context.python_number_names = python_number_names(program.body)
         context.assigned_source_names = assigned_source_names(program.body)
@@ -130,7 +134,7 @@ def build_schedule_tree(
             callback_mapping=dict(callback_mapping or {}),
             arg_names=list(arg_names or argtypes.keys()),
         )
-        return LoweringState(context, TreeEmitter(root))
+        return LoweringState(context, TreeEmitter(root, context.aliases))
 
     def create_separate_state() -> LoweringState:
         used = [*argtypes.values(), *(descriptor for _, descriptor, _ in (closure_arrays or {}).values())]

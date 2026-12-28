@@ -1,0 +1,141 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""
+Records which containers can refer to the same memory.
+
+Names of the program refer to containers through the bindings of :class:`~.context.ProgramContext`, and several names can
+have the same container. The registry describes how containers relate to each other:
+
+- A **view** refers to a part of exactly one other container.
+- A **reference** can refer to one of several containers, depending on the path that the program takes.
+- An **escaped** container belongs to an object that Python code may keep.
+
+The *roots* of a container are the containers with memory of their own that it can refer to. Relations are only added and
+never removed, as code that is lowered earlier can run again after a later assignment (in loops), and containers are not
+reused after their nodes were discarded. This makes them independent of the point of the program, unlike the names, so
+that restoring a :class:`~.context.BindingSnapshot` does not affect them. What they mean at a point of the program follows
+from the names that are bound there (see :meth:`~.context.ProgramContext.is_captured`).
+
+Two arguments of a program can be the same array. Generated code cannot know this, so the registry does not either.
+"""
+
+from collections.abc import Iterable
+from typing import NamedTuple
+
+from dace.memlet import Memlet
+
+
+#: A root of references that can refer to any memory
+UNKNOWN = "*"
+
+
+class Reuse(NamedTuple):
+    """An assignment to a name that overwrote the array of its previous value instead of creating a new one."""
+
+    name: str
+    container: str
+    function: int  #: The number of functions around the statement that are inlined
+    live: frozenset[str] | None  #: The names that are live after the assignment, or None if they are not known
+
+
+class AliasRegistry:
+    """The relations between the containers of a program."""
+
+    def __init__(self) -> None:
+        #: The part of another container that each view refers to
+        self.views: dict[str, Memlet] = {}
+        #: The containers that each reference was set to
+        self.references: dict[str, set[str]] = {}
+        #: Containers whose memory Python code may keep
+        self.escaped: set[str] = set()
+        #: Containers that a name must not overwrite, since an iteration of a loop needs their previous value
+        self.pinned: set[str] = set()
+        #: The assignments that overwrote an array, in the order of lowering
+        self.reuses: list[Reuse] = []
+        #: References that never refer to the same memory at the current point of the program, as frozensets of two
+        self.distinct: set[frozenset[str]] = set()
+        self._sources: set[str] = set()
+
+    def record_alias(self, container: str, source: str) -> None:
+        """Records that a container has the same memory as another one, in a way that is not known."""
+        self.record_reference(container, source)
+
+    def record_view(self, view: str, memlet: Memlet) -> None:
+        """
+        Records what a view refers to.
+
+        :param view: The view.
+        :param memlet: The part of the other container.
+        """
+        self.views[view] = memlet
+        self._sources.add(memlet.data)
+
+    def record_reference(self, reference: str, *sources: str) -> None:
+        """Records that a reference may refer to other containers from now on."""
+        known = self.references.setdefault(reference, set())
+        known.update(source for source in sources if source != reference)
+        self._sources.update(sources)
+        self.distinct = {pair for pair in self.distinct if reference not in pair}
+
+    def record_escape(self, container: str) -> None:
+        """Records that Python code may keep an object with the memory of a container."""
+        self.escaped |= self.roots(container)
+
+    def record_distinct(self, references: Iterable[str]) -> None:
+        """Records that references refer to different memory until one of them is set."""
+        references = list(references)
+        self.distinct = self.distinct | {
+            frozenset((first, second)) for i, first in enumerate(references) for second in references[i + 1 :]
+        }
+
+    def has_aliases(self, container: str) -> bool:
+        """Whether a container is itself a view or reference, or another one refers to it."""
+        return container in self._sources or container in self.views or container in self.references
+
+    def owns_memory(self, container: str) -> bool:
+        """Whether a container is not a view or reference."""
+        return container not in self.views and container not in self.references
+
+    def roots(self, container: str) -> frozenset[str]:
+        """The containers with memory of their own that a container can refer to."""
+        if self.owns_memory(container):
+            return frozenset((container,))
+        result: set[str] = set()
+        visited: set[str] = set()
+        remaining = [container]
+        while remaining:
+            current = remaining.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            if current == UNKNOWN:
+                return frozenset((UNKNOWN,))
+            if current in self.views:
+                remaining.append(self.views[current].data)
+            elif current in self.references:
+                remaining.extend(self.references[current])
+                if not self.references[current]:
+                    result.add(current)  # Not known, for example a reference in an argument
+            else:
+                result.add(current)
+        return frozenset(result)
+
+    def base(self, container: str) -> str:
+        """Follows views to the container that they refer to, which can be a reference."""
+        while container in self.views:
+            container = self.views[container].data
+        return container
+
+    def may_alias(self, first: str, second: str) -> bool:
+        """Whether two containers can refer to the same memory."""
+        if first == second:
+            return True
+        if UNKNOWN in self.roots(first) or UNKNOWN in self.roots(second):
+            return True
+        if not self.has_aliases(first) or not self.has_aliases(second):
+            return False
+        bases = frozenset((self.base(first), self.base(second)))
+        if len(bases) == 1:
+            return True
+        if bases in self.distinct:
+            return False
+        return not self.roots(first).isdisjoint(self.roots(second))

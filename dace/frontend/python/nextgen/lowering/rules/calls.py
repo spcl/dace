@@ -35,7 +35,7 @@ from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, sdfg_expression
 from dace.frontend.python.nextgen.lowering import call_dispatch, fallback, parse_cache
 from dace.frontend.python.nextgen.lowering.access import DataAccess, indirect_index_reads, resolve_access
-from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, streams
+from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, overlap, streams
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, RecordedCall, lower_statement, rule
 from dace.frontend.python.nextgen.lowering.rules.returns import always_returns
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
@@ -210,6 +210,7 @@ def _inline_nested_call(
             category="inline-fallback:early-return",
         )
         return
+    callee_body = _merge_returns(callee_body, _annotated_return_dtype(callee), state)
 
     # From here on, the callee is inlined. Its symbols and argument views must be defined before the scope, whose
     # contents use them (see ``_map_symbol_keywords`` and ``_reshape_view_descriptor``).
@@ -240,7 +241,7 @@ def _inline_nested_call(
         with state.emitter.scope(scope):
             state.lower_body(callee_body)
         _strip_tail_returns(scope)  # The end of the scope has the same effect
-        returned = list(dict.fromkeys(return_names))
+        returned = list(return_names)
     _bind_call_results(target, returned, statement, state)
 
 
@@ -890,6 +891,48 @@ def _has_non_tail_return(body: list[ast.stmt]) -> bool:
     return False
 
 
+def _merge_returns(
+    body: list[ast.stmt], dtype: dtypes.typeclass | None, state: LoweringState
+) -> list[ast.stmt]:
+    """
+    Replaces several ``return`` statements by assignments to the same names, and one ``return`` statement for them. The
+    result is then merged like any other name that branches assign, so that it can be the same array as in Python.
+
+    :param body: The canonical body of a callee, in which every ``return`` is at the end of its control path. It is
+        changed in place.
+    :param dtype: The element type in the return type annotation, if any.
+    :param state: The lowering state.
+    :return: The new body.
+    """
+    returns: list[tuple[list[ast.stmt], ast.Return]] = []
+
+    def find(statements: list[ast.stmt]) -> None:
+        for statement in statements:
+            if isinstance(statement, ast.Return) and statement.value is not None:
+                returns.append((statements, statement))
+            find(getattr(statement, "body", []))
+            find(getattr(statement, "orelse", []))
+
+    find(body)
+    if len(returns) < 2:
+        return body
+    values = [statement.value for _, statement in returns]
+    is_tuple = all(isinstance(value, (ast.Tuple, ast.List)) for value in values)
+    is_tuple = is_tuple and len({len(value.elts) for value in values}) == 1
+    names = [state.context.fresh_name("__result") for _ in (values[0].elts if is_tuple else values[:1])]
+    for statements, statement in returns:
+        assignments = []
+        for name, value in zip(names, statement.value.elts if is_tuple else [statement.value]):
+            assignment = ast.Assign(targets=[ast.Name(name, ast.Store())], value=value)
+            if dtype is not None and not isinstance(value, (ast.Name, ast.Subscript, ast.Attribute)):
+                assignment.annotation = ast.Constant(dtype)
+            assignments.append(ast.fix_missing_locations(ast.copy_location(assignment, statement)))
+        statements[-1:] = assignments
+    loads: list[ast.expr] = [ast.Name(name, ast.Load()) for name in names]
+    result = ast.Return(ast.Tuple(loads, ast.Load()) if is_tuple else loads[0])
+    return [*body, ast.fix_missing_locations(ast.copy_location(result, returns[-1][1]))]
+
+
 def _strip_tail_returns(scope: tn.ScheduleTreeScope) -> None:
     """Removes :class:`ReturnNode` at the end of an inlined callee scope and of its branches, where it has no effect."""
     children = scope.children
@@ -904,31 +947,38 @@ def _strip_tail_returns(scope: tn.ScheduleTreeScope) -> None:
 
 
 def _bind_call_results(target: ast.expr | None, returned: list[str], statement: ast.stmt, state: LoweringState) -> None:
-    """Assigns the return containers of an inlined callee to the target, after leaving the scope of the callee."""
+    """
+    Assigns the results of an inlined callee to the target, after leaving the scope of the callee.
+
+    :param returned: The containers of the results. An array that the callee did not create is not copied.
+    """
     if target is None:
         return
     if not returned and isinstance(target, ast.Name):
         state.context.bind_constant(target.id, None)
         return
 
-    # The caller refers to the return containers by their names in the repository
-    for name in returned:
-        state.context.bind(name, name)
-
     if isinstance(target, ast.Name):
         if len(returned) == 1:
             state.context.bind(target.id, returned[0])
         else:
             # Tuples are compile-time sequences of containers, so that reading an element is a direct access
-            elements = [ast.copy_location(ast.Name(id=name, ctx=ast.Load()), statement) for name in returned]
+            elements = []
+            for container in returned:  # Which can be an array of the caller that now has another name
+                name = state.context.fresh_name("__result")
+                state.context.bind(name, container)
+                state.context.live_names.add_temporary(name)
+                elements.append(ast.copy_location(ast.Name(id=name, ctx=ast.Load()), statement))
             state.context.bind_static(target.id, StaticSequence(elements=elements, kind="tuple"))
         return
 
     if isinstance(target, ast.Subscript) and len(returned) == 1:
         target_access = resolve_access(target, state)
-        source_descriptor = state.context.containers[returned[0]]
+        source_access = DataAccess.whole(returned[0], state.context.containers[returned[0]])
         if target_access is not None:
-            elementwise.emit_copy(target_access, DataAccess.whole(returned[0], source_descriptor), statement, state)
+            if overlap.may_overlap(source_access, target_access, state):
+                source_access = overlap.copy_to_temporary(source_access, state)
+            elementwise.emit_copy(target_access, source_access, statement, state)
             return
 
     raise state.context.unsupported(

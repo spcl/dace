@@ -260,9 +260,15 @@ def _lower_name_assign(
 ) -> None:
     # Assignments to references change what they point to
     reference = _reference_binding(target.id, state)
-    if reference is not None:
+    if reference is not None and not _updates_in_place(statement):
         _lower_reference_set(target.id, reference, value, inferred, statement, state)
         return
+
+    # Elements of sequences are objects, so ``b = arrays[0]`` is another name for the array
+    if isinstance(value, ast.Subscript) and isinstance(value.value, ast.Name):
+        if state.context.static_value_of(value.value.id) is not None:
+            element = static_values.fold_static_subscripts(value, state)
+            value = element if isinstance(element, ast.Name) else value
 
     # Attributes that contain data (``b = A.T``)
     if isinstance(value, ast.Attribute):
@@ -274,7 +280,7 @@ def _lower_name_assign(
     if isinstance(value, (ast.Name, ast.Attribute)):
         source_access = resolve_access(value, state)
         # The source reference may be set again later, so copy the pointer instead of binding the name to its container
-        if source_access is not None and isinstance(source_access.descriptor, data.Reference):
+        if source_access is not None and state.context.can_be_set(source_access.container):
             reference_descriptor = copy.deepcopy(source_access.descriptor)
             container = state.context.add_container(target.id, reference_descriptor)
             state.context.bind(target.id, container)
@@ -639,14 +645,15 @@ def lower_delete(statement: ast.Delete, state: LoweringState) -> None:
 
 
 def _reference_binding(name: str, state: LoweringState) -> tuple[str, data.Data] | None:
-    """Returns the container and descriptor of a name that is bound to a reference, or None."""
+    """
+    Returns the container and descriptor of a name whose assignments set a reference, or None. The other references are
+    values like any other array: they were created to refer to the array of one of several branches.
+    """
     binding = state.context.resolve(name)
     if binding is None or binding.kind != "container":
         return None
     descriptor = state.context.containers[binding.container]
-    if isinstance(descriptor, data.Reference):
-        return binding.container, descriptor
-    return None
+    return (binding.container, descriptor) if state.context.can_be_set(binding.container) else None
 
 
 def _lower_reference_set(
@@ -788,11 +795,17 @@ def prepare_name_target(
     if binding is not None and binding.kind == "container" and binding.declared:
         declared = state.context.containers[binding.container]
         if _writable_as(declared, result_descriptor):
-            return DataAccess.whole(binding.container, declared)
+            if _can_overwrite(target.id, statement, state):
+                return DataAccess.whole(binding.container, declared)
+            container = state.context.add_container(target.id, copy.deepcopy(declared))
+            state.context.bind(target.id, container, declared=True)
+            return DataAccess.whole(container, state.context.containers[container])
 
+    # Python creates a new object. Writing to the memory of the previous value avoids an allocation, and the copy that a
+    # loop needs otherwise, but it is only correct if nothing else can use this memory.
     if binding is not None and binding.kind == "container":
         existing = state.context.containers[binding.container]
-        if _compatible(existing, result_descriptor) and not _is_shared_array(target.id, statement, state):
+        if _compatible(existing, result_descriptor) and _can_overwrite(target.id, statement, state):
             if binding.literal and inferred.kind != "constant":
                 state.context.bindings[target.id] = dataclasses.replace(binding, literal=False)
             return DataAccess.whole(binding.container, existing)
@@ -801,10 +814,6 @@ def prepare_name_target(
             if binding.loop_carried:
                 if existing.dtype == promoted_scalar_type([existing, result_descriptor], literals):
                     return DataAccess.whole(binding.container, existing)
-        elif inferred.kind in ("constant", "symbolic") and _writable_as(existing, result_descriptor):
-            # A compile-time scalar fills the existing container (``b = dace.ndarray(...)``, ``b = 0``), which also lets
-            # the branches of an ``if`` statement agree on a container
-            return DataAccess.whole(binding.container, existing)
 
     if binding is not None and binding.kind == "container" and _updates_in_place(statement):
         existing = state.context.containers[binding.container]
@@ -816,7 +825,7 @@ def prepare_name_target(
                     "pyobject-propagation",
                 )
             _check_type_of_update(existing, inferred, statement)
-        if isinstance(existing, data.Array) and _writable_as(existing, result_descriptor):
+        if isinstance(existing, data.Array) and _fits(existing, result_descriptor):
             # Python defines ``B **= A`` as an update in place that keeps the type of ``B``. The name also cannot refer
             # to a new container, as the statement still reads the previous one.
             return DataAccess.whole(binding.container, existing)
@@ -852,12 +861,19 @@ def _check_type_of_update(existing: data.Data, inferred: Inferred, statement: as
         )
 
 
-def _is_shared_array(name: str, statement: ast.Assign, state: LoweringState) -> bool:
+def _can_overwrite(name: str, statement: ast.Assign, state: LoweringState) -> bool:
     """
-    Whether an array is visible outside of the program, or another name refers to it, so that assigning a new value to a
-    name must not overwrite it.
+    Whether an assignment to a name may write to the container of its previous value: an augmented assignment always
+    does, and any other one only if nothing else refers to the array.
     """
-    return not _updates_in_place(statement) and state.context.is_shared_array(name)
+    if _updates_in_place(statement):
+        return True
+    if state.context.is_captured(name):
+        return False
+    binding = state.context.bindings[name]
+    if isinstance(state.context.containers[binding.container], data.Array):
+        state.context.record_reuse(name, binding.container, state.context.live_names.current())
+    return True
 
 
 def _is_literal(inferred: Inferred) -> bool:
@@ -920,9 +936,12 @@ def _writable_as(declared: data.Data, new: data.Data) -> bool:
     """Whether a value fits into a declared container if its type is converted. Scalars can fill any shape."""
     if isinstance(declared, (data.View, data.Reference, data.Stream)) or isinstance(new, data.Stream):
         return False
-    if isinstance(new, data.Scalar) or not new.shape:
-        return True
-    return tuple(declared.shape) == tuple(new.shape)
+    return _fits(declared, new)
+
+
+def _fits(existing: data.Data, new: data.Data) -> bool:
+    """Whether a container has the shape of a value, or the value is a scalar."""
+    return isinstance(new, data.Scalar) or not new.shape or tuple(existing.shape) == tuple(new.shape)
 
 
 def _compatible(existing: data.Data, new: data.Data) -> bool:

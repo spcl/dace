@@ -3,8 +3,9 @@
 Lowering rules for canonical ``return`` statements.
 
 Return values are stored in containers named ``__return``, or ``__return_<index>`` for tuples, followed by a
-:class:`ReturnNode`. In an inlined ``@dace.program``, the containers are transients whose names start with
-:attr:`ProgramContext.return_prefix`, and the call rule reads them from :attr:`ProgramContext.return_names`.
+:class:`ReturnNode`. In an inlined ``@dace.program``, computed values are stored in transients whose names start with
+:attr:`ProgramContext.return_prefix`. Arrays that already exist are returned without a copy, since Python returns the
+same object. The call rule reads the containers from :attr:`ProgramContext.return_names`.
 """
 
 import ast
@@ -18,7 +19,7 @@ from dace.frontend.python.nextgen.common import RuntimeSizeError
 from dace.frontend.python.nextgen.lowering import dispatch, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement, rule
 from dace.frontend.python.nextgen.semantics.context import ProgramContext
 from dace.frontend.python.nextgen.semantics.joins import promoted_scalar_type
 from dace.memlet import Memlet
@@ -203,6 +204,17 @@ def convert_return_values(root: tn.ScheduleTreeRoot, return_names: set[str]) -> 
             scope.children[i] = conversion
 
 
+def _alias_of(value: ast.expr, statement: ast.Return, state: LoweringState) -> str:
+    """
+    Returns the container of an array that an inlined function returns. The caller receives the same array or a view of
+    it, as if it had assigned the value to a name itself.
+    """
+    name = state.context.fresh_name("__result")
+    assignment = ast.Assign(targets=[ast.Name(name, ast.Store())], value=value)
+    lower_statement(ast.fix_missing_locations(ast.copy_location(assignment, statement)), state)
+    return state.context.container_of(name)
+
+
 def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.Return, state: LoweringState) -> str:
     hinted = state.context.containers.get(return_name)
     if isinstance(hinted, data.Scalar) and not hinted.transient:
@@ -226,6 +238,10 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
         access = resolve_access(value, state)
     elif isinstance(value, ast.Attribute):
         access = resolve_access(value, state) or replacement_calls.read_attribute(value, state)
+    if access is not None and transient and access.numpy_shape and isinstance(access.descriptor, data.Array):
+        if isinstance(value, ast.Attribute):
+            return access.container
+        return _alias_of(value, statement, state)
     if access is not None:
         # As in NumPy, ``A[0:1]`` keeps its dimension of size 1
         shape = access.numpy_shape or [1]

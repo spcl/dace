@@ -12,6 +12,7 @@ from typing import Any, NamedTuple
 from dace import dtypes, subsets, symbolic
 from dace.frontend.python.common import CallbackNotAllowedError, DaceSyntaxError
 from dace.frontend.python.nextgen.common import TreeVerificationError
+from dace.frontend.python.nextgen.semantics.aliases import AliasRegistry
 from dace.frontend.python.preprocessing import ModuloConverter
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -92,12 +93,16 @@ class Checkpoint(NamedTuple):
 class TreeEmitter:
     """Appends frontend-legal nodes to the current scope of a schedule tree."""
 
-    def __init__(self, root: tn.ScheduleTreeRoot):
+    def __init__(self, root: tn.ScheduleTreeRoot, aliases: AliasRegistry | None = None):
+        """
+        :param root: The tree to create.
+        :param aliases: The registry in which the emitter records views and references.
+        """
         self.root = root
+        self.aliases = aliases if aliases is not None else AliasRegistry()
         self._scope_stack: list[tn.ScheduleTreeScope] = [root]
         #: The innermost dataflow scope in which each container was created, if any
         self.created_in: dict[str, tn.DataflowScope] = {}
-        self.views: dict[str, Memlet] = {}  #: The part of another container that each view refers to
         #: The original container and the order of its dimensions for each view that is a transposition
         self.transposed_views: dict[str, tuple[str, list[int]]] = {}
         #: Copies of parts of other containers that are views in NumPy, but that DaCe cannot represent as a view
@@ -105,6 +110,11 @@ class TreeEmitter:
         self._outdated_copies: set[str] = set()
         self._warnings: list[str] = []
         self._rejected_callbacks: list[str] = []
+
+    @property
+    def views(self) -> dict[str, Memlet]:
+        """The part of another container that each view refers to."""
+        return self.aliases.views
 
     @property
     def current_scope(self) -> tn.ScheduleTreeScope:
@@ -138,7 +148,9 @@ class TreeEmitter:
             )
         _to_sdfg_semantics(node)
         if isinstance(node, tn.ViewNode):
-            self.views[node.target] = node.memlet
+            self.aliases.record_view(node.target, node.memlet)
+        elif isinstance(node, tn.RefSetNode):
+            self.aliases.record_reference(node.target, node.memlet.data)
         self.current_scope.add_child(node)
         if self.reversed_copies:
             self._check_reversed_copies(node)

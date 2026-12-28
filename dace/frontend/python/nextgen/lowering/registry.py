@@ -153,6 +153,12 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
         )
     if state.progress is not None:
         state.progress.next()
+    with state.context.live_names.during(statement):
+        _apply_rule(handler, statement, state)
+
+
+def _apply_rule(handler: LoweringRule, statement: ast.stmt, state: LoweringState) -> None:
+    """Runs a rule, or replaces its nodes by a callback. See :func:`lower_statement`."""
     # Must precede the rule, which may need the source expression for an error message
     provenance.adopt_statement_source(statement, state.context.expression_sources)
     statement = state.inference.accesses.replace_index_objects(statement)

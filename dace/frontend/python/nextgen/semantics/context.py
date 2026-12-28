@@ -25,7 +25,9 @@ from dace.frontend.python.nextgen.canonical.name_flow import name_flow, tasklet_
 from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics import structures as structure_support
+from dace.frontend.python.nextgen.semantics.aliases import AliasRegistry, Reuse
 from dace.frontend.python.nextgen.semantics.callback_graphs import parse_function_argument
+from dace.frontend.python.nextgen.semantics.liveness import LiveNames, annotate_liveness
 from dace.frontend.python.nextgen.semantics.replacement_results import ReplacementResults
 from dace.frontend.python.nextgen.semantics.revisions import ObservedDict, ObservedNestedDict, Revision
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
@@ -37,7 +39,8 @@ from dace.sdfg.sdfg import NestedDict
 class BindingSnapshot:
     """
     The meaning of all names at one point of the program, which can be restored. Containers are not included, so those
-    that were created on a discarded path stay in the repository, which is harmless.
+    that were created on a discarded path stay in the repository, which is harmless. The same applies to the relations
+    between containers (see :mod:`~dace.frontend.python.nextgen.semantics.aliases`).
     """
 
     bindings: dict[str, "Binding"]
@@ -315,6 +318,12 @@ class ProgramContext:
         #: The meaning of each name in the program.
         self.bindings: dict[str, Binding] = {}
 
+        #: The containers that can refer to the same memory
+        self.aliases = AliasRegistry()
+
+        #: The names whose value the current function can still use
+        self.live_names = LiveNames()
+
         #: Values of names with a 'static' binding.
         self.static_values: dict[str, StaticSequence] = {}
 
@@ -549,8 +558,9 @@ class ProgramContext:
 
     def is_shared_array(self, source_name: str) -> bool:
         """
-        Whether a name refers to an array that is visible outside of the program, or that has another name as well, so
-        that assigning a new value to the name must not overwrite the array.
+        Whether a name refers to an array that is visible outside of the program, or that another name refers to as a
+        whole, so that a change of the shape of the array would have to affect them as well. See :meth:`is_captured` for
+        changes of the contents.
         """
         container = self.bindings[source_name].container
         descriptor = self.containers[container]
@@ -559,6 +569,92 @@ class ProgramContext:
         if not descriptor.transient:
             return True
         return any(name != source_name and binding.container == container for name, binding in self.bindings.items())
+
+    def is_captured(self, source_name: str) -> bool:
+        """
+        Whether anything other than a name can reach the memory of its array: the caller, a name that is used later (also
+        through a view, a reference, or a sequence), or an object in Python. Assigning a new value to the name must not
+        overwrite such an array.
+        """
+        container = self.bindings[source_name].container
+        if isinstance(self.containers[container], data.Scalar):
+            return False
+        if not self.owns_private_memory(container) or container in self.aliases.pinned:
+            return True
+        # The name of the same container has always counted as a use, even if nothing reads it
+        if any(name != source_name and binding.container == container for name, binding in self.bindings.items()):
+            return True
+        return self.is_reachable(container, source_name, self.current_names(), self.live_names.current())
+
+    def can_be_set(self, container: str) -> bool:
+        """
+        Whether a container is a reference that later statements can set, so that it refers to another array. The other
+        references are values: they refer to the array of one of several branches.
+        """
+        if not isinstance(self.containers[container], data.Reference):
+            return False
+        if not self.containers[container].transient or container in self.caller_containers:
+            return True
+        bindings = [binding for binding in self.bindings.values() if binding.container == container]
+        return not bindings or any(binding.declared or binding.loop_carried for binding in bindings)
+
+    def record_reuse(self, source_name: str, container: str, live: frozenset[str] | None) -> None:
+        """
+        Records that an assignment to a name overwrites the array of its previous value.
+
+        :param live: The names that are live after the assignment, or None if they are not known.
+        """
+        self.aliases.reuses.append(Reuse(source_name, container, len(self.inline_stack), live))
+
+    def owns_private_memory(self, container: str) -> bool:
+        """Whether a container is an array of the current function, as opposed to a part of another array."""
+        descriptor = self.containers[container]
+        if not descriptor.transient or isinstance(descriptor, (data.View, data.Reference)):
+            return False
+        if not self.aliases.owns_memory(container) or container in self.aliases.escaped:
+            return False
+        return not any(container in self.aliases.roots(each) for each in self.caller_containers)
+
+    def current_names(self) -> BindingSnapshot:
+        """The current meaning of names, which changes with the context as opposed to :meth:`snapshot`."""
+        return BindingSnapshot(self.bindings, self.static_values, self.constant_values)
+
+    def is_reachable(
+        self, container: str, source_name: str, names: BindingSnapshot, live: frozenset[str] | None
+    ) -> bool:
+        """
+        Whether a live name can reach the memory of a container.
+
+        :param container: The container.
+        :param source_name: A name that does not count.
+        :param names: The meaning of the names.
+        :param live: The names that are live, or None if all of them are.
+        """
+        for name, binding in names.bindings.items():
+            if name == source_name or not self.live_names.contains(name, live):
+                continue
+            if any(self.aliases.may_alias(each, container) for each in self._containers_of(name, names)):
+                return True
+        return False
+
+    def _containers_of(self, name: str, names: BindingSnapshot) -> set[str]:
+        """The containers that a name refers to, including those of the elements of a sequence."""
+        result: set[str] = set()
+        visited: set[str] = set()
+        remaining = [name]
+        while remaining:
+            current = remaining.pop()
+            binding = names.bindings.get(current)
+            if binding is None or current in visited:
+                continue
+            visited.add(current)
+            if binding.kind == "container":
+                result.add(binding.container)
+            elif binding.kind == "static" and current in names.static_values:
+                for element in names.static_values[current].elements:
+                    if not isinstance(element, ast.Constant):
+                        remaining += [node.id for node in ast.walk(element) if isinstance(node, ast.Name)]
+        return result
 
     def static_value_of(self, source_name: str) -> StaticSequence | None:
         """Return the static value a name is bound to, if any."""
@@ -688,6 +784,7 @@ class ProgramContext:
             self.data_sourced_scalar_names,
             self.caller_containers,
             self.no_callbacks,
+            self.live_names,
         )
         self.inline_stack.append(function)
         self.no_callbacks = self.no_callbacks or no_callbacks
@@ -707,6 +804,7 @@ class ProgramContext:
         self.python_number_names = python_number_names(body) if body is not None else set()
         self.assigned_source_names = assigned_source_names(body) if body is not None else set()
         self.data_sourced_scalar_names = data_sourced_scalar_names(body) if body is not None else set()
+        self.live_names = LiveNames(annotate_liveness(body) if body is not None else None)
         try:
             yield self.return_names
         finally:
@@ -726,6 +824,7 @@ class ProgramContext:
                 self.data_sourced_scalar_names,
                 self.caller_containers,
                 self.no_callbacks,
+                self.live_names,
             ) = saved
 
     def unsupported(
