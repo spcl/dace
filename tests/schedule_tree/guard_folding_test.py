@@ -53,6 +53,12 @@ def _for_headers(stree: tn.ScheduleTreeRoot, var: str = None) -> list:
     ]
 
 
+def read_loop_variable_after_loop(stree: tn.ScheduleTreeRoot, var: str) -> None:
+    """Appends ``out[0] = var``. The frontend never reads a loop variable after its loop, a tree built by hand may."""
+    tasklet = dace.nodes.Tasklet("read_after", {}, {"o"}, f"o = {var}")
+    stree.add_child(tn.TaskletNode(node=tasklet, in_memlets={}, out_memlets={"o": dace.Memlet("out[0]")}))
+
+
 def _fold(stree: tn.ScheduleTreeRoot) -> int:
     count = fold_guards(stree)
     tn.validate_children_and_parents_align(stree, root=True)
@@ -361,9 +367,9 @@ def test_split_not_applied_when_loop_variable_read_after() -> None:
             for j in range(3):
                 if i >= 3:
                     B[i] = A[i] + j
-        out[0] = i
 
     stree = _tree(prog.to_sdfg())
+    read_loop_variable_after_loop(stree, "i")
     assert _split(stree) == 0
 
 
