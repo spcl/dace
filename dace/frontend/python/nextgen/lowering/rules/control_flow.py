@@ -204,9 +204,9 @@ def _lower_iteration(statement: ast.For, state: LoweringState) -> None:
     setup, loop = iteration.simplify_loop(statement, state)
     state.lower_body(setup)
     if isinstance(loop, ast.For):
-        loop_carried.lower_loop(loop, lambda s: _lower_range_loop(loop, s), state, {loop.target.id})
+        loop_carried.lower_loop(loop, lambda s: _lower_range_loop(loop, s), state, {loop.target.id}, statement)
     elif loop is not None:
-        loop_carried.lower_loop(loop, lambda s: _lower_while_loop(loop, s), state, set())
+        loop_carried.lower_loop(loop, lambda s: _lower_while_loop(loop, s), state, set(), statement)
 
 
 def _lower_while_loop(statement: ast.While, state: LoweringState) -> None:

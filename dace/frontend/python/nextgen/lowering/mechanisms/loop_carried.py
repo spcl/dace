@@ -9,15 +9,21 @@ that fits all of its values before the loop starts:
 
 - a scalar of the promoted type, or an array, that is written before each point at which an iteration can end;
 - a reference, if the loop only exchanges arrays that existed before (``a, b = b, a``).
+
+These containers are only known after lowering the loop once, which is then discarded and lowered again. As inner loops do
+the same, this would take exponential time in the depth of a loop nest. For this reason, the containers of a loop are
+remembered, and created before the first try if a surrounding loop is lowered again (see :class:`LoopTypes`).
 """
 
 import ast
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from dace import data, dtypes
+from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
-from dace.frontend.python.nextgen.semantics.context import Binding, BindingSnapshot
+from dace.frontend.python.nextgen.semantics.context import Binding, BindingSnapshot, ProgramContext
 from dace.frontend.python.nextgen.semantics.joins import assignment_node, promoted_scalar_type
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -37,8 +43,27 @@ class LoopExit:
     names: BindingSnapshot
 
 
+@dataclass
+class LoopTypes:
+    """
+    The containers that a loop needed when it was lowered before.
+
+    :param statement: The loop, which is stored so that its ``id`` stays unique.
+    :param types: The types of all names that the loop uses, at its start.
+    :param containers: The descriptors of the containers by the name that they belong to, in order of creation.
+    """
+
+    statement: ast.stmt
+    types: dict[str, tuple[Any, ...]]
+    containers: dict[str, data.Data]
+
+
 def lower_loop(
-    statement: ast.stmt, emit_loop: Callable[[LoweringState], None], state: LoweringState, owned_names: set[str]
+    statement: ast.stmt,
+    emit_loop: Callable[[LoweringState], None],
+    state: LoweringState,
+    owned_names: set[str],
+    original: ast.stmt | None = None,
 ) -> None:
     """
     Lowers a loop such that all names have a valid meaning in each iteration and after the loop.
@@ -47,9 +72,20 @@ def lower_loop(
     :param emit_loop: A function that emits the loop, and lowers its body with ``lower_loop_body``.
     :param state: The lowering state.
     :param owned_names: Names that the loop itself defines in each iteration.
+    :param original: The statement in the program, if the loop was generated from another one.
     :raises UnsupportedFeatureError: If no container fits all values of a name. The caller has to remove the emitted
                                      nodes.
     """
+    original = original or statement
+    flow = name_flow(original)  # Generated loops use other names each time
+    types = _types_of(flow.reads | flow.bound, state)
+    known = state.loop_types.get(id(original))
+    containers: dict[str, data.Data] = {}
+    if known is not None and _still_needed(known, types):
+        containers = {name: known.containers[name] for name in known.containers if name in flow.bound}
+        before = state.context.snapshot()
+        for name, descriptor in containers.items():
+            _define_before_loop(name, descriptor, before, statement, state)
     while True:
         before = state.context.snapshot()
         with state.transaction() as transaction:
@@ -60,15 +96,56 @@ def lower_loop(
                 exits = state.loop_exits.pop()
             names = _rebound_names(before, exits, state.context.loop_results)
             names = [name for name in names if name not in owned_names]
-            containers = {name: _container_for(name, before, exits, statement, state) for name in names}
-            missing = [name for name, container in containers.items() if container is not None]
+            missing = {name: _container_for(name, before, exits, statement, state) for name in names}
+            missing = {name: container for name, container in missing.items() if container is not None}
             if not missing:
                 _check_references(transaction.emitted, before, statement, state)
                 _write_back(names, before, exits, statement, state)
                 return
             transaction.rollback()
-        for name in missing:
-            _define_before_loop(name, containers[name], before, statement, state)
+        containers.update(missing)
+        state.loop_types[id(original)] = LoopTypes(original, types, dict(containers))
+        for name, descriptor in missing.items():
+            _define_before_loop(name, descriptor, before, statement, state)
+
+
+def _types_of(names: set[str], state: LoweringState) -> dict[str, tuple[Any, ...]]:
+    """Describes the current values of names such that loops can compare them (see :func:`_still_needed`)."""
+    context, result = state.context, {}
+    for name in names & context.bindings.keys():
+        binding = context.bindings[name]
+        descriptor = context.containers.get(binding.container)
+        if binding.kind == "constant":
+            scalar = _value_descriptor(name, context, state)
+            result[name] = ("constant",) if scalar is None else ("scalar", scalar.dtype, True)
+        elif binding.kind == "symbol":
+            result[name] = ("scalar", context.symbols[binding.symbol].dtype, False)
+        elif type(descriptor) is data.Scalar:
+            result[name] = ("scalar", descriptor.dtype, binding.literal)
+        elif isinstance(descriptor, data.Array):
+            result[name] = (type(descriptor), descriptor.dtype, tuple(descriptor.shape), tuple(descriptor.strides))
+        else:
+            result[name] = (binding.kind, type(descriptor))
+    return result
+
+
+def _still_needed(known: LoopTypes, types: dict[str, tuple[Any, ...]]) -> bool:
+    """
+    Whether a loop needs the same containers as before. The types of other scalars may now be more general, as a
+    surrounding loop changed them, but not less.
+    """
+    if known.types.keys() != types.keys():
+        return False
+    for name, current in types.items():
+        previous = known.types[name]
+        if current == previous:
+            continue
+        if name in known.containers or previous[0] != "scalar" or current[0] != "scalar":
+            return False
+        values = [data.Scalar(previous[1]), data.Scalar(current[1])]
+        if promoted_scalar_type(values, [False, False]) != current[1]:
+            return False
+    return True
 
 
 def lower_loop_body(body: list[ast.stmt], state: LoweringState) -> None:
@@ -146,7 +223,7 @@ def _container_for(
     )
 
 
-def _value_descriptor(name: str, names: BindingSnapshot, state: LoweringState) -> data.Data | None:
+def _value_descriptor(name: str, names: BindingSnapshot | ProgramContext, state: LoweringState) -> data.Data | None:
     """The descriptor of a container that can hold the value of a name, or None if it is not known."""
     binding = names.bindings[name]
     if binding.kind == "container":
