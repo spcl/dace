@@ -21,7 +21,7 @@ To utilize GPUs, DaCe provides two basic elements:
 
 The :class:`~dace.transformation.passes.offloading.offload_to_accelerator.OffloadToAccelerator` pass takes an
 existing SDFG and turns it into a GPU program. Run it with :func:`~dace.sdfg.sdfg.SDFG.apply_gpu_transformations`.
-Top-level maps and library nodes become kernels; maps inside a kernel are sequential. The pass decides placement
+Top-level maps and library nodes become kernels; maps inside a kernel are sequential, except thread-block maps. The pass decides placement
 from the whole control flow, not per kernel, and inserts a copy where an array changes between host and device:
 loops, conditionals, ``break``, ``continue`` and ``return`` are supported, and the copies of a branch stay inside it.
 The control flow must be structured: the pass runs ``ControlFlowRaising`` first, and an ``UnstructuredControlFlow``

@@ -6,6 +6,7 @@ import sys
 
 import numpy as np
 import pytest
+from shared_graphs import nested_body_reading_a_device_scalar
 
 import dace
 from dace import dtypes
@@ -188,12 +189,27 @@ def test_a_device_scalar_a_host_maps_body_reads_on_the_host_is_read_from_host_me
     assert state.sdfg.arrays[read.data.data].storage != dtypes.StorageType.GPU_Global, read.data
 
 
+# Reproducer (never remove): the body read a device pointer in its condition; a read on an edge never settled (#2553)
+@pytest.mark.parametrize("in_condition", [False, True])
+def test_a_scalar_a_nested_body_reads_on_the_host_is_bound_to_host_memory(in_condition):
+    sdfg = nested_body_reading_a_device_scalar(in_condition)
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    ((call, state),) = [
+        (node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.NestedSDFG)
+    ]
+    (edge,) = [edge for edge in state.in_edges(call) if edge.dst_conn == "e"]
+    assert sdfg.arrays[edge.data.data].storage == dtypes.StorageType.Default, edge.data
+
+
 if __name__ == "__main__":
     test_a_map_around_a_host_issued_library_call_launches_it_from_the_host()
     test_a_map_around_an_in_kernel_reduce_is_the_kernel()
     test_a_nested_sdfg_at_the_top_level_is_a_host_level_of_its_own()
     test_a_device_element_a_body_reads_on_the_host_is_staged_on_the_host()
     test_a_device_scalar_a_host_maps_body_reads_on_the_host_is_read_from_host_memory()
+    test_a_scalar_a_nested_body_reads_on_the_host_is_bound_to_host_memory(False)
+    test_a_scalar_a_nested_body_reads_on_the_host_is_bound_to_host_memory(True)
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         test_a_host_launched_device_reduce_computes_what_numpy_computes()
         test_a_nested_host_level_computes_what_numpy_computes()

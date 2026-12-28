@@ -900,7 +900,40 @@ def test_a_register_array_two_kernels_share_computes_what_numpy_computes():
     np.testing.assert_array_equal(b, 2 * (a + 1))
 
 
+# Reproducer (never remove): the offloading made the user's thread-block maps sequential (#2553)
+def test_thread_block_maps_stay_and_share_their_buffer():
+    """``T`` is filled by one thread-block map and read by the next: a register would give each thread its own."""
+    sdfg = dace.SDFG("thread_block_maps")
+    sdfg.add_array("A", [64], dace.float64)
+    sdfg.add_transient("T", [32], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("blocks", {"b": "0:64:32"}, schedule=dtypes.ScheduleType.GPU_Device)
+    first, first_exit = state.add_map("first", {"i": "0:32"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+    second, second_exit = state.add_map("second", {"i": "0:32"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+    fill = state.add_tasklet("fill", [], ["o"], "o = b + i")
+    reverse = state.add_tasklet("reverse", ["t"], ["o"], "o = t")
+    state.add_nedge(entry, first, dace.Memlet())
+    state.add_nedge(first, fill, dace.Memlet())
+    buffer = state.add_access("T")
+    state.add_memlet_path(fill, first_exit, buffer, src_conn="o", memlet=dace.Memlet("T[i]"))
+    state.add_memlet_path(buffer, second, reverse, dst_conn="t", memlet=dace.Memlet("T[31 - i]"))
+    state.add_memlet_path(
+        reverse, second_exit, exit_, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[b + i]")
+    )
+    sdfg.validate()
+
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    assert [entry.map.schedule, first.map.schedule, second.map.schedule] == [
+        dtypes.ScheduleType.GPU_Device,
+        dtypes.ScheduleType.GPU_ThreadBlock,
+        dtypes.ScheduleType.GPU_ThreadBlock,
+    ]
+    assert sdfg.arrays["T"].storage == dtypes.StorageType.Default, "code generation makes it shared memory"
+
+
 if __name__ == "__main__":
+    test_thread_block_maps_stay_and_share_their_buffer()
     test_an_interstate_read_does_not_hand_the_next_state_the_device_name()
     test_fusing_the_wrappers_does_not_validate_before_the_copies_exist()
     test_a_join_hands_on_the_locations_its_later_arm_carries()

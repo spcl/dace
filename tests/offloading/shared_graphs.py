@@ -318,3 +318,56 @@ def kernel_range_read_from_an_array(written_by_a_kernel: bool) -> dace.SDFG:
     state.add_memlet_path(scale, exit_node, state.add_write("B"), src_conn="b", memlet=Memlet("B[i]"))
     sdfg.validate()
     return sdfg
+
+
+def nested_body_reading_a_device_scalar(in_condition: bool) -> dace.SDFG:
+    """``e = T[3]`` beside a kernel that reads ``T``, bound to a nested SDFG whose host code reads it: on an
+    interstate edge or in a branch condition."""
+    body = dace.SDFG("body")
+    body.add_scalar("e", dace.float64)
+    body.add_array("B", [N], dace.float64)
+    head = body.add_state("head", is_start_block=True)
+    if in_condition:
+        guard = ConditionalBlock("guard")
+        body.add_node(guard)
+        body.add_edge(head, guard, InterstateEdge())
+        arm = ControlFlowRegion("arm", sdfg=body)
+        guard.add_branch(CodeBlock("e > 2"), arm)
+        work = arm.add_state("work", is_start_block=True)
+    else:
+        body.add_symbol("value", dace.float64)
+        work = body.add_state_after(head, "work", assignments={"value": "e"})
+    work.add_mapped_tasklet(
+        "fill",
+        {"i": "0:N"},
+        {},
+        "o = 1" if in_condition else "o = value",
+        {"o": Memlet("B[i]")},
+        external_edges=True,
+    )
+    sdfg = dace.SDFG(f"nested_body_reading_a_device_scalar_{in_condition}")
+    for name in "BC":
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_transient("T", [N], dace.float64)
+    sdfg.add_scalar("e", dace.float64, transient=True)
+    start = sdfg.add_state("start", is_start_block=True)
+    start.add_mapped_tasklet("fill_t", {"i": "0:N"}, {}, "o = i", {"o": Memlet("T[i]")}, external_edges=True)
+    state = sdfg.add_state_after(start, "main")
+    values, bound = state.add_read("T"), state.add_access("e")
+    load = state.add_tasklet("load", ["t"], ["o"], "o = t")
+    state.add_edge(values, None, load, "t", Memlet("T[3]"))
+    state.add_edge(load, "o", bound, None, Memlet("e[0]"))
+    state.add_mapped_tasklet(
+        "copy",
+        {"i": "0:N"},
+        {"t": Memlet("T[i]")},
+        "o = t",
+        {"o": Memlet("C[i]")},
+        input_nodes={"T": values},
+        external_edges=True,
+    )
+    call = state.add_nested_sdfg(body, {"e"}, {"B"}, symbol_mapping={"N": "N"})
+    state.add_edge(bound, None, call, "e", Memlet("e[0]"))
+    state.add_edge(call, "B", state.add_write("B"), None, Memlet("B[0:N]"))
+    sdfg.validate()
+    return sdfg

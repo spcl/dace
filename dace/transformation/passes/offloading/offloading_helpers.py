@@ -129,8 +129,8 @@ def twin_name(sdfg: SDFG, name: str) -> str:
 
 
 def is_read(sdfg: SDFG, name: str, outside_kernels: bool = False) -> bool:
-    """Something reads ``name``: an access node with an out-edge or an interstate edge naming it, in ``sdfg`` or
-    in an SDFG nested in it. With ``outside_kernels`` an access node inside a kernel does not count."""
+    """Something reads ``name``: an access node with an out-edge, or an interstate edge, a loop header or a branch
+    condition naming it, in ``sdfg`` or in an SDFG nested in it. With ``outside_kernels`` an access node inside a kernel does not count."""
     for nested in sdfg.all_sdfgs_recursive():
         for state in nested.states():
             if any(
@@ -141,6 +141,11 @@ def is_read(sdfg: SDFG, name: str, outside_kernels: bool = False) -> bool:
             ):
                 return True
         if any(name in edge.data.used_arrays(nested.arrays) for edge in nested.all_interstate_edges()):
+            return True
+        if any(
+            name in region.used_symbols(all_symbols=False, with_contents=False)
+            for region in nested.all_control_flow_regions()
+        ):
             return True
     return False
 
@@ -169,10 +174,10 @@ def is_length1_array(data_name: str, sdfg: SDFG) -> bool:
 
 
 def enclosing_kernel(scopes: dict[nodes.Node, nodes.Node | None], node: nodes.Node) -> nodes.MapEntry | None:
-    """The nearest enclosing map with a GPU schedule, or None outside every kernel."""
+    """The kernel around ``node``, or None outside every kernel."""
     scope = scopes[node]
     while scope is not None:
-        if isinstance(scope, nodes.MapEntry) and scope.map.schedule in dtypes.GPU_SCHEDULES:
+        if isinstance(scope, nodes.MapEntry) and scope.map.schedule in dtypes.GPU_KERNEL_SCHEDULES:
             return scope
         scope = scopes[scope]
     return None
@@ -273,8 +278,15 @@ def kernels_touching(sdfg: SDFG) -> dict[str, OrderedSet[nodes.MapEntry | None]]
 
 
 def register_kernel_local_transients(sdfg: SDFG, placed_on_gpu: Container[str]) -> None:
-    """Make a register of every transient (Default, or put on the device by this pass) that only one kernel accesses."""
+    """Make a register of every transient (Default, or put on the device by this pass) that only one kernel accesses.
+    In a kernel with thread-block maps it is ``Default``: code generation knows whether the threads share it."""
     for nested in sdfg.all_sdfgs_recursive():
+        with_blocks = OrderedSet(
+            enclosing_kernel(state.scope_dict(), node)
+            for state in nested.states()
+            for node in state.nodes()
+            if isinstance(node, nodes.MapEntry) and node.map.schedule in dtypes.GPU_THREAD_SCHEDULES
+        )
         for name, owners in kernels_touching(nested).items():
             desc = nested.arrays.get(name)
             if (
@@ -285,7 +297,7 @@ def register_kernel_local_transients(sdfg: SDFG, placed_on_gpu: Container[str]) 
             ):
                 continue
             if len(owners) == 1 and owners[0] is not None:
-                desc.storage = dtypes.StorageType.Register
+                desc.storage = dtypes.StorageType.Default if owners[0] in with_blocks else dtypes.StorageType.Register
 
 
 def new_map_identifiers(state: SDFGState, map_label: str, map_param: str) -> tuple[str, str]:

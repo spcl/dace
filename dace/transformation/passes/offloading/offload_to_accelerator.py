@@ -152,12 +152,16 @@ def accumulating_copies_to_code(sdfg: SDFG) -> None:
 
 
 def assign_schedules(sdfg: SDFG, host_level: bool = True) -> None:
-    """Schedules the maps and library nodes of a host level ``GPU_Device`` and those below one ``Sequential``."""
+    """Schedules the maps and library nodes of a host level ``GPU_Device`` and those below one ``Sequential``, except
+    the thread-block maps."""
     for state in sdfg.states():
         for node, scope in state.scope_dict().items():
             on_device = host_level and scope is None
             if isinstance(node, (nodes.MapEntry, nodes.LibraryNode)):
-                node.schedule = dtypes.ScheduleType.GPU_Device if on_device else dtypes.ScheduleType.Sequential
+                if on_device:
+                    node.schedule = dtypes.ScheduleType.GPU_Device
+                elif node.schedule not in dtypes.GPU_THREAD_SCHEDULES:
+                    node.schedule = dtypes.ScheduleType.Sequential
             elif isinstance(node, nodes.NestedSDFG):
                 assign_schedules(node.sdfg, on_device)
 
