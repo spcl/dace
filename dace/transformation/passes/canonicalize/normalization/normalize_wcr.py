@@ -203,9 +203,9 @@ class NormalizeWCR(ppl.Pass):
 
     def _seed_state(self, nsdfg: SDFG, priv: str, desc: data.Data, op: str) -> None:
         """Seed ``priv`` to ``op``'s identity in a fresh start state of ``nsdfg``."""
-        val = seed_of(op, desc.dtype)
+        val = self.identity_literal(seed_of(op, desc.dtype), desc.dtype)
         st = nsdfg.add_state_before(nsdfg.start_block, label="_nnr_seed", is_start_block=True)
-        emit_seed(st, priv, str(val), "_nnr_seed", "_nnr_i")
+        emit_seed(st, priv, val, "_nnr_seed", "_nnr_i")
 
     def _copyback_state(self, nsdfg: SDFG, priv: str, oc: str, desc: data.Data) -> None:
         """Copy ``priv -> oc`` (plain) in a fresh state after every current sink block."""
@@ -393,9 +393,9 @@ class NormalizeWCR(ppl.Pass):
                     and e.dst.data == acc
                 ):
                     return
-        val = seed_of(op, desc.dtype)
+        val = self.identity_literal(seed_of(op, desc.dtype), desc.dtype)
         seed = sdfg.add_state_before(sdfg.start_block, label="_nnr_outer_seed", is_start_block=True)
-        emit_seed(seed, acc, str(val), "_nnr_outer_seed", "_nnr_i")
+        emit_seed(seed, acc, val, "_nnr_outer_seed", "_nnr_i")
 
     def _rewrite_readwrite_output(self, state: SDFGState, nsdfg: nodes.NestedSDFG, oc: str) -> bool:
         """Rewrite a read-write output connector whose in-body scalar WCR is redundant with a WCR on the ``NestedSDFG -> MapExit`` edge."""
@@ -785,8 +785,10 @@ class NormalizeWCR(ppl.Pass):
         red = detect_reduction_type(wcr)
         if red is None:
             return False
+        # A minimum starts at infinity: the largest finite value would win against an input that is infinite
+        extreme = {dtypes.ReductionType.Min: "min", dtypes.ReductionType.Max: "max"}.get(red)
         try:
-            val = dtypes.reduction_identity(desc.dtype, red)
+            val = fold_identity(extreme, desc.dtype) if extreme else dtypes.reduction_identity(desc.dtype, red)
         except (TypeError, ValueError):
             return False
         if val is None:
