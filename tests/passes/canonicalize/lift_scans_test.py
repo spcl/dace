@@ -431,6 +431,42 @@ def test_preprocess_keeps_states_whose_edge_assigns_apart():
     assert np.array_equal(x[:8], np.arange(8)) and np.array_equal(y[8:], np.full(8, 7))
 
 
+def two_recurrences_over_a_reused_scalar(read: str) -> tuple[dace.SDFG, LoopRegion]:
+    """``t = x[i]; a[i] = t * a[i - 1]; b[i] = x[i] * b[i - 1]`` with ``t`` read in a state ``read`` the loop."""
+    sdfg = dace.SDFG("reused_scalar_" + read)
+    for name in ("x", "a", "b", "out"):
+        sdfg.add_array(name, [8], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    loop = LoopRegion("loop", "i < 8", "i", "i = 1", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    held = body.add_access("t")
+    copy = body.add_tasklet("load", {"v"}, {"o"}, "o = v")
+    body.add_edge(body.add_read("x"), None, copy, "v", dace.Memlet("x[i]"))
+    body.add_edge(copy, "o", held, None, dace.Memlet("t[0]"))
+    for name, factor, node in (("a", "t", held), ("b", "x", body.add_read("x"))):
+        tasklet = body.add_tasklet("step_" + name, {"f", "p"}, {"o"}, "o = f * p")
+        body.add_edge(node, None, tasklet, "f", dace.Memlet("t[0]" if factor == "t" else "x[i]"))
+        body.add_edge(body.add_read(name), None, tasklet, "p", dace.Memlet(f"{name}[i - 1]"))
+        body.add_edge(tasklet, "o", body.add_write(name), None, dace.Memlet(f"{name}[i]"))
+    other = sdfg.add_state_before(loop, "other") if read == "before" else sdfg.add_state_after(loop, "other")
+    other.add_edge(other.add_read("t"), None, other.add_write("out"), None, dace.Memlet("t[0] -> out[0]"))
+    sdfg.validate()
+    return sdfg, loop
+
+
+@pytest.mark.parametrize("read, scans", [("before", 2), ("after", 0)])
+def test_a_carrier_split_needs_the_computed_transients_unread_afterwards(read: str, scans: int):
+    sdfg, loop = two_recurrences_over_a_reused_scalar(read)
+    assert lift_scans.lift_split_carriers(sdfg, loop, sdfg) == scans
+    sdfg.validate()
+    x, a, b = np.linspace(0.5, 1.5, 8), np.ones(8), np.ones(8)
+    out = np.zeros(8)
+    sdfg(x=x, a=a, b=b, out=out)
+    assert np.allclose(a, np.cumprod(np.concatenate([[1.0], x[1:]]))) and np.allclose(b, a)
+    assert read == "before" or out[0] == x[-1]
+
+
 if __name__ == "__main__":
     test_loops_around_several_scans_are_probed_once()
     test_classify_scan_affine_array()
@@ -451,3 +487,5 @@ if __name__ == "__main__":
     test_a_loop_carrying_two_states_is_not_sliced()
     test_lift_scans_gpu_skips_scan_inside_2d_parallel_loops()
     test_preprocess_keeps_states_whose_edge_assigns_apart()
+    test_a_carrier_split_needs_the_computed_transients_unread_afterwards("before", 2)
+    test_a_carrier_split_needs_the_computed_transients_unread_afterwards("after", 0)
