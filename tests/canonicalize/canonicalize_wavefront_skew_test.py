@@ -2,21 +2,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`WavefrontSkew`. Classical 2-D wavefront pattern (TSVC s2111)."""
 
-import os
-import pathlib
-import sys
-import tempfile
 from fractions import Fraction
 
 import numpy as np
 import pytest
+import sympy as sp
 
 import dace
 from dace import symbolic
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
+from dace.transformation.passes.parallelization.parallelize import Parallelize
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, ProbeSession, probes_of
 from dace.transformation.passes.parallelization.wavefront.skew import SKEW_P_PREFIX, SKEW_T_PREFIX, WavefrontSkew
 
@@ -121,47 +119,41 @@ def test_wavefront_skew_accepts_symbolic_offsets():
     assert res == 1
 
 
-def test_wavefront_skew_emits_runtime_guard_for_unannotated_symbol():
+# Reproducer (never remove): the skew assumed an unknown offset non-negative and aborted a valid program where it is not.
+def test_wavefront_skew_versions_an_offset_of_unknown_sign():
     """The diagonal read ``aa[i-1, j-sym]`` gives the distance ``(1, sym)``: ``tau = (1, 1)`` orders it only for
-    ``sym >= 0``, and no candidate orders it for every sign. With ``sym`` not declared non-negative the pass
-    assumes it and plants a ``std::abort`` guard on ``sym < 0`` before the skewed loop; a non-negative value
-    passes and produces the sequential result."""
+    ``sym >= 0``, and no candidate orders it for every sign. With ``sym`` not declared non-negative the skewed nest
+    runs for ``sym >= 0`` and the original one for a negative value; both produce the sequential result."""
     sym = dace.symbol("sym_unannot")  # no ``positive=True``
 
     @dace.program
-    def prog_wavefront_skew_emits_runtime_guard_for_unannotated_symbol(aa: dace.float64[N, N]):
+    def prog_wavefront_skew_versions_an_offset_of_unknown_sign(aa: dace.float64[N, N]):
         for i in range(1, N):
-            for j in range(sym, N):
+            for j in range(2, N - 2):
                 aa[i, j] = (aa[i, j - 1] + aa[i - 1, j - sym]) / 1.9
 
-    sdfg = prog_wavefront_skew_emits_runtime_guard_for_unannotated_symbol.to_sdfg(simplify=True)
+    sdfg = prog_wavefront_skew_versions_an_offset_of_unknown_sign.to_sdfg(simplify=True)
     res = WavefrontSkew().apply_pass(sdfg, {})
     sdfg.validate()
     assert res == 1
 
-    # A pre-state ``_skew_guard_*`` with a single zero-connector tasklet was
-    # planted before the (now skewed) loop. Exactly one such tasklet exists.
-    guard_states = [s for s in sdfg.nodes() if isinstance(s, dace.SDFGState) and s.label.startswith("_skew_guard_")]
-    assert len(guard_states) == 1, f"expected 1 guard state, got {len(guard_states)}"
-    guards = [
-        n for n in guard_states[0].nodes() if isinstance(n, dace.nodes.Tasklet) and n.label.startswith("_skew_guard_")
-    ]
-    assert len(guards) == 1
-    assert guards[0].language == dace.dtypes.Language.Python
-    assert "abort()" in guards[0].code.as_string
+    (dispatch,) = [b for b in sdfg.nodes() if isinstance(b, ConditionalBlock)]
+    (test, sequential), (otherwise, skewed) = dispatch.branches
+    assert otherwise is None and symbolic.pystr_to_symbolic(test.as_string).subs("sym_unannot", -1) == sp.true
+    assert symbolic.pystr_to_symbolic(test.as_string).subs("sym_unannot", 0) == sp.false
+    assert [r.loop_variable.startswith(SKEW_T_PREFIX) for r in skewed.nodes()] == [True]
+    assert not any(isinstance(n, dace.nodes.MapEntry) for n, _ in sequential.all_nodes_recursive())
 
-    # Runtime check: a positive ``sym_unannot`` value passes the guard and
-    # the result matches the un-skewed sequential oracle.
-    n_concrete, s_concrete = 12, 2
-    rng = np.random.default_rng(0)
-    aa = rng.standard_normal((n_concrete, n_concrete))
-    expected = aa.copy()
-    for i in range(1, n_concrete):
-        for j in range(s_concrete, n_concrete):
-            expected[i, j] = (expected[i, j - 1] + expected[i - 1, j - s_concrete]) / 1.9
-    out = aa.copy()
-    sdfg(aa=out, N=n_concrete, sym_unannot=s_concrete)
-    assert np.allclose(out, expected)
+    n = 12
+    aa = np.random.default_rng(0).standard_normal((n, n))
+    for offset in (2, 0, -1, -2):
+        expected = aa.copy()
+        for i in range(1, n):
+            for j in range(2, n - 2):
+                expected[i, j] = (expected[i, j - 1] + expected[i - 1, j - offset]) / 1.9
+        out = aa.copy()
+        sdfg(aa=out, N=n, sym_unannot=offset)
+        np.testing.assert_allclose(out, expected, rtol=1e-12)
 
 
 # Reproducer: fix(wavefront_skew): refuse when the inner axis is already parallel (c71cf6f81c)
@@ -189,47 +181,6 @@ def test_wavefront_skew_refuses_when_inner_already_parallel():
     assert len(loops) == 2
     assert not any(l.loop_variable.startswith(SKEW_T_PREFIX) for l in loops)
     assert not any(l.loop_variable.startswith(SKEW_P_PREFIX) for l in loops)
-
-
-def test_wavefront_skew_runtime_guard_traps_on_violation(tmp_path):
-    """Negative ``sym_unannot`` violates the assumption the skew is legal under; the
-    planted ``std::abort`` fires and the program aborts (subprocess
-    isolation prevents the trap from killing the test runner)."""
-    import subprocess
-    import textwrap
-
-    src = textwrap.dedent("""
-        import numpy as np
-        import dace
-        from dace.transformation.passes.parallelization.wavefront.skew import WavefrontSkew
-        N = dace.symbol('N')
-        sym = dace.symbol('sym_unannot')
-
-        @dace.program
-        def prog(aa: dace.float64[N, N]):
-            for i in range(1, N):
-                for j in range(sym, N):
-                    aa[i, j] = (aa[i, j - 1] + aa[i - 1, j - sym]) / 1.9
-
-        sdfg = prog.to_sdfg(simplify=True)
-        assert WavefrontSkew().apply_pass(sdfg, {}) == 1
-        print('BUILT', flush=True)
-        sdfg(aa=np.zeros((8, 8)), N=8, sym_unannot=-1)  # negative -> trap
-    """)
-    # A FILE, not ``python -c``: the child builds a ``@dace.program``, and the frontend reads it back
-    # with ``inspect.getsource``, which has no source to find for a ``-c`` string -- the child then
-    # died on that TypeError before ever reaching the guarded call.
-    script = tmp_path / "wavefront_guard_child.py"
-    script.write_text(src)
-    # The child imports the dace under test, not whichever one the interpreter has installed
-    tree = os.path.dirname(os.path.dirname(os.path.abspath(dace.__file__)))
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join([tree, os.environ.get("PYTHONPATH", "")]))
-    res = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=120, env=env)
-    ctx = f"(rc={res.returncode}, stdout={res.stdout!r}, stderr={res.stderr[-400:]!r})"
-    # Non-vacuity: without BUILT any child failure -- an import error, a skew that did not apply --
-    # would satisfy the returncode check and the test could never fail.
-    assert b"BUILT" in res.stdout, f"child died before the guarded call {ctx}"
-    assert res.returncode != 0, f"runtime guard did not trap on a violating sym {ctx}"
 
 
 @dace.program
@@ -599,10 +550,11 @@ def test_wavefront_skew_symbolic_positive_forward_read_value_preserving():
     res = WavefrontSkew().apply_pass(sdfg, {})
     sdfg.validate()
     assert res == 1, "the hand-built forward-symbolic nest must engage the skew"
-    # No runtime guard is planted for a declared-positive offset, so the schedule
-    # must be correct outright (not merely trap-safe).
-    guards = [s for s in sdfg.states() if s.label.startswith("_skew_guard_")]
-    assert not guards, f"a declared-positive forward read must not need a runtime guard; got {len(guards)}"
+    # A declared-positive offset is proven, so no version is planted and the schedule
+    # holds for every input.
+    assert not [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)], (
+        "a declared-positive forward read must not be versioned"
+    )
 
     n, s = 16, 1
     rng = np.random.default_rng(2111)
@@ -1264,13 +1216,56 @@ def test_the_shared_probes_after_a_skew_answer_as_fresh_ones():
         ), loop.label
 
 
+M, K = dace.symbol("M"), dace.symbol("K")
+
+
+@dace.program
+def two_statements_triangular_and_square(a: dace.float64[M, M], b: dace.float64[M, M]):
+    for i in range(1, N):
+        for j in range(1, K - i):
+            a[i, j] = (a[i - 1, j] + a[i, j - 1] + b[i - 1, j]) / 3.0
+        for j in range(1, M):
+            b[i, j] = (b[i - 1, j] + b[i, j - 1] + a[i, j]) / 3.0
+
+
+@dace.program
+def anti_triangular(a: dace.float64[N, N]):
+    for i in range(1, N):
+        for j in range(1, N - i):
+            a[i, j] = a[i - 1, j] + a[i, j - 1]
+
+
+# Reproducer (never remove): the skewed front bounds dropped ``i + j < k``, a constraint on the diagonal alone, so
+# statements ran outside their domain (two statements on CPU, the tile interior on GPU).
+@pytest.mark.parametrize(
+    "program,target,arrays,sizes",
+    [
+        (two_statements_triangular_and_square, "cpu", ("a", "b"), {"N": 15, "M": 20, "K": 8}),
+        (anti_triangular, "gpu", ("a",), {"N": 40}),
+    ],
+    ids=["two", "tiled"],
+)
+def test_a_front_stays_inside_its_statements_triangular_domain(program, target, arrays, sizes):
+    sdfg = program.to_sdfg(simplify=True)
+    reference = program.to_sdfg(simplify=True)
+    reference.name = f"{reference.name}_ref"
+    Parallelize(target=target).apply_pass(sdfg, {})
+    assert any(loop.loop_variable.startswith(SKEW_T_PREFIX) for loop in _loops(sdfg))
+    side = sizes.get("M", sizes["N"])
+    rng = np.random.default_rng(0)
+    want = {name: rng.random((side, side)) for name in arrays}
+    have = {name: value.copy() for name, value in want.items()}
+    reference(**want, **sizes)
+    sdfg(**have, **sizes)
+    for name in arrays:
+        np.testing.assert_allclose(have[name], want[name], rtol=1e-12)
+
+
 if __name__ == "__main__":
     test_wavefront_skew_rewrites_to_skewed_iterators_modified_inner_lifted_to_map()
     test_wavefront_skew_accepts_symbolic_offsets()
-    test_wavefront_skew_emits_runtime_guard_for_unannotated_symbol()
+    test_wavefront_skew_versions_an_offset_of_unknown_sign()
     test_wavefront_skew_refuses_when_inner_already_parallel()
-    with tempfile.TemporaryDirectory() as tmp:
-        test_wavefront_skew_runtime_guard_traps_on_violation(pathlib.Path(tmp))
     test_wavefront_skew_steep_gauss_seidel_lifts_inner_to_map()
     for di, dj in ((0, 1), (1, 0), (1, -1), (-1, 1), (-1, -1)):
         test_a_third_neighbour_read_in_either_direction_keeps_the_values(di, dj)
@@ -1305,3 +1300,8 @@ if __name__ == "__main__":
     test_wavefront_skew_refuses_a_statement_loop_with_a_break()
     test_wavefront_skew_refuses_a_dynamic_map_input_in_a_statement()
     test_the_shared_probes_after_a_skew_answer_as_fresh_ones()
+    for case in (
+        (two_statements_triangular_and_square, "cpu", ("a", "b"), {"N": 15, "M": 20, "K": 8}),
+        (anti_triangular, "gpu", ("a",), {"N": 40}),
+    ):
+        test_a_front_stays_inside_its_statements_triangular_domain(*case)

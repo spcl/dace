@@ -594,6 +594,10 @@ def pair_distance(
         if wrb != wre or rrb != rre:
             if parsed_bound(wrb) == parsed_bound(rrb) and parsed_bound(wre) == parsed_bound(rre):
                 continue
+            # A range that nothing moves only narrows where the accesses meet: the forced distance stands
+            names = set().union(*(bound_names(parsed_bound(bound)) for bound in (wrb, wre, rrb, rre)))
+            if not names & (axis_names | params):
+                continue
             return None
         write_expr = parsed_bound(wrb)
         read_expr = apply_aliases(parsed_bound(rrb), aliases)
@@ -734,14 +738,57 @@ def distance_of(
     return pair_distance(write.subset, read.subset, axes, aliases, set(params))
 
 
+def loop_direction(loop: LoopRegion) -> int | None:
+    """Sign of the loop's step, ``None`` when unknown. A loop-invariant step of unknown sign has the one its condition
+    ends on: the loop would not terminate with the other."""
+    stride = loop_analysis.get_loop_stride(loop)
+    if stride is None:
+        return None
+    stride = symbolic.simplify(stride)
+    if stride.is_positive or stride.is_negative:
+        return 1 if stride.is_positive else -1
+    names = bound_names(stride)
+    if loop.loop_variable in names or names & assigned_symbols(loop):
+        return None
+    condition = loop_analysis.header_expression(loop.loop_condition.as_string, loop)
+    itersym = symbolic.pystr_to_symbolic(loop.loop_variable)
+    bound = sp.Wild("bound")
+    for direction, forms in ((1, (itersym < bound, itersym <= bound)), (-1, (itersym > bound, itersym >= bound))):
+        if condition is not None and any(condition.match(form) for form in forms):
+            return direction
+    return None
+
+
+def writes_every_iteration(block: ControlFlowBlock, name: str) -> bool:
+    """Whether every run of ``block`` writes all it may write of ``name``: no branch, empty loop or scope decides."""
+    if isinstance(block, SDFGState):
+        return all(
+            isinstance(edge.src, (nodes.Tasklet, nodes.AccessNode))
+            and block.entry_node(edge.src) is None
+            and not edge.data.dynamic
+            for node in block.data_nodes()
+            if node.data == name
+            for edge in block.in_edges(node)
+            if not edge.data.is_empty()
+        )
+    return (
+        isinstance(block, LoopRegion)
+        and loop_analysis.loop_provably_at_least_one_iteration(block)
+        and not loop_analysis.loop_jumps(block)
+        and all(writes_every_iteration(child, name) for child in block.nodes())
+    )
+
+
 def statement_dependences(
     statements: list[Statement],
     axes: tuple[str, ...],
     params_of: list[set[str]],
     bound: set[str],
     smt: tuple[object, object, object, set[str], str] | None,
+    direction: int | None = 1,
 ) -> list[Dependence]:
-    """Flow, anti and output dependences among statements."""
+    """Flow, anti and output dependences among statements. Distances count iterations: ``direction`` is the sign of
+    the axis' step (:func:`loop_direction`), ``None`` leaving only a zero distance known."""
     axis_names = frozenset(axes)
     box = iteration_box(smt)
     reads_of: list[dict[str, list[Access]]] = []
@@ -759,10 +806,19 @@ def statement_dependences(
     def overlapping(write: Access, read: Access) -> bool:
         return overlap_of(write, read, axis_names, frozenset(bound & (write.names | read.names)), box)
 
+    def within_iteration(write: Access, read: Access) -> bool:
+        """Whether two statements may meet in one iteration although ``box`` keeps them apart across iterations."""
+        varying = frozenset(bound & (write.names | read.names))
+        return (
+            box is not None
+            and overlap_of(write, read, axis_names, varying, None)
+            and subsets.intersects(write.subset, read.subset, symbolic.Facts.none()) is not symbolic.Truth.FALSE
+        )
+
     def distance_between(write: Access, read: Access, src: int, dst: int) -> tuple[sp.Basic, ...] | None:
         used = write.names | read.names
         write_params, read_params = params_of[src] & used, params_of[dst] & used
-        return distance_of(
+        distance = distance_of(
             write,
             read,
             axes,
@@ -770,6 +826,9 @@ def statement_dependences(
             frozenset(read_params),
             frozenset(write_params | read_params | (bound & used)),
         )
+        if distance is None or direction == 1 or all(part == 0 for part in distance):
+            return distance
+        return None if direction is None else tuple(-part for part in distance)
 
     readers: dict[str, list[int]] = {}
     writers: dict[str, list[int]] = {}
@@ -808,19 +867,34 @@ def statement_dependences(
                 (DepKind.OUTPUT, writes_of[src], writes_of[dst]),
             ]
             for kind, first, second in kinds:
-                distances = [
-                    distance_between(write, read, src, dst)
-                    for name in sorted(set(first) & set(second))
-                    for write in first[name]
-                    for read in second[name]
-                    if overlapping(write, read)
-                ]
+                distances: list[tuple[sp.Basic, ...] | None] = []
+                varies = False
+                for name in sorted(set(first) & set(second)):
+                    for write in first[name]:
+                        for read in second[name]:
+                            if overlapping(write, read):
+                                if kind == DepKind.OUTPUT and not varies:
+                                    # A first write that moves is harmless only where nothing reads between the two,
+                                    # a later one only where it happens in every iteration
+                                    moving = read.names | (write.names if name in readers else set())
+                                    varies = bool(bound & moving) or not writes_every_iteration(
+                                        statements[dst].node, name
+                                    )
+                                distances.append(distance_between(write, read, src, dst))
+                            elif within_iteration(write, read):
+                                distances.append((sp.Integer(0),) * len(axes))
                 if not distances:
                     continue
                 distance = common_distance(distances)
+                # A later statement writing the same elements in every iteration has the last value of each
+                if distance is None and kind == DepKind.OUTPUT and not varies:
+                    distance = (sp.Integer(0),) * len(axes)
                 if distance is not None and kind == DepKind.ANTI:
                     distance = tuple(symbolic.simplify(-part) for part in distance)
                 found.append(Dependence(src, dst, kind, distance))
+                # Two writes in an unknown order: neither loop may run first
+                if kind == DepKind.OUTPUT and not (splits_cleanly(kind, distance) or meets_earlier(distance)):
+                    found.append(Dependence(dst, src, kind, None))
     return found
 
 
@@ -833,6 +907,15 @@ def splits_cleanly(kind: DepKind, distance: tuple[sp.Basic, ...] | None) -> bool
     return all(symbolic.simplify(part).is_nonnegative is True for part in distance)
 
 
+def meets_earlier(distance: tuple[sp.Basic, ...] | None) -> bool:
+    """Whether the destination meets the element in an earlier iteration than the source."""
+    return (
+        distance is not None
+        and all(symbolic.simplify(part).is_nonpositive is True for part in distance)
+        and any(symbolic.simplify(part).is_negative is True for part in distance)
+    )
+
+
 def components(stmts: list[Statement], deps: list[Dependence]) -> list[list[int]]:
     """Statement groups one distributed loop each runs, in dependence order."""
     graph = nx.DiGraph()
@@ -840,14 +923,9 @@ def components(stmts: list[Statement], deps: list[Dependence]) -> list[list[int]
     for dep in deps:
         if dep.src == dep.dst:
             continue
-        if (
-            dep.kind == DepKind.FLOW
-            and dep.distance is not None
-            and all(symbolic.simplify(part).is_nonpositive is True for part in dep.distance)
-            and any(symbolic.simplify(part).is_negative is True for part in dep.distance)
-        ):
-            # Read-ahead: the destination's loop runs first, reading the source's elements
-            # before the source's loop writes them, as the fused loop reads them.
+        if dep.kind != DepKind.ANTI and meets_earlier(dep.distance):
+            # The destination meets the element in an earlier iteration (a read-ahead, or a write the source
+            # overwrites later): its loop runs first, as the fused loop does.
             graph.add_edge(dep.dst, dep.src)
             continue
         graph.add_edge(dep.src, dep.dst)
@@ -1001,7 +1079,7 @@ def expansion_groups(
     ]
     axes = (loop.loop_variable,)
     params_of, bound, smt = setup
-    simulated_deps = statement_dependences(simulated, axes, params_of, bound, smt)
+    simulated_deps = statement_dependences(simulated, axes, params_of, bound, smt, loop_direction(loop))
     groups = output_merged_components(simulated, simulated_deps, buffers, axes, bound, smt)
     if len(groups) < 2:
         return None

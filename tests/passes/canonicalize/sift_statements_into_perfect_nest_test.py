@@ -573,6 +573,29 @@ def test_a_load_repeats_only_when_no_other_load_moves_its_source(shifted):
     assert reloadable(outer, inner, pre) == (not shifted)
 
 
+# Reproducer (never remove): a statement behind the inner loop read its iterator, and sifted under ``j == last`` got the
+# last iterate where the loop leaves the first value past the end.
+def test_a_statement_reading_the_inner_iterator_is_not_sunk():
+    sdfg = dace.SDFG("iterator_read_behind")
+    sdfg.add_array("a", [4, 5], dace.float64)
+    sdfg.add_array("b", [4], dace.float64)
+    outer = LoopRegion("outer", "i < 4", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(outer, is_start_block=True)
+    inner = LoopRegion("inner", "j < 5", "j", "j = 0", "j = j + 1")
+    outer.add_node(inner, is_start_block=True)
+    body = inner.add_state("body", is_start_block=True)
+    tasklet = body.add_tasklet("one", {}, {"o"}, "o = 1")
+    body.add_edge(tasklet, "o", body.add_write("a"), None, dace.Memlet("a[i, j]"))
+    behind = outer.add_state_after(inner, "behind")
+    tasklet = behind.add_tasklet("past", {}, {"o"}, "o = j")
+    behind.add_edge(tasklet, "o", behind.add_write("b"), None, dace.Memlet("b[i]"))
+
+    assert not sift_imperfect_nests(sdfg)
+    a, b = np.zeros((4, 5)), np.zeros(4)
+    sdfg(a=a, b=b)
+    np.testing.assert_array_equal(b, np.full(4, 5.0))
+
+
 if __name__ == "__main__":
     test_pre_only_sift()
     test_post_only_sift()
@@ -598,3 +621,4 @@ if __name__ == "__main__":
         test_a_load_whose_source_the_inner_loop_writes_is_not_repeated(only)
     for shifted in (True, False):
         test_a_load_repeats_only_when_no_other_load_moves_its_source(shifted)
+    test_a_statement_reading_the_inner_iterator_is_not_sunk()

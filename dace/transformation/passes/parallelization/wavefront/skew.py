@@ -15,13 +15,16 @@ running the statements clipped to the tile. On GPU a tile of loop statements als
 ``(1, 1)`` diagonal across a thread block, unless a cell holds a wide loop: that nest keeps the element diagonal, one
 kernel iteration per cell, and the wide loop takes the block.
 
+A schedule that needs a symbolic offset to be non-negative, where that is not proven, runs under that test, with the
+original nest as its ``else``.
+
 A nest whose inner axes are already parallel at fixed ``u``, or whose outer axis is, is left alone, and so is a
 time-step loop: one whose iterator indexes nothing.
 
 References: Lamport, CACM '74; Wolf & Lam, TPDS '91; Bondhugula et al., PLDI '08.
 """
 
-import zlib
+import copy
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,7 +35,6 @@ import dace
 from dace import SDFG, properties, symbolic
 from dace.memlet import Memlet
 from dace.sdfg import nodes
-from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.replace import replace_dict as replace_in_subgraph
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
@@ -56,6 +58,12 @@ from dace.transformation.passes.canonicalize.annotate_loop_kinds import (
 )
 from dace.transformation.passes.canonicalize.fresh_names import lowest_free_suffix
 from dace.transformation.passes.canonicalize.privatize_reduction_accumulator import privatize_reduction_accumulator
+from dace.transformation.passes.loop_specialization import (
+    SPECIALIZATION_FALLBACK_PIN,
+    label_arms,
+    own_local_transients,
+    version_block,
+)
 from dace.transformation.passes.parallelization.parallelize_loops import (
     REFUSALS,
     ProbeSession,
@@ -129,6 +137,10 @@ def statement_domain(body: Body, st: Statement, shift: int, k: int) -> list[symp
 def bound_str(terms: list[sympy.Expr], subs: dict[str, sympy.Expr], fn: str) -> str:
     rendered = [symbolic.symstr(poly.subs_by_name(t, subs)) for t in terms]
     return rendered[0] if len(rendered) == 1 else f"{fn}({', '.join(rendered)})"
+
+
+def condition_str(terms: list[sympy.Expr], subs: dict[str, sympy.Expr]) -> str:
+    return " and ".join(f"(({symbolic.symstr(poly.subs_by_name(term, subs))}) >= 0)" for term in terms)
 
 
 def combine(parts: list[str], fn: str) -> str:
@@ -457,17 +469,21 @@ class WavefrontSkew(ppl.Pass):
     def commit(self, plan: Plan, sdfg: SDFG) -> None:
         body = plan.body
         outer = body.outer
+        if plan.guard_params:
+            version_on_sign(outer, plan.guard_params)
         commit_snapshots(body)
         for st in body.statements:
             if st.kind == "copy":
                 assert isinstance(st.block, SDFGState)
                 copy_to_map(st.block, st)
-        if plan.guard_params:
-            self.emit_positive_guard(outer, plan.guard_params)
         if plan.tiles is not None:
             self.rewrite_tiled(plan, sdfg)
         else:
             self.rewrite_diagonal(plan, sdfg)
+        if plan.guard_params:
+            conditional = outer.parent_graph.parent_graph
+            (sequential_test, sequential), (_, parallel) = conditional.branches
+            label_arms(parallel, sequential, f"not ({sequential_test.as_string})")
 
     def fresh_names(self, sdfg: SDFG, count: int) -> tuple[str, list[str]]:
         nid = lowest_free_suffix(sdfg, (SKEW_T_PREFIX, SKEW_P_PREFIX))
@@ -481,17 +497,20 @@ class WavefrontSkew(ppl.Pass):
         body, (a, b) = plan.body, plan.tau
         outer, u = body.outer, body.u
         t_var, p_vars = self.fresh_names(sdfg, len(body.statements))
-        t_lo = combine(
-            [bound_str(plan.fronts[st.order].t_lo_terms, {PROBE_T: sym(t_var)}, "max") for st in body.statements], "min"
-        )
-        t_hi = combine(
-            [bound_str(plan.fronts[st.order].t_hi_terms, {PROBE_T: sym(t_var)}, "min") for st in body.statements], "max"
-        )
+        ranges = [
+            (
+                bound_str(plan.fronts[st.order].t_lo_terms, {PROBE_T: sym(t_var)}, "max"),
+                bound_str(plan.fronts[st.order].t_hi_terms, {PROBE_T: sym(t_var)}, "min"),
+            )
+            for st in body.statements
+        ]
+        t_lo = combine([lo for lo, _ in ranges], "min")
+        t_hi = combine([hi for _, hi in ranges], "max")
         set_header(outer, t_var, t_lo, t_hi)
         outer.pinned_by = WAVEFRONT_PIN
         outer.specialization_hint = WAVEFRONT_DIAGONAL.format(skew=skew_label(a, b, t_var))
         t = sym(t_var)
-        for st, p_var in zip(body.statements, p_vars):
+        for st, p_var, own_range in zip(body.statements, p_vars, ranges):
             fr = plan.fronts[st.order]
             subs = {PROBE_T: t, PROBE_P: sym(p_var)}
             p_lo, p_hi = bound_str(fr.p_lo_terms, subs, "max"), bound_str(fr.p_hi_terms, subs, "min")
@@ -502,14 +521,20 @@ class WavefrontSkew(ppl.Pass):
                 u_expr, v_expr = p, b * (t - a * p) - shift
             repl = {u: symbolic.symstr(simplified(u_expr)), st.var: symbolic.symstr(simplified(v_expr))}
             hint = WAVEFRONT_FRONT.format(skew=front_label(t_var, p_var, "column" if abs(a) == 1 else "row"))
+            # The diagonal of the union leaves this statement's own range, where its ``p`` bounds alone admit cells
+            condition = condition_str(fr.t_conditions, subs) if own_range != (t_lo, t_hi) else ""
             if st.kind == "loop":
                 loop = st.block
                 assert isinstance(loop, LoopRegion)
                 set_header(loop, p_var, p_lo, p_hi)
                 loop.replace_dict(repl)
+                if condition:
+                    guard_body(loop, sdfg, condition)
                 self.lift(outer, loop, sdfg, hint)
             else:
                 rewrite_map(st, p_var, p_lo, p_hi, repl, hint, sdfg)
+                if condition:
+                    guard_map_body(st, sdfg, condition)
 
     def rewrite_tiled(self, plan: Plan, sdfg: SDFG) -> None:
         """``outer`` becomes the tile diagonal over a parallel tile-column map over the tile rows; every statement
@@ -616,6 +641,9 @@ class WavefrontSkew(ppl.Pass):
             repl = {u: symbolic.symstr(u_expr), st.var: symbolic.symstr(v_expr)}
             here = symbolic.symstr(coord)
             condition = f"({here}) >= ({p_lo}) and ({here}) <= ({p_hi})"
+            # ``d`` runs the whole tile's range, a superset of this statement's
+            if bounds.t_conditions:
+                condition += f" and {condition_str(bounds.t_conditions, subs)}"
             if st.kind == "loop":
                 loop = st.block
                 assert isinstance(loop, LoopRegion)
@@ -638,12 +666,21 @@ class WavefrontSkew(ppl.Pass):
             if isinstance(node, nodes.MapEntry) and itervar in node.map.params and not node.specialization_hint:
                 node.specialization_hint = hint
 
-    def emit_positive_guard(self, outer: LoopRegion, params: list[str]) -> None:
-        """Abort before ``outer`` when an offset the schedule assumed non-negative is negative."""
-        parts = " or ".join(f"(({p}) < 0)" for p in params)
-        tag = zlib.crc32(parts.encode()) & 0xFFFFFFF
-        pre = outer.parent_graph.add_state_before(outer, label=f"_skew_guard_{tag:x}")
-        tutil.add_abort_guard(pre, f"_skew_guard_{tag:x}", parts)
+
+def version_on_sign(outer: LoopRegion, params: list[str]) -> None:
+    """Run ``outer`` only where every offset the schedule assumed non-negative is, and a copy of it elsewhere."""
+    negative = " or ".join(f"(({p}) < 0)" for p in params)
+    sequential = copy.deepcopy(outer)
+    sequential.label = f"{outer.label}_seq_fallback"
+    sequential.pinned_by = SPECIALIZATION_FALLBACK_PIN
+    label = outer.label
+    version_block(
+        outer,
+        f"{label}_dispatch",
+        (negative, sequential, f"{label}_seq_branch"),
+        (None, outer, f"{label}_par_branch"),
+    )
+    own_local_transients(outer, [sequential])
 
 
 def skewable_refusal(refusals: dict, loop: LoopRegion) -> bool:

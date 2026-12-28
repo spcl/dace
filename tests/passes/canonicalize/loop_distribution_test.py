@@ -900,5 +900,139 @@ def test_a_loop_that_stays_whole_is_analysed_once(monkeypatch):
     assert len(asked) == 1
 
 
+@dace.program
+def range_handoff(
+    a: dace.float64[8, 5],
+    b: dace.float64[8, 5],
+    c: dace.float64[8, 5],
+    x: dace.float64[8],
+    y: dace.float64[8],
+    f: dace.int64,
+):
+    for i in range(1, 8):
+        x[i] = y[i - 1] + 1
+        if f > 0:
+            a[i, :] = b[i, :]
+        if f > 1:
+            c[i, :] = a[i, :]
+            y[i] = x[i] * 2
+
+
+# Reproducer (never remove): the solver's "apart across iterations" dropped the hand-off of ``a[i, :]`` within one
+# iteration, and the loop reading ``a`` ran before the loop writing it.
+def test_ranges_handed_over_within_an_iteration_stay_ordered():
+    reference = range_handoff.to_sdfg(simplify=True)
+    reference.name = "range_handoff_ref"
+    sdfg = range_handoff.to_sdfg(simplify=True)
+    canonicalize(sdfg)
+    b = np.arange(40.0).reshape(8, 5) + 1
+    want = {name: np.zeros((8, 5)) for name in "ac"} | {name: np.zeros(8) for name in "xy"}
+    have = {name: value.copy() for name, value in want.items()}
+    reference(**want, b=b, f=2)
+    sdfg(**have, b=b, f=2)
+    for name, value in want.items():
+        np.testing.assert_array_equal(have[name], value)
+
+
+def descending_handoff(offset: int) -> dace.SDFG:
+    """``for i = 10 .. 1: {a[i, :] = b[i, :] + 1}; {c[i, :] = a[i + offset, :] * 2}`` and ``last[0] = i`` behind it."""
+    sdfg = dace.SDFG("descending_handoff")
+    for name in "abc":
+        sdfg.add_array(name, [12, 6], dace.float64)
+    sdfg.add_array("last", [1], dace.int64)
+    outer = LoopRegion("outer", "i > 0", "i", "i = 10", "i = i - 1")
+    sdfg.add_node(outer, is_start_block=True)
+    blocks = []
+    for label, source, index, target, code in (
+        ("p", "b", "i", "a", "v + 1"),
+        ("q", "a", f"i + {offset}", "c", "v * 2"),
+    ):
+        inner = LoopRegion(label, "j < 6", "j", "j = 0", "j = j + 1")
+        outer.add_node(inner, is_start_block=not blocks)
+        state = inner.add_state(f"{label}s", is_start_block=True)
+        tasklet = state.add_tasklet(label, {"v"}, {"o"}, f"o = {code}")
+        state.add_edge(state.add_read(source), None, tasklet, "v", dace.Memlet(f"{source}[{index}, j]"))
+        state.add_edge(tasklet, "o", state.add_write(target), None, dace.Memlet(f"{target}[i, j]"))
+        blocks.append(inner)
+    outer.add_edge(*blocks, dace.InterstateEdge())
+    tail = sdfg.add_state_after(outer, "tail")
+    tasklet = tail.add_tasklet("keep", {}, {"o"}, "o = i")
+    tail.add_edge(tasklet, "o", tail.add_write("last"), None, dace.Memlet("last[0]"))
+    return sdfg
+
+
+# Reproducer (never remove): a distance in the iterator's values was read as one in iterations, so on a descending loop
+# the reader ran first.
+@pytest.mark.parametrize("offset", [1, -1])
+def test_a_descending_loop_orders_by_iterations(offset):
+    reference, sdfg = descending_handoff(offset), descending_handoff(offset)
+    reference.name = "descending_handoff_ref"
+    distribute_loops(sdfg)
+    b = np.arange(72.0).reshape(12, 6)
+    want = {"a": np.zeros((12, 6)), "c": np.zeros((12, 6)), "last": np.zeros(1, np.int64)}
+    have = {name: value.copy() for name, value in want.items()}
+    reference(**want, b=b)
+    sdfg(**have, b=b)
+    for name, value in want.items():
+        np.testing.assert_array_equal(have[name], value)
+
+
+@dace.program
+def overwritten_later(z: dace.float64[20, 4], x: dace.float64[20, 4], y: dace.float64[20, 4]):
+    for i in range(1, 19):
+        for j in range(4):
+            z[i - 1, j] = x[i, j]
+        for j in range(4):
+            z[i, j] = y[i, j]
+
+
+@dace.program
+def overwrites_earlier(z: dace.float64[20, 4], x: dace.float64[20, 4], y: dace.float64[20, 4]):
+    for i in range(1, 19):
+        for j in range(4):
+            z[i, j] = x[i, j]
+        for j in range(2):
+            z[i - 1, j] = y[i, j]
+
+
+# Reproducer (never remove): two writers of one array were ordered as written whatever their distance, so the loop
+# whose writes come first ran last and its values survived.
+@pytest.mark.parametrize("program", [overwritten_later, overwrites_earlier])
+def test_two_writers_keep_the_last_value(program):
+    reference = program.to_sdfg(simplify=True)
+    reference.name = f"{reference.name}_ref"
+    sdfg = program.to_sdfg(simplify=True)
+    assert distribute_loops(sdfg) >= 1
+    rng = np.random.default_rng(3)
+    x, y = rng.random((20, 4)), rng.random((20, 4))
+    want, have = np.zeros((20, 4)), np.zeros((20, 4))
+    reference(z=want, x=x, y=y)
+    sdfg(z=have, x=x, y=y)
+    np.testing.assert_array_equal(have, want)
+
+
+@dace.program
+def conditional_later_writer(z: dace.float64[20], x: dace.float64[20], y: dace.float64[20]):
+    for i in range(1, 19):
+        z[9] = x[i]
+        if i < 9:
+            z[9] = y[i]
+
+
+# Reproducer (never remove): a later writer of a fixed element was taken to write it in every iteration, so its loop
+# ran last and its value survived although the branch was not taken at the end.
+def test_a_conditional_later_writer_does_not_overtake():
+    reference = conditional_later_writer.to_sdfg(simplify=True)
+    reference.name = "conditional_later_writer_ref"
+    sdfg = conditional_later_writer.to_sdfg(simplify=True)
+    distribute_loops(sdfg)
+    rng = np.random.default_rng(3)
+    x, y = rng.random(20), rng.random(20)
+    want, have = np.zeros(20), np.zeros(20)
+    reference(z=want, x=x, y=y)
+    sdfg(z=have, x=x, y=y)
+    np.testing.assert_array_equal(have, want)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

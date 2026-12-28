@@ -42,6 +42,7 @@ from dace.transformation.passes.buffer_expansion import expand_iteration_private
 from dace.transformation.passes.canonicalize.dependences import (
     components,
     expansion_groups,
+    loop_direction,
     output_merged_components,
     region_setup,
     state_has_dropped_access,
@@ -205,7 +206,7 @@ def dependence_component_groups(
             return None
     axes = (loop.loop_variable,)
     statements, params_of, bound, smt = region_setup(loop, axes)
-    deps = statement_dependences(statements, axes, params_of, bound, smt)
+    deps = statement_dependences(statements, axes, params_of, bound, smt, loop_direction(loop))
     groups = components(statements, deps) if linear_blocks(loop) is not None else []
     expanded_here = expanded_buffers.get(id(loop.sdfg), []) if expanded_buffers is not None else []
     if expanded_here and linear_blocks(loop) is not None:
@@ -226,7 +227,7 @@ def dependence_component_groups(
         expand_iteration_private(loop.sdfg, loop, expanded[1])
         session.forget(loop.sdfg)
         statements, params_of, bound, smt = region_setup(loop, axes)
-        deps = statement_dependences(statements, axes, params_of, bound, smt)
+        deps = statement_dependences(statements, axes, params_of, bound, smt, loop_direction(loop))
         groups = output_merged_components(statements, deps, expanded[1], axes, bound, smt)
         if len(groups) < 2:
             return None

@@ -204,6 +204,11 @@ def _match(sdfg: SDFG, loads_only: bool) -> tuple[LoopRegion, LoopRegion, list[S
         body_written = _body_written_names(inner)
         if any(s in sifted_lhs for s in body_written):
             continue
+        # Sifted, a statement sees the inner iterator at its guard's iterate, not the value it has outside the loop
+        moved_reads = set().union(*(b.free_symbols for b in pre + post))
+        moved_reads.update(*(edge_of[pair].data.free_symbols for pair in zip(chain, chain[1:]) if pair in edge_of))
+        if inner.loop_variable in moved_reads:
+            continue
         # The inner header runs before any sifted statement, so it must not read what ``pre`` produces
         pre_written = _written_data(pre)
         if loop_header_names(inner) & (pre_written | sifted_lhs | body_written):
