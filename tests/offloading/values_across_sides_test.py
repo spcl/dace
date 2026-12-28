@@ -14,7 +14,7 @@ from dace import dtypes
 from dace.properties import CodeBlock
 from dace.sdfg import infer_types
 from dace.sdfg.scope import is_devicelevel_gpu
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.auto.data_placement import ApplyGPUStorage
 from dace.transformation.interstate import StateFusion
 from dace.transformation.passes.offloading.offloading_helpers import callback_symbol_names, is_callback_tasklet
@@ -194,6 +194,61 @@ def test_a_buffer_that_thread_blocks_share_is_no_register():
     assert sdfg.arrays["private"].storage == dtypes.StorageType.Register
 
 
+def column_view_on_both_sides() -> dace.SDFG:
+    """A kernel, then a serial loop, read the view ``column`` of ``A[:, 1]``."""
+    sdfg = dace.SDFG("column_view_on_both_sides")
+    sdfg.add_array("A", [LENGTH, LENGTH], dace.float64)
+    sdfg.add_view("column", [LENGTH], dace.float64, strides=[LENGTH])
+    for name in ("B", "C"):
+        sdfg.add_array(name, [LENGTH], dace.float64)
+
+    def column(state: dace.SDFGState) -> dace.nodes.AccessNode:
+        view = state.add_access("column")
+        state.add_edge(state.add_read("A"), None, view, "views", dace.Memlet(f"A[0:{LENGTH}, 1]"))
+        return view
+
+    kernel = sdfg.add_state("kernel", is_start_block=True)
+    kernel.add_mapped_tasklet(
+        "double",
+        {"i": f"0:{LENGTH}"},
+        {"x": dace.Memlet("column[i]")},
+        "y = 2.0 * x",
+        {"y": dace.Memlet("B[i]")},
+        external_edges=True,
+        input_nodes={"column": column(kernel)},
+    )
+    loop = LoopRegion("loop", f"i < {LENGTH}", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(kernel, loop, dace.InterstateEdge())
+    body = loop.add_state("body", is_start_block=True)
+    increment = body.add_tasklet("increment", {"x"}, {"y"}, "y = x + 1.0")
+    body.add_edge(column(body), None, increment, "x", dace.Memlet("column[i]"))
+    body.add_edge(increment, "y", body.add_write("C"), None, dace.Memlet("C[i]"))
+    return sdfg
+
+
+# Reproducer (never remove): the host copy of a view lost its strides, _register_new_copy_transient (cf795bd247)
+def test_the_twin_of_a_view_keeps_its_strides():
+    shapes = {"A": (LENGTH, LENGTH), "B": (LENGTH,), "C": (LENGTH,)}
+    assert_same_values(column_view_on_both_sides(), shapes, device_arguments=False)
+
+
+# Reproducer (never remove): the device copy of an array lost its offset, _register_new_copy_transient (cf795bd247)
+def test_the_twin_of_an_array_keeps_its_offset():
+    sdfg = dace.SDFG("array_that_starts_at_one")
+    sdfg.add_array("A", [LENGTH], dace.float64, offset=[-1])
+    sdfg.add_array("B", [LENGTH], dace.float64)
+    sdfg.add_state(is_start_block=True).add_mapped_tasklet(
+        "double",
+        {"i": f"1:{LENGTH + 1}"},
+        {"x": dace.Memlet("A[i]")},
+        "y = 2.0 * x",
+        {"y": dace.Memlet("B[i - 1]")},
+        external_edges=True,
+    )
+    assert_same_values(sdfg, {"A": (LENGTH,), "B": (LENGTH,)}, device_arguments=False)
+
+
 if __name__ == "__main__":
     test_an_early_return_hands_back_what_the_host_wrote()
     test_a_host_write_between_two_kernels_reaches_the_device()
@@ -203,3 +258,5 @@ if __name__ == "__main__":
             for one_state in (False, True):
                 test_a_callback_runs_on_the_host_with_the_values_of_the_kernel(program, device_arguments, one_state)
     test_a_buffer_that_thread_blocks_share_is_no_register()
+    test_the_twin_of_a_view_keeps_its_strides()
+    test_the_twin_of_an_array_keeps_its_offset()

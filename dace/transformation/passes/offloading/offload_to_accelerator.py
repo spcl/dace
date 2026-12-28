@@ -2993,19 +2993,12 @@ class OffloadToAccelerator(ppl.Pass):
             dtypes.StorageType.Default if is_array_stored_on_GPU(sdfg, known_name) else dtypes.StorageType.GPU_Global
         )
         shape, dtype = desc.shape, desc.dtype  # before the isinstance: ``View`` is a mixin that declares neither
+        # Keep twin layout as spelled so a renamed nested SDFG connector matches stride for stride.
+        layout = {"storage": new_storage, "strides": desc.strides, "offset": desc.offset, "total_size": desc.total_size}
         if isinstance(desc, data.View):
-            sdfg.add_view(unknown_name, shape, dtype, storage=new_storage)
+            sdfg.add_view(unknown_name, shape, dtype, **layout)
         else:
-            # Keep twin layout as spelled so a renamed nested SDFG connector matches stride for stride.
-            sdfg.add_array(
-                unknown_name,
-                shape,
-                dtype,
-                storage=new_storage,
-                transient=True,
-                strides=desc.strides,
-                total_size=desc.total_size,
-            )
+            sdfg.add_array(unknown_name, shape, dtype, transient=True, **layout)
 
     def _get_host_name(self, name: str) -> str:
         """Host-side copy of ``name``."""

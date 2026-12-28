@@ -44,7 +44,11 @@ def emulate_device(sdfg: dace.SDFG) -> dace.SDFG:
     if twins:
         poison = sdfg.add_state_before(sdfg.start_block, "poison", is_start_block=True)
         for name in twins:
-            ranges = {f"i{axis}": f"0:{extent}" for axis, extent in enumerate(sdfg.arrays[name].shape)}
+            desc = sdfg.arrays[name]
+            ranges = {
+                f"i{axis}": f"{-offset}:{extent} - ({offset})"
+                for axis, (extent, offset) in enumerate(zip(desc.shape, desc.offset))
+            }
             poison.add_mapped_tasklet(
                 f"poison_{name}",
                 ranges,
