@@ -10,6 +10,7 @@ increments.
 
 import ast
 import copy
+import warnings
 from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any, NamedTuple
@@ -3167,7 +3168,7 @@ class LiftScans(ppl.Pass):
             ScanRow.COUNTER in rows or not planned or self.counter_shapes(sdfg, pipeline_results)
         ):
             # A lifted loop's body becomes a nested map SDFG; inner counters lift next round.
-            for round_number in range(MAX_ROUNDS):
+            for _ in range(MAX_ROUNDS):
                 lifted_now = 0
                 for entry in index_loops(sdfg):
                     sd, loop = entry.owner, entry.loop
@@ -3185,6 +3186,8 @@ class LiftScans(ppl.Pass):
                 lifted += lifted_now
                 if not lifted_now:
                     break
+            else:
+                warnings.warn(f"LiftScans: round limit {MAX_ROUNDS} reached, still lifting counters")
             if lifted:
                 sdfg.reset_cfg_list()
         # The COMPACTION row: mask, exclusive scan, guarded scatter, native here.

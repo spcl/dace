@@ -3,6 +3,7 @@
 """SDFG canonicalization pipeline."""
 
 import contextlib
+import warnings
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -404,18 +405,22 @@ class PhaseFixpoint(ppl.Pass):
         """:returns: the number of rounds that changed the graph, or ``None``."""
         rounds = 0
         settled = Settled()
-        for round_index in range(self.max_rounds):
-            changed = again = False
+        for _ in range(self.max_rounds):
+            changed = False
+            again: list[str] = []
             for unit in prepared(self.factory()):
                 if settled.skip(unit):
                     continue
                 unit_changed = changed_the_graph(unit, unit.apply_pass(sdfg, {}))
                 settled.record(unit, unit_changed)
                 changed = changed or unit_changed
-                again = again or (unit_changed and (not self.drivers or type(unit).__name__ in self.drivers))
+                if unit_changed and (not self.drivers or type(unit).__name__ in self.drivers):
+                    again.append(type(unit).__name__)
             rounds += changed
             if not again:
                 break
+        else:
+            warnings.warn(f"{self.name}: round limit {self.max_rounds} reached, still changing: {', '.join(again)}")
         return rounds or None
 
 

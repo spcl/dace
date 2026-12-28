@@ -15,6 +15,7 @@ is the same program, so numbers alone cannot tell the two apart.
 """
 
 import copy
+import warnings
 
 import numpy as np
 import pytest
@@ -343,6 +344,35 @@ def test_canonicalize_stage_units_leave_validation_to_the_pipeline():
     assert all(not unit.validate and not unit.validate_all for unit in units)
 
 
+class ChangesFor(ppl.Pass):
+    """Reports a change in its first ``runs`` runs."""
+
+    CATEGORY: str = "Testing"
+
+    def __init__(self, runs: int) -> None:
+        super().__init__()
+        self.runs = runs
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Nothing
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict) -> int | None:
+        self.runs -= 1
+        return 1 if self.runs >= 0 else None
+
+
+def test_a_fixpoint_says_that_its_round_limit_cut_it_off():
+    settles, goes_on = ChangesFor(2), ChangesFor(5)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert PhaseFixpoint("short", lambda: [settles], max_rounds=3).apply_pass(dace.SDFG("s"), {}) == 2
+    with pytest.warns(UserWarning, match="long: round limit 3 reached, still changing: ChangesFor"):
+        assert PhaseFixpoint("long", lambda: [goes_on], max_rounds=3).apply_pass(dace.SDFG("s"), {}) == 3
+
+
 def guarded_level_columns() -> dace.SDFG:
     """dace-fortran's shape of ICON velocity tendencies' extra-diffusion level loop: ``for jk: if flag != 0:
     {c = lm[jk] != 0 or lm[jk + 1] != 0; if c: for je: out[jk, je] += 2 * a[jk, je]}``."""
@@ -412,4 +442,5 @@ if __name__ == "__main__":
     test_maps_that_only_move_data_become_library_nodes("cpu")
     test_maps_that_only_move_data_become_library_nodes("gpu")
     test_canonicalize_stage_units_leave_validation_to_the_pipeline()
+    test_a_fixpoint_says_that_its_round_limit_cut_it_off()
     test_a_column_map_behind_nested_guards_joins_its_level_map()

@@ -4,6 +4,7 @@
 
 import copy
 import functools
+import warnings
 import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
@@ -296,7 +297,7 @@ class DistributeLoops(ppl.Pass):
         settled = not distributed and not guard_changed and len(tried) == expanded
         uniq = UniqueLoopIterators()
         verdicts: dict[LoopHeader, bool] = {}
-        for round_index in range(MAX_ROUNDS):
+        for _ in range(MAX_ROUNDS):
             changed = False
             if not settled:
                 round_distributed = distribute_loops(sdfg, grouping=grouping)
@@ -317,6 +318,8 @@ class DistributeLoops(ppl.Pass):
             guard_changed = True
             # SSA-rename cloned iterators (relabelling only, not a fixpoint signal; keeps matchers clean).
             uniq.apply_pass(sdfg, {})
+        else:
+            warnings.warn(f"DistributeLoops: round limit {MAX_ROUNDS} reached, still changing")
         return distributed, guard_changed
 
 
