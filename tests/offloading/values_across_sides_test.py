@@ -6,12 +6,16 @@ import copy
 import tempfile
 
 import numpy as np
+import pytest
 from device_emulation_test import offloaded_on_the_host
 
 import dace
 from dace.properties import CodeBlock
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.auto.data_placement import ApplyGPUStorage
+from dace.transformation.interstate import StateFusion
+from dace.transformation.passes.offloading.offloading_helpers import callback_symbol_names, is_callback_tasklet
 
 N = dace.symbol("N")
 LENGTH = 8
@@ -105,7 +109,62 @@ def test_a_branch_reads_an_array_that_the_device_overwrites_later():
     assert_same_values(branch_on_an_overwritten_array(), shapes, device_arguments=False)
 
 
+def host_only(function):
+    """Keeps the frontend from parsing ``function``: a call to it stays a Python callback."""
+    return function
+
+
+CALLED_WITH: list[float] = []
+
+
+@host_only
+def record(x):
+    CALLED_WITH.append(float(x[1]))
+
+
+@dace.program
+def callback_after_a_kernel(A: dace.float64[LENGTH], B: dace.float64[LENGTH]):
+    for i in dace.map[0:LENGTH]:
+        B[i] = 2.0 * A[i]
+    record(B)
+
+
+@dace.program
+def callback_in_a_loop_with_a_kernel(A: dace.float64[LENGTH], B: dace.float64[LENGTH]):
+    for step in range(2):
+        for i in dace.map[0:LENGTH]:
+            B[i] = B[i] + A[i]
+        for k in range(2):
+            record(B)
+
+
+# Reproducer (never remove): a Python callback that reads an array of the device was wrapped into a size-1 kernel,
+# wrap_free_computation (cf795bd247)
+@pytest.mark.parametrize("program", [callback_after_a_kernel, callback_in_a_loop_with_a_kernel], ids=lambda p: p.name)
+@pytest.mark.parametrize("device_arguments", [False, True])
+@pytest.mark.parametrize("one_state", [False, True])
+def test_a_callback_runs_on_the_host_with_the_values_of_the_kernel(program, device_arguments: bool, one_state: bool):
+    sdfg = program.to_sdfg(simplify=True)
+    if one_state:
+        sdfg.apply_transformations_repeated(StateFusion)
+    source = copy.deepcopy(sdfg)
+    if device_arguments:
+        ApplyGPUStorage().apply_pass(source, {})
+    source.apply_gpu_transformations()
+    for node, state in source.all_nodes_recursive():
+        if is_callback_tasklet(node, callback_symbol_names(source)):
+            assert not is_devicelevel_gpu(state.sdfg, state, node), f"{node} runs in a kernel"
+    CALLED_WITH.clear()
+    assert_same_values(sdfg, {"A": (LENGTH,), "B": (LENGTH,)}, device_arguments, record=record)
+    calls = len(CALLED_WITH) // 2
+    assert calls > 0 and CALLED_WITH[:calls] == CALLED_WITH[calls:]
+
+
 if __name__ == "__main__":
     test_an_early_return_hands_back_what_the_host_wrote()
     test_a_host_write_between_two_kernels_reaches_the_device()
     test_a_branch_reads_an_array_that_the_device_overwrites_later()
+    for program in (callback_after_a_kernel, callback_in_a_loop_with_a_kernel):
+        for device_arguments in (False, True):
+            for one_state in (False, True):
+                test_a_callback_runs_on_the_host_with_the_values_of_the_kernel(program, device_arguments, one_state)
