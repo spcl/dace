@@ -70,10 +70,10 @@ namespace dace {
      * for why two passes are the floor and why out-of-range values are skipped.
      */
     template <typename T, typename TagT>
-    __global__ void detect_tag_kernel(const T *idx, long long n, TagT *owner, long long capacity) {
+    __global__ void detect_tag_kernel(const T *idx, long long n, TagT *owner, long long capacity, long long lowest) {
         const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
         for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
-            const long long v = static_cast<long long>(idx[i]);
+            const long long v = static_cast<long long>(idx[i]) - lowest;
             if (v >= 0 && v < capacity)
                 detect_tag_store(&owner[v], (TagT)i);
         }
@@ -87,14 +87,14 @@ namespace dace {
      */
     template <typename T, typename TagT>
     __global__ void detect_verify_kernel(const T *idx, long long n, const TagT *owner, long long capacity,
-                                         unsigned long long *flag) {
+                                         unsigned long long *flag, long long lowest) {
         typedef ::gpucub::BlockReduce<int, DETECT_BLOCK_THREADS, ::gpucub::BLOCK_REDUCE_WARP_REDUCTIONS> BlockOr;
         __shared__ typename BlockOr::TempStorage tmp;
 
         int local = 0;
         const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
         for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
-            const long long v = static_cast<long long>(idx[i]);
+            const long long v = static_cast<long long>(idx[i]) - lowest;
             if (v >= 0 && v < capacity && static_cast<long long>(owner[v]) != i)
                 local = 1;
         }
@@ -162,7 +162,7 @@ namespace dace {
      */
     template <typename T, typename TagT>
     inline gpuError_t detect_collision_device(const T *idx, long long n, TagT *owner, long long capacity, int64_t *out,
-                                              gpuStream_t stream) {
+                                              gpuStream_t stream, long long lowest = 0) {
         *out = 0;
         if (n <= 0)
             return gpuSuccess;
@@ -180,12 +180,13 @@ namespace dace {
         status = gpuMemsetAsync(flag, 0, sizeof(unsigned long long), stream);
         if (status != gpuSuccess)
             return status;
-        detect_tag_kernel<<<static_cast<unsigned>(blocks), DETECT_BLOCK_THREADS, 0, stream>>>(idx, n, owner, capacity);
+        detect_tag_kernel<<<static_cast<unsigned>(blocks), DETECT_BLOCK_THREADS, 0, stream>>>(idx, n, owner, capacity,
+                                                                                              lowest);
         status = gpuGetLastError();
         if (status != gpuSuccess)
             return status;
-        detect_verify_kernel<<<static_cast<unsigned>(blocks), DETECT_BLOCK_THREADS, 0, stream>>>(idx, n, owner,
-                                                                                                 capacity, flag);
+        detect_verify_kernel<<<static_cast<unsigned>(blocks), DETECT_BLOCK_THREADS, 0, stream>>>(
+            idx, n, owner, capacity, flag, lowest);
         status = gpuGetLastError();
         if (status != gpuSuccess)
             return status;
@@ -201,19 +202,21 @@ namespace dace {
 
     /**
      * Open addressing over a power-of-two table of at least ``2n`` slots, keyed by value: a lane that finds its value
-     * already in the table sets ``flag``. A slot holding ``~0`` is empty, which no non-negative key can be; negative
-     * values are skipped, as the capacity check skips them. With ``cols > 0`` the check is per row of ``cols`` values:
-     * the key is ``row * capacity + value`` for values in ``[0, capacity)``, so a value may repeat across rows.
+     * already in the table sets ``flag``. A slot holding ``~0`` is empty, which no key here can be; values below
+     * ``lowest`` are skipped, as the capacity check skips them. With ``cols > 0`` the check is per row of ``cols``
+     * values: the key is ``row * capacity + value`` for values in ``[0, capacity)``, so a value may repeat across rows.
      */
     template <typename T>
     __global__ void detect_hash_kernel(const T *idx, long long n, long long cols, long long capacity,
-                                       unsigned long long *keys, unsigned long long mask, unsigned long long *flag) {
+                                       unsigned long long *keys, unsigned long long mask, unsigned long long *flag,
+                                       long long lowest) {
         const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
         for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
             const long long v = static_cast<long long>(idx[i]);
-            if (v < 0 || (cols > 0 && v >= capacity))
+            if (v < lowest || (cols > 0 && v >= capacity))
                 continue;
-            const unsigned long long key = static_cast<unsigned long long>(cols > 0 ? (i / cols) * capacity + v : v);
+            const unsigned long long key =
+                static_cast<unsigned long long>(cols > 0 ? (i / cols) * capacity + v : v - lowest);
             unsigned long long slot = (key * 0x9E3779B97F4A7C15ull) & mask;
             while (true) {
                 const unsigned long long seen = atomicCAS(&keys[slot], ~0ull, key);
@@ -237,13 +240,13 @@ namespace dace {
      */
     template <typename T>
     inline gpuError_t detect_collision_device(const T *idx, long long n, long long capacity, int64_t *out,
-                                              gpuStream_t stream) {
+                                              gpuStream_t stream, long long lowest = 0) {
         gpuError_t status = gpuSuccess;
         long long *owner = static_cast<long long *>(::dace::cub::get_scratch<::dace::cub::DetectOwnerTag>(
             static_cast<size_t>(capacity) * sizeof(long long), stream, &status));
         if (owner == nullptr)
             return status != gpuSuccess ? status : gpuErrorMemoryAllocation;
-        return detect_collision_device(idx, n, owner, capacity, out, stream);
+        return detect_collision_device(idx, n, owner, capacity, out, stream, lowest);
     }
 
     /**
@@ -252,7 +255,7 @@ namespace dace {
      */
     template <typename T>
     inline gpuError_t detect_hash_device(const T *idx, long long n, long long cols, long long capacity, int64_t *out,
-                                         gpuStream_t stream) {
+                                         gpuStream_t stream, long long lowest = 0) {
         *out = 0;
         if (n <= 0)
             return gpuSuccess;
@@ -280,8 +283,8 @@ namespace dace {
         status = gpuMemsetAsync(flag, 0, sizeof(unsigned long long), stream);
         if (status != gpuSuccess)
             return status;
-        detect_hash_kernel<<<static_cast<unsigned>(blocks), DETECT_BLOCK_THREADS, 0, stream>>>(idx, n, cols, capacity,
-                                                                                               keys, slots - 1, flag);
+        detect_hash_kernel<<<static_cast<unsigned>(blocks), DETECT_BLOCK_THREADS, 0, stream>>>(
+            idx, n, cols, capacity, keys, slots - 1, flag, lowest);
         status = gpuGetLastError();
         if (status != gpuSuccess)
             return status;
@@ -302,8 +305,9 @@ namespace dace {
      * allocate past the device. Prefer the overload taking a capacity wherever the scattered array's domain is known.
      */
     template <typename T>
-    inline gpuError_t detect_collision_device(const T *idx, long long n, int64_t *out, gpuStream_t stream) {
-        return detect_hash_device(idx, n, 0, 0, out, stream);
+    inline gpuError_t detect_collision_device(const T *idx, long long n, int64_t *out, gpuStream_t stream,
+                                              long long lowest = 0) {
+        return detect_hash_device(idx, n, 0, 0, out, stream, lowest);
     }
 
     /**

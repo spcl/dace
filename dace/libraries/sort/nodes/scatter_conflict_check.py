@@ -126,7 +126,9 @@ def _owner(
     return SCRATCH_CONNECTOR_NAME, sym2cpp(required(edge.data.subset).num_elements())
 
 
-def tagcount_call(n: str, src: str, omp: bool, owner: tuple[str, str] | None, rows: str = "1") -> str:
+def tagcount_call(
+    n: str, src: str, omp: bool, owner: tuple[str, str] | None, rows: str = "1", lowest: str = "0"
+) -> str:
     """C++ calling :cpp:func:`dace::detect_collision` (``dace/runtime/include/dace/detect.h``).
 
     The tagged-write + verify algorithm, why two passes are the floor and why out-of-range values
@@ -136,17 +138,18 @@ def tagcount_call(n: str, src: str, omp: bool, owner: tuple[str, str] | None, ro
     ``owner`` is ``(connector, capacity)`` for the caller-provided tag array, which must span the
     scattered array's domain. Without one the runtime sizes its own buffer from ``max(idx)``, which
     costs an extra reduction pass per call (the buffer is kept per thread, grown only with
-    ``max(idx)``). ``omp`` toggles the parallel form.
+    ``max(idx)``). ``omp`` toggles the parallel form. ``lowest`` is the node's, passed where it is not 0.
     """
     par = "true" if omp else "false"
     if rows != "1":
         tag, cap = required(owner)
         return f"{OUTPUT_CONNECTOR_NAME} = dace::detect_collision({src}, ({n}), ({rows}), {tag}, ({cap}), {par});\n"
+    from_value = "" if lowest == "0" else f", ({lowest})"
     if owner is None:
-        call = f"dace::detect_collision({src}, ({n}), {par})"
+        call = f"dace::detect_collision({src}, ({n}), {par}{from_value})"
     else:
         tag, cap = owner
-        call = f"dace::detect_collision({src}, ({n}), {tag}, ({cap}), {par})"
+        call = f"dace::detect_collision({src}, ({n}), {tag}, ({cap}), {par}{from_value})"
     return f"{OUTPUT_CONNECTOR_NAME} = {call};\n"
 
 
@@ -154,6 +157,7 @@ def tagcount_call(n: str, src: str, omp: bool, owner: tuple[str, str] | None, ro
 CHECK_INDEX = "conflict_i"
 EARLIER_INDEX = "conflict_j"
 CAPACITY = "conflict_capacity"
+LOWEST_SEEN = "conflict_lowest"
 #: The tag array the ``pure`` check allocates itself when no ``_owner_out`` is wired.
 OWN_TAGS = "tags"
 
@@ -175,8 +179,9 @@ def index_loop(
     return loop
 
 
-def sized_tags(nsdfg: dace.SDFG, i: str, n: str) -> list:
-    """Blocks that size a tag array from ``max(idx)`` as the runtime does, ending on the edge that binds it."""
+def sized_tags(nsdfg: dace.SDFG, i: str, n: str, lowest: str = "0") -> list:
+    """Blocks that size a tag array from ``max(idx)`` as the runtime does, ending on the edge that binds it. With a
+    ``lowest`` other than 0 they also find the smallest value counted, into ``bottom``."""
     nsdfg.add_scalar("top", dtypes.int64, transient=True)
     nsdfg.add_symbol(CAPACITY, dtypes.int64)
     nsdfg.add_array(OWN_TAGS, [CAPACITY], dtypes.int64, transient=True)
@@ -184,7 +189,21 @@ def sized_tags(nsdfg: dace.SDFG, i: str, n: str) -> list:
     sweep = index_loop(
         "top_sweep", i, n, "v = x\nm = v if v > t else t", {"t": Memlet("top[0]")}, {"m": Memlet("top[0]")}, nsdfg
     )
-    return [start, sweep]
+    if lowest == "0":
+        return [start, sweep]
+    nsdfg.add_scalar("bottom", dtypes.int64, transient=True)
+    nsdfg.add_symbol(LOWEST_SEEN, dtypes.int64)
+    low_start = tasklet_state(nsdfg, "bottom_start", "m = 0", {}, {"m": Memlet("bottom[0]")})
+    low = index_loop(
+        "bottom_sweep",
+        i,
+        n,
+        f"v = x\nm = v if v < b and v >= {lowest} else b",
+        {"b": Memlet("bottom[0]")},
+        {"m": Memlet("bottom[0]")},
+        nsdfg,
+    )
+    return [start, sweep, low_start, low]
 
 
 def pairs_loop(nsdfg: dace.SDFG, i: str, j: str, n: str) -> dace.sdfg.state.LoopRegion:
@@ -229,7 +248,15 @@ class ExpandPure(ExpandTransformation):
         if SCRATCH_CONNECTOR_NAME not in edges and is_devicelevel_gpu(sdfg, state, node):
             chain(nsdfg, [clear, pairs_loop(nsdfg, i, j, n), done])
             return nsdfg
-        blocks = [] if SCRATCH_CONNECTOR_NAME in edges else sized_tags(nsdfg, i, n)
+        lowest = symbolic.symstr(node.lowest)
+        blocks = [] if SCRATCH_CONNECTOR_NAME in edges else sized_tags(nsdfg, i, n, lowest)
+        # The value tag 0 stands for, and the assignments that size a tag array of the check's own
+        first = lowest
+        sizes = {CAPACITY: "top + 1"}
+        if blocks and lowest != "0":
+            first = LOWEST_SEEN
+            sizes = {CAPACITY: "top - bottom + 1", LOWEST_SEEN: "bottom"}
+        value = "v = x" if first == "0" else f"v = x - ({first})"
         tags = SCRATCH_CONNECTOR_NAME if SCRATCH_CONNECTOR_NAME in edges else OWN_TAGS
         capacity = symbolic.symstr(nsdfg.arrays[tags].total_size)
         whole = Memlet(f"{tags}[0:{capacity}]", dynamic=True)
@@ -243,28 +270,28 @@ class ExpandPure(ExpandTransformation):
                 "stamp",
                 i,
                 n,
-                f"v = x\nnf = f\nif {in_range}:\n    if t[v] == {row}:\n        nf = 1\n    tw[v] = {row}",
+                f"{value}\nnf = f\nif {in_range}:\n    if t[v] == {row}:\n        nf = 1\n    tw[v] = {row}",
                 {"t": whole, "f": Memlet("flag[0]")},
                 {"tw": whole, "nf": Memlet("flag[0]")},
                 nsdfg,
             )
             chain(nsdfg, [*blocks, fill, clear, stamp, done])
             if blocks:
-                nsdfg.edges_between(blocks[-1], fill)[0].data.assignments[CAPACITY] = "top + 1"
+                nsdfg.edges_between(blocks[-1], fill)[0].data.assignments.update(sizes)
             return nsdfg
-        tag = index_loop("tag", i, n, f"v = x\nif {in_range}:\n    t[v] = {i}", {}, {"t": whole}, nsdfg)
+        tag = index_loop("tag", i, n, f"{value}\nif {in_range}:\n    t[v] = {i}", {}, {"t": whole}, nsdfg)
         verify = index_loop(
             "verify",
             i,
             n,
-            f"v = x\nnf = f\nif {in_range}:\n    if t[v] != {i}:\n        nf = 1",
+            f"{value}\nnf = f\nif {in_range}:\n    if t[v] != {i}:\n        nf = 1",
             {"t": whole, "f": Memlet("flag[0]")},
             {"nf": Memlet("flag[0]")},
             nsdfg,
         )
         chain(nsdfg, [*blocks, tag, clear, verify, done])
         if blocks:
-            nsdfg.edges_between(blocks[-1], tag)[0].data.assignments[CAPACITY] = "top + 1"
+            nsdfg.edges_between(blocks[-1], tag)[0].data.assignments.update(sizes)
         return nsdfg
 
 
@@ -308,7 +335,9 @@ class ExpandCPU(ExpandTransformation):
             and node.schedule != dace.ScheduleType.Sequential
             and not libnode_is_sequential(node, state, sdfg)
         )
-        body = tagcount_call(n, INPUT_CONNECTOR_NAME, omp=omp, owner=owner, rows=sym2cpp(node.rows))
+        body = tagcount_call(
+            n, INPUT_CONNECTOR_NAME, omp=omp, owner=owner, rows=sym2cpp(node.rows), lowest=sym2cpp(node.lowest)
+        )
         return nodes.Tasklet(
             node.name,
             {INPUT_CONNECTOR_NAME: None},
@@ -356,19 +385,23 @@ class ExpandCUDA(ExpandTransformation):
         # The per-row check passes the row count before the capacity (a hash table keyed by row and value)
         cap_param = "" if owner is None else ", long long __sc_capacity"
         cap_arg = "" if owner is None else ", __sc_capacity"
+        # ``lowest`` rides behind the stream, on the host, where its symbols are
+        low = "" if node.lowest == 0 else f", ({sym2cpp(node.lowest)})"
+        low_param = "" if node.lowest == 0 else ", long long __sc_lowest"
+        low_arg = "" if node.lowest == 0 else ", __sc_lowest"
         if rows:
             cap_param = ", long long __sc_rows" + cap_param
             cap_arg = ", __sc_rows" + cap_arg
         prototype = (
             f"DACE_EXPORTED gpuError_t __dace_scatter_conflict_{idstr}(const {ct} *__sc_idx, "
-            f"long long __sc_n{cap_param}, int64_t *__sc_out, gpuStream_t __sc_stream);"
+            f"long long __sc_n{cap_param}, int64_t *__sc_out, gpuStream_t __sc_stream{low_param});"
         )
         sdfg.append_global_code(prototype + "\n")
         sdfg.append_global_code(
             f"{prototype}\n"
             f"gpuError_t __dace_scatter_conflict_{idstr}(const {ct} *__sc_idx, long long __sc_n{cap_param}, "
-            f"int64_t *__sc_out, gpuStream_t __sc_stream) {{\n"
-            f"    return ::dace::detect_collision_device(__sc_idx, __sc_n{cap_arg}, __sc_out, __sc_stream);\n"
+            f"int64_t *__sc_out, gpuStream_t __sc_stream{low_param}) {{\n"
+            f"    return ::dace::detect_collision_device(__sc_idx, __sc_n{cap_arg}, __sc_out, __sc_stream{low_arg});\n"
             f"}}\n",
             "cuda",
         )
@@ -380,7 +413,7 @@ class ExpandCUDA(ExpandTransformation):
             "{\n"
             "int64_t __sc_result;\n"
             f"DACE_GPU_CHECK(__dace_scatter_conflict_{idstr}({INPUT_CONNECTOR_NAME}, ({n}){cap_call}, "
-            f"&__sc_result, __dace_current_stream));\n"
+            f"&__sc_result, __dace_current_stream{low}));\n"
             f"{OUTPUT_CONNECTOR_NAME} = __sc_result;\n"
             "}"
         )
@@ -440,6 +473,12 @@ class ScatterConflictCheck(nodes.LibraryNode):
         "``_owner_out`` must be wired (it sizes the per-thread markers) and there is no device expansion.",
     )
 
+    lowest = properties.SymbolicProperty(
+        default=0,
+        desc="The smallest value of ``_idx_in`` that is ever a slot: the check counts ``lowest`` on, over the tag "
+        "array's length when one is wired. Not with ``rows``.",
+    )
+
     exact = properties.Property(
         dtype=bool,
         default=False,
@@ -453,10 +492,12 @@ class ScatterConflictCheck(nodes.LibraryNode):
         *args,
         rows: symbolic.SymbolicType = 1,
         exact: bool = False,
+        lowest: symbolic.SymbolicType = 0,
         **kwargs,
     ):
         super().__init__(name, *args, inputs={INPUT_CONNECTOR_NAME}, outputs={OUTPUT_CONNECTOR_NAME}, **kwargs)
         self.rows = rows
+        self.lowest = lowest
         self.exact = exact
 
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState):

@@ -75,6 +75,7 @@ from dace.transformation.passes.loop_specialization import (
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, parallelize_loop, probes_of
 from dace.transformation.passes.scalar_fission import edge_subset
 from dace.transformation.passes.scatter_conflict_guard import (
+    EVERY_VALUE,
     ScatterIndexSlice,
     build_guard_states,
     guard_region,
@@ -82,6 +83,7 @@ from dace.transformation.passes.scatter_conflict_guard import (
     index_definitions,
     insert_row_injective_guard,
     insert_scatter_guard,
+    scatter_index_window,
     split_definitions_from_readers,
     value_is_injective_affine,
 )
@@ -268,6 +270,8 @@ class ScatterToGuardedMaps(ppl.Pass):
                     index_slice=site.window,
                     region=region,
                     derive_domain=anchor is loop,
+                    # Around a map the loop's extents are not known, only whether a negative value can be a slot
+                    lowest=0 if scatter_index_window(loop.sdfg, idx_name)[0] == 0 else EVERY_VALUE,
                 )
                 splice_guard_before(region, anchor, *guard)
                 counted[key] = guard[3]
@@ -456,30 +460,6 @@ def detect_scatter_loops_and_idx_arrays(sdfg: SDFG):
                     sliced_guards.append((region, idx_name, index_slice))
     sliced_guards.sort(key=lambda t: (t[0].label, t[1]))
     return scatter_loops, idx_arrays, sliced_guards, joint_writes
-
-
-def scatter_target_arrays(sdfg: SDFG, idx_name: str) -> set[str]:
-    """Names of the arrays ``idx_name`` scatters into, across ``sdfg``'s own scatter loops.
-
-    The scatter guard sizes its value-indexed tag array by these arrays' domains (see
-    :func:`~dace.transformation.passes.scatter_conflict_guard.scatter_index_domain`), so the
-    answer must come from the same detector that decides ``idx_name`` needs guarding.
-
-    Top-level only: a nested SDFG names the same array through its own connector, which does not
-    resolve against ``sdfg.arrays``, and the guard itself is emitted at the top level.
-
-    :param sdfg: The SDFG to scan.
-    :param idx_name: The scatter index array.
-    :returns: The set of scattered-into array names (empty if ``idx_name`` drives no scatter).
-    """
-    targets: set[str] = set()
-    for region in sdfg.all_control_flow_regions():
-        if not (isinstance(region, LoopRegion) and region.loop_variable):
-            continue
-        entry = _scatter_idx_targets_for_loop(region, sdfg).get(idx_name)
-        if entry is not None:
-            targets |= entry[0]
-    return targets
 
 
 def indirect_write_needs_injectivity(write: mm.Memlet) -> bool:
@@ -790,6 +770,112 @@ def slot_follows_index(subset: subsets.Subset, names: set[str], loop_var: str) -
         if not all(value_is_injective_affine(str(begin), name) for name in loaded):
             return False
     return True
+
+
+def scatter_slot_uses(sdfg: SDFG, idx_name: str) -> list[tuple[str | None, str, symbolic.SymbolicType]]:
+    """``(slot, value, extent)`` for every place ``sdfg``'s own scatter loops subscript with a value of ``idx_name``:
+    the subscript ``slot``, an expression of ``value``, into ``extent`` elements. ``slot`` is ``None`` for a write
+    whose subscript is not seen (a nested SDFG's), with the target's extent."""
+    uses: list[tuple[str | None, str, symbolic.SymbolicType]] = []
+    for region in sdfg.all_control_flow_regions():
+        if not (isinstance(region, LoopRegion) and region.loop_variable):
+            continue
+        entry = _scatter_idx_targets_for_loop(region, sdfg).get(idx_name)
+        if entry is not None:
+            seen = loop_slot_uses(region, sdfg, idx_name)
+            uses += seen or [(None, idx_name, extent) for extent in target_extents(sdfg, entry[0])]
+    return uses
+
+
+def target_extents(sdfg: SDFG, targets: set[str]) -> list[symbolic.SymbolicType | None]:
+    """The extent of each one-dimensional array of ``targets``, ``None`` for any other."""
+    extents = []
+    for name in sorted(targets):
+        desc = sdfg.arrays.get(name)
+        extents.append(desc.shape[0] if isinstance(desc, data.Array) and len(desc.shape) == 1 else None)
+    return extents
+
+
+def loop_slot_uses(region: LoopRegion, sdfg: SDFG, idx_name: str) -> list[tuple[str, str, symbolic.SymbolicType]]:
+    """The subscripts of ``region``'s stores that read ``idx_name`` (:func:`scatter_slot_uses`)."""
+    bindings = _collect_indirect_bindings(region, sdfg)
+    chained = chained_bindings(region, sdfg, bindings)
+    loaded = {symbol for symbol, (array, _) in bindings.items() if array == idx_name}
+    loaded |= {symbol for symbol, (outer, _) in chained.items() if outer == idx_name}
+    through = {symbol: inner for symbol, (_, inner) in chained.items() if bindings[inner][0] == idx_name}
+    element = "scatter_slot_value"
+    uses: list[tuple[str, str, symbolic.SymbolicType]] = []
+    chains_used: set[str] = set()
+    for state in region.states():
+        for node in state.data_nodes():
+            desc = sdfg.arrays.get(node.data)
+            if desc is None or not is_written(state, node):
+                continue
+            for edge in state.in_edges(node):
+                if edge.data.is_empty():
+                    continue
+                written = copied_side(edge_subset(state, edge, node), node, state)
+                for (begin, _, _), extent in zip(written.ndrange(), desc.shape):
+                    free = {str(sym) for sym in symbolic.pystr_to_symbolic(begin).free_symbols}
+                    uses += [(str(begin), symbol, extent) for symbol in sorted(free & loaded)]
+                    chains_used |= free & through.keys()
+                    inline = inline_index_slot(str(begin), idx_name, element)
+                    if inline is not None:
+                        uses.append((inline, element, extent))
+                uses += tasklet_slot_uses(state, edge, idx_name, desc)
+    for e in region.all_interstate_edges():
+        for lhs, rhs in (e.data.assignments or {}).items():
+            if lhs not in chains_used:
+                continue
+            tree = ast.parse(str(rhs), mode="eval").body
+            while isinstance(tree, ast.Call):
+                tree = tree.args[0]
+            outer = sdfg.arrays[chained[lhs][0]]
+            uses.append((astutils.unparse(tree.slice), through[lhs], outer.shape[0]))
+    return uses
+
+
+def inline_index_slot(expr: str, idx_name: str, element: str) -> str | None:
+    """``expr`` with its reads of ``idx_name`` named ``element``, or ``None`` when it has none."""
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return None
+    found = False
+
+    class Name(ast.NodeTransformer):
+        def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+            nonlocal found
+            if isinstance(node.value, ast.Name) and node.value.id == idx_name:
+                found = True
+                return ast.Name(element)
+            return self.generic_visit(node)
+
+    renamed = Name().visit(tree)
+    return astutils.unparse(renamed.body) if found else None
+
+
+def tasklet_slot_uses(
+    state: SDFGState, edge: MultiConnectorEdge[mm.Memlet], idx_name: str, target: data.Data
+) -> list[tuple[str, str, symbolic.SymbolicType]]:
+    """The subscripts of ``out[...] = v`` in the tasklet ``edge`` leaves, where a connector reads ``idx_name``."""
+    tasklet = edge.src
+    if not isinstance(tasklet, nodes.Tasklet) or tasklet.language is not dtypes.Language.Python:
+        return []
+    connectors = {
+        read.dst_conn
+        for read in state.in_edges(tasklet)
+        if not read.data.is_empty() and read.data.data == idx_name and read.dst_conn
+    }
+    uses = []
+    for statement in tasklet.code.code if isinstance(tasklet.code.code, list) else []:
+        for store in statement.targets if isinstance(statement, ast.Assign) else []:
+            if not (isinstance(store, ast.Subscript) and getattr(store.value, "id", None) == edge.src_conn):
+                continue
+            for dim, extent in zip(_subscript_dims(store.slice), target.shape):
+                names = {n.id for n in ast.walk(dim) if isinstance(n, ast.Name)}
+                uses += [(astutils.unparse(dim), conn, extent) for conn in sorted(names & connectors)]
+    return uses
 
 
 def index_read_injective(subscript: ast.AST, region: LoopRegion) -> bool:
@@ -2100,5 +2186,4 @@ __all__ = [
     "detect_scatter_loops_and_idx_arrays",
     "indirect_write_needs_injectivity",
     "nested_write_is_accumulation",
-    "scatter_target_arrays",
 ]

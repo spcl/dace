@@ -6,6 +6,7 @@
 // Duplicate detection and find-first helpers shared by library-node expansions.
 
 #include <cmath>
+#include <exception>
 #include <memory>
 #include <vector>
 
@@ -56,11 +57,11 @@ namespace dace {
     /**
      * Duplicate detection over a scatter index: tagged-write + verify, O(n), no sort.
      * Returns 1 if any duplicate was found, 0 otherwise. ``owner`` needs no initialization;
-     * values outside ``[0, capacity)`` are skipped.
+     * values outside ``[lowest, lowest + capacity)`` are skipped: the caller says they are no slot.
      */
     template <typename T, typename TagT>
-    inline long long detect_collision(const T *idx, long long n, TagT *owner, long long capacity,
-                                      bool parallel = true) {
+    inline long long detect_collision(const T *idx, long long n, TagT *owner, long long capacity, bool parallel = true,
+                                      long long lowest = 0) {
         // A guard (parallel) whose team has one thread runs its scatter in order either way, correct for any indices:
         // report a collision (never unsafe) and skip the two passes. A nested caller (parallel false) gets the exact
         // answer.
@@ -76,12 +77,12 @@ namespace dace {
         if (head > n)
             head = n;
         for (long long i = 0; i < head; ++i) {
-            const long long v = static_cast<long long>(idx[i]);
+            const long long v = static_cast<long long>(idx[i]) - lowest;
             if (v >= 0 && v < capacity)
                 owner[v] = static_cast<TagT>(i);
         }
         for (long long i = 0; i < head; ++i) {
-            const long long v = static_cast<long long>(idx[i]);
+            const long long v = static_cast<long long>(idx[i]) - lowest;
             if (v >= 0 && v < capacity && static_cast<long long>(owner[v]) != i)
                 return 1;
         }
@@ -91,7 +92,7 @@ namespace dace {
         // ends the loop.
 #pragma omp parallel for if (parallel : parallel && n >= DETECT_OMP_MIN_ELEMENTS)
         for (long long i = 0; i < n; ++i) {
-            const long long v = static_cast<long long>(idx[i]);
+            const long long v = static_cast<long long>(idx[i]) - lowest;
             if (v >= 0 && v < capacity) {
 #pragma omp atomic write
                 owner[v] = static_cast<TagT>(i);
@@ -100,18 +101,18 @@ namespace dace {
         long long c = 0;
 #pragma omp parallel for simd if (parallel : parallel && n >= DETECT_OMP_MIN_ELEMENTS) reduction(| : c)
         for (long long i = 0; i < n; ++i) {
-            const long long v = static_cast<long long>(idx[i]);
+            const long long v = static_cast<long long>(idx[i]) - lowest;
             if (v >= 0 && v < capacity)
                 c |= (static_cast<long long>(owner[v]) != i) ? 1LL : 0LL;
         }
         return c;
     }
 
-    // detect_collision sizing its own tag buffer from max(idx); costs one extra pass, and the buffer is
-    // kept per thread, grown only with max(idx), so a repeat call pays no allocation. Prefer the overload
-    // above when the scattered array's domain is known.
+    // detect_collision sizing its own tag buffer over the values from `lowest` on, and from 0; costs one extra pass,
+    // and the buffer is kept per thread, grown only with that span, so a repeat call pays no allocation. A buffer that
+    // cannot be had reports a collision. Prefer the overload above when the scattered array's domain is known.
     template <typename T>
-    inline long long detect_collision(const T *idx, long long n, bool parallel = true) {
+    inline long long detect_collision(const T *idx, long long n, bool parallel = true, long long lowest = 0) {
 #ifdef _OPENMP
         if (parallel && omp_get_max_threads() == 1)
             return 1;
@@ -119,16 +120,25 @@ namespace dace {
         if (parallel)
             return 1;
 #endif
+        long long mn = 0;
         long long mx = 0;
-#pragma omp parallel for simd if (parallel : parallel && n >= DETECT_OMP_MIN_ELEMENTS) reduction(max : mx)
+#pragma omp parallel for simd if (parallel : parallel && n >= DETECT_OMP_MIN_ELEMENTS) reduction(min : mn) \
+    reduction(max : mx)
         for (long long i = 0; i < n; ++i) {
             const long long v = static_cast<long long>(idx[i]);
+            mn = v >= lowest && v < mn ? v : mn;
             mx = v > mx ? v : mx;
         }
+        const unsigned long long span = static_cast<unsigned long long>(mx) - static_cast<unsigned long long>(mn) + 1;
         static thread_local std::vector<long long> owner;
-        if (static_cast<long long>(owner.size()) < mx + 1)
-            owner.resize(static_cast<size_t>(mx) + 1);
-        return detect_collision(idx, n, owner.data(), mx + 1, parallel);
+        if (owner.size() < span) {
+            try {
+                owner.resize(static_cast<size_t>(span));
+            } catch (const std::exception &) {
+                return 1;
+            }
+        }
+        return detect_collision(idx, n, owner.data(), static_cast<long long>(span), parallel, mn);
     }
 
     /**

@@ -834,15 +834,15 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "detect_collision": "// Tagged-write + verify, the two-pass duplicate detection the scatter guard runs. Pass 1\n"
     "// writes owner[idx[i]] = i; pass 2 ORs owner[idx[i]] != i. A slot only one writer won reads\n"
     "// back a different i, so the OR trips. Pass 2 reads only slots pass 1 wrote, so the tag\n"
-    "// buffer needs no initialization and none between calls. Values outside [0, capacity) are\n"
-    "// skipped: the guarded scatter never writes those slots, so they can neither collide nor\n"
-    "// mask a collision.\n"
+    "// buffer needs no initialization and none between calls. Values outside\n"
+    "// [lowest, lowest + capacity) are skipped: no slot of the guarded scatter, so they can neither\n"
+    "// collide nor mask a collision.\n"
     "#ifdef _OPENMP\n"
     "#include <omp.h>\n"
     "#endif\n"
     "template <typename T, typename TagT>\n"
     "static inline int64_t detect_collision(const T *idx, int64_t n, TagT *owner, int64_t capacity,\n"
-    "                                       bool parallel) {\n"
+    "                                       bool parallel, int64_t lowest = 0) {\n"
     "#ifdef _OPENMP\n"
     "    if (parallel && omp_get_max_threads() == 1) return 1;  // one thread: in order is correct, skip the check\n"
     "#else\n"
@@ -852,11 +852,11 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "    int64_t head = 1024 + static_cast<int64_t>(4.0 * std::sqrt(static_cast<double>(capacity)));\n"
     "    if (head > n) head = n;\n"
     "    for (int64_t i = 0; i < head; ++i) {\n"
-    "        const int64_t v = idx[i];\n"
+    "        const int64_t v = idx[i] - lowest;\n"
     "        if (v >= 0 && v < capacity) owner[v] = static_cast<TagT>(i);\n"
     "    }\n"
     "    for (int64_t i = 0; i < head; ++i) {\n"
-    "        const int64_t v = idx[i];\n"
+    "        const int64_t v = idx[i] - lowest;\n"
     "        if (v >= 0 && v < capacity && static_cast<int64_t>(owner[v]) != i) return 1;\n"
     "    }\n"
     "    if (head == n) return 0;\n"
@@ -865,7 +865,7 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "    // that ends the loop.\n"
     "    #pragma omp parallel for if (parallel : parallel && n >= 16384)\n"
     "    for (int64_t i = 0; i < n; ++i) {\n"
-    "        const int64_t v = idx[i];\n"
+    "        const int64_t v = idx[i] - lowest;\n"
     "        if (v >= 0 && v < capacity) {\n"
     "            #pragma omp atomic write\n"
     "            owner[v] = static_cast<TagT>(i);\n"
@@ -873,37 +873,41 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "    }\n"
     "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(| : c)\n"
     "    for (int64_t i = 0; i < n; ++i) {\n"
-    "        const int64_t v = idx[i];\n"
+    "        const int64_t v = idx[i] - lowest;\n"
     "        if (v >= 0 && v < capacity) c |= (static_cast<int64_t>(owner[v]) != i) ? 1LL : 0LL;\n"
     "    }\n"
     "    return c;\n"
     "}\n"
-    "// The same check sizing its own tag buffer from max(idx), kept per thread and grown only when\n"
-    "// max(idx) grows, so a check inside a loop allocates nothing after its first call. A failed\n"
+    "// The same check sizing its own tag buffer over the values from `lowest` on and from 0, kept per\n"
+    "// thread and grown only when that span grows, so a check inside a loop allocates nothing after its first call. A failed\n"
     "// growth reports a collision, which is the answer that is never unsafe: the guard then takes\n"
     "// its sequential path instead of parallelizing a scatter nothing proved conflict-free.\n"
     "template <typename T>\n"
-    "static inline int64_t detect_collision(const T *idx, int64_t n, bool parallel) {\n"
+    "static inline int64_t detect_collision(const T *idx, int64_t n, bool parallel, int64_t lowest = 0) {\n"
     "#ifdef _OPENMP\n"
     "    if (parallel && omp_get_max_threads() == 1) return 1;  // one thread: in order is correct, skip the check\n"
     "#else\n"
     "    if (parallel) return 1;\n"
     "#endif\n"
+    "    int64_t mn = 0;\n"
     "    int64_t mx = 0;\n"
-    "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(max : mx)\n"
+    "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(min : mn) reduction(max : mx)\n"
     "    for (int64_t i = 0; i < n; ++i) {\n"
     "        const int64_t v = idx[i];\n"
+    "        mn = v >= lowest && v < mn ? v : mn;\n"
     "        mx = v > mx ? v : mx;\n"
     "    }\n"
+    "    const int64_t span = mx - mn + 1;\n"
+    "    if (span <= 0 || span > INT64_MAX / 8) return 1;\n"
     "    static thread_local int64_t *owner = nullptr;\n"
     "    static thread_local int64_t owner_size = 0;\n"
-    "    if (owner_size < mx + 1) {\n"
-    "        int64_t *grown = static_cast<int64_t *>(realloc(owner, sizeof(int64_t) * (mx + 1)));\n"
+    "    if (owner_size < span) {\n"
+    "        int64_t *grown = static_cast<int64_t *>(realloc(owner, sizeof(int64_t) * span));\n"
     "        if (grown == nullptr) return 1;\n"
     "        owner = grown;\n"
-    "        owner_size = mx + 1;\n"
+    "        owner_size = span;\n"
     "    }\n"
-    "    return detect_collision(idx, n, owner, mx + 1, parallel);\n"
+    "    return detect_collision(idx, n, owner, span, parallel, mn);\n"
     "}\n"
     "// The check within each of `rows` consecutive rows: threads take blocks of rows, each with a marker of\n"
     "// `capacity` slots filled with -1 once and stamped with the row, so no reset between rows. Thread 0\n"
@@ -3524,7 +3528,7 @@ COLLISION_SERIAL_EXIT = (
 )
 
 
-def collision_prefix_probe(tag: str) -> tuple[str, ...]:
+def collision_prefix_probe(tag: str, value: str) -> tuple[str, ...]:
     """Tag and verify a birthday-sized prefix first; a repeating index ends the check there, and a
     prefix spanning the whole array is the answer.
     """
@@ -3532,11 +3536,11 @@ def collision_prefix_probe(tag: str) -> tuple[str, ...]:
         "    long long head = 1024 + (long long)(4.0 * sqrt((double)capacity));",
         "    if (head > n) head = n;",
         "    for (long long i = 0; i < head; ++i) {",
-        "        const long long v = (long long)idx[i];",
+        "        const long long v = %s;" % value,
         "        if (v >= 0 && v < capacity) owner[v] = (%s)i;" % tag,
         "    }",
         "    for (long long i = 0; i < head; ++i) {",
-        "        const long long v = (long long)idx[i];",
+        "        const long long v = %s;" % value,
         "        if (v >= 0 && v < capacity && (long long)owner[v] != i) return 1;",
         "    }",
         "    if (head == n) return 0;",
@@ -3548,24 +3552,24 @@ OPENMP_HEADER = ("#ifdef _OPENMP", "#include <omp.h>", "#endif")
 
 def c_detect_collision_definition(name: str, index: str, tag: str) -> str:
     """The scatter guard's duplicate check in C over index and tag arrays: pass 1 tags slots, pass 2
-    verifies owners, skipping indices outside ``[0, capacity)``.
+    verifies owners, skipping indices outside ``[lowest, lowest + capacity)``.
     """
     return "\n".join(
         (
             "// Tagged-write + verify: pass 1 writes owner[idx[i]] = i, pass 2 ORs owner[idx[i]] != i. A slot",
-            "// only one writer won reads back a different i. Indices outside [0, capacity) are skipped: the",
-            "// guarded scatter never writes those slots.",
+            "// only one writer won reads back a different i. Indices outside [lowest, lowest + capacity) are",
+            "// skipped: the guarded scatter never writes those slots.",
             *OPENMP_HEADER,
-            "static inline long long %s(const %s *idx, long long n, %s *owner, long long capacity, bool parallel) {"
-            % (name, C_SCALAR_SPELLINGS[index], C_SCALAR_SPELLINGS[tag]),
+            "static inline long long %s(const %s *idx, long long n, %s *owner, long long capacity, bool parallel,"
+            " long long lowest) {" % (name, C_SCALAR_SPELLINGS[index], C_SCALAR_SPELLINGS[tag]),
             *COLLISION_SERIAL_EXIT,
-            *collision_prefix_probe(C_SCALAR_SPELLINGS[tag]),
+            *collision_prefix_probe(C_SCALAR_SPELLINGS[tag], "(long long)idx[i] - lowest"),
             "    long long c = 0;",
             "    // Tag stores race by design (the last writer wins): relaxed atomics, ordered before pass 2 by the",
             "    // barrier that ends the loop.",
             "    #pragma omp parallel for if (parallel : parallel && n >= 16384)",
             "    for (long long i = 0; i < n; ++i) {",
-            "        const long long v = (long long)idx[i];",
+            "        const long long v = (long long)idx[i] - lowest;",
             "        if (v >= 0 && v < capacity) {",
             "            #pragma omp atomic write",
             "            owner[v] = (%s)i;" % C_SCALAR_SPELLINGS[tag],
@@ -3573,7 +3577,7 @@ def c_detect_collision_definition(name: str, index: str, tag: str) -> str:
             "    }",
             "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(| : c)",
             "    for (long long i = 0; i < n; ++i) {",
-            "        const long long v = (long long)idx[i];",
+            "        const long long v = (long long)idx[i] - lowest;",
             "        if (v >= 0 && v < capacity) c |= ((long long)owner[v] != i) ? 1LL : 0LL;",
             "    }",
             "    return c;",
@@ -3631,31 +3635,36 @@ def c_detect_collision_rows_definition(name: str, index: str, tag: str) -> str:
 
 
 def c_detect_collision_sized_definition(name: str, index: str, tagged: str) -> str:
-    """The duplicate check sizing its own tag buffer from ``max(idx)``, kept per thread and grown
+    """The duplicate check sizing its own tag buffer over the values from ``lowest`` on and from 0, kept per thread and grown
     only when needed. Failed growth reports a collision (the never-unsafe answer), selecting the
     sequential path.
     """
     return "\n".join(
         (
             *OPENMP_HEADER,
-            "static inline long long %s(const %s *idx, long long n, bool parallel) {"
+            "static inline long long %s(const %s *idx, long long n, bool parallel, long long lowest) {"
             % (name, C_SCALAR_SPELLINGS[index]),
             *COLLISION_SERIAL_EXIT,
+            "    long long mn = 0;",
             "    long long mx = 0;",
-            "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(max : mx)",
+            "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(min : mn) "
+            "reduction(max : mx)",
             "    for (long long i = 0; i < n; ++i) {",
             "        const long long v = (long long)idx[i];",
+            "        mn = v >= lowest && v < mn ? v : mn;",
             "        mx = v > mx ? v : mx;",
             "    }",
             "    static _Thread_local int64_t *owner = NULL;",
             "    static _Thread_local long long owner_size = 0;",
-            "    if (owner_size < mx + 1) {",
-            "        int64_t *grown = (int64_t *)realloc(owner, (size_t)(mx + 1) * sizeof(int64_t));",
+            "    const long long span = mx - mn + 1;",
+            "    if (span <= 0 || span > INT64_MAX / 8) return 1;",
+            "    if (owner_size < span) {",
+            "        int64_t *grown = (int64_t *)realloc(owner, (size_t)span * sizeof(int64_t));",
             "        if (grown == NULL) return 1;",
             "        owner = grown;",
-            "        owner_size = mx + 1;",
+            "        owner_size = span;",
             "    }",
-            "    return %s(idx, n, owner, mx + 1, parallel);" % tagged,
+            "    return %s(idx, n, owner, span, parallel, mn);" % tagged,
             "}",
         )
     )
@@ -4324,35 +4333,36 @@ HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "#endif\n"
     "}\n"
     "template <typename T>\n"
-    "__global__ void detect_tag_kernel(const T *idx, int64_t n, int64_t *owner, int64_t capacity) {\n"
+    "__global__ void detect_tag_kernel(const T *idx, int64_t n, int64_t *owner, int64_t capacity, int64_t lowest) {\n"
     "    const int64_t stride = gridDim.x * blockDim.x;\n"
     "    for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
-    "        const int64_t v = idx[i];\n"
+    "        const int64_t v = idx[i] - lowest;\n"
     "        if (v >= 0 && v < capacity) cpf_tag_store(&owner[v], i);\n"
     "    }\n"
     "}\n"
     "template <typename T>\n"
     "__global__ void detect_verify_kernel(const T *idx, int64_t n, const int64_t *owner, int64_t capacity,\n"
-    "                                     unsigned long long *flag) {\n"
+    "                                     unsigned long long *flag, int64_t lowest) {\n"
     "    const int64_t stride = gridDim.x * blockDim.x;\n"
     "    for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
-    "        const int64_t v = idx[i];\n"
+    "        const int64_t v = idx[i] - lowest;\n"
     "        // Tripping lanes all set the same bit: an atomic OR, no fold.\n"
     "        if (v >= 0 && v < capacity && owner[v] != i) { atomicOr(flag, 1ull); return; }\n"
     "    }\n"
     "}\n"
     "//: The check without a capacity: open addressing over 2n slots (at least), keyed by value. A slot holding\n"
-    "//: ~0 is empty; a non-negative key can never be ~0. Memory follows n, not the values, so an index array\n"
+    "//: ~0 is empty, which no key here can be; values below lowest are skipped. Memory follows n, not the values, so an index array\n"
     "//: of huge or uninitialized values cannot make the check allocate past the device. With cols > 0 the check\n"
     "//: is per row of cols values: the key is row * capacity + value for values in [0, capacity).\n"
     "template <typename T>\n"
     "__global__ void detect_hash_kernel(const T *idx, int64_t n, int64_t cols, int64_t capacity,\n"
-    "                                   unsigned long long *keys, unsigned long long mask, unsigned long long *flag) {\n"
+    "                                   unsigned long long *keys, unsigned long long mask, unsigned long long *flag,\n"
+    "                                   int64_t lowest) {\n"
     "    const int64_t stride = gridDim.x * blockDim.x;\n"
     "    for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
     "        const int64_t v = idx[i];\n"
-    "        if (v < 0 || (cols > 0 && v >= capacity)) continue;\n"
-    "        const unsigned long long key = static_cast<unsigned long long>(cols > 0 ? (i / cols) * capacity + v : v);\n"
+    "        if (v < lowest || (cols > 0 && v >= capacity)) continue;\n"
+    "        const unsigned long long key = static_cast<unsigned long long>(cols > 0 ? (i / cols) * capacity + v : v - lowest);\n"
     "        unsigned long long slot = (key * 0x9E3779B97F4A7C15ull) & mask;\n"
     "        while (true) {\n"
     "            const unsigned long long seen = atomicCAS(&keys[slot], ~0ull, key);\n"
@@ -4369,7 +4379,7 @@ HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "//: 1 in *out when idx[0:n] holds a value twice within [0, capacity), else 0. Synchronizes stream.\n"
     "template <typename T>\n"
     "static inline gpuError_t detect_collision_device(const T *idx, int64_t n, int64_t capacity, int64_t *out,\n"
-    "                                              gpuStream_t stream) {\n"
+    "                                              gpuStream_t stream, int64_t lowest = 0) {\n"
     "    *out = 0;\n"
     "    if (n <= 0 || capacity <= 0) return gpuSuccess;\n"
     "    gpuError_t status = gpuSuccess;\n"
@@ -4381,8 +4391,8 @@ HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "    const int64_t blocks = cpf_detect_blocks(n);\n"
     "    status = gpuMemsetAsync(flag, 0, sizeof(unsigned long long), stream);\n"
     "    if (status != gpuSuccess) return status;\n"
-    "    detect_tag_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(idx, n, owner, capacity);\n"
-    "    detect_verify_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(idx, n, owner, capacity, flag);\n"
+    "    detect_tag_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(idx, n, owner, capacity, lowest);\n"
+    "    detect_verify_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(idx, n, owner, capacity, flag, lowest);\n"
     "    status = gpuGetLastError();\n"
     "    if (status != gpuSuccess) return status;\n"
     "    unsigned long long host_flag = 0;\n"
@@ -4395,7 +4405,7 @@ HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "//: The hash-table check: whole idx keyed by value when cols is 0, else per row of cols values in [0, capacity).\n"
     "template <typename T>\n"
     "static inline gpuError_t detect_hash_device(const T *idx, int64_t n, int64_t cols, int64_t capacity, int64_t *out,\n"
-    "                                         gpuStream_t stream) {\n"
+    "                                         gpuStream_t stream, int64_t lowest = 0) {\n"
     "    *out = 0;\n"
     "    if (n <= 0) return gpuSuccess;\n"
     "    unsigned long long slots = 1;\n"
@@ -4412,7 +4422,7 @@ HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "    status = gpuMemsetAsync(flag, 0, sizeof(unsigned long long), stream);\n"
     "    if (status != gpuSuccess) return status;\n"
     "    detect_hash_kernel<<<static_cast<unsigned>(cpf_detect_blocks(n)), 256, 0, stream>>>(idx, n, cols, capacity, keys,\n"
-    "                                                                                     slots - 1, flag);\n"
+    "                                                                                     slots - 1, flag, lowest);\n"
     "    status = gpuGetLastError();\n"
     "    if (status != gpuSuccess) return status;\n"
     "    unsigned long long host_flag = 0;\n"
@@ -4424,8 +4434,9 @@ HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "}\n"
     "//: The same check where the scattered array's extent is unknown: a hash table of the values, one pass.\n"
     "template <typename T>\n"
-    "static inline gpuError_t detect_collision_device(const T *idx, int64_t n, int64_t *out, gpuStream_t stream) {\n"
-    "    return detect_hash_device(idx, n, 0, 0, out, stream);\n"
+    "static inline gpuError_t detect_collision_device(const T *idx, int64_t n, int64_t *out, gpuStream_t stream,\n"
+    "                                              int64_t lowest = 0) {\n"
+    "    return detect_hash_device(idx, n, 0, 0, out, stream, lowest);\n"
     "}\n"
     "//: The check within each of rows consecutive rows of idx: a value may repeat across rows, not inside one. One\n"
     "//: hash table keyed by (row, value), so its memory follows n, not rows * capacity.\n"
@@ -6010,8 +6021,9 @@ def c_call_arguments(printed: str) -> tuple[str, ...] | None:
 def c_detect_collision(code: str, site: NativeSite | None) -> str:
     """Rewrite a ``detect_collision`` call into a call to the C function typed for its arrays.
 
-    Five arguments mean a caller-supplied tag array, six a per-row check and three a self-sizing
-    check; ``site`` types the arrays. Other arities are left for ``dace.codegen.cpf.verify``.
+    A caller-supplied tag array ends on ``parallel`` as its fifth argument, a per-row check on its sixth and a
+    self-sizing check on its third, the first and last each with ``lowest`` behind where it is not 0; ``site`` types
+    the arrays. Other arities are left for ``dace.codegen.cpf.verify``.
 
     :raises NotImplementedError: if an array's element type is unknown at the site.
     """
@@ -6021,17 +6033,19 @@ def c_detect_collision(code: str, site: NativeSite | None) -> str:
         if arguments is None:
             return match.group(0)
         target = match.group(1).strip()
-        if len(arguments) == 5:
+        if arguments[4:5] in (("true",), ("false",)):
+            arguments = arguments if len(arguments) == 6 else (*arguments, "0")
             name = "cpf_detect_collision_%s_%s" % (
                 c_native_array_dtype(arguments[0], site, "detect_collision"),
                 c_native_array_dtype(arguments[2], site, "detect_collision"),
             )
-        elif len(arguments) == 6:
+        elif arguments[5:] in (("true",), ("false",)):
             name = "cpf_detect_collision_rows_%s_%s" % (
                 c_native_array_dtype(arguments[0], site, "detect_collision"),
                 c_native_array_dtype(arguments[3], site, "detect_collision"),
             )
-        elif len(arguments) == 3:
+        elif arguments[2:3] in (("true",), ("false",)):
+            arguments = arguments if len(arguments) == 4 else (*arguments, "0")
             name = "cpf_detect_collision_sized_%s" % c_native_array_dtype(arguments[0], site, "detect_collision")
         else:
             return match.group(0)
