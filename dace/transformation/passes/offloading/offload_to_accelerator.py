@@ -2901,13 +2901,21 @@ class OffloadToAccelerator(ppl.Pass):
     def create_interstate_copy(self, sdfg, state1, state2, array_names, to_gpu: bool):
         assert state1 is not None or state2 is not None, "invalid: both states are None"
 
+        # An absent optional argument has nothing to copy, on whichever path the copy stands: one guard per argument
+        optional = OrderedSet(name for name in sorted(array_names) if sdfg.arrays[name].optional)
+        if optional and len(array_names) > 1:
+            required_names = OrderedSet(name for name in array_names if name not in optional)
+            for names in ([required_names] if required_names else []) + [OrderedSet([name]) for name in optional]:
+                self.create_interstate_copy(sdfg, state1, state2, names, to_gpu)
+            return
+
         # 1) insert new state
         copy_state: SDFGState
         joined = "_".join(sorted(array_names))
         direction = "to_gpu" if to_gpu else "to_host"
         label = f"copy_{joined}_{direction}"
 
-        if state2 is not None and not to_gpu and self.joins_entry_copy(sdfg, state2, array_names):
+        if state2 is not None and not to_gpu and not optional and self.joins_entry_copy(sdfg, state2, array_names):
             copy_state = self._entry_copy_state
 
         elif state2 is not None:
@@ -2977,6 +2985,27 @@ class OffloadToAccelerator(ppl.Pass):
             )
 
             copy_state.add_edge(copy_in, None, copy_out, None, copy_memlet)
+
+        for name in optional:
+            self.run_if_present(copy_state, name)
+
+    @staticmethod
+    def run_if_present(state: SDFGState, name: str) -> None:
+        """Put ``state`` behind the test that the optional argument ``name`` was passed."""
+        region = state.parent_graph
+        was_start = state is region.start_block
+        guard = ConditionalBlock(f"{state.label}_if_present", state.sdfg, region)
+        region.add_node(guard, ensure_unique_name=True)
+        for edge in region.in_edges(state):
+            region.add_edge(edge.src, guard, edge.data)
+        for edge in region.out_edges(state):
+            region.add_edge(guard, edge.dst, edge.data)
+        region.remove_node(state)
+        if was_start:
+            region.start_block = region.node_id(guard)
+        arm = ControlFlowRegion(f"{state.label}_present", state.sdfg)
+        guard.add_branch(properties.CodeBlock(f"{name} is not None"), arm)
+        arm.add_node(state, is_start_block=True)
 
     def joins_entry_copy(self, sdfg: SDFG, before: ControlFlowBlock, array_names) -> bool:
         """Whether a copy to the host wanted before ``before`` can join the entry copy state: ``before`` is that
