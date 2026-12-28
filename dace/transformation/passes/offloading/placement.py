@@ -11,6 +11,7 @@ placed on a path that does not need it:
   A container that the body uses first ends each iteration on the side it is stored on;
 * the arms of a conditional meet where the first arm leaves each container, or where it was before the
   conditional if no ``else`` makes the arms exhaustive; every other arm copies at its end;
+* an optional container may be None where a branch guards it, so a branch never moves it for the blocks around it;
 * a ``return`` and the end of the SDFG restore the containers of the signature to the side they came in on.
 """
 
@@ -151,6 +152,7 @@ class Placement:
         if exhaustive and not exits:
             return None
         meeting: Where = dict(exits[0][1]) if exhaustive else dict(where)
+        meeting |= {name: on_gpu for name, on_gpu in where.items() if self.sdfg.arrays[name].optional}
         for _, end, _ in exits:
             for name, on_gpu in end.items():
                 meeting.setdefault(name, on_gpu)
@@ -159,7 +161,8 @@ class Placement:
         return meeting
 
     def first_uses(self, region: ControlFlowRegion, entry: Where) -> None:
-        """Where ``region`` first uses each container, in program order; the first use wins."""
+        """Where ``region`` first uses each container, in program order; the first use wins. The use of an optional
+        container in a branch does not count."""
         for block in region.bfs_nodes():
             for name in self.edge_reads(region, block):
                 entry.setdefault(name, False)
@@ -173,8 +176,12 @@ class Placement:
             for name in helpers.header_reads(self.sdfg, block):
                 entry.setdefault(name, False)
             if isinstance(block, ConditionalBlock):
+                in_arms: Where = {}
                 for _, arm in block.branches:
-                    self.first_uses(arm, entry)
+                    self.first_uses(arm, in_arms)
+                for name, on_gpu in in_arms.items():
+                    if not self.sdfg.arrays[name].optional:
+                        entry.setdefault(name, on_gpu)
             elif isinstance(block, ControlFlowRegion):
                 self.first_uses(block, entry)
 

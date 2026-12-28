@@ -142,7 +142,7 @@ class CopyPlan:
     """The copies of one SDFG, planned before any copy state exists.
 
     Drops a copy toward a container's home when nothing writes its twin. Fills the twin of a container neither
-    side writes once, at the SDFG's entry.
+    side writes once, at the SDFG's entry, unless it is optional: a branch may guard it.
     """
 
     __slots__ = ("copies", "sdfg")
@@ -170,7 +170,11 @@ class CopyPlan:
                 if helpers.is_array_stored_on_GPU(sdfg, name) != copy.to_gpu or helpers.twin_name(sdfg, name) in written
             )
             constant = OrderedSet(
-                name for name in names if name not in written and helpers.twin_name(sdfg, name) not in written
+                name
+                for name in names
+                if name not in written
+                and helpers.twin_name(sdfg, name) not in written
+                and not sdfg.arrays[name].optional
             )
             fills[copy.to_gpu] |= constant
             if names - constant:

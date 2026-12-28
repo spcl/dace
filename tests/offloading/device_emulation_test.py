@@ -246,7 +246,32 @@ def test_the_offloaded_program_computes_what_the_original_computes(program, c):
         np.testing.assert_array_equal(got[name], want[name], err_msg=name)
 
 
+@dace.program
+def optional_input(A: dace.float64[N] | None, B: dace.float64[N], c: dace.int64):
+    for k in range(2):
+        if A is not None:
+            for i in dace.map[0:N]:
+                B[i] = B[i] + A[i]
+        else:
+            for i in dace.map[0:N]:
+                B[i] = B[i] * 2.0
+
+
+# Reproducer (never remove): the copy of an absent argument read a null pointer (#2553)
+@pytest.mark.parametrize("given", [False, True])
+def test_an_optional_argument_is_copied_only_under_its_guard(given):
+    original = optional_input.to_sdfg(simplify=True)
+    with dace.config.set_temporary("default_build_folder", value=tempfile.mkdtemp(prefix="optional_")):
+        offloaded = offloaded_on_the_host(original).compile()
+    A = np.arange(LENGTH, dtype=np.float64)
+    B = np.ones(LENGTH)
+    offloaded(A=A if given else None, B=B, c=0, N=LENGTH)
+    np.testing.assert_array_equal(B, 1 + 2 * A if given else np.full(LENGTH, 4.0))
+
+
 if __name__ == "__main__":
+    for given in (False, True):
+        test_an_optional_argument_is_copied_only_under_its_guard(given)
     for program in sorted(PROGRAMS):
         for c in CONDITIONS:
             test_the_offloaded_program_computes_what_the_original_computes(program, c)
