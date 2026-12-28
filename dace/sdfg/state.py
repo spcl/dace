@@ -2944,7 +2944,7 @@ class SymbolResolver:
             self._visible[entry] = self.enter_entry(state, entry, around)
         return self._visible[entry]
 
-    def enter_loop(self, loop: LoopRegion, around: VisibleFacts) -> VisibleFacts:
+    def enter_loop(self, loop: "LoopRegion", around: VisibleFacts) -> VisibleFacts:
         """What is known inside ``loop``, given what is known around it."""
         from dace.transformation.passes.analysis import loop_analysis  # Avoid import loop
 
