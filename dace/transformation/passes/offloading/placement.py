@@ -20,7 +20,7 @@ from collections.abc import Iterable
 from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
-from dace import dtypes
+from dace import data, dtypes
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import (
     BreakBlock,
@@ -52,15 +52,24 @@ class Placement:
             if not desc.transient and helpers.is_array(name, sdfg)
         }
         # Never placed: a transient that one kernel holds, and a shared-memory or register container that no device
-        # code uses.
-        touching = helpers.kernels_touching(sdfg)
+        # code uses. The first is a register, unless thread-block maps can share it: then code generation decides.
+        touching, with_blocks = helpers.kernels_touching(sdfg)
         on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
         self.scope_local = OrderedSet(
             name
             for name, desc in sdfg.arrays.items()
-            if (desc.transient and len(touching.get(name, ())) == 1 and touching[name][0] is not None)
+            if (
+                desc.transient
+                and len(touching.get(name, ())) == 1
+                and touching[name][0] is not None
+                and not isinstance(desc, (data.View, data.Stream))
+            )
             or (desc.storage in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register) and name not in on_device)
         )
+        for name in self.scope_local:
+            desc = sdfg.arrays[name]
+            if desc.storage == dtypes.StorageType.Default and touching[name][0] not in with_blocks:
+                desc.storage = dtypes.StorageType.Register
         self.fixed_storage = OrderedSet(self.scope_local)
         self.plan = twins.CopyPlan(sdfg)
         self.touched_by: dict[SDFGState, OrderedSet[str]] = {}

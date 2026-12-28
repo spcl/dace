@@ -4,20 +4,22 @@ from typing import Any
 from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
-from dace import dtypes, properties
+from dace import Memlet, dtypes, properties, subsets
 from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg.memlet_utils import memlet_to_map
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, UnstructuredControlFlow
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.helpers import isolate_nested_sdfg
 from dace.transformation.passes import FoldConstantTables, FullMapFusion
-from dace.transformation.passes.offloading.accumulating_copies_to_code import AccumulatingCopiesToCode
-from dace.transformation.passes.offloading.isolate_callbacks import IsolateCallbacks
-from dace.transformation.passes.offloading.kernel_locals_to_registers import KernelLocalsToRegisters
 from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
 from dace.transformation.passes.offloading.locations import Locations, Wants
 from dace.transformation.passes.offloading.nested_bodies import prepare_body
 from dace.transformation.passes.offloading.placement import Placement
-from dace.transformation.passes.offloading.read_elements_in_kernels import ReadElementsInKernels
-from dace.transformation.passes.offloading.single_element import retype_single_elements, stage_kernel_ranges_on_host
+from dace.transformation.passes.offloading.single_element import (
+    read_elements_in_kernels,
+    retype_single_elements,
+    stage_kernel_ranges_on_host,
+)
 from dace.transformation.passes.offloading.size1_wrappers import wrap_host_code
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.transformation import explicit_cf_compatible
@@ -39,7 +41,7 @@ class OffloadToAccelerator(ppl.Pass):
         return False
 
     def depends_on(self) -> OrderedSet[type[ppl.Pass]]:
-        return OrderedSet([ControlFlowRaising, LaunchingMapsToLoops, IsolateCallbacks, AccumulatingCopiesToCode])
+        return OrderedSet([ControlFlowRaising, LaunchingMapsToLoops])
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> OrderedSet[str] | None:
         """
@@ -51,11 +53,12 @@ class OffloadToAccelerator(ppl.Pass):
                 "OffloadToAccelerator requires structured control flow, which ControlFlowRaising "
                 f"could not produce: these blocks branch through interstate edges: {offending}"
             )
+        callbacks = helpers.callback_symbol_names(sdfg)
+        for level in helpers.host_levels(sdfg):
+            isolate_callbacks(level, callbacks)
+            accumulating_copies_to_code(level)
         assign_schedules(sdfg)
-
         self.offload_level(sdfg)
-        ReadElementsInKernels().apply_pass(sdfg, {})
-        KernelLocalsToRegisters().apply_pass(sdfg, {})
         helpers.refuse_by_value_scalars_the_device_writes(sdfg)
         return helpers.device_resident(sdfg) or None
 
@@ -79,6 +82,7 @@ class OffloadToAccelerator(ppl.Pass):
         retyped: OrderedSet[tuple[str, bool]] = OrderedSet()
         # A round asks a new question about a container's form, or wraps host code that then is a kernel.
         for _ in range(2 * len(sdfg.arrays) + 2):
+            read_elements_in_kernels(sdfg)
             locations = Locations(sdfg)
             wants = {state: locations.of_state(state) for state in sdfg.states()}
             changed = retype_single_elements(sdfg, retyped)
@@ -112,6 +116,56 @@ def unstructured_control_flow(sdfg: SDFG) -> list[ControlFlowBlock]:
                 if len(out_edges) > 1 or (out_edges and not out_edges[0].data.is_unconditional()):
                     found.append(block)
     return found
+
+
+def isolate_callbacks(sdfg: SDFG, callbacks: OrderedSet[str]) -> None:
+    """Splits each state so that no callback shares it with a map, a library node or a nested SDFG. A copy between
+    host and device then fits between the callback and the kernels."""
+    pending = list(sdfg.states())
+    while pending:
+        state = pending.pop()
+        top_level = state.scope_children()[None]
+        callback = next((node for node in top_level if helpers.is_callback_tasklet(node, callbacks)), None)
+        if callback is None or not any(
+            isinstance(node, (nodes.EntryNode, nodes.LibraryNode, nodes.NestedSDFG)) for node in top_level
+        ):
+            continue
+        if not isolate_nested_sdfg(state, callback, test_if_applicable=True):
+            raise NotImplementedError(f"State {state} cannot be split around the callback {callback}")
+        before, _, after = isolate_nested_sdfg(state, callback)
+        pending += [before, after]
+
+
+def accumulating_copies_to_code(sdfg: SDFG) -> None:
+    """Turns each copy with a WCR outside every map into a map, or a tasklet for one element: no transfer adds."""
+    for state in sdfg.states():
+        top_sdfg = state.scope_children()[None]
+        for edge in state.edges():
+            if edge.data.wcr is None or not all(
+                isinstance(node, nodes.AccessNode) and node in top_sdfg for node in (edge.src, edge.dst)
+            ):
+                continue
+            if edge.data.num_elements() != 1:
+                memlet_to_map(edge, state, sdfg)
+                continue
+            # A side without a subset starts at its first element.
+            source, target = (
+                subset or subsets.Range([(0, 0, 1)] * len(node.desc(sdfg).shape))
+                for node, subset in (
+                    (edge.src, edge.data.get_src_subset(edge, state)),
+                    (edge.dst, edge.data.get_dst_subset(edge, state)),
+                )
+            )
+            add = state.add_tasklet(f"accumulate_{edge.dst.data}", ["__in"], ["__out"], "__out = __in")
+            state.remove_edge(edge)
+            state.add_edge(edge.src, edge.src_conn, add, "__in", Memlet(data=edge.src.data, subset=source))
+            state.add_edge(
+                add,
+                "__out",
+                edge.dst,
+                edge.dst_conn,
+                Memlet(data=edge.dst.data, subset=target, wcr=edge.data.wcr),
+            )
 
 
 def assign_schedules(sdfg: SDFG, host_level: bool = True) -> None:

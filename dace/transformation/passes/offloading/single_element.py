@@ -72,3 +72,36 @@ def stage_kernel_ranges_on_host(sdfg: SDFG) -> None:
                 for edge in sdutil.dynamic_map_inputs(state, node):
                     if helpers.is_array_stored_on_GPU(sdfg, edge.data.data):
                         stage_on_host(sdfg, state, edge)
+
+
+def read_elements_in_kernels(sdfg: SDFG) -> None:
+    """Moves a copy of one element into the map that alone reads it: ``A -> s -> Map`` becomes ``A -> Map -> s``.
+
+    Not for a dynamic input of the map or for an edge that only orders. If the state writes ``A`` again, the kernel would
+    read the new value."""
+    for state in sdfg.states():
+        for access in list(state.data_nodes()):
+            if state.in_degree(access) != 1 or state.out_degree(access) != 1 or access.desc(sdfg).total_size != 1:
+                continue
+            (copy,), (read,) = state.in_edges(access), state.out_edges(access)
+            if (
+                not isinstance(copy.src, nodes.AccessNode)
+                or copy.data.is_empty()
+                or not isinstance(read.dst, nodes.MapEntry)
+                or not (read.dst_conn or "").startswith("IN_")
+                or isinstance(access.desc(sdfg), data.View)
+                or any(
+                    node.data == copy.src.data and node is not copy.src and state.in_degree(node) > 0
+                    for node in state.data_nodes()
+                )
+            ):
+                continue
+            entry, out_conn = read.dst, "OUT_" + read.dst_conn[len("IN_") :]
+            element = Memlet(data=copy.src.data, subset=copy.data.get_src_subset(copy, state))
+            readers = list(state.out_edges_by_connector(entry, out_conn))
+            for edge in (copy, read, *readers):
+                state.remove_edge(edge)
+            state.add_edge(copy.src, copy.src_conn, entry, read.dst_conn, element)
+            state.add_edge(entry, out_conn, access, None, deepcopy(element))
+            for edge in readers:
+                state.add_edge(access, None, edge.dst, edge.dst_conn, edge.data)

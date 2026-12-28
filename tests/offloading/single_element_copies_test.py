@@ -11,7 +11,7 @@ import dace
 from dace import Memlet
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading import OffloadToAccelerator
-from dace.transformation.passes.offloading.read_elements_in_kernels import ReadElementsInKernels
+from dace.transformation.passes.offloading.single_element import read_elements_in_kernels
 
 LENGTH = 16
 
@@ -48,7 +48,7 @@ def copy_into_map(dynamic_range: bool) -> tuple[dace.SDFG, dace.nodes.MapEntry]:
 def test_a_copy_read_through_a_pass_through_connector_moves_into_the_map():
     sdfg, entry = copy_into_map(dynamic_range=False)
 
-    ReadElementsInKernels().apply_pass(sdfg, {})
+    read_elements_in_kernels(sdfg)
 
     sdfg.validate()
     (edge,) = [e for e in sdfg.start_state.in_edges(entry) if not e.data.is_empty()]
@@ -59,7 +59,7 @@ def test_a_copy_feeding_a_dynamic_map_input_stays_where_it_is():
     """Moving it drops the connector the map range names, which turns ``n`` into a free symbol."""
     sdfg, entry = copy_into_map(dynamic_range=True)
 
-    ReadElementsInKernels().apply_pass(sdfg, {})
+    read_elements_in_kernels(sdfg)
 
     assert "n" in entry.in_connectors, sorted(entry.in_connectors)
     (edge,) = [e for e in sdfg.start_state.in_edges(entry) if e.dst_conn == "n"]
@@ -75,7 +75,7 @@ def test_an_ordering_edge_into_a_scalar_is_not_a_copy():
     state.remove_edge(copy)
     state.add_nedge(copy.src, copy.dst, Memlet())
 
-    ReadElementsInKernels().apply_pass(sdfg, {})
+    read_elements_in_kernels(sdfg)
 
     sdfg.validate()
     (edge,) = [e for e in state.in_edges(entry) if e.dst_conn == "IN_s"]

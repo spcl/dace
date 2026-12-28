@@ -303,11 +303,16 @@ def refuse_by_value_scalars_the_device_writes(sdfg: SDFG) -> None:
         )
 
 
-def kernels_touching(sdfg: SDFG) -> dict[str, OrderedSet[nodes.MapEntry | None]]:
-    """The kernels each container of ``sdfg`` is accessed in; None stands for an access outside every kernel."""
+def kernels_touching(sdfg: SDFG) -> tuple[dict[str, OrderedSet[nodes.MapEntry | None]], OrderedSet[nodes.MapEntry]]:
+    """The kernels each container of ``sdfg`` is accessed in, None for an access outside every kernel, and the kernels
+    with thread-block maps."""
     touching: dict[str, OrderedSet[nodes.MapEntry | None]] = {}
+    with_blocks: OrderedSet[nodes.MapEntry | None] = OrderedSet()
     for state in sdfg.states():
         scopes = state.scope_dict()
-        for node in state.data_nodes():
-            touching.setdefault(node.data, OrderedSet()).add(enclosing_kernel(scopes, node))
-    return touching
+        for node in state.nodes():
+            if isinstance(node, nodes.AccessNode):
+                touching.setdefault(node.data, OrderedSet()).add(enclosing_kernel(scopes, node))
+            elif isinstance(node, nodes.MapEntry) and node.map.schedule in dtypes.GPU_THREAD_SCHEDULES:
+                with_blocks.add(enclosing_kernel(scopes, node))
+    return touching, with_blocks
