@@ -47,7 +47,6 @@ SIMPLIFY_PASSES = [
 
 _recursive_passes = [
     ScalarToSymbolPromotion,
-    DeadDataflowElimination,
     DeadStateElimination,
     ArrayElimination,
     ConsolidateEdges,

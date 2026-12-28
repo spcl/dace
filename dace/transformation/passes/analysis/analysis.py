@@ -465,6 +465,49 @@ def region_code_readset(region: AbstractControlFlowRegion, arrays: OrderedSet[st
 
 @properties.make_properties
 @transformation.explicit_cf_compatible
+class FindDataReaders(ppl.Pass):
+    """
+    For each data descriptor, finds the control flow blocks that read it. As opposed to ``AccessSets``, a region only
+    counts as a reader if its own conditions or ranges read the data, and not if a block in the region does. Therefore,
+    a pass that removes reads can update the results by removing single blocks.
+    """
+
+    CATEGORY: str = "Analysis"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Nothing
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return modified & (
+            ppl.Modifies.AccessNodes | ppl.Modifies.Memlets | ppl.Modifies.CFG | ppl.Modifies.Descriptors
+        )
+
+    def apply_pass(self, top_sdfg: SDFG, _) -> dict[SDFG, dict[str, OrderedSet[ControlFlowBlock]]]:
+        """
+        :return: For each SDFG, a dictionary mapping data descriptor names to the blocks that read them. Both ends of
+                 an inter-state edge read the data that the edge reads.
+        """
+        top_result: dict[SDFG, dict[str, OrderedSet[ControlFlowBlock]]] = {}
+        for sdfg in top_sdfg.all_sdfgs_recursive():
+            result: dict[str, OrderedSet[ControlFlowBlock]] = defaultdict(OrderedSet)
+            arrays: OrderedSet[str] = OrderedSet(sdfg.arrays.keys())
+            for block in sdfg.all_control_flow_blocks():
+                if isinstance(block, SDFGState):
+                    for anode in block.data_nodes():
+                        if is_read(block, anode):
+                            result[anode.data].add(block)
+                elif isinstance(block, AbstractControlFlowRegion):
+                    for name in region_code_readset(block, arrays):
+                        result[name].add(block)
+            for e in sdfg.all_interstate_edges():
+                for name in e.data.free_symbols & sdfg.arrays.keys():
+                    result[name].update((e.src, e.dst))
+            top_result[sdfg] = result
+        return top_result
+
+
+@properties.make_properties
+@transformation.explicit_cf_compatible
 class AccessSets(ppl.Pass):
     """
     Evaluates memory access sets (which arrays/data descriptors are read/written in each control flow block).

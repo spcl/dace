@@ -6,13 +6,14 @@ from collections import defaultdict
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from typing import Any
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, properties
 from dace.frontend.python import astutils
 from dace.sdfg import infer_types, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg
-from dace.sdfg.state import ControlFlowBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
@@ -48,14 +49,34 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
     )
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Descriptors
+        return ppl.Modifies.Nodes | ppl.Modifies.Memlets | ppl.Modifies.Descriptors
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         # If dataflow or states changed, new dead code may be exposed
-        return modified & (ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Descriptors | ppl.Modifies.CFG)
+        return modified & (ppl.Modifies.Nodes | ppl.Modifies.Memlets | ppl.Modifies.Descriptors | ppl.Modifies.CFG)
 
     def depends_on(self) -> list[type[ppl.Pass]]:
-        return [ap.ControlFlowBlockReachability, ap.AccessSets]
+        return [ap.ControlFlowBlockReachability, ap.FindDataReaders]
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[int, dict[SDFGState, set]] | None:
+        # Data that was read by the removed dataflow may not be used anymore either. States are traversed backwards, but
+        # in a loop, its writes can be in a state that was already visited (or in the same state).
+        # The pass may remove nested SDFGs, which changes the IDs of regions, so results are found by region until the end.
+        reachable = pipeline_results[ap.ControlFlowBlockReachability.__name__]
+        regions = list(sdfg.all_control_flow_regions(recursive=True))
+        self._reachable = {region: reachable[region.cfg_id] for region in regions if region.cfg_id in reachable}
+        self._states_to_visit: set[SDFGState] | None = None  # None means all states
+        self._writers: dict[tuple[SDFG, str], set[SDFGState]] = defaultdict(set)
+        result: dict[ControlFlowRegion, dict[SDFGState, set]] = {}
+        while self._states_to_visit is None or self._states_to_visit:
+            self._unread: set[tuple[SDFG, str]] = set()
+            for region in sdfg.all_control_flow_regions(recursive=True):
+                if isinstance(region, ConditionalBlock):
+                    continue
+                for state, dead_nodes in (self.apply(region, pipeline_results) or {}).items():
+                    result.setdefault(region, defaultdict(set))[state] |= dead_nodes
+            self._states_to_visit = {state for key in self._unread for state in self._writers[key]}
+        return {region.cfg_id: removed for region, removed in result.items()} or None
 
     def apply(self, region, pipeline_results):
         """
@@ -69,12 +90,12 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         """
         # Depends on the following analysis passes:
         #  * Control flow block reachability
-        #  * Read/write access sets per block
+        #  * Blocks that read each data descriptor
         sdfg = region if isinstance(region, SDFG) else region.sdfg
-        reachable: dict[ControlFlowBlock, set[ControlFlowBlock]] = pipeline_results[
-            ap.ControlFlowBlockReachability.__name__
-        ][region.cfg_id]
-        access_sets: dict[ControlFlowBlock, tuple[set[str], set[str]]] = pipeline_results[ap.AccessSets.__name__]
+        reachable: dict[ControlFlowBlock, set[ControlFlowBlock]] = self._reachable[region]
+        readers: dict[str, set[ControlFlowBlock]] = pipeline_results[ap.FindDataReaders.__name__][sdfg]
+        if self._states_to_visit is not None and self._states_to_visit.isdisjoint(region.nodes()):
+            return None
         result: dict[SDFGState, set[str]] = defaultdict(set)
 
         # Traverse region backwards
@@ -85,15 +106,22 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         except KeyError:
             return None
         for state in reversed(state_order):
+            if self._states_to_visit is not None and state not in self._states_to_visit:
+                continue
+
             #############################################
             # Analysis
             #############################################
 
             # Compute states where memory will no longer be read
-            writes = access_sets[state][1]
+            writes = {node.data for node in state.data_nodes() if state.in_degree(node) > 0}
+            for name in writes:
+                self._writers[sdfg, name].add(state)
             descendants = reachable[state]
-            descendant_reads = set().union(*(access_sets[succ][0] for succ in descendants))
-            no_longer_used: set[str] = {data for data in writes if data not in descendant_reads}
+            no_longer_used: set[str] = {
+                name for name in writes if not any(block in descendants for block in readers.get(name, ()))
+            }
+            read_in_state = {name for name in writes if state in readers.get(name, ())}
 
             # Compute dead nodes, in the order in which they are found
             found: dict[nodes.Node, None] = {}
@@ -105,9 +133,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
 
             # Propagate deadness backwards within a state
             for node in sdutil.dfs_topological_sort(state, reverse=True):
-                if self._is_node_dead(
-                    node, sdfg, state, found.keys(), no_longer_used, access_sets[state], has_side_effects
-                ):
+                if self._is_node_dead(node, sdfg, state, found.keys(), no_longer_used, read_in_state, has_side_effects):
                     found[node] = None
             dead_nodes = list(found)
 
@@ -136,6 +162,8 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
 
             if not dead_nodes:
                 continue
+
+            reads_before = {node.data for node in state.data_nodes() if ap.is_read(state, node)}
 
             # Remove nodes while preserving scopes
             scopes_to_reconnect: set[nodes.Node] = set()
@@ -233,24 +261,21 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                     # make nested data transient (dead dataflow elimination would remove internally as necessary)
                     if conn not in node.in_connectors:
                         node.sdfg.arrays[conn].transient = True
+                        self._unread.add((node.sdfg, conn))
 
-            # Update read sets for the predecessor states to reuse
-            remaining_access_nodes = {n for n in (access_nodes - result[state]) if state.out_degree(n) > 0}
-            remaining_data_containers = {node.data for node in remaining_access_nodes}
-            removed_data_containers = {
-                n.data
-                for n in result[state]
-                if isinstance(n, nodes.AccessNode)
-                and n not in remaining_access_nodes
-                and n.data not in remaining_data_containers
-            }
-            access_sets[state] = (access_sets[state][0] - removed_data_containers, access_sets[state][1])
+            # Update the readers for the other states. An inter-state edge that reads the data still counts as a reader
+            # at its other end, which every state that reaches this one reaches as well.
+            reads_after = {node.data for node in state.data_nodes() if ap.is_read(state, node)}
+            for name in reads_before - reads_after:
+                readers[name].discard(state)
+                self._unread.add((sdfg, name))
 
         return result or None
 
-    def report(self, pass_retval: dict[SDFGState, set[str]]) -> str:
-        n = sum(len(v) for v in pass_retval.values())
-        return f"Eliminated {n} nodes in {len(pass_retval)} states: {pass_retval}"
+    def report(self, pass_retval: dict[int, dict[SDFGState, set]]) -> str:
+        removed = {state: dead_nodes for region in pass_retval.values() for state, dead_nodes in region.items()}
+        n = sum(len(v) for v in removed.values())
+        return f"Eliminated {n} nodes in {len(removed)} states: {removed}"
 
     def _is_node_dead(
         self,
@@ -259,7 +284,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         state: SDFGState,
         dead_nodes: AbstractSet[nodes.Node],
         no_longer_used: set[str],
-        access_set: tuple[set[str], set[str]],
+        read_in_state: set[str],
         has_side_effects: Callable[[nodes.CodeNode], bool],
     ) -> bool:
         # Conditions for dead node:
@@ -347,7 +372,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                         return False
 
             # If it is a stream and is read somewhere in the state, it may be popped after pushing
-            if isinstance(desc, data.Stream) and node.data in access_set[0]:
+            if isinstance(desc, data.Stream) and node.data in read_in_state:
                 return False
 
             # If it is a reference, it may point to other data containers,
