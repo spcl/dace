@@ -202,8 +202,7 @@ def test_gpu_transform_map_keeps_a_block_axis_off_the_grid():
         for node, _ in sdfg.all_nodes_recursive()
         if isinstance(node, nodes.MapEntry)
     }
-    # ``Default`` under a kernel is sequential: the transformation unschedules the maps inside its kernels.
-    assert schedules == {("i",): GPU, ("b",): dtypes.ScheduleType.Default}
+    assert schedules == {("i",): GPU, ("b",): SEQ}
 
 
 if __name__ == "__main__":
