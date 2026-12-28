@@ -1481,11 +1481,10 @@ class KernelSpec:
 
         args_typed = []
         kernel_args_typed = []
-        for name, data in self.arglist.items():
-            if data.lifetime == dtypes.AllocationLifetime.Persistent:
-                arg_name = ptr(name, data, sdfg, cudaCodeGen._frame)
-            else:
-                arg_name = name
+        for (name, data), device_name in zip(self.arglist.items(), self.args_as_input):
+            # The parameter takes the name the kernel body uses, which carries the SDFG prefix for an array another
+            # SDFG allocates. A structure member's is an expression (``s->x``), which no parameter can be called.
+            arg_name = name if "." in name else device_name
             const = "const " if name in self.kernel_constants else ""
             args_typed.append(const + typed_argument(name, data, arg_name))
             # Only the ``__global__`` prototype may carry ``__grid_constant__``, not the host launcher
