@@ -43,6 +43,15 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
 
     # Calls and returns
 
+    def visit(self, node: tn.ScheduleTreeNode | list[tn.ScheduleTreeNode], **kwargs: Any) -> Any:
+        try:
+            return super().visit(node, **kwargs)
+        except Exception as error:
+            # The frontend creates a callback for the statement instead
+            if not hasattr(error, "program_location") and getattr(node, "program_location", None) is not None:
+                error.program_location = node.program_location
+            raise
+
     def visit_FunctionCallScope(self, node: tn.FunctionCallScope, sdfg: SDFG) -> None:
         # The arguments already resolve to shared containers; the region keeps the call and its bindings visible
         region = FunctionCallRegion(
@@ -213,6 +222,7 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
             shim.last_block = result[0].last_state or shim.last_block
             result = result[1]
         created = [s for s in sdfg.states() if s not in states_before]
+        _set_location(created, getattr(node, "program_location", None))
         self._current_state = _end_of_chain(shim.last_block, set(created))
 
         # Views the replacement made of its operands are part of the expansion; its result cannot be one, as writes
@@ -337,6 +347,16 @@ def viewed_container(name: str, views: Mapping[str, tuple[str, Memlet]]) -> str:
     while name in views:
         name = views[name][0]
     return name
+
+
+def _set_location(states: list[SDFGState], location: dtypes.DebugInfo | None) -> None:
+    """Sets the location of all nodes in new states to the statement of the program that they come from."""
+    if location is None:
+        return
+    for state in states:
+        for node, _ in state.all_nodes_recursive():
+            if isinstance(node, nodes.Node):
+                node.debuginfo = location
 
 
 class ReplacementVisitorShim:

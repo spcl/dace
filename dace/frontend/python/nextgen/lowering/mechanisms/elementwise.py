@@ -63,6 +63,11 @@ def emit_computation(
 
     :param wcr: Conflict resolution function for accumulations in a dataflow scope.
     """
+    for node in ast.walk(value):
+        operands = [node.left, node.right] if isinstance(node, ast.BinOp) else []
+        operands = [node.left, *node.comparators] if isinstance(node, ast.Compare) else operands
+        if any(isinstance(each, (ast.Tuple, ast.List)) for each in operands):
+            raise state.context.unsupported("Generated code does not support operators on sequences", value, "operator")
     value = replace_boolean_inversion(value, state)
     code, operands = substitute_data_operands(value, state)
     code = _cast_operands(code, value, state)

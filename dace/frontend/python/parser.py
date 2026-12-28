@@ -6,6 +6,7 @@ import copy
 import inspect
 import os
 import sys
+import threading
 import types as pytypes
 import warnings
 from collections.abc import Callable, Sequence
@@ -231,6 +232,10 @@ class DaceProgram(pycommon.SDFGConvertible):
         self.device = device
         self._methodobj: Any = None  #: Object whose method this program is
         self._object_arguments: set[str] = set()  #: Arguments with a warning that only callbacks can use them
+        #: The locations of statements that became callbacks because of an error after lowering, with the error. None
+        #: unless the program is being parsed (see :meth:`_retry_with_callbacks`).
+        self._interpreted: dict[tuple[str, int], Exception] | None = None
+        self._statement_locations: set[tuple[str, int]] = set()  #: The statements of the last parsed schedule tree
         self.validate: bool = True  #: Whether to validate on code generation
         self.recreate_sdfg = recreate_sdfg
         self.regenerate_code = regenerate_code
@@ -686,6 +691,58 @@ class DaceProgram(pycommon.SDFGConvertible):
         # Clear cache to enforce deletion and closure of compiled program
         # self._cache.pop()
 
+        started = threading.Event()  # Set when the program starts to run, after which it must not run again
+        return self._retry_with_callbacks(
+            lambda: self._parse_and_run(
+                args, dict(kwargs), arg_mapping, argtypes, constant_args, specified, autoopt, started
+            ),
+            started.is_set,
+        )
+
+    def _retry_with_callbacks(self, function: Callable[[], Any], has_started: Callable[[], bool] = lambda: False) -> Any:
+        """
+        Runs a function that parses the program. If a statement passes the next-generation frontend, but causes an
+        error when its SDFG is converted, validated or compiled, the function runs again, and the statement becomes a
+        callback to the interpreter.
+
+        :param function: The function.
+        :param has_started: Returns True once the program itself runs. Errors are always raised from then on.
+        """
+        if not Config.get_bool("frontend", "use_nextgen") or self.no_callbacks or self._interpreted is not None:
+            return function()
+        from dace.frontend.python.nextgen import late_failures  # Imports this module
+
+        self._interpreted = {}
+        try:
+            while True:
+                try:
+                    return function()
+                except Exception as error:
+                    if has_started() or len(self._interpreted) >= late_failures.MAXIMUM_RETRIES:
+                        raise
+                    location = late_failures.responsible_statement(error, self._statement_locations)
+                    if location is None or location in self._interpreted:
+                        raise
+                    self._interpreted[location] = error
+        finally:
+            self._interpreted = None
+
+    def _parse_and_run(
+        self,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        arg_mapping: dict[str, Any],
+        argtypes: ArgTypes,
+        constant_args: dict[str, Any],
+        specified: set[str],
+        autoopt: bool,
+        started: threading.Event,
+    ) -> Any:
+        """
+        Parses, compiles, and runs the program, and adds it to the cache. See :meth:`__call__`.
+
+        :param started: Is set directly before the compiled program runs.
+        """
         # Parse SDFG
         sdfg = self._parse(args, kwargs)
 
@@ -720,11 +777,18 @@ class DaceProgram(pycommon.SDFGConvertible):
             self._cache.add(cachekey, sdfg, binaryobj)
 
             # Call SDFG
+            started.set()
             result = binaryobj(**sdfg_args)
 
         return result
 
     def _parse(self, args, kwargs, simplify=None, save=False, validate=False) -> SDFG:
+        """
+        Parses the program, see :meth:`_parse_once`. Statements that fail after they were lowered become callbacks.
+        """
+        return self._retry_with_callbacks(lambda: self._parse_once(args, dict(kwargs), simplify, save, validate))
+
+    def _parse_once(self, args, kwargs, simplify=None, save=False, validate=False) -> SDFG:
         """
         Try to parse a DaceProgram object and return the `dace.SDFG` object
         that corresponds to it.
@@ -1272,6 +1336,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             closure=closure,
             debug=debug,
             no_callbacks=self.no_callbacks,
+            interpreted=self._interpreted,
         )
 
     def _generate_pdp(
@@ -1362,7 +1427,7 @@ class DaceProgram(pycommon.SDFGConvertible):
 
         # If parsed SDFG is already cached, use it
         cachekey = self._cache.make_key(argtypes, specified, self.closure_array_keys, self.closure_constant_keys, gvars)
-        if self._cache.has(cachekey):
+        if self._cache.has(cachekey) and not self._interpreted:
             # We might be in a parsing context (parsing a nested SDFG), do not reuse existing reference
             return copy.deepcopy(self._cache.get(cachekey).sdfg), True, None
 
@@ -1409,6 +1474,10 @@ class DaceProgram(pycommon.SDFGConvertible):
                 # then converted back to an SDFG. Simplification and validation are
                 # left to the caller (``_parse``), which applies them either way.
                 stree = self._schedule_tree_from_closure(parsed_ast, closure, argtypes, removed_args)
+                if self._interpreted is not None:
+                    from dace.frontend.python.nextgen import late_failures  # Imports this module
+
+                    self._statement_locations = late_failures.statement_locations(stree)
                 sdfg = stree.as_sdfg(validate=False, simplify=False)
                 # The tree contains all global symbols that the function could use, and the parameters of its maps
                 used = RemoveUnusedSymbols().used_symbols(sdfg)

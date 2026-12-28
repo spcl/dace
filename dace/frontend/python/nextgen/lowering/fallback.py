@@ -26,6 +26,8 @@ category in brackets, so that reports can group callbacks by their cause:
   ``assign-target``, ``reshape`` — per-feature semantic gaps,
 - ``internal-error`` — an exception that is a bug in the frontend. With the
   configuration entry ``frontend.strict_fallback``, it is raised instead,
+- ``code-generation`` — generating code for the statement failed after lowering
+  (see ``DaceProgram._retry_with_callbacks``),
 - ``safety-net`` — an uncategorized error reaching the totality net in
   ``registry.lower_statement`` (high bug suspicion),
 - ``uncategorized`` — a fallback site with no assigned category yet.
@@ -145,9 +147,7 @@ def _fallback_with_exits(
                 name = values[node.targets[0].id]
                 descriptor = results.get(name)
                 if descriptor is not None:
-                    # Programs return numbers as arrays with one element
-                    is_scalar = tuple(descriptor.shape) == (1,)
-                    node.annotation = ast.Constant(data.Scalar(descriptor.dtype) if is_scalar else descriptor)
+                    node.annotation = ast.Constant(_local_descriptor(descriptor))
     flow = name_flow(before)
     lower_opaque(OpaqueStmt(statement, reason, flow.reads, flow.writes, originals=before), state)
     state.lower_body(after)
@@ -172,14 +172,13 @@ def _fallback_return(
     # Tuple-ness follows the returned expression's syntax, as in ``rules.returns``
     is_tuple = isinstance(statement.value, (ast.Tuple, ast.List))
     values = statement.value.elts if is_tuple else [statement.value]
+    if all((f"__return_{index}" if is_tuple else "__return") in results for index in range(len(values))):
+        _return_typed_values(statement, values, is_tuple, state, reason, results)
+        return
     names: list[str] = []
     for index, value in enumerate(values):
         base_name = f"__return_{index}" if is_tuple else "__return"
         target_name = f"{prefix}{base_name}"
-        if base_name in results:
-            if target_name not in state.context.containers:
-                state.context.add_container(target_name, results[base_name], transient=bool(prefix))
-            state.context.bind(target_name, target_name)
         assign = ast.copy_location(
             ast.Assign(targets=[ast.Name(id=target_name, ctx=ast.Store())], value=value), statement
         )
@@ -189,3 +188,33 @@ def _fallback_return(
         names.append(state.context.resolve(target_name).container)
     state.context.return_names.extend(names)
     state.emitter.emit(tn.ReturnNode(values=names))
+
+
+def _return_typed_values(
+    statement: ast.Return,
+    values: list[ast.expr],
+    is_tuple: bool,
+    state: LoweringState,
+    reason: str,
+    results: dict[str, data.Data],
+) -> None:
+    """Computes return values of known types in the interpreter, and returns them as if the program computed them."""
+    from dace.frontend.python.nextgen.lowering.rules.callbacks import lower_opaque
+
+    names = [ast.Name(state.context.fresh_name("__result"), ast.Load()) for _ in values]
+    code = []
+    for index, (name, value) in enumerate(zip(names, values)):
+        assign = ast.Assign(targets=[ast.Name(name.id, ast.Store())], value=value)
+        assign.annotation = ast.Constant(_local_descriptor(results[f"__return_{index}" if is_tuple else "__return"]))
+        code.append(ast.fix_missing_locations(ast.copy_location(assign, statement)))
+    flow = name_flow(code)
+    lower_opaque(OpaqueStmt(statement, reason, flow.reads, flow.writes, originals=code), state)
+    returned = ast.Return(ast.Tuple(names, ast.Load()) if is_tuple else names[0])
+    state.lower_body([ast.fix_missing_locations(ast.copy_location(returned, statement))])
+
+
+def _local_descriptor(returned: data.Data) -> data.Data:
+    """The type of a variable for a return value. Programs return numbers as arrays with one element."""
+    if isinstance(returned, data.Scalar) or tuple(returned.shape) == (1,):
+        return data.Scalar(returned.dtype)
+    return data.Array(returned.dtype, returned.shape)

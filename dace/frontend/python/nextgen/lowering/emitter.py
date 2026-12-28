@@ -85,7 +85,7 @@ def _to_sdfg_semantics(node: tn.ScheduleTreeNode) -> None:
 class TreeEmitter(Observed):
     """Appends frontend-legal nodes to the current scope of a schedule tree."""
 
-    _unrecorded = frozenset({"root", "_scope_stack"})  # Scopes are left on every path
+    _unrecorded = frozenset({"root", "location", "_scope_stack"})  # Scopes are left on every path
 
     def __init__(self, root: tn.ScheduleTreeRoot, revision: Revision | None = None):
         """
@@ -104,6 +104,8 @@ class TreeEmitter(Observed):
         #: Copies of parts of other containers that are views in NumPy, but that DaCe cannot represent as a view
         self.reversed_copies: dict[str, str] = {}
         self._outdated_copies: set[str] = set()
+        #: The location of the current statement, which nodes and messages refer to
+        self.location: dtypes.DebugInfo | None = None
         self._warnings: list[str] = []
         self._rejected_callbacks: list[str] = []
 
@@ -138,6 +140,9 @@ class TreeEmitter(Observed):
                 "explicit Python callbacks."
             )
         _to_sdfg_semantics(node)
+        node.program_location = self.location
+        if node.underlying_node is not None:
+            node.underlying_node.debuginfo = self.location
         if isinstance(node, tn.ViewNode):
             self.views[node.target] = node.memlet
         self.current_scope.add_child(node)

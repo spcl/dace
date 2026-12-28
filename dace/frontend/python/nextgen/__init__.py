@@ -67,6 +67,7 @@ def build_schedule_tree(
     debug: bool = False,
     symbolic_arguments: frozenset[str] = frozenset(),
     no_callbacks: bool = False,
+    interpreted: dict[tuple[str, int], Exception] | None = None,
 ) -> tn.ScheduleTreeRoot:
     """
     Builds a verified schedule tree from a preprocessed Python program.
@@ -86,6 +87,8 @@ def build_schedule_tree(
         can only allocate a return value with the size ``n`` if ``n`` is a symbol, so the function calls itself again
         with this parameter for such programs.
     :param no_callbacks: If True, raises an exception instead of creating callbacks to the Python interpreter.
+    :param interpreted: The locations of statements that must run in the interpreter, because generating code for them
+        failed (see :attr:`.LoweringState.interpreted`).
     :return: A verified :class:`ScheduleTreeRoot`.
     :raises CallbackNotAllowedError: If the program, or a function that it calls, needs a callback that is not allowed.
     """
@@ -145,6 +148,7 @@ def build_schedule_tree(
 
     # Lowering. The number of statements is a lower bound, as inlined functions also advance the progress bar.
     state = create_state(context)
+    state.interpreted = interpreted or {}
     root = state.emitter.root
     total_statements = sum(1 for node in ast.walk(program) if isinstance(node, ast.stmt))
     state.progress = OptionalProgressBar(n=total_statements, title=f"Parsing {name}")
@@ -168,6 +172,7 @@ def build_schedule_tree(
             debug=debug,
             symbolic_arguments=error.symbolic_arguments,
             no_callbacks=no_callbacks,
+            interpreted=interpreted,
         )
     except Exception:
         state.emitter.show_warnings()  # They can explain the error

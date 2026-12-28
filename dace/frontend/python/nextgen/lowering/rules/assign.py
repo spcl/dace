@@ -770,6 +770,12 @@ def prepare_name_target(
     """Returns the container to write for an assignment to a name: the current one if it is compatible, or a new one."""
     binding = state.context.resolve(target.id)
     result_descriptor = _result_descriptor(inferred, state, statement)
+    if any(isinstance(symbol, symbolic.UndefinedSymbol) for symbol in result_descriptor.free_symbols):
+        raise state.context.unsupported(
+            f'The size of "{state.context.describe_expression(statement.value)}" is only known while the program runs',
+            statement,
+            "data-dependent-subscript",
+        )
 
     # A declared type takes precedence over the types of assigned values: ``total: float32 = 0`` is not an integer
     if binding is not None and binding.kind == "container" and binding.declared:

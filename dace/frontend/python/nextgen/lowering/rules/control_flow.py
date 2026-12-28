@@ -11,7 +11,7 @@ from contextlib import contextmanager
 
 import numpy
 
-from dace import dtypes, subsets, symbolic
+from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils, iterators
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical import cpa
@@ -115,14 +115,47 @@ def _lower_if_chain(
 
 def _python_object_in(test: ast.expr, state: LoweringState) -> str | None:
     """
-    The first name in a condition that refers to a Python object, which only the interpreter can evaluate, or None.
+    The first name in a condition that refers to a Python object, which only the interpreter can evaluate, or None. This
+    includes the truth value of an array, which is an error in Python unless it has one element.
     """
+    elements = {id(node.value) for node in ast.walk(test) if isinstance(node, (ast.Subscript, ast.Attribute))}
+    elements.update(id(each) for node in ast.walk(test) if isinstance(node, ast.Call) for each in node.args)
     for node in ast.walk(test):
         binding = state.context.resolve(node.id) if isinstance(node, ast.Name) else None
         descriptor = state.context.containers.get(binding.container) if binding is not None else None
-        if descriptor is not None and isinstance(descriptor.dtype, dtypes.pyobject):
+        if descriptor is None:
+            continue
+        is_array = isinstance(descriptor, data.Array) and any(size != 1 for size in descriptor.shape)
+        if isinstance(descriptor.dtype, dtypes.pyobject) or (is_array and id(node) not in elements):
             return node.id
     return None
+
+
+class _ArrayIdentity(ast.NodeTransformer):
+    """Evaluates ``a is b`` for arrays at compile time, since generated code and callbacks do not know the objects."""
+
+    def __init__(self, state: LoweringState):
+        self.state = state
+
+    def visit_Compare(self, node: ast.Compare) -> ast.expr:
+        self.generic_visit(node)
+        if len(node.ops) != 1 or not isinstance(node.ops[0], (ast.Is, ast.IsNot)):
+            return node
+        context, containers = self.state.context, []
+        for operand in (node.left, node.comparators[0]):
+            binding = context.resolve(operand.id) if isinstance(operand, ast.Name) else None
+            container = binding.container if binding is not None else None
+            if not isinstance(context.containers.get(container), data.Array):
+                return node
+            containers.append(container)
+        descriptors = [context.containers[container] for container in containers]
+        is_same = containers[0] == containers[1]
+        # The caller can pass one array twice, and references can refer to any array
+        unknown = all(not each.transient for each in descriptors)
+        unknown = unknown or any(isinstance(each, data.Reference) for each in descriptors)
+        if not is_same and unknown:
+            raise DaceSyntaxError(None, node, f'"{astutils.unparse(node)}" is only known while the program runs')
+        return ast.copy_location(ast.Constant(is_same == isinstance(node.ops[0], ast.Is)), node)
 
 
 def _lower_condition(statement: ast.If, state: LoweringState) -> ast.expr:
@@ -131,7 +164,8 @@ def _lower_condition(statement: ast.If, state: LoweringState) -> ast.expr:
     callback that returns its truth value precedes the branch.
     """
 
-    return _resolve_condition(_convert_python_object(statement.test, "bool", dtypes.bool, state), state)
+    test = _ArrayIdentity(state).visit(astutils.copy_tree(statement.test))
+    return _resolve_condition(_convert_python_object(test, "bool", dtypes.bool, state), state)
 
 
 def _convert_python_object(value: ast.expr, function: str, dtype: dtypes.typeclass, state: LoweringState) -> ast.expr:
@@ -147,7 +181,9 @@ def _convert_python_object(value: ast.expr, function: str, dtype: dtypes.typecla
     evaluation = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=call)
     evaluation.annotation = ast.Constant(value=dtype)
     ast.fix_missing_locations(ast.copy_location(evaluation, value))
-    reason = f'the type of "{state.context.describe_expression(python_object)}" is not known'
+    description = state.context.describe_expression(python_object)
+    is_array = isinstance(state.context.containers[state.context.container_of(python_object)], data.Array)
+    reason = f'"{description}" is an array' if is_array else f'the type of "{description}" is not known'
     fallback.fallback_to_callback(evaluation, state, reason, "pyobject-propagation")
     return ast.copy_location(ast.Name(id=name, ctx=ast.Load()), value)
 

@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from dace import data
+from dace import data, dtypes
 from dace.config import Config
 from dace.frontend.python.common import CallbackNotAllowedError, DaceSyntaxError, InvalidProgram
 from dace.frontend.python.nextgen import provenance
@@ -126,6 +126,9 @@ class LoweringState:
         self.loop_exits: list[list[Any]] = []
         #: The containers that loops needed when they were lowered before (see ``mechanisms.loop_carried.LoopTypes``)
         self.loop_types: dict[int, Any] = {}
+        #: Statements that must run in the interpreter, because generating code for them failed before, as a mapping from
+        #: their location (see :func:`location_key`) to the error
+        self.interpreted: dict[tuple[str, int], Exception] = {}
         #: If not None, calls that result in an SDFG are added to this list instead of creating the SDFG. This includes
         #: calls in discarded code.
         self.recorded_calls: list[RecordedCall] | None = None
@@ -187,8 +190,14 @@ class LoweringState:
             except Exception:
                 results = _descriptors_of_results(statement, returned, before if keep_type else _ANY, self)
                 raise
-        if transaction.failed:
+        if not transaction.failed:
+            return
+        # Statements that the fallback generates have the same location, but are not responsible for the earlier error
+        interpreted, self.interpreted = self.interpreted, {}
+        try:
             fallback.fallback_to_callback(statement, self, transaction.reason, category, results)
+        finally:
+            self.interpreted = interpreted
 
     def lower_body(self, body) -> None:
         """Lower a list of canonical statements into the current scope."""
@@ -236,6 +245,11 @@ class LoweringState:
                 continue
             return None
         return symbol_name
+
+
+def location_key(location: dtypes.DebugInfo) -> tuple[str, int]:
+    """Identifies the statements in a line of a program."""
+    return location.filename, location.start_line
 
 
 def rule(*statement_types: type[ast.stmt]) -> Callable[[LoweringRule], LoweringRule]:
@@ -312,11 +326,17 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
         state.progress.next()
     outer = state.index_arrays, state.promoted_scalars
     state.index_arrays, state.promoted_scalars = {}, []
+    outer_location = state.emitter.location
+    if hasattr(statement, "lineno"):
+        functions = state.context.inline_stack
+        filename = functions[-1].__code__.co_filename if functions else state.context.filename
+        state.emitter.location = dtypes.DebugInfo(statement.lineno, filename=filename)
+    earlier_error = state.interpreted.get(location_key(state.emitter.location)) if state.interpreted else None
     # Must precede the rule, which may need the source expression for an error message
     provenance.adopt_statement_source(statement, state.context.expression_sources)
     try:
         # The category shows that no rule expected the error, which makes a bug more likely
-        with state.attempt(statement, category="safety-net"):
+        with state.attempt(statement, category="safety-net", keep_type=earlier_error is not None):
             handler(state.inference.accesses.replace_index_objects(statement), state)
             for source_name, previous, promoted in reversed(state.promoted_scalars):
                 if state.context.bindings.get(source_name) is not promoted:
@@ -325,5 +345,11 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
                     state.context.bindings.pop(source_name, None)
                 else:
                     state.context.bindings[source_name] = previous
+            if earlier_error is not None:  # After the rule, so that the types of the results are known
+                message = str(earlier_error).splitlines()[:1]
+                raise UnsupportedFeatureError(
+                    f"{type(earlier_error).__name__}: {''.join(message)}", category="code-generation"
+                )
     finally:
+        state.emitter.location = outer_location
         state.index_arrays, state.promoted_scalars = outer

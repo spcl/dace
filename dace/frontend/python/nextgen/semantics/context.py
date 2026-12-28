@@ -18,6 +18,7 @@ import numpy
 import sympy
 
 from dace import data, dtypes, symbolic
+from dace.frontend.python import astutils
 from dace.frontend.python.common import SDFGClosure
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.canonical import cpa
@@ -251,6 +252,11 @@ def index_sign(
         if any(proven_nonnegative(expression - each, dict(ranges), facts) for each in sums):
             return result
     return None
+
+
+def _reads_name(sequence: StaticSequence, name: str) -> bool:
+    """Whether an element of a compile-time sequence refers to a name."""
+    return any(isinstance(element, ast.AST) and name in name_flow(element).reads for element in sequence.elements)
 
 
 class ProgramContext(Observed):
@@ -536,6 +542,18 @@ class ProgramContext(Observed):
     def bind_static(self, source_name: str, value: StaticSequence) -> None:
         """Bind a source-level name to a compile-time Python sequence value."""
         existing = self.bindings.get(source_name)
+        if existing is not None and _reads_name(value, source_name):
+            # The elements refer to the previous value of the name (``x = [x, x]``)
+            previous = self.fresh_name(f"__previous_{source_name}")
+            self.bindings[previous] = existing
+            for values in (self.static_values, self.constant_values):
+                if source_name in values:
+                    values[previous] = values[source_name]
+            rename = astutils.ASTFindReplace({source_name: ast.Name(previous, ast.Load())})
+            value = StaticSequence([
+                rename.visit(astutils.copy_tree(each)) if isinstance(each, ast.AST) else each
+                for each in value.elements
+            ], value.kind)
         version = existing.version + 1 if existing is not None else 0
         self.bindings[source_name] = Binding(kind="static", version=version)
         self.static_values[source_name] = value
