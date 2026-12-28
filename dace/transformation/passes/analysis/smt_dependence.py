@@ -1308,6 +1308,6 @@ __all__ = [
     "prove_no_write_after_read",
     "classify_read_write_pair",
     # Re-exported from ``sdfg.analysis.cfg``: the branch guards a read executes under are a
-    # plain control-flow fact, shared with the polyhedral engine in ``wavefront_skew``.
+    # plain control-flow fact, shared with the wavefront skew.
     "collect_enclosing_conditions",
 ]
