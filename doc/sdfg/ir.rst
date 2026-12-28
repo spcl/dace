@@ -387,7 +387,7 @@ Premises are written as predicates or relations:
 
 Transformations query the facts at a point in the program. Z3 answers true, false, or unknown. A transformation must
 treat unknown as "may not hold". If no execution reaches a point, such as the body of a loop with an empty range,
-``facts.reachable`` is false and questions about symbols are unknown.
+``facts.reachable`` is false and questions about the symbols involved are unknown.
 
 .. code-block:: python
 

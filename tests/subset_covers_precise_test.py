@@ -184,6 +184,11 @@ def test_symbolic_step_divides_under_facts():
     assert subset2.covers_precise(subset1, divides) is False
 
 
+# Reproducer (never remove): a symbolic step without facts counted as a real number (#2673)
+def test_a_multiple_of_the_step_is_covered_without_facts():
+    assert Range.from_string("0:100:2").covers_precise(Range.from_string("0:100:2*k"))
+
+
 def test_approximated_start_is_compared_by_its_exact_bound():
     exact = Range([(symbol("i"), symbol("i") + 4, 1)])
     approximated = Range([(SymExpr(symbol("i"), 0), symbol("i") + 4, 1)])
@@ -207,5 +212,6 @@ if __name__ == "__main__":
     test_range_indices()
     test_index_index()
     test_symbolic_step_divides_under_facts()
+    test_a_multiple_of_the_step_is_covered_without_facts()
     test_approximated_start_is_compared_by_its_exact_bound()
     test_subsets_of_other_dimensionality_do_not_cover()

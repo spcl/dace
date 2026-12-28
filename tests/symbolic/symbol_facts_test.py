@@ -16,6 +16,7 @@ from dace.symbolic_facts import (
     as_relation,
     ask,
     predicate_relation,
+    relation_solver,
 )
 
 N = symbolic.symbol("N", dtypes.int64)
@@ -242,6 +243,29 @@ def test_a_sum_of_quotients_divides_once():
     assert symbolic.symstr(sympy.ceiling(x / 2 + y / 2), cpp_mode=True) == "(-py_floor(-x - y, 2))"
 
 
+# Reproducer (never remove): the C++ of a rounded symbol lost its rounding, wrong for a floating-point value (#2673)
+def test_a_rounded_symbol_of_unknown_type_keeps_its_rounding():
+    x = symbolic.symbol("x")
+    assert symbolic.symstr(sympy.floor(x), cpp_mode=True) == "(py_floor(x, 1))"
+    assert symbolic.symstr(sympy.ceiling(x), cpp_mode=True) == "((-py_floor(-x, 1)))"
+    assert symbolic.symstr(sympy.floor(x + sympy.Rational(1, 2)), cpp_mode=True) == "(py_floor(2*x + 1, 2))"
+
+
+# Reproducer (never remove): N // 2.0 became C's division, which does not floor (#2673)
+def test_a_floating_point_divisor_keeps_the_floor_division():
+    quotient = symbolic.pystr_to_symbolic("N // 2.0")
+    facts = facts_of(predicate_relation(Predicate.NONNEGATIVE, N))
+    assert symbolic.with_c_divisions(quotient, facts) == quotient
+
+
+# Reproducer (never remove): every question added its unknowns to the cached solver (#2673)
+def test_a_question_leaves_nothing_in_the_solver():
+    solver = relation_solver(Facts.none())
+    before = len(solver.translator.unknowns), len(solver.translator.axioms)
+    assert ask(predicate_relation(Predicate.POSITIVE, sympy.log(N) + N**K), Facts.none()) is Truth.UNKNOWN
+    assert (len(solver.translator.unknowns), len(solver.translator.axioms)) == before
+
+
 def test_a_ceiling_of_a_quotient_is_exact():
     """``ceiling(x/4)`` is bounded by ``x/4 + 1`` for any sign of ``x``."""
     x = symbolic.symbol("x", dace.int64)
@@ -322,6 +346,9 @@ def test_floor_and_ceiling_of_a_real_quotient_take_real_bounds():
 if __name__ == "__main__":
     for case in ORDER_CASES:
         test_order_facts_decide_order_queries(*case)
+    test_a_rounded_symbol_of_unknown_type_keeps_its_rounding()
+    test_a_floating_point_divisor_keeps_the_floor_division()
+    test_a_question_leaves_nothing_in_the_solver()
     test_ipow_of_integers_is_an_integer_and_positive_for_a_positive_base()
     test_nonzero_facts_answer_inequality()
     test_strictness_needs_declared_integers()

@@ -1288,7 +1288,7 @@ def ceiling_division(x: sympy.Expr, y: sympy.Expr, facts: Facts) -> sympy.Expr:
     else ``-py_floor(-x, y)`` (C++ ``int_ceil`` rounds a negative ``x`` wrongly)."""
     if divides_like_c(x, y, facts):
         return int_ceil(x, y)
-    return -py_floor(-x, y)
+    return -py_floor(-x, y, evaluate=False)
 
 
 def are_integers(exprs: Iterable[sympy.Expr]) -> bool:
@@ -1308,7 +1308,7 @@ def with_c_divisions(expr: sympy.Expr, facts: Facts) -> sympy.Expr:
     def remainder(x: sympy.Expr, y: sympy.Expr) -> sympy.Expr:
         return CMod(x, y) if divides_like_c(x, y, facts) else sympy.Mod(x, y)
 
-    if not {str(free) for free in expr.free_symbols} <= facts.integers:
+    if expr.has(sympy.Float) or not {str(free) for free in expr.free_symbols} <= facts.integers:
         return expr
     return sympy_intdiv_fix(expr, facts).replace(py_floor, quotient).replace(sympy.Mod, remainder)
 
@@ -1736,7 +1736,7 @@ def sympy_intdiv_fix(expr, facts: Facts = Facts.none()):
                 continue
             # Composite numerator or divisor (nested ceilings included); sympy also distributes a sum, e.g. "ceiling((N - 9) / 2)": recombine it
             numerator, denominator = sympy.fraction(sympy.together(ceil.args[0]))
-            if is_integral(numerator) and is_integral(denominator):
+            if denominator != 1 and is_integral(numerator) and is_integral(denominator):
                 nexpr = nexpr.subs(ceil, ceiling_division(numerator, denominator, facts))
                 processed += 1
                 continue
@@ -1749,8 +1749,8 @@ def sympy_intdiv_fix(expr, facts: Facts = Facts.none()):
                 continue
             # Composite numerator or divisor (nested floors included); sympy also distributes a sum, e.g. "(N - 9) // 2" is "floor(N/2 - 9/2)": recombine it
             numerator, denominator = sympy.fraction(sympy.together(floor.args[0]))
-            if is_integral(numerator) and is_integral(denominator):
-                nexpr = nexpr.subs(floor, py_floor(numerator, denominator))
+            if denominator != 1 and is_integral(numerator) and is_integral(denominator):
+                nexpr = nexpr.subs(floor, py_floor(numerator, denominator, evaluate=False))
                 processed += 1
                 continue
     return nexpr
@@ -2971,7 +2971,15 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         # and ``double`` overloads, so any wider integer type makes the call ambiguous.
         if expr.args[0].is_integer:
             return self._print(expr.args[0])
+        if is_integral(expr.args[0]):
+            return f"(-py_floor({self._print(-expr.args[0])}, 1))"
         return f"ceil({self._print(expr.args[0])})"
+
+    def _print_floor(self, expr):
+        # ``py_floor`` keeps an integer type and rounds a floating-point value. The types are not known here
+        if self.cpp_mode and is_integral(expr.args[0]):
+            return f"py_floor({self._print(expr.args[0])}, 1)"
+        return super()._print_Function(expr)
 
     def _print_Mod(self, expr):
         # Floored; ``%`` is C's and agrees only on a nonnegative dividend and a positive divisor

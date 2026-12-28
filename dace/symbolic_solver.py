@@ -132,6 +132,12 @@ class Translator:
         #: What holds for the unknowns. The solver assumes it.
         self.axioms: list[z3.BoolRef] = []
 
+    def copy(self) -> "Translator":
+        """A translator that knows the same unknowns. New ones stay in the copy."""
+        other = Translator(self.integers)
+        other.unknowns, other.axioms = dict(self.unknowns), list(self.axioms)
+        return other
+
     def expression(self, expr: sympy.Basic) -> z3.ArithRef:
         """Translates an expression."""
         expr = sympy.sympify(expr)
@@ -151,8 +157,7 @@ class Translator:
         """Translates a symbol. Every undefined symbol is a different unknown."""
         if isinstance(name, symbolic.UndefinedSymbol):
             return z3.FreshReal("undefined")
-        is_integer = name.name in self.integers or name.is_integer
-        return z3.Int(name.name) if is_integer else z3.Real(name.name)
+        return z3.Int(name.name) if name.name in self.integers else z3.Real(name.name)
 
     def number(self, number: sympy.Number) -> z3.ArithRef:
         if number.is_Integer:
@@ -263,23 +268,25 @@ class RelationSolver:
         with Z3_LOCK:
             self.translator = Translator(integers)
             self.assumed = [self.translator.assumption(relation) for relation in relations]
-            self.is_consistent = not self.excludes(z3.BoolVal(True))
+            self.is_consistent = not self.excludes(z3.BoolVal(True), self.translator)
 
-    def excludes(self, condition: z3.BoolRef) -> bool:
-        """Whether Z3 proves that the relations and ``condition`` contradict each other."""
+    def excludes(self, condition: z3.BoolRef, translator: Translator) -> bool:
+        """Whether Z3 proves that the relations and ``condition``, translated by ``translator``, contradict each other."""
         solver = new_solver()
-        solver.add(*self.assumed, *self.translator.axioms, condition)
+        solver.add(*self.assumed, *translator.axioms, condition)
         return solver.check() == z3.unsat
 
     def proves(self, query: Relation) -> bool:
         """Whether the relations imply ``query``."""
         with Z3_LOCK:
-            return self.excludes(z3.Not(self.translator.relation(query)))
+            translator = self.translator.copy()
+            return self.excludes(z3.Not(translator.relation(query)), translator)
 
     def refutes(self, query: Relation) -> bool:
         """Whether the relations exclude ``query``."""
         with Z3_LOCK:
-            return self.excludes(self.translator.relation(query))
+            translator = self.translator.copy()
+            return self.excludes(translator.relation(query), translator)
 
     def conflict(self) -> list[Relation]:
         """Relations that contradict each other. Empty if the relations are consistent."""

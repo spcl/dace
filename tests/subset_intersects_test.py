@@ -53,6 +53,20 @@ def test_intersects_constant():
     assert subsets.intersects(rng1, ind3, facts) is Truth.FALSE
 
 
+# Reproducer (never remove): overlapping approximations counted as overlapping ranges (#2673)
+def test_overlapping_approximations_do_not_decide():
+    i = dace.symbol("i")
+    even, odd = (
+        subsets.Range([(dace.symbolic.SymExpr(2 * i + n, 0), dace.symbolic.SymExpr(2 * i + n, 10), 1)]) for n in (0, 1)
+    )
+    assert subsets.intersects(even, odd) is Truth.UNKNOWN
+
+
+def test_a_strided_dimension_does_not_hide_a_disjoint_one():
+    first, second = subsets.Range.from_string("0:10:2, 0:5"), subsets.Range.from_string("0:10:2, 5:9")
+    assert subsets.intersects(first, second) is Truth.FALSE
+
+
 def test_covers_symbolic():
     N, M = dace.symbol("N"), dace.symbol("M")
     facts = positive_facts(N, M)
@@ -84,6 +98,8 @@ def test_covers_symbolic():
 
 
 if __name__ == "__main__":
+    test_overlapping_approximations_do_not_decide()
+    test_a_strided_dimension_does_not_hide_a_disjoint_one()
     test_intersects_symbolic()
     test_intersects_constant()
     test_covers_symbolic()

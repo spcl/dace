@@ -258,7 +258,7 @@ def constant_truth(query: Relation) -> Truth:
 
 
 def holds(query: Relation, facts: Facts) -> bool:
-    """Whether the facts prove the query. At a point that no execution reaches, they only prove constant relations."""
+    """Whether the facts prove the query. Contradicting facts prove nothing about the names they connect to."""
     constant = constant_truth(query)
     if constant is not Truth.UNKNOWN:
         return constant is Truth.TRUE
@@ -266,8 +266,8 @@ def holds(query: Relation, facts: Facts) -> bool:
 
 
 def ask(query: Relation, facts: Facts) -> Truth:
-    """Whether the query is true or false under the facts, or unknown. At a point that no execution reaches, only
-    constant relations are decided."""
+    """Whether the query is true or false under the facts, or unknown. It is unknown for names that connect
+    to contradicting facts."""
     constant = constant_truth(query)
     if constant is not Truth.UNKNOWN:
         return constant

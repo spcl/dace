@@ -67,7 +67,8 @@ class Subset:
             if divisor == 1 or multiple == 0:
                 return True
             relation = symbolic.Relation(symbolic.RelationKind.DIVIDES, sp.sympify(divisor), sp.sympify(multiple))
-            return symbolic.holds(relation, facts)
+            integers = facts.integers | symbolic.relation_names(relation)
+            return symbolic.holds(relation, symbolic.Facts(facts.relations, integers, check=False))
 
         # Requires every element of ``other`` on this range's lattice
         return all(
@@ -881,7 +882,8 @@ class Range(Subset):
         for i, (rng, orng) in enumerate(zip(self.ranges, other.ranges)):
             if rng[2] != 1 or orng[2] != 1 or self.tile_sizes[i] != 1 or other.tile_sizes[i] != 1:
                 # TODO: This function does not consider strides or tiles
-                return symbolic.Truth.UNKNOWN
+                unknown = True
+                continue
 
             # Special case: ranges match
             if rng[0] == orng[0] or rng[1] == orng[1]:
@@ -894,7 +896,9 @@ class Range(Subset):
             ]
             if symbolic.Truth.FALSE in truths:
                 return symbolic.Truth.FALSE
-            unknown = unknown or symbolic.Truth.UNKNOWN in truths
+            # Overlapping approximations do not imply overlapping ranges
+            is_exact = all(_approx(bound) == _expr(bound) for bound in (*rng[:2], *orng[:2]))
+            unknown = unknown or not is_exact or symbolic.Truth.UNKNOWN in truths
         return symbolic.Truth.UNKNOWN if unknown else symbolic.Truth.TRUE
 
     def contiguous_length(self, strides: Sequence[symbolic.SymbolicType]) -> symbolic.SymbolicType | None:
