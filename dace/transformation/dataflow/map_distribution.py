@@ -15,6 +15,14 @@ from dace.transformation import transformation as pm
 from dace.transformation.subgraph.helpers import subgraph_from_maps
 
 
+def process_count(sdfg: dace.SDFG, name: str) -> symbolic.symbol:
+    """A symbol for a number of processes. Declares it unless the SDFG has it."""
+    count = dace.symbol(name, dtype=dace.int32, positive=True)
+    if name not in sdfg.symbols:
+        sdfg.add_symbol(count)
+    return count
+
+
 class ElementWiseArrayOperation(pm.SingleStateTransformation):
     """Distributes element-wise array operations."""
 
@@ -102,8 +110,7 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
         map_entry = self.map_entry
         map_exit = graph.exit_node(map_entry)
 
-        sz = dace.symbol("commsize", dtype=dace.int32)
-        sdfg.add_symbol(sz)
+        sz = process_count(sdfg, "commsize")
 
         def _prod(sequence):
             return reduce(lambda a, b: a * b, sequence, 1)
@@ -313,11 +320,7 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
         map_entry = self.map_entry
         map_exit = graph.exit_node(map_entry)
 
-        sz = dace.symbol("commsize", dtype=dace.int32, integer=True, positive=True)
-        Px = dace.symbol("Px", dtype=dace.int32, integer=True, positive=True)
-        Py = dace.symbol("Py", dtype=dace.int32, integer=True, positive=True)
-        sdfg.add_symbol(Px)
-        sdfg.add_symbol(Py)
+        Px, Py = process_count(sdfg, "Px"), process_count(sdfg, "Py")
 
         from dace.utils import prod as _prod
 
@@ -334,8 +337,7 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
             params = ["__iflat"]
             sizes = map_entry.map.range.size_exact()
             total_size = _prod(sizes)
-            sdfg.add_symbol(sz)
-            ranges = [(0, (total_size) / sz - 1, 1)]
+            ranges = [(0, (total_size) / process_count(sdfg, "commsize") - 1, 1)]
             strides = [_prod(sizes[i + 1 :]) for i in range(len(sizes))]
 
         root_name = sdfg.temp_data_name()

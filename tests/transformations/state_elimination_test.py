@@ -1,6 +1,6 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import dace
-from dace.transformation.interstate import EndStateElimination, StateAssignElimination, StateFusion
+from dace.transformation.interstate import EndStateElimination, HoistState, StateAssignElimination, StateFusion
 
 
 def test_eliminate_end_state():
@@ -89,8 +89,29 @@ def test_sae_scalar():
     assert sdfg.apply_transformations(StateAssignElimination) == 0
 
 
+# Reproducer (never remove): HoistState mapped a symbol that the nested SDFG did not declare (#2673)
+def test_hoisting_declares_the_assigned_symbol():
+    inner = dace.SDFG("inner")
+    inner.add_symbol("N", dace.int64)
+    inner.add_array("a", [20], dace.float64)
+    source, body = inner.add_state(is_start_block=True), inner.add_state()
+    inner.add_edge(source, body, dace.InterstateEdge(assignments={"k": "N + 1"}))
+    body.add_edge(body.add_tasklet("set", {}, {"o"}, "o = 1"), "o", body.add_write("a"), None, dace.Memlet("a[k]"))
+    sdfg = dace.SDFG("hoist_assigned_symbol")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [20], dace.float64)
+    state = sdfg.add_state()
+    node = state.add_nested_sdfg(inner, {}, {"a"}, {"N": "N"})
+    state.add_edge(node, "a", state.add_write("A"), None, dace.Memlet("A[0:20]"))
+
+    assert sdfg.apply_transformations(HoistState) == 1
+    assert inner.symbols["k"] == dace.int64
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_eliminate_end_state()
     test_eliminate_end_state_noassign()
     test_state_assign_elimination()
     test_sae_scalar()
+    test_hoisting_declares_the_assigned_symbol()

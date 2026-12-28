@@ -1350,7 +1350,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                             sdfg.arrays[dname],
                             global_map_exit.map.params,
                             global_map_exit.map.range,
-                            outer_facts,
+                            facts,
                         ).subset
                         downstream = sdutil.find_downstream_nodes(acc, graph)
                         superseded = any(

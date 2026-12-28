@@ -162,4 +162,7 @@ def loop_provably_at_most_one_iteration(loop: LoopRegion, facts: symbolic.Facts)
     step = get_loop_stride(loop)
     if step != 1 or start is None or end is None or not symbolic.is_integral(start - end):
         return False
+    # A division is truncated in the program, and an ascending loop with a lower bound does not end
+    if header_has_true_division(loop) or "<" not in symbolic.pystr_to_symbolic(loop.loop_condition.as_string).rel_op:
+        return False
     return symbolic.provably_le(end, start, facts)

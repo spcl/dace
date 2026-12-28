@@ -44,6 +44,15 @@ def relaxed_exponent(exp: sympy.Expr, facts: symbolic.Facts) -> sympy.Expr | Non
     return exp if integer and symbolic.provably_nonnegative(exp, facts) else None
 
 
+def symbolic_operand(node: ast.expr) -> sympy.Expr | None:
+    """The symbolic expression of a Python expression, or None if it has none, such as a slice or a comparison."""
+    try:
+        expr = symbolic.pystr_to_symbolic(ast.unparse(node))
+    except (sympy.SympifyError, SyntaxError, TypeError):
+        return None
+    return expr if isinstance(expr, sympy.Expr) else None
+
+
 @dataclass(slots=True)
 class PowerRelaxer:
     """One walk over an SDFG tree that rewrites every provable ``Pow`` in sizes, subscripts, bounds, conditions,
@@ -53,11 +62,12 @@ class PowerRelaxer:
     relaxed: int = 0
 
     def relax(self, expr: Any, facts_of: FactsOf) -> Any:
-        core = expr.expr if isinstance(expr, symbolic.SymExpr) else expr
-        if not isinstance(core, sympy.Basic) or not core.has(sympy.Pow, *symbolic.ROUNDING_FUNCTIONS):
+        if isinstance(expr, symbolic.SymExpr):
+            return symbolic.SymExpr(self.relax(expr.expr, facts_of), self.relax(expr.approx, facts_of))
+        if not isinstance(expr, sympy.Basic) or not expr.has(sympy.Pow, *symbolic.ROUNDING_FUNCTIONS):
             return expr
         facts = facts_of()
-        core = symbolic.with_c_divisions(core, facts)
+        before = self.relaxed
 
         def to_ipow(base: sympy.Expr, exp: sympy.Expr) -> sympy.Expr:
             result = relaxed_exponent(exp, facts)
@@ -66,7 +76,11 @@ class PowerRelaxer:
             self.relaxed += 1
             return ipow(base, result if not result.free_symbols else exp)
 
-        return symbolic.drop_integer_rounding(core.replace(sympy.Pow, to_ipow), facts.integers)
+        powers = symbolic.with_c_divisions(expr, facts).replace(sympy.Pow, to_ipow)
+        result = symbolic.drop_integer_rounding(powers, facts.integers)
+        if self.relaxed == before and result != expr:  # only a rounding changed
+            self.relaxed += 1
+        return result
 
     def relax_subset(self, sub: subsets.Subset, facts_of: FactsOf) -> None:
         if isinstance(sub, subsets.Range):
@@ -102,11 +116,8 @@ class PowerRelaxer:
                     return node if astutils.rname(lowered) == "py_floor" else lowered
                 if not isinstance(node.op, ast.Pow):
                     return node
-                try:
-                    exp = symbolic.pystr_to_symbolic(ast.unparse(node.right))
-                except (sympy.SympifyError, SyntaxError, TypeError):  # a non-symbolic exponent stays a power
-                    return node
-                result = relaxed_exponent(exp, facts_of()) if isinstance(exp, sympy.Expr) else None
+                exp = symbolic_operand(node.right)  # a non-symbolic exponent stays a power
+                result = None if exp is None else relaxed_exponent(exp, facts_of())
                 if result is None:
                     return node
                 relaxer.relaxed += 1
@@ -117,8 +128,10 @@ class PowerRelaxer:
                 self.generic_visit(node)
                 if astutils.rname(node) != "py_floor":
                     return node
-                quotient = symbolic.with_c_divisions(symbolic.pystr_to_symbolic(ast.unparse(node)), facts_of())
-                if isinstance(quotient, symbolic.int_floor):
+                quotient = symbolic_operand(node)  # a non-symbolic division stays Python's
+                if quotient is not None and isinstance(
+                    symbolic.with_c_divisions(quotient, facts_of()), symbolic.int_floor
+                ):
                     relaxer.relaxed += 1
                     node.func = ast.copy_location(ast.Name("int_floor", ast.Load()), node.func)
                 return node
@@ -227,7 +240,7 @@ class RelaxIntegerPowers(ppl.Pass):
         return set()
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """:return: The number of powers relaxed, or None if none was."""
+        """:return: The number of rewritten powers, divisions and roundings, or None if there are none."""
         relaxer = PowerRelaxer(SymbolResolver())
         relaxer.visit_sdfg(sdfg)
         return relaxer.relaxed or None

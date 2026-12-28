@@ -253,8 +253,8 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
         # Connect the loop to everything after the loop.
         graph.add_edge(to_connect, after, InterstateEdge(assignments=exit_edge.data.assignments))
 
-        # The loop binds its iterator, so it is no symbol of the SDFG
-        if itvar in sdfg.symbols:
+        # A loop that binds the iterator hides it from the SDFG. A rotated loop leaves it to the edges
+        if loop.loop_variable and itvar in sdfg.symbols:
             keep_iterator_type(loop, sdfg.symbols[itvar], sdfg.symbols)
             sdfg.remove_symbol(itvar)
 

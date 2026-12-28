@@ -1037,6 +1037,27 @@ def test_cloudsc_evap():
     check_transformation(tester.to_sdfg(simplify=True), 2)
 
 
+# Reproducer (never remove): assume_positive_symbols undid what the declared sign of a symbol proves (#2673)
+def test_an_assumption_does_not_undo_a_declared_sign():
+    Q = dace.symbol("Q", negative=True)
+
+    @dace.program
+    def negative(b: dace.float64[64], c: dace.float64[64]):
+        a = dace.define_local([64], dace.float64)
+        for j in range(32):
+            a[j] = j
+        for i in range(32, 64):
+            b[i] = a[i + Q] + a[i + Q]
+            a[i] = c[i] * 2
+
+    sdfg = negative.to_sdfg(simplify=True)
+    for assume_positive in (False, True):
+        reduction = LoopLocalMemoryReduction()
+        reduction.assume_positive_symbols = assume_positive
+        reduction.apply_pass(copy.deepcopy(sdfg), {})
+        assert reduction.num_applications == 1
+
+
 if __name__ == "__main__":
     test_simple()
     test_no_offsets()
@@ -1092,3 +1113,4 @@ if __name__ == "__main__":
     test_cloudsc()
     test_cloudsc_flux()
     test_cloudsc_evap()
+    test_an_assumption_does_not_undo_a_declared_sign()

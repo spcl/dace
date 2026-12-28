@@ -11,6 +11,7 @@ from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, StateSubgraphView
 from dace.transformation.helpers import nest_sdfg_control_flow, nest_sdfg_subgraph, nest_state_subgraph
+from dace.transformation.interstate import InlineSDFG
 from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
 
 
@@ -515,6 +516,31 @@ def test_inlining_keeps_the_declared_type_of_a_loop_variable():
     np.testing.assert_array_equal(data, np.arange(10.0))
 
 
+# Reproducer (never remove): nesting or inlining a map declared the iterator that sizes a transient in it (#2673)
+def test_an_iterator_that_sizes_a_transient_is_not_declared():
+    sdfg = dace.SDFG("iterator_sized_transient")
+    sdfg.add_array("A", [20], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("fill", {"i": "1:20"})
+    sdfg.add_transient("tmp", [dace.symbol("i")], dace.float64)
+    store, tmp = state.add_tasklet("store", {}, {"o"}, "o = i"), state.add_access("tmp")
+    load = state.add_tasklet("load", {"x"}, {"o"}, "o = x")
+    state.add_nedge(entry, store, dace.Memlet())
+    state.add_edge(store, "o", tmp, None, dace.Memlet("tmp[i - 1]"))
+    state.add_edge(tmp, None, load, "x", dace.Memlet("tmp[i - 1]"))
+    state.add_memlet_path(load, exit_, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i]"))
+
+    nested = nest_state_subgraph(sdfg, state, state.scope_subgraph(entry))
+    assert "i" not in nested.sdfg.symbols
+    sdfg.validate()
+    InlineSDFG.apply_to(sdfg, nested_sdfg=nested)
+    assert "i" not in sdfg.symbols
+    sdfg.validate()
+    data = np.zeros(20)
+    sdfg(A=data)
+    np.testing.assert_array_equal(data, np.arange(20.0))
+
+
 if __name__ == "__main__":
     test_nest_oneelementmap()
     test_internal_outarray()
@@ -537,3 +563,4 @@ if __name__ == "__main__":
     test_a_symbol_the_subgraph_assigns_keeps_its_declared_type()
     test_inlining_the_nest_back_keeps_the_declared_type()
     test_inlining_keeps_the_declared_type_of_a_loop_variable()
+    test_an_iterator_that_sizes_a_transient_is_not_declared()

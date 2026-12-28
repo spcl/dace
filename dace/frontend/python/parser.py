@@ -488,7 +488,7 @@ class DaceProgram(pycommon.SDFGConvertible):
     def descriptor_of(self, value: Any) -> Data:
         """The descriptor of an argument."""
         if symbolic.issymbolic(value) and not isinstance(value, symbolic.symbol):
-            symbols = {k: v.declaration.dtype for k, v in self.global_vars.items() if isinstance(v, symbolic.symbol)}
+            symbols = {v.name: v.declaration.dtype for v in self.global_vars.values() if isinstance(v, symbolic.symbol)}
             unknown = sorted(symbolic.symlist(value).keys() - symbols.keys())
             if unknown:
                 raise TypeError(

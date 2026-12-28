@@ -396,9 +396,10 @@ def nest_state_subgraph(
         elif v in symbols_at_top:
             nsdfg.add_symbol(v, symbols_at_top[v].dtype)
 
-    # Transients are added to the nested graph as-is
+    # Transients are added to the nested graph as-is. Their shapes may name symbols that the moved scopes bind
+    bound = {name for n in snodes if isinstance(n, nodes.EntryNode) for name in n.bound_names()}
     for name in subgraph_transients:
-        nsdfg.add_datadesc(name, sdfg.arrays[name])
+        nsdfg.add_datadesc(name, sdfg.arrays[name], bound_names=bound)
 
     # Input/output data that are not source/sink nodes are added to the graph
     # as non-transients

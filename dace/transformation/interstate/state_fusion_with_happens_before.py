@@ -323,8 +323,10 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                 if e.data.wcr is None or e.data.data not in first_written:
                     continue
                 wsub = e.data.get_dst_subset(e, second_state) or e.data.subset
+                # A scope in the second state may hide names of the first state
+                known = facts if e.dst in top2 else symbolic.Facts.none()
                 if wsub is not None and all(
-                    subsets.intersects(wsub, fs, facts) is symbolic.Truth.FALSE for fs in first_written[e.data.data]
+                    subsets.intersects(wsub, fs, known) is symbolic.Truth.FALSE for fs in first_written[e.data.data]
                 ):
                     continue
                 seed = sdfg.arrays[e.data.data]

@@ -487,7 +487,7 @@ class LoopToMap(xf.MultiStateTransformation):
 
         resolver = SymbolResolver()
         # At most one iteration cannot carry a dependence; a clamped bound only confuses.
-        if loop_analysis.loop_provably_at_most_one_iteration(self.loop, resolver.facts_at(sdfg)):
+        if loop_analysis.loop_provably_at_most_one_iteration(self.loop, resolver.facts_at(graph)):
             return self.symbols_are_unread_after_loop(graph, sdfg, body_assigned_syms | {itervar})
 
         symbols_that_may_be_used: OrderedSet[str] = OrderedSet([itervar])
@@ -985,7 +985,8 @@ class LoopToMap(xf.MultiStateTransformation):
             if sym in sdfg.symbols:
                 sdfg.remove_symbol(sym)
         for sym, dtype in nsymbols.items():
-            nsdfg.add_symbol(sym, dtype)
+            if sym not in nsdfg.symbols:  # A mapped symbol has the type of its value
+                nsdfg.add_symbol(sym, dtype)
 
         # Mapping a symbol the nested SDFG assigns itself desyncs a later pruning pass.
         internally_defined = set()

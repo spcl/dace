@@ -552,6 +552,23 @@ def test_a_lifted_counter_is_no_longer_declared():
     assert np.array_equal(a, np.arange(10, dtype=np.float64))
 
 
+# Reproducer (never remove): LoopLifting removed a counter that edges still assign after a loop rotation (#2673)
+def test_a_counter_of_a_rotated_loop_stays_declared():
+    sdfg = counting_state_machine()
+    guard = next(state for state in sdfg.states() if state.label == "guard")
+    done = next(state for state in sdfg.states() if state.label == "done")
+    sdfg.add_array("last", [1], dace.int64)
+    for state in (guard, done):
+        tasklet = state.add_tasklet("store", {}, {"out"}, "out = i")
+        state.add_edge(tasklet, "out", state.add_write("last"), None, dace.Memlet("last[0]"))
+    assert sdfg.apply_transformations_repeated(LoopLifting) == 1
+    assert sdfg.symbols["i"] == dace.int64
+    sdfg.validate()
+    a, last = np.zeros(10), np.zeros(1, dtype=np.int64)
+    sdfg(A=a, last=last)
+    assert np.array_equal(a, np.arange(10, dtype=np.float64)) and last[0] == 10
+
+
 if __name__ == "__main__":
     test_lift_regular_for_loop()
     test_lift_loop_llvm_canonical(True)
@@ -567,3 +584,4 @@ if __name__ == "__main__":
     test_lift_nested_data_dependent_loops(True)
     test_lift_nested_for_loops_with_dataflow_guards()
     test_a_lifted_counter_is_no_longer_declared()
+    test_a_counter_of_a_rotated_loop_stays_declared()

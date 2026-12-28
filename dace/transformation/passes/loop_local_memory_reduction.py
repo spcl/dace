@@ -296,11 +296,13 @@ class LoopLocalMemoryReduction(ppl.Pass):
                 cond = self._writes_precede_reads(array_name, loop)
 
             if issymbolic(cond):
-                known = facts
-                if self.assume_positive_symbols:
-                    positive = [symbolic.predicate_relation(symbolic.Predicate.POSITIVE, s) for s in cond.free_symbols]
+                query, symbols = symbolic.as_relation(cond), cond.free_symbols
+                cond = symbolic.holds(query, facts)
+                # Facts that contradict the assumption prove nothing together with it
+                if not cond and self.assume_positive_symbols:
+                    positive = [symbolic.predicate_relation(symbolic.Predicate.POSITIVE, s) for s in symbols]
                     known = symbolic.Facts((*facts.relations, *positive), facts.integers, check=False)
-                cond = symbolic.holds(symbolic.as_relation(cond), known)
+                    cond = symbolic.holds(query, known)
 
             # Take maximum from previous accesses into account
             try:

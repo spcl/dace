@@ -561,8 +561,8 @@ class MapFission(transformation.SingleStateTransformation):
                     nsdfg_node.sdfg.remove_symbol(str(name))
 
         for state, subgraph in subgraphs:
-            # Facts where edges are propagated: around the map, or inside the nested SDFG
-            facts = graph.facts_at(map_entry) if self.expr_index == 0 else state.facts_at()
+            # Facts where edges are propagated: inside the map, or inside the nested SDFG
+            facts = graph.facts_at(map_exit) if self.expr_index == 0 else state.facts_at()
             components = MapFission._components(subgraph)
             # A border container may also feed a component, so it need not be a source or sink of the subgraph
             top_access = [n for n in subgraph.scope_children()[None] if isinstance(n, nodes.AccessNode)]

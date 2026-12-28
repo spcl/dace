@@ -223,7 +223,8 @@ class StencilTiling(transformation.SubgraphTransformation):
         memlets = {}
         for map_entry in map_entries:
             coverages[map_entry] = StencilTiling.coverage_dicts(sdfg, graph, map_entry, facts)
-            memlets[map_entry] = StencilTiling.coverage_dicts(sdfg, graph, map_entry, facts, outer_range=False)
+            inside = graph.facts_at(graph.exit_node(map_entry))
+            memlets[map_entry] = StencilTiling.coverage_dicts(sdfg, graph, map_entry, inside, outer_range=False)
 
         # get DAG neighbours for each map
         dag_neighbors = StencilTiling.topology(sdfg, graph, map_entries)

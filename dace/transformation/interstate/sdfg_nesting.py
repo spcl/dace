@@ -17,6 +17,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.replace import rename_clashing_tasklet_connectors
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_scopes import scope_bound_names
 from dace.transformation import helpers, transformation
 
 
@@ -535,6 +536,8 @@ class InlineSDFG(transformation.SingleStateTransformation):
                     taken.update(node.in_connectors, node.out_connectors)
         # Mapping from nested transient name to top-level name
         transients: dict[str, str] = {}
+        # Shapes may name symbols the inlined scopes bind, which are not declared
+        bound = scope_bound_names(nsdfg)
         for node in nstate.nodes():
             if isinstance(node, nodes.AccessNode):
                 datadesc = nsdfg.arrays[node.data]
@@ -543,7 +546,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
                     if new_name in taken:
                         new_name = f"{nsdfg.label}_{node.data}"
 
-                    name = sdfg.add_datadesc(new_name, datadesc, find_new_name=True)
+                    name = sdfg.add_datadesc(new_name, datadesc, find_new_name=True, bound_names=bound)
                     transients[node.data] = name
 
         # Collect nodes to add to top-level graph

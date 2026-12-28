@@ -484,6 +484,8 @@ class HoistState(transformation.SingleStateTransformation):
 
             # Add symbol mapping to nested SDFG
             nsdfg.symbol_mapping[akey] = newname
+            if akey not in nsdfg.sdfg.symbols:
+                nsdfg.sdfg.add_symbol(akey, assigned_types[akey])
 
         isedge.data.condition = nisedge.data.condition
 

@@ -373,6 +373,33 @@ def test_a_rounding_of_a_float_keeps_rounding():
     assert relaxed_rounded_end(sdfg, state, sympy.Integer(2)).has(sympy.ceiling)
 
 
+# Reproducer (never remove): RelaxIntegerPowers crashed on ``//`` of a comparison and lowered ``N // 2.0`` to ``/`` (#2673)
+@pytest.mark.parametrize("value", ["(not N) // 2", "len(A) // 2", "N // 2.0"])
+def test_a_division_without_a_c_form_stays(value):
+    sdfg = dace.SDFG("kept_division")
+    sdfg.add_symbol("N", dace.int64, predicates=frozenset({symbolic.Predicate.NONNEGATIVE}))
+    sdfg.add_array("A", [4], dace.float64)
+    assignments = {"v": value}
+    sdfg.add_edge(sdfg.add_state(is_start_block=True), sdfg.add_state(), dace.InterstateEdge(assignments=assignments))
+    assert RelaxIntegerPowers().apply_pass(sdfg, {}) is None
+    assert assignments == {"v": value}
+
+
+# Reproducer (never remove): RelaxIntegerPowers dropped the approximation and did not report a new rounding (#2673)
+def test_a_lowered_rounding_keeps_the_approximation_and_is_reported():
+    sdfg = dace.SDFG("approximated_rounding")
+    sdfg.add_symbol("N", dace.int64, predicates=frozenset({symbolic.Predicate.NONNEGATIVE}))
+    sdfg.add_array("A", [64], dace.float64)
+    N = symbolic.symbol("N")
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_ = state.add_map("m", {"i": dace.subsets.Range([(0, symbolic.SymExpr(sympy.floor(N / 2), N), 1)])})
+    state.add_nedge(entry, exit_, dace.Memlet())
+
+    assert RelaxIntegerPowers().apply_pass(sdfg, {}) == 1
+    end = entry.map.range[0][1]
+    assert end.expr == symbolic.int_floor(N, 2) and end.approx == N
+
+
 if __name__ == "__main__":
     test_ipow_lowers_to_cpp_ipow()
     test_ipow_roundtrips_through_serialization()
@@ -396,3 +423,6 @@ if __name__ == "__main__":
     test_interstate_assignment_keeps_array_access_and_evaluation_order()
     test_a_nested_argument_with_no_access_node_is_relaxed_like_its_outer_descriptor()
     test_a_rounding_of_a_float_keeps_rounding()
+    for value in ("(not N) // 2", "len(A) // 2", "N // 2.0"):
+        test_a_division_without_a_c_form_stays(value)
+    test_a_lowered_rounding_keeps_the_approximation_and_is_reported()
