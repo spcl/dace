@@ -76,6 +76,8 @@ class Binding:
         the name (``x = 0 if test else a[i]`` has the type of ``a``).
     :param loop_carried: Whether the container was created to hold the values of the name in all iterations of a loop
         (see :mod:`~dace.frontend.python.nextgen.lowering.mechanisms.loop_carried`).
+    :param defined: Whether the program only defined the container so far (``b = dace.ndarray(...)``), so that a scalar
+        value (``b = 0``) fills it.
     """
 
     kind: str
@@ -85,6 +87,7 @@ class Binding:
     declared: bool = False
     literal: bool = False
     loop_carried: bool = False
+    defined: bool = False
 
 
 def _settle_optional(descriptor: data.Data) -> None:

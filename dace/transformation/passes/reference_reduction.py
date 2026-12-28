@@ -233,6 +233,11 @@ class ReferenceToView(ppl.Pass):
                 # Replace node's data container with the reference source
                 node.data = refsource.data
 
+            # The source of a reference set that only another candidate used
+            for node in state.data_nodes():
+                if state.degree(node) == 0:
+                    state.remove_node(node)
+
     def _create_view(self, refsource: Memlet, state: SDFGState, node: nodes.AccessNode, predecessor: bool):
         """
         Creates a view access node and redirects all the edges appropriately.

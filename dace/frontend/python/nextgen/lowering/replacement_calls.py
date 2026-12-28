@@ -75,7 +75,7 @@ def lower_replacement(
                 return False
             _emit(node, result, state)
         if isinstance(target, ast.Name):
-            state.context.bind(target.id, source)
+            state.context.bind(target.id, viewed_container(source, state))
         elif target is not None:
             _copy_result(source, target_access(target, inferred, statement, state), statement, state)
         return True
@@ -147,13 +147,15 @@ def _prepare(call: ResolvedCall, statement: ast.stmt | None, state: LoweringStat
         return result
 
     for name, expression in call.expressions.items():
-        aliased = name in result.written or name in result.retyped or result.is_view
+        aliased = name in result.written or name in result.retyped or result.is_view or result.value == name
         access = _resolve_operand(expression, state)
         if access is None and not aliased:
             access = _compute_operand(expression, call.descriptors[name], statement, state)
         if access is None:
             return None
         if access.reversed_axes or str(access.subset) != str(subsets.Range.from_array(containers[access.container])):
+            if aliased and access.reversed_axes:
+                return None  # A container for these elements would be a copy
             aliased = aliased or not _is_written_by(statement, access.container, state)
             use_view = aliased and not access.reversed_axes and isinstance(access.descriptor, data.Array)
             access = create_view("__operand", access, state) if use_view else _copy_operand(access, statement, state)

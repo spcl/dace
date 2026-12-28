@@ -85,6 +85,7 @@ def lower_loop(
             if not changed and not changed_references:
                 _check_references(state.emitter.current_scope.children[mark.position :], before, statement, state)
                 _write_back(names, before, exits, statement, state)
+                _check_views(existing, owned_names, statement, state)
                 aliases.distinct = at_start  # Zero or more exchanges lead to different arrays again
                 return
             distinct = distinct - changed_references
@@ -357,3 +358,28 @@ def _check_copy(
             f'Another name refers to an array of "{name}" at the end of a loop iteration', statement, "loop-stability"
         )
     context.record_reuse(name, target, live)
+
+
+def _check_views(existing: set[str], owned_names: set[str], statement: ast.stmt, state: LoweringState) -> None:
+    """
+    Checks that no view depends on the variables of a loop that has ended, as views are evaluated where they are used.
+
+    :param existing: The containers before the loop.
+    :param owned_names: The variables of the loop.
+    :raises UnsupportedFeatureError: If a name still refers to such a view.
+    """
+    context = state.context
+    variables = {context.bindings[name].symbol for name in owned_names if name in context.bindings}
+    for name, binding in context.bindings.items():
+        container = binding.container
+        if container in existing or not context.live_names.contains(name, live_after(statement)):
+            continue
+        while container in context.aliases.views:
+            view = context.aliases.views[container]
+            if not variables.isdisjoint(view.free_symbols):
+                raise context.unsupported(
+                    f'"{name}" is a part of an array that depends on the variable of a loop which has ended',
+                    statement,
+                    "loop-stability",
+                )
+            container = view.data

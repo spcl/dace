@@ -28,6 +28,12 @@ def _add_one(X: dace.float64[N]):
     return X + 1.0
 
 
+def _written_in(scope: tn.ScheduleTreeScope) -> list[str]:
+    """The containers that the tasklets in a scope write."""
+    tasklets = _nodes_of_type(scope, tn.TaskletNode)
+    return sorted({memlet.data for tasklet in tasklets for memlet in tasklet.out_memlets.values()})
+
+
 def test_bare_call_inlines():
 
     @dace.program
@@ -61,13 +67,11 @@ def test_return_value_binding():
     tree = nextgen.parse_program(caller)
     scopes = _nodes_of_type(tree, tn.FunctionCallScope)
     assert len(scopes) == 1
-    # The return value materialized into a prefixed transient container
-    return_names = [name for name in tree.containers if "_add_one_ret" in name]
-    assert len(return_names) == 1
-    assert tree.containers[return_names[0]].transient is True
-    # The caller consumes it through a copy into B
-    copies = _nodes_of_type(tree, tn.CopyNode)
-    assert any(copy.memlet.data == return_names[0] and copy.target == "B" for copy in copies)
+    # The caller receives the array that the callee computed, without a copy, and copies it into B
+    returned = _written_in(scopes[0])
+    assert len(returned) == 1
+    assert tree.containers[returned[0]].transient is True
+    assert [(copy.memlet.data, copy.target) for copy in _nodes_of_type(tree, tn.CopyNode)] == [(returned[0], "B")]
     assert not _nodes_of_type(tree, tn.PythonCallbackNode)
     # No inlined ReturnNode leaks out of the call scope
     assert not _nodes_of_type(tree, tn.ReturnNode)
@@ -84,9 +88,9 @@ def test_two_calls_unique_names():
     tree = nextgen.parse_program(caller)
     scopes = _nodes_of_type(tree, tn.FunctionCallScope)
     assert len(scopes) == 2
-    return_names = [name for name in tree.containers if "_add_one_ret" in name]
-    assert len(return_names) == 2
-    assert len(set(return_names)) == 2
+    returned = [name for scope in scopes for name in _written_in(scope)]
+    assert len(returned) == 2
+    assert len(set(returned)) == 2
     assert not _nodes_of_type(tree, tn.PythonCallbackNode)
 
 
@@ -203,11 +207,11 @@ def test_two_level_inlining():
     tree = nextgen.parse_program(caller)
     scopes = _nodes_of_type(tree, tn.FunctionCallScope)
     assert len(scopes) == 2
-    # The second callee reads the first callee's return container
-    return_names = [name for name in tree.containers if "_add_one_ret" in name]
-    assert len(return_names) == 1
-    tasklets = _nodes_of_type(tree, tn.TaskletNode)
-    assert any(any(memlet.data == return_names[0] for memlet in tasklet.in_memlets.values()) for tasklet in tasklets)
+    # The second callee reads the array that the first one returned
+    returned = _written_in(scopes[0])
+    assert len(returned) == 1
+    tasklets = _nodes_of_type(scopes[1], tn.TaskletNode)
+    assert any(any(memlet.data == returned[0] for memlet in tasklet.in_memlets.values()) for tasklet in tasklets)
     assert not _nodes_of_type(tree, tn.PythonCallbackNode)
 
 

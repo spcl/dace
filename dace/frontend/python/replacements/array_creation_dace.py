@@ -350,6 +350,29 @@ def _define_streamarray(
 
 
 @oprepo.replaces("numpy.asarray")
+def _asarray(
+    pv: ProgramVisitor,
+    sdfg: SDFG,
+    state: SDFGState,
+    a: Any,
+    dtype: dtypes.typeclass = None,
+    order: StringLiteral = StringLiteral("K"),
+    copy: bool | None = None,
+    like: Any = None,
+):
+    """Returns the array itself, as in NumPy, unless its type or memory layout has to change."""
+    order = StringLiteral("K") if order is None else order
+    if isinstance(a, str) and not copy and like is None and isinstance(sdfg.arrays[a], data.Array):
+        desc = sdfg.arrays[a]
+        same_type = dtype is None or (dtype if isinstance(dtype, dtypes.typeclass) else dtypes.typeclass(dtype)) == desc.dtype
+        contiguous = {"C": "is_packed_c_strides", "F": "is_packed_fortran_strides"}.get(str(order).upper())
+        if same_type and (contiguous is None or getattr(desc, contiguous)()):
+            return a
+        if copy is False:
+            raise ValueError("Unable to avoid a copy while creating an array as requested")
+    return _define_literal_ex(pv, sdfg, state, a, dtype=dtype, order=order, like=like)
+
+
 @oprepo.replaces("numpy.array")
 @oprepo.replaces("dace.array")
 def _define_literal_ex(

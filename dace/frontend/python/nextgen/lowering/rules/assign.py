@@ -806,14 +806,22 @@ def prepare_name_target(
     if binding is not None and binding.kind == "container":
         existing = state.context.containers[binding.container]
         if _compatible(existing, result_descriptor) and _can_overwrite(target.id, statement, state):
-            if binding.literal and inferred.kind != "constant":
-                state.context.bindings[target.id] = dataclasses.replace(binding, literal=False)
+            if (binding.literal and inferred.kind != "constant") or binding.defined:
+                state.context.bindings[target.id] = dataclasses.replace(
+                    binding, literal=binding.literal and inferred.kind == "constant", defined=False
+                )
             return DataAccess.whole(binding.container, existing)
         if isinstance(existing, data.Scalar) and isinstance(result_descriptor, data.Scalar):
             literals = [binding.literal, _is_literal(inferred)]
             if binding.loop_carried:
                 if existing.dtype == promoted_scalar_type([existing, result_descriptor], literals):
                     return DataAccess.whole(binding.container, existing)
+
+        elif binding.defined and inferred.kind in ("constant", "symbolic") and _writable_as(existing, result_descriptor):
+            # A scalar fills an array that has no contents yet. The branches of an ``if`` statement can then agree on a
+            # container (``b = dace.ndarray(...)``, and ``b = 0`` or ``b = A`` in the branches).
+            if _can_overwrite(target.id, statement, state):
+                return DataAccess.whole(binding.container, existing)
 
     if binding is not None and binding.kind == "container" and _updates_in_place(statement):
         existing = state.context.containers[binding.container]
