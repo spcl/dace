@@ -9,7 +9,7 @@ from dace.memlet import Memlet
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies, _derive_matching_dst_subset
+from dace.transformation.passes.insert_explicit_copies import _derive_matching_dst_subset, is_byte_copy
 
 
 def _moved_shape(subset: subsets.Subset) -> list[symbolic.SymbolicType]:
@@ -22,17 +22,42 @@ def _omitted_region(memlet: Memlet, desc: data.Data, lifted: bool, outside_scope
     :param lifted: Whether ``InsertExplicitCopies`` generates the copy, which decides how the region is read.
     :param outside_scope: Whether ``desc`` is outside the scope that the memlet is in.
     """
-    whole = subsets.Range.from_array(desc)
-    same_size = symbolic.equal(*symbolic.equalize_symbols(memlet.subset.num_elements(), whole.num_elements()))
     if not lifted:
         sizes = memlet.subset.size()
         if len(sizes) != len(desc.shape) or any(size == 1 for size in (*sizes, *desc.shape)):
             return None
         return subsets.Range([(0, size - 1, 1) for size in sizes])
-    if same_size is True:
-        return whole
-    region = memlet.subset if outside_scope else _derive_matching_dst_subset(memlet.subset, desc)
+    region = _derive_matching_dst_subset(memlet.subset, desc)
+    if outside_scope:
+        sizes = symbolic.equalize_symbols(memlet.subset.num_elements(), region.num_elements())
+        if symbolic.equal(*sizes) is not True:
+            region = memlet.subset
     return region if region.dims() == len(desc.shape) else None
+
+
+def _other_region(memlet: Memlet, named: data.Data, other: data.Data, outside_scope: bool) -> subsets.Subset | None:
+    """The region of ``other``, the end that ``memlet`` does not name, or None if the named end must not change.
+
+    :param outside_scope: Whether ``other`` is outside the scope that the memlet is in.
+    """
+    lifted = memlet.wcr is None and is_byte_copy(named, other)
+    region = memlet.other_subset or _omitted_region(memlet, other, lifted, outside_scope)
+    # The generated code of a copy that is not lifted and changes the shape depends on the end the memlet names
+    if region is not None and not lifted and _moved_shape(memlet.subset) != _moved_shape(region):
+        return None
+    return region
+
+
+def _has_normal_form(sdfg: SDFG, memlet: Memlet, src: nodes.Node, dst: nodes.Node) -> bool:
+    # An access policy describes the end that the memlet names, so it cannot move to the other end
+    if memlet.is_empty() or memlet.subset is None or not memlet.access_policy.is_default:
+        return False
+    if not isinstance(src, nodes.AccessNode) or not isinstance(dst, nodes.AccessNode):
+        return False
+    if memlet.data not in (src.data, dst.data):
+        return False
+    unsupported = (data.View, data.Reference, data.Stream, data.Structure)
+    return not any(isinstance(node.desc(sdfg), unsupported) for node in (src, dst))
 
 
 def normalize_memlet(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
@@ -43,47 +68,29 @@ def normalize_memlet(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool
     :return: Whether the memlet changed.
     """
     memlet = edge.data
-    # An access policy describes the end that the memlet names, so it cannot move to the other end
-    if memlet.is_empty() or memlet.subset is None or not memlet.access_policy.is_default:
-        return False
     path = state.memlet_path(edge)
     src, dst = path[0].src, path[-1].dst
-    if not isinstance(src, nodes.AccessNode) or not isinstance(dst, nodes.AccessNode):
-        return False
-    if memlet.data not in (src.data, dst.data):
-        return False
-    descs = (src.desc(state.sdfg), dst.desc(state.sdfg))
-    if any(isinstance(desc, (data.View, data.Reference, data.Stream, data.Structure)) for desc in descs):
+    if not _has_normal_form(state.sdfg, memlet, src, dst):
         return False
 
-    name_dst = isinstance(path[-1].src, nodes.ExitNode)
     same_container = src.data == dst.data
     names_dst = memlet._is_data_src is False if same_container else memlet.data == dst.data
-    misnamed = names_dst != name_dst
+    should_name_dst = isinstance(path[-1].src, nodes.ExitNode)
+    misnamed = names_dst != should_name_dst
+    crosses_scope = len(path) > 1
+    passes_through = same_container and crosses_scope and memlet.wcr is None
+    named, other = (dst, src) if names_dst else (src, dst)
     subset, other_subset = memlet.subset, memlet.other_subset
 
-    if edge is not (path[0] if name_dst else path[-1]):
+    if edge is not (path[0] if should_name_dst else path[-1]):
         # Outside the innermost scope, a memlet only summarizes the region of the outer container
         if misnamed:
-            subset = other_subset or subsets.Range.from_array(descs[name_dst])
+            subset = other_subset or subsets.Range.from_array(other.desc(state.sdfg))
         other_subset = None
-    else:
-        crosses_scope = len(path) > 1
-        lifted = (
-            memlet.wcr is None
-            and descs[0].dtype == descs[1].dtype
-            and all(desc.storage in InsertExplicitCopies._STANDARD_STORAGES for desc in descs)
-        )
-        passes_through = same_container and crosses_scope and memlet.wcr is None
+    elif other_subset is not None or misnamed or not passes_through:
+        outside_scope = misnamed and crosses_scope
+        other_subset = _other_region(memlet, named.desc(state.sdfg), other.desc(state.sdfg), outside_scope)
         if other_subset is None:
-            if passes_through and not misnamed:
-                return False
-            omitted = descs[not names_dst]
-            other_subset = _omitted_region(memlet, omitted, lifted, outside_scope=misnamed and crosses_scope)
-            if other_subset is None:
-                return False
-        # The generated code of a copy that is not lifted and changes the shape depends on the end the memlet names
-        if not lifted and _moved_shape(subset) != _moved_shape(other_subset):
             return False
         if misnamed:
             subset, other_subset = other_subset, subset
@@ -92,10 +99,10 @@ def normalize_memlet(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool
 
     if not misnamed and subset == memlet.subset and other_subset == memlet.other_subset:
         return False
-    memlet.data = dst.data if name_dst else src.data
+    memlet.data = dst.data if should_name_dst else src.data
     memlet.subset = copy.deepcopy(subset)
     memlet.other_subset = copy.deepcopy(other_subset)
-    memlet._is_data_src = not name_dst
+    memlet._is_data_src = not should_name_dst
     memlet.try_initialize(state.sdfg, state, edge)
     return True
 
@@ -113,10 +120,8 @@ class NormalizeMemlets(ppl.Pass):
     ``A -> MapEntry -> A``   ``A``    region of ``A`` none if nothing moves
     ======================== ======== =============== ==========================================
 
-    That is, ``data`` names the container outside the scope, or the source if the memlet crosses no scope.
-
-    These memlets have no normal form and stay as they are: those of views, references, streams and structures, those
-    with an access policy, and those whose meaning depends on the end they name.
+    Memlets of views, references, streams and structures, memlets with an access policy, and memlets whose meaning
+    depends on the end they name stay unchanged.
     """
 
     CATEGORY: str = "Simplification"
