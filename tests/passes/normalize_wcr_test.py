@@ -866,6 +866,15 @@ def test_a_dynamic_write_folds_only_where_it_happens():
     np.testing.assert_allclose(out, [100.0 + a[a > 0].sum()])
 
 
+# Reproducer (never remove): the plain write ahead of the sum was overwritten and the old target added (canonicalize review)
+def test_a_plain_write_ahead_of_the_sum_is_kept():
+    sdfg = one_element_body("0:1", True, "w = v")
+    NormalizeWCR().apply_pass(sdfg, {})
+    out = np.full(1, 100.0)
+    sdfg(A=np.arange(8.0) + 3, out=out)
+    np.testing.assert_allclose(out, [8.0])
+
+
 if __name__ == "__main__":
     import sys
 
@@ -881,3 +890,4 @@ if __name__ == "__main__":
     test_a_sum_folded_in_both_branches_starts_from_its_identity()
     test_a_whole_array_connector_written_through_one_element_keeps_its_wcr()
     test_a_dynamic_write_folds_only_where_it_happens()
+    test_a_plain_write_ahead_of_the_sum_is_kept()

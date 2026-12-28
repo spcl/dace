@@ -245,6 +245,16 @@ class NormalizeWCR(ppl.Pass):
         ]
         if not sinks or len({e.data.wcr for e, _ in sinks}) != 1:
             return False
+        # Any other write of `oc` (a plain ``o = 5`` ahead of the sum) would be lost: the rewrite sums from the identity
+        writes = sum(
+            not e.data.is_empty()
+            for ist in inner.states()
+            for n in ist.data_nodes()
+            if n.data == oc
+            for e in ist.in_edges(n)
+        )
+        if writes != len(sinks):
+            return False
         wcr_edge, wcr_state = sinks[0]
 
         op = _op_from_wcr(wcr_edge.data.wcr)
@@ -288,7 +298,7 @@ class NormalizeWCR(ppl.Pass):
         #   multiple writes per invocation): keep the seeded body-local ``_nnr_priv``
         #   accumulator. Never surface a still-masked write as unconditional -- that would
         #   run the masked body on every lane.
-        if len(sinks) == 1 and self._write_runs_unconditionally_once(inner, wcr_state, oc, wcr_edge):
+        if len(sinks) == 1 and self._write_runs_unconditionally_once(inner, wcr_state, wcr_edge):
             plain = copy.deepcopy(wcr_edge.data)
             plain.wcr = None
             wcr_state.add_edge(wcr_edge.src, wcr_edge.src_conn, wcr_edge.dst, wcr_edge.dst_conn, plain)
@@ -341,8 +351,8 @@ class NormalizeWCR(ppl.Pass):
             self._ensure_outer_seed(state.sdfg, acc_node.data, op)
         return True
 
-    def _write_runs_unconditionally_once(self, inner: SDFG, wcr_state: SDFGState, oc: str, wcr_edge) -> bool:
-        """True if the body WCR write of ``oc`` executes exactly once, unconditionally, per NestedSDFG invocation -- so its accumulation can be surfaced to the boundary WITHOUT a seeded body-local ``_nnr_priv`` (see :meth:`_rewrite_nsdfg_output`)."""
+    def _write_runs_unconditionally_once(self, inner: SDFG, wcr_state: SDFGState, wcr_edge) -> bool:
+        """True if the body WCR write ``wcr_edge`` executes exactly once, unconditionally, per NestedSDFG invocation -- so its accumulation can be surfaced to the boundary WITHOUT a seeded body-local ``_nnr_priv`` (see :meth:`_rewrite_nsdfg_output`)."""
         # A dynamic write may not happen at all: ``if v > 0: w = v`` leaves its output unset
         if wcr_edge.data.dynamic:
             return False
@@ -354,17 +364,6 @@ class NormalizeWCR(ppl.Pass):
             if isinstance(block, (ConditionalBlock, LoopRegion)):
                 return False
             block = block.parent_graph
-        for ist in inner.states():
-            for e in ist.edges():
-                if e is wcr_edge:
-                    continue
-                if (
-                    e.data is not None
-                    and e.data.data == oc
-                    and isinstance(e.dst, nodes.AccessNode)
-                    and e.dst.data == oc
-                ):
-                    return False
         return True
 
     def _ensure_outer_seed(self, sdfg: SDFG, acc: str, op: str) -> None:
