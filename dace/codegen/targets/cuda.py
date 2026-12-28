@@ -45,7 +45,7 @@ from dace.sdfg import (
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.scope import get_node_schedule
-from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
+from dace.sdfg.state import ControlFlowRegion, ReturnBlock, StateSubgraphView
 from dace.transformation import gpu_helpers
 from dace.transformation import helpers as xfh
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
@@ -134,6 +134,22 @@ def mark_device_queues(sdfg: SDFG) -> None:
             if popped:
                 for alias in aliases:
                     alias._use_gpu_queue = True
+
+
+def runs_once_in_every_call(state: SDFGState) -> bool:
+    """Whether every call of the program runs ``state`` exactly once if ``state`` cannot reach itself: a state of the
+    outermost SDFG that lies on each path through it."""
+    sdfg = state.sdfg
+    if state.parent_graph is not sdfg or sdfg.parent_sdfg is not None:
+        return False
+    if any(isinstance(block, ReturnBlock) for block in sdfg.all_control_flow_blocks()):
+        return False
+    if state is sdfg.start_block:
+        return True
+    others = sdfg.nx.copy()
+    others.remove_node(state)
+    skipping = nx.descendants(others, sdfg.start_block) | {sdfg.start_block}
+    return not any(sink in skipping for sink in sdfg.sink_nodes())
 
 
 def cpu_to_gpu_cpred(sdfg, state, src_node, dst_node):
@@ -427,11 +443,15 @@ class CUDACodeGen(TargetCodeGenerator):
             access_sets = access_nodes[sdfg.cfg_id]
             for state in sdfg.states():
                 # Find all data descriptors that will no longer be used after this state. A state in a loop reaches
-                # itself. An array without such a state is freed at the end of its lifetime.
+                # itself. An array without such a state, or with one that a call may skip or repeat, is freed at the
+                # end of its lifetime.
                 last_state_arrays: set[str] = {
                     s
                     for s in access_sets
-                    if s in pooled and state in access_sets[s] and not access_sets[s] & reachable[state]
+                    if s in pooled
+                    and state in access_sets[s]
+                    and not access_sets[s] & reachable[state]
+                    and runs_once_in_every_call(state)
                 }
 
                 anodes = list(state.data_nodes())
