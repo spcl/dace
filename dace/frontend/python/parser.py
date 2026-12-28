@@ -3,6 +3,7 @@
 
 import ast
 import copy
+import functools
 import inspect
 import os
 import sys
@@ -372,28 +373,44 @@ class DaceProgram(pycommon.SDFGConvertible):
                 setattr(result, k, copy.deepcopy(v, memo))
         return result
 
+    @functools.cached_property
+    def _used_names(self) -> frozenset[str]:
+        """All global names, outer variables and attributes in the program and its nested functions."""
+        return frozenset(_names_in(self.f.__code__))
+
     @property
     def uses_explicit_dataflow(self) -> bool:
         """Whether the program contains tasklets or similar scopes, which have a different meaning if Python runs it."""
-        return not _EXPLICIT_DATAFLOW.isdisjoint(_names_in(self.f.__code__))
+        return not _EXPLICIT_DATAFLOW.isdisjoint(self._used_names)
+
+    @property
+    def is_valid_python(self) -> bool:
+        """
+        Whether the Python interpreter can run the original function. This is not the case for explicit dataflow, and if
+        the function uses symbols, whose values are only known in the compiled program.
+        """
+        if self.uses_explicit_dataflow:
+            return False
+        cells = dict(zip(self.f.__code__.co_freevars, self.f.__closure__ or ()))
+        values = (
+            _get_cell_contents_or_none(cells[name]) if name in cells else self.f.__globals__.get(name)
+            for name in self._used_names
+        )
+        return not any(isinstance(value, symbolic.symbol) for value in values)
 
     def _can_run_in_python(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
         """
         Whether the Python interpreter can run a call of this program instead of the compiled program.
 
-        This is not the case if the program uses features that only exist in compiled programs, such as symbols and
-        tasklets, if the user does not allow callbacks, or if the arguments do not match the parameters.
+        This is not the case if the program uses features that only exist in compiled programs, if the user does not
+        allow callbacks, or if the arguments do not match the parameters.
         """
-        if not Config.get_bool("frontend", "use_nextgen") or self.no_callbacks or self.uses_explicit_dataflow:
+        if not Config.get_bool("frontend", "use_nextgen") or self.no_callbacks or not self.is_valid_python:
             return False
         if Config.get_bool("frontend", "typed_callbacks_only"):
             return False
-        # The values of symbols are only known in the compiled program
-        names = _names_in(self.f.__code__)
-        if any(isinstance(value, symbolic.symbol) for name, value in self.current_global_vars().items() if name in names):
-            return False
         try:
-            inspect.signature(self.f).bind(*self._python_arguments(args), **kwargs)
+            self.signature.bind(*((None,) if self.objname is not None else ()), *args, **kwargs)
         except TypeError:
             return False
         return True

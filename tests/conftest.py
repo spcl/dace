@@ -7,6 +7,13 @@ import os
 
 import pytest
 
+import dace
+
+
+def pytest_configure(config):
+    # Errors in the frontend must fail the tests, instead of running the program in the Python interpreter
+    dace.Config.set("frontend", "strict_fallback", value=True)
+
 
 @pytest.hookimpl()
 def pytest_terminal_summary(terminalreporter, exitstatus, config):

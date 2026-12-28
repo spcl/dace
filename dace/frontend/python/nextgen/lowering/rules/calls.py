@@ -24,6 +24,7 @@ from dace.config import Config
 from dace.frontend.python import astutils, parse_session, preprocessing
 from dace.frontend.python.call_analysis import static_attribute
 from dace.frontend.python.common import (
+    CallbackNotAllowedError,
     DaceSyntaxError,
     SDFGConvertible,
     closure_array_identities,
@@ -32,7 +33,7 @@ from dace.frontend.python.common import (
 )
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError, sdfg_expression
+from dace.frontend.python.nextgen.common import RuntimeSizeError, UnsupportedFeatureError, sdfg_expression
 from dace.frontend.python.nextgen.lowering import call_dispatch, fallback, parse_cache
 from dace.frontend.python.nextgen.lowering.access import DataAccess, indirect_index_reads, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, streams
@@ -167,7 +168,10 @@ def lower_nested_call(
 def _inline_nested_call(
     target: ast.expr | None, call: ast.Call, callee: Any, statement: ast.stmt, state: LoweringState
 ) -> None:
-    """Lowers a call to a nested ``@dace.program`` to a :class:`FunctionCallScope` with the body of the program."""
+    """
+    Lowers a call to a nested ``@dace.program`` to a :class:`FunctionCallScope` with the body of the program. If this
+    fails, the interpreter runs the original function of the program.
+    """
     _check_argument_sizes(call, callee, state)
 
     if callee.f in state.context.inline_stack:
@@ -176,7 +180,7 @@ def _inline_nested_call(
         )
         return
 
-    # Preparing the callee emits nothing, so any error can still lead to a callback. Later errors are frontend bugs.
+    # Preparing the callee emits nothing, so any error can still lead to a callback
     try:
         (callee_body, parameter_bindings, callee_globals, argument_labels, pending_views, pending_symbols) = (
             _prepare_callee(call, callee, state)
@@ -211,7 +215,73 @@ def _inline_nested_call(
         )
         return
 
-    # From here on, the callee is inlined. Its symbols and argument views must be defined before the scope, whose
+    # TODO(WP3): Use the transaction that also discards containers and symbols
+    mark, saved_bindings = state.emitter.checkpoint(), state.context.snapshot()
+    try:
+        _inline_body(
+            target,
+            callee,
+            callee_body,
+            (parameter_bindings, callee_globals, argument_labels, pending_views, pending_symbols),
+            statement,
+            state,
+        )
+    except Exception as reason:
+        if not _can_call_in_python(callee, reason, state):
+            raise
+        state.emitter.rollback(mark)
+        state.forget_index_symbols_after(mark)
+        state.context.restore(saved_bindings)
+        category = getattr(reason, "category", None)
+        fallback.fallback_to_callback(
+            statement,
+            state,
+            f'cannot compile the function "{callee.name}", which runs in the Python interpreter instead: '
+            f"{type(reason).__name__}: {reason}",
+            category=f"inline-fallback:{category}" if category else "inline-fallback:error",
+        )
+
+
+def _can_call_in_python(callee: Any, reason: Exception, state: LoweringState) -> bool:
+    """
+    Whether a callback can replace a called program that cannot be lowered.
+
+    :param callee: The program.
+    :param reason: The error that lowering the program raised.
+    :param state: The active lowering state.
+    """
+    from dace.frontend.python.parser import is_fallback_strict  # Avoid import loop
+
+    if isinstance(reason, CallbackNotAllowedError) or state.context.no_callbacks is not None or callee.no_callbacks:
+        return False
+    if isinstance(reason, RuntimeSizeError) and reason.symbolic_arguments:
+        return False  # The frontend converts the program again
+    if Config.get_bool("frontend", "typed_callbacks_only") or not callee.is_valid_python:
+        return False
+    return not is_fallback_strict() or isinstance(reason, (UnsupportedFeatureError, DaceSyntaxError))
+
+
+def _inline_body(
+    target: ast.expr | None,
+    callee: Any,
+    callee_body: list[ast.stmt],
+    prepared: tuple[dict[str, str], dict[str, Any], dict[str, str], list[tuple[str, str]], list[tuple[str, str]]],
+    statement: ast.stmt,
+    state: LoweringState,
+) -> None:
+    """
+    Lowers the body of a called program into a new scope, and assigns its results.
+
+    :param target: The target of the assignment that contains the call, if any.
+    :param callee: The program.
+    :param callee_body: Its canonical body.
+    :param prepared: The other results of :func:`_prepare_callee`.
+    :param statement: The statement that contains the call.
+    :param state: The active lowering state.
+    """
+    parameter_bindings, callee_globals, argument_labels, pending_views, pending_symbols = prepared
+
+    # The symbols and argument views of the callee must be defined before the scope, whose
     # contents use them (see ``_map_symbol_keywords`` and ``_reshape_view_descriptor``).
     for symbol_name, source_container in pending_symbols:
         # Generated code passes scalars by value, so they cannot be indexed

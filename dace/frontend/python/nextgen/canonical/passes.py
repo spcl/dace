@@ -663,12 +663,13 @@ class DesugarStatements(_BodyTransformer):
             if with_storage is not None:
                 return self._transform_body(with_storage)
         if isinstance(statement, ast.AugAssign):
+            named = self._name_called_indices(statement)
             read_target = astutils.as_load(statement.target)
             value = _located(ast.BinOp(left=read_target, op=statement.op, right=statement.value), statement)
             assign = _located(ast.Assign(targets=[statement.target], value=value), statement)
             # Writes in dataflow scopes need the operator for conflict resolution
             assign.augmented_op = statement.op
-            return assign
+            return [*named, assign]
         if isinstance(statement, ast.AnnAssign):
             if statement.value is None:
                 # Describes the first assignment to the name, e.g., as a reference
@@ -685,6 +686,41 @@ class DesugarStatements(_BodyTransformer):
             if statement.value.value is None:
                 statement.value = None
         return self._recurse(statement)
+
+    def _name_called_indices(self, statement: ast.AugAssign) -> list[ast.stmt]:
+        """
+        Assigns the results of functions in the index of the target to new names, as Python evaluates the target once.
+
+        :param statement: The statement, which is modified.
+        :return: The assignments to the new names.
+        """
+        # TODO(WP8): Name all parts of targets that are not atomic
+        if not isinstance(statement.target, ast.Subscript):
+            return []
+        index = statement.target.slice
+        is_tuple = isinstance(index, ast.Tuple)
+        elements = index.elts if is_tuple else [index]
+        assignments: list[ast.stmt] = []
+        for position, element in enumerate(elements):
+            calls = [node for node in ast.walk(element) if isinstance(node, ast.Call)]
+            is_python = any(self._may_run_python(call.func) for call in calls)
+            if isinstance(element, ast.Slice) or not is_python:
+                continue
+            name = self.context.fresh_name("__index")
+            assignments.append(_assign(name, element, statement))
+            if is_tuple:
+                index.elts[position] = _name_load(name, element)
+            else:
+                statement.target.slice = _name_load(name, element)
+        return assignments
+
+    def _may_run_python(self, function: ast.expr) -> bool:
+        """Whether a called function can have side effects, i.e., it is not known or not a function of a library."""
+        if _is_python_callback_callee(function, self.context.global_vars):
+            return True
+        if not isinstance(function, ast.Name):
+            return False
+        return function.id not in self.context.global_vars and not hasattr(builtins, function.id)
 
     def _separate_storage(self, statement: ast.Assign) -> list[ast.stmt] | None:
         """
