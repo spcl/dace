@@ -319,13 +319,16 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                             first_writers.setdefault(n.data, []).append(n)
             second_sources = second_state.source_nodes()
             for e in second_state.edges() if first_written else ():
-                if e.data.wcr is None or e.data.data not in first_written:
+                if e.data.wcr is None:
+                    continue
+                accumulated = second_state.memlet_path(e)[-1].dst
+                written = accumulated.data if isinstance(accumulated, nodes.AccessNode) else e.data.data
+                if written not in first_written:
                     continue
                 wsub = e.data.get_dst_subset(e, second_state) or e.data.subset
-                if wsub is not None and all(subsets.intersects(wsub, fs) is False for fs in first_written[e.data.data]):
+                if wsub is not None and all(subsets.intersects(wsub, fs) is False for fs in first_written[written]):
                     continue
-                seed = sdfg.arrays[e.data.data]
-                accumulated = second_state.memlet_path(e)[-1].dst
+                seed = sdfg.arrays[written]
                 if (
                     not (isinstance(seed, dt.Scalar) and seed.transient)
                     or not isinstance(accumulated, nodes.AccessNode)
@@ -335,9 +338,7 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                     )
                 ):
                     return False
-                self._connections_to_make.append(
-                    ("seed", list(dict.fromkeys(first_writers[e.data.data])), [accumulated])
-                )
+                self._connections_to_make.append(("seed", list(dict.fromkeys(first_writers[written])), [accumulated]))
 
             # WAR (anti-dependency): the first state reads ``d`` and the second overwrites an overlapping
             # element. The read happens at the reader's consumer, so every consumer is ordered before the

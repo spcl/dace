@@ -428,6 +428,7 @@ class LoopToMap(xf.MultiStateTransformation):
         return [sdutil.node_path_graph(cls.loop)]
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
+        from dace.sdfg.propagation import align_memlet  # Avoid import loop
 
         # If loop information cannot be determined, fail.
         start = loop_analysis.get_init_assignment(self.loop)
@@ -578,7 +579,10 @@ class LoopToMap(xf.MultiStateTransformation):
                             if not ok and not permissive:
                                 return False
 
-                        write_memlets[dn.data].append(e.data)
+                        # The writes are compared by ``subset``, which has to be the region of ``dn``
+                        write_memlets[dn.data].append(
+                            e.data if e.data.other_subset is None else align_memlet(state, e, dst=True)
+                        )
 
         for state in loop_states:
             for dn in state.data_nodes():

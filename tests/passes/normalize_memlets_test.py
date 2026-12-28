@@ -6,7 +6,9 @@ import pytest
 
 import dace
 from dace import subsets
+from dace.sdfg.state import LoopRegion
 from dace.sdfg.validation import InvalidSDFGEdgeError
+from dace.transformation.interstate import LoopToMap, StateFusionExtended
 from dace.transformation.passes.normalize_memlets import NormalizeMemlets
 
 SUM = "lambda x, y: x + y"
@@ -96,6 +98,37 @@ def test_conflicting_reductions_of_one_element(named):
     expected = np.zeros((3, 3))
     expected[1, 2] = 2
     assert np.array_equal(b, expected)
+
+
+# Reproducer (never remove): LoopToMap compared the source regions of copies that name their source, and made a race
+@pytest.mark.parametrize("named", ["source", "destination"])
+def test_loop_to_map_compares_written_regions(named):
+    """``A[i] = X[i]; A[i + 1] = Y[i]`` writes each element in two iterations."""
+    sdfg = dace.SDFG(f"normalize_loop_to_map_{named}")
+    for name in ("X", "Y", "A"):
+        sdfg.add_array(name, [20], dace.float64)
+    loop = LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    first = loop.add_state(is_start_block=True)
+    for state, source, index in ((first, "X", "i"), (loop.add_state_after(first), "Y", "i + 1")):
+        memlet = dace.Memlet(f"{source}[i] -> [{index}]" if named == "source" else f"A[{index}] -> [i]")
+        state.add_nedge(state.add_read(source), state.add_write("A"), memlet)
+    assert sdfg.apply_transformations(LoopToMap) == 0
+
+
+# Reproducer (never remove): StateFusionExtended missed that a reduction that names its source reads its destination
+@pytest.mark.parametrize("named", ["source", "destination"])
+def test_state_fusion_keeps_a_reduction_after_its_initialization(named):
+    sdfg = dace.SDFG(f"normalize_state_fusion_{named}")
+    sdfg.add_array("X", [5], dace.float64)
+    sdfg.add_array("A", [5], dace.float64)
+    first = sdfg.add_state(is_start_block=True)
+    second = sdfg.add_state_after(first)
+    outputs = {"o": dace.Memlet("A[i]")}
+    first.add_mapped_tasklet("init", dict(i="0:5"), {}, "o = 0", outputs, external_edges=True)
+    memlet = dace.Memlet("X[0:5] -> [0:5]" if named == "source" else "A[0:5] -> [0:5]", wcr=SUM)
+    second.add_nedge(second.add_read("X"), second.add_write("A"), memlet)
+    assert sdfg.apply_transformations(StateFusionExtended) == 0
 
 
 def map_sdfg(name: str) -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.AccessNode]:
@@ -203,6 +236,9 @@ if __name__ == "__main__":
     test_reduction_that_changes_the_shape_is_unchanged()
     test_conflicting_reductions_of_one_element("source")
     test_conflicting_reductions_of_one_element("destination")
+    for named in ("source", "destination"):
+        test_loop_to_map_compares_written_regions(named)
+        test_state_fusion_keeps_a_reduction_after_its_initialization(named)
     test_memlets_through_a_scope_name_the_outer_container()
     test_only_the_inner_edge_describes_the_inner_container()
     test_container_that_passes_through_a_scope_has_no_other_subset()
