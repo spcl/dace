@@ -11,6 +11,7 @@ semantics-breaking hoists.
 import math
 
 import numpy as np
+import pytest
 
 import dace
 from dace import graphlib as nx
@@ -1857,6 +1858,35 @@ def test_a_block_behind_a_break_stays_behind_it():
     assert np.array_equal(out, np.full(8, -7.0))
 
 
+# Reproducer (never remove): LICM hoisted a store out of a map over an empty range
+@pytest.mark.parametrize("transient", [False, True])
+def test_a_visible_store_stays_in_a_map_that_may_be_empty(transient):
+    sdfg = dace.SDFG(f"licm_empty_map_{transient}")
+    sdfg.add_symbol("n", dace.int64)
+    for name in ("a", "b", "c"):
+        sdfg.add_array(name, [1], dace.float64)
+    sdfg.add_array("t", [1], dace.float64, transient=transient)
+    first = sdfg.add_state(is_start_block=True)
+    seed = first.add_tasklet("seed", {}, {"y"}, "y = -7.0")
+    first.add_edge(seed, "y", first.add_write("t"), None, mm.Memlet("t[0]"))
+    state = sdfg.add_state_after(first)
+    entry, exit_node = state.add_map("m", {"i": "0:n"})
+    double = state.add_tasklet("double", {"x"}, {"y"}, "y = 2 * x")
+    t = state.add_access("t")
+    state.add_memlet_path(state.add_read("a"), entry, double, dst_conn="x", memlet=mm.Memlet("a[0]"))
+    state.add_edge(double, "y", t, None, mm.Memlet("t[0]"))
+    state.add_memlet_path(t, exit_node, state.add_write("b"), memlet=mm.Memlet("t[0] -> b[0]"))
+    later = sdfg.add_state_after(state)
+    later.add_nedge(later.add_read("t"), later.add_write("c"), mm.Memlet("t[0]"))
+
+    LoopInvariantCodeMotion().apply_pass(sdfg, {})
+    sdfg.validate()
+    b, c = np.full(1, -7.0), np.zeros(1)
+    values = {} if transient else {"t": np.zeros(1)}
+    sdfg(a=np.ones(1), b=b, c=c, n=0, **values)
+    assert b[0] == -7.0 and c[0] == -7.0
+
+
 if __name__ == "__main__":
     test_the_loop_query_answers_as_the_hoist_does_and_changes_nothing()
     test_the_map_query_answers_as_the_hoist_does_and_changes_nothing()
@@ -1907,3 +1937,5 @@ if __name__ == "__main__":
     test_a_hoisted_read_stays_after_the_write_of_its_data()
     test_a_visible_store_stays_in_a_loop_that_may_make_no_trip()
     test_a_block_behind_a_break_stays_behind_it()
+    test_a_visible_store_stays_in_a_map_that_may_be_empty(False)
+    test_a_visible_store_stays_in_a_map_that_may_be_empty(True)
