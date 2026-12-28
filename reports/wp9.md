@@ -8,6 +8,7 @@ Started from `16242854f` (`fix/base`, after WP0).
 - `ee40d3412` Infer attributes of NumPy type objects, and allow nested SDFGs to use some of the results
 - `10c46abbf` Test return lowering against CPython, and document it
 - `198b230da` Tests: masked selections can be returned
+- `Return without a condition after statements that always return` (`canonical/exits.py`)
 - This report, and the updated `expected_failures.txt`
 
 ## Target design
@@ -61,10 +62,72 @@ Started from `16242854f` (`fix/base`, after WP0).
 
 ## Tests
 
-New: `tests/python_frontend/nextgen/wp9_return_lowering_test.py` (34 programs compared with CPython, each called three
+New: `tests/python_frontend/nextgen/wp9_return_lowering_test.py` (37 programs compared with CPython, each called three
 times, and four tests of structure and loading from a file).
 
 These tests expected an error for a program that now returns the result of CPython. They now compare the result:
 `test_index_boolarr_rhs`, `test_returning_a_data_dependent_shape`, `test_return_arrays_of_different_types`,
 `test_returning_a_mask_gather`, three tests in `advanced_index_lowering_test.py`, and `boolean_selection` in
 `classic_differences_test.py`.
+
+## Verification
+
+- Full probe run, `--compare baseline.jsonl -j 1`: 497 probes, 57 fixed, 0 regressed. One of the 57 is the flaky
+  `integer_array_assign_duplicates_last_wins`. `canonical/exits.py` changed after about 190 probes (return without a
+  condition after a `try` that always returns). The five earlier probes that contain `try` and `return` ran again, with
+  the same status as before.
+- `tests/python_frontend/nextgen` without `differential` ran once, before the tests above were changed and before the
+  last commits: 37 failed, 1237 passed. The files with failures ran again. What is left:
+  - `callback_settings_test.py::test_force_callbacks` (8): BLAS is not installed here.
+  - `object_receiver_test.py` (5): `mpi4py` is not installed here.
+  - Tests that expected an error for valid Python, which were changed (see "Tests"), and most of `gap_closure_test.py`,
+    which was edited during the run and passes now.
+- Not run: the full directory on the final commit, all of
+  `tests/numpy`, all of `tests/python_frontend`, and `tests/passes`.
+- `return_value_test`, `callee_autodetect_test`, `callback_autodetect_test`, `type_statement_test`,
+  `tests/numpy/advanced_indexing_test.py` and `tests/schedule_tree`: 694 passed, 2 failed (no `nvcc`). This run was also
+  before the last change of `exits.py`.
+- `wp9_return_lowering_test.py`, and `boolean_selection` in `classic_differences_test.py`, pass on the final code.
+
+## Probes
+
+Fixed: `return_none_or_array`, `return_none_paths`, `boolean_mask_read__0`, `canonical_pipeline_f8_return_in_try`, and of
+the whole probes in the acceptance list all except `zero_dim_and_numpy_scalars`. Also `boolean_mask_2d_and_where`,
+`concatenate_stack_dynamic`, `runtime_sized_creation`, and 35 other split probes. No probe fails with the three messages of
+return lowering anymore.
+
+Still failing, for a reason outside of return lowering (owners were changed in `expected_failures.txt`):
+
+| Probe | Now | Reason | Owner |
+| --- | --- | --- | --- |
+| `zero_dim_and_numpy_scalars`, `__6` | wrong | `k * 2**30` has the type int64 instead of int32 | WP10 |
+| `int8_wraparound`, `__3` | wrong | `A + 200` for int8 does not raise an `OverflowError` | WP10 |
+| `reduction_result_dtypes` | wrong | `sum(dtype=...)` ignores the type | WP10 |
+| `boolean_mask_keeps_rank` | wrong | `A[m]` loses a dimension of size 1 | WP10 |
+| `shape_attributes` | rejected | C++ error in `B[0].shape == (m, )` | WP10 |
+| `scalar_extraction_types`, `__0` | rejected, wrong | Callbacks receive Python numbers instead of NumPy scalars | WP11 |
+| `slices_and_objects`, `__4` | rejected, wrong | Slice of a Python object; a `slice` is passed as a tuple | WP11 |
+| `class_instances`, `__0`, `__1`, `__3`, `__6` | rejected | `Vec.__init__` is called without arguments | WP11 |
+| `boolean_mask_read` | rejected | `A[~m].shape[0]` has an unknown size (`?`) | WP3 |
+| `ufunc_out_where_kwargs` | rejected | Map without parameters, as in `__3` | WP3 |
+
+Eight of these were `rejected` or `exc-mismatch` and are now `wrong`: the error of return lowering hid a wrong value that
+the program computes.
+
+## Callback counts
+
+Two probes that were `ok` need one more callback (1 to 2): `nan_inf_semantics` and `integer_array_div_by_zero`. Both
+return a tuple inside `with np.errstate(...)`. A context manager can suppress an exception, after which the function
+returns None. The result can thus be a tuple or None, which is one object. Before, this path returned a tuple of None.
+
+## Found, but not fixed
+
+- `with contextlib.suppress(ZeroDivisionError): ... raise ZeroDivisionError` raises the exception: the `with` statement is
+  lowered to calls of `__enter__` and `__exit__` that do not see it (WP8 or WP4).
+- `a[:n]` with `n` larger than the array returns an array of size `n` (WP10, already in the plan).
+- A nested tuple of numbers in a result (`return a, (x, y)`) is an array instead of a tuple, as before (WP2).
+
+## Open questions for the maintainer
+
+- Is an object the right result for `with np.errstate(...): return x` at the end of a program with a type hint? It is
+  correct if an exception is suppressed, but the caller receives a Python number instead of an array.
