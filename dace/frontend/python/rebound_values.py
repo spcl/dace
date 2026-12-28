@@ -19,8 +19,8 @@ function that assigns them:
 after the call:
 
 - Numbers are read again after the call, together with the call if it runs in the Python interpreter.
-- Other values, such as arrays and objects, are a fixed part of the program. Using them is an error. If the program itself
-  contains the assignment, the Python interpreter reads them.
+- Other values, such as arrays and objects, are a fixed part of the program. The statements that use them after the call
+  run in the Python interpreter, which reads the new value.
 - If it is not known what the function assigns, numbers are read again as well, unless they are not expected to change
   (see :mod:`dace.frontend.python.constant_attributes`). For those and all other values that the program uses later, it is
   checked after the call that they did not change.
@@ -48,8 +48,9 @@ import sympy
 import dace
 from dace import dtypes, symbolic, utils
 from dace.config import Config
-from dace.frontend.python import astutils, constant_attributes
+from dace.frontend.python import astutils, constant_attributes, folding
 from dace.frontend.python.call_analysis import (
+    ANY_OBJECT,
     ANYTHING,
     CONTAINERS,
     PLAIN,
@@ -59,13 +60,14 @@ from dace.frontend.python.call_analysis import (
     Scope,
     Source,
     Uses,
+    current_value,
     is_array,
     is_evaluated_when_parsing,
+    leads_to_objects,
     static_attribute,
 )
 from dace.frontend.python.common import DaceSyntaxError, SDFGClosure
 
-_MISSING = object()
 
 
 def _is_number(value: Any) -> bool:
@@ -189,7 +191,7 @@ def is_end_of_check(function: Any) -> bool:
 
 
 def _remember(guard: ValueGuard) -> None:
-    _SAVED.stack.append({value: _current(value) for value in guard.values})
+    _SAVED.stack.append({value: current_value(value) for value in guard.values})
 
 
 def _check(guard: ValueGuard) -> None:
@@ -199,11 +201,31 @@ def _check(guard: ValueGuard) -> None:
     :raises RuntimeError: If a value changed.
     """
     for value, before in _SAVED.stack.pop().items():
-        if not _is_same(before, _current(value)):
+        if not _is_same(before, current_value(value)):
             raise RuntimeError(
                 f'A function that the program "{guard.program}" calls assigned {guard.values[value]}, which the program '
                 f"uses afterwards. {_advice(before)}"
             )
+
+
+class AnalyzedValue:
+    """
+    An object that the analysis of called functions found through an attribute or variable. An entry of the cache key, see
+    :class:`dace.frontend.python.folding.FoldedValue`.
+    """
+
+    def __init__(self, value: ReboundValue) -> None:
+        self.value = value
+        self.key = "analyzed", id(value.owner), value.name
+
+    def __deepcopy__(self, memo: dict) -> "AnalyzedValue":
+        return self
+
+    def fingerprint(self, constants: dict[str, Any] | None = None) -> Any:
+        try:
+            return folding.contents_fingerprint(current_value(self.value))
+        except Exception as error:  # A cell without a value
+            return "error", type(error)
 
 
 def _advice(value: Any) -> str:
@@ -216,25 +238,6 @@ def _advice(value: Any) -> str:
         "Only numbers can change while a program runs. Modify the contents of arrays instead of replacing them, or move "
         "the call out of the program."
     )
-
-
-def _current(value: ReboundValue) -> Any:
-    owner, name = value.owner, value.name
-    if isinstance(owner, types.CellType):
-        return owner.cell_contents
-    if name is None:  # The contents of a container
-        return list(owner.items()) if isinstance(owner, dict) else list(owner)
-    if isinstance(owner, dict):
-        return owner.get(name, _MISSING)
-    if isinstance(owner, (list, collections.deque)):
-        return owner[name] if name < len(owner) else _MISSING
-    result = static_attribute(owner, name, _MISSING)  # Reading it could run other code
-    if isinstance(result, types.MemberDescriptorType):
-        try:
-            return result.__get__(owner)
-        except AttributeError:
-            return _MISSING
-    return result
 
 
 def _is_same(first: Any, second: Any) -> bool:
@@ -333,6 +336,7 @@ class ReboundValueReader(ast.NodeTransformer):
         self.closure = closure
         self.initial = dict.fromkeys(rebound, "a function that runs before this one")
         self.analysis = analysis
+        analysis.add_program(function)
         self.objects = frozenset(objects)
         hints = function.__annotations__ if hasattr(function, "__annotations__") else {}
         #: Arguments that the user declared as constant
@@ -343,8 +347,8 @@ class ReboundValueReader(ast.NodeTransformer):
         self.initialized: dict[str, ast.stmt] = {}
 
         # State while visiting the program
+        self.has_operators = False  #: Whether operators in the program call methods written in Python
         self.rebound: dict[ReboundValue, str] = {}  #: What may have changed, and why
-        self.own: set[ReboundValue] = set()  #: What only the program itself assigns, and not a called function
         self.points: dict[_Point, None] = {}  #: The points that may have run since the values were read
         self.is_refreshed = False  #: Whether one of the points always runs before the current statement
         self.statement: ast.stmt | None = None  #: The statement to which the point of a call belongs
@@ -365,8 +369,7 @@ class ReboundValueReader(ast.NodeTransformer):
         self.scope = Scope(self.function, self.source, values, self.analysis, is_program=True)
         self.rebound, self.points, self.is_refreshed = dict(self.initial), {}, False
         uses = self.analysis.assigned(function.body, self.scope)
-        called = self.analysis.total(Uses(callees=uses.callees)).assigned
-        self.own = uses.assigned.keys() - called.keys() - self.initial.keys()
+        self.has_operators = self.analysis.has_operators(function.body, self.scope)
         if self.initial or uses.assigned or uses.callees:
             function.body = self._visit_body(function.body)
         return tree
@@ -419,9 +422,12 @@ class ReboundValueReader(ast.NodeTransformer):
         if self.reads_directly:  # Within a statement that has a point itself
             return [self.visit(node)]
         self.statement, self.has_changed = node, False
-        if isinstance(node, (ast.If, ast.While, ast.With)) or isinstance(node, ast.For) and not self._is_map(node):
+        is_compound = isinstance(node, (ast.If, ast.While, ast.With))
+        is_compound |= isinstance(node, ast.For) and not self._is_map(node)
+        has_implicit_calls = isinstance(node, (ast.If, ast.While, ast.For)) and self._has_implicit_calls(node)
+        if is_compound and not has_implicit_calls:
             return self._visit_compound(node)
-        if isinstance(node, (ast.For, ast.Try, ast.Match, ast.AsyncFor, ast.AsyncWith)):
+        if has_implicit_calls or isinstance(node, (ast.For, ast.Try, ast.Match, ast.AsyncFor, ast.AsyncWith)):
             assigned = self._assigned_in([node])
             if assigned:
                 self._change(assigned)
@@ -545,7 +551,7 @@ class ReboundValueReader(ast.NodeTransformer):
                 yield node
 
     def _visit_with(self, node: ast.With) -> list[ast.stmt]:
-        if any(value is dace.tasklet for item in node.items for value in self.scope.objects(item.context_expr)):
+        if any(value is dace.tasklet for item in node.items for value in self.analysis.objects_in_program(item.context_expr, self.scope)):
             self._visit_fixed(node)
             return [node]
         assigned = self._assigned_in([ast.With(items=node.items, body=[])])
@@ -561,7 +567,7 @@ class ReboundValueReader(ast.NodeTransformer):
 
     def _is_map(self, node: ast.For) -> bool:
         parts = (each for each in ast.walk(node.iter) if isinstance(each, (ast.Name, ast.Attribute)))
-        return any(value is dace.map for each in parts for value in self.scope.objects(each))
+        return any(value is dace.map for each in parts for value in self.analysis.objects_in_program(each, self.scope))
 
     def _visit_fixed(self, node: ast.AST) -> ast.AST:
         """Visits explicit dataflow, which cannot call Python functions."""
@@ -576,7 +582,7 @@ class ReboundValueReader(ast.NodeTransformer):
             for decorator in node.decorator_list
             for each in ast.walk(decorator)
             if isinstance(each, ast.expr)
-            for value in self.scope.objects(each)
+            for value in self.analysis.objects_in_program(each, self.scope)
         )
         if is_dataflow:
             return self._visit_fixed(node)
@@ -603,8 +609,25 @@ class ReboundValueReader(ast.NodeTransformer):
 
     visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = _visit_comprehension
 
+    def _visit_operator(self, node: ast.expr) -> ast.expr:
+        node = self.generic_visit(node)
+        if self.has_operators:
+            assigned = self.analysis.add_operators(node, self.scope).assigned
+            if assigned:
+                self._change(assigned)
+        return node
+
+    visit_BinOp = visit_UnaryOp = visit_Compare = visit_BoolOp = visit_IfExp = _visit_operator
+    visit_FormattedValue = visit_Starred = _visit_operator
+
+    def _has_implicit_calls(self, node: ast.stmt) -> bool:
+        """Whether the header of a loop or condition calls special methods that assign values."""
+        return self.has_operators and bool(self.analysis.add_operators(node, self.scope).assigned)
+
     def visit_Assign(self, node: ast.Assign) -> ast.Assign:
         node.value = self.visit(node.value)
+        if self._has_implicit_calls(node):
+            self._change(self.analysis.add_operators(node, self.scope).assigned)
         node.targets = [self._visit_target(target) for target in node.targets]
         return node
 
@@ -639,7 +662,7 @@ class ReboundValueReader(ast.NodeTransformer):
 
         if hasattr(node.func, "rebound_value") or is_evaluated_when_parsing(node, self.scope):
             return node
-        functions = self.scope.objects(node.func)
+        functions = self.analysis.objects_in_program(node.func, self.scope)
         is_unroll = any(function is dace.unroll for function in functions)
         # Functions that run in the interpreter look up their name and their arguments when they run
         is_compiled = any(static_attribute(type(each), "__sdfg__") is not None for each in functions)
@@ -660,15 +683,34 @@ class ReboundValueReader(ast.NodeTransformer):
         relevant = self.rebound.keys() & total.read
         if ANYTHING in self.rebound and (total.read or later):
             relevant.add(ANYTHING)
+            relevant.update(self._possibly_assigned(total.read | later).values())
         if relevant:
             node.rebound_values = getattr(node, "rebound_values", frozenset()) | relevant
             guards = {point.guard: later for point in self.points}
             node.rebound_guards = getattr(node, "rebound_guards", ()) + tuple(guards.items())
             if isinstance(node.func, ast.Constant) and isinstance(node.func.value, DaceProgram):
                 self._specialize(node)
+        if ANYTHING not in total.assigned:
+            changed = [value for value in total.read & self.rebound.keys() if leads_to_objects(value)]
+            if changed or total.read and ANYTHING in self.rebound and any(map(leads_to_objects, total.read)):
+                # The analysis only knows the objects that existed when the program was parsed
+                place = self.rebound.get(changed[0] if changed else ANYTHING)
+                total.assigned[ANYTHING] = f"{place}, so that another function could change any of them"
+            else:
+                self._record_objects(total)
         if total.assigned:
             self._change(total.assigned)
         return node
+
+    def _record_objects(self, uses: Uses) -> None:
+        """
+        Adds the objects that called functions use to the cache key of the program. If one of them is replaced by another
+        object, the functions can change other attributes.
+        """
+        for value in uses.read:
+            if leads_to_objects(value):
+                entry = AnalyzedValue(value)
+                self.closure.folded.setdefault(entry.key, entry)
 
     def _specialize(self, node: ast.Call) -> None:
         """Compiles an already resolved program such that it reads the values that may have changed before this call."""
@@ -693,7 +735,7 @@ class ReboundValueReader(ast.NodeTransformer):
             return (
                 node if isinstance(node, ast.Constant) or is_function and hasattr(node, "oldnode") else self.visit(node)
             )
-        values = self.scope.objects(node)
+        values = self.analysis.objects_in_program(node, self.scope)
         if is_compiled or any(map(is_array, values)) or all(map(_is_number, values)):
             return self.visit(node)
         reads = self._reads(node, contents=not is_function)
@@ -726,7 +768,7 @@ class ReboundValueReader(ast.NodeTransformer):
         if not changed and (not reads or ANYTHING not in self.rebound):
             return self._visit_parts(node)
 
-        values = self.scope.objects(node)
+        values = self.analysis.objects_in_program(node, self.scope)
         if all(map(_is_static, values)):
             return node
         expression, root = self._constant_path(node)
@@ -734,25 +776,36 @@ class ReboundValueReader(ast.NodeTransformer):
             values = self._evaluated(node)
         if changed:
             self._check_annotations(node, reads, changed)
+        possibly_assigned = self._possibly_assigned(reads)
+        if not any(constant_attributes.is_annotated_as_constant(value) for value in reads):
+            changed = changed or set(possibly_assigned.values())
         is_constant = not changed and self._is_constant(node, reads)
         if len(values) == 1 and _is_number(values[0]) and root is not None and not self.is_fixed and not is_constant:
             return self._read_number(node, expression, root, values[0])
         if self._is_local(node):
             return self._visit_parts(node)  # For example, the variable of a loop that is not unrolled yet
-        if changed and changed <= self.own and root is not None and not self.is_fixed:
-            return self._read(node, expression, root, None)  # The interpreter runs the assignment as well
+        if changed and not self.is_fixed:  # The interpreter uses the current object
+            if root is not None:
+                return self._read(node, expression, root, None)
+            if isinstance(node, (ast.Attribute, ast.Subscript)):  # An item whose index is only known at run time
+                expression, root = self._constant_path(node.value)
+                if root is not None:
+                    if isinstance(node, ast.Subscript):
+                        node.slice = self.visit(node.slice)
+                    node.value = self._read(node.value, expression, root, None)
+                    return node
         if changed:
             source, place = astutils.unparse(node), self.rebound[next(iter(changed))]
             advice = (
                 "Assign it to a variable first."
                 if self.is_fixed and all(map(_is_number, values))
-                else "Modify the contents of arrays instead of replacing them, or move the call out of the program."
+                else "Explicit dataflow and unrolled loops cannot use other values."
             )
             raise DaceSyntaxError(
                 None,
                 node,
                 f'The program uses "{source}" after a function call that changes it: {place}. '
-                f"Only numbers can change while a program runs. {advice}",
+                f"{advice}",
             )
         for value in reads:
             description = describe_fixed_value(value, include_numbers=is_constant)
@@ -763,6 +816,14 @@ class ReboundValueReader(ast.NodeTransformer):
         return self._visit_parts(node, is_checked=True)
 
     visit_Attribute = visit_Subscript = visit_Name
+
+    def _possibly_assigned(self, reads: Iterable[ReboundValue]) -> dict[ReboundValue, ReboundValue]:
+        """
+        The attributes whose names are assigned in an object that the analysis does not know, with the assignments (see
+        :data:`dace.frontend.python.call_analysis.ANY_OBJECT`).
+        """
+        candidates = {value: ReboundValue(ANY_OBJECT, value.name) for value in reads if _is_attribute(value)}
+        return {value: assigned for value, assigned in candidates.items() if assigned in self.rebound}
 
     def _is_constant(self, node: ast.expr, reads: set[ReboundValue]) -> bool:
         """
@@ -833,7 +894,7 @@ class ReboundValueReader(ast.NodeTransformer):
         :return: The new expression and its only name, which is None if a part of the expression is not known.
         """
         if isinstance(node, ast.Name):
-            values = self.scope.objects(node)
+            values = self.analysis.objects_in_program(node, self.scope)
             single = self.source.assignments[node.id] <= 1 or node.id in self.source.outer_names
             is_known = single and len(values) == 1 and values[0] is not UNKNOWN and values[0] is not PLAIN
             return ast.Name(id=node.id, ctx=ast.Load()), node.id if is_known else None
@@ -853,7 +914,11 @@ class ReboundValueReader(ast.NodeTransformer):
             reads = self._reads(node)
             reason = next((place for value, place in self.rebound.items() if value in reads or value == ANYTHING), "")
             self.conditions[node.lineno, astutils.unparse(node)] = reason
-        read = self._read(node, expression, root, _number_type(node, self.scope, value))
+        number_type = _number_type(node, self.scope, value)
+        assigned = (self.analysis.assigned_numbers.get(each, {}).values() for each in self._reads(node))
+        if not all(_fits(number, number_type) for numbers_of_value in assigned for number in numbers_of_value):
+            return self._read(node, expression, root, None)  # Python uses numbers of different types
+        read = self._read(node, expression, root, number_type)
         if self.reads_directly or self.has_changed:
             return read
         name = f"__value_{read.func.id.removeprefix('__read_')}"
@@ -929,6 +994,10 @@ def _module_name(value: Any) -> str:
     return str(name).partition(".")[0]
 
 
+def _is_attribute(value: ReboundValue) -> bool:
+    return isinstance(value.name, str) and not isinstance(value.owner, (types.CellType, *CONTAINERS))
+
+
 def _is_static(value: Any) -> bool:
     """Whether programs refer to a value by its name, and it is not expected to change."""
     if isinstance(value, (types.ModuleType, type, types.FunctionType, types.BuiltinFunctionType, types.MethodType)):
@@ -958,6 +1027,6 @@ def describe_fixed_value(value: ReboundValue, include_numbers: bool = False) -> 
         static = static_attribute(type(owner), name)
         if hasattr(type(static), "__get__") and not isinstance(static, types.MemberDescriptorType):
             return None  # Methods, and properties, whose values can be new objects
-        return None if is_variable(_current(value)) else f'"{type(owner).__name__}.{name}"'
-    current = _current(value)
+        return None if is_variable(current_value(value)) else f'"{type(owner).__name__}.{name}"'
+    current = current_value(value)
     return None if is_variable(current) or _is_static(current) else f'"{name}"'

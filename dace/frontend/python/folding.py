@@ -16,7 +16,6 @@ import collections
 import enum
 import functools
 import numbers
-import operator
 import sys
 import types
 from collections.abc import Callable, Hashable, Iterable, Iterator
@@ -332,7 +331,7 @@ def _is_pure(function: Any) -> bool:
         if function.__module__ == "builtins" or issubclass(function, (enum.Enum, numbers.Number, tuple, numpy.generic)):
             return True
         return _is_in_modules(function.__module__, _PURE_MODULES)
-    if isinstance(function, types.BuiltinFunctionType) and not isinstance(function.__self__, types.ModuleType | None):
+    if isinstance(function, types.BuiltinFunctionType) and not isinstance(function.__self__, (types.ModuleType, type(None))):
         owner = function.__self__
         if isinstance(owner, _CONTAINERS):
             return function.__name__ in _PURE_METHODS
@@ -360,6 +359,48 @@ def _calls(node: ast.AST) -> Iterator[ast.Call]:
     return (each for each in ast.walk(node) if isinstance(each, ast.Call))
 
 
+_PATHS = (ast.Name, ast.Attribute, ast.Subscript)
+#: Built-in functions that do not use special methods of their arguments
+_INSPECTING_BUILTINS = (callable, getattr, hasattr, isinstance, issubclass, type)
+
+
+def _operands(node: ast.AST) -> Iterator[ast.expr]:
+    """The operands of all operators in an expression that are not the result of another operator."""
+    for each in ast.walk(node):
+        operands: list[ast.expr] = []
+        if isinstance(each, ast.BinOp):
+            operands = [each.left, each.right]
+        elif isinstance(each, ast.UnaryOp):
+            operands = [each.operand]
+        elif isinstance(each, ast.BoolOp):
+            operands = each.values
+        elif isinstance(each, ast.Compare) and not all(isinstance(op, (ast.Is, ast.IsNot)) for op in each.ops):
+            operands = [each.left, *each.comparators]
+        yield from (each for each in operands if isinstance(each, _PATHS))
+
+
+#: The special methods of operators and conditions
+_OPERATOR_METHODS = frozenset(
+    {f"__{prefix}{name}__" for prefix in ("", "r") for name in ("add", "sub", "mul", "matmul", "truediv", "floordiv")}
+    | {f"__{prefix}{name}__" for prefix in ("", "r") for name in ("mod", "pow", "lshift", "rshift", "and", "or", "xor")}
+    | {"__bool__", "__len__", "__neg__", "__pos__", "__invert__", "__contains__", "__iter__", "__getitem__"}
+    | {"__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"}
+)
+
+
+def has_special_methods(value: Any) -> bool:
+    """Whether operators or conditions with an object run a method that the user wrote."""
+    for cls in type(value).__mro__:
+        if _is_in_modules(cls.__module__, ("builtins", "typing", *_PURE_MODULES)):
+            continue
+        for name in _OPERATOR_METHODS & vars(cls).keys():
+            method = vars(cls)[name]
+            # The module ``dataclasses`` creates methods without a source file
+            if isinstance(method, types.FunctionType) and not method.__code__.co_filename.startswith("<"):
+                return True
+    return False
+
+
 def evaluate_pure(node: ast.AST, values: dict[str, Any]) -> Any:
     """
     Like :func:`dace.frontend.python.astutils.evalnode`, but does not call functions that could have side effects or
@@ -375,6 +416,14 @@ def evaluate_pure(node: ast.AST, values: dict[str, Any]) -> Any:
                 raise SyntaxError
         for call in _calls(node):
             # The function itself can be the result of a call, which is checked as well
-            if any(True for _ in _calls(call.func)) or not _is_pure(astutils.evalnode(call.func, values)):
+            if next(_calls(call.func), None) is not None or not _is_pure(astutils.evalnode(call.func, values)):
+                raise SyntaxError
+            arguments = [*call.args, *(each.value for each in call.keywords)]
+            if astutils.evalnode(call.func, values) not in _INSPECTING_BUILTINS:
+                for argument in arguments:
+                    if isinstance(argument, _PATHS) and has_special_methods(astutils.evalnode(argument, values)):
+                        raise SyntaxError
+        for operand in _operands(node):
+            if has_special_methods(astutils.evalnode(operand, values)):
                 raise SyntaxError
     return astutils.evalnode(node, values)

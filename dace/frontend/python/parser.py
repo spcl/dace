@@ -607,7 +607,8 @@ class DaceProgram(pycommon.SDFGConvertible):
         result = key()
         if self._cache.has(result):
             entry = self._cache.get(result)
-            if entry.closure is not None and entry.closure is not latest:
+            # The closures of function arguments were just resolved again (see :meth:`_refresh_function_args`)
+            if entry.closure is not None and entry.closure is not latest and not self.resolver.function_args:
                 self._set_closure(*entry.closure)
             return result, entry
         tried = {self._evaluated_names()}
@@ -615,6 +616,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             if entry.closure is None or len(tried) > _MAX_CLOSURES:
                 continue
             self._set_closure(*entry.closure)
+            self._refresh_function_args(constant_args, specified)
             names = self._evaluated_names()
             if names in tried:
                 continue
@@ -622,7 +624,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             other = key()
             if self._cache.has(other):
                 entry = self._cache.get(other)
-                if entry.closure is not None:
+                if entry.closure is not None and not self.resolver.function_args:
                     self._set_closure(*entry.closure)
                 return other, entry
         if latest is not None:

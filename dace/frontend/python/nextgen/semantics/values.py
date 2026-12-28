@@ -17,6 +17,7 @@ import sympy
 
 from dace import dtypes, symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.folding import has_special_methods
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 
 
@@ -122,6 +123,8 @@ def evaluate_operator(node: ast.BinOp | ast.Compare, operands: list[Any]) -> Any
     :param operands: The values of the operands.
     :raises UnsupportedFeatureError: If Python raises an error, which the program then does when it runs.
     """
+    if any(map(has_special_methods, operands)):
+        raise UnsupportedFeatureError("Only Python can run operators of an object", node=node, category="operator")
     names = [f"operand{index}" for index in range(len(operands))]
     expressions = [ast.Name(id=name, ctx=ast.Load()) for name in names]
     if isinstance(node, ast.BinOp):

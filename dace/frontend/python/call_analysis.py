@@ -5,9 +5,12 @@ Finds out from the source code of Python functions which attributes, global vari
 The analysis follows calls to other functions, and resolves expressions such as ``self.model.scale`` to the objects that
 exist when a program is parsed. It never runs code of these objects. Anything that it does not understand makes a
 function *opaque*, i.e., the function could change everything: functions without Python source code, calls of objects that
-are only known at run time, and functions such as ``setattr`` and ``globals``.
+are only known at run time, functions such as ``setattr`` and ``globals``, and packages that do not belong to the program.
+The same applies if an assignment refers to an object that is not known, if an error occurs, and if the program calls too
+many functions.
 
-Python can also run code implicitly, e.g., for operators, iteration and ``__getattr__``. This is not taken into account.
+The result can only prove that a call does *not* change a value, which then remains a constant in the program. All other
+values are read again after the call (see :mod:`dace.frontend.python.rebound_values`).
 """
 
 import ast
@@ -18,7 +21,10 @@ import contextlib
 import functools
 import inspect
 import numbers
+import os
+import site
 import sys
+import sysconfig
 import types
 import typing
 import weakref
@@ -30,7 +36,8 @@ import numpy
 
 from dace.frontend.python import astutils
 
-#: Modules whose functions do not assign attributes or global variables that programs use
+#: Modules whose functions do not assign attributes or global variables that programs use, unless they call methods of
+#: the objects that they receive
 _LIBRARIES = (sys.stdlib_module_names | {"cupy", "dace", "mpi4py", "numpy", "scipy", "sympy", "torch"}) - {
     "ctypes",
     "gc",
@@ -39,22 +46,109 @@ _LIBRARIES = (sys.stdlib_module_names | {"cupy", "dace", "mpi4py", "numpy", "sci
     "runpy",
 }
 
-#: Modules whose functions never return an object that belongs to the program
-_VALUE_LIBRARIES = _LIBRARIES - {
-    "asyncio",
-    "builtins",
-    "collections",
-    "concurrent",
-    "contextlib",
-    "copy",
-    "functools",
-    "itertools",
-    "operator",
-    "queue",
-    "threading",
-    "types",
-    "weakref",
+#: Modules whose functions return numbers, arrays and other values of their own, unless they receive an object of the
+#: program. The types that they define cannot contain such objects either.
+_VALUE_MODULES = frozenset(
+    {"cmath", "cupy", "dace", "datetime", "json", "logging", "math", "mpi4py", "numpy", "os", "posix", "posixpath"}
+    | {"random", "re", "scipy", "statistics", "sympy", "time"}
+)
+
+#: Where packages are installed that do not belong to the program
+_INSTALLED = tuple(
+    {
+        os.path.join(sysconfig.get_path(name), "")
+        for name in ("purelib", "platlib", "stdlib")
+        if sysconfig.get_path(name) is not None
+    }
+    | {os.path.join(directory, "") for directory in site.getsitepackages() if directory}
+    | {os.path.join(site.getusersitepackages(), "")}
+)
+
+#: The special methods that built-in functions call. All other built-in functions could call any of them.
+_CONVERSIONS = ("__str__", "__repr__", "__format__")
+_ITERATION = ("__iter__", "__next__", "__getitem__", "__len__")
+_TRUTH = ("__bool__", "__len__")
+_METHODS_OF_BUILTINS: dict[Any, tuple[str, ...]] = {
+    abs: ("__abs__",),
+    bool: _TRUTH,
+    callable: (),
+    float: ("__float__", "__index__"),
+    getattr: ("__getattribute__", "__getattr__"),
+    hasattr: ("__getattribute__", "__getattr__"),
+    hash: ("__hash__",),
+    id: (),
+    int: ("__int__", "__index__", "__trunc__"),
+    isinstance: (),
+    issubclass: (),
+    iter: _ITERATION,
+    len: ("__len__",),
+    next: ("__next__",),
+    object: (),
+    print: _CONVERSIONS,
+    repr: _CONVERSIONS,
+    str: _CONVERSIONS,
+    super: (),
+    type: (),
 }
+#: Built-in functions that iterate over their arguments, and the special methods of the elements that they call
+_ITERATING_BUILTINS: dict[Any, tuple[str, ...]] = {
+    all: _TRUTH,
+    any: _TRUTH,
+    dict: ("__hash__", "__eq__"),
+    enumerate: (),
+    filter: _TRUTH,
+    frozenset: ("__hash__", "__eq__"),
+    list: (),
+    map: (),
+    max: ("__lt__", "__gt__"),
+    min: ("__lt__", "__gt__"),
+    reversed: ("__reversed__",),
+    set: ("__hash__", "__eq__"),
+    sorted: ("__lt__", "__gt__"),
+    sum: ("__add__", "__radd__"),
+    tuple: (),
+    zip: (),
+}
+
+#: The special methods of operators
+_OPERATORS: dict[type[ast.AST], tuple[str, ...]] = {
+    **{
+        kind: (f"__{name}__", f"__r{name}__", f"__i{name}__")
+        for kind, name in {
+            ast.Add: "add",
+            ast.BitAnd: "and",
+            ast.BitOr: "or",
+            ast.BitXor: "xor",
+            ast.Div: "truediv",
+            ast.FloorDiv: "floordiv",
+            ast.LShift: "lshift",
+            ast.MatMult: "matmul",
+            ast.Mod: "mod",
+            ast.Mult: "mul",
+            ast.Pow: "pow",
+            ast.RShift: "rshift",
+            ast.Sub: "sub",
+        }.items()
+    },
+    ast.Eq: ("__eq__",),
+    ast.NotEq: ("__ne__", "__eq__"),
+    ast.Lt: ("__lt__", "__gt__"),
+    ast.Gt: ("__gt__", "__lt__"),
+    ast.LtE: ("__le__", "__ge__"),
+    ast.GtE: ("__ge__", "__le__"),
+    ast.Is: (),
+    ast.IsNot: (),
+    ast.In: ("__contains__", "__eq__", *_ITERATION),
+    ast.NotIn: ("__contains__", "__eq__", *_ITERATION),
+    ast.Not: _TRUTH,
+    ast.USub: ("__neg__",),
+    ast.UAdd: ("__pos__",),
+    ast.Invert: ("__invert__",),
+}
+#: Special methods that only run when an object is created or deleted, or when a class is defined
+_LIFECYCLE = frozenset(
+    {"__init__", "__new__", "__post_init__", "__del__", "__init_subclass__", "__set_name__", "__class_getitem__"}
+)
 
 #: Functions that can access anything
 _OPAQUE_FUNCTIONS = (setattr, delattr, globals, locals, vars, exec, eval, __import__)
@@ -105,7 +199,13 @@ _READONLY_CONTAINERS = (
 _MAX_ROUNDS = 20  #: How often variables that depend on each other are evaluated
 _MAX_DEPTH = 4  #: Objects that a function creates within other such objects
 _MAX_CANDIDATES = 256  #: Objects that one expression can refer to, such as the variable of a loop over a list
-_MAX_CALLEES = 20000  #: Functions that one function can call
+_MAX_CALLEES = 1000  #: Functions that one function can call
+_MAX_CALL_DEPTH = 24  #: Nested calls that are followed to find out what a function returns
+_MAX_WORK = 5000  #: Functions that are analyzed to answer one question about a program
+
+
+#: Methods that the module ``dataclasses`` creates
+_GENERATED_METHODS = ("__init__", "__repr__", "__eq__", "__hash__", "__lt__", "__le__", "__gt__", "__ge__")
 
 
 class _Marker:
@@ -208,6 +308,10 @@ class _Row(list):
         super().__init__(value for each in self.positions for value in each)
 
 
+class _Escaped(_Contents):
+    """What a function may add to a container that is one of its arguments. The value is the function."""
+
+
 class _Entered(_Contents):
     """The variable of a ``with`` statement."""
 
@@ -230,6 +334,9 @@ class ReboundValue:
 #: Stands for all attributes and global variables, which opaque functions may assign
 ANYTHING = ReboundValue(_Marker("anything"))
 
+#: The owner of an attribute that is assigned to an unknown object, in addition to :data:`ANYTHING`
+ANY_OBJECT = _Marker("any object")
+
 #: Stands for the index of an item in a container that changes, to find programs that use the entire container
 SOME_ITEM = "[...]"
 
@@ -244,6 +351,51 @@ def _item_of(container: Any, index: str | int | None) -> ReboundValue:
 def _member_of(owner: Any, name: str) -> ReboundValue:
     # Functions refer to the attributes of their module as global variables
     return ReboundValue(vars(owner) if isinstance(owner, types.ModuleType) else owner, name)
+
+
+def current_value(value: ReboundValue) -> Any:
+    """What an attribute or variable refers to now, or an object without other meaning if it does not exist."""
+    owner, name = value.owner, value.name
+    if isinstance(owner, types.CellType):
+        return owner.cell_contents
+    if name is None:  # The contents of a container
+        return list(owner.items()) if isinstance(owner, dict) else list(owner)
+    if isinstance(owner, dict):
+        return owner.get(name, _MISSING)
+    if isinstance(owner, (list, collections.deque)):
+        return owner[name] if isinstance(name, int) and -len(owner) <= name < len(owner) else _MISSING
+    result = static_attribute(owner, name, _MISSING)  # Reading it could run other code
+    if isinstance(result, types.MemberDescriptorType):
+        try:
+            return result.__get__(owner)
+        except AttributeError:
+            return _MISSING
+    return result
+
+
+def leads_to_objects(value: ReboundValue) -> bool:
+    """
+    Whether an attribute or variable refers to an object with attributes, or to a container that can have such objects.
+    What a function changes then depends on which object this is.
+    """
+    if value == ANYTHING or value.name == SOME_ITEM or isinstance(value.owner, _Marker):
+        return False
+    try:
+        remaining, count = [current_value(value)], 0
+    except ValueError:  # A variable without a value yet, which is an unknown object
+        return False
+    while remaining:
+        current = remaining.pop()
+        if isinstance(current, (list, tuple, dict, set, frozenset, collections.deque)):
+            count += len(current)
+            if not isinstance(current, (tuple, frozenset)) and not current or count > _MAX_CANDIDATES:
+                return True
+            remaining += current.values() if isinstance(current, dict) else current
+        elif current is _MISSING or isinstance(current, (types.ModuleType, type)):
+            continue
+        elif not _is_plain(current):
+            return True
+    return False
 
 
 def is_array(value: Any) -> bool:
@@ -264,6 +416,11 @@ def _module_of(value: Any) -> str:
         return str(value.__globals__.get("__name__", "")).partition(".")[0]
     module = value.__module__ if isinstance(value, type) else getattr(value, "__module__", None)
     return module.partition(".")[0] if isinstance(module, str) else ""
+
+
+def _is_installed(function: types.FunctionType) -> bool:
+    """Whether a function is part of an installed package."""
+    return function.__code__.co_filename.startswith(_INSTALLED)
 
 
 def _belongs_to_library(value: Any, libraries: frozenset[str] = _LIBRARIES) -> bool:
@@ -304,6 +461,8 @@ class Source:
     #: What is added to a list or another container after creating it, e.g., with ``values.append(x)``
     added: dict[str, list[ast.expr]] = field(default_factory=dict)
     hints: dict[str, ast.expr] = field(default_factory=dict)  #: The type hints of parameters
+    #: What is assigned to the names in ``global`` and ``nonlocal`` statements
+    outer_values: dict[str, list[ast.expr | None]] = field(default_factory=dict)
     #: What is assigned to an attribute, by the target of the assignment
     attribute_values: dict[ast.Attribute, ast.expr | None] = field(default_factory=dict)
     is_program: bool = False  #: Whether functions within this function are a part of it
@@ -329,7 +488,7 @@ class Source:
             elif isinstance(node, ast.Nonlocal):  # Nested functions can also assign variables of this function
                 result.outer_names.update(name for name in node.names if name in code.co_freevars)
         for name in result.outer_names:
-            result.assigned.pop(name, None)
+            result.outer_values[name] = result.assigned.pop(name, [])
         return result
 
     def _bind(self, target: ast.expr, value: ast.expr | None, recorded: set[ast.Name]) -> None:
@@ -352,6 +511,10 @@ class Source:
                     self._bind(element, part if value is not None else None, recorded)
 
     def _add_contents(self, node: ast.AST) -> None:
+        if isinstance(node, ast.Call):  # The function can add objects to a container that it receives
+            for argument in (*node.args, *(each.value for each in node.keywords)):
+                if isinstance(argument, ast.Name):
+                    self.added.setdefault(argument.id, []).append(_Escaped(node.func))
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -521,7 +684,7 @@ def _attribute(owner: Any, name: str) -> Any:
         except (AttributeError, TypeError):  # For example, a slot without a value
             return UNKNOWN
     # Extension modules can have their own types of methods
-    return PLAIN if not isinstance(owner, type) and _belongs_to_library(owner, _VALUE_LIBRARIES) else UNKNOWN
+    return PLAIN if not isinstance(owner, type) and _belongs_to_library(owner, _VALUE_MODULES) else UNKNOWN
 
 
 class Scope:
@@ -599,6 +762,8 @@ class Scope:
             operands = [node.left, node.right] if isinstance(node, ast.BinOp) else [node.operand]
             values = [value for each in operands for value in self.objects(each)]
             if any(isinstance(value, (list, tuple)) for value in values):  # ``[x] * n`` or ``values + [x]``
+                if isinstance(node.op, ast.Mult):  # The number of repetitions is not an element
+                    operands = [each for each in operands if not all(map(_is_plain, self.objects(each)))]
                 result = [self._literal(node, [element for each in operands for element in self._elements(each)])]
             else:
                 result = [PLAIN if all(value is SOME_ARRAY or _is_plain(value) for value in values) else UNKNOWN]
@@ -624,6 +789,9 @@ class Scope:
             result = list(self.objects(node.value))
         elif isinstance(node, _Entered):
             result = [PLAIN if value is PLAIN else UNKNOWN for value in self.objects(node.value)]
+        elif isinstance(node, _Escaped):
+            functions = self.objects(node.value)
+            result = [] if all(_keeps_arguments(function) for function in functions) else [UNKNOWN]
         elif isinstance(node, _Contents):
             result = self._elements(node.value)
         elif isinstance(node, _Element):
@@ -839,7 +1007,7 @@ class Scope:
             return owner.positions[position] if is_known else owner
         if isinstance(owner, dict) or type(owner) in (list, tuple, collections.deque):
             if self.analysis.is_literal(owner):  # Only the possible elements are known
-                return (owner.values() if isinstance(owner, dict) else owner) or (PLAIN,)
+                return (owner.values() if isinstance(owner, dict) else owner) or self.analysis.missing_elements(owner)
             position = self.constant_index(index)
             if position is None:  # Any of them
                 return owner.values() if isinstance(owner, dict) else owner
@@ -871,6 +1039,9 @@ class Scope:
         values = self.objects(node)
         for value in values:
             if value is None or value is NOTHING:
+                continue
+            if self.analysis.is_literal(value) and not value:
+                result += self.analysis.missing_elements(value)
                 continue
             if isinstance(value, dict):
                 result += value.values()  # The keys are values that cannot change
@@ -909,7 +1080,9 @@ class Scope:
             elif any(function is each for each in _OPAQUE_FUNCTIONS):
                 result.append(UNKNOWN)
             elif isinstance(function, type) and function in _FRESH_CONTAINERS:
-                result.append(self._literal(node, [value for each in node.args for value in self._elements(each)]))
+                values = [value for each in node.args for value in self._elements(each)]
+                values += [value for each in node.keywords for value in self.objects(each.value)]
+                result.append(self._literal(node, values))
             elif (function is max or function is min) and len(node.args) > 1:
                 result += [value for each in node.args for value in self.objects(each)]
             elif any(function is each for each in _SELECTING_FUNCTIONS):
@@ -938,9 +1111,21 @@ class Scope:
                 if function.__name__ == "items" and isinstance(owner, dict):
                     values = [self._row(node, [(key,), (value,)]) for key, value in owner.items()]
                 is_iterator = function.__name__ in ("copy", "items", "values")
-                result += [self._literal(node, values)] if is_iterator else [*values, PLAIN]
-            elif _belongs_to_library(function, _VALUE_LIBRARIES) or _is_plain_builtin(function):
+                if not values:
+                    values = self.analysis.missing_elements(owner) if self.analysis.is_literal(owner) else [PLAIN]
+                if function.__name__ == "get":  # The default, which is None if it is not given
+                    values = [*values, *(self.objects(node.args[1]) if len(node.args) > 1 else [NOTHING])]
+                    result += values
+                else:
+                    result += [self._literal(node, values)] if is_iterator else [*values, PLAIN]
+            elif _is_plain_builtin(function):
                 result.append(PLAIN)
+            elif _belongs_to_library(function, _VALUE_MODULES):
+                arguments = (*node.args, *(each.value for each in node.keywords))
+                receiver = getattr(function, "__self__", None)
+                is_plain = receiver is None or isinstance(receiver, (types.ModuleType, type)) or _is_plain(receiver)
+                is_plain = is_plain and all(self._is_plain(value) for each in arguments for value in self.objects(each))
+                result.append(PLAIN if is_plain else UNKNOWN)
             elif isinstance(function, types.FunctionType) and function.__globals__ is vars(contextlib):
                 result.append(PLAIN)  # The result of a ``@contextlib.contextmanager``
             elif isinstance(function, (types.FunctionType, types.MethodType, _LocalFunction)):
@@ -948,6 +1133,13 @@ class Scope:
             else:
                 result.append(UNKNOWN)
         return result
+
+    def _is_plain(self, value: Any, depth: int = 0) -> bool:
+        """Whether an object and its elements do not lead to objects of the program."""
+        if isinstance(value, (list, tuple, dict, set, frozenset, collections.deque)):
+            elements = value.values() if isinstance(value, dict) else value
+            return depth < _MAX_DEPTH and all(self._is_plain(each, depth + 1) for each in elements)
+        return value is SOME_ARRAY or _is_plain(value)
 
     def value_of_name(self, name: str) -> ReboundValue | None:
         """What an assignment to a variable outside of the function changes, or None for other names."""
@@ -974,7 +1166,19 @@ def _is_plain(value: Any) -> bool:
         return False
     if isinstance(value, (list, tuple, dict, set, frozenset, collections.deque)):
         return False
-    return is_array(value) or _belongs_to_library(value, _VALUE_LIBRARIES)
+    if isinstance(value, numpy.ndarray) and value.dtype.hasobject:
+        return False
+    return is_array(value) or _belongs_to_library(value, _VALUE_MODULES)
+
+
+def _keeps_arguments(function: Any) -> bool:
+    """Whether a function does not add objects to a container that it receives."""
+    if function is PLAIN or any(function is each for each in _SELECTING_FUNCTIONS):
+        return True
+    if isinstance(function, types.BuiltinMethodType) and isinstance(function.__self__, CONTAINERS):
+        return True  # Such as ``other.extend(values)``
+    is_opaque = any(function is each for each in _OPAQUE_FUNCTIONS)
+    return not is_opaque and (_is_plain_builtin(function) or _belongs_to_library(function, _VALUE_MODULES))
 
 
 def _is_plain_builtin(function: Any) -> bool:
@@ -1039,7 +1243,53 @@ class CallAnalysis:
         self._literals: dict[tuple, tuple[ast.expr, tuple, Any]] = {}
         self._creators: dict[int, ast.expr] = {}  #: The expressions that create containers, by the ``id`` of the latter
         self.additions = 0  #: The number of objects that were added to existing containers
+        self._packages: set[str] = set()  #: The packages of the analyzed programs
+        #: Examples of the numbers that functions assign to an attribute or variable, by their type
+        self.assigned_numbers: dict[ReboundValue, dict[type, Any]] = {}
+        self._depth = 0  #: The number of calls that :meth:`returned` is currently following
+        self._work = 0  #: The number of functions that were analyzed for the current question
+        self._questions = 0  #: Nested calls of :meth:`_guarded`
         self._returned: dict[tuple, tuple[_Callee, tuple[Any, ...]]] = {}
+
+    def add_program(self, function: types.FunctionType) -> None:
+        """Marks the package of a program as known, so that its functions are analyzed even if it is installed."""
+        self._packages.add(_module_of(function))
+
+    def _is_foreign(self, function: types.FunctionType) -> bool:
+        return _is_installed(function) and _module_of(function) not in self._packages
+
+    def _guarded(self, analyze: Callable[[], Any], fallback: Callable[[], Any]) -> Any:
+        """
+        Runs a part of the analysis. An error, such as a RecursionError for code with many nested calls, only means that
+        nothing is known.
+        """
+        self._questions += 1
+        try:
+            return analyze()
+        except Exception:
+            if self._questions > 1:
+                raise
+            # Some results are not complete
+            for results in (self._uses, self._totals, self._attributes, self._scopes, self._returned, self._outside):
+                results.clear()
+            self._depth = 0
+            return fallback()
+        finally:
+            self._questions -= 1
+            if not self._questions:
+                self._work = 0
+
+    def _has_exceeded_work(self) -> bool:
+        self._work += 1
+        return self._work > _MAX_WORK
+
+    def objects_in_program(self, node: ast.expr | None, scope: Scope) -> tuple[Any, ...]:
+        """Like :meth:`Scope.objects`, but the objects are unknown if the analysis fails."""
+        return self._guarded(lambda: scope.objects(node), lambda: (UNKNOWN,))
+
+    @staticmethod
+    def _failure() -> Uses:
+        return Uses(assigned={ANYTHING: "a function that is too complex to analyze could change any of them"}, any_array=True)
 
     # Objects that functions create. Using the same object each time ends the analysis of recursive functions.
 
@@ -1212,6 +1462,18 @@ class CallAnalysis:
     def is_literal(self, value: Any) -> bool:
         return id(value) in self._creators
 
+    def missing_elements(self, container: Any) -> tuple[Any, ...]:
+        """
+        What a container without known elements can contain. If it is created empty, something could have been added to
+        it in a way that the analysis does not find, such as ``values.setdefault(key, []).append(x)``.
+        """
+        node = self._creators[id(container)]
+        if isinstance(node, ast.Call):
+            is_empty = not node.args and not node.keywords
+        else:
+            is_empty = not getattr(node, "elts", getattr(node, "keys", True))
+        return (UNKNOWN,) if is_empty else (PLAIN,)
+
     def returned(self, function: Callable[..., Any], call: ast.Call, scope: Scope) -> tuple[Any, ...]:
         """The objects that a Python function can return."""
         receiver: tuple[Any, ...] = ()
@@ -1219,6 +1481,8 @@ class CallAnalysis:
             receiver, function = (function.__self__,), function.__func__
         python_function = function.function if isinstance(function, _LocalFunction) else function
         if not isinstance(python_function, types.FunctionType) or _belongs_to_library(python_function):
+            return (UNKNOWN,)
+        if self._is_foreign(python_function) or self._depth >= _MAX_CALL_DEPTH:
             return (UNKNOWN,)
         parsed = source_of(python_function)
         generators = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
@@ -1228,10 +1492,16 @@ class CallAnalysis:
         function = python_function
         key = callee.key()
         if key not in self._returned:
+            if self._has_exceeded_work():
+                return (UNKNOWN,)
             self._returned[key] = callee, ()  # The other results define what a recursive function returns
             tree, _ = parsed
             inner = self._scope_of(callee, parsed[1])
-            results = [value for each in _return_values(tree) for value in inner.objects(each)]
+            self._depth += 1
+            try:
+                results = [value for each in _return_values(tree) for value in inner.objects(each)]
+            finally:
+                self._depth -= 1
             self._returned[key] = callee, tuple(results) if len(results) <= _MAX_CANDIDATES else (UNKNOWN,)
         return self._returned[key][1]
 
@@ -1239,8 +1509,12 @@ class CallAnalysis:
 
     def assigned(self, body: Iterable[ast.AST], scope: Scope) -> Uses:
         """What the statements of a program assign, and the functions that they call. The result has no reads."""
-        with scope.unchanged():
-            return self.uses(ast.Module(body=list(body), type_ignores=[]), scope, with_reads=False)
+
+        def analyze() -> Uses:
+            with scope.unchanged():
+                return self.uses(ast.Module(body=list(body), type_ignores=[]), scope, with_reads=False)
+
+        return self._guarded(analyze, self._failure)
 
     def uses(self, node: ast.AST, scope: Scope, with_reads: bool = True) -> Uses:
         """
@@ -1279,7 +1553,8 @@ class CallAnalysis:
             elif isinstance(each, (ast.With, ast.AsyncWith)):
                 for item in each.items:
                     self._add_context_manager(item.context_expr, scope, result)
-            elif isinstance(each, (ast.Attribute, ast.Subscript, ast.Name)):
+            self._add_operators(each, scope, result)
+            if isinstance(each, (ast.Attribute, ast.Subscript, ast.Name)):
                 if isinstance(each, ast.Subscript):
                     receivers.add(each.value)
                 if isinstance(each.ctx, ast.Load) and not with_reads:
@@ -1307,10 +1582,19 @@ class CallAnalysis:
 
     def total(self, uses: Uses) -> Uses:
         """Adds what all called functions assign and read."""
+        return self._guarded(lambda: self._total(uses), self._failure)
+
+    def _total(self, uses: Uses) -> Uses:
         result = Uses()
         result.include(uses)
         for callee in uses.callees:
             result.include(self._total_of_function(callee))
+        if ANYTHING not in result.assigned:
+            changed = next(
+                (value for value in result.assigned if value in result.read and leads_to_objects(value)), None
+            )
+            if changed is not None:  # The analysis only knows the previous object
+                result.assigned[ANYTHING] = f"{result.assigned[changed]}, which could be any other object"
         return result
 
     def _total_of_function(self, function: _Callee) -> Uses:
@@ -1342,10 +1626,13 @@ class CallAnalysis:
 
     def _uses_of_function(self, callee: _Callee) -> Uses:
         function = callee.function
+        if self._is_foreign(function) or self._has_exceeded_work():
+            place = f'"{function.__module__}.{function.__qualname__}" could change any of them'
+            return Uses(assigned={ANYTHING: place}, any_array=True)
         parsed = source_of(function)
         if parsed is None:
             result = Uses()
-            if not (function.__code__.co_filename.startswith("<") and function.__name__ == "__init__"):
+            if not (function.__code__.co_filename.startswith("<") and function.__name__ in _GENERATED_METHODS):
                 # Otherwise, the module ``dataclasses`` created the constructor, for example
                 result.assigned[ANYTHING] = f'the source code of "{function.__qualname__}" is not available'
             return result
@@ -1362,6 +1649,8 @@ class CallAnalysis:
     def _assign(self, value: ReboundValue, node: ast.AST, scope: Scope, result: Uses) -> None:
         """Records an assignment, or that it is not known what the function assigns."""
         name, code = scope.function.__qualname__, ast.unparse(node).partition("\n")[0]
+        if value == ANYTHING and isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load):
+            result.assigned.setdefault(ReboundValue(ANY_OBJECT, node.attr), f'"{name}" assigns "{code}"')
         if value == ANYTHING:
             place = f'"{code}" in "{name}" could change any of them'
         else:
@@ -1441,11 +1730,22 @@ class CallAnalysis:
             value = scope.value_of_name(node.id)
             if value is not None:
                 self._assign(value, node, scope, result)
+                for each in scope.source.outer_values.get(node.id, ()):
+                    self._add_numbers(value, each, scope)
             return
+        is_attribute = isinstance(node, ast.Attribute)
         owners = scope.objects(node.value) if isinstance(node, (ast.Attribute, ast.Subscript)) else ()
         for owner in owners:
-            if owner is UNKNOWN:
-                if not scope.is_program:  # Programs compile assignments to local arrays
+            if owner is None or owner is NOTHING:
+                continue
+            # Other objects than those that the analysis found can have attributes
+            is_other = is_attribute and not isinstance(owner, _Instance) and not isinstance(owner, types.ModuleType)
+            is_other = is_other and (
+                isinstance(owner, (_Marker, _LocalFunction, _LocalClass, numbers.Number, str, bytes))
+                or type(owner) in (*_FRESH_CONTAINERS, _Row)
+            )
+            if owner is UNKNOWN or is_other:
+                if is_attribute or not scope.is_program:  # Programs compile assignments to local arrays
                     self._assign(ANYTHING, node, scope, result)
             elif owner is SOME_ARRAY:
                 result.any_array = True
@@ -1461,6 +1761,7 @@ class CallAnalysis:
                         self._assign(ANYTHING, node, scope, result)
             elif isinstance(node, ast.Attribute):
                 self._assign(_member_of(owner, node.attr), node, scope, result)
+                self._add_numbers(_member_of(owner, node.attr), scope.source.attribute_values.get(node), scope)
                 self._add_descriptor(owner, node, "fset", scope, result)
                 self._add_method(owner, "__setattr__", node, scope, result)
             elif is_array(owner):
@@ -1469,6 +1770,13 @@ class CallAnalysis:
                 self._assign(_item_of(owner, scope.constant_index(node.slice)), node, scope, result)
                 self._assign(ReboundValue(owner, SOME_ITEM), node, scope, result)
                 self._add_method(owner, "__setitem__", node, scope, result)
+
+    def _add_numbers(self, value: ReboundValue, expression: ast.expr | None, scope: Scope) -> None:
+        """Records the known numbers that are assigned to an attribute or variable, which can have different types."""
+        numbers_of_value = self.assigned_numbers.setdefault(value, {})
+        for each in scope.objects(expression) if expression is not None else ():
+            if isinstance(each, (numbers.Number, numpy.generic)):
+                numbers_of_value[type(each)] = each
 
     def special_method(self, owner: Any, name: str) -> "types.MethodType | _LocalFunction | None":
         """A method that Python calls implicitly, such as ``__enter__``, if a class defines it in Python."""
@@ -1483,6 +1791,160 @@ class CallAnalysis:
         if method is not None:
             self._add_function(method, node, scope, result)
 
+    def _with_elements(self, values: Iterable[Any]) -> list[Any]:
+        """Objects and what is in them, if they are containers. Contents of deeper containers are not known."""
+        result, remaining = [], [(value, 0) for value in values]
+        while remaining:
+            value, depth = remaining.pop()
+            result.append(value)
+            if isinstance(value, (list, tuple, dict, set, frozenset, collections.deque)):
+                if depth >= _MAX_DEPTH or len(value) > _MAX_CANDIDATES:
+                    result.append(UNKNOWN)
+                else:
+                    remaining += ((each, depth + 1) for each in (value.values() if isinstance(value, dict) else value))
+        return result
+
+    def _add_implicit(
+        self, values: Iterable[Any], names: Iterable[str], node: ast.AST, scope: Scope, result: Uses
+    ) -> None:
+        """
+        Adds the special methods that Python calls implicitly.
+
+        :param values: The objects whose methods can run.
+        :param names: The names of the methods.
+        """
+        names = tuple(names)
+        if not names:
+            return
+        for value in values:
+            if value is UNKNOWN:
+                if not scope.is_program:  # Operators in programs are compiled, or the call that created it is opaque
+                    self._assign(ANYTHING, node, scope, result)
+            elif not isinstance(value, (_Marker, _Super, _LocalFunction, _LocalClass, type)) and value is not None:
+                if isinstance(value, _Instance) or not _belongs_to_library(value):
+                    for name in names:
+                        self._add_method(value, name, node, scope, result)
+
+    def _add_operators(self, node: ast.AST, scope: Scope, result: Uses) -> None:
+        """Adds the special methods that an operator, a condition, a loop or a formatted string calls."""
+        for operands, names in _implicit_calls(node):
+            for operand in operands:
+                self._add_implicit(scope.objects(operand), names, node, scope, result)
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and not scope.is_program:
+            for owner in scope.objects(node.value):
+                if not isinstance(owner, (_Marker, types.ModuleType)):
+                    names = ("__getattribute__",)
+                    cls = owner.cls if isinstance(owner, _Instance) else type(owner)
+                    if isinstance(cls, type) and _static_attribute(owner if owner is not cls else cls, node.attr) is _MISSING:
+                        names += ("__getattr__",)
+                    self._add_implicit([owner], names, node, scope, result)
+
+    def has_operators(self, body: Iterable[ast.AST], scope: Scope) -> bool:
+        """Whether operators, loops or conditions in a program assign anything."""
+
+        def analyze() -> bool:
+            result = Uses()
+            with scope.unchanged():
+                for statement in body:
+                    for node in ast.walk(statement):
+                        self._add_operators(node, scope, result)
+            return bool(result.callees or result.assigned)
+
+        return self._guarded(analyze, lambda: True)
+
+    def add_operators(self, node: ast.AST, scope: Scope) -> Uses:
+        """What the operator of an expression in a program assigns, without its operands."""
+
+        def analyze() -> Uses:
+            result = Uses()
+            self._add_operators(node, scope, result)
+            return self._total(result)
+
+        return self._guarded(analyze, self._failure)
+
+    def _add_calls_of_library(
+        self, function: Any, call: ast.Call | None, node: ast.AST, scope: Scope, result: Uses
+    ) -> None:
+        """
+        Adds the methods that a function of a library can call: those of the objects that it receives, and those of its
+        own object, whose class can extend one of the library.
+        """
+        if isinstance(function, _Marker) or isinstance(function, (_LocalFunction, _LocalClass, functools.partial)):
+            return
+        owner = getattr(function, "__self__", None)
+        is_builtin = isinstance(function, type) and function.__module__ == "builtins"
+        is_builtin |= isinstance(function, types.BuiltinFunctionType) and (
+            owner is builtins or not isinstance(owner, (types.ModuleType, type(None)))
+        )
+        if not is_builtin and not _belongs_to_library(function):
+            return
+        try:
+            names = _METHODS_OF_BUILTINS.get(function) if is_builtin else None
+            is_iterating = is_builtin and function in _ITERATING_BUILTINS
+        except TypeError:  # Not hashable
+            names, is_iterating = None, False
+        arguments = [] if call is None else [*call.args, *(each.value for each in call.keywords)]
+        values = [value for each in arguments for value in scope.objects(each)]
+        if owner is not None and not isinstance(owner, (types.ModuleType, type)):
+            values.append(owner)
+        if is_iterating:
+            self._add_implicit(values, _ITERATION, node, scope, result)
+            if _ITERATING_BUILTINS[function]:
+                self._add_implicit(self._with_elements(values), _ITERATING_BUILTINS[function], node, scope, result)
+            if function in (map, filter):  # Classes can be called as well. Other functions are added separately
+                for value in values:
+                    if isinstance(value, type) and not _belongs_to_library(value):
+                        self._add_function(value, node, scope, result)
+            return
+        if names is None or names is _CONVERSIONS:  # The function can use the contents of containers
+            values = self._with_elements(values)
+        for value in values:
+            if isinstance(value, type) or isinstance(value, _LocalClass):
+                if names is None and function is not typing.cast and not _belongs_to_library(value):
+                    self._add_function(value, node, scope, result)
+                    self._add_all_methods(value, None, node, scope, result)
+            elif names is not None:
+                self._add_implicit([value], names, node, scope, result)
+            elif value is UNKNOWN:
+                if not (is_builtin and isinstance(owner, CONTAINERS)):  # ``values.append(x)`` only stores the object
+                    self._add_implicit([value], ("__any__",), node, scope, result)
+            elif function is not typing.cast and not isinstance(value, _Marker) and value is not None:
+                if isinstance(value, _Instance) or not _belongs_to_library(value):
+                    self._add_all_methods(value, is_builtin, node, scope, result)
+        if function is print and call is not None:
+            for keyword in call.keywords:
+                if keyword.arg == "file":
+                    self._add_implicit(scope.objects(keyword.value), ("write", "flush"), node, scope, result)
+
+    def _add_all_methods(
+        self, value: Any, only_special: bool | None, node: ast.AST, scope: Scope, result: Uses
+    ) -> None:
+        """
+        Adds the methods that the class of an object defines.
+
+        :param value: The object, or a class.
+        :param only_special: Whether to only add special methods such as ``__add__``.
+        """
+        cls = value if isinstance(value, (type, _LocalClass)) else value.cls if isinstance(value, _Instance) else type(value)
+        if isinstance(value, (types.FunctionType, types.MethodType, functools.partial, _LocalFunction, _Super)):
+            return  # Functions are added separately
+        if isinstance(cls, _LocalClass):
+            members = dict(cls.members)
+        else:
+            classes = [each for each in reversed(cls.__mro__) if not _belongs_to_library(each)]
+            members = {name: member for each in classes for name, member in vars(each).items()}
+        for name, member in members.items():
+            is_special = name.startswith("__") and name.endswith("__")
+            if name in _LIFECYCLE or only_special and not is_special:
+                continue
+            if isinstance(member, property):
+                member = member.fget
+            if isinstance(member, _LocalFunction):
+                result.callees.append(self._bind(member, () if cls is value else (value,), None, scope))
+            elif isinstance(member, types.FunctionType):
+                receiver = () if cls is value else (value,)
+                result.callees.append(self._bind(member, receiver, None, scope))
+
     def _add_context_manager(self, node: ast.expr, scope: Scope, result: Uses) -> None:
         for value in scope.objects(node):
             if value is UNKNOWN:
@@ -1493,13 +1955,18 @@ class CallAnalysis:
 
     def add_call(self, node: ast.Call, scope: Scope, result: Uses) -> None:
         """Adds a call, without its arguments."""
+        failure = self._guarded(lambda: self._add_call(node, scope, result), self._failure)
+        if failure is not None:
+            result.include(failure)
+
+    def _add_call(self, node: ast.Call, scope: Scope, result: Uses) -> None:
         if hasattr(node.func, "rebound_value"):
             return  # The frontend added this call
         for function in scope.objects(node.func):
             self._add_function(function, node, scope, result)
         # The function can call the functions that it receives, and use the arrays
         for argument in (*node.args, *(keyword.value for keyword in node.keywords)):
-            for value in scope.objects(argument):
+            for value in self._with_elements(scope.objects(argument)):
                 if isinstance(value, (types.FunctionType, types.MethodType, _LocalFunction)):
                     self._add_function(value, argument, scope, result)
                 elif is_array(value):
@@ -1526,6 +1993,7 @@ class CallAnalysis:
         if any(function is each for each in _OPAQUE_FUNCTIONS):
             self._assign(ANYTHING, node, scope, result)
             return
+        self._add_calls_of_library(function, call, node, scope, result)
         if isinstance(function, functools.partial):
             self._add_function(function.func, node.func if call is not None else node, scope, result)
             return
@@ -1645,6 +2113,35 @@ class _Variadic(tuple):
             result.arguments = arguments
             analysis._literals[key] = None, tuple(arguments), result
         return analysis._literals[key][2]
+
+
+def _implicit_calls(node: ast.AST) -> Iterator[tuple[list[ast.expr], tuple[str, ...]]]:
+    """The operands of an operator or another expression or statement, and the special methods that it can call."""
+    if isinstance(node, ast.BinOp):
+        yield [node.left, node.right], _OPERATORS[type(node.op)]
+    elif isinstance(node, ast.AugAssign):
+        yield [node.target, node.value], _OPERATORS[type(node.op)]
+    elif isinstance(node, ast.UnaryOp):
+        yield [node.operand], _OPERATORS[type(node.op)]
+    elif isinstance(node, ast.Compare):
+        for operator, left, right in zip(node.ops, (node.left, *node.comparators), node.comparators):
+            yield [left, right], _OPERATORS[type(operator)]
+    elif isinstance(node, ast.BoolOp):
+        yield node.values, _TRUTH
+    elif isinstance(node, (ast.If, ast.While, ast.IfExp, ast.Assert)):
+        yield [node.test], _TRUTH
+    elif isinstance(node, ast.comprehension):
+        yield [node.iter], _ITERATION
+        yield node.ifs, _TRUTH
+    elif isinstance(node, (ast.For, ast.AsyncFor)):
+        yield [node.iter], _ITERATION
+    elif isinstance(node, ast.Starred) and isinstance(node.ctx, ast.Load):
+        yield [node.value], _ITERATION
+    elif isinstance(node, ast.Assign) and any(isinstance(target, (ast.Tuple, ast.List)) for target in node.targets):
+        if not isinstance(node.value, (ast.Tuple, ast.List)):
+            yield [node.value], _ITERATION
+    elif isinstance(node, ast.FormattedValue):
+        yield [node.value], _CONVERSIONS
 
 
 def _is_readonly_container(hint: Any) -> bool:

@@ -27,7 +27,7 @@ from dace import data, dtypes, symbolic, utils
 from dace.attr_enum import ExtensibleAttributeEnum
 from dace.config import Config
 from dace.frontend.python import astutils, folding, parse_session
-from dace.frontend.python.call_analysis import CallAnalysis, ReboundValue
+from dace.frontend.python.call_analysis import CallAnalysis, ReboundValue, is_array
 from dace.frontend.python.common import DaceSyntaxError, SDFGClosure, SDFGConvertible, StringLiteral
 from dace.frontend.python.rebound_values import ReboundValueReader, describe_fixed_value
 from dace.sdfg import SDFG
@@ -333,6 +333,10 @@ class ConditionalCodeResolver(ast.NodeTransformer):
             self.resolver.evaluate(original, self.globals_and_locals)  # Fails if the condition calls other functions
             test = RewriteSympyEquality(self.globals_and_locals).visit(node.test)
             result = astutils.evalnode(test, self.globals_and_locals)
+            if self.resolver.only_pure_calls and folding.has_special_methods(result):
+                # ``__bool__`` can have another result when the program runs
+                node.test = self.resolver.condition_callback(original)
+                return node
             self.resolver.record(original, folding.truth_fingerprint)
 
             # Check symbolic conditions separately
@@ -714,6 +718,19 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
         :raises SyntaxError: If this is not possible.
         """
         return folding.evaluate_pure(node, values) if self.only_pure_calls else astutils.evalnode(node, values)
+
+    def condition_callback(self, node: ast.expr) -> ast.expr:
+        """Creates a call to a function that evaluates a condition with a global object when the program runs."""
+        source = folding.original_source(node, {})
+        namespace = self.closure.namespace
+
+        def condition() -> bool:
+            return bool(namespace.evaluate(source))
+
+        name = utils.find_new_name("__condition", self.closure.callbacks)
+        self.closure.callbacks[name] = (source, condition, False)
+        result = ast.Call(func=ast.Name(id=name, ctx=ast.Load()), args=[], keywords=[])
+        return ast.fix_missing_locations(ast.copy_location(result, node))
 
     def record(self, node: ast.expr | str, identify: Callable[[Any], Any] = folding.fingerprint) -> None:
         """
@@ -2373,9 +2390,11 @@ def _record_names(
         value = values.get(name, resolver.closure.namespace.function.__globals__.get(name))
         if isinstance(value, (types.ModuleType, ast.AST)):
             continue
-        if hasattr(builtins, name) and value is getattr(builtins, name) or dtypes.is_array(value):
+        # Other checks, such as ``dtypes.is_array``, could run ``__getattr__`` of the object
+        if hasattr(builtins, name) and value is getattr(builtins, name) or is_array(value):
             continue
-        is_plain = isinstance(value, (list, tuple, dict, set, sympy.Basic)) or dtypes.isconstant(value)
+        plain_types = (bool, numbers.Number, str, bytes, type(None), list, tuple, dict, set, sympy.Basic, dtypes.typeclass)
+        is_plain = isinstance(value, plain_types)
         if not (only_objects and is_plain):
             resolver.record(name)
 
