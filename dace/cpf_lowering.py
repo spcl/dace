@@ -1762,8 +1762,8 @@ namespace gpucub = hipcub;
 """,
     "cpf_cub_multiplies": cub_functor("cpf_cub_multiplies", "{a} * {b}"),
     "cpf_cub_plus": cub_functor("cpf_cub_plus", "{a} + {b}"),
-    "cpf_cub_minimum": cub_functor("cpf_cub_minimum", "{a} < {b} ? {a} : {b}"),
-    "cpf_cub_maximum": cub_functor("cpf_cub_maximum", "{a} > {b} ? {a} : {b}"),
+    "cpf_cub_minimum": cub_functor("cpf_cub_minimum", "({b} < {a} || {a} != {a}) ? {b} : {a}"),
+    "cpf_cub_maximum": cub_functor("cpf_cub_maximum", "({a} < {b} || {a} != {a}) ? {b} : {a}"),
     "cpf_gpu_atomic": """\
 //: A conflicting accumulation, applied atomically under any binary operator.
 //:

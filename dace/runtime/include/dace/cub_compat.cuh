@@ -97,17 +97,18 @@ namespace dace {
             }
         };
 
+        /// A NaN never wins, whichever side it is on (``ScanMin`` in cuda/scan.cuh).
         struct Minimum {
             template <typename A, typename B>
             __host__ __device__ __forceinline__ auto operator()(const A &a, const B &b) const {
-                return a < b ? a : b;
+                return (b < a || a != a) ? b : a;
             }
         };
 
         struct Maximum {
             template <typename A, typename B>
             __host__ __device__ __forceinline__ auto operator()(const A &a, const B &b) const {
-                return a > b ? a : b;
+                return (a < b || a != a) ? b : a;
             }
         };
 
