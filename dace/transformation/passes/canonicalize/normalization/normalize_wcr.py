@@ -94,7 +94,6 @@ def accumulates_into(sd: SDFG, targets: set[str]) -> bool:
     return False
 
 
-@transformation.explicit_cf_compatible
 def seed_of(op: str, dtype: dtypes.typeclass) -> Any:
     """:func:`~dace.transformation.passes.analysis.recurrence.fold_identity`, refusing a fold it has no seed for."""
     val = fold_identity(op, dtype)
@@ -171,6 +170,7 @@ def resolve_nested_output_wcr(sdfg: SDFG) -> None:
             )
 
 
+@transformation.explicit_cf_compatible
 class NormalizeWCR(ppl.Pass):
     """Normalize WCR into the codegen-supported shapes."""
 
