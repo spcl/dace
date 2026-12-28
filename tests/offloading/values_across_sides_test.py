@@ -9,6 +9,8 @@ import numpy as np
 from device_emulation_test import offloaded_on_the_host
 
 import dace
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.auto.data_placement import ApplyGPUStorage
 
 N = dace.symbol("N")
@@ -52,5 +54,58 @@ def test_an_early_return_hands_back_what_the_host_wrote():
         assert_same_values(sdfg, {"A": (LENGTH,), "B": (LENGTH,)}, device_arguments=True, c=c, N=LENGTH)
 
 
+@dace.program
+def host_loop_between_two_writes(A: dace.float64[N], B: dace.float64[N], out: dace.float64[N]):
+    out[:] = A + 1.0
+    for i in range(4):
+        out[i] = 2.0 * B[i]
+    out[5:N] = 3.0 * A[5:N]
+
+
+# Reproducer (never remove): the first kernel overwrites ``out``, so the pass skipped every later copy of it to the
+# device and lost the writes of the host loop, eval_IR (cf795bd247)
+def test_a_host_write_between_two_kernels_reaches_the_device():
+    shapes = dict.fromkeys(("A", "B", "out"), (LENGTH,))
+    assert_same_values(host_loop_between_two_writes.to_sdfg(simplify=True), shapes, device_arguments=False, N=LENGTH)
+
+
+def branch_on_an_overwritten_array() -> dace.SDFG:
+    """A kernel writes ``out[0:3]``, a branch reads ``out[5]``, and a second kernel writes all of ``out``."""
+    sdfg = dace.SDFG("branch_on_an_overwritten_array")
+    for name in ("A", "B", "out"):
+        sdfg.add_array(name, [LENGTH], dace.float64)
+
+    def kernel(region, label: str, stop: int, target: str) -> dace.SDFGState:
+        state = region.add_state(label, is_start_block=len(region.nodes()) == 0)
+        state.add_mapped_tasklet(
+            label,
+            {"i": f"0:{stop}"},
+            {"x": dace.Memlet("A[i]")},
+            "y = x + 1.0",
+            {"y": dace.Memlet(f"{target}[i]")},
+            external_edges=True,
+        )
+        return state
+
+    part = kernel(sdfg, "part", 3, "out")
+    branch = ConditionalBlock("branch")
+    arm = ControlFlowRegion("arm", sdfg=sdfg)
+    branch.add_branch(CodeBlock("out[5] > 0.0"), arm)
+    sdfg.add_node(branch)
+    kernel(arm, "taken", LENGTH, "B")
+    sdfg.add_edge(part, branch, dace.InterstateEdge())
+    sdfg.add_edge(branch, kernel(sdfg, "all_of_it", LENGTH, "out"), dace.InterstateEdge())
+    return sdfg
+
+
+# Reproducer (never remove): a branch condition did not count as a read, so ``out`` was not copied to the device and the
+# condition read garbage from it, read_anywhere (cf795bd247)
+def test_a_branch_reads_an_array_that_the_device_overwrites_later():
+    shapes = dict.fromkeys(("A", "B", "out"), (LENGTH,))
+    assert_same_values(branch_on_an_overwritten_array(), shapes, device_arguments=False)
+
+
 if __name__ == "__main__":
     test_an_early_return_hands_back_what_the_host_wrote()
+    test_a_host_write_between_two_kernels_reaches_the_device()
+    test_a_branch_reads_an_array_that_the_device_overwrites_later()

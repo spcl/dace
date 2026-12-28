@@ -430,7 +430,7 @@ class OffloadToAccelerator(ppl.Pass):
 
     def read_anywhere(self, sdfg: SDFG, name: str) -> bool:
         """Whether anything reads ``name`` through an access-node out-edge, an interstate edge
-        (condition/assignment), or a write that folds onto the prior value (:func:`~.analysis.has_wcr_in_edge`)."""
+        (condition/assignment), a loop header or a branch condition, or a write that folds onto the prior value (:func:`~.analysis.has_wcr_in_edge`)."""
         for nested in sdfg.all_sdfgs_recursive():
             for state in nested.states():
                 if any(
@@ -439,6 +439,12 @@ class OffloadToAccelerator(ppl.Pass):
                 ):
                     return True
             if any(name in edge.data.used_arrays(nested.arrays) for edge in nested.all_interstate_edges()):
+                return True
+            if any(
+                memlet.data == name
+                for region in nested.all_control_flow_regions()
+                for memlet in region.get_meta_read_memlets()
+            ):
                 return True
         return False
 
@@ -2728,13 +2734,13 @@ class OffloadToAccelerator(ppl.Pass):
 
         def insert_copies(node, next, node_block, next_block):
             # Copy back to device only for host-side writes: an unmodified host copy matches, and writing a
-            # nested SDFG's read-only input connector is invalid. An entry value nothing reads needs no copy IN;
-            # for a device-home output written by a host twin, the same skip protects the copy BACK of its result.
+            # nested SDFG's read-only input connector is invalid. An entry value nothing reads needs no copy IN,
+            # as long as the host writes nothing into it either: a host-side write is a value of its own.
             cpu_set, gpu_set = self.exit_sets(node)
             gpu_copies = {
                 name
                 for name in cpu_set & next.gpu_set
-                if name not in self._no_copy_in_needed or is_array_stored_on_GPU(sdfg, name)
+                if name not in self._no_copy_in_needed or is_array_stored_on_GPU(sdfg, name) or name in written
             }
             if gpu_copies:
                 place_copy(node_block, next_block, gpu_copies, to_gpu=True)
