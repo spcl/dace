@@ -400,7 +400,7 @@ half8 operator-(half8 a, half4 b) {
 
 DACE_DFI
 half8 operator+(half8 a, half4 b) {
-    a -= b;
+    a += b;
     return a;
 }
 
@@ -418,7 +418,7 @@ half4 operator-(half4 a, half2 b) {
 
 DACE_DFI
 half4 operator+(half4 a, half2 b) {
-    a -= b;
+    a += b;
     return a;
 }
 
@@ -436,7 +436,7 @@ half8 operator-(half8 a, half2 b) {
 
 DACE_DFI
 half8 operator+(half8 a, half2 b) {
-    a -= b;
+    a += b;
     return a;
 }
 
