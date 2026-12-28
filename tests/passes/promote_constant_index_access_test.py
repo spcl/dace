@@ -1107,5 +1107,34 @@ def test_a_nested_sdfg_defines_the_slot_only_when_every_branch_stores_it(program
     assert MustDefinition(accesses, AccessIndex(sdfg)).exposed(loop) == exposed
 
 
+# Reproducer (never remove): the promotion left a nested SDFG connector of a whole array on the scalar
+@pytest.mark.parametrize("last_write", [False, True])
+def test_a_slot_a_nested_sdfg_stores_is_not_promoted(last_write):
+    sdfg = dace.SDFG(f"nested_store_of_a_slot_{last_write}")
+    sdfg.add_array("x", [2], dace.float64)
+    sdfg.add_array("arr", [2], dace.float64, transient=True)
+    sdfg.add_array("out", [6], dace.float64)
+    init = sdfg.add_state(is_start_block=True)
+    zero = init.add_tasklet("zero", {}, {"o"}, "o = 0.0")
+    init.add_edge(zero, "o", init.add_write("arr"), None, dace.Memlet("arr[1]"))
+    loop = LoopRegion("loop", "t < 6", "t", "t = 0", "t = t + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(init, loop, dace.InterstateEdge())
+    body = loop.add_state(is_start_block=True)
+    slot = body.add_access("arr")
+    nested = body.add_nested_sdfg(store_in_every_branch.to_sdfg(simplify=True), {"x"}, {"s"})
+    body.add_edge(body.add_read("x"), None, nested, "x", dace.Memlet("x[0:2]"))
+    body.add_edge(nested, "s", slot, None, dace.Memlet("arr[1]"))
+    double = body.add_tasklet("double", {"v"}, {"o"}, "o = v * 2")
+    body.add_edge(slot, None, double, "v", dace.Memlet("arr[1]"))
+    body.add_edge(double, "o", body.add_write("out"), None, dace.Memlet("out[t]"))
+
+    PromoteConstantIndexAccess(last_write=last_write).apply_pass(sdfg, {})
+    sdfg.validate()
+    out = np.zeros(6)
+    sdfg(x=np.array([3.0, 0.0]), out=out)
+    assert np.array_equal(out, np.full(6, 6.0))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
