@@ -23,9 +23,10 @@ Floating-point operations are assumed non-trapping.
 import ast
 import copy
 import re
+from collections.abc import Iterator
 from typing import Any
 
-from dace import SDFG, Memlet, SDFGState, data, dtypes, properties, symbolic
+from dace import SDFG, Memlet, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace import graphlib as nx
 from dace.optionals import required
 from dace.sdfg import InterstateEdge, nodes
@@ -33,6 +34,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     ConditionalBlock,
+    ControlFlowBlock,
     ControlFlowRegion,
     LoopRegion,
     ReturnBlock,
@@ -199,8 +201,7 @@ def _speculation_states(loop: LoopRegion) -> list[SDFGState]:
 
 def facts_before(loop: LoopRegion) -> symbolic.Facts:
     """What holds ahead of ``loop``, where hoisted work runs: the loops around it are running, ``loop`` may not."""
-    parent = loop.parent_graph
-    return parent.facts() if isinstance(parent, SDFG) else SymbolResolver().facts_at(parent)
+    return SymbolResolver().facts_at(loop.parent_graph)
 
 
 def makes_a_trip(loop: LoopRegion) -> bool:
@@ -262,52 +263,139 @@ def _find_start_tasklet(
     return None
 
 
-def _assigned_in(loop: LoopRegion) -> set[str]:
-    """The symbols that may take another value from one trip of ``loop`` to the next."""
-    assigned = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
-    inner = [block for block in loop.all_control_flow_blocks() if isinstance(block, LoopRegion)]
-    return assigned | {region.loop_variable for region in [loop, *inner]}
+def _assigned_in(region: ControlFlowBlock) -> set[str]:
+    """The symbols that may take another value while ``region`` runs, or from one trip of it to the next."""
+    assigned = {name for edge in region.all_interstate_edges() for name in edge.data.assignments}
+    inner = [block for block in region.all_control_flow_blocks() if isinstance(block, LoopRegion)]
+    if isinstance(region, LoopRegion):
+        inner.append(region)
+    return assigned | {loop.loop_variable for loop in inner}
 
 
-def _read_before(loop: LoopRegion, name: str, subset) -> bool:
-    """Whether every path to ``loop`` has already read ``name[subset]``, at the index it has where the loop starts.
+def _written_interval(state: SDFGState, edge: MultiConnectorEdge) -> subsets.Range | None:
+    """The elements the write along ``edge`` into an access node surely stores, or ``None`` when that is not
+    plain from it: a direct copy, or a map whose body stores at its own parameters, each shifted by a constant of
+    the map's scope."""
+    if isinstance(edge.src, (nodes.Tasklet, nodes.AccessNode)):
+        return edge.data.get_dst_subset(edge, state)
+    if not isinstance(edge.src, nodes.ExitNode):
+        return None  # a nest or a library node may store less than its memlet names
+    entry = state.entry_node(edge.src)
+    leaves = state.memlet_tree(edge).leaves()
+    if (
+        len(leaves) != 1
+        or not isinstance(leaves[0].src, (nodes.Tasklet, nodes.AccessNode))
+        or state.entry_node(leaves[0].src) is not entry
+        or leaves[0].data.dynamic
+    ):
+        return None
+    stored = leaves[0].data.get_dst_subset(leaves[0], state)
+    if stored is None:
+        return None
+    swept = {
+        symbolic.pystr_to_symbolic(param): (begin, end)
+        for param, (begin, end, step) in zip(entry.map.params, entry.map.range.ranges)
+        if step == 1
+    }
+    used: set[Any] = set()
+    ranges = []
+    for begin, end, _ in stored.ranges:
+        if begin != end:
+            return None
+        index = symbolic.pystr_to_symbolic(begin)
+        named = [free for free in index.free_symbols if str(free) in entry.map.params]
+        if not named:
+            ranges.append((index, index, 1))
+            continue
+        (param, *others) = named
+        offset = symbolic.simplify(index - param)
+        if others or param not in swept or param in used or param in offset.free_symbols:
+            return None
+        used.add(param)
+        low, high = swept[param]
+        ranges.append((low + offset, high + offset, 1))
+    # A parameter the index leaves out may sweep nothing, and then the map stores nothing
+    return subsets.Range(ranges) if len(used) == len(entry.map.params) else None
 
-    Only reads in dataflow count. An interstate expression may skip its own, as in ``k < n and a[k] > 0``.
+
+def _accessed_intervals(state: SDFGState, name: str) -> Iterator[subsets.Subset]:
+    """The elements of ``name`` that every run of ``state`` reads or writes, through its top-level access nodes."""
+    scope = state.scope_dict()
+    for edge in state.edges():
+        if edge.data.is_empty() or edge.data.dynamic:
+            continue
+        if isinstance(edge.src, nodes.AccessNode) and edge.src.data == name and scope[edge.src] is None:
+            if isinstance(edge.dst, (nodes.Tasklet, nodes.AccessNode)):
+                subset = edge.data.get_src_subset(edge, state)
+                if subset is not None:
+                    yield subset
+        if isinstance(edge.dst, nodes.AccessNode) and edge.dst.data == name and scope[edge.dst] is None:
+            subset = _written_interval(state, edge)
+            if subset is not None:
+                yield subset
+
+
+def _joined(intervals: list[subsets.Subset]) -> list[subsets.Subset]:
+    """``intervals`` and the run two adjacent one-dimensional ones form, as ``x[0]`` and ``x[1:k + 1]`` do.
+
+    With ``b`` starting right behind ``a``, ``a``'s start to ``b``'s end lies in the two however empty either is.
     """
-    index = {str(symbol) for symbol in subset.free_symbols}
-    block: Any = loop
+    ends = [interval.ndrange()[0] for interval in intervals if interval.dims() == 1]
+    return intervals + [
+        subsets.Range([(low, end, 1)])
+        for low, high, step in ends
+        for start, end, stride in ends
+        if step == stride == 1 and symbolic.equal(start, high + 1)
+    ]
+
+
+def _covers(outer: subsets.Subset, inner: subsets.Subset, facts: symbolic.Facts) -> bool:
+    """Whether every index of ``inner`` provably lies in ``outer``, a range without gaps."""
+    return outer.dims() == inner.dims() and all(
+        step == 1 and symbolic.provably_le(low, begin, facts) and symbolic.provably_le(end, high, facts)
+        for (low, high, step), (begin, end, _) in zip(outer.ndrange(), inner.ndrange())
+    )
+
+
+def _accessed_before(site: ControlFlowBlock, name: str, subset, facts: symbolic.Facts) -> bool:
+    """Whether every path to ``site`` has already read or written ``name[subset]``, at the indices it has there, or
+    ``site`` is a state whose every run does.
+
+    An earlier access of a range proves the elements ``facts`` places inside it. Only accesses in dataflow count: an
+    interstate expression may skip its own, as in ``k < n and a[k] > 0``.
+    """
+    if isinstance(site, SDFGState) and any(
+        _covers(other, subset, facts) for other in _joined(list(_accessed_intervals(site, name)))
+    ):
+        return True
+    moved: set[str] = set()
+    block: Any = site
     while (parent := block.parent_graph) is not None:
         if not isinstance(parent, ConditionalBlock):
             while block is not parent.start_block and len(edges := parent.in_edges(block)) == 1:
-                if index & edges[0].data.assignments.keys():
-                    return False
+                moved |= edges[0].data.assignments.keys()
                 block = edges[0].src
                 if not isinstance(block, SDFGState):
-                    return False
-                scope = block.scope_dict()
-                if any(
-                    isinstance(edge.src, nodes.AccessNode)
-                    and edge.src.data == name
-                    and scope[edge.src] is None
-                    and not isinstance(edge.dst, nodes.EntryNode)
-                    and not edge.data.dynamic
-                    and edge.data.get_src_subset(edge, block) == subset
-                    for edge in block.edges()
-                    if not edge.data.is_empty()
+                    moved |= _assigned_in(block)  # passed on the way, whatever it did
+                elif any(
+                    moved.isdisjoint(str(free) for free in earlier.free_symbols) and _covers(earlier, subset, facts)
+                    for earlier in _joined(list(_accessed_intervals(block, name)))
                 ):
                     return True
-            if block is not parent.start_block or (isinstance(parent, LoopRegion) and index & _assigned_in(parent)):
+            if block is not parent.start_block:
                 return False
+            if isinstance(parent, LoopRegion):
+                moved |= _assigned_in(parent)
         block = parent
     return False
 
 
 def _reads_in_bounds(
-    state: SDFGState, tasklet: nodes.Tasklet, facts: symbolic.Facts, ahead_of: LoopRegion | None = None
+    state: SDFGState, tasklet: nodes.Tasklet, facts: symbolic.Facts, ahead_of: ControlFlowBlock | None = None
 ) -> bool:
     """Whether every array ``tasklet`` reads is read inside its extents under ``facts``, which hold where it lands:
     hoisted, the read also runs where a branch or a loop bound (``if n > 0: s = a[n - 1]``) would have kept it out.
-    An element every path to the loop ``ahead_of`` has read already is in bounds as well."""
+    An element every path to ``ahead_of`` has accessed already is in bounds as well."""
     for edge in state.in_edges(tasklet):
         if edge.data.is_empty():
             continue
@@ -317,7 +405,7 @@ def _reads_in_bounds(
         if edge.data.dynamic:
             return False
         if not subset_in_bounds(edge.data.subset, desc, facts) and (
-            ahead_of is None or not _read_before(ahead_of, edge.data.data, edge.data.subset)
+            ahead_of is None or not _accessed_before(ahead_of, edge.data.data, edge.data.subset, facts)
         ):
             return False
     return True
@@ -1119,7 +1207,7 @@ def _is_map_tasklet_invariant(
     before = SymbolResolver().facts_in_scope(state, state.entry_node(me))
     return (
         _private_to_map(state, me, oe.dst.data)
-        and _reads_in_bounds(state, tasklet, before)
+        and _reads_in_bounds(state, tasklet, before, ahead_of=state)
         and subset_in_bounds(oe.data.subset, state.sdfg.arrays[oe.dst.data], before)
     )
 
