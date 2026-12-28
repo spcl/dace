@@ -80,6 +80,24 @@ def test_reduction_that_changes_the_shape_is_unchanged():
     assert normalize(sdfg) == 0
 
 
+# Reproducer (never remove): reductions of one element that name their source were written to the source index
+@pytest.mark.parametrize("named", ["source", "destination"])
+def test_conflicting_reductions_of_one_element(named):
+    sdfg = dace.SDFG(f"normalize_conflict_{named}")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("B", [3, 3], dace.float64)
+    state = sdfg.add_state()
+    write = state.add_write("B")
+    for _ in range(2):
+        memlet = dace.Memlet("A[0] -> [1, 2]" if named == "source" else "B[1, 2] -> [0]", wcr=SUM)
+        state.add_nedge(state.add_read("A"), write, memlet)
+    b = np.zeros((3, 3))
+    sdfg(A=np.ones(1), B=b)
+    expected = np.zeros((3, 3))
+    expected[1, 2] = 2
+    assert np.array_equal(b, expected)
+
+
 def map_sdfg(name: str) -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.AccessNode]:
     """Copies the rows of A to C through a map-local array that all memlets name."""
     sdfg = dace.SDFG(name)
@@ -183,6 +201,8 @@ if __name__ == "__main__":
     test_omitted_region_is_the_one_that_is_copied("A", SUM, "2:5", "0:3")
     test_omitted_region_is_the_one_that_is_copied("B", SUM, "0:3", "2:5")
     test_reduction_that_changes_the_shape_is_unchanged()
+    test_conflicting_reductions_of_one_element("source")
+    test_conflicting_reductions_of_one_element("destination")
     test_memlets_through_a_scope_name_the_outer_container()
     test_only_the_inner_edge_describes_the_inner_container()
     test_container_that_passes_through_a_scope_has_no_other_subset()

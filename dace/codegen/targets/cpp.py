@@ -810,8 +810,9 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
         dst = sdutil.get_last_view_node(dfg, dst) or dst
 
         if dfg.in_degree(dst) > 0:
-            for x, y in itertools.combinations(dfg.in_edges(dst), 2):
-                x, y = x.data.subset, y.data.subset
+            whole = subsets.Range.from_array(sdfg.arrays[dst.data])
+            written = [e.data.get_dst_subset(e, dfg) or whole for e in dfg.in_edges(dst) if not e.data.is_empty()]
+            for x, y in itertools.combinations(written, 2):
                 if subsets.intersects(x, y):
                     return dst
 
