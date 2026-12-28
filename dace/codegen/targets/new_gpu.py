@@ -342,20 +342,11 @@ class NewGPUCodeGen(TargetCodeGenerator):
 
         # Wrap the invocation in a block so dynamic-input local declarations don't leak.
         state = cfg.state(state_id)
-        dyn_inputs = list(dace.sdfg.dynamic_map_inputs(state, scope_entry))
-        has_dyn_inputs = len(dyn_inputs) > 0
+        has_dyn_inputs = dace.sdfg.has_dynamic_map_inputs(state, scope_entry)
         if has_dyn_inputs:
             callsite_stream.write("{", cfg, state_id, scope_entry)
 
-        for e in dyn_inputs:
-            if e.data.data == e.dst_conn:
-                continue  # Already in scope under that name; redefining it would self-initialize.
-            callsite_stream.write(
-                self._cpu_codegen.memlet_definition(sdfg, e.data, False, e.dst_conn, e.dst.in_connectors[e.dst_conn]),
-                cfg,
-                state_id,
-                scope_entry,
-            )
+        self.define_range_inputs(sdfg, cfg, state_id, scope_entry, callsite_stream, at_call_site=True)
 
         callsite_stream.write(
             "__dace_runkernel_%s(%s);\n" % (kernel_name, ", ".join(kernel_wrapper_args_as_input)),
@@ -366,6 +357,31 @@ class NewGPUCodeGen(TargetCodeGenerator):
 
         if has_dyn_inputs:
             callsite_stream.write("}", cfg, state_id, scope_entry)
+
+    def define_range_inputs(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        state_id: int,
+        scope_entry: nodes.MapEntry,
+        stream: CodeIOStream,
+        at_call_site: bool = False,
+    ) -> None:
+        """Defines the range connectors of a kernel map from the scalars they read, which are parameters of the launcher
+        and the kernel. One named like its scalar needs no definition, and the stream only one at the call site."""
+        self._dispatcher.defined_vars.enter_scope(scope_entry)
+        for e in dace.sdfg.dynamic_map_inputs(cfg.state(state_id), scope_entry):
+            is_stream = sdfg.arrays[e.data.data].dtype == dtypes.gpuStream_t
+            if e.data.data != e.dst_conn and (at_call_site or not is_stream):
+                stream.write(
+                    self._cpu_codegen.memlet_definition(
+                        sdfg, e.data, False, e.dst_conn, e.dst.in_connectors[e.dst_conn]
+                    ),
+                    cfg,
+                    state_id,
+                    scope_entry,
+                )
+        self._dispatcher.defined_vars.exit_scope(scope_entry)
 
     def generate_kernel_wrapper(
         self,
@@ -400,6 +416,8 @@ class NewGPUCodeGen(TargetCodeGenerator):
         )
 
         self._localcode.write("{", cfg, state_id, scope_entry)
+
+        self.define_range_inputs(sdfg, cfg, state_id, scope_entry, self._localcode)
 
         # Skips the launch of a grid not statically non-empty when it is empty at runtime
         single_dimchecks = [f"(({sym2cpp(gdim)}) <= 0)" for gdim in grid_dims if (gdim > 0) != True]

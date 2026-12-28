@@ -11,6 +11,7 @@ from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes imp
 )
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
+from dace.transformation.passes.gpu_specialization.read_range_elements_on_host import ReadRangeElementsOnHost
 from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
@@ -24,6 +25,7 @@ class GPUCodegenPreprocessPipeline(Pipeline):
 
     def __init__(self):
         # Order requirements:
+        #   * ReadRangeElementsOnHost before InsertExplicitCopies, which lowers its reads of GPU memory
         #   * AutoGPUStreamScheduler (with its dependency SplitStateByGPUClass) and GPUStreamWiring right after
         #     InsertExplicitCopies; ExpandLibraryNodes after them carries each library node's stream onto its expansion
         #   * LowerStridedGPUMaps before MoveArrayOutOfKernel: arrays get a slice per thread rather than per iteration
@@ -42,6 +44,7 @@ class GPUCodegenPreprocessPipeline(Pipeline):
                 scalar_promotion,
                 LowerStridedGPUMaps(),
                 MoveArrayOutOfKernel(),
+                ReadRangeElementsOnHost(),
                 InsertExplicitCopies(),
                 scheduler,
                 GPUStreamWiring(scheduler),
