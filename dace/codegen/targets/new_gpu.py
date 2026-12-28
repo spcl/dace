@@ -150,6 +150,11 @@ class NewGPUCodeGen(TargetCodeGenerator):
                 "The new GPU code generator does not distribute thread-blocks over chiplets. Set "
                 "`compiler.cuda.chiplet_number` to 0 or 1, or `compiler.cuda.implementation` to old."
             )
+        if Config.get_bool("compiler", "cuda", "syncdebug"):
+            raise NotImplementedError(
+                "The new GPU code generator does not implement `compiler.cuda.syncdebug`. Set "
+                "`compiler.cuda.implementation` to old."
+            )
         self._frame.statestruct.append("dace::cuda::Context *gpu_context;")
         self._dispatcher._used_targets.add(self)
 

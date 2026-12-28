@@ -7,7 +7,7 @@ import dace
 from dace import dtypes
 
 
-@pytest.mark.parametrize("option, value", (("chiplet_number", 6),))
+@pytest.mark.parametrize("option, value", (("chiplet_number", 6), ("syncdebug", True)))
 def test_an_option_of_the_old_generator_is_refused(option, value):
     sdfg = dace.SDFG(f"refuse_{option}")
     sdfg.add_array("A", [64], dace.int32, storage=dtypes.StorageType.GPU_Global)
@@ -29,3 +29,4 @@ def test_an_option_of_the_old_generator_is_refused(option, value):
 
 if __name__ == "__main__":
     test_an_option_of_the_old_generator_is_refused("chiplet_number", 6)
+    test_an_option_of_the_old_generator_is_refused("syncdebug", True)
