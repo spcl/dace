@@ -738,6 +738,10 @@ class ScalarToSymbolPromotion(passes.Pass):
     def modifies(self) -> passes.Modifies:
         return passes.Modifies.Descriptors | passes.Modifies.Symbols | passes.Modifies.Nodes | passes.Modifies.Edges
 
+    def should_reapply(self, modified: passes.Modifies) -> bool:
+        # Promotion depends on descriptors, dataflow, and all inter-state edges
+        return modified != passes.Modifies.Nothing
+
     def apply_pass(self, sdfg: SDFG, _: dict[Any, Any]) -> set[str]:
         """
         Promotes all matching transient scalars to SDFG symbols, changing all
