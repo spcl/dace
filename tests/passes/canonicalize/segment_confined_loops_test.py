@@ -76,6 +76,48 @@ def frontier_walk(
 
 
 @dace.program
+def frontier_walk_component_write(
+    comp_ptr: dace.int64[C + 1],
+    row_ptr: dace.int64[NS + 1],
+    col_idx: dace.int64[NE],
+    start_ptr: dace.int64[C + 1],
+    start_idx: dace.int64[NSTART],
+    visits: dace.int64[NS],
+):
+    """``frontier_walk`` storing its size into ``visits[c]``: position ``c`` lies in another component's segment."""
+    enabled = np.zeros(NS, dtype=np.int64)
+    frontier = np.zeros(NS, dtype=np.int64)
+    matched = np.zeros(NS, dtype=np.int64)
+    for c in range(C):
+        base = comp_ptr[c]
+        n_front = 0
+        for k in range(start_ptr[c], start_ptr[c + 1]):
+            s = start_idx[k]
+            if enabled[s] == 0:
+                enabled[s] = 1
+                frontier[base + n_front] = s
+                n_front += 1
+        for t in range(T):
+            n_match = 0
+            for k in range(n_front):
+                s = frontier[base + k]
+                matched[base + n_match] = s
+                n_match += 1
+                visits[s] += 1
+                enabled[s] = 0
+            n_front = 0
+            for k in range(n_match):
+                s = matched[base + k]
+                for e in range(row_ptr[s], row_ptr[s + 1]):
+                    child = col_idx[e]
+                    if enabled[child] == 0:
+                        enabled[child] = 1
+                        frontier[base + n_front] = child
+                        n_front += 1
+        visits[c] = -n_front
+
+
+@dace.program
 def frontier_walk_neighbour_write(
     comp_ptr: dace.int64[C + 1],
     start_ptr: dace.int64[C + 1],
@@ -214,6 +256,13 @@ def test_inputs_that_break_the_confinement_run_the_original_loop():
 # Reproducer: Canon fixes and performance work (canon-wip WIP 1-32) (eabfcf9196)
 def test_a_write_one_past_a_member_keeps_the_loop():
     sdfg = canonical(frontier_walk_neighbour_write)
+    assert not segment_maps(sdfg)
+
+
+# Reproducer (never remove): an array written at [c] and at member positions passed the confinement proof, so two
+# components raced on it after entry checks that do not test this (review versioning-scatter-3)
+def test_a_write_at_the_component_index_and_at_members_keeps_the_loop():
+    sdfg = canonical(frontier_walk_component_write)
     assert not segment_maps(sdfg)
 
 
@@ -418,6 +467,7 @@ if __name__ == "__main__":
     test_a_component_loop_lifts_behind_its_entry_guard_and_computes_the_reference()
     test_inputs_that_break_the_confinement_run_the_original_loop()
     test_a_write_one_past_a_member_keeps_the_loop()
+    test_a_write_at_the_component_index_and_at_members_keeps_the_loop()
     test_the_hint_names_the_pointer_array()
     test_the_hint_states_the_checks_its_proof_rests_on()
     test_a_declared_nondecreasing_pointer_drops_its_entry_check()

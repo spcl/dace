@@ -880,7 +880,11 @@ class SegmentLoop:
         return members, index_facts, csr_facts
 
     def accesses_confined(self, members, counters, worklists, base_symbols, ranges) -> bool:
-        """Whether every access to a container the loop writes is confined to the iteration's segment."""
+        """Whether every access to a container the loop writes is confined to the iteration's segment: each container
+        either at the iteration's own index or inside its segment, never both, since position ``var`` usually lies in
+        another iteration's segment."""
+        own: set[str] = set()
+        segment: set[str] = set()
         written = {node.data for state in self.states() for node in state.data_nodes() if is_written(state, node)}
         for state in self.states():
             for edge in state.edges():
@@ -910,16 +914,21 @@ class SegmentLoop:
                         return False
                     index = self.resolve(subset[0][0], state.parent_graph)
                     text = str(index)
-                    if text in members or text == self.var:
+                    if text == self.var:
+                        own.add(name)
+                        continue
+                    if text in members:
+                        segment.add(name)
                         continue
                     if name in worklists and any(
                         without(index, base) in counters
                         or ranges.get(without(index, base) or "", Range("", "", None)).kind == "worklist"
                         for base in base_symbols
                     ):
+                        segment.add(name)
                         continue
                     return False
-        return True
+        return own.isdisjoint(segment)
 
     def worklists_store_members(self, worklist_writes, members) -> bool:
         """Whether every worklist write stores a member: a tasklet ``out = x`` for a member symbol ``x``."""
