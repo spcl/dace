@@ -802,6 +802,21 @@ def test_symbol_carrier_argmax_with_index(op: str, reducer: Callable[[np.ndarray
     assert idx[0] == expected_idx, f"index: got {idx[0]}, expected {expected_idx}"
 
 
+# Reproducer (never remove): a guard naming the array element itself lifted as ``a[i] > x`` only, not as ``x < a[i]``
+# (review finding argmax-contraction-3)
+@pytest.mark.parametrize("guard, position", [("a[i] > x", 1), ("x < a[i]", 1), ("a[i] >= x", 3), ("x <= a[i]", 3)])
+def test_an_inline_guard_lifts_in_either_operand_order(guard: str, position: int) -> None:
+    sdfg = build_symbol_argmax_index_sdfg("s_argidx_order")
+    (conditional,) = [block for block in sdfg.all_control_flow_blocks() if isinstance(block, ConditionalBlock)]
+    conditional.branches[0][0].as_string = guard
+    for edge in conditional.parent_graph.edges():
+        edge.data.assignments.clear()  # the guard reads the array itself, so nothing binds ``a_index``
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
+    val, idx = np.zeros(1), np.zeros(1, dtype=np.int64)
+    sdfg(a=np.array([1.0, 5.0, 2.0, 5.0]), result=val, idx_result=idx, N=4)
+    assert (val[0], idx[0]) == (5.0, position)
+
+
 def test_symbol_carrier_inline_condition_max() -> None:
     """The comparison is inlined directly in the ConditionalBlock condition
     (``(a_index > x)``) rather than indirected through a ``__tmp0`` iedge. This
