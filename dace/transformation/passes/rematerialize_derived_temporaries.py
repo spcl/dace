@@ -449,7 +449,7 @@ class RematerializeDerivedTemporaries(ppl.Pass):
             # A container the consumer also writes gives no guarantee about which value the read sees.
             if container in written:
                 return None
-            need = [symbolic.simplify(symbolic.pystr_to_symbolic(coord).subs(subst)) for coord in pt]
+            need = [symbolic.simplify(symbolic.pystr_to_symbolic(coord).subs(subst, simultaneous=True)) for coord in pt]
             match = None
             for conn, existing, srcnode in available.get(container, []):
                 if same_point(existing, need):
