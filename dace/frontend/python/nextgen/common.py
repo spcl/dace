@@ -39,6 +39,13 @@ class UnsupportedFeatureError(FrontendError):
         self.category = category
 
 
+class CallerVisibleError(DaceSyntaxError):
+    """
+    Raised for a statement that changes an argument in a way that the calling program would not see if a callback called
+    the function, such as a new shape. Only the interpreter can run the entire program.
+    """
+
+
 class RuntimeSizeError(DaceSyntaxError):
     """
     Raised for a return value whose size is only known while the program runs.

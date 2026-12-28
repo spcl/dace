@@ -8,21 +8,14 @@
 # The status "flaky" marks a data race whose result differs between runs; that probe may pass or fail.
 
 # probes_python
-async_await                                          rejected     WP4
-augassign_side_effect_index                          rejected     WP2,WP4
 bool_arithmetic                                      wrong        WP10
-call_binding                                         rejected     WP4
 class_defined_inside                                 rejected     WP9
 class_instances                                      rejected     WP11,WP9
-closures_and_nonlocal                                rejected     WP4
 complex_numbers                                      rejected     WP9
 comprehensions                                       rejected     WP11
 dataclass_use                                        rejected     WP9
 dunder_protocols                                     rejected     WP11
 float_div_by_zero                                    wrong        WP10
-generator_laziness                                   rejected     WP4
-generators                                           rejected     WP4
-global_statement                                     rejected     WP4
 import_inside_function                               rejected     WP9
 index_error_out_of_bounds                            wrong        none
 int_big_arithmetic                                   wrong        none
@@ -152,7 +145,6 @@ semantics_f8_callback_return_hint                    wrong        WP5
 semantics_f8_local_hint                              wrong        WP7
 tests_f1_array_shift                                 wrong        WP13
 tests_f1_stream_shift                                crash        WP13
-tests_f7_recursive_program                           rejected     WP4
 toplevel_frontend_f2_pandas_callback                 rejected     WP6
 toplevel_frontend_f3_local_import_value              wrong        WP6
 toplevel_frontend_f7_rebound_array_attribute         rejected     WP6,WP4
@@ -160,12 +152,7 @@ toplevel_frontend_f9_slice_object_classic            wrong        WP13
 view_survives_rebinding_of_base_reviewer             wrong        WP1
 
 # probes_split_python
-augassign_side_effect_index__0                       rejected     WP2,WP4
-augassign_side_effect_index__1                       rejected     WP2,WP4
-augassign_side_effect_index__2                       rejected     WP2,WP4
 bool_arithmetic__0                                   wrong        WP10
-call_binding__4                                      rejected     WP4
-call_binding__5                                      rejected     WP4
 class_instances__0                                   rejected     WP9
 class_instances__1                                   rejected     WP9
 class_instances__2                                   rejected     WP11
@@ -173,9 +160,6 @@ class_instances__3                                   rejected     WP9
 class_instances__4                                   rejected     WP11
 class_instances__5                                   rejected     WP11
 class_instances__6                                   rejected     WP9
-closures_and_nonlocal__0                             rejected     WP4
-closures_and_nonlocal__1                             rejected     WP4
-closures_and_nonlocal__2                             rejected     WP4
 complex_numbers__1                                   rejected     WP9
 complex_numbers__2                                   rejected     WP9
 complex_numbers__3                                   rejected     WP9
@@ -190,14 +174,6 @@ dunder_protocols__1                                  rejected     WP11
 dunder_protocols__2                                  rejected     WP11
 dunder_protocols__3                                  rejected     WP11
 dunder_protocols__4                                  wrong        WP11
-generator_laziness__0                                rejected     WP4
-generator_laziness__1                                rejected     WP4
-generator_laziness__2                                rejected     WP4
-generators__0                                        rejected     WP4
-generators__1                                        rejected     WP4
-generators__2                                        rejected     WP4
-generators__3                                        rejected     WP4
-generators__4                                        rejected     WP4
 import_inside_function__0                            rejected     WP9
 import_inside_function__1                            rejected     WP9
 list_aliasing__0                                     rejected     WP2

@@ -168,8 +168,10 @@ def test_async_callback_without_running_loop():
     A = np.random.rand(24)
     B = np.zeros_like(A)
 
-    with pytest.warns(match="Automatically creating callback"):
-        autocallback_async(A, B)
+    # As in Python, the call returns a coroutine in the default frontend (see nextgen/wp4_function_fallback_test.py)
+    with config.set_temporary("frontend", "use_nextgen", value=False):
+        with pytest.warns(match="Automatically creating callback"):
+            autocallback_async(A, B)
 
     assert np.allclose(B, 2.0 * A)
 
@@ -189,8 +191,9 @@ def test_async_callback_with_running_loop():
     B = np.zeros_like(A)
 
     async def invoke():
-        with pytest.warns(match="Automatically creating callback"):
-            autocallback_async(A, B)
+        with config.set_temporary("frontend", "use_nextgen", value=False):
+            with pytest.warns(match="Automatically creating callback"):
+                autocallback_async(A, B)
 
     asyncio.run(invoke())
 

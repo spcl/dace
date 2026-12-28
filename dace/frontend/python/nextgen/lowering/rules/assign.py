@@ -22,7 +22,7 @@ import sympy
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError, InvalidOperandTypes
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.common import CallerVisibleError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import dispatch, fallback, normalize, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
@@ -443,7 +443,7 @@ def _reshape_in_place(target: ast.Attribute, value: ast.expr, statement: ast.stm
     ``A = A.reshape(value)``.
 
     :return: False if the target has another form.
-    :raises DaceSyntaxError: If other names or the caller refer to the same array, whose shape would change as well.
+    :raises CallerVisibleError: If other names or the caller refer to the same array, whose shape would change as well.
     """
     if target.attr != "shape" or not isinstance(target.value, ast.Name):
         return False
@@ -454,7 +454,7 @@ def _reshape_in_place(target: ast.Attribute, value: ast.expr, statement: ast.stm
     if not isinstance(context.containers[binding.container], data.Array):
         return False
     if context.is_visible_to_caller(name) or context.is_shared_array(name):
-        raise DaceSyntaxError(
+        raise CallerVisibleError(
             None,
             statement,
             f'Cannot change the shape of "{name}", since the caller or another name refers to the same array. '

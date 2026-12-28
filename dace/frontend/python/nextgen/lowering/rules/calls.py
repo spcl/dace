@@ -33,7 +33,12 @@ from dace.frontend.python.common import (
 )
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
-from dace.frontend.python.nextgen.common import RuntimeSizeError, UnsupportedFeatureError, sdfg_expression
+from dace.frontend.python.nextgen.common import (
+    CallerVisibleError,
+    RuntimeSizeError,
+    UnsupportedFeatureError,
+    sdfg_expression,
+)
 from dace.frontend.python.nextgen.lowering import call_dispatch, fallback, parse_cache
 from dace.frontend.python.nextgen.lowering.access import DataAccess, indirect_index_reads, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, streams
@@ -252,7 +257,7 @@ def _can_call_in_python(callee: Any, reason: Exception, state: LoweringState) ->
     """
     from dace.frontend.python.parser import is_fallback_strict  # Avoid import loop
 
-    if isinstance(reason, CallbackNotAllowedError) or state.context.no_callbacks is not None or callee.no_callbacks:
+    if isinstance(reason, (CallbackNotAllowedError, CallerVisibleError)) or state.context.no_callbacks is not None or callee.no_callbacks:
         return False
     if isinstance(reason, RuntimeSizeError) and reason.symbolic_arguments:
         return False  # The frontend converts the program again

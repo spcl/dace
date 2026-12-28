@@ -375,8 +375,6 @@ class _CallbackInputs:
         elif binding.kind == "constant":
             self._add_value(name, context.constant_values[name])
         else:
-            if name in self.flow.modified:
-                self._fail(f'modifies the sequence "{name}", whose contents are only known at compile time')
             sequence = context.static_values[name]
             for element in sequence.elements:
                 self._add_names_of(element)

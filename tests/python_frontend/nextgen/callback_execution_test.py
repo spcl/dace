@@ -15,7 +15,6 @@ import pytest
 
 import dace
 from dace.frontend.python import nextgen
-from dace.frontend.python.common import DaceSyntaxError
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Side-effect sink for callbacks under test (module-level so the callbacks
@@ -296,7 +295,7 @@ def test_elements_of_python_objects():
 
 
 def test_nonlocal_assignment():
-    """The callback that calls a nested function would not see the variable of the program."""
+    """The program and the callback that calls a nested function share the variable."""
 
     @dace.program
     def program(A: dace.float64[20]):
@@ -309,12 +308,14 @@ def test_nonlocal_assignment():
         function()
         A[0] = x
 
-    with pytest.raises(DaceSyntaxError, match="nested function"):
-        program.to_schedule_tree()
+    A = np.zeros(20)
+    program(A)
+    assert A[0] == 2.0
 
 
 def test_global_variables():
-    """A program can read global variables, but it cannot assign them."""
+    """Reading a global variable does not need a callback, unless the program assigns it."""
+    global SCALE
 
     @dace.program
     def reads(A: dace.float64[20]):
@@ -331,8 +332,12 @@ def test_global_variables():
     reads(A)
     assert A[0] == SCALE
     assert not _callbacks(reads.to_schedule_tree())
-    with pytest.raises(DaceSyntaxError, match="global variables"):
-        writes.to_schedule_tree()
+    previous = SCALE
+    try:
+        writes(A)
+        assert A[0] == 3.0 and SCALE == 3.0
+    finally:
+        SCALE = previous
 
 
 @pytest.mark.parametrize("name", ("ab", "aab"))
