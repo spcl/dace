@@ -110,6 +110,8 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         state.emitter.root.callback_mapping[node.outlined_function_name] = node.outlined_function_name
         state.emitter.emit(node)
         previous = node
+    for name in node.outputs:
+        state.context.record_value(node.names[name])
     if accesses:
         state.context.callback_accesses.append((previous, accesses))
 

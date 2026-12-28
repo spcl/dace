@@ -20,8 +20,7 @@ import sympy
 from dace import data, dtypes, symbolic
 from dace.frontend.python.common import SDFGClosure
 from dace.frontend.python.nextgen import provenance
-from dace.frontend.python.nextgen.canonical import cpa
-from dace.frontend.python.nextgen.canonical.name_flow import name_flow, tasklet_connections
+from dace.frontend.python.nextgen.canonical.name_flow import DefinitionSummary, summarize_definitions
 from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics import structures as structure_support
@@ -101,60 +100,63 @@ def _size_symbols(descriptor: data.Data) -> set[str]:
     return {factor.name for multiple, factor in factors if factor.is_Symbol and multiple > 0}
 
 
-def assigned_source_names(body: list[ast.stmt]) -> set[str]:
+@dataclass(frozen=True)
+class NameFacts:
     """
-    Finds all names that canonical statements may write, including the outputs of explicit tasklets. An argument that is
-    not among them has the same value in the whole program.
+    Facts about the names of a function that hold at every point of it, whatever path it takes.
 
-    :param body: The canonical statements.
+    A name that the function assigns where the frontend cannot see the value (in statements that the interpreter runs, or
+    in explicit tasklets) never belongs to :attr:`foldable` or :attr:`python_numbers`.
+
+    :param assigned: Names that the function may write, including the outputs of explicit tasklets. An argument that is
+        not among them has the same value in the whole program.
+    :param data_sourced: Names that are assigned from a subscript (``N = d[0]``). Indices with such a name need a symbol
+        with its value. Results of computations (``l = i + k``) are not included, as simplification can replace them in
+        the subset itself.
+    :param python_numbers: Names that only refer to Python numbers, i.e., literals and results of operations on them. In
+        NumPy, such a number adopts the type of the other operand of an operator, as opposed to a NumPy scalar:
+        ``factor = 0.5; array * factor`` has the type of ``array``.
+    :param reassigned: Names that several statements assign, or one whose value the frontend cannot see.
+    :param foldable: Names whose compile-time value may be used in place of their scalar container (see
+        :func:`_foldable_names`).
     """
-    return name_flow(body).writes
+
+    assigned: frozenset[str] = frozenset()
+    data_sourced: frozenset[str] = frozenset()
+    python_numbers: frozenset[str] = frozenset()
+    reassigned: frozenset[str] = frozenset()
+    foldable: frozenset[str] = frozenset()
 
 
-def data_sourced_scalar_names(body: list[ast.stmt]) -> set[str]:
+def name_facts(body: list[ast.stmt] | None) -> NameFacts:
     """
-    Finds the names that are assigned from a subscript (``N = d[0]``) in canonical statements.
+    Computes the facts about the names of a function from a summary of all of their definitions.
 
-    Indices with such a name need a symbol with its value. Results of computations (``l = i + k``) are not included, as
-    simplification can replace them in the subset itself.
-
-    :param body: The canonical statements.
+    :param body: The canonical statements, or None if the function has no statements that define names.
     """
-    sourced: set[str] = set()
-    for statement in body:
-        for node in ast.walk(statement):
-            if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Subscript):
-                continue
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    sourced.add(target.id)
-    return sourced
+    if body is None:
+        return NameFacts()
+    summary = summarize_definitions(body)
+    data_sourced = {
+        name
+        for name, definitions in summary.definitions.items()
+        if any(isinstance(definition.value, ast.Subscript) for definition in definitions)
+    }
+    return NameFacts(
+        frozenset(summary.definitions),
+        frozenset(data_sourced),
+        frozenset(_python_number_names(summary)),
+        frozenset(
+            name for name, each in summary.definitions.items() if len(each) > 1 or each[0].value is None
+        ),
+        frozenset(_foldable_names(summary)),
+    )
 
 
-def python_number_names(body: list[ast.stmt]) -> set[str]:
-    """
-    The names that only refer to Python numbers, i.e., literals and results of operations on them.
-
-    In NumPy, such a number adopts the type of the other operand of an operator, as opposed to a NumPy scalar:
-    ``factor = 0.5; array * factor`` has the type of ``array``.
-
-    :param body: The canonical statements to analyze.
-    :return: The names, whose assigned values are all Python numbers.
-    """
-    values: dict[str, list[ast.expr]] = {}
-    other_writes: set[str] = set()
-    for statement in body:
-        assigned: set[ast.AST] = set()
-        for node in ast.walk(statement):  # Visits a statement before its targets
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                values.setdefault(node.targets[0].id, []).append(node.value)
-                assigned.add(node.targets[0])
-            elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load) and node not in assigned:
-                other_writes.add(node.id)
-            elif isinstance(node, cpa.ExplicitTasklet):
-                other_writes.update(tasklet_connections(node).modified)
-
-    result = values.keys() - other_writes
+def _python_number_names(summary: DefinitionSummary) -> set[str]:
+    """The names whose assigned values are all Python numbers (see :class:`NameFacts`)."""
+    values = {name: [each.value for each in definitions] for name, definitions in summary.definitions.items()}
+    result = {name for name, assigned in values.items() if None not in assigned}
 
     def is_number(value: ast.expr) -> bool:
         if isinstance(value, ast.Constant):
@@ -170,61 +172,26 @@ def python_number_names(body: list[ast.stmt]) -> set[str]:
     return result
 
 
-def foldable_scalar_names(body: list[ast.stmt]) -> set[str]:
+def _foldable_names(summary: DefinitionSummary) -> set[str]:
     """
     Finds the names whose compile-time value may be used in place of their scalar container.
 
     The value must be the same wherever the name is read, so each of these names
 
-    - is assigned once. In a loop with ``x = x + 1``, the value of ``x = 0`` before the loop would be wrong.
+    - is assigned once, by a statement that shows the value. In a loop with ``x = x + 1``, the value of ``x = 0`` before
+      the loop would be wrong.
     - is only read in the block that contains the assignment. The value can depend on the parameter of a loop
       (``for i in ...: y = i * 2``), which does not exist after the loop.
-
-    :param body: The canonical statements.
+    - is not read earlier in the same loop, where it has the value of the previous iteration.
     """
-    assignment_blocks: dict[str, tuple[int, ...]] = {}
-    reassigned: set[str] = set()
-    read_blocks: dict[str, list[tuple[int, ...]]] = {}
-
-    def record(node: ast.AST, block: tuple[int, ...]) -> None:
-        for descendant in ast.walk(node):
-            if not isinstance(descendant, ast.Name):
-                continue
-            if isinstance(descendant.ctx, ast.Load):
-                read_blocks.setdefault(descendant.id, []).append(block)
-            elif descendant.id in assignment_blocks:
-                reassigned.add(descendant.id)
-            else:
-                assignment_blocks[descendant.id] = block
-
-    def visit(statements: list[ast.stmt], block: tuple[int, ...]) -> None:
-        for statement in statements:
-            if isinstance(statement, cpa.ExplicitTasklet):
-                connections = tasklet_connections(statement)
-                for name in connections.reads:
-                    read_blocks.setdefault(name, []).append(block)
-                # The value that a tasklet writes is unknown
-                reassigned.update(connections.modified)
-                continue
-            for field, value in ast.iter_fields(statement):
-                if isinstance(statement, ast.For) and field == "target":
-                    record(value, block + (id(statement),))  # Has a new value in each iteration
-                elif isinstance(value, list) and any(isinstance(item, ast.stmt) for item in value):
-                    visit([item for item in value if isinstance(item, ast.stmt)], block + (id(statement),))
-                elif isinstance(value, ast.AST):
-                    record(value, block)
-                elif isinstance(value, list):
-                    for item in value:
-                        if isinstance(item, ast.AST):
-                            record(item, block)
-
-    visit(body, ())
-    return {
-        name
-        for name, assigned_in in assignment_blocks.items()
-        if name not in reassigned
-        and all(read_in[: len(assigned_in)] == assigned_in for read_in in read_blocks.get(name, ()))
-    }
+    result = set()
+    for name, definitions in summary.definitions.items():
+        if len(definitions) != 1 or definitions[0].value is None or name in summary.read_first_in_loop:
+            continue
+        block = definitions[0].block
+        if all(read[: len(block)] == block for read in summary.reads.get(name, ())):
+            result.add(name)
+    return result
 
 
 @lru_cache(maxsize=16384)
@@ -359,22 +326,14 @@ class ProgramContext:
         self._member_descriptors: dict[str, data.Data] = {}
 
         #: Compile-time symbolic values of scalars, by container name. They replace the scalar in shapes and subsets.
-        #: This includes temporaries of canonicalization and the names in :attr:`foldable_scalar_names`.
+        #: This includes temporaries of canonicalization and the names in :attr:`foldable_scalar_names`. Use
+        #: :meth:`record_value` to change an entry when a container is written.
         self.symbolic_scalar_values: dict[str, Any] = {}
-        #: Names that the current function may write (see :func:`assigned_source_names`).
-        self.assigned_source_names: set[str] = set()
-        #: Names that are assigned from a container element (see :func:`data_sourced_scalar_names`).
-        self.data_sourced_scalar_names: set[str] = set()
+        #: Facts about the names of the current function that hold on all of its paths.
+        self.name_facts = NameFacts()
 
         #: Names in explicit tasklets, which may refer to constants that are added to the SDFG later on
         self.tasklet_names: set[str] = set()
-
-        #: Names whose compile-time value may be recorded in :attr:`symbolic_scalar_values` (see
-        #: :func:`foldable_scalar_names`).
-        self.foldable_scalar_names: set[str] = set()
-
-        #: Names that refer to Python numbers (see :func:`python_number_names`).
-        self.python_number_names: set[str] = set()
 
         #: Results of library functions
         self.replacement_results = ReplacementResults(self.containers, partial(parse_function_argument, self))
@@ -406,6 +365,24 @@ class ProgramContext:
         for value in global_vars.values():
             if isinstance(value, symbolic.symbol):
                 self.symbols.setdefault(value.name, value)
+
+    # Facts about the names of the current function (see :class:`NameFacts`)
+
+    @property
+    def assigned_source_names(self) -> frozenset[str]:
+        return self.name_facts.assigned
+
+    @property
+    def data_sourced_scalar_names(self) -> frozenset[str]:
+        return self.name_facts.data_sourced
+
+    @property
+    def python_number_names(self) -> frozenset[str]:
+        return self.name_facts.python_numbers
+
+    @property
+    def foldable_scalar_names(self) -> frozenset[str]:
+        return self.name_facts.foldable
 
     # Names and descriptors
 
@@ -617,6 +594,18 @@ class ProgramContext:
         self.constants[actual_name] = (descriptor, value)
         return actual_name
 
+    def record_value(self, container: str, value: Any | None = None) -> None:
+        """
+        Records what is known at compile time about the new value of a container. Everything that writes a scalar has to
+        call this method, so that no access uses its previous value.
+
+        :param value: The value, or None if it is only known at run time.
+        """
+        if value is not None:
+            self.symbolic_scalar_values[container] = value
+        elif container in self.symbolic_scalar_values:
+            del self.symbolic_scalar_values[container]
+
     # Meaning of names in branches
 
     def snapshot(self) -> BindingSnapshot:
@@ -682,10 +671,7 @@ class ProgramContext:
             self.return_names,
             self.expression_sources,
             self.return_dtype,
-            self.foldable_scalar_names,
-            self.python_number_names,
-            self.assigned_source_names,
-            self.data_sourced_scalar_names,
+            self.name_facts,
             self.caller_containers,
             self.no_callbacks,
         )
@@ -703,10 +689,7 @@ class ProgramContext:
         self.return_prefix = return_prefix
         self.return_names = []
         self.return_dtype = return_dtype
-        self.foldable_scalar_names = foldable_scalar_names(body) if body is not None else set()
-        self.python_number_names = python_number_names(body) if body is not None else set()
-        self.assigned_source_names = assigned_source_names(body) if body is not None else set()
-        self.data_sourced_scalar_names = data_sourced_scalar_names(body) if body is not None else set()
+        self.name_facts = name_facts(body)
         try:
             yield self.return_names
         finally:
@@ -720,10 +703,7 @@ class ProgramContext:
                 self.return_names,
                 self.expression_sources,
                 self.return_dtype,
-                self.foldable_scalar_names,
-                self.python_number_names,
-                self.assigned_source_names,
-                self.data_sourced_scalar_names,
+                self.name_facts,
                 self.caller_containers,
                 self.no_callbacks,
             ) = saved
@@ -871,7 +851,8 @@ class ProgramContext:
             {
                 source_name: value
                 for source_name, value in selected(self.constant_values)
-                if symbolic.issymbolic(value) or isinstance(value, numbers.Integral)
+                if (source_name not in self.bindings or self.bindings[source_name].kind == "constant")
+                and (symbolic.issymbolic(value) or isinstance(value, numbers.Integral))
             }
         )
         result.update({name: value for name, value in selected(self.symbols) if name not in self.bindings})

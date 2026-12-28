@@ -41,10 +41,7 @@ from dace.frontend.python.nextgen.lowering.rules.returns import convert_return_v
 from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
 from dace.frontend.python.nextgen.semantics.context import (
     ProgramContext,
-    assigned_source_names,
-    data_sourced_scalar_names,
-    foldable_scalar_names,
-    python_number_names,
+    name_facts,
 )
 from dace.frontend.python.nextgen.verify import verify_tree
 from dace.sdfg.sdfg import NestedDict
@@ -105,10 +102,7 @@ def build_schedule_tree(
         )
         context.closure = closure or context.closure
         context.no_callbacks = name if no_callbacks else None
-        context.foldable_scalar_names = foldable_scalar_names(program.body)
-        context.python_number_names = python_number_names(program.body)
-        context.assigned_source_names = assigned_source_names(program.body)
-        context.data_sourced_scalar_names = data_sourced_scalar_names(program.body)
+        context.name_facts = name_facts(program.body)
         context.callback_callables.update(
             {name: interpreter_callable(function) for name, function in (callbacks or {}).items()}
         )

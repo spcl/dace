@@ -162,6 +162,8 @@ def lower_explicit_tasklet(
         tasklet.side_effects = statement.side_effects
     state.context.tasklet_names |= tasklet.free_symbols
     state.emitter.emit(tn.TaskletNode(node=tasklet, in_memlets=in_memlets, out_memlets=out_memlets))
+    for memlet in out_memlets.values():
+        state.context.record_value(memlet.data)
 
 
 def _restore_tasklet_callbacks(

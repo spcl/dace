@@ -34,7 +34,7 @@ def assume(
     :param body: The statements. Conditions say nothing about scalars that they change.
     :param state: The lowering state.
     """
-    bindings = (state.context.bindings.get(name) for name in name_flow(body).bound)
+    bindings = (state.context.bindings.get(name) for name in name_flow(body).writes)
     changed = {binding.container for binding in bindings if binding is not None}
     unchanged = state.context.containers.keys() - changed
     previous = state.context.nonnegative_expressions

@@ -351,14 +351,10 @@ def _lower_name_assign(
         value = statement.value = _rename_previous(value, target.id, previous, state)
     # Record compile-time values for use in shapes and subsets (``C[k]`` after ``k = i * N + j``). This is only correct
     # for temporaries and names in ``foldable_scalar_names``, which are assigned once.
-    if (
-        target.id.startswith("__anf")
-        or target.id.startswith("__unpack")
-        or target.id in state.context.foldable_scalar_names
-    ):
-        value_of_temporary = _compile_time_scalar_value(inferred)
-        if value_of_temporary is not None:
-            state.context.symbolic_scalar_values[target_access.container] = value_of_temporary
+    facts = state.context.name_facts
+    is_temporary = target.id.startswith(("__anf", "__unpack")) and target.id not in facts.reassigned
+    is_foldable = is_temporary or target.id in facts.foldable
+    state.context.record_value(target_access.container, _compile_time_scalar_value(inferred) if is_foldable else None)
     if getattr(statement, "augmented_op", None) is None:
         state.emitter.reversed_copies.pop(target_access.container, None)
     dispatch.lower_computation(target_access, value, statement, state)
