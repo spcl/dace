@@ -23,8 +23,6 @@ from dace.codegen.targets.gpu_data_streams import allocate_data_stream, dealloca
 from dace.codegen.targets.new_gpu_helpers.gpu_utils import (
     assigned_stream_expr,
     generate_sync_debug_call,
-    host_read_device_copies,
-    issues_on_gpu_stream,
     num_gpu_streams,
 )
 from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
@@ -53,7 +51,6 @@ from dace.codegen.targets.new_gpu_helpers.scope_strategies import (
 from dace.config import Config
 from dace.frontend import operations
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
-from dace.libraries.standard.nodes.sync import SyncScope, sync_code
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
@@ -148,9 +145,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
         self._num_gpu_streams: int = 0
         self._kernel_dimensions_map: dict[nodes.MapEntry, tuple[list, list]] = {}
         self._kernel_arglists: dict[nodes.MapEntry, dict[str, dt.Data]] = {}
-
-        # Device-to-host copies already synchronized, keyed by (cfg id, state id, destination node).
-        self._synchronized_d2h: set[tuple[int, int, nodes.AccessNode]] = OrderedSet()
 
     def preprocess(self, sdfg: SDFG):
         """Prepare the SDFG for GPU code generation.
@@ -250,7 +244,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
             self._current_kernel_spec = kernel_spec
 
             self.define_variables_in_kernel_scope(sdfg, self._dispatcher)
-            self.synchronize_host_reads(cfg, state_id, scope_entry, callsite_stream, launch_arguments=True)
             self.declare_and_invoke_kernel_wrapper(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
 
             kernel_stream = CodeIOStream()
@@ -566,51 +559,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
         args = ", ".join([src_expr, sym2cpp(src_strides[0]), dst_expr, sym2cpp(dst_strides[0])] + custom)
         return f"dace::SharedToGlobal1D<{dst.dtype.ctype}, {bdims}, {sym2cpp(copy_shape[0])}, false>{accum}({args});"
 
-    def synchronize_host_reads(
-        self,
-        cfg: ControlFlowRegion,
-        state_id: int,
-        consumer: nodes.Node,
-        callsite_stream: CodeIOStream,
-        launch_arguments: bool = False,
-    ) -> None:
-        """Block the host on the copy stream before ``consumer`` reads a device-to-host copy.
-
-        Emitted lazily at the first host consumer instead of at the copy, and only once per
-        destination: the copy is asynchronous, so the first host read of its destination has to wait
-        for it, and everything after that read is ordered by the host's own program order.
-        ``launch_arguments`` marks a kernel launch, which reads scalars on the host to pack them into
-        the argument list by value; its pointer arguments stay on the stream and need no sync.
-        """
-        state = cfg.state(state_id)
-        for destination, producer in host_read_device_copies(state, consumer):
-            if launch_arguments:
-                if not isinstance(state.sdfg.arrays[destination.data], dt.Scalar):
-                    continue
-            elif issues_on_gpu_stream(consumer) and consumer.gpu_stream_id == producer.gpu_stream_id:
-                continue  # Consumer issues on the copy's stream, which already orders the two.
-            key = (cfg.cfg_id, state_id, destination)
-            if key in self._synchronized_d2h:
-                continue
-            self._synchronized_d2h.add(key)
-            gpu_stream = assigned_stream_expr(producer)
-            callsite_stream.write(
-                sync_code(SyncScope.STREAM, self.backend, stream=gpu_stream) + "\n", cfg, state_id, consumer
-            )
-
-    def reads_unsynchronized_device_copy(self, state: SDFGState, node: nodes.Node) -> bool:
-        """Whether ``node`` is a host node whose first read of a device-to-host copy is still unsynced."""
-        if not isinstance(node, (nodes.Tasklet, nodes.NestedSDFG)):
-            return False
-        cfg_id = state.parent_graph.cfg_id
-        state_id = state.parent_graph.node_id(state)
-        for destination, producer in host_read_device_copies(state, node):
-            if issues_on_gpu_stream(node) and node.gpu_stream_id == producer.gpu_stream_id:
-                continue
-            if (cfg_id, state_id, destination) not in self._synchronized_d2h:
-                return True
-        return False
-
     def state_dispatch_predicate(self, sdfg, state):
         """Return True iff this codegen should drive code emission for ``state``.
 
@@ -626,13 +574,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
         node encountered while already emitting device code.
         """
         schedule = node.schedule if isinstance(node, (nodes.EntryNode, nodes.ExitNode, nodes.LibraryNode)) else None
-        if schedule in NEW_GPU_SCHEDULES:
-            return True
-        if self._in_device_code:
-            return True
-        # Host node reading a device-to-host copy: claimed to place the copy's synchronization
-        # right before it, then generated by the CPU codegen as usual.
-        return self.reads_unsynchronized_device_copy(state, node)
+        return schedule in NEW_GPU_SCHEDULES or self._in_device_code
 
     def generate_state(
         self,
@@ -687,11 +629,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
         callsite_stream: CodeIOStream,
     ):
 
-        if not self._in_device_code:
-            self.synchronize_host_reads(cfg, state_id, node, callsite_stream)
-
-        # Exact type, not isinstance: subclasses (e.g. RTLTasklet) belong to the CPU codegen. Host
-        # nodes reach this dispatch only for their synchronization and are generated by the CPU one.
+        # Exact type, not isinstance: subclasses (e.g. RTLTasklet) belong to the CPU codegen
         if type(node) is nodes.NestedSDFG and self._in_device_code:
             self._generate_NestedSDFG(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
         elif type(node) is nodes.Tasklet and self._in_device_code:

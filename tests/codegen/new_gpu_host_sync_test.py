@@ -123,6 +123,7 @@ def test_a_host_tasklet_consumer_is_synchronized():
     read = position(code, r"scale_on_host")
     sync = position(code, r"StreamSynchronize")
     assert copy < sync < read, "the host tasklet reads the destination of an unsynchronized copy"
+    assert code[copy:read].count("StreamSynchronize") == 1, "the pass and the code generator both place a wait"
 
 
 def test_a_host_to_device_copy_is_not_synchronized_before_the_kernel():
@@ -135,8 +136,24 @@ def test_a_host_to_device_copy_is_not_synchronized_before_the_kernel():
     )
 
 
+# Reproducer (never remove): a launch read a value of the previous state before its copy to the host ended (#2259 review, F13)
+def test_a_launch_waits_for_a_copy_of_the_state_before_it():
+    sdfg = dace.SDFG("d2h_across_states")
+    for array in ("gA", "gB0"):
+        sdfg.add_array(array, [16], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_scalar("s", dace.float64, storage=dtypes.StorageType.Register, transient=True)
+    readback = sdfg.add_state("readback", is_start_block=True)
+    readback.add_nedge(readback.add_read("gA"), readback.add_access("s"), dace.Memlet("gA[0] -> [0]"))
+    launch = sdfg.add_state_after(readback, "launch")
+    add_kernel(launch, "k0", launch.add_read("s"), "gB0")
+    code = generated_code(sdfg)
+    copy = position(code, r"MemcpyAsync\([^;]*DeviceToHost")
+    assert copy < position(code, r"StreamSynchronize") < position(code, launch_call("k0")), code
+
+
 if __name__ == "__main__":
     test_the_synchronization_is_lazy_rather_than_emitted_at_the_copy()
     test_a_second_consumer_reuses_the_first_synchronization()
     test_a_host_tasklet_consumer_is_synchronized()
     test_a_host_to_device_copy_is_not_synchronized_before_the_kernel()
+    test_a_launch_waits_for_a_copy_of_the_state_before_it()

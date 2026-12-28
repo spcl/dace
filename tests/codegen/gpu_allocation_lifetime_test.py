@@ -229,8 +229,8 @@ def test_zeroing_is_queued_on_the_stream_of_the_kernels(implementation):
     state.add_nedge(tmp, state.add_write("A"), dace.Memlet("A[0:16]"))
     with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
         host, _, _ = _generate(sdfg)
-    # The old generator runs the kernels of a single component on the default stream, the new one on stream 0
-    stream = "nullptr" if implementation == "old" else r"__state->gpu_context->streams\[0\]"
+    # The only component of the program runs on the first stream
+    stream = r"__state->gpu_context->streams\[0\]"
     assert re.search(rf"cudaMemsetAsync\((__state->__0_)?tmp, 0, [^;]*, {stream}\)\);", host), host
 
 

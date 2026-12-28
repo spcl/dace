@@ -152,6 +152,37 @@ def edge_needs_state_end_sync(edge, state: SDFGState) -> bool:
     )
 
 
+def host_value_of_launch(edge, state: SDFGState) -> str | None:
+    """The host data on ``edge`` if a GPU kernel, or a nested SDFG that may launch one, takes it. The host reads it when
+    it launches the kernel, so the order of the GPU stream does not cover that read."""
+    if edge.data.is_empty() or both_within_gpu_kernel(state, edge.src, edge.dst):
+        return None
+    launches = isinstance(edge.dst, nodes.EntryNode) and edge.dst.schedule in dtypes.GPU_KERNEL_SCHEDULES
+    if not launches and not isinstance(edge.dst, nodes.NestedSDFG):
+        return None
+    desc = state.sdfg.arrays[edge.data.data]
+    in_host_memory = desc.storage not in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES and desc.dtype != dtypes.gpuStream_t
+    return edge.data.data if in_host_memory else None
+
+
+def launches_read_gpu_written(block, gpu_written: OrderedSet) -> bool:
+    """Whether launching the kernels of ``block`` reads host data that GPU work writes."""
+    return any(
+        host_value_of_launch(edge, state) in gpu_written for state in block_states(block) for edge in state.edges()
+    )
+
+
+def copies_read_by_launches(block) -> dict[nodes.AccessNode, SDFGState]:
+    """The access nodes of ``block`` that GPU work writes and that a launch in the same state reads on the host."""
+    return {
+        node: state
+        for node, state in block.all_nodes_recursive()
+        if isinstance(node, nodes.AccessNode)
+        and any(host_value_of_launch(edge, state) for edge in state.out_edges(node))
+        and any(edge_needs_state_end_sync(edge, state) for edge in state.in_edges(node))
+    }
+
+
 def iedge_reads_gpu_array(edge_data: "dace.InterstateEdge", sdfg: SDFG, gpu_written: OrderedSet) -> bool:
     """Whether the host evaluation of an interstate edge reads a GPU-written array."""
     return bool(edge_data.read_symbols() & sdfg.arrays.keys() & gpu_written)
@@ -407,6 +438,13 @@ class AutoGPUStreamScheduler(ppl.Pass):
             insert_state_end_syncs(state_end, assignments)
             insert_per_node_syncs(per_node, assignments)
 
+        # A state of GPU work alone needs no wait inside, unless a launch reads a value that the state copies back
+        for block, kind in self._state_kinds.items():
+            if kind == NodeKind.GPU:
+                read_back = copies_read_by_launches(block)
+                assignments.update(pin_to_stream_zero(list(read_back)))
+                insert_per_node_syncs(read_back, assignments)
+
         # A nested SDFG holding ``gpu_streams`` launches and reads back on its own edges, like the root; one inside a
         # ``MIXED`` block already waits after each of its states
         inside_mixed = OrderedSet(nested for block in self._mixed_blocks for nested in nested_sdfgs_in(block))
@@ -420,7 +458,7 @@ class AutoGPUStreamScheduler(ppl.Pass):
         """Splice a sync state into every edge of ``level`` that follows GPU work the host waits on.
 
         The host waits for stream 0 before it (a) reads data GPU work wrote, in a block or in an interstate
-        condition or assignment, or (b) overwrites data queued GPU work still reads or writes. GPU work after GPU work
+        condition or assignment, or to launch a kernel, or (b) overwrites data queued GPU work still reads or writes. GPU work after GPU work
         needs no sync: stream 0 runs it in order. So an edge ``src -> dst`` gets a sync state when ``src`` is GPU and
         ``dst`` (or the edge) does (a) or (b), or when ``src`` is host work, unsynchronized GPU work precedes it, and
         the edge or ``dst``'s condition reads GPU results.
@@ -446,6 +484,7 @@ class AutoGPUStreamScheduler(ppl.Pass):
                 host_read = iedge_reads_gpu_array(edge.data, level, gpu_written) or meta_reads_gpu_written(
                     dst, level, gpu_written
                 )
+                host_read = host_read or launches_read_gpu_written(dst, gpu_written)
                 if self.block_kind(src) != NodeKind.GPU:
                     # GPU work queued before a host block is still in flight: wait before the first host access
                     pending = unsynced_gpu_predecessors(region, src, set(), synced_edges)
