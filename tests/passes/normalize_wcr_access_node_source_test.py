@@ -340,6 +340,29 @@ def _seed_states(sdfg: dace.SDFG):
     return [st.label for sd in sdfg.all_sdfgs_recursive() for st in sd.states() if "_wcr_seed" in st.label]
 
 
+# Reproducer (never remove): the seed of a fresh minimum was the largest finite value, which won against an infinite
+# input (review finding normalization-5)
+@pytest.mark.parametrize("op, value", [("min", np.inf), ("max", -np.inf)])
+def test_the_seed_of_an_extreme_leaves_an_infinite_input(op: str, value: float):
+    sdfg = dace.SDFG(f"seed_{op}_infinite")
+    sdfg.add_array("src", [4], dace.float64)
+    sdfg.add_array("out", [4], dace.float64)
+    sdfg.add_transient("acc", [4], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:4"})
+    tasklet = state.add_tasklet("id", {"_in"}, {"_out"}, "_out = _in")
+    state.add_memlet_path(state.add_read("src"), entry, tasklet, dst_conn="_in", memlet=dace.Memlet("src[i]"))
+    acc = state.add_access("acc")
+    fold = dace.Memlet(data="acc", subset="i", wcr=f"lambda a, b: {op}(a, b)")
+    state.add_memlet_path(tasklet, exit_node, acc, src_conn="_out", memlet=fold)
+    state.add_nedge(acc, state.add_write("out"), dace.Memlet("acc[0:4]"))
+    NormalizeWCR().apply_pass(sdfg, {})
+    assert _seed_states(sdfg)
+    out = np.zeros(4)
+    sdfg(src=np.full(4, value), out=out)
+    assert np.array_equal(out, np.full(4, value))
+
+
 def test_seed_fresh_write_once_accumulator():
     """A write-once WCR (a distinct accumulator slot per map iteration -- a spurious
     per-element assignment expressed as a WCR) into a *fresh transient* with no plain

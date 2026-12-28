@@ -3117,6 +3117,8 @@ class LiftContext:
     #: Name -> assigning edges and extent-inferred symbol types, for :func:`declare_lifted_symbols`.
     assigning_edges: dict[str, list[Any]] | None = None
     extent_types: dict[str, dtypes.typeclass] | None = None
+    #: ``sdfg.facts()`` (:func:`lift_facts`); stale with ``extent_types`` and after every lift.
+    facts: symbolic.Facts | None = None
     #: Current scope-bound names plus iterators lifted since, a superset.
     scope_bound: set[str] | None = None
     #: Per-name block read/assign-use index for the 'used after the loop' walk.
@@ -3285,9 +3287,11 @@ def iterator_type(
 
 
 def lift_facts(ctx: LiftContext, sdfg: SDFG) -> symbolic.Facts:
-    """``sdfg.facts()``, the names its interstate edges assign read off ``ctx`` instead of a walk."""
-    edge_assignments, _ = symbol_bindings(ctx, sdfg)
-    return sdfg.facts({name for name, count in edge_assignments.items() if count > 0})
+    """``sdfg.facts()``, derived once per context, the names its interstate edges assign read off ``ctx``."""
+    if ctx.facts is None:
+        edge_assignments, _ = symbol_bindings(ctx, sdfg)
+        ctx.facts = sdfg.facts({name for name, count in edge_assignments.items() if count > 0})
+    return ctx.facts
 
 
 def declare_or_retype(sdfg: SDFG, name: str, dtype: dtypes.typeclass) -> None:
@@ -4892,6 +4896,7 @@ class LoopLift:
             lift_ctx.internalized_data = internalized
             if internalized or direct_edges:
                 lift_ctx.extent_types = None
+                lift_ctx.facts = None
             if view_assignments:
                 lift_ctx.assigning_edges = None
             if lift_ctx.scope_bound is not None:

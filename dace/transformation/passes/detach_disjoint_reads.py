@@ -6,6 +6,7 @@ from typing import Any
 
 from dace import data, properties, subsets, symbolic
 from dace.sdfg import SDFG, nodes
+from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import SDFGState, is_read, is_written
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
@@ -35,19 +36,21 @@ class DetachDisjointReads(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:return: the number of maps detached, or None if there is none."""
         detached = 0
-        for nsdfg in sdfg.all_sdfgs_recursive():
-            facts = nsdfg.facts()
-            for state in nsdfg.states():
-                detached += detach_in_state(state, facts)
+        # Only access nodes and memlets change, which are no source of facts
+        with memoize_facts(sdfg):
+            for nsdfg in sdfg.all_sdfgs_recursive():
+                for state in nsdfg.states():
+                    detached += detach_in_state(state)
         return detached or None
 
 
-def detach_in_state(state: SDFGState, facts: symbolic.Facts) -> int:
+def detach_in_state(state: SDFGState) -> int:
     """Detach every map of ``state`` that qualifies."""
     candidates = [n for n in state.data_nodes() if is_written(state, n) and is_read(state, n)]
     candidates = [n for n in candidates if all(isinstance(e.src, nodes.MapExit) for e in data_in_edges(state, n))]
     if not candidates:
         return 0
+    facts = state.sdfg.facts()
     detached = 0
     scope = state.scope_dict()
     for node in candidates:

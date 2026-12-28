@@ -1,31 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""ISL-backed polyhedral engine for :class:`WavefrontSkew`.
+"""The skewed loop bounds of :class:`WavefrontSkew`, computed with ISL.
 
-Two operations power the general wavefront transform:
+:func:`skew_bounds` applies the unimodular map ``(u, v) -> (t = a*u + b*v, p = v)`` to the (possibly triangular)
+iteration domain and reads back the ``t`` range and the ``p`` range at fixed ``t``. ISL keeps the bounds exact over the
+integers and drops redundant constraints, which Fourier-Motzkin over the reals does not.
 
-* **Schedule legality** -- given the dependence distance vectors of a 2-D loop
-  nest (each possibly *parametric* in the iterators of an enclosing reduction
-  loop) and a candidate skew ``tau = (a, b)``, decide whether ``tau`` makes
-  every dependence strictly forward on the sequential axis
-  (``tau . delta < 0`` for all deltas over the whole iteration domain). This is
-  the classical Lamport / Feautrier legality test; here it is an exact integer
-  emptiness query on ``{ domain and delta-range and tau.delta >= 0 }``. It is
-  decided by :func:`~dace.sdfg.analysis.polyhedral_isl.is_domain_empty`.
-
-* **Skewed loop bounds** -- apply the unimodular map ``(u, v) -> (t = a*u+b*v,
-  p = v)`` to the (possibly *triangular*) iteration domain and read back the new
-  loop bounds: the ``t`` range (project ``p`` out) and the parametric ``p``
-  range at fixed ``t``. Fourier-Motzkin over the reals loses integer tightness
-  and keeps redundant constraints; ISL coalesces to a minimal exact form, which
-  is exactly the ``max(...) <= p <= min(...)`` shape a LoopRegion bound wants.
-  This is :func:`skew_bounds`.
-
-The general, SDFG-type-free ISL layer these two build on -- quasi-affine
-expression <-> ISL rendering, integer set construction, emptiness queries, and
-constraint extraction -- lives in
-:mod:`dace.sdfg.analysis.polyhedral_isl` so any pass can reuse it. This module
-re-exports the names :class:`WavefrontSkew` reaches through the ``poly`` alias.
+Whether a skew is legal is decided by :meth:`Dependences.schedule_legal
+<dace.transformation.passes.parallelization.wavefront.dependences.Dependences.schedule_legal>`. The ISL layer without
+SDFG types is :mod:`dace.sdfg.analysis.polyhedral_isl`. This module re-exports what ``skew`` reaches as ``poly.<name>``.
 """
 
 from collections.abc import Sequence
@@ -36,7 +19,7 @@ import sympy as sp
 
 from dace import symbolic
 
-# noqa: F401 -- re-exports reached as poly.<name> from wavefront_skew; ruff cannot see that use.
+# noqa: F401 -- re-exports reached as poly.<name> from ``skew``; ruff cannot see that use.
 from dace.sdfg.analysis.polyhedral_isl import (
     classify_dim,
     collect_basic_sets,

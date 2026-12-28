@@ -1235,6 +1235,8 @@ class ArrayFission(ScalarFission):
         index = AccessIndex(sdfg)
         shapes = RegionShapes()
         named: set[str] | None = None
+        # A version is a clone of an array under a new name, so the facts of the first one hold for all
+        facts: symbolic.Facts | None = None
         for name, desc in list(sdfg.arrays.items()):
             if type(desc) is not data.Array or not self.accepts(desc) or desc.may_alias:
                 continue
@@ -1250,7 +1252,7 @@ class ArrayFission(ScalarFission):
             region, row = common_row(states)
             if len(row) < 2 or any(region.in_degree(b) > 1 or region.out_degree(b) > 1 for b in region.nodes()):
                 continue
-            facts = sdfg.facts()
+            facts = facts or sdfg.facts()
             must_def = MustDefinition(DefiniteWrites(name, facts), index, shapes)
             whole = subsets.Range.from_array(desc)
             starts = [
