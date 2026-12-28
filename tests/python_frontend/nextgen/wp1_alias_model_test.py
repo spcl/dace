@@ -246,7 +246,7 @@ def view_aug_f32(A, B):
 @program(a10, callbacks=1)
 def view_loop_var(A):
     for i in range(4):
-        b = A[i:i + 3]
+        b = A[i : i + 3]
     b[0] = 100.0
     return b
 
@@ -522,6 +522,55 @@ def rev_symbolic(A, n):
     C = B[1:n]
     C[0] = 80.0
     return A[3] + A[2]
+
+
+def _part(X):
+    return X[1:4]
+
+
+@program(a10)
+def reversed_result(A):
+    b = _part(A[::-1])
+    b[0] = 60.0
+    return b + 0.0
+
+
+@program(a10)
+def loop_reference_with_other_strides(A):
+    x = A + 1.0
+    w = A[3:6]
+    for i in range(3):
+        w = A[0:3]
+    w = x[:6:2]
+    v = A[3:6]
+    for i in range(3):
+        v = A[0:3]
+    v = x[2::-1]
+    return w + 0.0, v + 0.0
+
+
+@program(a10)
+def identity_of_known_branch(A):
+    x = A + 1.0
+    y = A * 2.0
+    S = 0.0
+    z = pick(x, y, S)
+    if z is y:
+        S = S + 1.0
+    return S
+
+
+@program(a10, callbacks=2)
+def object_refers_to_array(A):
+    x = A + 1.0
+    z = x
+    if A[1] > A[2]:
+        z = A
+    else:
+        z = z[::-1]
+    x[1] = x[2] + 7.0
+    z[0] = 5.0
+    return z + x
 
 
 def _equal(expected, actual):

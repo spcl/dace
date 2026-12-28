@@ -261,6 +261,10 @@ def _lower_name_assign(
 ) -> None:
     # Assignments to references change what they point to
     reference = _reference_binding(target.id, state)
+    if reference is not None and state.context.bindings[target.id].loop_carried:
+        # The name got the reference for the arrays of a loop, and can refer to an array with another layout elsewhere
+        if not _has_layout_of(value, reference[1], state):
+            reference = None
     if reference is not None and not _updates_in_place(statement):
         _lower_reference_set(target.id, reference, value, inferred, statement, state)
         return
@@ -661,6 +665,26 @@ def _reference_binding(name: str, state: LoweringState) -> tuple[str, data.Data]
     return (binding.container, descriptor) if state.context.can_be_set(binding.container) else None
 
 
+def _has_layout_of(value: ast.expr, reference: data.Data, state: LoweringState) -> bool:
+    """Whether a reference can be set to a value: its strides cannot change, and must not be negative."""
+    if not isinstance(value, (ast.Name, ast.Attribute, ast.Subscript)):
+        return True  # A new array
+    try:
+        access = resolve_access(value, state)
+    except UnsupportedFeatureError:
+        return True
+    if access is None:
+        return True
+    if access.reversed_axes or access.container in state.context.aliases.reversed:
+        return False
+    if not isinstance(access.descriptor, data.Array):
+        return False
+    ranges = zip(access.descriptor.strides, access.subset.ranges, access.subset.size())
+    strides = [stride * step for stride, (_, _, step), size in ranges if size != 1]
+    expected = [stride for stride, size in zip(reference.strides, reference.shape) if size != 1]
+    return strides == expected
+
+
 def _lower_reference_set(
     label: str,
     reference: tuple[str, data.Data],
@@ -701,6 +725,10 @@ def _lower_reference_set(
                 "reference-set",
             )
 
+    if not _has_layout_of(value, reference_descriptor, state):
+        raise state.context.unsupported(
+            f'Reference "{label}" cannot be set to an array with other strides', statement, "reference-set"
+        )
     if access.is_scalar_access:
         raise state.context.unsupported(
             f'Cannot set reference "{label}" to a scalar element', statement, "reference-set"

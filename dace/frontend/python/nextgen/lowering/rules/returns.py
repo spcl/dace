@@ -50,8 +50,10 @@ def lower_return(statement: ast.Return, state: LoweringState) -> None:
     for index, value in enumerate(values):
         base_name = f"__return_{index}" if is_tuple else "__return"
         names.append(_materialize_return_value(f"{prefix}{base_name}", value, statement, state))
+    # The node of an inlined function is removed, and only the call rule uses the names, which can be reversed views
+    is_node_removed = bool(prefix) and any(name in state.context.aliases.reversed for name in names)
+    state.emitter.emit(tn.ReturnNode(values=[] if is_node_removed else names))
     state.context.return_names.extend(names)
-    state.emitter.emit(tn.ReturnNode(values=names))
 
 
 def _reject_deferred_size(shape, value: ast.expr, statement: ast.Return, state: LoweringState) -> None:

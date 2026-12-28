@@ -117,6 +117,8 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         modifies_arrays=not all(_is_readonly_call(call, state) for call in _calls(statements)) or bool(flow.modified),
     )
 
+    node.reachable_arrays = _arrays_of_objects(inputs, state)
+
     # Extend a callback that runs directly before this one, instead of calling the interpreter twice
     children = state.emitter.current_scope.children
     previous = children[-1] if children else None
@@ -155,6 +157,21 @@ def _record_references(results: set[str], inputs: "_CallbackInputs", state: Lowe
         if given and is_object(container):
             context.aliases.record_reference(container, *given)
             _keep_allocated(given, state)
+
+
+def _arrays_of_objects(inputs: "_CallbackInputs", state: LoweringState) -> list[str]:
+    """The arrays that a callback can access through its other inputs, which earlier callbacks created."""
+    context = state.context
+    given = set(inputs.containers.values())
+    objects = [each for each in given if isinstance(context.containers[each].dtype, dtypes.pyobject)]
+    roots = set().union(*(context.aliases.roots(each) for each in objects)) - given
+    return sorted(
+        each
+        for each in roots
+        if each in context.containers
+        and isinstance(context.containers[each], data.Array)
+        and not isinstance(context.containers[each].dtype, dtypes.pyobject)
+    )
 
 
 def _keep_allocated(containers: list[str], state: LoweringState) -> None:
@@ -308,6 +325,7 @@ def _merge(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode) -> bool
     previous.outputs += [name for name in node.outputs if name not in previous.outputs]
     previous.symbols += [name for name in node.symbols if name not in previous.symbols]
     previous.modifies_arrays |= node.modifies_arrays
+    previous.reachable_arrays = list(dict.fromkeys(previous.reachable_arrays + node.reachable_arrays))
     previous.code = CodeBlock(previous.code.code + node.code.code)
     previous.reason = "; ".join(dict.fromkeys([previous.reason, node.reason]))
     return True
