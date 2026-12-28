@@ -1939,6 +1939,112 @@ def test_a_read_that_short_circuiting_may_skip_proves_nothing():
     assert not LoopInvariantCodeMotion().apply_pass(sdfg, {})
 
 
+def _loads_ahead_of_an_empty_map(earlier: str) -> tuple[dace.SDFG, nodes.Tasklet, dace.SDFGState]:
+    """``nodes[0:n]`` filled, then per ``col`` a map over ``0:r`` reading ``nodes[col]`` at an extent nothing bounds."""
+    sdfg = dace.SDFG(f"licm_covered_{earlier}")
+    for name in ("n", "m", "r"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("nodes", ["m"], dace.float64)
+    sdfg.add_array("out", ["m"], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    fill = sdfg.add_state(is_start_block=True)
+    if earlier != "none":
+        end = "n - 1" if earlier == "short" else "n"
+        fill.add_mapped_tasklet("fill", {"j": f"0:{end}"}, {}, "y = 2.0", {"y": mm.Memlet("nodes[j]")},
+                                external_edges=True)  # fmt: skip
+    loop = LoopRegion("cols", "col < n", "col", "col = 0", "col = col + 1")
+    sdfg.add_node(loop)
+    # A branch between the fill and the loop is passed by every path, unless it moves the extent the fill had
+    branch = ConditionalBlock("maybe")
+    arm = ControlFlowRegion("arm", sdfg=sdfg)
+    first, last = arm.add_state("first", is_start_block=True), arm.add_state("last")
+    arm.add_edge(first, last, dace.InterstateEdge(assignments={"n": "n + 1"} if earlier == "moved" else {}))
+    branch.add_branch(CodeBlock("r > 1"), arm)
+    sdfg.add_node(branch)
+    sdfg.add_edge(fill, branch, dace.InterstateEdge())
+    sdfg.add_edge(branch, loop, dace.InterstateEdge())
+    body = loop.add_state("body", is_start_block=True)
+    entry, exit_node = body.add_map("rows", {"i": "0:r"})
+    load = body.add_tasklet("load", {"x"}, {"y"}, "y = x")
+    value = body.add_access("t")
+    body.add_memlet_path(body.add_read("nodes"), entry, load, dst_conn="x", memlet=mm.Memlet("nodes[col]"))
+    body.add_edge(load, "y", value, None, mm.Memlet("t[0]"))
+    body.add_memlet_path(value, exit_node, body.add_write("out"), memlet=mm.Memlet("t[0] -> out[col]"))
+    return sdfg, load, body
+
+
+@pytest.mark.parametrize("earlier", ["covering", "short", "none", "moved"])
+def test_a_read_an_earlier_fill_covers_leaves_a_map_that_may_be_empty(earlier):
+    sdfg, load, body = _loads_ahead_of_an_empty_map(earlier)
+
+    LoopInvariantCodeMotion().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    stayed = load in body.nodes() and body.entry_node(load) is not None
+    assert stayed == (earlier != "covering")
+
+
+def _scope_of_load(state: dace.SDFGState) -> nodes.MapEntry | None:
+    """The map around the load, which a hoist rebuilds."""
+    (load,) = [n for n in state.nodes() if isinstance(n, nodes.Tasklet) and n.label.startswith("load")]
+    return state.entry_node(load)
+
+
+@pytest.mark.parametrize("filled, stays", [("0:n", False), ("0:n - 1", True)])
+def test_a_read_a_fill_in_the_same_state_covers_leaves_a_map_that_may_be_empty(filled, stays):
+    sdfg = dace.SDFG(f"licm_covered_in_state_{int(stays)}")
+    for name in ("n", "m", "r"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("nodes", ["m"], dace.float64)
+    sdfg.add_array("out", ["m"], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    state = sdfg.add_state()
+    filled_nodes = state.add_access("nodes")
+    state.add_mapped_tasklet("fill", {"j": filled}, {}, "y = 2.0", {"y": mm.Memlet("nodes[j]")},
+                             output_nodes={"nodes": filled_nodes}, external_edges=True)  # fmt: skip
+    cols, cols_exit = state.add_map("cols", {"col": "0:n"})
+    rows, rows_exit = state.add_map("rows", {"i": "0:r"})
+    load = state.add_tasklet("load", {"x"}, {"y"}, "y = x")
+    value = state.add_access("t")
+    state.add_memlet_path(filled_nodes, cols, rows, load, dst_conn="x", memlet=mm.Memlet("nodes[col]"))
+    state.add_edge(load, "y", value, None, mm.Memlet("t[0]"))
+    state.add_memlet_path(value, rows_exit, cols_exit, state.add_write("out"), memlet=mm.Memlet("t[0] -> out[col]"))
+    sdfg.validate()
+
+    hoist_map_scope(state, rows, rows)
+    sdfg.validate()
+
+    assert (_scope_of_load(state) is rows) == stays
+
+
+def test_a_single_store_and_a_shifted_fill_beside_it_cover_one_range():
+    sdfg = dace.SDFG("licm_covered_by_two_stores")
+    for name in ("k", "m", "r"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("nodes", ["m"], dace.float64)
+    sdfg.add_array("out", ["m"], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    state = sdfg.add_state()
+    filled = state.add_access("nodes")
+    first = state.add_tasklet("first", {}, {"y"}, "y = 0.0")
+    state.add_edge(first, "y", filled, None, mm.Memlet("nodes[0]"))
+    state.add_mapped_tasklet("fill", {"j": "0:k"}, {}, "y = 2.0", {"y": mm.Memlet("nodes[j + 1]")},
+                             output_nodes={"nodes": filled}, external_edges=True)  # fmt: skip
+    cols, cols_exit = state.add_map("cols", {"col": "0:k + 1"})
+    rows, rows_exit = state.add_map("rows", {"i": "0:r"})
+    load = state.add_tasklet("load", {"x"}, {"y"}, "y = x")
+    value = state.add_access("t")
+    state.add_memlet_path(filled, cols, rows, load, dst_conn="x", memlet=mm.Memlet("nodes[col]"))
+    state.add_edge(load, "y", value, None, mm.Memlet("t[0]"))
+    state.add_memlet_path(value, rows_exit, cols_exit, state.add_write("out"), memlet=mm.Memlet("t[0] -> out[col]"))
+    sdfg.validate()
+
+    hoist_map_scope(state, rows, rows)
+    sdfg.validate()
+
+    assert _scope_of_load(state) is cols
+
+
 def test_a_loop_in_a_nested_sdfg_reads_ahead_at_an_index_the_outer_map_bounds():
     inner = dace.SDFG("steps")
     for name in ("N", "lane", "steps"):
