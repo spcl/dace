@@ -4,7 +4,7 @@
 import pytest
 
 import dace
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import allocate_stream_array
+from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import allocate_stream_array
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GPU_STREAM_ARRAY
 
 

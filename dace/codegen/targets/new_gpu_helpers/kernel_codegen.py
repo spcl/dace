@@ -233,21 +233,15 @@ def compute_pool_release(top_sdfg: SDFG, pool_release: dict) -> bool:
 def record_pool_releases(
     sdfg: SDFG, pooled: OrderedSet, reachable: dict, access_sets: dict, pool_release: dict
 ) -> None:
-    """Release every array of ``pooled`` after the last state that accesses it, or else at the end of ``sdfg``."""
+    """Release every array of ``pooled`` after the last state that accesses it. An array without such
+    a state, such as one that a loop uses in every iteration, is freed at the end of its lifetime."""
     for state in sdfg.states():
-        # Arrays no reachable later state accesses are released in this one
+        # A state in a loop reaches itself
         last_state_arrays = OrderedSet(
-            s
-            for s in access_sets
-            if s in pooled and state in access_sets[s] and not (access_sets[s] & reachable[state]) - {state}
+            s for s in access_sets if s in pooled and state in access_sets[s] and not access_sets[s] & reachable[state]
         )
         for aname in last_state_arrays:
             pool_release[(sdfg, aname)] = release_point(state, aname)
-    unfreed = OrderedSet(arr for arr in pooled if (sdfg, arr) not in pool_release)
-    if unfreed:
-        sink = single_sink_state(sdfg)
-        for arr in unfreed:
-            pool_release[(sdfg, arr)] = (sink, OrderedSet())
 
 
 def pooled_transients(sdfg: SDFG) -> OrderedSet:
@@ -270,19 +264,6 @@ def release_point(state: SDFGState, aname: str) -> tuple[SDFGState, OrderedSet]:
     return state, OrderedSet(
         state.exit_node(e.dst) if isinstance(e.dst, nodes.EntryNode) else e.dst for e in state.out_edges(terminator)
     )
-
-
-def single_sink_state(sdfg: SDFG) -> SDFGState:
-    """The one sink state of ``sdfg``, joining several sinks into a new one."""
-    sinks = sdfg.sink_nodes()
-    if not sinks:
-        raise ValueError("End state not found when trying to free pooled memory")
-    if len(sinks) == 1:
-        return sinks[0]
-    sink = sdfg.add_state()
-    for s in sinks:
-        sdfg.add_edge(s, sink)
-    return sink
 
 
 def flat_thread_id(block_dims) -> str:
