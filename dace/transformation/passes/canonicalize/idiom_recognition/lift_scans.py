@@ -1271,6 +1271,12 @@ def _acc_used_outside_body(sdfg: SDFG, acc_name: str, body_state: SDFGState) -> 
             for rhs in (ise.data.assignments or {}).values():
                 if acc_name in str(rhs):
                     return True
+        # Branch conditions and loop headers read containers too
+        for block in sd.all_control_flow_blocks():
+            if not isinstance(block, SDFGState) and any(
+                acc_name in {str(s) for s in code.get_free_symbols()} for code in block.get_meta_codeblocks()
+            ):
+                return True
     return False
 
 

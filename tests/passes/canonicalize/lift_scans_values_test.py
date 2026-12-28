@@ -239,6 +239,26 @@ def test_a_composite_carry_under_two_inner_loops_keeps_the_values():
     composite_values("copy", 6, 5, 4)
 
 
+@dace.program
+def total_read_by_a_condition(x: dace.float64[N], out: dace.float64[N], flag: dace.float64[1]):
+    s = 0.0
+    for i in range(N):
+        s = s + x[i]
+        out[i] = s
+    if s > 2.0:
+        flag[0] = 1.0
+
+
+# Reproducer (never remove): an accumulator only a condition after the loop reads was not written back
+# (canonicalize review scans-2)
+def test_an_accumulator_a_later_condition_reads_is_written_back():
+    def reference(x, out, flag):
+        out[:] = np.cumsum(x)
+        flag[0] = 1.0
+
+    check(total_read_by_a_condition, reference, {"N": 7}, x=np.ones(7), out=np.zeros(7), flag=np.zeros(1))
+
+
 if __name__ == "__main__":
     test_split_recurrences_keep_a_factor_filled_before_the_loop()
     test_an_operand_index_assigned_in_the_loop_stays_per_iteration()
@@ -250,3 +270,4 @@ if __name__ == "__main__":
     test_an_integer_accumulator_of_float_deltas_truncates_every_step()
     test_a_composite_carry_through_a_tasklet_lifts()
     test_a_composite_carry_under_two_inner_loops_keeps_the_values()
+    test_an_accumulator_a_later_condition_reads_is_written_back()
