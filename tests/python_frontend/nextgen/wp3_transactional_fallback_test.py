@@ -401,6 +401,17 @@ def test_size_of_boolean_selection():
     _compare(program, np.arange(10.0))
 
 
+def test_names_that_are_keywords_in_generated_code():
+    def program(A: dace.float64[4]):
+        new = A + 1
+        double = np.sum(new)
+        for i in range(3):
+            new = new * 0.5
+        return new + double
+
+    assert not _compare(program, np.arange(4.0))
+
+
 # Loop nests
 
 

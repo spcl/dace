@@ -34,6 +34,16 @@ from dace.sdfg.analysis.intervals import Bounds, Ranges, SignFacts, proven_nonne
 from dace.sdfg.sdfg import NestedDict
 
 
+#: Names that Python programs can use, but variables in generated code cannot
+_CPP_KEYWORDS = frozenset(
+    "alignas alignof and_eq asm auto bitand bitor bool case catch char compl const const_cast constexpr decltype "
+    "default delete do double dynamic_cast enum explicit export extern float friend goto inline int long mutable "
+    "namespace new noexcept not_eq nullptr operator or_eq private protected public register reinterpret_cast "
+    "restrict short signed sizeof static static_assert static_cast struct switch template this thread_local throw "
+    "typedef typeid typename union unsigned using virtual void volatile wchar_t xor xor_eq".split()
+)
+
+
 @dataclass
 class BindingSnapshot:
     """
@@ -487,7 +497,8 @@ class ProgramContext(Observed):
         descriptor.transient = transient
         _settle_optional(descriptor)
         actual_name = name
-        if actual_name in self.containers or actual_name in self.symbols:
+        is_reserved = transient and actual_name in _CPP_KEYWORDS  # Arguments keep the name that the caller uses
+        if actual_name in self.containers or actual_name in self.symbols or is_reserved:
             actual_name = self.fresh_name(f"{name}_")
         self.containers[actual_name] = descriptor
         for free_symbol in descriptor.free_symbols:
