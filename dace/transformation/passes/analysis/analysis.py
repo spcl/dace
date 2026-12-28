@@ -293,7 +293,10 @@ class AccessSets(ppl.Pass):
         for node in state.nodes():
             if isinstance(node, nd.NestedSDFG):
                 readset.update(
-                    str(s) for v in node.symbol_mapping.values() for s in v.free_symbols if str(s) in state.sdfg.arrays
+                    str(s)
+                    for value in node.symbol_mapping.values()
+                    for s in symbolic.pystr_to_symbolic(value).free_symbols
+                    if str(s) in state.sdfg.arrays
                 )
         return readset, writeset
 

@@ -13,6 +13,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.sdfg.validation import InvalidSDFGNodeError
 from dace.transformation.pass_pipeline import FixedPointPipeline, Pipeline
+from dace.transformation.passes.analysis import AccessSets
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 from dace.transformation.passes.dead_state_elimination import DeadStateElimination
 
@@ -1456,6 +1457,18 @@ def test_dde_keeps_a_write_a_nested_condition_reads_through_the_symbol_mapping(s
     assert np.array_equal(b[:, 0], [0, 0, 1, 1, 1, 1, 1, 1])
 
 
+def test_access_sets_read_a_symbol_mapping_that_holds_strings():
+    inner = dace.SDFG("inner")
+    inner.add_symbol("flag", dace.float64)
+    inner.add_state()
+    sdfg = dace.SDFG("string_in_a_symbol_mapping")
+    sdfg.add_scalar("flag", dace.float64)
+    state = sdfg.add_state()
+    nest = state.add_nested_sdfg(inner, {}, {}, {"flag": "flag"})
+    nest.symbol_mapping["flag"] = "flag"  # as passes that add a symbol leave it
+    assert AccessSets().apply_pass(sdfg, {})[state] == ({"flag"}, set())
+
+
 if __name__ == "__main__":
     test_dse_simple()
     test_dse_unconditional()
@@ -1512,3 +1525,4 @@ if __name__ == "__main__":
     test_dde_keeps_data_written_through_live_view()
     for simplified in (False, True):
         test_dde_keeps_a_write_a_nested_condition_reads_through_the_symbol_mapping(simplified)
+    test_access_sets_read_a_symbol_mapping_that_holds_strings()

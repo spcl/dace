@@ -1117,7 +1117,11 @@ def _is_map_tasklet_invariant(
     if _map_makes_a_trip(state, me):
         return True
     before = SymbolResolver().facts_in_scope(state, state.entry_node(me))
-    return _private_to_map(state, me, oe.dst.data) and _reads_in_bounds(state, tasklet, before)
+    return (
+        _private_to_map(state, me, oe.dst.data)
+        and _reads_in_bounds(state, tasklet, before)
+        and subset_in_bounds(oe.data.subset, state.sdfg.arrays[oe.dst.data], before)
+    )
 
 
 def _map_makes_a_trip(state: SDFGState, me: nodes.MapEntry) -> bool:

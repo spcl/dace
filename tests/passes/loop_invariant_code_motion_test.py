@@ -1995,6 +1995,29 @@ def test_a_read_leaves_a_map_that_may_be_empty_only_in_bounds(read, extent, hois
     assert np.array_equal(b, np.full(4, 6.0 if read == "a[k]" else 2.0))
 
 
+# Reproducer (never remove): LICM wrote ahead of a map over an empty range, in front of an array without elements
+def test_a_write_out_of_bounds_ahead_of_a_map_that_may_be_empty_stays():
+    sdfg = dace.SDFG("licm_write_ahead_of_a_map")
+    sdfg.add_symbol("n", dace.int64)
+    extent = dace.symbolic.pystr_to_symbolic("n")
+    sdfg.add_array("a", [1], dace.float64)
+    sdfg.add_array("b", [extent], dace.float64)
+    sdfg.add_transient("t", [extent], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:n"})
+    load = state.add_tasklet("load", {"x"}, {"y"}, "y = 2 * x")
+    use = state.add_tasklet("use", {"v"}, {"o"}, "o = v")
+    t = state.add_access("t")
+    state.add_memlet_path(state.add_read("a"), entry, load, dst_conn="x", memlet=mm.Memlet("a[0]"))
+    state.add_edge(load, "y", t, None, mm.Memlet("t[n - 1]"))
+    state.add_edge(t, None, use, "v", mm.Memlet("t[n - 1]"))
+    state.add_memlet_path(use, exit_node, state.add_write("b"), src_conn="o", memlet=mm.Memlet("b[i]"))
+    sdfg.validate()
+
+    assert LoopInvariantCodeMotion().apply_pass(sdfg, {}) is None
+    assert state.entry_node(load) is entry
+
+
 if __name__ == "__main__":
     test_the_loop_query_answers_as_the_hoist_does_and_changes_nothing()
     test_the_map_query_answers_as_the_hoist_does_and_changes_nothing()
@@ -2049,3 +2072,4 @@ if __name__ == "__main__":
     test_a_visible_store_stays_in_a_map_that_may_be_empty(True)
     for case in (("a[0]", 1, 1), ("a[0]", "n", 0), ("a[k]", 4, 0)):
         test_a_read_leaves_a_map_that_may_be_empty_only_in_bounds(*case)
+    test_a_write_out_of_bounds_ahead_of_a_map_that_may_be_empty_stays()
