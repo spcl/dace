@@ -1292,10 +1292,10 @@ class UnderapproximateWrites(ppl.Pass):
                 new_memlet = Memlet()
             else:
                 internal_edge = next(e for e in internal_edges if geticonn(e) == geteconn(edge))
-                aligned_memlet = self._align_memlet(dfg_state, internal_edge, dst=use_dst)
+                endpoint_memlet = self._memlet_from_endpoint(dfg_state, internal_edge, dst=use_dst)
                 new_memlet = self._underapproximate_memlets(
                     dfg_state,
-                    aligned_memlet,
+                    endpoint_memlet,
                     node,
                     True,
                     connector=geteconn(edge),
@@ -1304,20 +1304,20 @@ class UnderapproximateWrites(ppl.Pass):
             new_memlet._edge = edge
             self.approximation_dict[edge] = new_memlet
 
-    def _align_memlet(self, state: SDFGState, edge: gr.MultiConnectorEdge[Memlet], dst: bool) -> Memlet:
+    def _memlet_from_endpoint(self, state: SDFGState, edge: gr.MultiConnectorEdge[Memlet], dst: bool) -> Memlet:
         """
         Takes Multiconnectoredge containing Memlet in DFG and swaps subset and other_subset of
         Memlet if it "points" in the wrong direction
 
         :param state: The state the memlet resides in
-        :param edge: The edge containing the memlet that needs to be aligned
+        :param edge: The edge containing the memlet
         :param dst: True if Memlet should "point" to destination
 
-        :return: Aligned memlet
+        :return: Memlet that names the chosen end
         """
 
         is_src = edge.data._is_data_src
-        # Memlet is already aligned
+        # The memlet already names this end
         if is_src is None or (is_src and not dst) or (not is_src and dst):
             res = self.approximation_dict[edge]
             return res

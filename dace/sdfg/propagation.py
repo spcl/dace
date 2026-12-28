@@ -1732,16 +1732,24 @@ def _propagate_node(dfg_state, node, symbols: Optional["SymbolResolver"] = None)
             new_memlet = Memlet()
         else:
             internal_edge = next(e for e in internal_edges if geticonn(e) == geteconn(edge))
-            aligned_memlet = align_memlet(dfg_state, internal_edge, dst=use_dst)
+            endpoint_memlet = memlet_from_endpoint(dfg_state, internal_edge, dst=use_dst)
             new_memlet = propagate_memlet(
-                dfg_state, aligned_memlet, node, True, connector=geteconn(edge), symbols=symbols
+                dfg_state, endpoint_memlet, node, True, connector=geteconn(edge), symbols=symbols
             )
         edge.data = new_memlet
 
 
-def align_memlet(state, e: gr.MultiConnectorEdge[Memlet], dst: bool) -> Memlet:
+def memlet_from_endpoint(state, e: gr.MultiConnectorEdge[Memlet], dst: bool) -> Memlet:
+    """Returns the memlet of an edge as seen from one end of its path. The graph stays unchanged.
+
+    :param state: The state that contains the edge.
+    :param e: The edge of the memlet.
+    :param dst: Whether ``data`` and ``subset`` describe the destination of the path, or its source.
+    :return: The memlet of the edge itself if it already names that end or an end is not an access node, otherwise a
+             new memlet.
+    """
     is_src = e.data._is_data_src
-    # Memlet is already aligned
+    # The memlet already names this end
     if is_src is None or (is_src and not dst) or (not is_src and dst):
         return e.data
 
