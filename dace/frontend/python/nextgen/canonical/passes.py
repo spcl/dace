@@ -633,29 +633,10 @@ class DesugarStatements(_BodyTransformer):
     - Docstrings and ``...`` statements are removed, and ``return None`` becomes ``return``.
     - ``del a, b`` becomes ``del a; del b``.
     - ``b = np.empty(N) @ storage`` becomes ``b = np.empty(N); b = b @ storage``.
-    - ``global`` declarations are removed. Programs cannot assign global variables.
+    - ``global`` declarations are removed (see :mod:`~dace.frontend.python.nextgen.canonical.outer_variables`).
     """
 
     name = "desugar-statements"
-
-    def apply(self, tree: ast.FunctionDef, context) -> ast.FunctionDef:
-        self._check_declarations(tree)
-        return super().apply(tree, context)
-
-    @staticmethod
-    def _check_declarations(tree: ast.FunctionDef) -> None:
-        """
-        Raises an error if the program assigns a global variable, or if a nested function assigns a variable of the
-        program. Neither of them would see the new value.
-        """
-        bound = name_flow(tree.body).bound
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Global, ast.Nonlocal)) and not bound.isdisjoint(node.names):
-                names = ", ".join(name for name in node.names if name in bound)
-                what = "global variables" if isinstance(node, ast.Global) else "its variables in a nested function"
-                raise DaceSyntaxError(
-                    None, node, f'A DaCe program cannot assign {what} ("{names}"). Return the new value instead'
-                )
 
     def transform_statement(self, statement: ast.stmt) -> ast.stmt | list[ast.stmt] | None:
         if isinstance(statement, CANONICAL_LEAVES):

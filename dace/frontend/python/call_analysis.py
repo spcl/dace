@@ -1459,6 +1459,8 @@ class CallAnalysis:
                     )
                     if not is_method and not self._assign_outside(owner, node, scope):
                         self._assign(ANYTHING, node, scope, result)
+            elif isinstance(owner, types.CellType):  # Functions refer to it as a nonlocal variable
+                self._assign(ReboundValue(owner), node, scope, result)
             elif isinstance(node, ast.Attribute):
                 self._assign(_member_of(owner, node.attr), node, scope, result)
                 self._add_descriptor(owner, node, "fset", scope, result)

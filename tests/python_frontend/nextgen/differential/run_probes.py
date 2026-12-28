@@ -3,8 +3,12 @@
     python run_probes.py probes_python probes_numpy probes_callbacks      # all probes, new frontend
     python run_probes.py probes_python -k closure                         # name filter
     python run_probes.py probes_python --classic                          # classic frontend, for comparison
+    python run_probes.py probes_python --fallback                         # as users run it (see below)
     python run_probes.py probes_python -j 2 -o results.jsonl
     python run_probes.py probes_numpy -k view --compare baseline.jsonl    # report changes against a baseline
+
+Probes run with ``frontend.strict_fallback``: a program that cannot be compiled is ``rejected``. With ``--fallback``, the
+Python interpreter runs such a program instead, which is the default behavior of DaCe.
 
 With ``--compare``, every probe that ran and whose status or number of callbacks differs from the baseline is printed.
 The exit code is 1 if a probe that is ``ok`` in the baseline is not ``ok`` anymore.
@@ -20,9 +24,11 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def run_one(mod, name, classic, timeout):
+def run_one(mod, name, classic, timeout, fallback=False):
     cmd = [sys.executable, os.path.join(HERE, 'harness.py'), mod, name] + (['classic'] if classic else [])
     env = dict(os.environ, PYTHONPATH=HERE + os.pathsep + os.environ.get('PYTHONPATH', ''), OMP_NUM_THREADS='2')
+    if fallback:
+        env['PROBE_FALLBACK'] = '1'
     try:
         cp = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
@@ -84,6 +90,8 @@ def main():
     ap.add_argument('-j', type=int, default=2)
     ap.add_argument('-o', default='results.jsonl')
     ap.add_argument('--classic', action='store_true')
+    ap.add_argument('--fallback', action='store_true',
+                    help='let CPython run programs that cannot be compiled, instead of counting them as rejected')
     ap.add_argument('--timeout', type=int, default=300)
     ap.add_argument('--compare', metavar='BASELINE', help='JSON-lines file of an earlier run to compare with')
     a = ap.parse_args()
@@ -95,7 +103,7 @@ def main():
 
     counts, results = {}, {}
     with open(a.o, 'a') as out, cf.ThreadPoolExecutor(a.j) as ex:
-        futs = {ex.submit(run_one, m, n, a.classic, a.timeout): (m, n) for m, n in jobs}
+        futs = {ex.submit(run_one, m, n, a.classic, a.timeout, a.fallback): (m, n) for m, n in jobs}
         for f in cf.as_completed(futs):
             m, n = futs[f]
             r = f.result()

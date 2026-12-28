@@ -30,6 +30,7 @@ from dace.frontend.python.nextgen.lowering.mechanisms import iteration
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.provenance import describe_statement
 from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, item_hint, return_hint
+from dace.frontend.python.preprocessing import python_function
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -47,9 +48,6 @@ MODIFYING_FUNCTIONS = frozenset(
 #: Reasons for a callback that assigns arrays of different shapes to one name
 _CHANGING_SHAPES = ("[loop-stability]", "[join-merge]")
 
-#: Names in explicit dataflow, which has a different meaning if Python runs it
-_EXPLICIT_DATAFLOW = frozenset({"tasklet", "consume", "mapscope", "consumescope"})
-
 
 @rule(OpaqueStmt)
 def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
@@ -64,6 +62,9 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     _report_callback(statement, state)
     statements = [_check_length(_reconstitute_source(original, state)) for original in statement.originals]
     flow = name_flow(statements)
+
+    for name in sorted(flow.modified | _captured_names(statements)):
+        _replace_list_by_object(name, statement, state)
 
     # Conditionally assigned names keep their value, or are None if they had none
     unassigned = flow.bound - _always_bound(statements)
@@ -186,6 +187,38 @@ def _replace_array_by_object(
         code = previous if context.is_shared_array(name) else f"{previous}.copy()"
         inputs.values[name] = ast.parse(code, mode="eval").body
     _add_result(name, statement, state)
+
+
+def _captured_names(statements: list[ast.stmt]) -> set[str]:
+    """The names of the program that functions which exist after the statements refer to."""
+    functions: list[ast.AST] = []
+    for statement in statements:
+        nodes = list(ast.walk(statement))
+        functions += [node for node in nodes if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        if isinstance(statement, ast.Assign):
+            functions += [node for node in nodes if isinstance(node, ast.Lambda)]
+    return {name for function in functions for name in name_flow(function).reads}
+
+
+def _replace_list_by_object(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
+    """
+    Creates the object of a list that is only known at compile time. All later statements use the object, so that they
+    see how a callback, or a function that it defines, changes the list.
+
+    :param name: The name, which is ignored if it does not refer to such a list.
+    :param statement: The statement that runs in the callback.
+    :param state: The active lowering state.
+    """
+    # TODO(WP2): Other names and lists can refer to the same list
+    binding = state.context.resolve(name)
+    if binding is None or binding.kind != "static" or state.context.static_values[name].kind != "list":
+        return
+    elements = [astutils.copy_tree(element) for element in state.context.static_values[name].elements]
+    value = ast.List(elts=elements, ctx=ast.Load())
+    assign = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value)
+    ast.fix_missing_locations(ast.copy_location(assign, statement.original))
+    flow = name_flow(assign)
+    lower_opaque(OpaqueStmt(assign, statement.reason, flow.reads, flow.writes), state)
 
 
 def _add_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
@@ -565,21 +598,6 @@ def _report_untyped_result(name: str, statement: OpaqueStmt, state: LoweringStat
     state.emitter.warn(message)
 
 
-def _python_function(value: object) -> object:
-    """
-    The original function of a DaCe program, which callbacks call instead of the compiled program: it accepts any
-    argument, and does not need to be compiled. Other objects, and programs that Python cannot or must not run, are not
-    changed.
-    """
-    from dace.frontend.python.parser import DaceProgram  # Avoid import loop
-
-    if not isinstance(value, DaceProgram) or value.no_callbacks:
-        return value
-    if not _EXPLICIT_DATAFLOW.isdisjoint(value.f.__code__.co_names):
-        return value
-    return value.f if value.methodobj is None else types.MethodType(value.f, value.methodobj)
-
-
 def _constant_reference(value: object, state: LoweringState, name: str | None = None) -> str:
     """
     Registers an object as a constant of the program, which callbacks can use.
@@ -589,7 +607,7 @@ def _constant_reference(value: object, state: LoweringState, name: str | None = 
     :param name: The preferred name, which is used if it does not refer to another object.
     :return: The name of the constant.
     """
-    value = _python_function(value)
+    value = python_function(value)
     constants = state.context.constants
     if name is not None and (name not in constants or constants[name][1] is value):
         constants.setdefault(name, (data.Scalar(dtypes.pyobject()), value))

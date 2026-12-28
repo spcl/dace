@@ -254,13 +254,14 @@ def _is_same(first: Any, second: Any) -> bool:
 # ---- Types
 
 
-def _number_type(node: ast.expr, scope: Scope, value: Any) -> Any:
+def _number_type(node: ast.expr, scope: Scope, value: Any, default: Any) -> Any:
     """
-    The type of an attribute or global variable that is a number: its type hint, or the type of the current value.
+    The type of an attribute or global variable that is a number: its type hint, or the given default.
 
     :param node: The expression that reads the attribute or variable.
     :param scope: The scope of the program.
     :param value: The current value.
+    :param default: The type if there is no type hint.
     """
     hints: dict[str, Any] = {}
     name = None
@@ -283,7 +284,7 @@ def _number_type(node: ast.expr, scope: Scope, value: Any) -> Any:
             return hint
     except (KeyError, TypeError, AttributeError):  # Not a type of numbers
         pass
-    return type(value)
+    return default
 
 
 # ---- Changes to the program
@@ -344,6 +345,7 @@ class ReboundValueReader(ast.NodeTransformer):
 
         # State while visiting the program
         self.rebound: dict[ReboundValue, str] = {}  #: What may have changed, and why
+        self.assigned_here: set[ReboundValue] = set()  #: What the program itself assigns
         self.own: set[ReboundValue] = set()  #: What only the program itself assigns, and not a called function
         self.points: dict[_Point, None] = {}  #: The points that may have run since the values were read
         self.is_refreshed = False  #: Whether one of the points always runs before the current statement
@@ -366,6 +368,7 @@ class ReboundValueReader(ast.NodeTransformer):
         self.rebound, self.points, self.is_refreshed = dict(self.initial), {}, False
         uses = self.analysis.assigned(function.body, self.scope)
         called = self.analysis.total(Uses(callees=uses.callees)).assigned
+        self.assigned_here = set(uses.assigned)
         self.own = uses.assigned.keys() - called.keys() - self.initial.keys()
         if self.initial or uses.assigned or uses.callees:
             function.body = self._visit_body(function.body)
@@ -736,6 +739,10 @@ class ReboundValueReader(ast.NodeTransformer):
             self._check_annotations(node, reads, changed)
         is_constant = not changed and self._is_constant(node, reads)
         if len(values) == 1 and _is_number(values[0]) and root is not None and not self.is_fixed and not is_constant:
+            if changed & self.assigned_here:
+                hint = _number_type(node, self.scope, values[0], None)
+                if hint is None:  # The program can assign a value of any type
+                    return self._read(node, expression, root, None)
             return self._read_number(node, expression, root, values[0])
         if self._is_local(node):
             return self._visit_parts(node)  # For example, the variable of a loop that is not unrolled yet
@@ -853,7 +860,7 @@ class ReboundValueReader(ast.NodeTransformer):
             reads = self._reads(node)
             reason = next((place for value, place in self.rebound.items() if value in reads or value == ANYTHING), "")
             self.conditions[node.lineno, astutils.unparse(node)] = reason
-        read = self._read(node, expression, root, _number_type(node, self.scope, value))
+        read = self._read(node, expression, root, _number_type(node, self.scope, value, type(value)))
         if self.reads_directly or self.has_changed:
             return read
         name = f"__value_{read.func.id.removeprefix('__read_')}"

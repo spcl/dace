@@ -6,6 +6,7 @@ import copy
 import inspect
 import os
 import sys
+import threading
 import types as pytypes
 import warnings
 from collections.abc import Callable, Sequence
@@ -28,6 +29,9 @@ if TYPE_CHECKING:
     from dace.codegen.compiled_sdfg import CompiledSDFG
     from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
+#: Names in explicit dataflow, which has a different meaning if Python runs it
+_EXPLICIT_DATAFLOW = frozenset({"tasklet", "consume", "mapscope", "consumescope", "define_stream", "define_streamarray"})
+
 try:
     import mpi4py
 
@@ -36,6 +40,40 @@ except ImportError:
     mpi4py = None
 
 ArgTypes = dict[str, Data]
+
+
+class _RunningPrograms(threading.local):
+    """The programs that the current thread runs. Their callbacks can call them again."""
+
+    def __init__(self) -> None:
+        self.programs: list[DaceProgram] = []
+
+
+_RUNNING = _RunningPrograms()
+
+
+class _Attempt:
+    """Whether a call of a program can still be repeated, since neither the program nor any other user code ran yet."""
+
+    def __init__(self) -> None:
+        self.is_repeatable = True
+
+
+def is_fallback_strict() -> bool:
+    """Whether errors in the frontend are raised, instead of running the program in the Python interpreter."""
+    try:
+        return bool(Config.get("frontend", "strict_fallback"))
+    except KeyError:  # TODO(WP3): That package defines the entry
+        return False
+
+
+def _names_in(code: pytypes.CodeType) -> set[str]:
+    """The names of global and outer variables, and of attributes, that a function and its nested functions use."""
+    result = {*code.co_names, *code.co_freevars}
+    for constant in code.co_consts:
+        if isinstance(constant, pytypes.CodeType):
+            result |= _names_in(constant)
+    return result
 
 
 def _get_argnames(f) -> list[str]:
@@ -291,6 +329,10 @@ class DaceProgram(pycommon.SDFGConvertible):
         self.rebound_values: frozenset[ReboundValue] = frozenset()
         self._rebound_versions: dict[frozenset[ReboundValue], DaceProgram] = {}
 
+        #: The types of arguments with which the program cannot be compiled, so that Python runs it
+        self._failures: set[cached_program.ProgramCacheKey] = set()
+        self._has_warned_about_fallback = False
+
     def with_rebound_values(self, rebound_values: frozenset[ReboundValue]) -> "DaceProgram":
         """
         Returns the version of this program that reads the given values when it runs, instead of replacing them by their
@@ -308,6 +350,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             result.closure_arg_mapping = {}
             result.closure_array_keys, result.closure_constant_keys = set(), set()
             result._cache = cached_program.DaceProgramCache(result._eval_closure)
+            result._failures = set()
             self._rebound_versions[rebound_values] = result
         return result
 
@@ -328,6 +371,62 @@ class DaceProgram(pycommon.SDFGConvertible):
             else:
                 setattr(result, k, copy.deepcopy(v, memo))
         return result
+
+    @property
+    def uses_explicit_dataflow(self) -> bool:
+        """Whether the program contains tasklets or similar scopes, which have a different meaning if Python runs it."""
+        return not _EXPLICIT_DATAFLOW.isdisjoint(_names_in(self.f.__code__))
+
+    def _can_run_in_python(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
+        """
+        Whether the Python interpreter can run a call of this program instead of the compiled program.
+
+        This is not the case if the program uses features that only exist in compiled programs, such as symbols and
+        tasklets, if the user does not allow callbacks, or if the arguments do not match the parameters.
+        """
+        if not Config.get_bool("frontend", "use_nextgen") or self.no_callbacks or self.uses_explicit_dataflow:
+            return False
+        if Config.get_bool("frontend", "typed_callbacks_only"):
+            return False
+        # The values of symbols are only known in the compiled program
+        names = _names_in(self.f.__code__)
+        if any(isinstance(value, symbolic.symbol) for name, value in self.current_global_vars().items() if name in names):
+            return False
+        try:
+            inspect.signature(self.f).bind(*self._python_arguments(args), **kwargs)
+        except TypeError:
+            return False
+        return True
+
+    def _python_arguments(self, args: tuple[Any, ...]) -> tuple[Any, ...]:
+        is_bound = self.methodobj is None or getattr(self.f, "__self__", None) is not None
+        return args if is_bound else (self.methodobj, *args)
+
+    def _call_in_python(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        """Runs the original function in the Python interpreter."""
+        return self.f(*self._python_arguments(args), **kwargs)
+
+    def _failure_key(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> cached_program.ProgramCacheKey | None:
+        """Identifies calls for which compiling the program fails in the same way, or None if this is not known."""
+        try:
+            argtypes, _, _, specified = self._get_type_annotations(args, kwargs)
+            return cached_program.ProgramCacheKey(argtypes, {}, {}, specified)
+        except Exception:  # Compiling the program raises the same error
+            return None
+
+    def _warn_about_fallback(self, reason: Exception) -> None:
+        if self._has_warned_about_fallback:
+            return
+        self._has_warned_about_fallback = True
+        code = self.f.__code__
+        warnings.warn(
+            f'Performance warning: The program "{self.name}" cannot be compiled, so the Python interpreter runs the '
+            f"entire program\n"
+            f'  in File "{code.co_filename}", line {code.co_firstlineno}\n'
+            f"  reason: {type(reason).__name__}: {reason}\n"
+            "To raise this error instead, set the configuration entry `frontend.strict_fallback` to True.",
+            stacklevel=3,
+        )
 
     def _reject_async_program(self) -> None:
         if inspect.iscoroutinefunction(self.f) or inspect.isasyncgenfunction(self.f):
@@ -647,8 +746,52 @@ class DaceProgram(pycommon.SDFGConvertible):
         )
 
     def __call__(self, *args, **kwargs):
-        """Convenience function that parses, compiles, and runs a DaCe
-        program."""
+        """
+        Convenience function that parses, compiles, and runs a DaCe program.
+
+        If the program cannot be compiled, the Python interpreter runs the original function, with a warning. The
+        configuration entry ``frontend.strict_fallback`` raises the error instead. A program that calls itself also
+        continues in the interpreter.
+        """
+        attempt = _Attempt()
+        if not self._can_run_in_python(args, kwargs):
+            return self._call_compiled(args, kwargs, attempt)
+        if any(running is self for running in _RUNNING.programs):
+            return self._call_in_python(args, kwargs)
+        if is_fallback_strict():
+            return self._call_compiled(args, kwargs, attempt)
+
+        failure_key = self._failure_key(args, kwargs) if self._failures else None
+        if failure_key is None or failure_key not in self._failures:
+            try:
+                return self._call_compiled(args, dict(kwargs), attempt)
+            except Exception as reason:
+                if not attempt.is_repeatable:
+                    raise
+                self._warn_about_fallback(reason)
+            failure_key = self._failure_key(args, kwargs)
+            if failure_key is not None:
+                self._failures.add(failure_key)
+        # Not in the handler, so that errors in the function do not refer to the reason of the fallback
+        return self._call_in_python(args, kwargs)
+
+    def _run(self, compiled: "CompiledSDFG", sdfg_args: dict[str, Any], attempt: _Attempt) -> Any:
+        attempt.is_repeatable = False
+        _RUNNING.programs.append(self)
+        try:
+            return compiled(**sdfg_args)
+        finally:
+            _RUNNING.programs.pop()
+
+    def _call_compiled(self, args: tuple[Any, ...], kwargs: dict[str, Any], attempt: _Attempt) -> Any:
+        """
+        Parses and compiles the program for the given arguments, unless this happened before, and runs it.
+
+        :param args: The positional arguments of the call.
+        :param kwargs: The keyword arguments of the call, which are modified.
+        :param attempt: Receives whether the program started to run, even if an exception is raised.
+        :return: The result of the program.
+        """
         # Update global variables with current closure
         self.global_vars = _get_locals_and_globals(self.f)
 
@@ -675,13 +818,13 @@ class DaceProgram(pycommon.SDFGConvertible):
             # If the cache does not just contain a parsed SDFG
             if entry.compiled_sdfg is not None:
                 kwargs.update(arg_mapping)
-                return entry.compiled_sdfg(**self._create_sdfg_args(entry.sdfg, args, kwargs))
+                return self._run(entry.compiled_sdfg, self._create_sdfg_args(entry.sdfg, args, kwargs), attempt)
             if autoopt:
                 sdfg_args = self._create_sdfg_args(entry.sdfg, args, {**kwargs, **arg_mapping})
                 speckey = self._specialized_key(cachekey, entry.sdfg, sdfg_args, argtypes, specified, constant_args)
                 compiled = self._cache.get(speckey).compiled_sdfg if self._cache.has(speckey) else None
                 if compiled is not None:
-                    return compiled(**sdfg_args)
+                    return self._run(compiled, sdfg_args, attempt)
 
         # Clear cache to enforce deletion and closure of compiled program
         # self._cache.pop()
@@ -704,7 +847,9 @@ class DaceProgram(pycommon.SDFGConvertible):
             sdfg = self.auto_optimize(sdfg, symbols=sdfg_args)
             sdfg.simplify()
 
+        attempt.is_repeatable = False  # Hooks are user code as well
         with hooks.invoke_sdfg_call_hooks(sdfg) as sdfg:
+            attempt.is_repeatable = True
             if self.distributed_compilation and mpi4py:
                 binaryobj = distributed_compile(sdfg, mpi4py.MPI.COMM_WORLD, validate=self.validate)
             else:
@@ -720,7 +865,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             self._cache.add(cachekey, sdfg, binaryobj)
 
             # Call SDFG
-            result = binaryobj(**sdfg_args)
+            result = self._run(binaryobj, sdfg_args, attempt)
 
         return result
 

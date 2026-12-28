@@ -14,7 +14,7 @@ import threading
 import types
 import warnings
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -542,12 +542,15 @@ def _constructor(function: Callable, created_class: type) -> Callable:
     return construct
 
 
-def flatten_callback(func: Callable, node: ast.Call, global_vars: dict[str, Any]):
+def flatten_callback(func: Callable, node: ast.Call, global_vars: dict[str, Any], run_coroutines: bool = True):
     """
     Creates a version of the function that has only marshallable arguments and no keyword arguments.
     Arguments in callback matches the number of arguments used exactly.
     Used for creating callbacks from C to Python with keyword arguments or other Pythonic structures
     (such as literal lists).
+
+    :param run_coroutines: If True, calls to ``async`` functions run until they end. Otherwise, as in Python, they
+                           return a coroutine.
     """
 
     # Find out if any Python arguments should be flattened
@@ -584,7 +587,7 @@ def flatten_callback(func: Callable, node: ast.Call, global_vars: dict[str, Any]
     poscount = len(node.args)
 
     def _wrap_async_callback(callback: Callable) -> Callable:
-        if not inspect.iscoroutinefunction(func):
+        if not run_coroutines or not inspect.iscoroutinefunction(func):
             return callback
 
         @functools.wraps(callback)
@@ -675,10 +678,15 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
         preserve_raises: bool = False,
         preserve_fstrings: bool = False,
         preserve_attribute_targets: bool = False,
+        run_coroutines: bool = True,
+        preserve_assigned_values: bool = False,
     ):
         """
         :param preserve_attribute_targets: If True, does not replace the target of ``self.array = value`` by the array,
                                            as the attribute refers to another array afterwards.
+        :param run_coroutines: See :func:`flatten_callback`.
+        :param preserve_assigned_values: If True, does not replace attributes and items of objects by their values if the
+                                         program assigns them (``self.count += 1``), so that it can change the object.
         """
         self._globals = globals
         self.resolve_functions = resolve_functions
@@ -686,6 +694,8 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
         self.preserve_raises = preserve_raises
         self.preserve_fstrings = preserve_fstrings
         self.preserve_attribute_targets = preserve_attribute_targets
+        self.run_coroutines = run_coroutines
+        self.preserve_assigned_values = preserve_assigned_values
         self.current_scope = set()
         self.toplevel_function = True
         self.do_not_detect_callables = False
@@ -843,7 +853,7 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
 
                 # Make a version of the callback without keyword arguments or Python literal objects (list, tuple, ...)
                 creates_object = inspect.isclass(parent_object)
-                cb_func = flatten_callback(value, parent_node, self.globals)
+                cb_func = flatten_callback(value, parent_node, self.globals, self.run_coroutines)
                 if creates_object:
                     cb_func = _constructor(cb_func, parent_object)
 
@@ -1035,6 +1045,23 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
             return self.generic_visit(node)
         return node
 
+    def _is_assigned_value(self, node: ast.Attribute | ast.Subscript) -> bool:
+        """
+        Whether a node is the target of an assignment that replaces an attribute or item of an object, see
+        ``preserve_assigned_values``. Elements of arrays, and arrays that ``self.array += 1`` updates, are not included.
+        """
+        if not self.preserve_assigned_values or isinstance(node.ctx, ast.Load):
+            return False
+        try:
+            if dtypes.is_array(astutils.evalnode(node.value, self.globals)):
+                return False
+        except SyntaxError:  # Not a compile-time object
+            return False
+        try:
+            return not (self.ignore_node_ctx and dtypes.is_array(astutils.evalnode(node, self.globals)))
+        except SyntaxError:  # Does not exist yet
+            return True
+
     def visit_Attribute(self, node: ast.Attribute) -> Any:
         if self.preserve_attribute_targets and isinstance(node.ctx, ast.Store) and not self.ignore_node_ctx:
             try:
@@ -1042,10 +1069,17 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                     return node
             except SyntaxError:
                 pass
+        if self._is_assigned_value(node):
+            return node
         # Do not visit node recursilve on fail, it may modify the attribute value too soon
         return self._visit_potential_constant(node, False)
 
     def visit_Subscript(self, node: ast.Subscript) -> Any:
+        if self._is_assigned_value(node):
+            ignore_node_ctx, self.ignore_node_ctx = self.ignore_node_ctx, False
+            node.slice = self.visit(node.slice)
+            self.ignore_node_ctx = ignore_node_ctx
+            return node
         # First visit the subscripted value alone, then the whole subscript
         node.value = self.visit(node.value)
 
@@ -1091,6 +1125,7 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
     def visit_Call(self, node: ast.Call) -> Any:
         from dace.frontend.python.interface import in_program, inline, is_always_inline  # Avoid import loop
 
+        node.keywords = [each for keyword in node.keywords for each in self._expand_variadic(keyword)]
         for arg in [*node.args, *(kw.value for kw in node.keywords)]:
             if isinstance(arg, (ast.Name, ast.Attribute)):
                 arg.is_call_argument = True
@@ -1149,7 +1184,7 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                         f"{type(global_val).__name__}) cannot be inlined into the program, even though the "
                         "function is annotated with @dace.always_inline.",
                     )
-        elif not isinstance(global_func, dtypes.typeclass):
+        elif not isinstance(global_func, dtypes.typeclass) and not any(k.arg is None for k in node.keywords):
             callables = not self.do_not_detect_callables
             newnode = self.global_value_to_node(
                 global_func, parent_node=node, qualname=astutils.unparse(node), recurse=True, detect_callables=callables
@@ -1160,6 +1195,19 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                     node.oldnode = newnode.oldnode
                 return self.generic_visit(node)
         return self.generic_visit(node)
+
+    def _expand_variadic(self, keyword: ast.keyword) -> list[ast.keyword]:
+        """Replaces ``**kwargs`` by its contents if it is the parameter of the program for other arguments."""
+        if keyword.arg is not None:
+            return [keyword]
+        try:
+            value = astutils.evalnode(keyword.value, self.globals)
+        except SyntaxError:
+            return [keyword]
+        if not isinstance(value, dict) or not all(isinstance(each, ast.Name) for each in value.values()):
+            return [keyword]
+        result = [ast.keyword(name, ast.Name(each.id, ast.Load())) for name, each in value.items()]
+        return [ast.fix_missing_locations(ast.copy_location(each, keyword)) for each in result]
 
     def visit_For(self, node: ast.For):
         # Special case: for loop generators cannot be dace programs
@@ -1703,8 +1751,27 @@ def is_value_type(func: Any) -> bool:
     return isinstance(func, ExtensibleAttributeEnum) and func.is_template
 
 
+def python_function(program: Any) -> Any:
+    """
+    The original function of a DaCe program, which callbacks call instead of the compiled program: it accepts any
+    argument, and does not need to be compiled. Other objects, and programs that Python cannot or must not run, are not
+    changed.
+    """
+    from dace.frontend.python.parser import DaceProgram  # Avoid import loop
+
+    if not isinstance(program, DaceProgram) or program.no_callbacks or program.uses_explicit_dataflow:
+        return program
+    return program.f if program.methodobj is None else types.MethodType(program.f, program.methodobj)
+
+
 class CallTreeResolver(ast.NodeVisitor):
-    def __init__(self, closure: SDFGClosure, globals: dict[str, Any]) -> None:
+    def __init__(self, closure: SDFGClosure, globals: dict[str, Any], native_callbacks: bool = False) -> None:
+        """
+        :param closure: The closure of the program, to which the closures of called programs are added.
+        :param globals: The global names of the program.
+        :param native_callbacks: Whether calls to programs that cannot be parsed become callbacks.
+        """
+        self.native_callbacks = native_callbacks
         self.closure = closure
         self.seen_calls: set[str] = set()
         self.globals = globals
@@ -1878,7 +1945,10 @@ class CallTreeResolver(ast.NodeVisitor):
                 del self.closure.closure_sdfgs[id(value)]
             # Return old call AST instead
             if not hasattr(node.func, "oldnode"):
-                raise
+                if not self.native_callbacks or not hasattr(value, "f"):
+                    raise
+                self._call_in_python(node, value)
+                return self.generic_visit(node)
 
             # If callback exists, use callback name
             if hasattr(node.func, "cbname"):
@@ -1891,6 +1961,27 @@ class CallTreeResolver(ast.NodeVisitor):
                 node.func = node.func.oldnode.func
 
         return self.generic_visit(node)
+
+
+    def _call_in_python(self, node: ast.Call, program: Any) -> None:
+        """Replaces a program in a call by its original function, which runs in a callback."""
+        source = getattr(node.func, "qualname", None) or program.f.__name__
+        try:
+            original = ast.parse(source, mode="eval").body
+        except SyntaxError:
+            original = ast.Name(id=program.f.__name__, ctx=ast.Load())
+        if isinstance(original, ast.Call):  # The name of an embedded callable can be the whole call
+            original = original.func
+        function = python_function(program)
+        base = name = "__python_" + re.sub(r"\W+", "_", astutils.unparse(original)).strip("_")
+        suffixes = itertools.count()
+        while name in self.closure.callbacks and self.closure.callbacks[name][1] != function:
+            name = f"{base}_{next(suffixes)}"
+        self.closure.callbacks[name] = (astutils.unparse(original), function, False)
+        self.seen_calls.add(name)
+        replacement = ast.copy_location(ast.Name(id=name, ctx=ast.Load()), node.func)
+        replacement.oldnode = original
+        node.func = replacement
 
 
 class ArrayClosureResolver(ast.NodeVisitor):
@@ -1910,8 +2001,9 @@ class DisallowedAssignmentChecker(ast.NodeVisitor):
     ``DaceSyntaxError`` exception if one is found.
     """
 
-    def __init__(self, filename: str) -> None:
+    def __init__(self, filename: str, allow_double_starred: bool = False) -> None:
         super().__init__()
+        self.allow_double_starred = allow_double_starred
         self.visitor = NamedTuple("Visitor", [("filename", str)])
         self.visitor.filename = filename
 
@@ -1942,7 +2034,7 @@ class DisallowedAssignmentChecker(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call):
-        if any(k.arg is None for k in node.keywords):
+        if not self.allow_double_starred and any(k.arg is None for k in node.keywords):
             raise DaceSyntaxError(
                 self.visitor,
                 node,
@@ -1959,7 +2051,7 @@ class AugAssignExpander(ast.NodeTransformer):
         return ast.copy_location(ast.Assign(targets=[target], value=newvalue), node)
 
 
-#: Statements that the new frontend cannot run, not even in a callback
+#: Statements that the new frontend cannot run, not even in a callback, unless they belong to a nested function
 DISALLOWED_STATEMENTS = frozenset({"Yield", "YieldFrom", "Await"})
 
 #: Statements of functions without a decorator for which calling the entire function in a callback is preferable
@@ -1975,6 +2067,7 @@ def next_frontend_options() -> dict[str, Any]:
         "preserve_uninlinable_context_managers": True,
         "native_iterators": True,
         "read_rebound_values": True,
+        "native_callbacks": True,
     }
 
 
@@ -2052,7 +2145,28 @@ class ImportResolver(ast.NodeTransformer):
         return {alias.asname or alias.name: getattr(module, alias.name) for alias in node.names}
 
 
-def find_disallowed_statements(node: ast.AST, stmts=None):
+def walk_own_scope(node: ast.AST) -> Iterator[ast.AST]:
+    """Like :func:`ast.walk`, without the bodies of nested functions."""
+    remaining = [node]
+    while remaining:
+        each = remaining.pop()
+        yield each
+        if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            remaining += [each.args, *getattr(each, "decorator_list", ())]
+        else:
+            remaining += ast.iter_child_nodes(each)
+
+
+def find_disallowed_statements(node: ast.AST, stmts=None, native_callbacks: bool = False):
+    """
+    Finds a statement that a frontend cannot run.
+
+    :param node: The function.
+    :param stmts: The names of the disallowed types of nodes.
+    :param native_callbacks: Whether the frontend can run any statement in a callback, which includes calls with
+                             double-starred arguments, and the definition of a nested function with any contents.
+    :return: The name of the type of the first disallowed node, or None.
+    """
     if stmts is None:
         from dace.frontend.python.newast import DISALLOWED_STMTS  # Avoid import loop
 
@@ -2064,13 +2178,13 @@ def find_disallowed_statements(node: ast.AST, stmts=None):
         nodes = [node]
 
     for topnode in nodes:
-        for subnode in ast.walk(topnode):
+        for subnode in walk_own_scope(topnode) if native_callbacks else ast.walk(topnode):
             # Found disallowed statement
             if type(subnode).__name__ in stmts:
                 return type(subnode).__name__
 
             # Calls with double-starred arguments (**args)
-            if isinstance(subnode, ast.Call):
+            if isinstance(subnode, ast.Call) and not native_callbacks:
                 if any(k.arg is None for k in subnode.keywords):
                     return type(subnode).__name__
     return None
@@ -2251,6 +2365,7 @@ def preprocess_dace_program(
     local_names: "LocalNames | None" = None,
     read_rebound_values: bool = False,
     rebound_values: frozenset[ReboundValue] = frozenset(),
+    native_callbacks: bool = False,
 ) -> tuple[PreprocessedAST, SDFGClosure]:
     """
     Preprocesses a ``@dace.program`` and all its nested functions, returning
@@ -2289,11 +2404,26 @@ def preprocess_dace_program(
     :param read_rebound_values: If True, reads attributes and global variables at run time if a called function may have
                                 assigned them, instead of replacing them by their values.
     :param rebound_values: Values that may have changed before a caller calls this function.
+    :param native_callbacks: If True, keeps statements that only the Python interpreter can run for the frontend, which
+                             creates callbacks: assignments to variables of other scopes and to attributes of objects,
+                             calls with double-starred arguments, and calls to programs that cannot be parsed. If there
+                             is a caller, a function with such an assignment is not parsed, as the caller can call it in
+                             a callback.
     :return: A 2-tuple of the AST and its reduced (used) closure.
     """
     src_ast, src_file, src_line, src = astutils.function_to_ast(f)
     if local_names is not None:
         local_names.apply(src_ast.body[0])
+
+    runs_assignments = native_callbacks and parent_closure is None
+    if runs_assignments:
+        from dace.frontend.python.nextgen.canonical.outer_variables import replace_outer_variables  # Avoid import loop
+
+        src_ast = replace_outer_variables(src_ast, f, global_vars)
+    elif native_callbacks and any(
+        isinstance(node, (ast.Global, ast.Nonlocal)) for each in src_ast.body[0].body for node in ast.walk(each)
+    ):
+        raise TypeError(f'"{f.__name__}" ({src_file}:{src_line}) assigns variables of another scope')
 
     # Resolve data structures
     src_ast = StructTransformer(global_vars).visit(src_ast)
@@ -2341,6 +2471,8 @@ def preprocess_dace_program(
         preserve_raises=preserve_raises,
         preserve_fstrings=preserve_fstrings,
         preserve_attribute_targets=read_rebound_values,
+        run_coroutines=not native_callbacks,
+        preserve_assigned_values=runs_assignments,
     )
 
     rebound_value_reader = None
@@ -2373,9 +2505,14 @@ def preprocess_dace_program(
     if disallowed_stmts is None:
         disallowed = find_disallowed_statements(src_ast)
     elif disallowed_stmts:
-        disallowed = find_disallowed_statements(src_ast, disallowed_stmts)
+        disallowed = find_disallowed_statements(src_ast, disallowed_stmts, native_callbacks)
     else:
         disallowed = None  # Empty set means nothing is disallowed
+    if disallowed and native_callbacks and parent_closure is None:
+        raise TypeError(
+            f'The function "{f.__name__}" ({src_file}:{src_line}) cannot be compiled, because it contains '
+            f"an expression of type {disallowed}: only the Python interpreter can suspend a function"
+        )
     if disallowed:
         raise TypeError(
             f'Converting function "{f.__name__}" ({src_file}:{src_line}) to callback due to disallowed '
@@ -2406,7 +2543,7 @@ def preprocess_dace_program(
                 src_ast = rebound_value_reader.apply(src_ast)
             closure_resolver.toplevel_function = True
             src_ast = closure_resolver.visit(src_ast)
-            DisallowedAssignmentChecker(src_file).visit(src_ast)
+            DisallowedAssignmentChecker(src_file, allow_double_starred=native_callbacks).visit(src_ast)
             src_ast = LoopUnroller(resolved, src_file, closure_resolver, keep_ranges=native_iterators).visit(src_ast)
             src_ast = ExpressionInliner(resolved, src_file, closure_resolver).visit(src_ast)
             src_ast = ContextManagerInliner(
@@ -2431,7 +2568,7 @@ def preprocess_dace_program(
         assigned = {
             node.id for node in ast.walk(src_ast) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
         }
-        ctr = CallTreeResolver(closure_resolver.closure, {k: v for k, v in resolved.items() if k not in assigned})
+        ctr = CallTreeResolver(closure_resolver.closure, {k: v for k, v in resolved.items() if k not in assigned}, native_callbacks)
         ctr.visit(src_ast)
     except DaceRecursionError as ex:
         if id(f) == ex.fid:
