@@ -1045,5 +1045,57 @@ def test_a_point_an_outer_iterator_places_gets_an_identifier_name():
     assert np.allclose(a, want_a) and np.allclose(aa, want_aa)
 
 
+# Reproducer (never remove): the slot's last value was lost when only a branch or a loop header after the loop read it,
+# since the live-out check looked at the states of plain regions alone.
+@pytest.mark.parametrize("reader", ["branch", "header"])
+def test_a_slot_read_by_control_flow_after_the_loop_keeps_its_value(reader: str):
+    @dace.program
+    def read_in_branch(a: dace.float64[8], out: dace.float64[8], res: dace.float64[8]):
+        t = np.zeros(4)
+        for i in range(8):
+            t[1] = a[i] * 2
+            out[i] = t[1] + 1
+        if a[0] > 0:
+            res[0] = t[1]
+
+    @dace.program
+    def read_in_header(a: dace.float64[8], out: dace.float64[8], res: dace.float64[8]):
+        t = np.zeros(4, dtype=np.int64)
+        for i in range(8):
+            t[1] = i + 1
+            out[i] = a[i] + t[1]
+        for j in range(t[1]):
+            res[j] = 1.0
+
+    program = read_in_branch if reader == "branch" else read_in_header
+    a, out, res = np.arange(1.0, 9.0), np.zeros(8), np.zeros(8)
+    want_out, want_res = np.zeros(8), np.zeros(8)
+    program.f(a, want_out, want_res)
+    sdfg = program.to_sdfg(simplify=False)
+    canonicalize(sdfg)
+    sdfg(a=a, out=out, res=res)
+    assert np.array_equal(out, want_out) and np.array_equal(res, want_res)
+
+
+# Reproducer (never remove): the per-iteration buffer of a loop with no iteration had a negative size and aborted.
+def test_a_last_write_copy_out_of_an_empty_loop_allocates_nothing_negative():
+    n = dace.symbol("n", dace.int64)
+
+    @dace.program
+    def from_two(a: dace.float64[n], out: dace.float64[n], res: dace.float64[1]):
+        t = np.zeros(4)
+        for i in range(2, n):
+            t[1] = a[i] * 2
+            out[i] = t[1] + 1
+        res[0] = t[1]
+
+    sdfg = from_two.to_sdfg(simplify=False)
+    canonicalize(sdfg)
+    for size in (0, 1, 3):
+        res = np.full(1, -1.0)
+        sdfg(a=np.arange(1.0, size + 1.0), out=np.zeros(size), res=res, n=size)
+        assert res[0] == (2.0 * size if size > 2 else 0.0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

@@ -91,12 +91,14 @@ import re
 from collections.abc import Collection
 from typing import Any, TypeGuard
 
+import sympy
 from ordered_set import OrderedSet
 
 from dace import SDFG, InterstateEdge, data, dtypes, properties, subsets, symbolic
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.state import (
+    AbstractControlFlowRegion,
     BreakBlock,
     ConditionalBlock,
     ContinueBlock,
@@ -830,15 +832,27 @@ class PromoteConstantIndexAccess(ppl.Pass):
                         continue
                     reachable.add(e.dst)
                     frontier.append(e.dst)
+            # Control flow names the array without its element: any mention of it counts as a read of the slot
+            codes: list[Any] = []
             if isinstance(parent, LoopRegion):
                 # The enclosing loop's back edge re-runs the whole region after ``cur``.
                 reachable.update([b for b in parent.nodes() if b is not cur])
+                codes += parent.get_meta_codeblocks()
+            edges = [e for block in (cur, *reachable) for e in parent.out_edges(block)]
             for block in reachable:
-                for state in self._states_of(block):
-                    if state in loop_states:
-                        continue
-                    if self._state_touches_slot(state, name, slot):
-                        return False
+                inner = [block]
+                if isinstance(block, AbstractControlFlowRegion):
+                    inner += block.all_control_flow_blocks()
+                    edges += block.all_interstate_edges()
+                for nested in inner:
+                    codes += nested.get_meta_codeblocks()
+                    if isinstance(nested, SDFGState) and nested not in loop_states:
+                        if self._state_touches_slot(nested, name, slot):
+                            return False
+            if any(name in code.get_free_symbols() for code in codes):
+                return False
+            if any(name in e.data.read_symbols() for e in edges):
+                return False
             # Walk up to the next enclosing CFG and check its forward-reachable region.
             cur = parent
 
@@ -872,15 +886,6 @@ class PromoteConstantIndexAccess(ppl.Pass):
                 if result is not symbolic.Truth.FALSE:
                     return True
         return False
-
-    @staticmethod
-    def _states_of(block: ControlFlowBlock) -> list[SDFGState]:
-        """Flatten ``block`` to a list of its constituent SDFG states."""
-        if isinstance(block, SDFGState):
-            return [block]
-        if isinstance(block, ControlFlowRegion):
-            return list(block.states())
-        return []
 
     # rewrite
 
@@ -1045,8 +1050,12 @@ class PromoteConstantIndexAccess(ppl.Pass):
         end = loop_analysis.get_loop_end(loop)
         assert start is not None and end is not None
         parent = loop.parent_graph
+        trips = end - start + 1
+        if not symbolic.provably_nonnegative(trips, sdfg.facts()):
+            # The buffer is allocated ahead of a loop that may run no iteration
+            trips = sympy.Max(trips, 0)
         values = sdfg.add_transient(
-            f"{scalar_name}_by_iteration", [end - start + 1], sdfg.arrays[arr_name].dtype, find_new_name=True
+            f"{scalar_name}_by_iteration", [trips], sdfg.arrays[arr_name].dtype, find_new_name=True
         )[0]
         # The scalar at the end of each iteration, at the iteration's index
         sinks = [block for block in loop.nodes() if loop.out_degree(block) == 0]
