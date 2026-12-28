@@ -426,11 +426,12 @@ class CUDACodeGen(TargetCodeGenerator):
             reachable = reachability[sdfg.cfg_id]
             access_sets = access_nodes[sdfg.cfg_id]
             for state in sdfg.states():
-                # Find all data descriptors that will no longer be used after this state
+                # Find all data descriptors that will no longer be used after this state. A state in a loop reaches
+                # itself. An array without such a state is freed at the end of its lifetime.
                 last_state_arrays: set[str] = {
                     s
                     for s in access_sets
-                    if s in pooled and state in access_sets[s] and not (access_sets[s] & reachable[state]) - {state}
+                    if s in pooled and state in access_sets[s] and not access_sets[s] & reachable[state]
                 }
 
                 anodes = list(state.data_nodes())
@@ -469,24 +470,6 @@ class CUDACodeGen(TargetCodeGenerator):
                             # will be released
 
                     self.pool_release[(sdfg, aname)] = (state, terminators)
-
-            # If there is unfreed pooled memory, free at the end of the SDFG
-            unfreed = {arr for arr in pooled if (sdfg, arr) not in self.pool_release}
-            if unfreed:
-                # Find or make single sink node
-                sinks = sdfg.sink_nodes()
-                if len(sinks) == 1:
-                    sink = sinks[0]
-                elif len(sinks) > 1:
-                    sink = sdfg.add_state()
-                    for s in sinks:
-                        sdfg.add_edge(s, sink)
-                else:  # len(sinks) == 0:
-                    raise ValueError("End state not found when trying to free pooled memory")
-
-                # Add sink as terminator state
-                for arr in unfreed:
-                    self.pool_release[(sdfg, arr)] = (sink, set())
 
     # Generate final code
     def get_generated_codeobjects(self):

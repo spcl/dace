@@ -4,6 +4,7 @@ import re
 import pytest
 
 import dace
+from dace.sdfg.state import LoopRegion
 
 CudaArray = dace.data.Array(dace.float64, [20], storage=dace.StorageType.GPU_Global)
 
@@ -267,6 +268,57 @@ def test_pooled_array_is_freed_once(lifetime):
         assert frees[0] > code.index("__dace_exit_"), "a persistent pooled array is released before exit"
 
 
+# Reproducer (never remove): a pooled array used by a single state in a loop was freed in every iteration (#2259 review)
+@pytest.mark.parametrize("state_after_loop", (False, True))
+def test_memory_pool_single_state_loop(state_after_loop):
+    """The array is allocated once before the loop, so the release belongs behind the loop."""
+    N = 20
+    sdfg = dace.SDFG(f"memory_pool_single_state_loop_{state_after_loop}")
+    sdfg.add_array("A", [N], dace.float64, storage=dace.StorageType.GPU_Global)
+    _, pooled_desc = sdfg.add_transient(
+        "pooled", [N], dace.float64, storage=dace.StorageType.GPU_Global, lifetime=dace.AllocationLifetime.Global
+    )
+    pooled_desc.pool = True
+    loop = LoopRegion("loop", "i < 5", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+    pooled = state.add_access("pooled")
+    state.add_mapped_tasklet(
+        "write",
+        dict(j=f"0:{N}"),
+        {},
+        "o = i",
+        {"o": dace.Memlet("pooled[j]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        output_nodes={"pooled": pooled},
+        external_edges=True,
+    )
+    state.add_mapped_tasklet(
+        "read",
+        dict(j=f"0:{N}"),
+        {"v": dace.Memlet("pooled[j]")},
+        "o = v",
+        {"o": dace.Memlet("A[j]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        input_nodes={"pooled": pooled},
+        external_edges=True,
+    )
+    if state_after_loop:
+        sdfg.add_state_after(loop, "after")
+
+    code = sdfg.generate_code()[0].clean_code
+    assert code.count("MallocAsync") == 1
+    frees = [m.start() for m in re.finditer(r"Free(Async)?\(pooled\b", code)]
+    assert len(frees) == 1, code
+    loop_start = code.index("for (i = 0")
+    depth = 0
+    for loop_end in range(code.index("{", loop_start), len(code)):
+        depth += {"{": 1, "}": -1}.get(code[loop_end], 0)
+        if depth == 0:
+            break
+    assert code.index("MallocAsync") < loop_start < loop_end < frees[0]
+
+
 if __name__ == "__main__":
     test_memory_pool()
     test_memory_pool_state()
@@ -275,3 +327,5 @@ if __name__ == "__main__":
     test_memory_pool_if_states()
     for allocation_lifetime in [dace.AllocationLifetime.Global, dace.AllocationLifetime.Persistent]:
         test_pooled_array_is_freed_once(allocation_lifetime)
+    for state_after in [False, True]:
+        test_memory_pool_single_state_loop(state_after)
