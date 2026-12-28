@@ -1134,8 +1134,7 @@ def split_interstate_edges(cfg: ControlFlowRegion) -> None:
             if e.data.assignments and not e.data.is_unconditional():
                 tmpstate = cfg.add_state()
                 cfg.add_edge(e.src, tmpstate, InterstateEdge(condition=e.data.condition))
-                e.data.condition = CodeBlock("1")
-                cfg.add_edge(tmpstate, e.dst, e.data)
+                cfg.add_edge(tmpstate, e.dst, InterstateEdge(assignments=e.data.assignments))
                 cfg.remove_edge(e)
 
 

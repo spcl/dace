@@ -485,26 +485,10 @@ class LoopToMap(xf.MultiStateTransformation):
             if [n for n in loop_state.data_nodes() if isinstance(n.desc(sdfg), dt.StructureView)]:
                 return False
 
-        # Deriving facts is slow, so the proof that always needs them comes second.
         resolver = SymbolResolver()
-        if not self.iterations_are_independent(
-            sdfg, start, end, step, permissive, resolver
-        ) and not loop_analysis.loop_provably_at_most_one_iteration(self.loop, resolver.facts_at(sdfg)):
-            return False
-        return self.symbols_are_unread_after_loop(graph, sdfg, body_assigned_syms | {itervar})
-
-    def iterations_are_independent(
-        self,
-        sdfg: SDFG,
-        start: IndexExpr,
-        end: IndexExpr,
-        step: IndexExpr,
-        permissive: bool,
-        resolver: SymbolResolver,
-    ) -> bool:
-        """Whether no iteration of the loop depends on another one."""
-        itervar = self.loop.loop_variable
-        loop_states = set(self.loop.states())
+        # At most one iteration cannot carry a dependence; a clamped bound only confuses.
+        if loop_analysis.loop_provably_at_most_one_iteration(self.loop, resolver.facts_at(sdfg)):
+            return self.symbols_are_unread_after_loop(graph, sdfg, body_assigned_syms | {itervar})
 
         symbols_that_may_be_used: OrderedSet[str] = OrderedSet([itervar])
         used_before_assignment: OrderedSet[str] = OrderedSet()
@@ -696,7 +680,7 @@ class LoopToMap(xf.MultiStateTransformation):
                 ):
                     return False
 
-        return True
+        return self.symbols_are_unread_after_loop(graph, sdfg, body_assigned_syms | {itervar})
 
     def symbols_are_unread_after_loop(
         self, graph: ControlFlowRegion, sdfg: SDFG, symbols_that_may_be_used: OrderedSet[str]

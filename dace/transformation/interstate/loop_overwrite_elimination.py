@@ -7,13 +7,7 @@ from dace import nodes, symbolic
 from dace import sdfg as sd
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import (
-    ConditionalBlock,
-    ControlFlowRegion,
-    LoopRegion,
-    SDFGState,
-    SymbolResolver,
-)
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.subsets import intersects
 from dace.transformation import helpers, transformation
 from dace.transformation.passes.analysis import loop_analysis

@@ -39,12 +39,8 @@ def is_integer_type(dtype: dtypes.typeclass | None) -> bool:
 
 def is_widening(source: dtypes.typeclass | None, target: dtypes.typeclass | None) -> bool:
     """Whether both types are integers of the same signedness and ``target`` is wider."""
-    return (
-        is_integer_type(source)
-        and is_integer_type(target)
-        and (source in UNSIGNED_TYPES) == (target in UNSIGNED_TYPES)
-        and target.bytes > source.bytes
-    )
+    same_sign = (source in UNSIGNED_TYPES) == (target in UNSIGNED_TYPES)
+    return is_integer_type(source) and same_sign and is_narrower(source, target)
 
 
 def is_narrower(source: dtypes.typeclass | None, target: dtypes.typeclass | None) -> bool:

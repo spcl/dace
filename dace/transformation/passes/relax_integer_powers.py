@@ -66,16 +66,7 @@ class PowerRelaxer:
             self.relaxed += 1
             return ipow(base, result if not result.free_symbols else exp)
 
-        relaxed = core.replace(sympy.Pow, to_ipow)
-        # Drops a floor or ceiling around an integer ``ipow``
-        return relaxed.replace(
-            lambda node: (
-                isinstance(node, (sympy.ceiling, sympy.floor))
-                and node.args[0].has(ipow)
-                and symbolic.with_integers(node.args[0], facts.integers).is_integer is True
-            ),
-            lambda node: node.args[0],
-        )
+        return symbolic.drop_integer_rounding(core.replace(sympy.Pow, to_ipow), facts.integers)
 
     def relax_subset(self, sub: subsets.Subset, facts_of: FactsOf) -> None:
         if isinstance(sub, subsets.Range):
@@ -153,13 +144,8 @@ class PowerRelaxer:
                     assignments[var] = relaxed
 
     def relax_symbol_mapping(self, nsdfg: nodes.NestedSDFG, facts_of: FactsOf) -> None:
-        for name, value in list(nsdfg.symbol_mapping.items()):
-            core = value.expr if isinstance(value, symbolic.SymExpr) else value
-            if not isinstance(core, sympy.Basic):
-                continue
-            relaxed = self.relax(core, facts_of)
-            if relaxed is not core:
-                nsdfg.symbol_mapping[name] = relaxed
+        for name, value in nsdfg.symbol_mapping.items():
+            nsdfg.symbol_mapping[name] = self.relax(value, facts_of)
 
     def visit_sdfg(self, sdfg: SDFG) -> None:
         relaxed_arrays: set[str] = set()
@@ -171,10 +157,7 @@ class PowerRelaxer:
                 self.relax_descriptor(desc, lambda: self.resolver.facts_at(sdfg))
 
     def visit_region(self, region: ControlFlowRegion, relaxed_arrays: set[str]) -> None:
-
-        def inside() -> symbolic.Facts:
-            return self.resolver.facts_at(region)
-
+        inside = functools.partial(self.resolver.facts_at, region)
         for iedge in region.edges():
             if iedge.data is None:
                 continue

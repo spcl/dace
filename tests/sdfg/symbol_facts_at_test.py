@@ -369,7 +369,19 @@ def test_a_caller_declares_the_premises_of_its_callee(simplify: bool):
     declared_caller.to_sdfg(simplify=simplify).validate()
 
 
+# Reproducer (never remove): an augmented assignment in a loop update did not count as an assignment (#2673)
+def test_a_premise_ends_at_a_loop_that_updates_the_symbol_in_place():
+    sdfg = dace.SDFG("augmented_update")
+    sdfg.add_symbol(dace.symbol("i", dace.int64, positive=True))
+    loop = LoopRegion("loop", "i > -5", "i", None, "i -= 1")
+    sdfg.add_node(loop, is_start_block=True)
+    loop.add_state("body", is_start_block=True)
+    positive = symbolic.predicate_relation(symbolic.Predicate.POSITIVE, symbolic.symbol("i"))
+    assert symbolic.ask(positive, sdfg.facts()) is symbolic.Truth.UNKNOWN
+
+
 if __name__ == "__main__":
+    test_a_premise_ends_at_a_loop_that_updates_the_symbol_in_place()
     test_a_truncated_start_bounds_no_iterator("loop", "N / 2 * 2")
     test_a_truncated_start_bounds_no_iterator("map", "N / 2")
     test_a_value_is_a_fact_only_if_its_name_can_hold_it(dace.int32, dace.int64, "S", False)

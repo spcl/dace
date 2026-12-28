@@ -21,7 +21,6 @@ from typing import (
     overload,
 )
 
-import numpy
 import sympy
 
 import dace
@@ -57,6 +56,7 @@ from dace.sdfg.replace import replace_in_codeblock
 from dace.sdfg.symbol_repo import (
     UNSIGNED_TYPES,
     facts_inside,
+    holds_integer,
     integer_names,
     is_integer_type,
     is_widening,
@@ -2820,8 +2820,7 @@ def exact_value(value: Any, target: dtypes.typeclass, types: Mapping[str, dtypes
     if expression is None or not is_integer_type(target):
         return None
     if expression.is_Integer:
-        limits = numpy.iinfo(target.type)
-        return expression if limits.min <= int(expression) <= limits.max else None
+        return expression if holds_integer(target, int(expression)) else None
     if target in UNSIGNED_TYPES and not expression.is_Symbol:  # Unsigned arithmetic wraps
         return None
     sources = [types.get(str(name)) for name in expression.free_symbols]
@@ -2938,7 +2937,7 @@ class SymbolResolver:
                     check=False,
                 )
             if isinstance(block, LoopRegion) and block.loop_variable:
-                visible = self.enter_loop(block, visible)
+                visible = self.enter_loop(block, types, visible)
             self._facts[block] = visible
         return self._facts[block]
 
@@ -2950,11 +2949,12 @@ class SymbolResolver:
             self._facts[entry] = self.enter_entry(state, entry, around)
         return self._facts[entry]
 
-    def enter_loop(self, loop: "LoopRegion", around: symbolic.Facts) -> symbolic.Facts:
-        """What is known inside ``loop``, given what is known around it."""
+    def enter_loop(
+        self, loop: "LoopRegion", types: dict[str, dtypes.typeclass], around: symbolic.Facts
+    ) -> symbolic.Facts:
+        """What is known inside ``loop``, given the types and facts around it."""
         from dace.transformation.passes.analysis import loop_analysis  # Avoid import loop
 
-        types = self.symbols_at_block(loop)
         bounds = loop_analysis.iterator_range(loop, types)
         ranges = [] if bounds is None else [(loop.loop_variable, *bounds)]
         # A loop rebinds its iterator even without an init statement

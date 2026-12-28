@@ -174,10 +174,6 @@ class Facts:
         """Whether an execution may reach this point: False if the relations contradict each other."""
         return not self.relations or relation_solver(self).is_consistent
 
-    def with_relations(self, relations: Iterable[Relation], *, check: bool = True) -> "Facts":
-        """These facts with more relations."""
-        return Facts((*self.relations, *relations), self.integers, check=check)
-
     def about(self, names: Iterable[str]) -> "Facts":
         """The relations connected to ``names`` through shared names. Only they decide questions about ``names``."""
         asked = frozenset(names)

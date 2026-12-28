@@ -4,7 +4,7 @@ import copy
 import dace
 from dace import Memlet, nodes
 from dace.dtypes import ScheduleType, StorageType
-from dace.properties import CodeBlock, Property, make_properties
+from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import AbstractControlFlowRegion
@@ -146,8 +146,7 @@ class GPUPersistentKernel(SubgraphTransformation):
                     label="{}kernel_entry_guard".format(self.kernel_prefix + "_" if self.kernel_prefix != "" else "")
                 )
                 sdfg.add_edge(entry_state_out, entry_guard_state, InterstateEdge(entry_edge.data.condition))
-                entry_edge.data.condition = CodeBlock("1")
-                sdfg.add_edge(entry_guard_state, entry_state_in, entry_edge.data)
+                sdfg.add_edge(entry_guard_state, entry_state_in, InterstateEdge(None, entry_edge.data.assignments))
                 sdfg.remove_edge(entry_edge)
 
                 # Update SubgraphView

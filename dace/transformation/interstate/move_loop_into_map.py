@@ -129,9 +129,9 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
                                 return (False, [])
                             derivative = diff(r[0], symbol(itervar))
                             # Index function must be injective
-                            if not any(
-                                symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, lhs, rhs), facts)
-                                for lhs, rhs in ((0, derivative), (derivative, 0))
+                            if not (
+                                symbolic.provably_positive(derivative, facts)
+                                or symbolic.provably_negative(derivative, facts)
                             ):
                                 return (False, [])
                         dims.append(i)
@@ -177,9 +177,6 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
         # nest map's content in sdfg
         map_subgraph = body.scope_subgraph(map_entry, include_entry=False, include_exit=False)
         nsdfg = helpers.nest_state_subgraph(sdfg, body, map_subgraph)
-        # The loop in the nested SDFG binds the iterator
-        if itervar in nsdfg.sdfg.symbols:
-            nsdfg.sdfg.remove_symbol(itervar)
         nested_state: SDFGState = nsdfg.sdfg.nodes()[0]
 
         # replicate loop in nested sdfg
@@ -204,8 +201,8 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             graph.add_edge(body, oe.dst, oe.data)
         graph.remove_node(self.loop)
 
-        if itervar in nsdfg.symbol_mapping:
-            del nsdfg.symbol_mapping[itervar]
+        if itervar in nsdfg.sdfg.symbols:
+            nsdfg.sdfg.remove_symbol(itervar)
         if itervar in sdfg.symbols:
             sdfg.remove_symbol(itervar)
 

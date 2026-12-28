@@ -1100,9 +1100,12 @@ def subs_folded(expr: sympy.Basic, repl_dict: dict) -> sympy.Basic:
     :data:`substituted_integers`."""
     result = expr.subs(repl_dict)
     integers = substituted_integers.get()
-    if not integers or not isinstance(result, sympy.Basic) or not result.has(sympy.floor, sympy.ceiling):
-        return result
-    return result.replace(
+    return drop_integer_rounding(result, integers) if integers and isinstance(result, sympy.Basic) else result
+
+
+def drop_integer_rounding(expr: sympy.Basic, integers: frozenset[str]) -> sympy.Basic:
+    """``expr`` without each ``floor`` or ``ceiling`` around an integer, given the names known to be integers."""
+    return expr.replace(
         lambda node: (
             isinstance(node, (sympy.floor, sympy.ceiling)) and with_integers(node.args[0], integers).is_integer is True
         ),
@@ -1212,7 +1215,7 @@ def provable_expression(value: Any) -> sympy.Expr | None:
     return expression if is_integral(expression) and not arrays(expression) else None
 
 
-def ceiling_div(numerator: sympy.Expr, step: sympy.Expr) -> sympy.Expr:
+def ceil_div(numerator: sympy.Expr, step: sympy.Expr) -> sympy.Expr:
     """``ceil(numerator / step)`` for an integer numerator and step, such as the element count of a range."""
     numerator, step = sympy.sympify(numerator), sympy.sympify(step)
     quotient = numerator / step
@@ -3070,6 +3073,7 @@ def symstr(sym, arrayexprs: frozenset[str] | None = None, cpp_mode=False) -> str
                      returns a Python expression.
     :return: Expression in string format depending on the value of ``cpp_mode``.
     """
+
     if isinstance(sym, SymExpr):
         return symstr(sym.expr, arrayexprs, cpp_mode=cpp_mode)
 

@@ -1073,7 +1073,6 @@ class NestedSDFG(CodeNode):
 
 
 # Scope entry class
-@make_properties
 class EntryNode(Node):
     """A type of node that opens a scope (e.g., Map or Consume)."""
 

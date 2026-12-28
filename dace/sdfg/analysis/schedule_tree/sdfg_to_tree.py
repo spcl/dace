@@ -646,8 +646,8 @@ def _isedge_schedule_tree(
 ) -> list[tn.ScheduleTreeNode]:
     result: list[tn.ScheduleTreeNode] = []
     for aname, aval in edge.data.assignments.items():
-        assignment = InterstateEdge(assignments={aname: aval})
-        result.append(tn.AssignNode(name=aname, value=CodeBlock(aval), edge=assignment))
+        assign_node = tn.AssignNode(name=aname, value=CodeBlock(aval), edge=InterstateEdge(assignments={aname: aval}))
+        result.append(assign_node)
 
     edge_body: list[tn.ScheduleTreeNode] = []
     if emit_goto_for_successors:

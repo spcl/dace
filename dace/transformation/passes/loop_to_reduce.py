@@ -515,8 +515,10 @@ def _lift(parent: ControlFlowRegion, loop: LoopRegion, info: _Reduction):
     for e in in_edges:
         parent.add_edge(e.src, entry, e.data)
     for e in out_edges:
-        e.data.assignments.update(extra_assignments)
-        parent.add_edge(red_state, e.dst, e.data)
+        assigns = dict(e.data.assignments or {})
+        assigns.update(extra_assignments)
+        cond = e.data.condition.as_string if e.data.condition is not None else "1"
+        parent.add_edge(red_state, e.dst, dace.InterstateEdge(condition=cond, assignments=assigns))
     parent.remove_node(loop)
 
     arr = red_state.add_read(info.array)

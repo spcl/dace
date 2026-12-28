@@ -58,15 +58,14 @@ def interstate_bound_names(region: AbstractControlFlowRegion, own_loop: LoopRegi
     :param own_loop: A loop whose iterator does not count as assigned by its own statements.
     :return: The names.
     """
-    from dace.transformation.passes.analysis.loop_analysis import assigned_names  # Avoid import loop
+    from dace.transformation.helpers import _modified_symbols_in_region  # Avoid import loop
 
     names: set[str] = set()
     for inner in region.all_control_flow_regions():
         for edge in inner.edges():
             names.update(edge.data.assignments)
-        if isinstance(inner, LoopRegion):
-            assigned = assigned_names(inner.init_statement) | assigned_names(inner.update_statement)
-            names |= assigned - {inner.loop_variable} if inner is own_loop else assigned
+        modified = _modified_symbols_in_region(inner)
+        names |= modified - {inner.loop_variable} if inner is own_loop else modified
     return names
 
 

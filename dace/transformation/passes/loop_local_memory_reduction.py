@@ -299,7 +299,7 @@ class LoopLocalMemoryReduction(ppl.Pass):
                 known = facts
                 if self.assume_positive_symbols:
                     positive = [symbolic.predicate_relation(symbolic.Predicate.POSITIVE, s) for s in cond.free_symbols]
-                    known = facts.with_relations(positive, check=False)
+                    known = symbolic.Facts((*facts.relations, *positive), facts.integers, check=False)
                 cond = symbolic.holds(symbolic.as_relation(cond), known)
 
             # Take maximum from previous accesses into account

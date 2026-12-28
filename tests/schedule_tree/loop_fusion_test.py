@@ -365,6 +365,13 @@ def test_renaming_the_loop_variable_keeps_the_memlet_set_of_a_library_call():
     assert [str(memlet.subset) for memlet in call.in_memlets] == ["kk"]
 
 
+# Reproducer (never remove): renaming read the facts of a plain set, which a call without connectors stores (#2673)
+def test_renaming_the_loop_variable_accepts_the_plain_set_of_a_library_call():
+    call = tn.LibraryCall(node=dace.nodes.LibraryNode("call"), in_memlets={dace.Memlet("A[k]")}, out_memlets=set())
+    _rename_symbol(call, "k", "kk")
+    assert [str(memlet.subset) for memlet in call.in_memlets] == ["kk"]
+
+
 def test_a_tree_may_give_its_symbols_as_symbol_objects():
     root = tn.ScheduleTreeRoot(name="tree", children=[], symbols={"N": dace.symbol("N", dace.int64)})
     assert repository_of(root).symbols == {"N": dace.int64}
@@ -396,4 +403,5 @@ if __name__ == "__main__":
     test_fuse_not_if_loop_variable_used_after("kk", 0)
     test_fuse_not_if_loop_variable_used_after("other", 1)
     test_renaming_the_loop_variable_keeps_the_memlet_set_of_a_library_call()
+    test_renaming_the_loop_variable_accepts_the_plain_set_of_a_library_call()
     test_a_tree_may_give_its_symbols_as_symbol_objects()

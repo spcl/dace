@@ -5721,7 +5721,7 @@ class ProgramVisitor(ExtNodeVisitor):
                     # because Range.size() uses the ceiling method and that way we avoid
                     # false negatives when testing the equality of data shapes.
                     # re = re // rs
-                    re = symbolic.ceiling_div(re + 1, rs) - 1
+                    re = symbolic.ceil_div(re + 1, rs) - 1
                     strides[i] *= rs
                     rs = 1
                 other_subset.ranges[i] = (rb, re, rs)
