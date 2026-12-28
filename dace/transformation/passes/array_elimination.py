@@ -96,7 +96,10 @@ def _reread_fold_races(state: SDFGState, source: str, copy: nodes.AccessNode, fi
         readers = [e.dst for n in old for e in state.out_edges(n)]
         return not _ordered_before(state, readers, [e.src for e in state.in_edges(copy)])
     readers = [state.exit_node(e.dst) if isinstance(e.dst, nodes.EntryNode) else e.dst for e in state.out_edges(copy)]
-    return not _ordered_before(state, readers, again)
+    # The copy reads through its own source node: what was written on the way to that node is what it saw
+    origins = [e.src for e in state.in_edges(copy)]
+    later = [n for n in again if not all(n is o or o in state.bfs_nodes(n) for o in origins)]
+    return not _ordered_before(state, readers, later)
 
 
 def _view_fold_breaks_anti_dependence(state: SDFGState, view: nodes.AccessNode) -> bool:
