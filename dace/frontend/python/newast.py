@@ -739,6 +739,11 @@ def defined_type(defined: Any) -> dtypes.typeclass:
     raise TypeError(f"{defined} is not a typed program name")
 
 
+def types_in_scope(state: SDFGState, scope_symbols: dict[str, symbolic.symbol]) -> dict[str, dtypes.typeclass]:
+    """The types of the symbols defined in ``state`` and of those that a scope in it binds."""
+    return {**state.defined_symbols(), **{name: symbol.declaration.dtype for name, symbol in scope_symbols.items()}}
+
+
 def declare_read_symbol(sdfg: SDFG, name: str, dtype: dtypes.typeclass) -> None:
     """Declares a read symbol on the SDFG. Skips declared, scope-bound and edge-assigned names."""
     if not sdfg.is_name_used(name):
@@ -1124,7 +1129,7 @@ class ProgramVisitor(ExtNodeVisitor):
         # Global symbols keep their declarations
         for name in sorted({str(sym) for desc in scope_arrays.values() for sym in desc.free_symbols}):
             declared = self.globals.get(name)
-            if isinstance(declared, symbolic.symbol):
+            if isinstance(declared, symbolic.symbol) and not isinstance(declared, symbolic.UndefinedSymbol):
                 self.sdfg.add_symbol(declared)
         for k, v in scope_arrays.items():
             self.sdfg.add_datadesc(k, copy.deepcopy(v))
@@ -1778,16 +1783,21 @@ class ProgramVisitor(ExtNodeVisitor):
                     node.name, PE_tuple, condition, chunksize=chunksize, debuginfo=self.current_lineinfo
                 )
 
+            scope_symbols = self._symbols_from_params(params, map_inputs)
             sdfg, inputs, outputs, _ = self._parse_subprogram(
                 f"{entry.label}_body" if is_tasklet else node.name,
                 node,
                 is_tasklet=is_tasklet,
-                extra_symbols=self._symbols_from_params(params, map_inputs),
+                extra_symbols=scope_symbols,
                 extra_map_symbols=map_symbols,
             )
 
             internal_node = state.add_nested_sdfg(
-                sdfg, set(inputs.keys()), set(outputs.keys()), debuginfo=self.current_lineinfo
+                sdfg,
+                set(inputs.keys()),
+                set(outputs.keys()),
+                debuginfo=self.current_lineinfo,
+                defined_symbols=types_in_scope(state, scope_symbols),
             )
             self._add_nested_symbols(internal_node)
 
@@ -2583,13 +2593,17 @@ class ProgramVisitor(ExtNodeVisitor):
                 schedule=schedule,
             )
             # body = SDFG('MapBody')
+            map_symbols = self._symbols_from_params(params, map_inputs)
             body, inputs, outputs, symbols = self._parse_subprogram(
-                self.name,
-                node,
-                extra_symbols=self._symbols_from_params(params, map_inputs),
-                extra_map_symbols=self._symbols_from_params(params, map_inputs),
+                self.name, node, extra_symbols=map_symbols, extra_map_symbols=map_symbols
             )
-            nsdfg_node = state.add_nested_sdfg(body, inputs.keys(), outputs.keys(), debuginfo=self.current_lineinfo)
+            nsdfg_node = state.add_nested_sdfg(
+                body,
+                inputs.keys(),
+                outputs.keys(),
+                debuginfo=self.current_lineinfo,
+                defined_symbols=types_in_scope(state, map_symbols),
+            )
             self._add_nested_symbols(nsdfg_node)
             self._add_dependencies(state, nsdfg_node, me, mx, inputs, outputs, map_inputs, symbols)
         elif iterator == "range":

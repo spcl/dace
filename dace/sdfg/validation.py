@@ -295,7 +295,12 @@ def _validate_symbol_repos(sdfg: "dace.sdfg.SDFG") -> None:
 def _validate_declared_symbols(sdfg: "dace.sdfg.SDFG") -> None:
     """Raises ``InvalidSDFGError`` if a data descriptor uses a symbol that nothing declares. The generated code defines
     names that start with ``__dace``."""
-    users = {str(free): name for name, desc in sdfg.arrays.items() for free in desc.free_symbols}
+    users = {
+        str(free): name
+        for name, desc in sdfg.arrays.items()
+        for free in desc.free_symbols
+        if not isinstance(free, symbolic.UndefinedSymbol)
+    }
     users = {symbol: name for symbol, name in users.items() if not symbol.startswith("__dace")}
     undeclared = users.keys() - sdfg.symbols.keys()
     for symbol in sorted(undeclared & sdfg.free_symbols if undeclared else ()):

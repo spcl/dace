@@ -35,6 +35,7 @@ from dace.sdfg import nodes as nd
 from dace.sdfg import state as st
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
+from dace.sdfg.symbol_scopes import take_types_of_parent
 from dace.transformation import pass_pipeline as ppl
 
 PassT = TypeVar("PassT", bound=ppl.Pass)
@@ -736,6 +737,8 @@ class ExpandTransformation(PatternTransformation):
         node = state.node(self.subgraph[type(self)._match_node])
         expansion = type(self).expansion(node, state, sdfg, *args, **kwargs)
         if isinstance(expansion, SDFG):
+            types = state.symbols_defined_at(node)
+            take_types_of_parent(expansion, types)
             # Connector names only: a type inferred for the library node (a scalar for a one-element
             # memlet) no longer holds once the connector stands for the whole container it is connected to
             expansion = state.add_nested_sdfg(
@@ -744,7 +747,7 @@ class ExpandTransformation(PatternTransformation):
                 dict.fromkeys(node.out_connectors),
                 name=node.name,
                 debuginfo=node.debuginfo,
-                defined_symbols=state.symbols_defined_at(node),
+                defined_symbols=types,
             )
         elif isinstance(expansion, nd.CodeNode):
             expansion.debuginfo = node.debuginfo

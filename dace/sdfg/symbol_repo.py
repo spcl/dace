@@ -9,6 +9,7 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
+import numpy as np
 import sympy
 from ordered_set import OrderedSet
 
@@ -45,6 +46,20 @@ def is_widening(source: dtypes.typeclass | None, target: dtypes.typeclass | None
         and (source in UNSIGNED_TYPES) == (target in UNSIGNED_TYPES)
         and target.bytes > source.bytes
     )
+
+
+def is_narrower(source: dtypes.typeclass | None, target: dtypes.typeclass | None) -> bool:
+    """Whether both types are integers, or both are floating-point types, and ``source`` has fewer bytes."""
+    same_kind = (is_integer_type(source) and is_integer_type(target)) or {source, target} <= dtypes.FLOAT_TYPES
+    return same_kind and source.bytes < target.bytes
+
+
+def holds_integer(dtype: dtypes.typeclass | None, value: int) -> bool:
+    """Whether the integer type ``dtype`` holds ``value``."""
+    if not is_integer_type(dtype):
+        return False
+    limits = np.iinfo(dtype.type)
+    return limits.min <= value <= limits.max
 
 
 def integer_names(types: Mapping[str, dtypes.typeclass | None]) -> frozenset[str]:

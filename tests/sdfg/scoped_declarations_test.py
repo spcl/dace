@@ -1,8 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests the declarations that loops, maps and interstate edges carry, through copies, renames, removals and files."""
 
-import pytest
-
 import dace
 from dace import symbolic
 from dace.sdfg.state import LoopRegion
@@ -110,8 +108,8 @@ def test_a_nested_sdfg_takes_the_types_of_its_parent():
     sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("A", ["M"], dace.float64)
     inner = dace.SDFG("inner")
-    with pytest.warns(UserWarning, match="is not declared"):
-        inner.add_array("A", ["N"], dace.float64)
+    inner.add_symbol("N", dace.int64)
+    inner.add_array("A", ["N"], dace.float64)
     inner.add_transient("T", [symbolic.pystr_to_symbolic("K + 1")], dace.float64)
     state = inner.add_state(is_start_block=True)
     state.add_nedge(state.add_access("T"), state.add_write("A"), dace.Memlet("A[0]"))

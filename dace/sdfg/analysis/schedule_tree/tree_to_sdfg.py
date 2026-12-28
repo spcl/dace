@@ -122,6 +122,9 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         """Current SDFGState in the SDFG that we are building."""
 
         self._known_data_outside_nestedSDFG: set[str] | None = None
+
+        #: The types of the names visible around each nested SDFG. Its parent declares them only after the visit.
+        self._outer_types: dict[SDFG, dict[str, dtypes.typeclass]] = {}
         """In case we are inside a nested SDFG, this list previously accessed data (arrays and scalars) outside the nestedSDFG."""
 
         self._interstate_symbols: list[tn.AssignNode] = []
@@ -594,6 +597,14 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         merge_state = self._pop_state("merge_state")
         self._current_state = merge_state
 
+    def _visible_types(self, sdfg: SDFG) -> dict[str, dtypes.typeclass]:
+        """The types of the names visible at the current position in ``sdfg``."""
+        types = {**self._outer_types.get(sdfg, {}), **self._current_state.defined_symbols()}
+        scopes = [scope for scope, _ in self._dataflow_stack if scope in self._current_state.nodes()]
+        for scope in scopes:
+            types.update(scope.new_symbols(sdfg, self._current_state, types))
+        return types
+
     def _insert_nested_sdfg(self, node: tn.ScheduleTreeScope, sdfg: SDFG, scope_body: bool) -> nodes.NestedSDFG:
         """
         Converts the children of a scope into a nested SDFG and connects it in the current state.
@@ -616,6 +627,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
 
         # prepare inner SDFG
         inner_sdfg = SDFG("nested_sdfg", parent=self._current_state)
+        self._outer_types[inner_sdfg] = self._visible_types(sdfg)
         start_state = inner_sdfg.add_state("nested_root", is_start_block=True)
 
         # Containers that an iteration allocates are transients of the nested SDFG, if it is the iteration
@@ -644,6 +656,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             sdfg=inner_sdfg,
             inputs=dict.fromkeys(connectors["inputs"]),
             outputs=dict.fromkeys(connectors["outputs"]),
+            defined_symbols=self._outer_types.pop(inner_sdfg),
         )
         if scope_body:
             self._connect_nested_sdfg_in_map(nsdfg, inner_sdfg)

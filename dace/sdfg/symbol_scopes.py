@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 
 from ordered_set import OrderedSet
 
-from dace import symbolic
+from dace import dtypes, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.symbol_repo import SymbolRepo
@@ -134,3 +134,21 @@ def hand_over_declarations(old: "BindingElement", *new: "BindingElement") -> Non
             {**kept.predicates, **{name: signs for name, signs in repo.predicates.items() if name in names}},
             kept.relations | relations,
         )
+
+
+def take_types_of_parent(sdfg: "SDFG", types: Mapping[str, dtypes.typeclass | None]) -> None:
+    """Gives the symbols of an SDFG that is written in the symbols of its parent the types they have there. Continues in
+    nested SDFGs that keep the names.
+
+    :param sdfg: The SDFG. Its node maps every symbol to itself.
+    :param types: The types of the names visible in the parent.
+    """
+    for name in sdfg.symbols.keys() - interstate_bound_names(sdfg):
+        if types.get(name) is not None:
+            sdfg.set_symbol_type(name, types[name])
+    for state in sdfg.states():
+        for node in state.nodes():
+            if isinstance(node, nodes.NestedSDFG):
+                kept = {name for name, value in node.symbol_mapping.items() if str(value) == name}
+                visible = {**types, **sdfg.symbols}
+                take_types_of_parent(node.sdfg, {name: visible.get(name) for name in kept})

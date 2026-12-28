@@ -54,7 +54,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
 )
-from dace.sdfg.symbol_repo import SymbolRepo, integer_names, symbol_repo_property
+from dace.sdfg.symbol_repo import SymbolRepo, holds_integer, integer_names, is_integer_type, symbol_repo_property
 from dace.sdfg.symbol_scopes import (
     binding_elements,
     interstate_bound_names,
@@ -1853,7 +1853,9 @@ class SDFG(ControlFlowRegion):
 
         # Add global free symbols used in the generated code to scalar arguments
         free_symbols = free_symbols if free_symbols is not None else self.used_symbols(all_symbols=False)
-        scalar_args.update({k: dt.Scalar(self.symbols[k]) for k in free_symbols if not k.startswith("__dace")})
+        # An undefined symbol has no declaration. Code generation rejects it by its name.
+        types = {"?": symbolic.DEFAULT_SYMBOL_TYPE, **self.symbols}
+        scalar_args.update({k: dt.Scalar(types[k]) for k in free_symbols if not k.startswith("__dace")})
 
         # Fill up ordered dictionary
         result = collections.OrderedDict()
@@ -2888,13 +2890,16 @@ class SDFG(ControlFlowRegion):
             raise TypeError(f"state_id_or_label is not an int nor string: {state_id_or_label}")
 
     def specialize(self, symbols: dict[str, Any]):
-        """Sets symbolic values in this SDFG to constants.
+        """Sets symbolic values in this SDFG to constants. A constant takes the type of the symbol it replaces.
 
         :param symbols: Values to specialize.
+        :raise TypeError: If the type of an integer symbol does not hold its value.
         """
-        # Update constants
-        for k, v in symbols.items():
-            self.add_constant(str(k), v)
+        for name, value in ((str(key), value) for key, value in symbols.items()):
+            dtype = self.symbols.get(name)
+            if is_integer_type(dtype) and isinstance(value, Integral) and not holds_integer(dtype, int(value)):
+                raise TypeError(f'Symbol "{name}" has the type {dtype}, which does not hold {value}')
+            self.add_constant(name, value, None if dtype is None else dt.Scalar(dtype))
 
     def is_loaded(self, folder_mode: str | None = None) -> bool:
         """

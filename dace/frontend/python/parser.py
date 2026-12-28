@@ -486,6 +486,12 @@ class DaceProgram(pycommon.SDFGConvertible):
         """The descriptor of an argument."""
         if symbolic.issymbolic(value) and not isinstance(value, symbolic.symbol):
             symbols = {k: v.declaration.dtype for k, v in self.global_vars.items() if isinstance(v, symbolic.symbol)}
+            unknown = sorted(symbolic.symlist(value).keys() - symbols.keys())
+            if unknown:
+                raise TypeError(
+                    f'The argument "{value}" of {self.name} uses the symbols {unknown}, whose types the program does not '
+                    "know. Annotate the argument with its type."
+                )
             return data.Scalar(symbolic.symtype(value, symbols))
         return create_datadescriptor(value)
 
@@ -641,6 +647,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             resolver = SymbolResolver()
             for nsdfg in sdfg.all_sdfgs_recursive():
                 if nsdfg.parent_nsdfg_node is not None:
+                    nsdfg.parent_nsdfg_node.validate_mapped_types(nsdfg.parent, resolver)
                     nsdfg.parent_nsdfg_node.validate_premises(nsdfg.parent, resolver)
 
         # Apply simplification pass automatically

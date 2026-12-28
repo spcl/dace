@@ -39,7 +39,7 @@ from dace.properties import (
 )
 from dace.sdfg import graph
 from dace.sdfg import tasklet_validation as tval
-from dace.sdfg.symbol_repo import is_widening, symbol_repo_property
+from dace.sdfg.symbol_repo import holds_integer, is_narrower, symbol_repo_property
 from dace.sdfg.type_inference import infer_expr_type, infer_iteration_symbol_type, infer_types
 from dace.symbolic import issymbolic, pystr_to_symbolic
 
@@ -1003,7 +1003,9 @@ class NestedSDFG(CodeNode):
                 raise ValueError(f"Symbols {undeclared_symbols} are mapped into the nested SDFG but not declared in it")
             from dace.sdfg.state import SymbolResolver  # Avoid import loop
 
-            self.validate_premises(state, context.get("symbol_resolver") or SymbolResolver())
+            resolver = context.get("symbol_resolver") or SymbolResolver()
+            self.validate_mapped_types(state, resolver)
+            self.validate_premises(state, resolver)
 
             # The shapes of connector descriptors are not "used" by the nested SDFG, but they are given by the mapping
             symbols |= connector_symbols
@@ -1016,17 +1018,27 @@ class NestedSDFG(CodeNode):
             self.sdfg.validate(references, **context)
 
     def declare_mapped_symbols(self, outer_types: Mapping[str, dtypes.typeclass]) -> None:
-        """Declares the mapped symbols that the nested SDFG does not declare, with the types of their values. Widens
-        declared integers that are narrower than their value.
+        """Declares the mapped symbols that the nested SDFG does not declare, with the types of their values.
 
         :param outer_types: The types of the names visible at this node.
         """
         for name, value in self.symbol_mapping.items():
-            declared, needed = self.sdfg.symbols.get(name), infer_expr_type(value, outer_types)
-            if declared is None:
-                self.sdfg.add_symbol(name, needed or dace.symbolic.DEFAULT_SYMBOL_TYPE)
-            elif issymbolic(value) and is_widening(declared, needed):  # A number does not know its width
-                self.sdfg.set_symbol_type(name, needed)
+            if name not in self.sdfg.symbols:
+                self.sdfg.add_symbol(name, infer_expr_type(value, outer_types) or dace.symbolic.DEFAULT_SYMBOL_TYPE)
+
+    def validate_mapped_types(self, state: "dace.sdfg.SDFGState", symbols: "dace.sdfg.state.SymbolResolver") -> None:
+        """Raises ``ValueError`` if the nested SDFG declares a symbol with a type that does not hold its value."""
+        outer_types = {**symbols.defined_at(state, self), **_constant_types(state.sdfg)}
+        for name, value in self.symbol_mapping.items():
+            declared, number = self.sdfg.symbols.get(name), pystr_to_symbolic(value)
+            if number.is_number and (not number.is_Integer or holds_integer(declared, int(number))):
+                continue
+            needed = infer_iteration_symbol_type(value, symbols=outer_types)
+            if is_narrower(declared, needed):
+                raise ValueError(
+                    f'Symbol "{name}" of {self.label} has the type {declared}, but its value "{value}" needs {needed}. '
+                    f"Declare it as {needed} in the nested SDFG."
+                )
 
     def validate_premises(self, state: "dace.sdfg.SDFGState", symbols: "dace.sdfg.state.SymbolResolver") -> None:
         """Raises ``ValueError`` if a premise of the nested SDFG is not provable here. Accepts any premise where no execution

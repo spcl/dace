@@ -2851,7 +2851,7 @@ def simplify(expr: SymbolicType, facts: Facts = Facts.none()) -> SymbolicType:
     result = sympy.simplify(with_assumptions(substituted, facts))
     return result.xreplace(
         {
-            free: undeclared(original.get(free.name, symbol(free.name)))
+            free: undeclared(original[free.name])
             for free in result.free_symbols
             if isinstance(free, sympy.Symbol) and not isinstance(free, sympy.Dummy)
         }

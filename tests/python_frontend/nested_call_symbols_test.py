@@ -2,6 +2,7 @@
 """Symbols crossing a call: which names a callee receives, and what a call leaves behind in it."""
 
 import numpy as np
+import pytest
 import sympy
 
 import dace
@@ -138,14 +139,20 @@ def test_a_descending_iterator_claims_no_sign_it_loses():
 
 
 # Reproducer: calling a program with an expression over a symbol it does not know raised KeyError (parser.py)
-def test_an_expression_argument_keeps_the_type_of_its_symbols():
+def test_an_expression_argument_needs_a_known_type():
+    K = dace.symbol("K", dace.int64)
 
     @dace.program
     def increment(a):
         return a + 1
 
-    K = dace.symbol("K", dace.int32)
-    assert increment.to_sdfg(K + 1).arrays["a"].dtype == dace.int32
+    @dace.program
+    def annotated_increment(a: dace.int64):
+        return a + 1
+
+    with pytest.raises(TypeError, match="Annotate the argument"):
+        increment.to_sdfg(K + 1)
+    assert annotated_increment.to_sdfg(K + 1).arrays["a"].dtype == dace.int64
 
 
 if __name__ == "__main__":
@@ -156,4 +163,4 @@ if __name__ == "__main__":
     test_split_of_a_symbolic_length_is_decided_by_the_facts()
     test_a_symbolic_default_argument_is_typed_by_the_program()
     test_a_descending_iterator_claims_no_sign_it_loses()
-    test_an_expression_argument_keeps_the_type_of_its_symbols()
+    test_an_expression_argument_needs_a_known_type()
