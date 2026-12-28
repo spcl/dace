@@ -15,7 +15,7 @@ binds the count to a symbol, and a trap tasklet ``abort()``s if it is positive.
   wherever ``idx`` lives.
 - Emitted at the earliest CFG point where ``idx`` is fully defined.
 - The check's tag array is a real transient sized by the scattered array's domain (see
-  :func:`scatter_index_domain`), persistent so DaCe allocates it in ``__dace_init`` rather
+  :func:`scatter_index_window`), persistent so DaCe allocates it in ``__dace_init`` rather
   than on every call inside the program body.
 - Abort-only; the sequential-scatter fallback is the caller's, outside the SDFG.
 """
@@ -24,6 +24,7 @@ from collections.abc import Iterable
 from typing import NamedTuple
 
 import numpy as np
+import sympy
 
 import dace
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
@@ -127,7 +128,7 @@ def scatter_index_is_provably_injective(sdfg: SDFG, idx_name: str) -> bool:
        ``LoopRegion`` ``for j in range(0, M): idx[j] = a*j + b`` where ``M`` is the array's
        full extent, the write lands at the point ``[j]`` (so iterating ``j`` over ``[0, M)``
        covers every element), and the stored value is an affine function of ``j`` with a
-       non-zero integer leading coefficient. An affine map with ``a != 0`` over a contiguous
+       non-zero integer leading coefficient and an offset that holds still over the loop. An affine map with ``a != 0`` over a contiguous
        integer domain is injective, so the values are pairwise distinct.
 
     Anything outside these forms -- a parameter array (unknown contents), multiple or partial
@@ -203,7 +204,14 @@ def scatter_index_is_provably_injective(sdfg: SDFG, idx_name: str) -> bool:
     value_expr = finder.assignments.get(write.src_conn)
     if value_expr is None:
         return False
-    return value_is_injective_affine(value_expr, region.loop_variable)
+    if not value_is_injective_affine(value_expr, region.loop_variable):
+        return False
+    # ``b`` holds one value over the whole loop: no input of the tasklet, and no symbol the body assigns
+    offset = symbolic.affine_coefficients(str(value_expr), region.loop_variable)[1]
+    varying = write.src.in_connectors.keys() | {
+        name for e in region.all_interstate_edges() for name in e.data.assignments
+    }
+    return all(str(sym) in sdfg.symbols and str(sym) not in varying for sym in offset.free_symbols)
 
 
 def value_is_injective_affine(value_expr: str, loop_var: str) -> bool:
@@ -452,6 +460,7 @@ def build_guard_states(
     domain: symbolic.SymbolicType | None = None,
     rows: symbolic.SymbolicType = 1,
     derive_domain: bool = True,
+    lowest: symbolic.SymbolicType = 0,
 ) -> tuple[SDFGState, SDFGState | None, str, str]:
     """Build (but do not splice) the guard states: check, [trap].
 
@@ -475,11 +484,12 @@ def build_guard_states(
     for one recomputed every iteration of an enclosing loop.
 
     :param domain: Exclusive upper bound on ``idx_name``'s values, when the caller knows it.
-        Defaults to deriving it from the scatter targets (:func:`scatter_index_domain`), which only
+        Defaults to deriving it from the scatter targets (:func:`scatter_index_window`), which only
         works for an index array that literally appears in a write subset -- a synthesized key array
         does not, and must state its own bound.
     :param derive_domain: ``False`` when the scatter names the array in a nested SDFG: the targets ``sdfg`` itself scatters
         into through ``idx_name`` do not bound what that scatter reads, so the check sizes its buffer at run time.
+    :param lowest: The smallest value counted (:func:`scatter_index_window`), where ``derive_domain`` does not derive it.
     :param rows: Consecutive rows of ``idx_name`` checked each alone (``ScatterConflictCheck.rows``).
     :returns: ``(check_state, trap_state, count_name, trap_sym)``.
     """
@@ -498,7 +508,8 @@ def build_guard_states(
 
     # Resolve the domain before adding detached guard states to ``region``: deriving the domain
     # walks the enclosing CFG (via ``guard_values`` / dominators), which queries ``region.start_block``.
-    resolved_domain = scatter_index_domain(sdfg, idx_name) if (domain is None and derive_domain) else domain
+    if domain is None and derive_domain:
+        lowest, domain = scatter_index_window(sdfg, idx_name)
 
     # Preserve ``region.start_block`` while the new guard states are detached: adding an unconnected
     # state creates a second zero-in-degree block, making ``region.start_block`` ambiguous unless pinned.
@@ -509,7 +520,7 @@ def build_guard_states(
         check_state = region.add_state(f"_scatter_guard_check_{idx_name}", is_start_block=True)
     idx_read = check_state.add_read(idx_name)
     count_write = check_state.add_write(count_name)
-    check_node = ScatterConflictCheck(f"conflict_check_{idx_name}", rows=rows, exact=emit_trap)
+    check_node = ScatterConflictCheck(f"conflict_check_{idx_name}", rows=rows, exact=emit_trap, lowest=lowest)
     check_state.add_node(check_node)
     check_state.add_edge(
         idx_read,
@@ -525,8 +536,8 @@ def build_guard_states(
         None,
         mm.Memlet(data=count_name, subset="0"),
     )
-    if resolved_domain is not None:
-        _wire_owner_scratch(sdfg, idx_name, check_state, check_node, domain=resolved_domain)
+    if domain is not None:
+        _wire_owner_scratch(sdfg, idx_name, check_state, check_node, domain=domain)
 
     # trap: top-level tasklet reading only ``trap_sym`` (bound to the count on the incoming
     # edge), so no connectors. ``side_effects`` keeps DeadDataflowElimination from pruning it --
@@ -570,39 +581,74 @@ def insert_row_injective_guard(sdfg: SDFG, source: str) -> str:
     return total
 
 
-def scatter_index_domain(sdfg: SDFG, idx_name: str) -> symbolic.SymbolicType | None:
-    """Exclusive upper bound on ``idx_name``'s runtime values, or ``None`` when unknown.
+#: ``lowest`` of a check that must count every value of the index array: nothing says which are slots.
+EVERY_VALUE = -(2**62)
 
-    A scatter ``a[idx[i]] = ...`` only stays in bounds while every ``idx`` value is below ``a``'s
-    extent, so the scattered array's (possibly symbolic) domain bounds ``idx`` -- no runtime
-    ``max(idx)`` sweep needed to size the conflict check's value-indexed tag array. The scatter
-    targets come from the same detector that decides an index array needs guarding at all, so the
-    set is exactly the arrays this ``idx`` writes through.
 
-    Returns ``None`` -- "size it at runtime" -- when no target is found (e.g. the loop was already
-    lifted, or the scatter lives in a nested SDFG) or when a target is not a 1-D Array, since only
-    a 1-D target pins the bound to a single extent.
+def scatter_index_window(sdfg: SDFG, idx_name: str) -> tuple[symbolic.SymbolicType, symbolic.SymbolicType | None]:
+    """``(lowest, capacity)``: the values of ``idx_name`` that can be a slot of a scatter are ``lowest`` to
+    ``lowest + capacity - 1``. A ``capacity`` of ``None`` is unknown: the check sizes its buffer at run time and counts
+    every value from ``lowest`` on.
+
+    A scatter ``a[idx[i] + b] = ...`` stays in bounds while ``idx[i] + b`` is below ``a``'s extent, so the extent and
+    the slot's offset bound the values, with no runtime sweep. ``lowest`` is 0 or negative: a value below it is never a
+    slot, as the sentinel of a masked scatter is not.
 
     :param sdfg: The SDFG owning ``idx_name``.
     :param idx_name: The scatter index array.
-    :returns: The symbolic domain bound, or ``None``.
+    :returns: ``(lowest, capacity)``; ``lowest`` is :data:`EVERY_VALUE` when a slot's offset is unknown here.
     """
-    # Local import: ``scatter_to_guarded_maps`` imports this module at load time, so importing it
-    # back at module level would cycle.
-    from dace.transformation.passes.parallelization.contracts.guarded_scatter import scatter_target_arrays
+    # Local import: ``guarded_scatter`` imports this module at load time
+    from dace.transformation.passes.parallelization.contracts.guarded_scatter import scatter_slot_uses
 
-    sizes = set()
-    for target in scatter_target_arrays(sdfg, idx_name):
-        desc = sdfg.arrays.get(target)
-        if not isinstance(desc, data.Array) or len(desc.shape) != 1:
-            return None
-        sizes.add(str(desc.shape[0]))
-    if not sizes:
-        return None
-    if len(sizes) == 1:
-        return symbolic.pystr_to_symbolic(next(iter(sizes)))
-    # Several targets: the tag array must span the widest of them.
-    return symbolic.pystr_to_symbolic("Max(" + ", ".join(sorted(sizes)) + ")")
+    own, inner_lowest = [], []
+    inner = False
+    for nested in sdfg.all_sdfgs_recursive():
+        uses = scatter_slot_uses(nested, idx_name)
+        if nested is sdfg:
+            own = uses
+        elif uses:
+            inner = True
+            inner_lowest += [value_window(nested, *use)[0] for use in uses]
+    windows = [value_window(sdfg, *use) for use in own]
+    lows = [low for low, _ in windows] + inner_lowest
+    if EVERY_VALUE in lows:
+        return EVERY_VALUE, None
+    lowest = sympy.Min(0, *lows)
+    uppers = [upper for _, upper in windows]
+    if inner or not uppers or None in uppers:
+        # A nested SDFG's extents are not the ones of this one
+        return (lowest if not inner or lowest == 0 else EVERY_VALUE), None
+    return lowest, sympy.Max(*uppers) - lowest
+
+
+def scatter_index_domain(sdfg: SDFG, idx_name: str) -> symbolic.SymbolicType | None:
+    """The ``capacity`` of :func:`scatter_index_window`: the length of the check's tag array, or ``None``."""
+    return scatter_index_window(sdfg, idx_name)[1]
+
+
+def value_window(
+    sdfg: SDFG, slot: str | None, value: str, extent: symbolic.SymbolicType
+) -> tuple[symbolic.SymbolicType, symbolic.SymbolicType | None]:
+    """``(low, upper)``: the values ``value`` for which ``slot``, an expression of it, lies in ``0 .. extent - 1`` are
+    in ``[low, upper)``. ``slot`` is ``None`` where it was not seen: the value is taken for the slot itself, without an
+    upper bound."""
+    if slot is None:
+        return 0, None
+    coefficients = symbolic.affine_coefficients(slot, value)
+    if coefficients is None:
+        return EVERY_VALUE, None
+    scale, offset = coefficients
+    offset_names = {str(sym) for sym in offset.free_symbols}
+    if not scale.is_Integer or scale == 0 or offset.atoms(sympy.Function):
+        return EVERY_VALUE, None
+    if offset_names and not names_are_free_symbols(sdfg, offset_names):
+        return EVERY_VALUE, None
+    if scale > 0:
+        low = -offset if scale == 1 else -symbolic.int_floor(offset, scale)
+    else:
+        low = offset - extent + 1 if scale == -1 else -symbolic.int_floor(extent - 1 - offset, -scale)
+    return low, low + extent
 
 
 def names_are_free_symbols(sdfg: SDFG, names: set[str]) -> bool:
@@ -627,7 +673,7 @@ def _wire_owner_scratch(
     idx_name: str,
     check_state: SDFGState,
     check_node: nodes.LibraryNode,
-    domain: symbolic.SymbolicType | None = None,
+    domain: symbolic.SymbolicType,
 ) -> None:
     """Give the conflict check a DaCe-owned tag array sized by the scatter target's domain.
 
@@ -642,11 +688,7 @@ def _wire_owner_scratch(
     lifetime (allocated at program entry instead of at init).
 
     Storage is pinned to host memory: the check runs in host code on every backend.
-    A no-op when the domain is not derivable -- the libnode then keeps its runtime-sized buffer.
     """
-    domain = scatter_index_domain(sdfg, idx_name) if domain is None else domain
-    if domain is None:
-        return
     lifetime = (
         dtypes.AllocationLifetime.Persistent
         if names_are_free_symbols(sdfg, set(symbolic.symlist(domain)))
@@ -748,4 +790,5 @@ __all__ = [
     "names_are_free_symbols",
     "scatter_index_domain",
     "scatter_index_is_provably_injective",
+    "scatter_index_window",
 ]

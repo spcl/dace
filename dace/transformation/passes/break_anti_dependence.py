@@ -16,7 +16,7 @@ from typing import Any
 import sympy
 from ordered_set import OrderedSet
 
-from dace import Memlet, data, properties, subsets, symbolic
+from dace import Memlet, data, dtypes, properties, subsets, symbolic
 from dace.sdfg import SDFG, nodes, propagation
 from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.analysis import cfg as cfg_analysis
@@ -173,6 +173,8 @@ class BreakAntiDependence(ppl.Pass):
         self.forward_reads = forward_reads
         #: The carried offsets of one loop whose sign the classification could not decide.
         self._unproven_offsets: list = []
+        #: Index arrays a branch around the loop being renamed has checked to be positive
+        self._positive: frozenset[str] = frozenset()
         #: The facts a loop's offsets are asked under, per loop, for one pass run.
         self._facts_memo: dict = {}
         #: What z3 may assume in a loop's queries, per loop, for one pass run.
@@ -629,16 +631,6 @@ class BreakAntiDependence(ppl.Pass):
             renamable.append((name, sym_guards, array_guards))
         return renamable
 
-    def _emit_array_positive_guard(self, pre, arr_name: str, sdfg: SDFG) -> None:
-        """Trap in ``pre`` if any element of ``arr_name`` is <= 0, using the parallel ``detect_all_positive``."""
-        desc = sdfg.arrays[arr_name]
-        n_str = symbolic.symstr(desc.shape[0])
-        conn = f"__arr_{arr_name}"
-        tlet = tutil.add_abort_guard(
-            pre, f"_break_antidep_array_guard_{arr_name}", f"not detect_all_positive({conn}, ({n_str}))", {conn: None}
-        )
-        pre.add_edge(pre.add_read(arr_name), None, tlet, conn, Memlet.from_array(arr_name, desc))
-
     def _emit_positive_guard(self, pre, expr) -> None:
         """Trap in ``pre`` when ``expr < 0`` via a connector-less abort tasklet."""
         expr_str = symbolic.symstr(expr)
@@ -671,7 +663,7 @@ class BreakAntiDependence(ppl.Pass):
             return None
         return Memlet(data=name, subset=copy.deepcopy(window), other_subset=copy.deepcopy(window))
 
-    def _snapshot_and_redirect(self, loop: LoopRegion, name: str, sdfg: SDFG, guards=None, array_guards=None):
+    def _snapshot_and_redirect(self, loop: LoopRegion, name: str, sdfg: SDFG, guards=None):
         """Snapshot ``name`` before ``loop``, emit positive guards, and redirect only strict read-ahead edges.
 
         Same-index reads stay live because they may consume a value written earlier in the same iteration.
@@ -754,8 +746,6 @@ class BreakAntiDependence(ppl.Pass):
         # Emit runtime positive-check tasklets for any symbolic guards.
         for expr in guards or ():
             self._emit_positive_guard(pre, expr)
-        for arr_name in array_guards or ():
-            self._emit_array_positive_guard(pre, arr_name, sdfg)
 
         # Record device-neutral snapshot hint; CPU specialization may trade it for per-chunk seams.
         loop.specialization_hint = (
@@ -976,14 +966,61 @@ class BreakAntiDependence(ppl.Pass):
         return sympy.Integer(0)
 
     def rename_loop(self, loop: LoopRegion, sdfg: SDFG, renames) -> int:
-        """Snapshot-rename arrays from ``_renamable_arrays``, emitting guards only for offsets not already proven."""
+        """Snapshot-rename arrays from ``_renamable_arrays``, emitting guards only for offsets not already proven. An
+        offset read from an index array versions the loop first (:meth:`version_on_positive_arrays`)."""
+        unchecked: OrderedSet[str] = OrderedSet(
+            a for _, _, arrays in renames for a in arrays if a not in self._positive
+        )
+        if unchecked:
+            return self.version_on_positive_arrays(loop, sdfg, unchecked)
         facts = self.offset_facts(loop, sdfg)
-        for name, sym_guards, array_guards in renames:
+        for name, sym_guards, _ in renames:
             least = self.least_offset(loop, name)
             needed = type(sym_guards)(g for g in sym_guards if not symbolic.provably_le(least, g, facts))
-            self._snapshot_and_redirect(loop, name, sdfg, guards=needed, array_guards=array_guards)
+            self._snapshot_and_redirect(loop, name, sdfg, guards=needed)
         self.forwardize_reverse_iterator(loop, sdfg)
         return len(renames)
+
+    def version_on_positive_arrays(self, loop: LoopRegion, sdfg: SDFG, arrays: OrderedSet) -> int:
+        """Version ``loop`` as ``if every offset it reads from ``arrays`` is positive: renamed else: original``; each
+        array is scanned once before the loop, over the elements the loop reads."""
+        if loop.parent_graph is None:
+            return 0
+        start, end = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
+        unit = loop_analysis.get_loop_stride(loop) == 1 and start is not None and end is not None
+        check = loop.parent_graph.add_state_before(loop, label="antidep_offset_check")
+        flags = {}
+        for name in arrays:
+            desc = sdfg.arrays[name]
+            window = subsets.Range.from_array(desc)
+            # A single constant element would reach the tasklet as a value, not as the array to scan
+            if unit and symbolic.simplify(end - start) != 0:
+                window = subsets.Range([(start, end, 1)])
+            flag = sdfg.add_scalar(f"{name}_positive", dtypes.int64, transient=True, find_new_name=True)[0]
+            code = f"__ok = detect_all_positive(__arr, {symbolic.symstr(window.num_elements())})"
+            tasklet = check.add_tasklet(f"antidep_positive_{name}", {"__arr"}, {"__ok"}, code)
+            check.add_edge(check.add_read(name), None, tasklet, "__arr", Memlet(data=name, subset=window))
+            check.add_edge(tasklet, "__ok", check.add_write(flag), None, Memlet(f"{flag}[0]"))
+            symbol = sdfg.find_new_symbol(f"__{flag}")
+            sdfg.add_symbol(symbol, dtypes.int64)
+            flags[symbol] = flag
+        for edge in loop.parent_graph.in_edges(loop):
+            edge.data.assignments.update(flags)
+        renamed = 0
+
+        def rename_in_branch(par_loop: LoopRegion, region, owner: SDFG) -> None:
+            nonlocal renamed
+            outer = self._positive
+            self._positive = outer | frozenset(arrays)
+            renamed = self.rename_loop(par_loop, owner, list(self._renamable_arrays(par_loop, owner)))
+            self._positive = outer
+
+        positive = [
+            symbolic.Relation(symbolic.RelationKind.LE, sympy.Integer(1), symbolic.pystr_to_symbolic(symbol))
+            for symbol in flags
+        ]
+        specialize_loop_under_relations(loop, positive, rename_in_branch, sdfg)
+        return renamed
 
     def version_on_offset_sign(self, loop: LoopRegion, sdfg: SDFG, offsets: list) -> int:
         """Version on unknown-sign offsets as ``if offset >= least: renamed else: original`` when renames then prove."""

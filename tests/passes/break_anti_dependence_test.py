@@ -28,6 +28,12 @@ def _nloops(sdfg):
     return len([r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable])
 
 
+def _sequential_only_as_fallback(sdfg) -> bool:
+    """Every loop left is the fallback arm of a versioning."""
+    loops = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable]
+    return all(loop.pinned_by for loop in loops)
+
+
 def _l2m(sdfg):
     with contextlib.redirect_stdout(open(os.devnull, "w")):
         sdfg.apply_transformations_repeated(LoopToMap)
@@ -277,26 +283,19 @@ def test_break_anti_dependence_data_indirected_offset_via_runtime_check():
     assert BreakAntiDependence().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     _l2m(sdfg)
-    assert _nmaps(sdfg) >= 1 and _nloops(sdfg) == 0
+    assert _nmaps(sdfg) >= 1 and _sequential_only_as_fallback(sdfg)
 
-    # The pass must have planted an ARRAY guard tasklet over ``idx`` (CPP,
-    # one input connector for ``idx``, no outputs, body asserts each slot > 0).
-    array_guards = [
+    # One scan of ``idx`` before the loop picks the renamed loop or the original one; nothing aborts.
+    checks = [
         n
         for st in sdfg.states()
         for n in st.nodes()
-        if isinstance(n, nodes.Tasklet) and n.label.startswith("_break_antidep_array_guard_")
+        if isinstance(n, nodes.Tasklet) and n.label.startswith("antidep_positive_")
     ]
-    assert len(array_guards) == 1, [g.label for g in array_guards]
-    g = array_guards[0]
-    assert g.code.language == dace.dtypes.Language.Python
-    assert len(g.in_connectors) == 1 and not g.out_connectors
-    assert "idx" in g.code.as_string and "abort()" in g.code.as_string
-    # PARALLEL, not a serial scan: the guard sits right in front of the loop the snapshot exists
-    # to parallelize, so it delegates to the omp/simd min-reduction in dace/runtime/include/dace/
-    # detect.h instead of aborting on the first violation inside a loop of its own.
-    assert "dace::detect_all_positive" in cppunparse.py2cpp(g.code.as_string)
-    assert "for (" not in g.code.as_string, f"guard grew a serial loop back: {g.code.as_string!r}"
+    assert len(checks) == 1, [c.label for c in checks]
+    # PARALLEL, not a serial scan: it delegates to the omp/simd min-reduction in dace/runtime/include/dace/detect.h
+    assert "dace::detect_all_positive" in cppunparse.py2cpp(checks[0].code.as_string)
+    assert not any(isinstance(n, nodes.Tasklet) and "abort()" in n.code.as_string for st in sdfg.states() for n in st)
 
     # Numerical correctness with a permutation that satisfies idx[i] > 0
     # for the in-range positions.
@@ -311,6 +310,25 @@ def test_break_anti_dependence_data_indirected_offset_via_runtime_check():
     out = a.copy()
     sdfg(a=out, b=b.copy(), idx=idx.copy(), N=n)
     assert np.allclose(out, ref)
+
+
+# Reproducer (never remove): an indirected offset that is not positive aborted a valid program, which reads its own
+# element here (review arrays-motion-4)
+def test_an_indirected_offset_of_zero_runs_the_original_loop():
+    @dace.program
+    def indirect(a: dace.float64[N], idx: dace.int64[N], out: dace.float64[N]):
+        for i in range(N):
+            j = i + idx[i]
+            out[i] = a[j]
+            a[i] = out[i] + 1.0
+
+    sdfg = indirect.to_sdfg(simplify=True)
+    assert BreakAntiDependence().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    a, out = np.arange(5.0), np.zeros(5)
+    sdfg(a=a, idx=np.zeros(5, np.int64), out=out, N=5)
+    assert np.array_equal(out, np.arange(5.0))
+    assert np.array_equal(a, np.arange(5.0) + 1)
 
 
 def test_break_anti_dependence_read_ahead_by_the_iteration_variable():
@@ -458,17 +476,17 @@ def test_break_anti_dependence_cast_wrapped_iterator_in_indirected_chain():
     # Must recognise the indirection (renamed == 1) despite the ``dace.int32(i)`` cast.
     assert BreakAntiDependence().apply_pass(sdfg, {}) == 1
     assert any(name.endswith("_antidep_snap") for name in sdfg.arrays), list(sdfg.arrays)
-    # A per-element array guard over ``idx`` must be planted (idx[i] > 0 soundness).
+    # A check over ``idx`` must be planted (idx[i] > 0 soundness).
     guards = [
         n
         for st in sdfg.states()
         for n in st.nodes()
-        if isinstance(n, nodes.Tasklet) and n.label.startswith("_break_antidep_array_guard_")
+        if isinstance(n, nodes.Tasklet) and n.label.startswith("antidep_positive_")
     ]
-    assert len(guards) == 1 and "idx" in guards[0].code.as_string
+    assert len(guards) == 1 and guards[0].label.endswith("idx")
     _l2m(sdfg)
     sdfg.validate()
-    assert _nmaps(sdfg) >= 1 and _nloops(sdfg) == 0
+    assert _nmaps(sdfg) >= 1 and _sequential_only_as_fallback(sdfg)
 
     n = 16
     rng = np.random.default_rng(2)
@@ -539,7 +557,7 @@ def test_break_anti_dependence_pure_positive_subs_doesnt_break_indirected():
     assert BreakAntiDependence().apply_pass(sdfg, {}) == 1
     _l2m(sdfg)
     sdfg.validate()
-    assert _nmaps(sdfg) >= 1 and _nloops(sdfg) == 0
+    assert _nmaps(sdfg) >= 1 and _sequential_only_as_fallback(sdfg)
 
 
 # forward_reads: break ONE read-ahead edge of an array whose other reads are true
@@ -934,3 +952,4 @@ if __name__ == "__main__":
     test_a_read_past_every_written_index_needs_no_snapshot()
     test_a_versioned_loop_takes_the_loops_nested_in_it_along()
     test_a_redirected_read_into_a_map_renames_the_memlets_inside()
+    test_an_indirected_offset_of_zero_runs_the_original_loop()

@@ -20,6 +20,8 @@ from tests.helpers.isolation import exit_code
 
 N = dace.symbol("N")
 NNZ = dace.symbol("NNZ")
+L = dace.symbol("L")
+P_ = dace.symbol("P")
 
 SCHEDULE = P.LEVEL_SCHEDULE(levels="level_ptr", indptr="L_indptr", indices="L_indices")
 
@@ -200,6 +202,98 @@ def test_a_row_in_two_levels_sends_the_run_to_the_sequential_arm():
     assert sequential_arm_taken(args)
 
 
+def accumulating_solve(
+    L_indptr: dace.int64[N + 1],
+    L_indices: dace.int64[NNZ],
+    L_data: dace.float64[NNZ],
+    b: dace.float64[N],
+    level_ptr: dace.int64[N + 1],
+    perm: dace.int64[N],
+    x: dace.float64[N],
+):
+    for lvl in range(N):
+        for idx in range(level_ptr[lvl], level_ptr[lvl + 1]):
+            row = perm[idx]
+            s = x[row] + b[row]
+            for k in range(L_indptr[row], L_indptr[row + 1]):
+                col = L_indices[k]
+                if col < row:
+                    s = s - L_data[k] * x[col]
+            x[row] = s
+
+
+def listed_twice_solve(
+    L_indptr: dace.int64[N + 1],
+    L_indices: dace.int64[NNZ],
+    L_data: dace.float64[NNZ],
+    b: dace.float64[N],
+    level_ptr: dace.int64[L + 1],
+    perm: dace.int64[P_],
+    x: dace.float64[N],
+):
+    for lvl in range(L):
+        for idx in range(level_ptr[lvl], level_ptr[lvl + 1]):
+            row = perm[idx]
+            s = b[row]
+            diag = 0.0
+            for k in range(L_indptr[row], L_indptr[row + 1]):
+                col = L_indices[k]
+                if col < row:
+                    s = s - L_data[k] * x[col]
+                elif col == row:
+                    diag = L_data[k]
+            x[row] = s / diag
+
+
+# Reproducer (never remove): the check sized its per-position array by the rows, so an order array listing more
+# positions than rows wrote past it and crashed a valid program (review versioning-scatter-4)
+def test_an_order_listing_two_sweeps_is_checked_within_bounds():
+    sdfg = dace.program(listed_twice_solve).to_sdfg(simplify=False)
+    canonicalize(sdfg, target="cpu")
+    finalize_for_target(sdfg, "cpu")
+    args = inputs(40000, width=1000)
+    n, level_ptr = args["b"].size, args["level_ptr"]
+    levels = int(np.argmax(level_ptr == n))
+    args["level_ptr"] = np.concatenate([level_ptr[: levels + 1], level_ptr[1 : levels + 1] + n])
+    args["perm"] = np.concatenate([args["perm"], args["perm"]])
+    expected = args["x"].copy()
+    for row in args["perm"]:
+        entries = slice(args["L_indptr"][row], args["L_indptr"][row + 1])
+        columns, values = args["L_indices"][entries], args["L_data"][entries]
+        below = columns < row
+        expected[row] = (args["b"][row] - values[below] @ expected[columns[below]]) / values[columns == row][0]
+    run = {**args, "N": n, "NNZ": args["L_indices"].size, "L": 2 * levels, "P": 2 * n}
+    assert exit_code(sdfg, run, [(args["x"], expected)]) == 0
+
+
+# Reproducer (never remove): a row listed twice in one level passed the check, and a body that reads its own element
+# lost updates in the doall (review versioning-scatter-5)
+def test_a_row_listed_twice_in_one_level_runs_in_order():
+    n = 1200
+    args = inputs(n, width=600)
+    args["L_indptr"] = np.arange(n + 1, dtype=np.int64)
+    args["L_indices"] = np.arange(n, dtype=np.int64)
+    args["L_data"] = np.ones(n)
+    args["b"] = np.ones(n)
+    args["x"] = np.zeros(n)
+    args["perm"] = np.concatenate([np.arange(n // 2), np.arange(n // 2)]).astype(np.int64)
+    args["level_ptr"] = np.minimum(np.arange(n + 1), 1) * n
+    program = dace.program(accumulating_solve)
+    sdfg = program.to_sdfg(simplify=False)
+    canonicalize(sdfg, target="cpu")
+    [version] = versions(sdfg)
+    fallback = version.branches[1][1]
+    sdfg.add_array("taken", [1], dace.int64)
+    mark = fallback.add_state_before(fallback.start_block, "mark_sequential_arm")
+    tasklet = mark.add_tasklet("mark", {}, {"__out"}, "__out = 1")
+    mark.add_edge(tasklet, "__out", mark.add_write("taken"), None, dace.Memlet("taken[0]"))
+    taken = np.zeros(1, np.int64)
+    finalize_for_target(sdfg, "cpu")
+    sdfg(**args, taken=taken, N=n, NNZ=n)
+    assert taken[0] == 1
+    assert np.array_equal(args["x"][: n // 2], np.full(n // 2, 2.0))
+
+
 # Reproducer: CPU cut-off (sptrsv_level at S: 85 rows a level, doall 0.13x on GH200, job 5556953)
 def test_the_doall_runs_only_when_the_levels_average_the_cutoff_rows():
     sdfg = canonical({"perm": [SCHEDULE]})
@@ -249,6 +343,8 @@ if __name__ == "__main__":
     test_an_undeclared_level_schedule_is_checked_once_before_the_level_loop()
     test_an_invalid_schedule_runs_the_sequential_arm_and_matches_it()
     test_a_row_in_two_levels_sends_the_run_to_the_sequential_arm()
+    test_an_order_listing_two_sweeps_is_checked_within_bounds()
+    test_a_row_listed_twice_in_one_level_runs_in_order()
     test_the_doall_runs_only_when_the_levels_average_the_cutoff_rows()
     test_the_validity_check_runs_only_when_the_cutoff_admits_the_doall()
     test_the_row_doall_runs_only_for_a_nonempty_level()
