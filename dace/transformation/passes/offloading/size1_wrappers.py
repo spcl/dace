@@ -1,7 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Resolve a hybrid state by wrapping its host code that touches arrays into size-1 GPU maps."""
 
-from collections import deque
 from copy import deepcopy
 
 import networkx as nx
@@ -31,9 +30,8 @@ def wrap_host_code(sdfg: SDFG, state: SDFGState) -> None:
             for downstream in (False, True)
         ):
             continue
-        map_entry, map_exit = wrap_in_size1_map(state, partition)
+        _, map_exit = wrap_in_size1_map(state, partition)
         insert_access_between_adjacent_maps(state, map_exit)
-        forward_input_only_map_data(state, map_entry, map_exit)
 
 
 def partitions(state: SDFGState, boundary: OrderedSet[nodes.Node]) -> list[OrderedSet[nodes.Node]]:
@@ -124,41 +122,3 @@ def insert_access_between_adjacent_maps(state: SDFGState, map_exit: nodes.MapExi
         state.remove_edge(edge)
         state.add_edge(edge.src, edge.src_conn, access, None, deepcopy(edge.data))
         state.add_edge(access, None, edge.dst, edge.dst_conn, deepcopy(edge.data))
-
-
-def forward_input_only_map_data(state: SDFGState, map_entry: nodes.MapEntry, map_exit: nodes.MapExit) -> None:
-    """Routes the last in-map access of each input that is not an output through the exit."""
-    input_memlets = [edge.data for edge in state.in_edges(map_entry) if not edge.data.is_empty()]
-    written = OrderedSet(edge.data.data for edge in state.out_edges(map_exit) if not edge.data.is_empty())
-    input_only = OrderedSet(memlet.data for memlet in input_memlets if memlet.data not in written)
-    last_accesses = last_access_nodes_in_map(state, map_entry, map_exit, input_only)
-
-    for memlet in input_memlets:
-        if memlet.data not in last_accesses:
-            continue
-        connector = map_exit.next_connector(memlet.data)
-        in_conn, out_conn = f"IN_{connector}", f"OUT_{connector}"
-        map_exit.add_in_connector(in_conn)
-        map_exit.add_out_connector(out_conn)
-        state.add_edge(last_accesses[memlet.data], None, map_exit, in_conn, deepcopy(memlet))
-        state.add_edge(map_exit, out_conn, state.add_access(memlet.data), None, deepcopy(memlet))
-
-
-def last_access_nodes_in_map(
-    state: SDFGState, map_entry: nodes.MapEntry, map_exit: nodes.MapExit, names: OrderedSet[str]
-) -> dict[str, nodes.AccessNode]:
-    """The access node of each name in ``names`` that a breadth-first walk from the entry reaches last."""
-    last_access: dict[str, nodes.AccessNode] = {}
-    queue = deque([map_entry])
-    visited = OrderedSet([map_entry])
-    while names and queue:
-        node = queue.popleft()
-        if isinstance(node, nodes.AccessNode) and node.data in names:
-            last_access[node.data] = node
-        if node is map_exit:
-            continue
-        for child in state.successors(node):
-            if child not in visited:
-                visited.add(child)
-                queue.append(child)
-    return last_access

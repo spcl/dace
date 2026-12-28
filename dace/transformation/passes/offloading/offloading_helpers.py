@@ -241,6 +241,11 @@ def get_data_used_by_access_nodes(sdfg: SDFG, state: SDFGState, node: nodes.Node
     return arrays
 
 
+def is_written(state: SDFGState, node: nodes.AccessNode) -> bool:
+    """An edge into ``node`` carries data; an empty one only orders."""
+    return any(not edge.data.is_empty() for edge in state.in_edges(node))
+
+
 def data_written_by(sdfg: SDFG, state: SDFGState, node: nodes.Node) -> OrderedSet[str]:
     """The arrays and scalars that the edges out of ``node`` write, directly or through a view."""
     written: OrderedSet[str] = OrderedSet()
@@ -269,7 +274,7 @@ def data_written_by_device_code(sdfg: SDFG) -> OrderedSet[str]:
                 continue
             kernel = enclosing_kernel(scopes, node)
             kernels_per_data.setdefault(node.data, OrderedSet()).add(kernel)
-            if kernel is not None and state.in_degree(node) > 0:
+            if kernel is not None and is_written(state, node):
                 written_inside.add(node.data)
     return through_the_exit | OrderedSet(name for name in written_inside if len(kernels_per_data[name]) > 1)
 

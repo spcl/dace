@@ -160,7 +160,7 @@ class CopyPlan:
         """Turn the plan into states; call after every access is renamed."""
         sdfg = self.sdfg
         written = OrderedSet(
-            node.data for state in sdfg.states() for node in state.data_nodes() if state.in_degree(node) > 0
+            node.data for state in sdfg.states() for node in state.data_nodes() if helpers.is_written(state, node)
         )
         fills: dict[bool, OrderedSet[str]] = {True: OrderedSet(), False: OrderedSet()}
         for copy in self.copies:

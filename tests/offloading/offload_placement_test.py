@@ -958,7 +958,67 @@ def test_a_transient_one_kernel_of_a_nested_sdfg_uses_is_a_register():
     assert body.arrays["scratch"].storage == dtypes.StorageType.Register
 
 
+def is_written(sdfg: dace.SDFG, name: str) -> bool:
+    return any(
+        not edge.data.is_empty()
+        for state in sdfg.states()
+        for node in state.data_nodes()
+        if node.data == name
+        for edge in state.in_edges(node)
+    )
+
+
+def host_code_beside_a_kernel(writes: bool) -> dace.SDFG:
+    """Two tasklets joined by a node of ``A``, which the first one also reads from outside. The first tasklet writes that
+    node, or an ordering edge puts the read after it. A kernel in the same state reads ``A``."""
+    sdfg = dace.SDFG(f"host_code_beside_a_kernel_{writes}")
+    for name in "ABCD":
+        sdfg.add_array(name, [LENGTH], dace.float64)
+    state = sdfg.add_state()
+    source, middle = state.add_read("A"), state.add_access("A")
+    first = state.add_tasklet("first", ["a"], ["o"], "o = a + 1")
+    second = state.add_tasklet("second", ["a"], ["o"], "o = 2 * a")
+    state.add_edge(source, None, first, "a", dace.Memlet("A[0]"))
+    if writes:
+        state.add_edge(first, "o", middle, None, dace.Memlet("A[1]"))
+    else:
+        state.add_edge(first, "o", state.add_write("D"), None, dace.Memlet("D[0]"))
+        state.add_nedge(first, middle, dace.Memlet())
+    state.add_edge(middle, None, second, "a", dace.Memlet("A[1]"))
+    state.add_edge(second, "o", state.add_write("B"), None, dace.Memlet("B[0]"))
+    state.add_mapped_tasklet(
+        "kernel",
+        {"i": f"2:{LENGTH}"},
+        {"a": dace.Memlet("A[i]")},
+        "o = a",
+        {"o": dace.Memlet("C[i]")},
+        input_nodes={"A": source},
+        external_edges=True,
+    )
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): the wrapper of host code wrote back an array it only read (#2553)
+def test_an_array_that_wrapped_code_only_reads_is_not_copied_back():
+    sdfg = host_code_beside_a_kernel(writes=False)
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    assert not is_written(sdfg, "A")
+
+
+def test_an_array_that_wrapped_code_writes_is_no_constant_argument():
+    sdfg = host_code_beside_a_kernel(writes=True)
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    code = "\n".join(source.clean_code for source in sdfg.generate_code())
+    wrappers = [line for line in code.splitlines() if "__global__" in line and "size1_wrap" in line]
+    assert wrappers and not any("const double * __restrict__ A_gpu" in line for line in wrappers), wrappers
+    assert is_written(sdfg, "A")
+
+
 if __name__ == "__main__":
+    test_an_array_that_wrapped_code_only_reads_is_not_copied_back()
+    test_an_array_that_wrapped_code_writes_is_no_constant_argument()
     test_a_transient_one_kernel_of_a_nested_sdfg_uses_is_a_register()
     test_thread_block_maps_stay_and_share_their_buffer()
     test_an_interstate_read_does_not_hand_the_next_state_the_device_name()
