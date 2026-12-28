@@ -14,21 +14,22 @@ from dace.transformation.passes.length_one_array_scalar_conversion import (
 )
 
 
-def retype_single_elements(sdfg: SDFG, exceptions: OrderedSet[str]) -> OrderedSet[str]:
+def retype_single_elements(sdfg: SDFG, asked: OrderedSet[tuple[str, bool]]) -> OrderedSet[tuple[str, bool]]:
     """Device-written scalars become length-1 arrays (a kernel takes a scalar by value), the other length-1
-    arrays scalars; ``exceptions`` are not asked again. Return the names asked for."""
+    arrays scalars. Return the ``(name, to array)`` requests made, without the ones in ``asked``: wrapping host code
+    in a kernel can turn a new scalar back into an array, once."""
     gpu_written = helpers.data_written_by_device_code(sdfg)
     to_arrays = OrderedSet(
         name
         for name, desc in sdfg.arrays.items()
-        if isinstance(desc, data.Scalar) and name in gpu_written and name not in exceptions
+        if isinstance(desc, data.Scalar) and name in gpu_written and (name, True) not in asked
     )
     to_scalars = OrderedSet(
         name
         for name in sdfg.arrays
         if helpers.is_length1_array(name, sdfg)
         and name not in gpu_written
-        and name not in exceptions
+        and (name, False) not in asked
         and not name.startswith("__return")
     )
 
@@ -43,7 +44,7 @@ def retype_single_elements(sdfg: SDFG, exceptions: OrderedSet[str]) -> OrderedSe
         for name in OrderedSet(sdfg.arrays) - before:
             if isinstance(sdfg.arrays[name], data.Scalar) and helpers.is_array_stored_on_GPU(sdfg, name):
                 sdfg.arrays[name].storage = dtypes.StorageType.Default
-    return to_scalars | to_arrays
+    return OrderedSet((name, False) for name in to_scalars) | OrderedSet((name, True) for name in to_arrays)
 
 
 def single_element_copies_into_map(sdfg: SDFG) -> None:

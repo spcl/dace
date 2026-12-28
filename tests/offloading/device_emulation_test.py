@@ -12,7 +12,13 @@ import tempfile
 
 import numpy as np
 import pytest
-from shared_graphs import host_write_then_kernel_arm
+from shared_graphs import (
+    dot_over_a_value_the_host_reads_first,
+    host_code_on_both_sides_of_a_dot,
+    host_write_then_kernel_arm,
+    nested_kernel_reading_a_host_value,
+    two_host_regions_crossed_by_two_dots,
+)
 
 import dace
 from dace import Memlet, dtypes
@@ -170,6 +176,12 @@ PROGRAMS = {
     "overwritten_in_a_loop_that_may_not_run": lambda: overwritten_in_a_loop_that_may_not_run.to_sdfg(simplify=True),
     "reduce_onto_the_old_values": reduce_onto_the_old_values,
     "nested_body_writing_a_part": nested_body_writing_a_part,
+    # Reproducers (never remove): the size-1 kernels around host code closed a cycle (#2877) or were wired straight to
+    # a library node or a nested SDFG
+    "host_code_on_both_sides_of_a_dot": host_code_on_both_sides_of_a_dot,
+    "two_host_regions_crossed_by_two_dots": two_host_regions_crossed_by_two_dots,
+    "dot_over_a_value_the_host_reads_first": dot_over_a_value_the_host_reads_first,
+    "nested_kernel_reading_a_host_value": nested_kernel_reading_a_host_value,
 }
 
 

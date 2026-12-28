@@ -96,7 +96,7 @@ class OffloadToAccelerator(ppl.Pass):
     def settle(self, sdfg: SDFG, host_map_entries: OrderedSet[nodes.MapEntry]) -> tuple[dict[SDFGState, Wants], bool]:
         """Re-types single elements and wraps the host code of hybrid states until no state wants a container on
         both sides; returns what the states want and whether anything was wrapped."""
-        retyped: OrderedSet[str] = OrderedSet()
+        retyped: OrderedSet[tuple[str, bool]] = OrderedSet()
         wrapped = False
         for iteration in range(MAX_ITERATIONS):
             locations = Locations(sdfg, host_map_entries)

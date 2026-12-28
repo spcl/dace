@@ -8,7 +8,7 @@ import networkx as nx
 from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
-from dace import Memlet, data, dtypes
+from dace import Memlet, dtypes
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.graph import MultiConnectorEdge
 
@@ -23,30 +23,47 @@ def wrap_host_code(sdfg: SDFG, state: SDFGState, host_maps: OrderedSet[nodes.Map
     boundary = OrderedSet(node for node in top_level if helpers.is_device_work(node) or node in host_maps)
     boundary |= OrderedSet(state.exit_node(node) for node in boundary if isinstance(node, nodes.MapEntry))
     callbacks = helpers.callback_symbol_names(sdfg)
-    separators = boundary | OrderedSet(node for node in top_level if helpers.is_callback_tasklet(node, callbacks))
+    boundary |= OrderedSet(node for node in top_level if helpers.is_callback_tasklet(node, callbacks))
 
-    for partition in partitions(state, separators):
+    for partition in partitions(state, boundary):
+        peel_outer_access_nodes(state, partition)
+        # An array can be behind a scalar: ``tasklet -> s -> A[0]`` writes ``A``.
         if not any(
-            isinstance(node, nodes.AccessNode) and not isinstance(sdfg.arrays[node.data], data.Scalar)
+            helpers.get_data_used_by_access_nodes(sdfg, state, node, downstream)
             for node in partition
+            for downstream in (False, True)
         ):
             continue
-        peel_outer_access_nodes(state, partition)
-        closed = close_scopes(state, partition, separators)
-        if closed:
-            map_entry, map_exit = wrap_in_size1_map(state, closed)
-            insert_access_between_adjacent_maps(state, map_exit)
-            forward_input_only_map_data(state, map_entry, map_exit)
+        map_entry, map_exit = wrap_in_size1_map(state, partition)
+        insert_access_between_adjacent_maps(state, map_exit)
+        forward_input_only_map_data(state, map_entry, map_exit)
 
 
-def partitions(state: SDFGState, separators: OrderedSet[nodes.Node]) -> list[OrderedSet[nodes.Node]]:
-    """The weakly connected components of ``state`` without ``separators`` that hold a top-level node, in state
-    order. A component spans the scopes of its maps."""
-    top_level = state.scope_children()[None]
-    rest = state.nx.subgraph(node for node in state.nodes() if node not in separators)
-    components = [component for component in nx.weakly_connected_components(rest) if component & set(top_level)]
-    order = {node: index for index, node in enumerate(state.nodes())}
-    return [OrderedSet(sorted(component, key=order.__getitem__)) for component in components]
+def partitions(state: SDFGState, boundary: OrderedSet[nodes.Node]) -> list[OrderedSet[nodes.Node]]:
+    """The connected host code of ``state`` between ``boundary`` and the access nodes that ``boundary`` touches, in
+    state order. Nodes with a different number of crossings from the boundary to host code on their longest path are
+    never together, so no path leaves a partition and comes back to it, and wrapping them all closes no cycle."""
+    top_level = OrderedSet(state.scope_children()[None])
+    boundary = boundary | OrderedSet(
+        node
+        for node in top_level
+        if isinstance(node, nodes.AccessNode)
+        and any(end in boundary for edge in state.all_edges(node) for end in (edge.src, edge.dst))
+    )
+    crossings: dict[nodes.Node, int] = {}
+    for node in nx.topological_sort(state.nx):
+        crossings[node] = max(
+            (crossings[before] + (before in boundary and node not in boundary) for before in state.predecessors(node)),
+            default=0,
+        )
+    host = nx.Graph()
+    host.add_nodes_from(node for node in top_level if node not in boundary)
+    host.add_edges_from(
+        (edge.src, edge.dst)
+        for edge in state.edges()
+        if edge.src in host and edge.dst in host and crossings[edge.src] == crossings[edge.dst]
+    )
+    return [OrderedSet(node for node in top_level if node in found) for found in nx.connected_components(host)]
 
 
 def peel_outer_access_nodes(state: SDFGState, group: OrderedSet[nodes.Node]) -> None:
@@ -64,35 +81,6 @@ def peel_outer_access_nodes(state: SDFGState, group: OrderedSet[nodes.Node]) -> 
         if not outer:
             return
         group -= outer
-
-
-def close_scopes(
-    state: SDFGState, region: OrderedSet[nodes.Node], separators: OrderedSet[nodes.Node]
-) -> OrderedSet[nodes.Node] | None:
-    """``region`` grown until every map scope it touches lies wholly inside it, or None.
-
-    A size-1 map around half a scope is not a scope. None when closing would swallow a node of ``separators``
-    (a kernel or a device-wide call): such a group is left alone.
-    """
-    closed = OrderedSet(region)
-    scope_children = state.scope_children()
-    queue = list(region)
-    while queue:
-        node = queue.pop()
-        if isinstance(node, nodes.MapEntry):
-            entry = node
-        elif isinstance(node, nodes.MapExit):
-            entry = state.entry_node(node)
-        else:
-            continue
-        for extra in [entry, state.exit_node(entry), *scope_children[entry]]:
-            if extra in closed:
-                continue
-            if extra in separators:
-                return None
-            closed.add(extra)
-            queue.append(extra)
-    return closed
 
 
 def wrap_in_size1_map(state: SDFGState, region: OrderedSet[nodes.Node]) -> tuple[nodes.MapEntry, nodes.MapExit]:
