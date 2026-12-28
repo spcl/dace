@@ -24,9 +24,6 @@ from dace.transformation.passes.offloading.size1_wrappers import wrap_host_code
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.transformation import explicit_cf_compatible
 
-#: Bound on the placement fixpoint of :meth:`OffloadToAccelerator.settle`; reaching it is a bug.
-MAX_ITERATIONS = 1000
-
 
 @properties.make_properties
 @explicit_cf_compatible
@@ -83,7 +80,8 @@ class OffloadToAccelerator(ppl.Pass):
         """Re-types single elements and wraps the host code of hybrid states until no state wants a container on
         both sides; returns what the states want."""
         retyped: OrderedSet[tuple[str, bool]] = OrderedSet()
-        for iteration in range(MAX_ITERATIONS):
+        # A round asks a new question about a container's form, or wraps host code that then is a kernel.
+        for _ in range(2 * len(sdfg.arrays) + 2):
             locations = Locations(sdfg)
             wants = {state: locations.of_state(state) for state in sdfg.states()}
             changed = retype_single_elements(sdfg, retyped)
@@ -101,7 +99,7 @@ class OffloadToAccelerator(ppl.Pass):
                 ppl.Pipeline([fusion]).apply_pass(sdfg, {})
             elif not changed:
                 return wants
-        raise RuntimeError(f"OffloadToAccelerator did not reach a fixpoint in {MAX_ITERATIONS} iterations")
+        raise RuntimeError(f"These states still want a container on both sides: {list(locations.hybrid_states)}")
 
 
 def unstructured_control_flow(sdfg: SDFG) -> list[ControlFlowBlock]:

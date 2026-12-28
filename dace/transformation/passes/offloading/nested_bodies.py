@@ -26,7 +26,7 @@ def stage_device_scalar_bindings(sdfg: SDFG, state: SDFGState, nsdfg_node: nodes
             continue
         if sdfg.arrays[edge.data.data].storage not in GPU_RESIDENT_STORAGES:
             continue
-        if not helpers.is_read(body, edge.dst_conn, outside_kernels=True):
+        if not helpers.is_read_on_the_host(body, edge.dst_conn):
             continue
         stage_on_host(sdfg, state, edge)
         body.arrays[edge.dst_conn].storage = dtypes.StorageType.Default

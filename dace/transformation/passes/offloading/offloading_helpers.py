@@ -129,15 +129,13 @@ def twin_name(sdfg: SDFG, name: str) -> str:
     return host_name(name) if is_array_stored_on_GPU(sdfg, name) else gpu_name(name)
 
 
-def is_read(sdfg: SDFG, name: str, outside_kernels: bool = False) -> bool:
-    """Something reads ``name``: an access node with an out-edge, or an interstate edge, a loop header or a branch
-    condition naming it, in ``sdfg`` or in an SDFG nested in it. With ``outside_kernels`` an access node inside a kernel does not count."""
+def is_read_on_the_host(sdfg: SDFG, name: str) -> bool:
+    """Host code in ``sdfg``, or in an SDFG nested in it, reads ``name``: through an access node outside every kernel,
+    on an interstate edge, or in a loop header or branch condition."""
     for nested in sdfg.all_sdfgs_recursive():
         for state in nested.states():
             if any(
-                node.data == name
-                and state.out_degree(node) > 0
-                and not (outside_kernels and sdscope.is_devicelevel_gpu(nested, state, node))
+                node.data == name and state.out_degree(node) > 0 and not sdscope.is_devicelevel_gpu(nested, state, node)
                 for node in state.data_nodes()
             ):
                 return True
@@ -211,16 +209,8 @@ def enclosing_kernel(scopes: dict[nodes.Node, nodes.Node | None], node: nodes.No
     return None
 
 
-def get_data_used_by_access_nodes(
-    sdfg: SDFG,
-    state: SDFGState,
-    node: nodes.Node,
-    downstream: bool,
-    include_scalars: bool = False,
-    ordering: bool = True,
-    through_copies: bool = True,
-) -> OrderedSet[str]:
-    """Arrays reachable from ``node`` through access nodes, following empty memlets and copies if asked."""
+def get_data_used_by_access_nodes(sdfg: SDFG, state: SDFGState, node: nodes.Node, downstream: bool) -> OrderedSet[str]:
+    """Arrays reachable from ``node`` through access nodes, along copies and ordering edges."""
     arrays: OrderedSet[str] = OrderedSet()
     visited: OrderedSet[nodes.Node] = OrderedSet()
     stack = [node]
@@ -230,24 +220,30 @@ def get_data_used_by_access_nodes(
             continue
         visited.add(current)
         children: list[nodes.Node] = []
-        stops = False
         if isinstance(current, nodes.AccessNode):
-            desc = sdfg.arrays[current.data]
-            if is_array(current.data, sdfg) or (include_scalars and isinstance(desc, data.Scalar)):
+            if is_array(current.data, sdfg):
                 arrays.add(current.data)
-            if isinstance(desc, data.View):
+            if isinstance(sdfg.arrays[current.data], data.View):
                 origin = sdutil.get_last_view_node(state, current)
                 children = [] if origin is None else [origin]
-            stops = not through_copies and not isinstance(desc, data.View)
-        if not stops:
-            edges = state.out_edges(current) if downstream else state.in_edges(current)
-            children += [
-                neighbor
-                for neighbor, edge in ((edge.dst if downstream else edge.src, edge) for edge in edges)
-                if isinstance(neighbor, nodes.AccessNode) and (ordering or not edge.data.is_empty())
-            ]
+        neighbors = state.successors(current) if downstream else state.predecessors(current)
+        children += [neighbor for neighbor in neighbors if isinstance(neighbor, nodes.AccessNode)]
         stack.extend(reversed(children))
     return arrays
+
+
+def data_written_by(sdfg: SDFG, state: SDFGState, node: nodes.Node) -> OrderedSet[str]:
+    """The arrays and scalars that the edges out of ``node`` write, directly or through a view."""
+    written: OrderedSet[str] = OrderedSet()
+    for edge in state.out_edges(node):
+        if edge.data.is_empty() or not isinstance(edge.dst, nodes.AccessNode):
+            continue
+        access = edge.dst
+        if isinstance(sdfg.arrays[access.data], data.View):
+            access = sdutil.get_last_view_node(state, access) or access
+        if is_array(access.data, sdfg) or isinstance(sdfg.arrays[access.data], data.Scalar):
+            written.add(access.data)
+    return written
 
 
 def data_written_by_device_code(sdfg: SDFG) -> OrderedSet[str]:
@@ -259,9 +255,7 @@ def data_written_by_device_code(sdfg: SDFG) -> OrderedSet[str]:
         scopes = state.scope_dict()
         for node in state.nodes():
             if isinstance(node, (nodes.MapExit, nodes.LibraryNode)) and node.schedule in dtypes.GPU_SCHEDULES:
-                through_the_exit |= get_data_used_by_access_nodes(
-                    sdfg, state, node, downstream=True, include_scalars=True, ordering=False, through_copies=False
-                )
+                through_the_exit |= data_written_by(sdfg, state, node)
             if not isinstance(node, nodes.AccessNode) or node.data not in sdfg.arrays:
                 continue
             kernel = enclosing_kernel(scopes, node)
