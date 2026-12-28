@@ -258,6 +258,8 @@ def copied_scalar(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge[Memlet]
     desc = sdfg.arrays[scalar.data]
     if not desc.transient or desc.total_size != 1 or desc.dtype != sdfg.arrays[edge.data.data].dtype:
         return None
+    if any(n.data == scalar.data and n is not scalar and is_written(state, n) for n in state.data_nodes()):
+        return None
     return scalar
 
 
