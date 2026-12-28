@@ -5,7 +5,7 @@ from collections.abc import Callable, Container, Iterable
 
 from ordered_set import OrderedSet
 
-from dace import data, dtypes, subsets, symbolic, utils
+from dace import data, dtypes, utils
 from dace.libraries.standard import nodes as stdnodes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState, nodes
@@ -138,41 +138,6 @@ def is_read(sdfg: SDFG, name: str, outside_kernels: bool = False) -> bool:
         if any(name in edge.data.used_arrays(nested.arrays) for edge in nested.all_interstate_edges()):
             return True
     return False
-
-
-def written_in_full(sdfg: SDFG, name: str) -> bool:
-    """One write covers all of ``name``: by subset and by volume (an indirect write covers by subset only)."""
-    desc = sdfg.arrays[name]
-    whole = subsets.Range.from_array(desc)
-    for state in sdfg.states():
-        for node in state.data_nodes():
-            if node.data != name:
-                continue
-            for edge in state.in_edges(node):
-                memlet = edge.data
-                if memlet.is_empty() or memlet.dynamic or memlet.wcr is not None:
-                    continue
-                written = memlet.get_dst_subset(edge, state)
-                if (
-                    written is not None
-                    and written.covers(whole)
-                    and symbolic.equal(memlet.volume, desc.total_size, is_length=False)
-                ):
-                    return True
-    return False
-
-
-def overwritten_before_any_read(sdfg: SDFG) -> OrderedSet[str]:
-    """Host-resident signature arrays nothing reads and one write covers: staging them down is dead work."""
-    return OrderedSet(
-        name
-        for name, desc in sdfg.arrays.items()
-        if not desc.transient
-        and is_array(name, sdfg)
-        and not is_array_stored_on_GPU(sdfg, name)
-        and not is_read(sdfg, name)
-        and written_in_full(sdfg, name)
-    )
 
 
 def is_unoffloadable(desc: data.Data) -> bool:

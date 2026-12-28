@@ -33,6 +33,9 @@ def emulate_device(sdfg: dace.SDFG) -> dace.SDFG:
         for node, _ in nested.all_nodes_recursive():
             if isinstance(node, dace.nodes.MapEntry) and node.map.schedule in dtypes.GPU_SCHEDULES:
                 node.map.schedule = dtypes.ScheduleType.Sequential
+            elif isinstance(node, dace.nodes.LibraryNode):
+                node.schedule = dtypes.ScheduleType.Sequential
+                node.implementation = "pure"
     twins = [
         name
         for name, desc in sdfg.arrays.items()
@@ -105,12 +108,68 @@ def return_after_a_kernel(A: dace.float64[N], B: dace.float64[N], c: dace.int64)
         B[i] = A[i] * 2.0
 
 
+@dace.program
+def overwritten_in_one_arm(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
+    if c > 0:
+        for i in dace.map[0:N]:
+            A[i] = 2.0 * i
+    else:
+        for i in dace.map[0:N]:
+            B[i] = 3.0 * i
+
+
+@dace.program
+def overwritten_in_a_loop_that_may_not_run(A: dace.float64[N], c: dace.int64):
+    for k in range(c):
+        for i in dace.map[0:N]:
+            A[i] = 2.0 * k
+
+
+def reduce_onto_the_old_values() -> dace.SDFG:
+    """``B[i] += sum(T[i, :])``: a reduction without an identity starts from its output."""
+    sdfg = dace.SDFG("reduce_onto_the_old_values")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    sdfg.add_transient("T", [N, N], dace.float64)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    fill.add_mapped_tasklet(
+        "fill", {"i": "0:N", "j": "0:N"}, {"a": Memlet("A[i]")}, "o = a", {"o": Memlet("T[i, j]")}, external_edges=True
+    )
+    state = sdfg.add_state_after(fill, "reduce")
+    reduce = state.add_reduce("lambda x, y: x + y", [1], None)
+    state.add_edge(state.add_read("T"), None, reduce, None, Memlet("T[0:N, 0:N]"))
+    state.add_edge(reduce, None, state.add_write("B"), None, Memlet("B[0:N]"))
+    sdfg.validate()
+    return sdfg
+
+
+def nested_body_writing_a_part() -> dace.SDFG:
+    """A nested SDFG that gets the whole of ``B`` and writes three elements of it."""
+    body = dace.SDFG("body")
+    body.add_array("B", [N], dace.float64)
+    body.add_state("fill").add_mapped_tasklet(
+        "fill", {"i": "0:3"}, {}, "o = i", {"o": Memlet("B[i]")}, external_edges=True
+    )
+    sdfg = dace.SDFG("nested_body_writing_a_part")
+    sdfg.add_array("B", [N], dace.float64)
+    state = sdfg.add_state("call")
+    call = state.add_nested_sdfg(body, {}, {"B"}, symbol_mapping={"N": "N"})
+    state.add_edge(call, "B", state.add_write("B"), None, Memlet("B[0:N]"))
+    sdfg.validate()
+    return sdfg
+
+
 PROGRAMS = {
     "host_write_then_kernel_arm": host_write_then_kernel_arm,
     "host_read_on_an_edge": lambda: host_read_on_an_edge.to_sdfg(simplify=True),
     "host_write_in_a_loop_arm": lambda: host_write_in_a_loop_arm.to_sdfg(simplify=True),
     "break_after_host_read": lambda: break_after_host_read.to_sdfg(simplify=True),
     "return_after_a_kernel": lambda: return_after_a_kernel.to_sdfg(simplify=True),
+    # Reproducers (never remove): the copy-in of an array the device seemed to overwrite was skipped (#2553)
+    "overwritten_in_one_arm": lambda: overwritten_in_one_arm.to_sdfg(simplify=True),
+    "overwritten_in_a_loop_that_may_not_run": lambda: overwritten_in_a_loop_that_may_not_run.to_sdfg(simplify=True),
+    "reduce_onto_the_old_values": reduce_onto_the_old_values,
+    "nested_body_writing_a_part": nested_body_writing_a_part,
 }
 
 
@@ -132,8 +191,9 @@ def test_the_offloaded_program_computes_what_the_original_computes(program, c):
     got = {name: value.copy() for name, value in inputs.items()}
     names = {name for name in want if name in reference.sdfg.arglist()}
 
-    reference(**{name: want[name] for name in names}, c=c, N=LENGTH)
-    offloaded(**{name: got[name] for name in names}, c=c, N=LENGTH)
+    for program_run, arrays in ((reference, want), (offloaded, got)):
+        values = {**{name: arrays[name] for name in names}, "c": c, "N": LENGTH}
+        program_run(**{name: value for name, value in values.items() if name in program_run.sdfg.arglist()})
 
     for name in names:
         np.testing.assert_array_equal(got[name], want[name], err_msg=name)

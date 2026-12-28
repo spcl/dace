@@ -143,12 +143,10 @@ class CopyPlan:
     side writes once, at the SDFG's entry.
     """
 
-    __slots__ = ("copies", "sdfg", "skip_copy_in")
+    __slots__ = ("copies", "sdfg")
 
     def __init__(self, sdfg: SDFG) -> None:
         self.sdfg = sdfg
-        # Read before renaming moves the accesses onto the twins.
-        self.skip_copy_in = helpers.overwritten_before_any_read(sdfg)
         self.copies: list[Copy] = []
 
     def add(
@@ -167,11 +165,7 @@ class CopyPlan:
             names = OrderedSet(
                 name
                 for name in copy.names
-                if not (copy.to_gpu and name in self.skip_copy_in)
-                and (
-                    helpers.is_array_stored_on_GPU(sdfg, name) != copy.to_gpu
-                    or helpers.twin_name(sdfg, name) in written
-                )
+                if helpers.is_array_stored_on_GPU(sdfg, name) != copy.to_gpu or helpers.twin_name(sdfg, name) in written
             )
             constant = OrderedSet(
                 name for name in names if name not in written and helpers.twin_name(sdfg, name) not in written

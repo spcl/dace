@@ -613,21 +613,6 @@ def test_a_device_copy_is_hoisted_above_the_states_that_do_not_touch_the_array()
     )
 
 
-def test_an_array_the_device_overwrites_is_not_staged_down():
-    """Here the second map writes ALL of ``B`` and nothing reads it first, so there is no stage-down to
-    place at all, and in particular none between the two device states."""
-    sdfg = device_map_state_sdfg(host_writer_between=False)
-    ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
-
-    order = states_in_execution_order(sdfg)
-    device_at = [index for index, state in enumerate(order) if holds_device_map(state)]
-    assert len(device_at) == 2, f"expected both maps on the device, got {[s.label for s in order]}"
-    staged = [index for index, state in enumerate(order) if writes_container(state, "B_gpu")]
-    assert all(index in device_at for index in staged), (
-        f"B was staged down although the device writes all of it: {[s.label for s in order]}"
-    )
-
-
 def test_a_device_copy_stays_below_a_host_state_that_writes_the_array():
     """The hoist is only free where the array is untouched -- a host writer keeps the copy below it."""
     sdfg = device_map_state_sdfg(host_writer_between=True)
@@ -1035,7 +1020,6 @@ def test_offloading_refuses_control_flow_that_raising_leaves_unstructured() -> N
 
 if __name__ == "__main__":
     test_a_device_copy_is_hoisted_above_the_states_that_do_not_touch_the_array()
-    test_an_array_the_device_overwrites_is_not_staged_down()
     test_a_device_copy_stays_below_a_host_state_that_writes_the_array()
     test_a_never_written_input_is_not_copied_back_to_the_host()
     test_a_container_nothing_touches_is_left_where_it_started()
