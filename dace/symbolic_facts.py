@@ -6,7 +6,7 @@ Z3 answers the questions, see ``dace.symbolic_solver``.
 
 import enum
 import functools
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, NamedTuple, TypeVar, cast
 
 import networkx as nx
@@ -44,7 +44,7 @@ class Relation(NamedTuple):
     lhs: sympy.Expr
     rhs: sympy.Expr
 
-    def replaced(self, mapping: Mapping[str, sympy.Expr]) -> "Relation":
+    def replaced(self, mapping: dict[str, sympy.Expr]) -> "Relation":
         """This relation with names replaced on both sides, as ``symbolic.replace_symbols`` does."""
         lhs, rhs = (sympy.sympify(symbolic.replace_symbols(side, mapping)) for side in (self.lhs, self.rhs))
         return Relation(self.kind, lhs, rhs)

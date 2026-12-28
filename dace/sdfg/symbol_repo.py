@@ -174,7 +174,7 @@ class SymbolRepo:
         self.predicates.pop(name, None)
         del self.types[name]
 
-    def replace(self, names: Mapping[str, str], replacements: Mapping[str, sympy.Basic], check: bool = False) -> None:
+    def replace(self, names: Mapping[str, str], replacements: dict[str, sympy.Basic], check: bool = False) -> None:
         """Replaces names.
 
         A renamed name keeps its declaration. If the new name is declared already, it keeps its type and gains the

@@ -115,7 +115,7 @@ class AffineSMemlet(SeparableMemletPattern):
 
         self.param = None
         self.paramind = None
-        self.multiplier = None
+        self.mult = None
         self.add_min = None
         self.add_max = None
         self.constant_min = None
@@ -163,7 +163,7 @@ class AffineSMemlet(SeparableMemletPattern):
                     return False  # A parameter must match
                 if self.param is not None and param != self.param:
                     return False  # There can only be one parameter
-                if self.multiplier is not None and multiplier != self.multiplier:
+                if self.mult is not None and multiplier != self.mult:
                     return False  # Multiplier must be the same
 
                 self.param = param

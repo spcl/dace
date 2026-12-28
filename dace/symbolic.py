@@ -173,7 +173,7 @@ class symbol(sympy.Symbol):
         _subs
         """
         try:
-            # Compare DaCe symbols by name
+            # Compare DaCe symbols by name rather than type/assumptions
             if self.name == old.name:
                 return new
             return None
@@ -2703,9 +2703,10 @@ def symbol_replacements(
     return result or None
 
 
-def replace_symbols(expr: Any, replacements: Mapping[str, sympy.Basic] | None) -> Any:
+def replace_symbols(expr: Any, replacements: dict[str, sympy.Basic] | None) -> Any:
     """
-    Replaces the symbols of an expression named in ``replacements`` (see ``symbol_replacements``), all at once.
+    Replaces the symbols of an expression named in ``replacements`` (see ``symbol_replacements``), all at once and
+    whatever their types.
 
     :param expr: The expression, or a non-symbolic value, which is returned as is.
     :param replacements: Expressions to replace the symbols with, by symbol name, or None.
