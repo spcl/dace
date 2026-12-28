@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Shared-memory write detection of :class:`DefaultSharedMemorySync`."""
 
+import pytest
+
 import dace
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
@@ -342,6 +344,85 @@ def _sync_tasklets(sdfg: dace.SDFG) -> int:
     return sum(isinstance(n, Sync) and n.scope == SyncScope.BLOCK for n, _ in sdfg.all_nodes_recursive())
 
 
+def lanes_staging_in_a_loop(read: str, extra: str = "") -> tuple[dace.SDFG, dace.SDFG]:
+    """A kernel loop whose first lanes fill shared memory ``s`` and whose second lanes read ``s[read]`` into global
+    memory, so only the next iteration's fill follows the reads. ``extra`` adds a barrier ``after`` the readers, or in
+    a state of its own ``before`` the fill, always or in a ``branch``."""
+    inner = dace.SDFG("staged_loop")
+    inner.add_array("s", [33], dace.float64, dace.StorageType.GPU_Shared, transient=True)
+    inner.add_array("g", [32], dace.float64, dace.StorageType.GPU_Global)
+    loop = LoopRegion("step", "i < 4", "i", "i = 0", "i = i + 1")
+    inner.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    fill_entry, fill_exit = body.add_map("fill", {"t": "0:32"}, schedule=dace.ScheduleType.GPU_ThreadBlock)
+    fill = body.add_tasklet("fill", {}, {"_o"}, "_o = t")
+    body.add_nedge(fill_entry, fill, dace.Memlet())
+    s = body.add_access("s")
+    body.add_memlet_path(fill, fill_exit, s, src_conn="_o", memlet=dace.Memlet("s[t]"))
+    use_entry, use_exit = body.add_map("use", {"u": "0:32"}, schedule=dace.ScheduleType.GPU_ThreadBlock)
+    use = body.add_tasklet("use", {"_i"}, {"_o"}, "_o = _i")
+    body.add_memlet_path(s, use_entry, use, dst_conn="_i", memlet=dace.Memlet(f"s[{read}]"))
+    g = body.add_write("g")
+    body.add_memlet_path(use, use_exit, g, src_conn="_o", memlet=dace.Memlet("g[u]"))
+    if extra in ("before", "branch"):
+        region = loop
+        if extra == "branch":
+            choice = ConditionalBlock("sometimes")
+            loop.add_node(choice, is_start_block=True)
+            loop.add_edge(choice, body, dace.InterstateEdge())
+            region = ControlFlowRegion("arm", sdfg=inner)
+            choice.add_branch(CodeBlock("i > 2"), region)
+            head = region.add_state("head", is_start_block=True)
+        else:
+            head = loop.add_state_before(body, "head", is_start_block=True)
+        head.add_node(Sync("before_fill", scope=SyncScope.BLOCK))
+    if extra == "after":
+        sync = Sync("after_use", scope=SyncScope.BLOCK)
+        body.add_node(sync)
+        body.add_nedge(use_exit, sync, dace.Memlet())
+        body.add_nedge(sync, g, dace.Memlet())
+    sdfg = dace.SDFG("staged_kernel")
+    sdfg.add_array("g", [32], dace.float64, dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    kentry, kexit = state.add_map("kernel", {"b": "0:1"}, schedule=dace.ScheduleType.GPU_Device)
+    nested = state.add_nested_sdfg(inner, {}, {"g"}, symbol_mapping={})
+    state.add_nedge(kentry, nested, dace.Memlet())
+    state.add_memlet_path(nested, kexit, state.add_write("g"), src_conn="g", memlet=dace.Memlet("g[0:32]"))
+    return sdfg, inner
+
+
+def barriers_after(sdfg: dace.SDFG) -> list[str]:
+    """The maps a barrier follows."""
+    return sorted(
+        edge.src.map.label
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, Sync)
+        for edge in state.in_edges(node)
+        if isinstance(edge.src, dace.nodes.MapExit)
+    )
+
+
+# Reproducer (never remove): the next iteration of a kernel loop overwrote shared memory that slower threads were still
+# reading (gpu-codegen review F8, cf795bd247)
+@pytest.mark.parametrize("extra", ("", "branch"), ids=("none", "barrier in a branch"))
+def test_lanes_reading_what_the_next_iteration_overwrites_are_followed_by_a_barrier(extra):
+    sdfg, _ = lanes_staging_in_a_loop("u + 1", extra)
+    DefaultSharedMemorySync().apply_pass(sdfg, {})
+    assert barriers_after(sdfg) == ["fill", "use"]
+
+
+@pytest.mark.parametrize(
+    "read, extra, barriers",
+    (("u", "", ["fill"]), ("u + 1", "after", ["fill", "use"]), ("u + 1", "before", ["fill"])),
+    ids=("own element", "barrier follows", "barrier starts the body"),
+)
+def test_no_second_barrier_for_lanes_that_need_none(read, extra, barriers):
+    """Each thread overwrites only what it read itself, or a barrier already separates the reads from the next fill."""
+    sdfg, _ = lanes_staging_in_a_loop(read, extra)
+    DefaultSharedMemorySync().apply_pass(sdfg, {})
+    assert barriers_after(sdfg) == barriers
+
+
 def test_plain_collaborative_write_is_synchronized():
     sdfg, _ = _kernel_writing_shared("smem_plain_write", {}, {"_o"}, "_o")
     DefaultSharedMemorySync().apply_pass(sdfg, None)
@@ -379,6 +460,11 @@ if __name__ == "__main__":
     test_a_reader_in_a_later_state_inside_the_kernel_keeps_the_barrier()
     test_an_interstate_edge_reading_the_published_array_keeps_the_barrier()
     test_a_branch_condition_reading_the_published_array_keeps_the_barrier()
+    for extra in ("", "branch"):
+        test_lanes_reading_what_the_next_iteration_overwrites_are_followed_by_a_barrier(extra)
+    test_no_second_barrier_for_lanes_that_need_none("u", "", ["fill"])
+    test_no_second_barrier_for_lanes_that_need_none("u + 1", "after", ["fill", "use"])
+    test_no_second_barrier_for_lanes_that_need_none("u + 1", "before", ["fill"])
     test_plain_collaborative_write_is_synchronized()
     test_memory_engine_load_is_not_synchronized()
     test_mbarrier_initialization_is_not_synchronized()

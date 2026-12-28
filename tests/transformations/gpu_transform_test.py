@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.transformation.dataflow import GPUTransformLocalStorage
+from dace.transformation.dataflow import GPUTransformLocalStorage, GPUTransformMap
 from dace.transformation.interstate import GPUTransformSDFG
 
 
@@ -353,6 +353,49 @@ def test_gpu_transform_sdfg_offloads_like_apply_gpu_transformations():
     assert schedules[0] == schedules[1] and str(dace.ScheduleType.GPU_Device) in schedules[0]
 
 
+def blocks_reversed_through_a_buffer(sequential_innermaps: bool) -> dace.SDFG:
+    """``B[b + i] = 2 * (A[b + 7 - i] + 1)`` in blocks of eight: one map fills ``buf``, another drains it reversed."""
+    sdfg = dace.SDFG(f"shared_buffer_{sequential_innermaps}")
+    sdfg.add_array("A", [64], dace.float64)
+    sdfg.add_array("B", [64], dace.float64)
+    sdfg.add_transient("buf", [8], dace.float64)
+    state = sdfg.add_state()
+    entry, leave = state.add_map("blocks", {"b": "0:64:8"})
+    fill_entry, fill_exit = state.add_map("fill", {"i": "0:8"})
+    drain_entry, drain_exit = state.add_map("drain", {"i": "0:8"})
+    fill = state.add_tasklet("fill", {"a"}, {"o"}, "o = a + 1")
+    drain = state.add_tasklet("drain", {"a"}, {"o"}, "o = a * 2")
+    buf = state.add_access("buf")
+    state.add_memlet_path(state.add_read("A"), entry, fill_entry, fill, dst_conn="a", memlet=dace.Memlet("A[b + i]"))
+    state.add_memlet_path(fill, fill_exit, buf, src_conn="o", memlet=dace.Memlet("buf[i]"))
+    state.add_memlet_path(buf, drain_entry, drain, dst_conn="a", memlet=dace.Memlet("buf[7 - i]"))
+    state.add_memlet_path(drain, drain_exit, leave, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[b + i]"))
+    options = {"sequential_innermaps": sequential_innermaps}
+    assert sdfg.apply_transformations(GPUTransformMap, options=options) == 1
+    return sdfg
+
+
+# Reproducer (never remove): GPUTransformMap put a buffer that two thread-block maps share in registers, one copy per
+# thread, and the kernel wrote zeros (1.2.0 too)
+@pytest.mark.parametrize("sequential_innermaps", (False, True))
+def test_a_buffer_is_a_register_only_if_one_thread_walks_it(sequential_innermaps):
+    sdfg = blocks_reversed_through_a_buffer(sequential_innermaps)
+    maps = {n.map.schedule for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)}
+    storages = {d.storage for s in sdfg.all_sdfgs_recursive() for name, d in s.arrays.items() if name.endswith("buf")}
+    inner = dace.ScheduleType.Sequential if sequential_innermaps else dace.ScheduleType.GPU_ThreadBlock
+    assert maps == {dace.ScheduleType.GPU_Device, inner}
+    assert (storages == {dace.StorageType.Register}) == sequential_innermaps, storages
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("sequential_innermaps", (False, True))
+def test_a_buffer_shared_by_the_maps_in_a_kernel_keeps_its_values(sequential_innermaps):
+    sdfg = blocks_reversed_through_a_buffer(sequential_innermaps)
+    a, b = np.arange(64.0), np.zeros(64)
+    sdfg(A=a, B=b)
+    assert np.array_equal(b, 2 * (a.reshape(8, 8)[:, ::-1].ravel() + 1))
+
+
 if __name__ == "__main__":
     test_scalar_to_symbol_in_nested_sdfg()
     test_write_subset()
@@ -371,3 +414,6 @@ if __name__ == "__main__":
     test_gpu_local_storage_of_a_nested_sdfg_row()
     test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output()
     test_gpu_transform_sdfg_offloads_like_apply_gpu_transformations()
+    for sequential in [False, True]:
+        test_a_buffer_is_a_register_only_if_one_thread_walks_it(sequential)
+        test_a_buffer_shared_by_the_maps_in_a_kernel_keeps_its_values(sequential)

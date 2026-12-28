@@ -73,13 +73,19 @@ namespace dace {
             struct ScanProduct {
                 __device__ __forceinline__ T operator()(const T &a, const T &b) const { return a * b; }
             };
+            // A NaN never wins, whichever side it is on: CUB groups the elements freely, and an order that keeps the
+            // later operand would forget the extreme before a NaN.
             template <typename T>
             struct ScanMin {
-                __device__ __forceinline__ T operator()(const T &a, const T &b) const { return a < b ? a : b; }
+                __device__ __forceinline__ T operator()(const T &a, const T &b) const {
+                    return (b < a || a != a) ? b : a;
+                }
             };
             template <typename T>
             struct ScanMax {
-                __device__ __forceinline__ T operator()(const T &a, const T &b) const { return a > b ? a : b; }
+                __device__ __forceinline__ T operator()(const T &a, const T &b) const {
+                    return (a < b || a != a) ? b : a;
+                }
             };
 
             //: Block-wide collective scan of ``m`` elements, read ``si`` and written ``so`` apart, the carry entering

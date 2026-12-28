@@ -249,6 +249,45 @@ def test_the_twin_of_an_array_keeps_its_offset():
     assert_same_values(sdfg, {"A": (LENGTH,), "B": (LENGTH,)}, device_arguments=False)
 
 
+@dace.program
+def adds_an_optional_array_twice(A: dace.float64[LENGTH] | None, B: dace.float64[LENGTH]):
+    if A is not None:
+        B[:] = B + 2 * A
+    for _ in range(2):
+        B[:] = B * 2
+        if A is not None:
+            A[:] = A + B
+
+
+# Reproducer (never remove): an absent optional argument was copied to the device, also on the path without its guard
+# (offload review E6)
+def test_an_optional_argument_is_copied_only_if_it_is_there():
+    sdfg = adds_an_optional_array_twice.to_sdfg(simplify=True)
+    sdfg.apply_gpu_transformations()
+    copying = [
+        state for state in sdfg.states() for edge in state.edges() if {edge.src.label, edge.dst.label} == {"A", "A_gpu"}
+    ]
+    assert copying
+    for state in copying:
+        choice = state.parent_graph.parent_graph
+        assert isinstance(choice, ConditionalBlock), f"{state} copies A unasked"
+        assert [condition.as_string for condition, _ in choice.branches] == ["(A is not None)"]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("present", (True, False))
+def test_a_program_runs_without_its_optional_argument(present: bool):
+    a = np.arange(LENGTH, dtype=np.float64) if present else None
+    b = np.ones(LENGTH)
+    want_a, want_b = copy.deepcopy(a), b.copy()
+    adds_an_optional_array_twice.f(want_a, want_b)
+    sdfg = adds_an_optional_array_twice.to_sdfg(simplify=True)
+    sdfg.apply_gpu_transformations()
+    sdfg(A=a, B=b)
+    assert np.array_equal(b, want_b)
+    assert not present or np.array_equal(a, want_a)
+
+
 if __name__ == "__main__":
     test_an_early_return_hands_back_what_the_host_wrote()
     test_a_host_write_between_two_kernels_reaches_the_device()
@@ -260,3 +299,6 @@ if __name__ == "__main__":
     test_a_buffer_that_thread_blocks_share_is_no_register()
     test_the_twin_of_a_view_keeps_its_strides()
     test_the_twin_of_an_array_keeps_its_offset()
+    test_an_optional_argument_is_copied_only_if_it_is_there()
+    test_a_program_runs_without_its_optional_argument(True)
+    test_a_program_runs_without_its_optional_argument(False)

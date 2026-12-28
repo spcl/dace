@@ -63,5 +63,37 @@ def test():
     assert np.max(BETA) == BETA_MAX[0]
 
 
+# Reproducer (never remove): the device's ::max dropped a NaN that the accumulator already held, where the loop
+# ``m = max(m, x)`` and the CPU keep it (viterbi's NaN test)
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [dace.float32, dace.float64])
+@pytest.mark.parametrize("op", ["min", "max"])
+def test_a_nan_in_the_accumulator_stays(op: str, dtype: dace.typeclass):
+    import cupy
+
+    sdfg = dace.SDFG(f"nan_accumulator_{op}_{dtype.to_string()}")
+    for name, size in (("A", 64), ("m", 2)):
+        sdfg.add_array(name, [size], dtype, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "fold",
+        {"i": "0:64"},
+        {"a": dace.Memlet("A[i]")},
+        "o = a",
+        {"o": dace.Memlet("m[i % 2]", wcr=f"lambda x, y: {op}(x, y)")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    values = np.arange(1, 65, dtype=dtype.type)
+    values[7] = np.nan
+    m = cupy.array([np.nan, 5], dtype=dtype.type)
+    sdfg(A=cupy.asarray(values), m=m)
+    assert np.isnan(m.get()[0]), "the NaN in the accumulator is gone"
+    assert m.get()[1] == (2 if op == "min" else 64), "a NaN element must not win"
+
+
 if __name__ == "__main__":
     test()
+    for op in ("min", "max"):
+        for dtype in (dace.float32, dace.float64):
+            test_a_nan_in_the_accumulator_stays(op, dtype)

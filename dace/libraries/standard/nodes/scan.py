@@ -1587,9 +1587,15 @@ def block_value_scan(
 ) -> str:
     """:func:`block_scan_code` of a scalar op, ``src`` read ``si`` and ``dst`` written ``so`` apart."""
     seed_value = "__bs_pad"
+    element = f"({src})[__bs_g * ({si})]"
+    infinities = {ScanOp.MIN: "INFINITY", ScanOp.MAX: "-INFINITY"}
+    if node.op in infinities and ctype in [dtype.ctype for dtype in dtypes.FLOAT_TYPES]:
+        # A NaN element never wins, but the fold keeps one on its left, where CUB's grouping can put it. Folded into
+        # the neutral element first, none reaches the tree.
+        element = f"__bs_op_t()(static_cast<{ctype}>({infinities[node.op]}), {element})"
     body = block_scan_code(
         ctype,
-        f"({src})[__bs_g * ({si})]",
+        element,
         seed_value,
         block_reduce.FOLDS[dtypes.ReductionType[node.op.value.capitalize()]].format(a="__fold_l", b="__fold_r"),
         seed_value,

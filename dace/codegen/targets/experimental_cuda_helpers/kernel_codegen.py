@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Kernel code generation helpers of the experimental CUDA/HIP generator: launch geometry, thread and block
-indices, shared memory, memory pool release and CMake options. The legacy ``cuda.py`` stays as on main."""
+indices, shared memory and CMake options. The legacy ``cuda.py`` stays as on main."""
 
 import functools
 import re
@@ -9,12 +9,10 @@ import warnings
 from typing import Any, NamedTuple
 
 import sympy
-from ordered_set import OrderedSet
 
 import dace
 from dace import data as dt
 from dace import dtypes, subsets, symbolic
-from dace import graphlib as nx
 from dace.codegen import common, compiler_family, cppunparse, cuda_arch
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import make_absolute
@@ -38,7 +36,6 @@ from dace.sdfg import (
     nodes,
 )
 from dace.transformation import gpu_helpers
-from dace.transformation.passes import analysis as ap
 from dace.transformation.passes import gpu_shared_memory
 
 
@@ -327,83 +324,6 @@ def gpu_cmake_options() -> list[str]:
     # own default host compiler, and host and device objects then disagree on the ABI.
     options.append(f'-DCUDA_HOST_COMPILER="{make_absolute(compiler_family.host_compiler())}"')
     return options
-
-
-def compute_pool_release(top_sdfg: SDFG, pool_release: dict) -> bool:
-    """Record in ``pool_release`` where each pooled array is last used and released, as
-    ``(sdfg, name) -> (state, terminator nodes)``; an empty terminator set means the end of the state.
-
-    :returns: whether any SDFG in the hierarchy has pooled arrays.
-    """
-    has_pool = False
-    reachability = access_nodes = None
-    for sdfg in top_sdfg.all_sdfgs_recursive():
-        pooled = pooled_transients(sdfg)
-        if not pooled:
-            continue
-        has_pool = True
-        # Only a program-long array is released early: a persistent one lives on across calls, and an external
-        # one is not ours to free
-        pooled = OrderedSet(a for a in pooled if sdfg.arrays[a].lifetime == dtypes.AllocationLifetime.Global)
-        if reachability is None:
-            reachability = ap.StateReachability().apply_pass(top_sdfg, {})
-            access_nodes = ap.FindAccessStates().apply_pass(top_sdfg, {})
-        record_pool_releases(sdfg, pooled, reachability[sdfg.cfg_id], access_nodes[sdfg.cfg_id], pool_release)
-    return has_pool
-
-
-def record_pool_releases(
-    sdfg: SDFG, pooled: OrderedSet, reachable: dict, access_sets: dict, pool_release: dict
-) -> None:
-    """Release every array of ``pooled`` after the last state that accesses it, or else at the end of ``sdfg``."""
-    for state in sdfg.states():
-        # Arrays no state reachable from this one accesses are released in this one. A state in a loop reaches
-        # itself, so an array its body uses is not released inside the loop, where the next iteration needs it.
-        last_state_arrays = OrderedSet(
-            s for s in access_sets if s in pooled and state in access_sets[s] and not access_sets[s] & reachable[state]
-        )
-        for aname in last_state_arrays:
-            pool_release[(sdfg, aname)] = release_point(state, aname)
-    unfreed = OrderedSet(arr for arr in pooled if (sdfg, arr) not in pool_release)
-    if unfreed:
-        sink = single_sink_state(sdfg)
-        for arr in unfreed:
-            pool_release[(sdfg, arr)] = (sink, OrderedSet())
-
-
-def pooled_transients(sdfg: SDFG) -> OrderedSet:
-    return OrderedSet(
-        aname
-        for aname, arr in sdfg.arrays.items()
-        if isinstance(arr, (dt.Array, dt.Scalar, dt.Structure)) and arr.pool is True and arr.transient
-    )
-
-
-def release_point(state: SDFGState, aname: str) -> tuple[SDFGState, OrderedSet]:
-    """Where a pooled array last used in ``state`` is released: after the nodes reading the access node that
-    every other access of it reaches, or, without one or inside a scope, at the end of the state."""
-    ans = [an for an in state.data_nodes() if an.data == aname]
-    terminator = next(
-        (an1 for an1 in ans if all(nx.has_path(state.nx, an2, an1) for an2 in ans if an2 is not an1)), None
-    )
-    if terminator is None or state.entry_node(terminator) is not None:
-        return state, OrderedSet()
-    return state, OrderedSet(
-        state.exit_node(e.dst) if isinstance(e.dst, nodes.EntryNode) else e.dst for e in state.out_edges(terminator)
-    )
-
-
-def single_sink_state(sdfg: SDFG) -> SDFGState:
-    """The one sink state of ``sdfg``, joining several sinks into a new one."""
-    sinks = sdfg.sink_nodes()
-    if not sinks:
-        raise ValueError("End state not found when trying to free pooled memory")
-    if len(sinks) == 1:
-        return sinks[0]
-    sink = sdfg.add_state()
-    for s in sinks:
-        sdfg.add_edge(s, sink)
-    return sink
 
 
 def flat_thread_id(block_dims) -> str:

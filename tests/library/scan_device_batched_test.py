@@ -127,6 +127,25 @@ def test_a_symbolic_segmented_scan_rejects_invalid_shapes_before_writing():
         np.testing.assert_array_equal(cupy.asnumpy(device_out), expected)
 
 
+# Reproducer (never remove): the device scans kept the later operand on a NaN and forgot the extreme before it
+# (max of 5, NaN, 1 went on with 1; found in the NaN review for 1.2.2)
+@pytest.mark.gpu
+@pytest.mark.parametrize("op", [ScanOp.MIN, ScanOp.MAX])
+def test_a_nan_does_not_reset_a_running_extreme(op: ScanOp):
+    import cupy
+
+    def step(held, new):
+        better = new < held if op is ScanOp.MIN else held < new
+        return new if better else held
+
+    length = 3 * 4096 + 5
+    values = np.random.default_rng(7).uniform(-1.0, 1.0, size=length)
+    values[100::97] = np.nan
+    device_out = cupy.zeros(length, dtype=np.float64)
+    strided_device_scan(f"nan_scan_{op.value}", length, op)(x=cupy.asarray(values), a=device_out, K=2)
+    assert np.array_equal(cupy.asnumpy(device_out), residue_class_oracle(values, 2, step))
+
+
 if __name__ == "__main__":
     test_cpf_renders_the_strided_device_scan_self_contained()
     for stride in (1, 3, 8):
@@ -137,3 +156,5 @@ if __name__ == "__main__":
     for length, rows in ((8, 0), (8, -2), (8, 3)):
         test_a_static_segmented_scan_rejects_an_invalid_shape_early(length, rows)
     test_a_symbolic_segmented_scan_rejects_invalid_shapes_before_writing()
+    test_a_nan_does_not_reset_a_running_extreme(ScanOp.MIN)
+    test_a_nan_does_not_reset_a_running_extreme(ScanOp.MAX)
