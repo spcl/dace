@@ -1879,8 +1879,6 @@ def _multi_slot_liftable(matched: list[_Scan]) -> bool:
 def _rewrite_multi_slot(parent: ControlFlowRegion, loop: LoopRegion, matched: list[_Scan], sdfg: SDFG):
     """One delta-build Scan plus seed-add per independent slot sharing the loop body."""
 
-    out_name = matched[0].out_name
-    out_desc = sdfg.arrays[out_name]
     trip = _trip(matched[0].iter_start, matched[0].iter_end, SymbolResolver().facts_at(parent))
 
     slots: list[tuple] = []
@@ -1888,17 +1886,18 @@ def _rewrite_multi_slot(parent: ControlFlowRegion, loop: LoopRegion, matched: li
         # Walk forward from this slot's scan-update tasklet to its write access.
         chain = _collect_output_chain(info.body_state, info.scan_update_tasklet, info.out_conn)
         write_an = chain[-1] if chain else None
+        dtype = sdfg.arrays[info.out_name].dtype
         delta_buf, _ = sdfg.add_array(
-            f"{_DELTA_BUF_PREFIX}{out_name}", [trip], out_desc.dtype, transient=True, find_new_name=True
+            f"{_DELTA_BUF_PREFIX}{info.out_name}", [trip], dtype, transient=True, find_new_name=True
         )
         _mutate_body_to_delta_buffer(info, delta_buf, write_an=write_an)
         slots.append((info, delta_buf))
 
-    # The body is now a pure delta-build; slots sharing an op ride one multi-chain Scan, mixed ops split by op.
+    # The body is now a pure delta-build; slots sharing carrier and op ride one multi-chain Scan.
     out_edges = list(parent.out_edges(loop))
-    groups: dict[ScanOp, list[tuple]] = {}
+    groups: dict[tuple[str, ScanOp], list[tuple]] = {}
     for info, delta_buf in slots:
-        groups.setdefault(info.op, []).append((info, delta_buf))
+        groups.setdefault((info.out_name, info.op), []).append((info, delta_buf))
     prev: ControlFlowBlock = loop
     for group in groups.values():
         s_scan = parent.add_state(loop.label + "_scan")
@@ -2388,7 +2387,7 @@ def _build_subset(desc: data.Array, scan_axis: int, scan_expr, other_indices: li
 
 
 def _emit_multi_chain_scan(state: SDFGState, sdfg: SDFG, group: list[tuple], trip: Any):
-    """One multi-chain Scan for same-op slots sharing the body."""
+    """One multi-chain Scan for the same-op slots of one carrier."""
     node = Scan(name=f"{state.label}_op", op=group[0][0].op, exclusive=False, chains=len(group))
     state.add_node(node)
     out_write = state.add_write(group[0][0].out_name)

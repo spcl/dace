@@ -121,9 +121,30 @@ def test_a_recurrence_stored_at_an_index_assigned_in_the_loop_stays():
     check(bound_target, reference, {"N": 7}, x=random(0, 7), idx=rows(), a=random(1, 14))
 
 
+@dace.program
+def two_carriers_with_slots(x: dace.float64[N], a: dace.float64[N, 2], b: dace.float64[N]):
+    for i in range(1, N):
+        a[i, 0] = a[i - 1, 0] + x[i]
+        a[i, 1] = a[i - 1, 1] + 2 * x[i]
+        b[i] = b[i - 1] + 3 * x[i]
+
+
+# Reproducer (never remove): one multi-chain scan wrote every carrier into the first one's access node,
+# InvalidSDFGEdgeError (canonicalize review scans-3)
+def test_slots_of_one_array_and_a_second_array_lift_apart():
+    def reference(x, a, b):
+        for i in range(1, len(x)):
+            a[i, 0] = a[i - 1, 0] + x[i]
+            a[i, 1] = a[i - 1, 1] + 2 * x[i]
+            b[i] = b[i - 1] + 3 * x[i]
+
+    assert check(two_carriers_with_slots, reference, {"N": 7}, x=random(0, 7), a=random(1, 7, 2), b=random(2, 7)) == 2
+
+
 if __name__ == "__main__":
     test_split_recurrences_keep_a_factor_filled_before_the_loop()
     test_an_operand_index_assigned_in_the_loop_stays_per_iteration()
     test_a_shifted_operand_assigned_in_the_loop_stays_per_iteration()
     test_an_accumulated_element_picked_in_the_loop_runs()
     test_a_recurrence_stored_at_an_index_assigned_in_the_loop_stays()
+    test_slots_of_one_array_and_a_second_array_lift_apart()
