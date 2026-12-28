@@ -1,13 +1,13 @@
 """pytest entry point for the probe suite: one test per probe, each run in its own subprocess so that a crash
 or hang in generated code fails one test instead of the session.
 
-    pytest probe_test.py                            # everything (30 to 60 minutes)
+    pytest probe_test.py                            # everything (about 11 minutes with two jobs of run_probes.py, longer here)
     pytest probe_test.py -k "rv_"                   # only the probes derived from code reading
     PROBE_FRONTEND=classic pytest probe_test.py     # same probes through the classic frontend
 
 ``expected_failures.txt`` lists the probes that are known to fail, with their status and the work package of
 ``doc/frontend/fix-plan.md`` that owns them. They are strict expected failures: a probe that starts to pass fails the
-run until its line is deleted.
+run until its line is deleted. Only the status ``flaky`` (a data race) allows both outcomes.
 """
 import os
 import sys
@@ -48,7 +48,8 @@ def _cases():
     for module, name in PROBES:
         marks = []
         if name in EXPECTED_FAILURES and not CLASSIC:
-            marks.append(pytest.mark.xfail(strict=True, reason='%s, owner: %s' % EXPECTED_FAILURES[name]))
+            status, owner = EXPECTED_FAILURES[name]
+            marks.append(pytest.mark.xfail(strict=status != 'flaky', reason='%s, owner: %s' % (status, owner)))
         category = harness.REGISTRY[name].category.replace('.', '_')
         yield pytest.param(module, name, marks=marks, id='%s.%s' % (category, name))
 
@@ -58,7 +59,7 @@ def test_expected_failures_exist():
     assert set(EXPECTED_FAILURES) <= {name for _, name in PROBES}
 
 
-@pytest.mark.parametrize('module,name', _cases())
+@pytest.mark.parametrize('module,name', list(_cases()))
 def test_probe(module, name):
     r = run_one(module, name, CLASSIC, timeout=TIMEOUT)
     if r['status'] == 'skipped':
