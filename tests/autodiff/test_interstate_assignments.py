@@ -299,18 +299,20 @@ def test_interstate_symbolic_loop_bound():
 
 @pytest.mark.autodiff
 def test_interstate_assignment_separate_sdfgs():
-    """Interstate assignment replay works in top-level separate_sdfgs=True mode."""
+    """Replay assignments both entering and inside a loop with separate forward and backward SDFGs."""
     sdfg = dace.SDFG("interstate_separate")
     sdfg.add_array("idx", [N], dace.int32)
     sdfg.add_array("x", [N], dace.float64)
     sdfg.add_array("y", [N], dace.float64)
     sdfg.add_array("loss", [1], dace.float64)
 
+    start = sdfg.add_state("start", is_start_block=True)
     loop = LoopRegion("loop_i", f"i < {N}", "i", "i = 0", "i = i + 1")
-    sdfg.add_node(loop, is_start_block=True)
+    sdfg.add_node(loop)
+    sdfg.add_edge(start, loop, dace.InterstateEdge(assignments={"last": str(N - 1)}))
     s1 = loop.add_state("assign_src", is_start_block=True)
     s2 = loop.add_state("compute")
-    loop.add_edge(s1, s2, dace.InterstateEdge(assignments={"k": "idx[i]"}))
+    loop.add_edge(s1, s2, dace.InterstateEdge(assignments={"k": "idx[last - i]"}))
 
     sq = s2.add_tasklet("sq", {"a"}, {"b"}, "b = a * a")
     s2.add_edge(s2.add_read("x"), None, sq, "a", dace.Memlet("x[k]"))
@@ -355,6 +357,7 @@ def test_interstate_assignment_separate_sdfgs():
     }
     bwd_sdfg(**bwd_args)
 
+    assert np.allclose(y, x[idx[::-1]] ** 2)
     assert np.allclose(loss, np.sum(x[idx] ** 2))
     assert np.allclose(gradient_x, 2.0 * x)
 

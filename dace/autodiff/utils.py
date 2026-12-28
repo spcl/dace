@@ -5,6 +5,7 @@ import copy
 import inspect
 import numbers
 import re
+from collections.abc import Iterator
 
 import astunparse
 import sympy as sp
@@ -863,17 +864,19 @@ def check_edges_type_in_state(subgraph: dstate.StateSubgraphView) -> None:
                 )
 
 
-def state_within_loop(forward_state: SDFGState) -> tuple[bool, LoopRegion]:
-    """
-    Check if this state will be executed several times within a loop.
-    We check if any of the parents of this state is a loop region.
-    """
-    parent = forward_state.parent_graph
+def enclosing_loops(block: dstate.ControlFlowBlock) -> Iterator[LoopRegion]:
+    """Yield the loops enclosing a control-flow block, innermost first."""
+    parent = block.parent_graph
     while parent is not None:
         if isinstance(parent, LoopRegion):
-            return True, parent
+            yield parent
         parent = parent.parent_graph
-    return False, None
+
+
+def state_within_loop(forward_state: SDFGState) -> tuple[bool, LoopRegion | None]:
+    """Return whether the state is inside a loop and its innermost enclosing loop."""
+    loop = next(enclosing_loops(forward_state), None)
+    return loop is not None, loop
 
 
 class SympyCleaner(ast.NodeTransformer):

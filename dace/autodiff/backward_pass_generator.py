@@ -596,22 +596,13 @@ class BackwardPassGenerator:
                     return inferred
         return dtypes.int64
 
-    def _compute_edge_execution_bound(
-        self, fwd_graph: dstate.ControlFlowRegion, allowed_syms: set[str]
-    ) -> int | sp.Expr:
-        """Compute an upper bound on how many times an edge in ``fwd_graph`` can execute in one forward pass."""
-        enclosing_loops: list[LoopRegion] = []
-        cur = fwd_graph
-        while cur is not None:
-            if isinstance(cur, LoopRegion):
-                enclosing_loops.append(cur)
-            cur = cur.parent_graph
-
+    @staticmethod
+    def _compute_edge_execution_bound(edge: dstate.Edge[dace.InterstateEdge], allowed_syms: set[str]) -> int | sp.Expr:
+        """Bound the number of executions of a forward interstate edge."""
+        enclosing_loops = list(ad_utils.enclosing_loops(edge.src))
         if not enclosing_loops:
             return 1
 
-        # Process loops outermost-to-innermost so outer loop bounds can substitute into inner loop bounds.
-        enclosing_loops.reverse()
         loop_bounds: dict[str, tuple[sp.Expr, sp.Expr]] = {}
         total_bound: sp.Expr = sp.Integer(1)
 
@@ -631,7 +622,8 @@ class BackwardPassGenerator:
                     res = sp.expand(res.subs(sym, replacement))
             return res
 
-        for loop in enclosing_loops:
+        # Process outer loops first so their bounds are available to inner loops.
+        for loop in reversed(enclosing_loops):
             start = loop_analysis.get_init_assignment(loop)
             last = loop_analysis.get_loop_end(loop)
             if start is None or last is None:
@@ -663,24 +655,6 @@ class BackwardPassGenerator:
         if total_bound.is_number and total_bound.is_integer:
             return int(total_bound)
         return total_bound
-
-    def _find_mirrored_backward_edge(self, forward_edge: dstate.Edge) -> dstate.Edge:
-        """Find the mirrored edge in the backward pass corresponding to ``forward_edge``."""
-        fwd_src, fwd_dst = forward_edge.src, forward_edge.dst
-        bwd_dst = (
-            self.reversed_states_map[fwd_src]
-            if fwd_src in self.reversed_states_map
-            else self.reversed_loops_map[fwd_src]
-        )
-        bwd_src = (
-            self.reversed_states_map[fwd_dst]
-            if fwd_dst in self.reversed_states_map
-            else self.reversed_loops_map[fwd_dst]
-        )
-        for b_edge in bwd_dst.parent_graph.in_edges(bwd_dst):
-            if b_edge.src == bwd_src:
-                return b_edge
-        raise AutoDiffException(f"Can't find the equivalent edge of {forward_edge} in the backward pass")
 
     @staticmethod
     def _zero_literal_for_dtype(dtype: dtypes.typeclass) -> str:
@@ -753,8 +727,8 @@ class BackwardPassGenerator:
                 self.backward_sdfg.add_symbol(sym, dtype)
 
             capacity: int | sp.Expr = 1 if self.separate_sdfgs else 0
-            for cfg, _ in edges_by_sym[sym]:
-                capacity = capacity + self._compute_edge_execution_bound(cfg, allowed_bound_syms)
+            for _, edge in edges_by_sym[sym]:
+                capacity = capacity + self._compute_edge_execution_bound(edge, allowed_bound_syms)
             if isinstance(capacity, sp.Expr):
                 capacity = symbolic.simplify(capacity)
                 if capacity.is_number and capacity.is_integer:
@@ -781,7 +755,7 @@ class BackwardPassGenerator:
 
         # Split each forward edge assigning symbols with a push state, and its mirrored backward edge with a pop state.
         for cfg, fwd_edge in assigned_edges:
-            bwd_edge = self._find_mirrored_backward_edge(fwd_edge)
+            bwd_edge = self._get_backward_state_edge(fwd_edge)
             bwd_cfg = bwd_edge.dst.parent_graph
 
             fwd_src, fwd_dst = fwd_edge.src, fwd_edge.dst
@@ -1420,7 +1394,9 @@ class BackwardPassGenerator:
 
         return bwd_edge
 
-    def _get_backward_state_edge(self, forward_edge: dace.InterstateEdge) -> dace.InterstateEdge:
+    def _get_backward_state_edge(
+        self, forward_edge: dstate.Edge[dace.InterstateEdge]
+    ) -> dstate.Edge[dace.InterstateEdge]:
         """Given an edge from the forward pass, return the equivalent edge in the backward pass."""
         # Get the source and destination states
         forward_state_src = forward_edge.src
@@ -1429,7 +1405,7 @@ class BackwardPassGenerator:
         # Get the equivalent states in the backward pass
         if forward_state_src not in self.reversed_states_map and forward_state_src not in self.reversed_loops_map:
             raise AutoDiffException(f"Forward state source {forward_state_src} not found in reversed maps")
-        if forward_state_dst not in self.reversed_states_map and forward_state_src not in self.reversed_loops_map:
+        if forward_state_dst not in self.reversed_states_map and forward_state_dst not in self.reversed_loops_map:
             raise AutoDiffException(f"Forward state destination {forward_state_dst} not found in reversed maps")
 
         # Note that the src will become the destination

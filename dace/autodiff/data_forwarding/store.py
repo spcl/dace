@@ -112,16 +112,13 @@ def _store_data(
     # This will be the shape of the current array
     shape: list[int] = list(bwd_generator.sdfg.arrays[forward_an.data].shape)
 
-    # If the shape is an expression:
-    free_symbols_dict = dict.fromkeys(bwd_generator.sdfg.free_symbols)
-    if any(symbolic.issymbolic(s, free_symbols_dict) for s in shape):
-        # Otherwise, replace all the loop dependent allocations with the max length of the loop
-        # For example, an array of size [i+1] in a range(2, 10) loop will be stored in a [10, 10] array (1)
-        # Additionally, an array of size [32-i] in the same loop will be stored in a [10, 30]  (2)
-        loops = _get_all_enclosing_loops(forward_state)
-
-        if len(loops) > 0:
-            # Loop over the shape dimensions
+    loops = list(ad_utils.enclosing_loops(forward_state))
+    nb_enclosing_loops = len(loops)
+    loop_param_list = []
+    if loops:
+        # Bound dimensions that depend on a loop iterator before adding the loop dimensions.
+        free_symbols_dict = dict.fromkeys(bwd_generator.sdfg.free_symbols)
+        if any(symbolic.issymbolic(s, free_symbols_dict) for s in shape):
             for i, s in enumerate(shape):
                 if ad_utils.shape_has_symbols_to_replace(bwd_generator.sdfg, s):
                     loop_size, loop_index = _get_symbol_upper_bound_from_loop(bwd_generator, s, loops)
@@ -131,16 +128,8 @@ def _store_data(
                     loop_size_sym = loop_size if isinstance(loop_size, int) else symbolic.pystr_to_symbolic(loop_size)
                     shape[i] = s.subs(loop_index_sym, loop_size_sym)
 
-    # Plus the size of any enclosing loops
-    enclosed, _ = ad_utils.state_within_loop(forward_state=forward_state)
-    nb_enclosing_loops = 0
-    loop_param_list = []
-    if enclosed:
-        # Get all enclosing loops
-        all_encolsing_loops = _get_all_enclosing_loops(forward_state=forward_state)
-        nb_enclosing_loops = len(all_encolsing_loops)
         # Get the size of each loop and add it to the list
-        for loop in all_encolsing_loops:
+        for loop in loops:
             # Get the end of the loop
             start, end = ad_utils.extract_loop_region_info(loop)
 
@@ -161,7 +150,7 @@ def _store_data(
                     new_dim = symbolic.pystr_to_symbolic(new_dim)
 
                 # Try to replace the symbols with the loop size
-                loop_size, loop_index = _get_symbol_upper_bound_from_loop(bwd_generator, new_dim, all_encolsing_loops)
+                loop_size, loop_index = _get_symbol_upper_bound_from_loop(bwd_generator, new_dim, loops)
                 loop_index_sym = symbolic.pystr_to_symbolic(loop_index)
                 loop_size_sym = loop_size if isinstance(loop_size, int) else symbolic.pystr_to_symbolic(loop_size)
                 new_dim = new_dim.subs(loop_index_sym, loop_size_sym)
@@ -173,7 +162,7 @@ def _store_data(
 
     # We make a special case for a memlet of the type A[i, j] in an i, j loop
     # In this case we only need an array of the same size as the forward node
-    if enclosed and edge.data.data == forward_an.data and len(edge.data.subset) == nb_enclosing_loops:
+    if loops and edge.data.data == forward_an.data and len(edge.data.subset) == nb_enclosing_loops:
         # Check that the memlet subset matches perfectly the order of loop nest
         # Make sure the subset elements are (i,i,1) and (j,j,1)
         # Then check if this matches the loop indices
@@ -713,17 +702,3 @@ def _get_symbol_upper_bound_from_loop(
     if ad_utils.shape_has_symbols_to_replace(bwd_generator.sdfg, loop_size):
         loop_size, _ = _get_symbol_upper_bound_from_loop(bwd_generator, loop_size, loops)
     return loop_size, loop_index
-
-
-def _get_all_enclosing_loops(forward_state: SDFGState) -> list[LoopRegion]:
-    """
-    Check if this state will be executed several times within a loop.
-    We check if any of the parents of this state is a loop region.
-    """
-    all_loops = []
-    parent = forward_state.parent_graph
-    while parent is not None:
-        if isinstance(parent, LoopRegion):
-            all_loops.append(parent)
-        parent = parent.parent_graph
-    return all_loops
