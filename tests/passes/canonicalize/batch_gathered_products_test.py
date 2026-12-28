@@ -309,7 +309,7 @@ def test_chained_dominating_guard_bindings_are_batched():
     sdfg.validate()
 
 
-def scaled_products(name: str, wired: str, coefficient=1) -> dace.SDFG:
+def scaled_products(name: str, wired: str, coefficient=1, kind=Gemm) -> dace.SDFG:
     """``if index[i] >= 0: C[i] = coefficient * wired * (pool[index[i]] @ W)`` with ``wired`` on ``_alpha``."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("index", [5], dace.int64)
@@ -329,7 +329,7 @@ def scaled_products(name: str, wired: str, coefficient=1) -> dace.SDFG:
     sdfg.add_symbol("at", dace.int64)
     work = branch.add_state("work")
     branch.add_edge(bind, work, dace.InterstateEdge(assignments={"at": "index[i]"}))
-    node = Gemm("scaled", alpha=dace.symbolic.pystr_to_symbolic(coefficient), beta=0)
+    node = kind("scaled", alpha=dace.symbolic.pystr_to_symbolic(coefficient), beta=0)
     node.add_coefficient_connector("_alpha")
     work.add_edge(work.add_read("pool"), None, node, "_a", dace.Memlet("pool[at, 0:3, 0:3]"))
     work.add_edge(work.add_read("W"), None, node, "_b", dace.Memlet("W[0:3, 0:3]"))
@@ -370,6 +370,25 @@ def test_a_wired_coefficient_scales_every_product(case, wired, coefficient, fact
     np.testing.assert_allclose(C, expected, rtol=1e-12)
 
 
+# Reproducer (never remove): a gathered MatMul lost its alpha and its transposes in the batched product
+# (canonicalize review argmax-contraction-2)
+def test_a_gathered_matmul_keeps_its_coefficient_and_transpose():
+    sdfg = scaled_products("gathered_matmul", "scales[2]", coefficient=3, kind=MatMul)
+    next(n for n, unused in sdfg.all_nodes_recursive() if isinstance(n, MatMul)).transA = True
+    batch_gathered_products(sdfg, {})
+    sdfg.validate()
+    assert any(isinstance(n, BatchedMatMul) for n, unused in sdfg.all_nodes_recursive())
+    rng = np.random.default_rng(11)
+    index = np.array([3, -1, 0, 4, 3], dtype=np.int64)
+    pool, W, scales, C = rng.random((5, 3, 3)), rng.random((3, 3)), rng.random(5) + 2.0, np.zeros((5, 3, 3))
+    sdfg(index=index, pool=pool, W=W, scales=scales, C=C)
+    expected = np.zeros_like(C)
+    for i, at in enumerate(index):
+        if at >= 0:
+            expected[i] = 3 * scales[2] * (pool[at].T @ W)
+    np.testing.assert_allclose(C, expected, rtol=1e-12)
+
+
 @pytest.mark.gpu
 def test_the_gathered_batched_product_matches_numpy():
     """The device run sums each guarded pair's product into its block, as the nest does."""
@@ -404,6 +423,7 @@ if __name__ == "__main__":
     test_a_chained_tail_bound_guard_is_not_batched_and_keeps_its_numerics()
     test_a_carry_in_read_in_the_work_batches_the_product_and_keeps_its_numerics()
     test_chained_dominating_guard_bindings_are_batched()
+    test_a_gathered_matmul_keeps_its_coefficient_and_transpose()
     test_a_wired_coefficient_scales_every_product("shared", "scales[2]", 1, lambda s, i: s[2], True)
     test_a_wired_coefficient_scales_every_product("shared_times_property", "scales[2]", 3, lambda s, i: 3 * s[2], True)
     test_a_wired_coefficient_scales_every_product("indexed_by_the_loop", "scales[i]", 1, lambda s, i: s[i], False)

@@ -976,7 +976,7 @@ def match_gathered_product(nest: LoopRegion) -> Product | None:
     if len(libs) != 1 or not isinstance(libs[0], (MatMul, Gemm)):
         return None
     node = libs[0]
-    if isinstance(node, Gemm) and (not symbolic.equal_valued(0, node.beta) or "_cin" in node.in_connectors):
+    if not symbolic.equal_valued(0, node.beta) or "_cin" in node.in_connectors:
         return None
     operands = {conn: gathered_operand(state, node, conn) for conn in ("_a", "_b")}
     if any(op is None for op in operands.values()) or all(op.index is None for op in operands.values()):
@@ -992,7 +992,7 @@ def match_gathered_product(nest: LoopRegion) -> Product | None:
             return None
         if any(not same_in_every_iteration(begin, nest) for begin, _, _ in alpha.subset.ranges):
             return None
-    if isinstance(node, Gemm) and not same_in_every_iteration(node.alpha, nest):
+    if not same_in_every_iteration(node.alpha, nest):
         return None
     if state.out_degree(node) != 1:
         return None  # an ordering edge leaves it too, which the lifted product would not keep
@@ -1164,8 +1164,7 @@ def rewrite_gathered_product(product: Product) -> None:
     )
     batched_state = parent.add_state(f"{node.label}_batched")
     batched = BatchedMatMul(f"{node.label}_batched")
-    batched.transA, batched.transB = (node.transA, node.transB) if isinstance(node, Gemm) else (False, False)
-    batched.alpha = node.alpha if isinstance(node, Gemm) else 1
+    batched.transA, batched.transB, batched.alpha = node.transA, node.transB, node.alpha
     batched_state.add_node(batched)
     for conn, op in product.operands.items():
         src = sdfg.arrays[op.data]
@@ -1668,6 +1667,10 @@ class LiftContractions(ppl.Pass):
         ins = {e.dst_conn: e for e in state.in_edges(node)}
         outs = state.out_edges(node)
         if set(ins) != {"_a", "_b"} or len(outs) != 1:
+            return 0
+        # The two maps compute ``y = M @ v`` and nothing else
+        plain = symbolic.equal_valued(1, node.alpha) and symbolic.equal_valued(0, node.beta)
+        if not plain or node.transA or node.transB:
             return 0
         a, b, out = ins["_a"], ins["_b"], outs[0]
         if not all(unit_step(e.data.subset) for e in (a, b, out)) or not isinstance(out.dst, nodes.AccessNode):
