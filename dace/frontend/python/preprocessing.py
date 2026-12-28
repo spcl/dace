@@ -1,6 +1,7 @@
 # Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import asyncio
+import builtins
 import copy
 import fnmatch
 import functools
@@ -25,7 +26,7 @@ import dace
 from dace import data, dtypes, symbolic, utils
 from dace.attr_enum import ExtensibleAttributeEnum
 from dace.config import Config
-from dace.frontend.python import astutils, parse_session
+from dace.frontend.python import astutils, folding, parse_session
 from dace.frontend.python.call_analysis import CallAnalysis, ReboundValue
 from dace.frontend.python.common import DaceSyntaxError, SDFGClosure, SDFGConvertible, StringLiteral
 from dace.frontend.python.rebound_values import ReboundValueReader, describe_fixed_value
@@ -315,9 +316,10 @@ class ConditionalCodeResolver(ast.NodeTransformer):
     Replaces if conditions by their bodies if can be evaluated at compile time.
     """
 
-    def __init__(self, globals: dict[str, Any]):
+    def __init__(self, globals: dict[str, Any], closure_resolver: "GlobalResolver"):
         super().__init__()
         self.globals_and_locals = copy.copy(globals)
+        self.resolver = closure_resolver
 
     def visit_Name(self, node: ast.Name):
         if isinstance(node.ctx, ast.Store):
@@ -327,8 +329,11 @@ class ConditionalCodeResolver(ast.NodeTransformer):
     def visit_If(self, node: ast.If) -> Any:
         node = self.generic_visit(node)
         try:
+            original = astutils.copy_tree(node.test)
+            self.resolver.evaluate(original, self.globals_and_locals)  # Fails if the condition calls other functions
             test = RewriteSympyEquality(self.globals_and_locals).visit(node.test)
             result = astutils.evalnode(test, self.globals_and_locals)
+            self.resolver.record(original, folding.truth_fingerprint)
 
             # Check symbolic conditions separately
             if isinstance(result, sympy.Basic):
@@ -675,8 +680,13 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
         preserve_raises: bool = False,
         preserve_fstrings: bool = False,
         preserve_attribute_targets: bool = False,
+        namespace: folding.Namespace | None = None,
+        only_pure_calls: bool = False,
     ):
         """
+        :param namespace: The current values of names, with which the closure records what it evaluates.
+        :param only_pure_calls: If True, does not evaluate an expression if it calls a function that could have side
+                                effects or another result when the program runs.
         :param preserve_attribute_targets: If True, does not replace the target of ``self.array = value`` by the array,
                                            as the attribute refers to another array afterwards.
         """
@@ -692,8 +702,35 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
         self.ignore_node_ctx = False
         self._declared_globals: list[set[str]] = []
         self._declared_nonlocals: list[set[str]] = []
+        self.only_pure_calls = only_pure_calls
 
         self.closure = SDFGClosure()
+        self.closure.namespace = namespace
+
+    def evaluate(self, node: ast.AST, values: dict[str, Any]) -> Any:
+        """
+        Evaluates an expression that the user did not explicitly mark as constant.
+
+        :raises SyntaxError: If this is not possible.
+        """
+        return folding.evaluate_pure(node, values) if self.only_pure_calls else astutils.evalnode(node, values)
+
+    def record(self, node: ast.expr | str, identify: Callable[[Any], Any] = folding.fingerprint) -> None:
+        """
+        Records that the program depends on the value of an expression, which becomes a part of the cache key.
+
+        :param node: The expression, or its source code.
+        :param identify: Computes what the program depends on from the value.
+        """
+        if self.closure.namespace is None:
+            return
+        try:
+            arrays = {name: each[0] for name, each in self.closure.closure_arrays.items()}
+            source = node if isinstance(node, str) else folding.original_source(node, arrays)
+            folded = folding.FoldedValue(source, self.closure.namespace, identify)
+        except SyntaxError:  # The program contains objects without source code. Their origin was recorded already
+            return
+        self.closure.folded.setdefault(folded.key, folded)
 
     @property
     def globals(self):
@@ -737,6 +774,7 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
             ]
             if any(e is None for e in elts):
                 return None
+            self.record(qualname, folding.length_fingerprint)
             newnode = ast.List(elts=elts, ctx=parent_node.ctx)
         elif isinstance(value, tuple):
             elts = [
@@ -745,11 +783,14 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
             ]
             if any(e is None for e in elts):
                 return None
+            self.record(qualname, folding.length_fingerprint)
             newnode = ast.Tuple(elts=elts, ctx=parent_node.ctx)
         elif isinstance(value, symbolic.symbol):
             # Symbols resolve to the symbol name
+            self.record(qualname)
             newnode = ast.Name(id=value.name, ctx=ast.Load())
         elif isinstance(value, sympy.Basic):  # Symbolic or constant expression
+            self.record(qualname)
             newnode = astutils.symbolic_ast(value)
         elif isinstance(value, ast.Name):
             newnode = ast.Name(id=value.id, ctx=ast.Load())
@@ -763,6 +804,7 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
             if isinstance(value, SDFG) or hasattr(value, "__sdfg__"):
                 self.closure.closure_sdfgs[id(value)] = (qualname, value)
             elif isinstance(value, StringLiteral):
+                self.record(qualname)
                 value = value.value
             else:
                 # If this is a function call to a None function, do not add its result to the closure
@@ -774,6 +816,7 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                         return None
 
                 self.closure.closure_constants[qualname] = value
+                self.record(qualname)
 
             # Compatibility check since Python changed their AST nodes
             newnode = astutils.create_constant(value)
@@ -785,6 +828,9 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
             # Arrays need to be stored as a new name and fed as an argument
             if id(value) in self.closure.array_mapping:
                 arrname = self.closure.array_mapping[id(value)]
+                known = self.closure.closure_arrays[arrname][0]
+                if known != qualname and not keep_object:
+                    self.record(f"({known}) is ({qualname})")
             else:
                 arrname = base_name = "__g_" + re.sub(r"\W", "_", qualname)
                 # Different expressions can have the same name, such as ``grid[0:n + 1]`` and ``grid[0:n - 1]``
@@ -796,7 +842,7 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                     self.closure.closure_arrays[arrname] = (qualname, desc, lambda: value, False)
                 else:
                     # The default argument keeps temporary arrays alive (``grid[0:3]``), as the mapping below uses their id
-                    evaluate = lambda value=value: eval(qualname, self.globals)
+                    evaluate = functools.partial(_array_of_closure, self.closure.namespace, qualname, value)
                     self.closure.closure_arrays[arrname] = (qualname, desc, evaluate, False)
                 self.closure.array_mapping[id(value)] = arrname
 
@@ -900,6 +946,8 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
             objname = self._qualname_to_array_name(qualname, prefix="")
             objname = utils.find_new_name(objname, self._globals.keys())
             self._globals[objname] = value
+            if self.closure.namespace is not None:
+                self.closure.namespace.kept[objname] = value
             newnode = ast.Name(id=objname, ctx=ast.Load())
         else:
             return None
@@ -1019,7 +1067,7 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
     def _visit_potential_constant(self, node: ast.AST, recurse_on_fail: bool) -> ast.AST | None:
         # Try to evaluate the expression with only the globals
         try:
-            global_val = astutils.evalnode(node, self.globals)
+            global_val = self.evaluate(node, self.globals)
         except SyntaxError:
             return self.generic_visit(node)
 
@@ -1112,6 +1160,9 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                 return node
 
             always_inline = is_always_inline(global_func)
+            # The program contains the function or its result
+            if not inspect.ismodule(getattr(global_func, "__self__", None)) and not isinstance(node.func, ast.Constant):
+                self.record(node.func)
             if self.resolve_functions or always_inline or is_value_type(global_func):
                 global_val = astutils.evalnode(node, self.globals)
             else:
@@ -1184,9 +1235,10 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
     def visit_Assert(self, node: ast.Assert) -> Any:
         # Try to evaluate assertion statically
         try:
-            global_val = astutils.evalnode(node.test, self.globals)
+            global_val = self.evaluate(node.test, self.globals)
             try:
                 if global_val:  # Check condition the same way as assert does
+                    self.record(node.test, folding.truth_fingerprint)
                     return None
             except TypeError as ex:  # The value depends on a symbol (``assert N > 7``)
                 raise SyntaxError("The condition is only known at run time") from ex
@@ -1220,7 +1272,8 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
 
     def visit_JoinedStr(self, node: ast.JoinedStr) -> Any:
         try:
-            global_val = astutils.evalnode(node, self.globals)
+            global_val = self.evaluate(node, self.globals)
+            self.record(node)
             return ast.copy_location(ast.Constant(kind="", value=global_val), node)
         except SyntaxError:
             if self.preserve_fstrings:
@@ -1572,9 +1625,13 @@ class LoopUnroller(ast.NodeTransformer):
         else:
             # Check if the generator is compile-time constant
             try:
-                generator = astutils.evalnode(niter, self.globals)
+                if explicitly_requested:
+                    generator = astutils.evalnode(niter, self.globals)
+                else:
+                    generator = self.resolver.evaluate(niter, self.globals)
                 if self.keep_ranges and isinstance(niter, ast.GeneratorExp):
                     generator = list(generator)
+                self.resolver.record(niter, folding.iterable_fingerprint)
             except (NameError, SyntaxError):
                 # Cannot evaluate generator at compile time
                 return node
@@ -1665,6 +1722,7 @@ class ExpressionInliner(ast.NodeTransformer):
         # Try to inline the expression on the current AST
         try:
             contents = astutils.evalnode(node.args[0], self.globals)
+            self.resolver.record(node.args[0], folding.contents_fingerprint)
         except SyntaxError:
             raise DaceSyntaxError(
                 None, node, "Cannot inline expression with dace.inline, it cannot be evaluated at compile time."
@@ -1704,8 +1762,9 @@ def is_value_type(func: Any) -> bool:
 
 
 class CallTreeResolver(ast.NodeVisitor):
-    def __init__(self, closure: SDFGClosure, globals: dict[str, Any]) -> None:
-        self.closure = closure
+    def __init__(self, resolver: GlobalResolver, globals: dict[str, Any]) -> None:
+        self.resolver = resolver
+        self.closure = resolver.closure
         self.seen_calls: set[str] = set()
         self.globals = globals
 
@@ -1715,8 +1774,9 @@ class CallTreeResolver(ast.NodeVisitor):
         # Evaluate positional arguments
         for i, arg in enumerate(node.args):
             try:
-                val = astutils.evalnode(arg, self.globals)
+                val = self.resolver.evaluate(arg, self.globals)
                 res[i] = val
+                self.resolver.record(arg)
             except SyntaxError:
                 pass
 
@@ -1725,8 +1785,9 @@ class CallTreeResolver(ast.NodeVisitor):
             kwname = kwarg.arg
             kwval = kwarg.value
             try:
-                val = astutils.evalnode(kwval, self.globals)
+                val = self.resolver.evaluate(kwval, self.globals)
                 res[kwname] = val
+                self.resolver.record(kwval)
             except SyntaxError:
                 pass
 
@@ -1897,6 +1958,7 @@ class ArrayClosureResolver(ast.NodeVisitor):
     def __init__(self, closure: SDFGClosure):
         self.closure = closure
         self.arrays: set[str] = set()
+        self.names: set[str] = set()  #: All names in the program
 
     def visit_Name(self, node: ast.Name):
         if node.id in self.closure.closure_arrays:
@@ -1978,56 +2040,86 @@ def next_frontend_options() -> dict[str, Any]:
     }
 
 
-class ImportResolver(ast.NodeTransformer):
+class ImportResolver:
     """
     Runs the ``import`` statements of a program while it is parsed, and adds what they define to the global names.
 
-    An import remains in the program if it fails, if it is in a ``try`` statement, or if the program assigns the name
-    elsewhere as well.
+    Only imports that always run and that are the only definition of their names are resolved. All others remain in the
+    program, where they become callbacks: those in branches, loops and ``try`` statements, those that fail, and those
+    whose names are also assigned elsewhere.
     """
 
     def __init__(
-        self, tree: ast.FunctionDef, package: str | None, global_vars: dict[str, Any], modules: dict[str, str]
+        self,
+        tree: ast.FunctionDef,
+        package: str | None,
+        global_vars: dict[str, Any],
+        modules: dict[str, str],
+        namespace: folding.Namespace,
     ):
         """
         :param tree: The program.
         :param package: The package that contains the program, which relative imports refer to.
         :param global_vars: The global names of the program, which are extended.
         :param modules: A mapping from the names of modules to their real names, which is extended.
+        :param namespace: Receives functions that look up the current values of imported names.
         """
-        super().__init__()
+        self.namespace = namespace
         self.package = package
         self.global_vars = global_vars
         self.modules = modules
-        self.imported: dict[str, Any] = {}
         nodes = list(ast.walk(tree))
+        #: What each name can refer to after an import. Several imports of one package define the same name
+        self.imports: dict[str, set[Any]] = {}
+        for node in nodes:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias, name in zip(node.names, self._names(node)):
+                    if node not in tree.body:
+                        target = node  # It may not run
+                    elif isinstance(node, ast.ImportFrom):
+                        target = node.level, node.module, alias.name
+                    else:
+                        target = alias.name if alias.asname else name
+                    self.imports.setdefault(name, set()).add(target)
         self.assigned = {node.id for node in nodes if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load)}
         self.assigned |= {node.arg for node in nodes if isinstance(node, ast.arg)}
-
-    def _skip(self, node: ast.AST) -> ast.AST:
-        return node
-
-    # Names are local to nested functions and classes
-    visit_Try = visit_TryStar = visit_ClassDef = visit_FunctionDef = visit_AsyncFunctionDef = _skip
+        self.assigned |= {
+            node.name for node in nodes if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+        self.assigned |= {name for node in nodes if isinstance(node, (ast.Global, ast.Nonlocal)) for name in node.names}
 
     def resolve(self, body: list[ast.stmt]) -> list[ast.stmt]:
         """Resolves the imports in the body of the program."""
-        result = []
-        for statement in body:
-            resolved = self.visit(statement)
-            result.extend(resolved if isinstance(resolved, list) else [resolved])
+        result = [
+            self._visit_import(statement) if isinstance(statement, (ast.Import, ast.ImportFrom)) else statement
+            for statement in body
+        ]
+        # Names that the program imports when it runs are local variables, and hide global ones
+        for statement in result:
+            for node in ast.walk(statement):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    for name in self._names(node):
+                        self.global_vars.pop(name, None)
+                        self.modules.pop(name, None)
         return result
 
+    @staticmethod
+    def _names(node: ast.Import | ast.ImportFrom) -> list[str]:
+        """The names that an import defines."""
+        if isinstance(node, ast.ImportFrom):
+            return [alias.asname or alias.name for alias in node.names]
+        return [alias.asname or alias.name.partition(".")[0] for alias in node.names]
+
     def _visit_import(self, node: ast.Import | ast.ImportFrom) -> ast.stmt:
+        if any(name in self.assigned or len(self.imports[name]) > 1 for name in self._names(node)):
+            return node
         try:
             values = self._import(node)
         except Exception:  # Importing a module can run any code. The program raises the exception as well
             return node
-        for name, value in values.items():
-            if name in self.assigned or (name in self.imported and self.imported[name] is not value):
-                return node
-        for name, value in values.items():
-            self.imported[name] = self.global_vars[name] = value
+        for name, (value, evaluate) in values.items():
+            self.global_vars[name] = value
+            self.namespace.imported[name] = evaluate
             self.modules.pop(name, None)
             if isinstance(value, types.ModuleType):
                 self.modules[name] = value.__name__
@@ -2035,21 +2127,26 @@ class ImportResolver(ast.NodeTransformer):
                 self.global_vars[value.name] = value
         return ast.copy_location(ast.Pass(), node)
 
-    visit_Import = visit_ImportFrom = _visit_import
-
-    def _import(self, node: ast.Import | ast.ImportFrom) -> dict[str, Any]:
-        """Returns the names that an import defines, and their values."""
+    def _import(self, node: ast.Import | ast.ImportFrom) -> dict[str, tuple[Any, Callable[[], Any]]]:
+        """Returns the names that an import defines, their values, and functions that look up the current values."""
+        result: dict[str, tuple[Any, Callable[[], Any]]] = {}
         if isinstance(node, ast.Import):
-            loaded = {alias: importlib.import_module(alias.name) for alias in node.names}
-            return {
-                alias.asname or alias.name.split(".")[0]: module
-                if alias.asname
-                else sys.modules[alias.name.split(".")[0]]
-                for alias, module in loaded.items()
-            }
+            for alias, defined in zip(node.names, self._names(node)):
+                importlib.import_module(alias.name)
+                evaluate = functools.partial(sys.modules.__getitem__, alias.name if alias.asname else defined)
+                result[defined] = evaluate(), evaluate
+            return result
         names = [alias.name for alias in node.names]
         module = __import__(node.module or "", {"__package__": self.package}, None, names, node.level)
-        return {alias.asname or alias.name: getattr(module, alias.name) for alias in node.names}
+        for alias in node.names:
+            evaluate = functools.partial(_imported_attribute, module, alias.name)
+            result[alias.asname or alias.name] = evaluate(), evaluate
+        return result
+
+
+def _imported_attribute(module: types.ModuleType, name: str) -> Any:
+    """What ``from module import name`` currently defines."""
+    return getattr(sys.modules.get(module.__name__, module), name)
 
 
 def find_disallowed_statements(node: ast.AST, stmts=None):
@@ -2235,6 +2332,41 @@ class LocalNames:
         function.body[:0] = copies
 
 
+def _array_of_closure(namespace: folding.Namespace | None, source: str, value: Any) -> Any:
+    """
+    The array that an expression refers to now.
+
+    :param namespace: The current values of names.
+    :param source: The expression.
+    :param value: The array when the program was parsed, which stays alive because closures refer to it by its ``id``.
+    """
+    return value if namespace is None else namespace.evaluate(source)
+
+
+def _record_names(
+    names: Iterable[str], values: dict[str, Any], resolver: GlobalResolver, only_objects: bool = False
+) -> None:
+    """
+    Records the global objects that a program refers to by name, since callbacks contain the objects themselves.
+
+    :param names: The names.
+    :param values: The values of global names.
+    :param resolver: Collects what the program depends on.
+    :param only_objects: If True, ignores containers and constants, which only matter if they are still used after
+                         preprocessing.
+    """
+    local = {*resolver.closure.namespace.kept}
+    for name in names:
+        if name not in values or name in local or isinstance(values[name], (types.ModuleType, ast.AST)):
+            continue
+        value = values[name]
+        if hasattr(builtins, name) and value is getattr(builtins, name) or dtypes.is_array(value):
+            continue
+        is_plain = isinstance(value, (list, tuple, dict, set, sympy.Basic)) or dtypes.isconstant(value)
+        if not (only_objects and is_plain):
+            resolver.record(name)
+
+
 def preprocess_dace_program(
     f: Callable[..., Any],
     argtypes: dict[str, data.Data],
@@ -2251,6 +2383,8 @@ def preprocess_dace_program(
     local_names: "LocalNames | None" = None,
     read_rebound_values: bool = False,
     rebound_values: frozenset[ReboundValue] = frozenset(),
+    constant_names: Iterable[str] = (),
+    current_constants: Callable[[], dict[str, Any]] | None = None,
 ) -> tuple[PreprocessedAST, SDFGClosure]:
     """
     Preprocesses a ``@dace.program`` and all its nested functions, returning
@@ -2289,9 +2423,14 @@ def preprocess_dace_program(
     :param read_rebound_values: If True, reads attributes and global variables at run time if a called function may have
                                 assigned them, instead of replacing them by their values.
     :param rebound_values: Values that may have changed before a caller calls this function.
+    :param constant_names: The names of parameters whose values are part of ``global_vars``.
+    :param current_constants: Returns the values of these parameters in the current call, if the function is the program
+                              itself.
     :return: A 2-tuple of the AST and its reduced (used) closure.
     """
     src_ast, src_file, src_line, src = astutils.function_to_ast(f)
+    namespace = folding.Namespace(f, global_vars, constant_names, current_constants)
+    original_names = {node.id for node in ast.walk(src_ast) if isinstance(node, ast.Name)}
     if local_names is not None:
         local_names.apply(src_ast.body[0])
 
@@ -2305,12 +2444,10 @@ def preprocess_dace_program(
 
         src_ast = GeneratorInliner(global_vars, modules).visit(src_ast)
 
-    imported: dict[str, Any] = {}
     if disallowed_stmts is not None and "Import" not in disallowed_stmts:
         function = src_ast.body[0]
-        imports = ImportResolver(function, f.__globals__.get("__package__"), global_vars, modules)
+        imports = ImportResolver(function, f.__globals__.get("__package__"), global_vars, modules, namespace)
         function.body = imports.resolve(function.body)
-        imported = imports.imported
 
     src_ast = ModuleResolver(modules).visit(src_ast)
     src_ast = ConsumeLoopConverter().visit(src_ast)
@@ -2341,7 +2478,10 @@ def preprocess_dace_program(
         preserve_raises=preserve_raises,
         preserve_fstrings=preserve_fstrings,
         preserve_attribute_targets=read_rebound_values,
+        namespace=namespace,
+        only_pure_calls=read_rebound_values,
     )
+    _record_names(original_names, resolved, closure_resolver, only_objects=True)
 
     rebound_value_reader = None
     if read_rebound_values:
@@ -2415,7 +2555,7 @@ def preprocess_dace_program(
                 closure_resolver,
                 preserve_uninlinable_context_managers=preserve_uninlinable_context_managers,
             ).visit(src_ast)
-            src_ast = ConditionalCodeResolver(resolved).visit(src_ast)
+            src_ast = ConditionalCodeResolver(resolved, closure_resolver).visit(src_ast)
             src_ast = DeadCodeEliminator().visit(src_ast)
         except Exception:
             if Config.get_bool("frontend", "verbose_errors"):
@@ -2431,7 +2571,7 @@ def preprocess_dace_program(
         assigned = {
             node.id for node in ast.walk(src_ast) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
         }
-        ctr = CallTreeResolver(closure_resolver.closure, {k: v for k, v in resolved.items() if k not in assigned})
+        ctr = CallTreeResolver(closure_resolver, {k: v for k, v in resolved.items() if k not in assigned})
         ctr.visit(src_ast)
     except DaceRecursionError as ex:
         if id(f) == ex.fid:
@@ -2443,12 +2583,7 @@ def preprocess_dace_program(
     used_arrays = ArrayClosureResolver(closure_resolver.closure)
     used_arrays.visit(src_ast)
 
-    # The values of imported names are not looked up again when the program is called
-    closure_resolver.closure.closure_constants = {
-        k: v
-        for k, v in closure_resolver.closure.closure_constants.items()
-        if re.split(r"\W", k, maxsplit=1)[0] not in imported
-    }
+    _record_names(used_arrays.names, resolved, closure_resolver)
 
     # Filter out arrays that are not used after dead code elimination
     closure_resolver.closure.closure_arrays = {

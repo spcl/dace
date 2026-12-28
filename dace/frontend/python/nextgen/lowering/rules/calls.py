@@ -703,6 +703,7 @@ def _parse_callee(
         **preprocessing.next_frontend_options(),
         local_names=local_names,
         rebound_values=callee.rebound_values,
+        constant_names=(*callee.argnames, *([] if callee.objname is None else [callee.objname])),
     )
 
     program_ast = parsed_ast.preprocessed_ast

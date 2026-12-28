@@ -37,6 +37,9 @@ except ImportError:
 
 ArgTypes = dict[str, Data]
 
+#: The number of closures with which a program looks for a cached version of itself
+_MAX_CLOSURES = 8
+
 
 def _get_argnames(f) -> list[str]:
     """Returns a Python function's argument names."""
@@ -279,12 +282,20 @@ class DaceProgram(pycommon.SDFGConvertible):
         if self.argnames is None:
             self.argnames = []
 
+        #: The current values of compile-time arguments and of the object of a method, while the program is called
+        self._current_constants: dict[str, Any] = {}
+
         # Cache SDFGs with last used arguments
-        self._cache = cached_program.DaceProgramCache(self._eval_closure)
+        self._cache = self._new_cache()
         # These sets fill up after the first parsing of the program and stay
         # the same unless the argument types change
         self.closure_array_keys: set[str] = set()
         self.closure_constant_keys: set[str] = set()
+
+        #: The closure of the program that was used last, and the arguments that are not part of it
+        self._closure: tuple[pycommon.SDFGClosure, set[str]] | None = None
+        #: What was evaluated to parse it, see :mod:`dace.frontend.python.folding`
+        self._folded: list[Any] = []
 
         #: Attributes and global variables that the caller of this program may have changed, so that it has to read them
         #: when it runs (see :mod:`dace.frontend.python.rebound_values`)
@@ -307,9 +318,13 @@ class DaceProgram(pycommon.SDFGConvertible):
             result.resolver = None
             result.closure_arg_mapping = {}
             result.closure_array_keys, result.closure_constant_keys = set(), set()
-            result._cache = cached_program.DaceProgramCache(result._eval_closure)
+            result._closure, result._folded = None, []
+            result._cache = result._new_cache()
             self._rebound_versions[rebound_values] = result
         return result
+
+    def _new_cache(self) -> cached_program.DaceProgramCache:
+        return cached_program.DaceProgramCache(self._eval_closure, evaluate_folded=self._folded_values)
 
     # A modified version of deepcopy that reuses the closure as-is
     def __deepcopy__(self, memo):
@@ -323,7 +338,7 @@ class DaceProgram(pycommon.SDFGConvertible):
                 setattr(result, k, v)
             elif k == "_rebound_versions":
                 setattr(result, k, {})
-            elif k == "global_vars":
+            elif k in ("global_vars", "_current_constants"):
                 setattr(result, k, copy.copy(v))
             else:
                 setattr(result, k, copy.deepcopy(v, memo))
@@ -387,15 +402,13 @@ class DaceProgram(pycommon.SDFGConvertible):
 
             # Add constant arguments to globals for caching
             self.global_vars.update(constant_args)
+            self._current_constants = dict(constant_args)
             self._refresh_function_args(constant_args, specified)
 
             # Check cache for already-parsed SDFG
-            cachekey = self._cache.make_key(
-                argtypes, specified, self.closure_array_keys, self.closure_constant_keys, constant_args
-            )
-
-            if self._cache.has(cachekey):
-                return self._cache.get(cachekey).sdfg
+            _, entry = self._cached_entry(argtypes, specified, constant_args)
+            if entry is not None:
+                return entry.sdfg
 
         sdfg = self._parse(args, kwargs, simplify=simplify, save=save, validate=validate)
 
@@ -404,7 +417,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             cachekey = self._cache.make_key(
                 argtypes, specified, self.closure_array_keys, self.closure_constant_keys, constant_args
             )
-            self._cache.add(cachekey, sdfg, None)
+            self._cache.add(cachekey, sdfg, None, self._closure)
 
         return sdfg
 
@@ -500,10 +513,16 @@ class DaceProgram(pycommon.SDFGConvertible):
             return resolve()
         return session.resolve_closure(self, constant_args, given_args, parent_closure, resolve)
 
+    def _constants_of_call(self) -> dict[str, Any]:
+        """The compile-time arguments and the object of a method in the current call."""
+        if self.methodobj is None:
+            return self._current_constants
+        return {**self._current_constants, self.objname: self.methodobj}
+
     def _preprocess(self, constant_args, given_args, parent_closure=None):
         # Parse allowed global variables
         # (for inferring types and values in the DaCe program)
-        global_vars = copy.copy(self.global_vars)
+        global_vars = self.current_global_vars()
 
         # If exist, obtain compile-time constants
         gvars = {}
@@ -541,6 +560,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             parent_closure=parent_closure,
             default_args=given_default_args.keys(),
             rebound_values=self.rebound_values,
+            constant_names=(*gvars, *([] if self.methodobj is None else [self.objname])),
             **(preprocessing.next_frontend_options() if Config.get_bool("frontend", "use_nextgen") else {}),
         )
 
@@ -551,6 +571,70 @@ class DaceProgram(pycommon.SDFGConvertible):
         if closure.function_args:
             self.closure_constant_keys.add("<function arguments>")
         self.resolver = closure
+        self._closure = closure, removed_args
+        # The keys already contain the constants of the program itself
+        own = {f"{source}": None for source in self.closure_constant_keys}
+        self._folded = [
+            *(value for value in closure.folded.values() if getattr(value, "source", None) not in own),
+            *closure.nested_folded_values(),
+        ]
+
+    def _folded_values(self, constants: dict[str, Any] | None = None) -> tuple[Any, ...]:
+        """
+        What parsing the program evaluated, apart from the constants of the program itself, and the current values.
+
+        :param constants: The compile-time arguments of the program.
+        """
+        return tuple((value.key, value.fingerprint(constants)) for value in self._folded)
+
+    def _cached_entry(
+        self, argtypes: ArgTypes, specified: set[str], constant_args: dict[str, Any]
+    ) -> tuple[cached_program.ProgramCacheKey, cached_program.ProgramCacheEntry | None]:
+        """
+        Finds a parsed program, and uses its closure. The values that a key contains depend on what was evaluated to
+        parse the program. For example, the two branches of a condition can use different constants.
+
+        :return: The key, and the entry of the cache if there is one.
+        """
+
+        def key() -> cached_program.ProgramCacheKey:
+            return self._cache.make_key(
+                argtypes, specified, self.closure_array_keys, self.closure_constant_keys, constant_args
+            )
+
+        latest = self._closure
+        result = key()
+        if self._cache.has(result):
+            entry = self._cache.get(result)
+            if entry.closure is not None and entry.closure is not latest:
+                self._set_closure(*entry.closure)
+            return result, entry
+        tried = {self._evaluated_names()}
+        for entry in reversed(list(self._cache.cache.values())):
+            if entry.closure is None or len(tried) > _MAX_CLOSURES:
+                continue
+            self._set_closure(*entry.closure)
+            names = self._evaluated_names()
+            if names in tried:
+                continue
+            tried.add(names)
+            other = key()
+            if self._cache.has(other):
+                entry = self._cache.get(other)
+                if entry.closure is not None:
+                    self._set_closure(*entry.closure)
+                return other, entry
+        if latest is not None:
+            self._set_closure(*latest)
+        return result, None
+
+    def _evaluated_names(self) -> tuple[Any, ...]:
+        """The expressions whose values are part of the current cache key."""
+        return (
+            frozenset(self.closure_array_keys),
+            frozenset(self.closure_constant_keys),
+            tuple(value.key for value in self._folded),
+        )
 
     def _refresh_function_args(self, constants, specified):
         # The same function object can acquire new nonlocals between calls.
@@ -569,7 +653,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         if isinstance(value, DaceProgram):
             value = copy.copy(value)
             value.global_vars = _get_locals_and_globals(value.f)
-            value._cache = cached_program.DaceProgramCache(value._eval_closure)
+            value._cache = value._new_cache()
         return value
 
     def _eval_closure(self, arg: str, extra_constants: dict[str, Any] | None = None) -> Any:
@@ -578,6 +662,8 @@ class DaceProgram(pycommon.SDFGConvertible):
             return tuple(self.resolver.function_args)
         if arg in self.closure_arg_mapping:
             return self.closure_arg_mapping[arg]()
+        if self.resolver is not None and self.resolver.namespace is not None:
+            return self.resolver.namespace.evaluate(arg, extra_constants)
         return eval(arg, self.global_vars, extra_constants)
 
     def _create_sdfg_args(self, sdfg: SDFG, args: tuple[Any], kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -660,18 +746,15 @@ class DaceProgram(pycommon.SDFGConvertible):
 
         # Add constant arguments to globals for caching
         self.global_vars.update(constant_args)
+        self._current_constants = dict(constant_args)
         self._refresh_function_args(constant_args, specified)
 
-        # Cache key
-        cachekey = self._cache.make_key(
-            argtypes, specified, self.closure_array_keys, self.closure_constant_keys, constant_args
-        )
+        cachekey, entry = self._cached_entry(argtypes, specified, constant_args)
         # Auto-optimization specializes the SDFG for the symbol values of the call, so its compiled program is keyed
         # by them as well, under the parsed SDFG it was optimized from
         autoopt = self.recreate_sdfg and (Config.get_bool("optimizer", "autooptimize") or self.autoopt)
 
-        if self._cache.has(cachekey):
-            entry = self._cache.get(cachekey)
+        if entry is not None:
             # If the cache does not just contain a parsed SDFG
             if entry.compiled_sdfg is not None:
                 kwargs.update(arg_mapping)
@@ -699,7 +782,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             cachekey = self._cache.make_key(
                 argtypes, specified, self.closure_array_keys, self.closure_constant_keys, constant_args
             )
-            self._cache.add(cachekey, copy.deepcopy(sdfg), None)
+            self._cache.add(cachekey, copy.deepcopy(sdfg), None, self._closure)
             cachekey = self._specialized_key(cachekey, sdfg, sdfg_args, argtypes, specified, constant_args)
             sdfg = self.auto_optimize(sdfg, symbols=sdfg_args)
             sdfg.simplify()
@@ -717,7 +800,7 @@ class DaceProgram(pycommon.SDFGConvertible):
                 cachekey = self._cache.make_key(
                     argtypes, specified, self.closure_array_keys, self.closure_constant_keys, constant_args
                 )
-            self._cache.add(cachekey, sdfg, binaryobj)
+            self._cache.add(cachekey, sdfg, binaryobj, self._closure)
 
             # Call SDFG
             result = binaryobj(**sdfg_args)
@@ -1088,7 +1171,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         sdfg, cachekey = self._load_sdfg(path, *args, **kwargs)
 
         # Update SDFG cache with the SDFG (without a compiled version)
-        self._cache.add(cachekey, sdfg, None)
+        self._cache.add(cachekey, sdfg, None, self._closure)
 
         return sdfg, cachekey
 
@@ -1111,7 +1194,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         _, cachekey = self._load_sdfg(None, *args, **kwargs)
 
         # Update SDFG cache with the SDFG and compiled version
-        self._cache.add(cachekey, csdfg.sdfg, csdfg)
+        self._cache.add(cachekey, csdfg.sdfg, csdfg, self._closure)
 
         return csdfg, cachekey
 
@@ -1148,6 +1231,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         # If exist, obtain type annotations (for compilation)
         argtypes, _, gvars, specified = self._get_type_annotations(args, kwargs)
         constants = dict(gvars)
+        self._current_constants = dict(gvars)
 
         # Move "self" from an argument into the closure
         if self.methodobj is not None:
@@ -1167,7 +1251,9 @@ class DaceProgram(pycommon.SDFGConvertible):
 
         # Parse allowed global variables
         # (for inferring types and values in the DaCe program)
-        global_vars = copy.copy(self.global_vars)
+        global_vars = self.current_global_vars()
+        if self.methodobj is not None:
+            global_vars[self.objname] = self.methodobj
 
         # Remove None arguments and make into globals that can be folded
         removed_args = set()
@@ -1204,6 +1290,8 @@ class DaceProgram(pycommon.SDFGConvertible):
             resolve_functions=self.resolve_functions,
             default_args=unspecified_default_args.keys(),
             rebound_values=self.rebound_values,
+            constant_names=(*gvars, *removed_args, *([] if self.methodobj is None else [self.objname])),
+            current_constants=self._constants_of_call,
             **(preprocessing.next_frontend_options() if next_frontend else {}),
         )
 

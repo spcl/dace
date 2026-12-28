@@ -256,6 +256,13 @@ class SDFGClosure:
     # `dace.frontend.python.rebound_values`). Only collected if an unknown function runs before a part of the program.
     fixed_values: dict[Any, str]
 
+    # Expressions that were evaluated to parse the program, by a key that identifies them (see
+    # `dace.frontend.python.folding`). A parsed program is only valid while they have the same values.
+    folded: dict[Any, Any]
+
+    # The current values of the names that the program can use (a `dace.frontend.python.folding.Namespace`)
+    namespace: Any
+
     # Trace of called functions (as their `id`) until this point
     callstack: list[int]
 
@@ -271,6 +278,8 @@ class SDFGClosure:
         self.nested_closures = []
         self.callee_closures = {}
         self.fixed_values = {}
+        self.folded = {}
+        self.namespace = None
         self.array_mapping = {}
         self.callstack = []
         self.function_args = []
@@ -288,6 +297,18 @@ class SDFGClosure:
             ),
             tuple(child.specialization() for _, child in self.nested_closures),
         )
+
+    def nested_folded_values(self) -> list[Any]:
+        """The expressions that were evaluated to parse the functions that this program calls, each of them once."""
+        result: dict[Any, Any] = {}
+        remaining, visited = [child for _, child in self.nested_closures], set()
+        while remaining:
+            closure = remaining.pop()
+            if id(closure) not in visited:  # Programs can share the closure of a function that they call
+                visited.add(id(closure))
+                result.update(closure.folded)
+                remaining += (child for _, child in closure.nested_closures)
+        return list(result.values())
 
     def print_call_tree(self, name, indent=0):
         print("  " * indent + name)
@@ -315,6 +336,11 @@ class SDFGClosure:
                 # nested closure
                 arr = evaluator()
                 if id(arr) in self.array_mapping:
+                    # The compiled program is only valid as long as both expressions refer to the same array
+                    known = self.closure_arrays.get(self.array_mapping[id(arr)])
+                    if known is not None and known[2] is not evaluator:
+                        same = SameArray(known[2], evaluator)
+                        self.folded[same.key] = same
                     continue
 
                 if not desc.transient:
@@ -327,6 +353,26 @@ class SDFGClosure:
                 new_name = utils.find_new_name(cbname, self.callbacks.keys())
                 self.callbacks[new_name] = (cbname, cb, True)
                 self.array_mapping[id(cb)] = new_name
+
+
+class SameArray:
+    """
+    Two expressions that referred to the same array when a program was parsed. An entry of the cache key, see
+    :class:`dace.frontend.python.folding.FoldedValue`.
+    """
+
+    def __init__(self, first: Callable[[], Any], second: Callable[[], Any]) -> None:
+        self.key = first, second
+
+    def __deepcopy__(self, memo: dict) -> "SameArray":
+        return self
+
+    def fingerprint(self, constants: dict[str, Any] | None = None) -> Any:
+        first, second = self.key
+        try:
+            return first() is second()
+        except Exception as error:  # An attribute that does not exist anymore, for example
+            return "error", type(error)
 
 
 def closure_array_identities(closure: SDFGClosure) -> dict[str, int]:
