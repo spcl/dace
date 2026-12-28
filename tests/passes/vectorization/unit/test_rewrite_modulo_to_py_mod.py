@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``RewriteModuloToPyMod`` spells every floored modulo (``%``) as ``py_mod``, and ``CMod`` in a tasklet as ``c_mod``."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""``RewriteModuloToPyMod`` spells every floored modulo as ``py_mod``, and ``%`` and ``CMod`` in a tasklet as ``c_mod``."""
 
 import numpy as np
 import pytest
@@ -46,14 +47,18 @@ def test_a_floored_modulo_in_a_tasklet_body_becomes_py_mod():
     np.testing.assert_array_equal(C, np.mod(A, B))
 
 
-def test_a_percent_in_a_tasklet_body_becomes_py_mod():
-    sdfg, t = elementwise_sdfg("percent_body", "c = a % b")
+@pytest.mark.parametrize("body", ["c = a % b", "c = a; c %= b"])
+def test_a_percent_in_a_tasklet_body_becomes_c_mod(body):
+    """A bare ``%`` in an SDFG is C's (doc/sdfg/ir.rst): the rewrite keeps the values the program has without it."""
+    sdfg, t = elementwise_sdfg("percent_body", body)
+    before = run_elementwise(sdfg)[2]
 
     _apply(sdfg)
 
-    assert t.code.as_string.strip() == "c = py_mod(a, b)"
+    assert "c_mod(" in t.code.as_string
     A, B, C = run_elementwise(sdfg)
-    np.testing.assert_array_equal(C, np.mod(A, B))
+    np.testing.assert_array_equal(C, np.fmod(A, B))
+    np.testing.assert_array_equal(C, before)
 
 
 def test_c_modulo_in_a_tasklet_body_becomes_c_mod():

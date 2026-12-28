@@ -113,13 +113,19 @@ _py2c_reserved = {"True": "true", "False": "false", "None": "nullptr", "inf": "I
 # ``bool`` / ``complex``), whose bare functional casts are valid as-is.
 _typecast_func_to_cpp = {s.split("::")[-1]: s for s in dtypes.TYPECLASS_TO_STRING.values()}
 
-#: The integer operators :func:`fold_integer_literals` evaluates
+
+def int_quotient(left: int, right: int) -> int:
+    """``left / right`` as C++ divides integers: rounded toward zero."""
+    return abs(left) // abs(right) * (1 if (left < 0) == (right < 0) else -1)
+
+
+#: The integer operators :func:`fold_integer_literals` evaluates. ``%`` is C's in an SDFG, Python's is ``PyMod``.
 LITERAL_OPERATORS = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
     ast.Mult: operator.mul,
     ast.FloorDiv: operator.floordiv,
-    ast.Mod: operator.mod,
+    ast.Mod: lambda left, right: left - right * int_quotient(left, right),
     ast.Pow: operator.pow,
     ast.LShift: operator.lshift,
     ast.RShift: operator.rshift,
@@ -324,8 +330,8 @@ def c_literal_type(value) -> str | None:
 
 
 def fold_integer_literals(node: ast.expr) -> tuple[int, bool] | None:
-    """The Python value of integer arithmetic between literals alone, and whether C++ computes another one: a value
-    on the way leaves ``int``, or ``%`` takes operands of opposite signs. ``None`` for any other expression."""
+    """The value of integer arithmetic between literals alone, and whether C++ computes another one because a value on
+    the way leaves ``int``. ``None`` for any other expression."""
     if isinstance(node, ast.Constant):
         value = node.value
         if not isinstance(value, (int, np.integer)) or isinstance(value, bool):
@@ -351,7 +357,6 @@ def fold_integer_literals(node: ast.expr) -> tuple[int, bool] | None:
         if isinstance(node.op, (ast.Pow, ast.LShift, ast.RShift)) and not 0 <= right <= 64:
             return None
         value = LITERAL_OPERATORS[type(node.op)](left, right)
-        differs |= isinstance(node.op, ast.Mod) and value != 0 and (left < 0) != (right < 0)
     return value, differs or not -(2**31) <= value < 2**31
 
 
@@ -1454,7 +1459,7 @@ class CPPUnparser:
         return True
 
     def write_integer_literals(self, t: ast.expr) -> bool:
-        """Writes ``t``, arithmetic between integer literals that C++ would get wrong, as its Python value."""
+        """Writes ``t``, arithmetic between integer literals that C++ would get wrong, as its exact value."""
         folded = fold_integer_literals(t)
         if folded is None or not folded[1]:
             return False

@@ -158,14 +158,14 @@ def _remove_math_prefix_from_source(source: str) -> str:
     return ast.unparse(tree)
 
 
-#: Floored modulo spellings, renamed to ``py_mod``; C's, renamed to ``c_mod``. A ``%`` in Python code floors.
+#: Floored modulo spellings, renamed to ``py_mod``; C's, renamed to ``c_mod``. A bare ``%`` in an SDFG is C's too.
 FLOORED_MODULO_NAMES = frozenset({"Mod", "PyMod", "FtnModulo", "ftn_modulo"})
 C_MODULO_NAMES = frozenset({"CMod", "FtnMod", "ftn_mod"})
 
 
 class ModuloToPyModExpander(ast.NodeTransformer):
-    """Rename every modulo to a call of the runtime function: ``a % b``, ``PyMod(a, b)`` and ``FtnModulo(a, b)`` to
-    ``py_mod(a, b)``, ``CMod(a, b)`` and ``FtnMod(a, b)`` to ``c_mod(a, b)``."""
+    """Rename every modulo to a call of the runtime function: ``PyMod(a, b)`` and ``FtnModulo(a, b)`` to
+    ``py_mod(a, b)``, ``a % b``, ``CMod(a, b)`` and ``FtnMod(a, b)`` to ``c_mod(a, b)``."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -191,7 +191,7 @@ class ModuloToPyModExpander(ast.NodeTransformer):
         ):
             return node
         self.renamed = True
-        return self.call("py_mod", [node.left, node.right], node)
+        return self.call("c_mod", [node.left, node.right], node)
 
     def visit_AugAssign(self, node: ast.AugAssign) -> ast.AST:
         self.generic_visit(node)
@@ -200,7 +200,7 @@ class ModuloToPyModExpander(ast.NodeTransformer):
         self.renamed = True
         current = ast.copy_location(ast.parse(ast.unparse(node.target), mode="eval").body, node.target)
         return ast.copy_location(
-            ast.Assign(targets=[node.target], value=self.call("py_mod", [current, node.value], node)), node
+            ast.Assign(targets=[node.target], value=self.call("c_mod", [current, node.value], node)), node
         )
 
 
@@ -287,7 +287,7 @@ class PowerOperatorExpansion(_BodyRewritePass):
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class RewriteModuloToPyMod(_BodyRewritePass):
-    """Spell every modulo in an SDFG as the runtime call, ``py_mod`` for a floored one (``%``) and ``c_mod`` for C's:
+    """Spell every modulo in an SDFG as the runtime call, ``py_mod`` for a floored one and ``c_mod`` for C's (``%``):
     tasklets, loop and branch conditions, subsets, map ranges and interstate edges."""
 
     def modifies(self) -> ppl.Modifies:
