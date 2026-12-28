@@ -10,6 +10,7 @@ from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, ControlFlowRegion, ReturnBlock
 from dace.sdfg.utils import get_last_view_node
+from dace.transformation.helpers import gpu_map_has_explicit_threadblocks
 from dace.transformation.passes.offloading.offloading_ir_node import OffloadingIRNode
 
 
@@ -166,6 +167,14 @@ def enclosing_kernel(scopes: dict, node: nodes.Node) -> nodes.MapEntry | None:
     return None
 
 
+def outermost_kernel(scopes: dict, node: nodes.Node) -> nodes.MapEntry | None:
+    """The outermost enclosing map with a GPU schedule, or None outside every kernel."""
+    kernel = enclosing_kernel(scopes, node)
+    while kernel is not None and (outer := enclosing_kernel(scopes, kernel)) is not None:
+        kernel = outer
+    return kernel
+
+
 def get_predecessors(state, node):
     return OrderedSet(e.src for e in state.in_edges(node))
 
@@ -274,7 +283,9 @@ def register_kernel_local_transients(sdfg: SDFG) -> None:
     dispatcher answers that pattern with ``IllegalCopy``. It never actually emits one here, but
     registering the target and not using it trips the code generator's own consistency check.
     The offloading this pass replaced made the same descriptors registers.
+    A kernel with thread-block maps keeps ``Default``: its threads can share the container.
     """
+    with_thread_blocks: dict[nodes.MapEntry | None, bool] = {None: False}
     for nested in sdfg.all_sdfgs_recursive():
         local: OrderedSet[str] = OrderedSet()
         escapes: OrderedSet[str] = OrderedSet()
@@ -288,7 +299,10 @@ def register_kernel_local_transients(sdfg: SDFG) -> None:
                     continue
                 if isinstance(desc, (data.View, data.Stream)):
                     continue
-                if enclosing_kernel(scopes, node):
+                kernel = outermost_kernel(scopes, node)
+                if kernel not in with_thread_blocks:
+                    with_thread_blocks[kernel] = gpu_map_has_explicit_threadblocks(state, kernel)
+                if kernel is not None and not with_thread_blocks[kernel]:
                     local.add(node.data)
                 else:
                     escapes.add(node.data)
