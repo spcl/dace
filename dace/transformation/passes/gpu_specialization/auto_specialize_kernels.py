@@ -9,7 +9,7 @@ of it (``e`` the widest element so indexed) as one register tile
 (:class:`~dace.transformation.passes.vectorization.vectorize_multi_dim.VectorizeGPUMultiDim`). An access is one
 16-byte word only where its alignment is proven; elsewhere (a row stride that is a runtime symbol, a neighbor
 at an odd offset) the tile is loaded and stored one element at a time, and only the index arithmetic is shared.
-A kernel with a block size keeps the elements its block spans along ``x``
+A kernel with a block size keeps the elements its block spans along ``x`` where they fill a cache line
 (:func:`~dace.transformation.passes.gpu_block_size_selection.widened_block`)::
 
     GPU_Device map (jc, jk):                    GPU_Device map (jc, jk = 0:N:w):
@@ -216,7 +216,7 @@ class AutoSpecializeKernels(ppl.Pass):
             else:
                 refusal = vectorize(state, kernel, width, key)
                 if refusal is None and kernel.map.gpu_block_size is not None:
-                    kernel.map.gpu_block_size = widened_block(kernel.map, width)
+                    kernel.map.gpu_block_size = widened_block(kernel.map, width, WORD_BYTES)
                 report[key] = refusal or f"vectorized, {width} elements per thread"
         return report or None
 
