@@ -560,7 +560,14 @@ x += 3
     assert count_depth_code(code14) == 4, "Depth should be 4"
 
 
+def test_depth_counter_includes_keyword_arguments():
+    code = "out = complex(real=(a + b) * c, imag=d + e)"
+    assert count_arithmetic_ops_code(code) == 3
+    assert count_depth_code(code) == 2
+
+
 if __name__ == "__main__":
+    test_depth_counter_includes_keyword_arguments()
     test_map_write_conflict_work(False)
     test_map_write_conflict_work(True)
     for test_name in work_depth_test_cases.keys():
