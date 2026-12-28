@@ -6,6 +6,7 @@ The containers, symbols and constants become part of the resulting schedule tree
 """
 
 import ast
+import builtins
 import itertools
 import numbers
 from collections.abc import Collection, Iterable, Iterator
@@ -26,6 +27,7 @@ from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatur
 from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.callback_graphs import parse_function_argument
+from dace.frontend.python.nextgen.semantics.list_ownership import OwnershipAnalysis, SequenceAnalysis
 from dace.frontend.python.nextgen.semantics.replacement_results import ReplacementResults
 from dace.frontend.python.nextgen.semantics.revisions import ObservedDict, ObservedNestedDict, Revision
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
@@ -318,6 +320,12 @@ class ProgramContext:
         #: Values of names with a 'static' binding.
         self.static_values: dict[str, StaticSequence] = {}
 
+        #: Finds out which lists must exist in the interpreter, and when sequences must copy their elements. See
+        #: :meth:`analyze_sequences`
+        self.sequences = SequenceAnalysis([], global_vars.get, (), (), (), OwnershipAnalysis())
+        #: The effects of called functions on lists
+        self.ownership_analysis = OwnershipAnalysis()
+
         #: Values of names with a 'constant' binding, which can be any Python object (e.g., an enumeration class).
         self.constant_values: dict[str, Any] = {}
 
@@ -542,6 +550,28 @@ class ProgramContext:
         self.bindings[source_name] = Binding(kind="constant", version=version)
         self.constant_values[source_name] = value
 
+    def analyze_sequences(self, body: list[ast.stmt]) -> None:
+        """
+        Prepares :attr:`sequences` for the current function. The bindings must be those at its start.
+
+        :param body: The canonical body of the function.
+        """
+        descriptors = {
+            name: self.containers[binding.container]
+            for name, binding in self.bindings.items()
+            if binding.kind == "container"
+        }
+        objects = {name for name, each in descriptors.items() if isinstance(each.dtype, dtypes.pyobject)}
+        tensors = {name for name, each in descriptors.items() if isinstance(each, data.Array)} - objects
+        scopes = (self.callback_callables, self.globals, vars(builtins))
+
+        def value_outside(name: str) -> Any:
+            return next((scope[name] for scope in scopes if name in scope), None)
+
+        self.sequences = SequenceAnalysis(
+            body, value_outside, self.bindings.keys() - objects, objects, tensors, self.ownership_analysis
+        )
+
     def is_visible_to_caller(self, source_name: str) -> bool:
         """Whether a name refers to an array that the caller of the program or of an inlined function can access."""
         container = self.bindings[source_name].container
@@ -686,6 +716,7 @@ class ProgramContext:
             self.python_number_names,
             self.assigned_source_names,
             self.data_sourced_scalar_names,
+            self.sequences,
             self.caller_containers,
             self.no_callbacks,
         )
@@ -707,6 +738,7 @@ class ProgramContext:
         self.python_number_names = python_number_names(body) if body is not None else set()
         self.assigned_source_names = assigned_source_names(body) if body is not None else set()
         self.data_sourced_scalar_names = data_sourced_scalar_names(body) if body is not None else set()
+        self.analyze_sequences(body or [])
         try:
             yield self.return_names
         finally:
@@ -724,6 +756,7 @@ class ProgramContext:
                 self.python_number_names,
                 self.assigned_source_names,
                 self.data_sourced_scalar_names,
+                self.sequences,
                 self.caller_containers,
                 self.no_callbacks,
             ) = saved

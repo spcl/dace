@@ -24,6 +24,8 @@ category in brackets, so that reports can group callbacks by their cause:
   ``type-inference``, ``undefined-name``, ``static-sequence``, ``ufunc``,
   ``array-creation``, ``reduction``, ``reference-set``, ``structure-member``,
   ``assign-target``, ``reshape`` — per-feature semantic gaps,
+- ``interpreter-list`` — a list that the program modifies or shares, which is
+  a Python object (see :mod:`dace.frontend.python.nextgen.semantics.list_ownership`),
 - ``safety-net`` — an uncategorized error reaching the totality net in
   ``registry.lower_statement`` (highest bug suspicion),
 - ``uncategorized`` — a fallback site with no assigned category yet.

@@ -112,6 +112,8 @@ def collect_items(comprehension: CollectedItems, state: LoweringState) -> bool:
     :param state: The lowering state.
     :return: False if only the interpreter can create the list. Nothing changes in that case.
     """
+    if state.context.sequences.is_owned(comprehension.name):
+        return False  # The program modifies the list
     mark, before = state.emitter.checkpoint(), state.context.snapshot()
     try:
         *setup, loop = comprehension.statements

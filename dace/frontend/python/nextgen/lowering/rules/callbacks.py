@@ -73,6 +73,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     if statement.reason.startswith(_CHANGING_SHAPES):
         for name in sorted(flow.bound):
             _replace_array_by_object(name, name in flow.reads | unassigned, inputs, statement, state)
+    _create_modified_lists(statements, flow, statement, state)
     for name in sorted(flow.reads | unassigned):
         inputs.add(name)
     initialized = [
@@ -186,6 +187,40 @@ def _replace_array_by_object(
         code = previous if context.is_shared_array(name) else f"{previous}.copy()"
         inputs.values[name] = ast.parse(code, mode="eval").body
     _add_result(name, statement, state)
+
+
+def _create_modified_lists(
+    statements: list[ast.stmt], flow: NameFlow, statement: OpaqueStmt, state: LoweringState
+) -> None:
+    """
+    Creates the lists that a callback modifies in the interpreter, if they only exist at compile time. The frontend
+    usually knows about these lists before (see :mod:`~dace.frontend.python.nextgen.semantics.list_ownership`), so this
+    only happens for lists that lowering creates itself.
+
+    :param statements: The code of the callback.
+    :param flow: The names that the callback uses.
+    :param statement: The statement that runs in the callback.
+    :param state: The active lowering state.
+    """
+    context = state.context
+    lists = {name: context.static_value_of(name) for name in flow.reads}
+    lists = {name: value for name, value in lists.items() if value is not None and value.kind == "list"}
+    if not lists:
+        return
+    modified = context.sequences.modified_lists(statements)
+    for name in sorted(lists.keys() & modified):
+        value = lists[name]
+        if context.static_value_of(name) is not value:
+            continue  # Another name of a list that was just created
+        names = [each for each in context.static_values if context.static_value_of(each) is value]
+        display = ast.List([astutils.copy_tree(element) for element in value.elements], ast.Load())
+        creation = ast.Assign(targets=[ast.Name(name, ast.Store())], value=display)
+        ast.fix_missing_locations(ast.copy_location(creation, statement))
+        reads = name_flow(display).reads
+        lower_opaque(OpaqueStmt(creation, statement.reason, reads, {name}), state)
+        for other in names:
+            if other != name:
+                context.bind(other, context.container_of(name))
 
 
 def _add_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
@@ -342,8 +377,6 @@ class _CallbackInputs:
         elif binding.kind == "constant":
             self._add_value(name, context.constant_values[name])
         else:
-            if name in self.flow.modified:
-                self._fail(f'modifies the sequence "{name}", whose contents are only known at compile time')
             sequence = context.static_values[name]
             for element in sequence.elements:
                 self._add_names_of(element)
@@ -427,6 +460,8 @@ def _return_hint_descriptor(value: ast.expr, state: LoweringState) -> data.Data 
         return None
     if hasattr(value.func, "rebound_value"):
         callee = _global_value(value.func.id, state)
+    if callee is len:
+        return data.Scalar(dtypes.int64)
     if callee is next and value.args:
         return hint_descriptor(item_hint(iteration.object_hint(value.args[0], state)))
     return hint_descriptor(return_hint(callee))

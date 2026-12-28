@@ -168,6 +168,15 @@ def _inline_nested_call(
     target: ast.expr | None, call: ast.Call, callee: Any, statement: ast.stmt, state: LoweringState
 ) -> None:
     """Lowers a call to a nested ``@dace.program`` to a :class:`FunctionCallScope` with the body of the program."""
+    if isinstance(target, ast.Name) and state.context.sequences.receives_list(target.id):
+        fallback.fallback_to_callback(
+            statement,
+            state,
+            f'the program modifies the list that "{callee.name}" returns',
+            category="interpreter-list",
+        )
+        return
+
     _check_argument_sizes(call, callee, state)
 
     if callee.f in state.context.inline_stack:
