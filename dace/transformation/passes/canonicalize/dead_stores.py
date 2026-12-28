@@ -1670,6 +1670,11 @@ def nest_ends(nest: list[LoopRegion], assigned: OrderedSet[str]) -> dict[str, An
     return ends
 
 
+def maybe_negative(ends: dict[str, Any]) -> list[Any]:
+    """The last iterator values that may lie below 0: such a level may not run at all."""
+    return [end for end in ends.values() if symbolic.simplify(end).is_nonnegative is not True]
+
+
 def sinkable_stores(sdfg: SDFG, nest: list[LoopRegion], ends: dict[str, Any], facts: SinkFacts) -> list[SinkableStore]:
     """The last-only scan stores of ``nest``, a perfect nest with the last iterator values ``ends``."""
     accesses, nested_parents, named, edge_reads, assigned = facts
@@ -1709,6 +1714,10 @@ def sinkable_stores(sdfg: SDFG, nest: list[LoopRegion], ends: dict[str, Any], fa
                 continue
             if acc_final(state, acc, loop_states):
                 stores.append(SinkableStore(state, edge, acc, last, parent))
+    # A nest that may not run needs a path around the sunk stores, which is built for one plain exit only
+    exits = loop.parent_graph.out_edges(loop)
+    if stores and maybe_negative(ends) and (len(exits) > 1 or any(not e.data.is_unconditional() for e in exits)):
+        return []
     return stores
 
 
@@ -1747,20 +1756,14 @@ def sink_apply_loop(sdfg: SDFG, loop: LoopRegion, facts: SinkFacts) -> int:
     if not stores:
         return 0
     # Every level runs at least once, or no iteration stored and the scan keeps what it held
-    empty = [symbolic.symstr(e) for e in ends.values() if symbolic.simplify(e).is_nonnegative is not True]
-    exit_edge = None
-    if empty:
-        exits = list(loop.parent_graph.out_edges(loop))
-        if exits:
-            if len(exits) != 1 or not exits[0].data.is_unconditional():
-                return 0
-            exit_edge = exits[0]
+    empty = maybe_negative(ends)
+    leaves = bool(empty and loop.parent_graph.out_edges(loop))
     for level in nest:
         level.pinned_by = PINNED_BY
-    runs = " and ".join(f"(({e}) >= 0)" for e in empty)
+    runs = " and ".join(f"(({symbolic.symstr(end)}) >= 0)" for end in empty)
     condition = CodeBlock(runs) if empty else None
     after = loop.parent_graph.add_state_after(loop, label=f"{loop.label}_last", condition=condition)
-    if exit_edge is not None:
+    if leaves:
         bypass = CodeBlock(f"not ({runs})")
         # Both paths meet before the exit edge, so its assignments (cp2k trs4 reads its traces there) run once
         join = loop.parent_graph.add_state_after(after, label=f"{loop.label}_join")

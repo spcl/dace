@@ -666,6 +666,17 @@ def test_scan_store_moves_after_the_loop_and_values_hold():
     assert np.allclose(out, [(a * a).sum(), (a * b).sum()])
 
 
+# Reproducer (never remove): the search reported a scan store that the rewrite then refused, because its loop may be
+# empty and leaves over a conditional edge (review finding dead-stores-4)
+def test_a_scan_store_behind_a_conditional_exit_is_not_reported_as_sinkable():
+    sdfg = two_scans_last.to_sdfg(simplify=True)
+    (loop,) = [region for region in sdfg.all_control_flow_regions() if isinstance(region, LoopRegion)]
+    assert len(scan_sink_stores(sdfg)) == 2
+    (leaving,) = loop.parent_graph.out_edges(loop)
+    leaving.data.condition = dace.properties.CodeBlock("N > 3")
+    assert scan_sink_stores(sdfg) == {}
+
+
 @dace.program
 def peel_transient(b: dace.float64[N], c: dace.float64[N], d: dace.float64[N], out: dace.float64[N]):
     tmp = np.zeros(N)
@@ -1008,6 +1019,7 @@ if __name__ == "__main__":
     test_dump_row_fill_is_removed_and_store_is_guarded()
     test_affine_row_map_shrinks_and_values_hold()
     test_scan_store_moves_after_the_loop_and_values_hold()
+    test_a_scan_store_behind_a_conditional_exit_is_not_reported_as_sinkable()
     test_loop_carried_argument_store_peels_and_transient_stays()
     test_scan_sink_stores_analyses_the_parent_once_for_many_outputs()
     test_the_liveness_reads_the_control_flow_of_each_sdfg_once()
