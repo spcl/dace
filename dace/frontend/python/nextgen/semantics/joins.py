@@ -5,18 +5,25 @@ Merges the meaning of names after an ``if``/``elif``/``else`` chain, whose branc
 - Names with the same meaning on all paths do not change. This includes scalars, which are updated in place.
 - Different containers of the same shape are merged into a new one, which each branch assigns at its end. Arrays use a
   :class:`~dace.data.Reference`, so that later writes reach the original array. Scalars are copied.
+- Different symbols and numbers that are known at compile time are stored in a scalar, which each branch assigns.
+- Names that nothing reads after the branches do not have to be merged.
 - Names that are only bound on some paths keep that meaning. Reading them after another path is an error of the user.
 - Compile-time sequences that differ are stored in constant containers, and then merged like other containers.
 
 Other differences raise :class:`UnsupportedFeatureError`, and the control flow rule turns the chain into a callback.
 """
 
+import ast
 import copy
+import numbers
+from typing import Any
 
 import numpy
 
-from dace import data, dtypes
-from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
+from dace import data, dtypes, symbolic
+from dace.frontend.python import astutils
+from dace.frontend.python.nextgen.semantics.context import Binding, BindingSnapshot
+from dace.frontend.python.nextgen.semantics.values import value_expression
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -74,22 +81,29 @@ def merge_branches(
             _reinstate(name, definitions[0], state)
             continue
 
-        kinds = {binding.kind for binding, _ in defined}
-        if not kinds <= {"container", "static"}:
-            raise state.context.unsupported(
-                f'Cannot merge conditional rebinding of "{name}" across branches '
-                f"(diverging binding kinds: {sorted(kinds)})",
-                statement,
-                "join-merge",
-            )
+        # In a loop, another branch of the next iteration can read the value
+        is_carried = before_binding is not None and state.loop_exits
+        if not is_carried and not state.context.name_facts.is_read_outside(name, statement):
+            continue  # The restored meaning applies
 
         # Find the container of each path. Sequences become constants, which fails if their elements are not constant.
         path_containers: list[str | None] = []
-        for binding, static in effective:
+        literals: list[bool] = []
+        for index, (binding, static) in enumerate(effective):
+            if binding is not None:
+                value = branch_ends[index].constant_values.get(name, before.constant_values.get(name))
+                is_literal = binding.kind == "constant" and type(value) in (bool, int, float, complex)
+                literals.append(binding.literal or is_literal)
             if binding is None:
                 path_containers.append(None)
             elif binding.kind == "container":
                 path_containers.append(binding.container)
+            elif binding.kind in ("symbol", "constant"):
+                if branch_scopes[index] is None:
+                    _implicit_else(branch_scopes, index, state)
+                container, node = store_value(name, binding, value, statement, state)
+                branch_scopes[index].add_child(node)
+                path_containers.append(container)
             else:
                 # Avoid import loop
                 from dace.frontend.python.nextgen.lowering.mechanisms import static_values
@@ -98,7 +112,6 @@ def merge_branches(
                 path_containers.append(access.container)
 
         descriptors = [state.context.containers[container] for container in path_containers if container is not None]
-        literals = [binding.literal for binding, _ in defined]
         merged_descriptor = _merged_descriptor(name, descriptors, literals, statement, state)
         # Arrays are mutable, so later writes have to reach the container of the branch. Scalars can be copied.
         reference_merge = isinstance(merged_descriptor, data.Array)
@@ -114,6 +127,39 @@ def merge_branches(
                 scope = _implicit_else(branch_scopes, index, state)
             scope.add_child(assignment_node(merged, container, state.context.containers))
         state.context.bind(name, merged)
+
+
+def store_value(
+    name: str, binding: Binding, value: Any, statement: ast.stmt, state
+) -> tuple[str, tn.ScheduleTreeNode]:
+    """
+    Creates a scalar for the value of a name that refers to a symbol or compile-time number.
+
+    :param value: The value of a name with a ``'constant'`` binding.
+    :return: The name of the scalar, and a node that assigns the value to it, which the caller has to add to the tree.
+    :raises UnsupportedFeatureError: If generated code cannot represent the value.
+    """
+    if binding.kind == "symbol":
+        value = state.context.symbols[binding.symbol]
+        dtype = getattr(value, "dtype", value)
+    elif symbolic.issymbolic(value):
+        dtype = state.inference.symbolic_dtype(value)
+    elif isinstance(value, (numbers.Number, numpy.bool_)):
+        dtype = dtypes.dtype_to_typeclass(type(value))
+    else:
+        dtype = None
+    code = None if dtype is None else value_expression(value)
+    if code is None:
+        raise state.context.unsupported(
+            f'Cannot store the value of "{name}" in generated code: {value!r} only exists in Python',
+            statement,
+            "join-merge",
+        )
+    descriptor = data.Scalar(dtype)
+    container = state.context.add_container(name, descriptor)
+    tasklet = nodes.Tasklet(f"set_{container}", set(), {"__result"}, f"__result = {astutils.unparse(code)}")
+    result = Memlet(data=container, subset=Range.from_array(descriptor))
+    return container, tn.TaskletNode(tasklet, {}, {"__result": result})
 
 
 def _path_returns(scope: tn.ScheduleTreeScope | None) -> bool:

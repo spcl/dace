@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from dace import data, dtypes
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
 from dace.frontend.python.nextgen.semantics.context import Binding, BindingSnapshot
-from dace.frontend.python.nextgen.semantics.joins import assignment_node, promoted_scalar_type
+from dace.frontend.python.nextgen.semantics.joins import assignment_node, promoted_scalar_type, store_value
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -206,18 +206,25 @@ def _write_back(
     for point in exits:
         changed = {name: point.names.bindings[name] for name in names}
         changed = {name: binding for name, binding in changed.items() if binding.container != targets[name]}
-        if any(binding.kind != "container" or binding.container in targets.values() for binding in changed.values()):
+        if any(binding.kind == "static" or binding.container in targets.values() for binding in changed.values()):
             raise state.context.unsupported(
                 f"Cannot store the values of {sorted(changed)} at the end of a loop iteration",
                 statement,
                 "loop-stability",
             )
         for name, binding in changed.items():
-            node = assignment_node(targets[name], binding.container, state.context.containers)
+            new_nodes = []
+            source = binding.container
+            if source is None:
+                value = point.names.constant_values.get(name)
+                source, definition = store_value(name, binding, value, statement, state)
+                new_nodes.append(definition)
+            new_nodes.append(assignment_node(targets[name], source, state.context.containers))
             position = len(point.scope.children)
             if point.node is not None:
                 position = next(i for i, child in enumerate(point.scope.children) if child is point.node)
-            node.parent = point.scope
-            point.scope.children.insert(position, node)
+            for node in new_nodes:
+                node.parent = point.scope
+            point.scope.children[position:position] = new_nodes
     for name in names:
         state.context.bindings[name] = before.bindings[name]

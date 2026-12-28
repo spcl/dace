@@ -2235,6 +2235,50 @@ class LocalNames:
         function.body[:0] = copies
 
 
+def _remove_assigned_names(
+    function: ast.FunctionDef, known_values: dict[str, Any], imported: Iterable[str]
+) -> dict[str, Any]:
+    """
+    Removes the names that a function assigns from a dictionary of names with a known value. The value of a parameter,
+    such as a default value or ``None``, is only valid until the first assignment, which may be in a branch or loop
+    (``if x is None: x = 1``). A global variable with the same name as a local variable is never read.
+
+    :param function: The function.
+    :param known_values: The global variables and constant parameters of the function, which is modified.
+    :param imported: Names from ``import`` statements in the function, which are not removed.
+    :return: The values of the removed parameters.
+    """
+    from dace.frontend.python.nextgen.canonical.name_flow import name_flow  # Avoid import loop
+
+    nodes = [node for statement in function.body for node in ast.walk(statement)]
+    declared_global = {name for node in nodes if isinstance(node, ast.Global) for name in node.names}
+    kept = {node.asname or node.name.split(".")[0] for node in nodes if isinstance(node, ast.alias)} | set(imported)
+    assigned = name_flow(function.body).bound - declared_global - kept
+    arguments = function.args
+    parameters = [argument.arg for argument in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)]
+    removed = {name: known_values.pop(name) for name in assigned & known_values.keys()}
+    return {name: removed[name] for name in parameters if name in removed}
+
+
+def _assign_initial_values(
+    function: ast.FunctionDef, initial_values: dict[str, Any], closure_resolver: GlobalResolver
+) -> None:
+    """Assigns constant parameters to local variables at the start of a function (see :func:`_remove_assigned_names`)."""
+    if not initial_values:
+        return
+    start = 1 if ast.get_docstring(function) is not None else 0
+    location = function.body[0]
+    assignments = []
+    for name, value in initial_values.items():
+        name_node = ast.copy_location(ast.Name(name, ast.Load()), location)
+        node = closure_resolver.global_value_to_node(value, name_node, name, recurse=True, keep_object=True)
+        if node is None:  # For example, a list with objects
+            node = astutils.create_constant(value)
+        assignment = ast.Assign(targets=[ast.Name(name, ast.Store())], value=node)
+        assignments.append(ast.fix_missing_locations(ast.copy_location(assignment, location)))
+    function.body[start:start] = assignments
+
+
 def preprocess_dace_program(
     f: Callable[..., Any],
     argtypes: dict[str, data.Data],
@@ -2334,6 +2378,9 @@ def preprocess_dace_program(
     if f.__code__.co_cellvars:
         local_names.update(set(f.__code__.co_cellvars) - inspect.signature(f).parameters.keys())
     resolved = {k: v for k, v in global_vars.items() if k not in local_names and k != "_"}
+    # In the new frontend, a name that the function assigns is always a local variable, and never the value of a global
+    # variable or constant parameter
+    initial_values = _remove_assigned_names(src_ast.body[0], resolved, imported) if native_iterators else {}
     closure_resolver = GlobalResolver(
         resolved,
         resolve_functions,
@@ -2342,6 +2389,8 @@ def preprocess_dace_program(
         preserve_fstrings=preserve_fstrings,
         preserve_attribute_targets=read_rebound_values,
     )
+
+    _assign_initial_values(src_ast.body[0], initial_values, closure_resolver)
 
     rebound_value_reader = None
     if read_rebound_values:

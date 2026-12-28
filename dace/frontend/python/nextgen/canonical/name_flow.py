@@ -67,6 +67,11 @@ class Definition(NamedTuple):
     block: tuple[int, ...]
     value: ast.expr | None
 
+    @property
+    def is_none(self) -> bool:
+        """Whether this only assigns ``None``."""
+        return isinstance(self.value, ast.Constant) and self.value.value is None
+
 
 @dataclass
 class DefinitionSummary:
@@ -81,6 +86,8 @@ class DefinitionSummary:
     reads: dict[str, list[tuple[int, ...]]] = field(default_factory=dict)
     #: Names that a loop reads before their first definition, so that they can have the value of the last iteration.
     read_first_in_loop: set[str] = field(default_factory=set)
+    #: The identifiers of loops in blocks, whose statements run several times.
+    loops: set[int] = field(default_factory=set)
 
 
 def summarize_definitions(body: list[ast.stmt]) -> DefinitionSummary:
@@ -90,7 +97,7 @@ def summarize_definitions(body: list[ast.stmt]) -> DefinitionSummary:
     :param body: The canonical statements.
     """
     summary = DefinitionSummary()
-    loops: set[int] = set()  # The statements whose bodies run several times
+    loops = summary.loops
 
     def record(flow: NameFlow, block: tuple[int, ...], value: ast.expr | None = None) -> None:
         for name in flow.reads:

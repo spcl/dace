@@ -8,9 +8,9 @@ The containers, symbols and constants become part of the resulting schedule tree
 import ast
 import itertools
 import numbers
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from typing import Any
 
@@ -44,16 +44,31 @@ class BindingSnapshot:
     constant_values: dict[str, Any]
 
     def same_meaning(self, name: str, other: "BindingSnapshot") -> bool:
-        """Whether a name that is bound in both snapshots refers to the same container or value."""
+        """Whether a name that is bound in both snapshots refers to the same container, symbol or value."""
         first, second = self.bindings[name], other.bindings[name]
-        if (first.kind, first.container) != (second.kind, second.container):
+        if (first.kind, first.container, first.symbol) != (second.kind, second.container, second.symbol):
             return False
         if first.kind == "static":
             return self.static_values.get(name) is other.static_values.get(name)
         if first.kind == "constant":
-            values = self.constant_values.get(name), other.constant_values.get(name)
-            return values[0] is values[1] or (symbolic.issymbolic(values[0]) and values[0] == values[1])
+            return _same_constant(self.constant_values.get(name), other.constant_values.get(name))
         return True
+
+
+def _same_constant(first: Any, second: Any) -> bool:
+    """
+    Whether two compile-time values are the same for a program. Values of different types are not, as the type of a value
+    determines the type of results (``1 == 1.0 == True``).
+    """
+    if first is second:
+        return True
+    if type(first) is not type(second) and not (isinstance(first, sympy.Basic) and isinstance(second, sympy.Basic)):
+        return False
+    if isinstance(first, tuple):
+        return len(first) == len(second) and all(map(_same_constant, first, second))
+    if not isinstance(first, (numbers.Number, str, bytes, numpy.generic, sympy.Basic)):
+        return False  # Changes of a mutable object do not affect an equal one
+    return bool(first == second) and str(first) == str(second)  # As opposed to 0.0 and -0.0
 
 
 @dataclass
@@ -117,6 +132,7 @@ class NameFacts:
         NumPy, such a number adopts the type of the other operand of an operator, as opposed to a NumPy scalar:
         ``factor = 0.5; array * factor`` has the type of ``array``.
     :param reassigned: Names that several statements assign, or one whose value the frontend cannot see.
+    :param reads: The blocks in which the function reads each name that it assigns.
     :param foldable: Names whose compile-time value may be used in place of their scalar container (see
         :func:`_foldable_names`).
     """
@@ -126,6 +142,14 @@ class NameFacts:
     python_numbers: frozenset[str] = frozenset()
     reassigned: frozenset[str] = frozenset()
     foldable: frozenset[str] = frozenset()
+    reads: Mapping[str, list[tuple[int, ...]]] = field(default_factory=dict)
+
+    def is_read_outside(self, name: str, statement: ast.stmt) -> bool:
+        """
+        Whether a name is read anywhere but in a statement. This is also True if it is not known, for example for names
+        that lowering created.
+        """
+        return name not in self.reads or any(id(statement) not in block for block in self.reads[name])
 
 
 def name_facts(body: list[ast.stmt] | None) -> NameFacts:
@@ -150,13 +174,17 @@ def name_facts(body: list[ast.stmt] | None) -> NameFacts:
             name for name, each in summary.definitions.items() if len(each) > 1 or each[0].value is None
         ),
         frozenset(_foldable_names(summary)),
+        {name: summary.reads.get(name, []) for name in summary.definitions},
     )
 
 
 def _python_number_names(summary: DefinitionSummary) -> set[str]:
     """The names whose assigned values are all Python numbers (see :class:`NameFacts`)."""
-    values = {name: [each.value for each in definitions] for name, definitions in summary.definitions.items()}
-    result = {name for name, assigned in values.items() if None not in assigned}
+    values = {
+        name: [each.value for each in definitions if not each.is_none]
+        for name, definitions in summary.definitions.items()
+    }
+    result = {name for name, assigned in values.items() if assigned and None not in assigned}
 
     def is_number(value: ast.expr) -> bool:
         if isinstance(value, ast.Constant):
@@ -183,13 +211,20 @@ def _foldable_names(summary: DefinitionSummary) -> set[str]:
     - is only read in the block that contains the assignment. The value can depend on the parameter of a loop
       (``for i in ...: y = i * 2``), which does not exist after the loop.
     - is not read earlier in the same loop, where it has the value of the previous iteration.
+
+    A name can also be ``None`` before it has a value (``if n is None: n = len(x)``). ``None`` never shares a container
+    with a number: a test for it is evaluated at compile time, and otherwise the branches become a callback. The branch
+    that contains the assignment does not matter in this case, but the loops around it do.
     """
     result = set()
-    for name, definitions in summary.definitions.items():
+    for name, every_definition in summary.definitions.items():
+        definitions = [each for each in every_definition if not each.is_none]
         if len(definitions) != 1 or definitions[0].value is None or name in summary.read_first_in_loop:
             continue
-        block = definitions[0].block
-        if all(read[: len(block)] == block for read in summary.reads.get(name, ())):
+        block, reads = definitions[0].block, summary.reads.get(name, ())
+        if len(definitions) < len(every_definition):
+            block, *reads = (tuple(each for each in block if each in summary.loops) for block in (block, *reads))
+        if all(read[: len(block)] == block for read in reads):
             result.add(name)
     return result
 

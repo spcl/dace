@@ -35,7 +35,6 @@ list_of_varying_length                               crash        WP2
 list_ops                                             rejected     WP2
 mutate_container_arguments                           wrong        WP2
 mutate_object_argument                               rejected     WP9
-optional_argument                                    rejected     WP7
 raise_and_catch_custom                               wrong        WP2
 rebinding_types                                      rejected     WP7,WP3
 return_mixed_types                                   rejected     WP9
@@ -99,8 +98,6 @@ list_append_then_use                                 wrong        WP2
 list_item_assignment                                 rejected     WP2
 list_literal_in_loop                                 wrong        WP2
 loop_bound_from_callback_nested                      rejected     WP3
-none_test_joined_over_branches                       wrong        WP7
-optional_rebound_under_none_test                     rejected     WP7
 positional_ufunc_output                              wrong        WP10
 read_before_call_order                               wrong        WP8
 rebinding_alias_to_scalar_zero_fills_argument        wrong        WP1
