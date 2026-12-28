@@ -1,4 +1,4 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import ctypes.util
 import os
@@ -42,7 +42,7 @@ def find_outgoing_edges(node, dfg):
 
 @lru_cache(maxsize=16384, typed=True)
 def _sym2cpp(s, arrayexprs, facts):
-    """``facts`` are those ``symstr`` prints ``s`` under (see ``symbolic.facts_to_print``), as part of the cache key."""
+    """Prints ``s`` as C++. ``facts`` is only part of the cache key."""
     return cppunparse.pyexpr2cpp(symbolic.symstr(s, arrayexprs, cpp_mode=True))
 
 

@@ -137,6 +137,17 @@ def test_a_descending_iterator_claims_no_sign_it_loses():
     assert not any(dace.symbolic.holds(positive, node.sdfg.facts()) for node in nested)
 
 
+# Reproducer: calling a program with an expression over a symbol it does not know raised KeyError (parser.py)
+def test_an_expression_argument_keeps_the_type_of_its_symbols():
+
+    @dace.program
+    def increment(a):
+        return a + 1
+
+    K = dace.symbol("K", dace.int32)
+    assert increment.to_sdfg(K + 1).arrays["a"].dtype == dace.int32
+
+
 if __name__ == "__main__":
     test_a_callee_receives_the_loop_iterator_its_slice_names()
     test_a_compile_time_argument_stays_an_expression()
@@ -145,3 +156,4 @@ if __name__ == "__main__":
     test_split_of_a_symbolic_length_is_decided_by_the_facts()
     test_a_symbolic_default_argument_is_typed_by_the_program()
     test_a_descending_iterator_claims_no_sign_it_loses()
+    test_an_expression_argument_keeps_the_type_of_its_symbols()

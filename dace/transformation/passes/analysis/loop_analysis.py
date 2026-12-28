@@ -1,20 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""
-Various analyses concerning LopoRegions, and utility functions to get information about LoopRegions for other passes.
-"""
+"""Analyses of loop regions: bounds, stride, assignments and trip count."""
 
 import ast
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
 
 import sympy
 
 from dace import dtypes, symbolic
 from dace.frontend.python import astutils
+from dace.sdfg.scope_owners import interstate_bound_names
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.symbol_repo import interstate_bound_names
-
-if TYPE_CHECKING:
-    from dace.sdfg.sdfg import SDFG
 
 
 def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
@@ -45,19 +40,28 @@ def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
     return end
 
 
-def range_holds(loop: LoopRegion, bounds: tuple, sdfg: "SDFG") -> bool:
-    """Whether ``(start, end, step)`` bound the iterator in every iteration."""
+def range_holds(
+    loop: LoopRegion,
+    bounds: tuple[symbolic.SymbolicType, symbolic.SymbolicType, symbolic.SymbolicType],
+    types: Mapping[str, dtypes.typeclass],
+) -> bool:
+    """Whether the iterator stays within its bounds in every iteration. False if the body changes a bound or the iterator.
+
+    :param loop: The loop.
+    :param bounds: The start, the inclusive end and the step of the loop.
+    :param types: The types of the names visible around the loop.
+    """
     iterator = loop.loop_variable
     start, end, step = (sympy.sympify(bound) for bound in bounds)
     reads = {name for bound in (start, end, step) for name in symbolic.free_symbols_and_functions(bound)}
     reads |= {name for bound in (start, end, step) for name in symbolic.arrays(bound)}
-    if iterator in symbolic.free_symbols_and_functions(start) or reads & sdfg.arrays.keys():
+    if iterator in symbolic.free_symbols_and_functions(start) or reads & loop.sdfg.arrays.keys():
         return False
     if interstate_bound_names(loop, loop) & (reads | {iterator}):
         return False
-    if loop.new_symbols(sdfg.symbols).get(iterator) not in dtypes.INTEGER_TYPES or end.atoms(sympy.Float):
+    if loop.new_symbols(types).get(iterator) not in dtypes.INTEGER_TYPES or end.atoms(sympy.Float):
         return False
-    if any(sdfg.symbols.get(name, symbolic.DEFAULT_SYMBOL_TYPE) not in dtypes.INTEGER_TYPES for name in reads):
+    if any(types.get(name, symbolic.DEFAULT_SYMBOL_TYPE) not in dtypes.INTEGER_TYPES for name in reads):
         return False
     return step.is_positive == ("<" in symbolic.pystr_to_symbolic(loop.loop_condition.as_string).rel_op)
 
@@ -80,7 +84,7 @@ def get_assignments(statement) -> dict[str, str]:
 
 
 def assigned_names(statement) -> set[str]:
-    """The names ``get_assignments`` maps, without their expressions."""
+    """The names a loop init or update statement assigns. Skips the costly expressions of ``get_assignments``."""
     if statement is None:
         return set()
     codes = statement.code if isinstance(statement.code, list) else [statement.code]

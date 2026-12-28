@@ -19,6 +19,7 @@ import numpy as np
 from dace import data as dt
 from dace import dtypes, hooks, symbolic
 from dace.codegen import exceptions as cgx
+from dace.codegen.premises import ProgramPremises
 from dace.config import Config
 from dace.sdfg import nodes
 
@@ -245,13 +246,6 @@ class CompiledSDFG:
         # Present exactly when a GPU target emitted its init/exit pair, which is a sharper test than
         # the ``has_gpu_code`` heuristic below.
         self._gpu_last_error = self.get_exported_function("__dace_gpu_last_error", restype=ctypes.c_int)
-        from dace.sdfg.symbol_repo import program_premises  # Avoid import loop
-
-        # Checks declared symbol facts on every call
-        self._premises = program_premises(sdfg)
-        self._check_premises = (
-            lib.get_symbol(f"__dace_check_premises_{sdfg.name}", restype=ctypes.c_int) if self._premises else None
-        )
 
         # Cache SDFG return values
         self._return_syms: dict[str, Any] = None
@@ -283,6 +277,9 @@ class CompiledSDFG:
         self._typedict = self._sdfg.arglist()
         self._sig = self._sdfg.signature_arglist(with_types=False, arglist=self._typedict)
         self._free_symbols = self._sdfg.free_symbols
+        self._premises: ProgramPremises | None = None
+        if Config.get_bool("frontend", "check_premises"):
+            self._premises = ProgramPremises(sdfg, [name for name in self._sig if name in self._free_symbols])
         self._constants = self._sdfg.constants
         self.argnames = argnames
 
@@ -466,9 +463,8 @@ class CompiledSDFG:
 
         # Construct arguments in the exported C function order
         callargtuple, initargtuple = self.construct_arguments(*args, **kwargs)
-        self._lib.load()
-        if self._check_premises is not None:
-            self.raise_on_broken_premise(initargtuple)
+        if self._premises is not None:
+            self._premises.check(initargtuple)
         self._initialize(initargtuple)
 
         # The main reason for setting `_lastargs` here is, to allow calls to `get_workspace_size()`.
@@ -614,14 +610,12 @@ with open(r"{temp_path}", "wb") as f:
         :note: This is an advanced interface.
         :note: In previous versions this function also called ``convert_return_values()``.
         """
+        if self._premises is not None:
+            self._premises.check(initargs)
         try:
             # Call initializer function if necessary, then SDFG
             if self._initialized is False:
                 self._lib.load()
-            # Checks before initialization, with the library loaded
-            if self._check_premises is not None:
-                self.raise_on_broken_premise(initargs)
-            if self._initialized is False:
                 self._initialize(initargs)
 
             with hooks.invoke_compiled_sdfg_call_hooks(self, callargs):
@@ -641,24 +635,6 @@ with open(r"{temp_path}", "wb") as f:
             self._lib.unload()
             self._initialized = False
             raise
-
-    def raise_on_broken_premise(self, initargs: Sequence[Any]) -> None:
-        """Raises when symbol values violate an explicitly declared fact."""
-        broken = self._check_premises(*initargs)
-        if broken == 0:
-            return
-        relation = self._premises[broken - 1]
-        names = [name for name in self._sig if name in self._free_symbols]
-        values = ", ".join(
-            f"{name}={value.value if isinstance(value, ctypes._SimpleCData) else value}"
-            for name, value in zip(names, initargs)
-            if name in symbolic.relation_names(relation)
-        )
-        from dace.sdfg.symbol_repo import relation_text  # Avoid import loop
-
-        raise ValueError(
-            f'"{self._sdfg.name}" was optimized assuming {relation_text(relation)}, which does not hold for {values}'
-        )
 
     def __del__(self):
         if self._initialized is True:

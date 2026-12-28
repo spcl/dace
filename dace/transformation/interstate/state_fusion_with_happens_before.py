@@ -8,6 +8,7 @@ from dace import memlet, properties, sdfg, subsets, symbolic
 from dace.config import Config
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import ControlFlowRegion, SDFGState, SymbolResolver
 from dace.sdfg.validation import InvalidSDFGEdgeError, validate_state
 from dace.transformation import transformation
@@ -603,6 +604,7 @@ class StateFusionExtended(transformation.MultiStateTransformation):
             if edge.data.assignments:
                 for src, dst, other_data in graph.in_edges(first_state):
                     other_data.assignments.update(edge.data.assignments)
+                    hand_over_declarations(edge.data, other_data)
             graph.remove_edge(edge)
 
         # Special case 1: first state is empty

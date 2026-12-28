@@ -15,6 +15,7 @@ from dace.libraries.blas import environments
 from dace.libraries.blas.blas_helpers import (
     blas_prefix,
     check_access,
+    declare_process_grid,
     dtype_to_cudadatatype,
     matrix_view,
     packed_unit_extent,
@@ -524,11 +525,7 @@ class ExpandGemmPBLAS(ExpandTransformation):
         M = ashape[0]
         K = ashape[1]
         N = bshape[1]
-        Px = dace.symbol("Px", dtype=dace.int32, integer=True, positive=True)
-        Py = dace.symbol("Py", dtype=dace.int32, integer=True, positive=True)
-        for size in (Px, Py):
-            if size.name not in sdfg.symbols:
-                sdfg.add_symbol(size)
+        Px, Py = declare_process_grid(sdfg)
 
         @dace.program
         def _gemm_pblas(_a: dtype[M, K], _b: dtype[K, N], _c: dtype[M, N]):

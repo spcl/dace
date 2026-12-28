@@ -11,6 +11,7 @@ from dace import dtypes, subsets, symbolic
 from dace.properties import Property, SymbolicProperty, make_properties
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.scope_owners import hand_over_declarations
 from dace.transformation import transformation
 from dace.transformation.dataflow import MapInterchange
 from dace.transformation.dataflow.strip_mining import calc_set_image, calc_set_union
@@ -207,6 +208,7 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
                     new_in_edges[(memlet.data, in_conn, out_conn)] = dcpy(memlet)
             new_map_entry.out_connectors = entry_out_conn
             map_entry.in_connectors = entry_in_conn
+            hand_over_declarations(map_entry, new_map_entry)
             for (_, in_conn, out_conn), memlet in new_in_edges.items():
                 graph.add_edge(new_map_entry, out_conn, map_entry, in_conn, memlet)
 

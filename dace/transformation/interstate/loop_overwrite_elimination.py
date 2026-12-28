@@ -56,7 +56,8 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
         if start is None or end is None or stride is None:
             return False
         # Requires a loop that provably runs
-        facts = SymbolResolver().facts_at(graph)
+        resolver = SymbolResolver()
+        facts = resolver.facts_at(graph)
         if not any(
             symbolic.provably_nonnegative(sign * stride, facts)
             and symbolic.provably_le(sign * start, sign * end, facts)
@@ -129,7 +130,7 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
                     if e.data.dynamic or e.data.wcr is not None:
                         return False
                     write_subsets.add(e.data.get_dst_subset(e, state))
-                facts = SymbolResolver().facts_at(state, dn)
+                facts = resolver.facts_at(state, dn)
                 if any(
                     intersects(rs, ws, facts) is not symbolic.Truth.TRUE for rs in read_subsets for ws in write_subsets
                 ):
@@ -169,7 +170,7 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
                     src_subset = copy.deepcopy(e.data.get_src_subset(e, state))
                     src_subset.replace({self.loop.loop_variable: end})
                     # None of write_subsets should lie within the new subset
-                    facts = SymbolResolver().facts_at(self.loop)
+                    facts = resolver.facts_at(self.loop)
                     if any(
                         intersects(ws_ss, src_subset, facts) is not symbolic.Truth.FALSE
                         for ws_ss in write_subsets[dn.data]
@@ -219,4 +220,4 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
         # Remove loop and if necessary also the loop variable.
         graph.remove_node(self.loop)
         if itervar in sdfg.symbols and helpers.is_symbol_unused(sdfg, itervar):
-            sdfg.remove_symbol(itervar)
+            sdfg.drop_symbol(itervar)

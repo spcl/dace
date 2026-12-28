@@ -79,11 +79,9 @@ def test_scopes_round_trip_to_their_owners():
     sdfg = loop_in_loop_sdfg()
     loaded = reloaded(sdfg)
     outer, inner, entry = scope_owners(loaded)
-    repo = loaded.symbol_repo
-    assert list(repo.scopes) == [outer, inner, entry]
-    assert repo.scopes[outer].types == {"i": dace.int64}
-    assert repo.scopes[inner].types == {"i": dace.int32}
-    assert repo.scopes[entry].types == {"j": dace.int16}
+    assert outer.scoped_declarations.types == {"i": dace.int64}
+    assert inner.scoped_declarations.types == {"i": dace.int32}
+    assert entry.scoped_declarations.types == {"j": dace.int16}
     assert json.dumps(loaded.to_json()) == json.dumps(sdfg.to_json())
 
 
@@ -99,10 +97,12 @@ def test_inner_scope_shadows_outer_after_round_trip():
     assert symbolic.ask(relation(symbolic.RelationKind.LE, "i", "k - 1"), at_map) is symbolic.Truth.TRUE
 
 
-def test_deepcopy_keys_scopes_by_the_copied_owners():
+def test_a_copy_has_its_own_declarations():
     sdfg = loop_in_loop_sdfg()
     copied = copy.deepcopy(sdfg)
-    assert list(copied.symbol_repo.scopes) == list(scope_owners(copied))
+    for original, owner in zip(scope_owners(sdfg), scope_owners(copied), strict=True):
+        assert owner.scoped_declarations == original.scoped_declarations
+        assert owner.scoped_declarations is not original.scoped_declarations
     copied.validate()
 
 
@@ -118,13 +118,11 @@ def test_nested_sdfg_round_trips_its_own_repo():
     loaded = reloaded(sdfg)
     loaded_inner = loaded.start_block.nodes()[0].sdfg
     assert loaded.symbol_repo.params.types == {"M": dace.int64}
-    assert not loaded.symbol_repo.scopes
-    assert list(loaded_inner.symbol_repo.scopes) == list(scope_owners(loaded_inner))
+    assert all(owner.scoped_declarations is not None for owner in scope_owners(loaded_inner))
     assert json.dumps(loaded.to_json()) == json.dumps(sdfg.to_json())
 
 
-def test_scopes_of_removed_owners_are_ignored():
-    """Scopes of removed owners are ignored by validation and serialization."""
+def test_removed_owners_take_their_declarations_along():
     sdfg = loop_in_loop_sdfg()
     outer, inner, entry = scope_owners(sdfg)
     with pytest.raises(ValueError, match="does not bind"):
@@ -135,10 +133,9 @@ def test_scopes_of_removed_owners_are_ignored():
     # A failed change leaves no empty scope
     with pytest.raises(KeyError):
         sdfg.symbol_repo.set_type("k", dace.int32, at=edge)
-    assert edge not in sdfg.symbol_repo.scopes
-    # Serialization drops scopes of removed owners
-    loaded = reloaded(sdfg)
-    assert list(loaded.symbol_repo.scopes) == [loaded.start_block]
+    assert edge.scoped_declarations is None
+    assert inner.scoped_declarations is not None
+    assert reloaded(sdfg).start_block.scoped_declarations.types == {"i": dace.int64}
 
 
 def test_edge_scopes_declare_no_facts():
@@ -162,8 +159,8 @@ def test_divisibility_relations_require_integer_symbols():
     assert not sdfg.symbol_repo.params.relations
 
 
-def test_shape_symbols_take_predicates_only_from_explicit_declarations():
-    """An explicitly added symbol keeps its predicates; an auto-declared extent only gets the extent fact."""
+def test_shape_symbols_keep_their_predicates():
+    """A symbol that sizes a data container keeps the predicates of its symbol object."""
     declared = dace.symbol("N", positive=True)
     sdfg = dace.SDFG("shape_declared_predicates")
     sdfg.add_symbol(declared)
@@ -179,8 +176,8 @@ def test_shape_symbols_take_predicates_only_from_explicit_declarations():
     plain = dace.SDFG("shape_declared_plain")
     with pytest.warns(UserWarning, match="not declared"):
         plain.add_array("A", [dace.symbol("N", positive=True)], dace.float64)
-    assert not plain.symbol_repo.params.predicates
-    assert list(plain.facts().relations) == [relation(symbolic.RelationKind.LE, "0", "N")]
+    assert plain.symbol_repo.params.predicates == {"N": POSITIVE}
+    assert relation(symbolic.RelationKind.LT, "0", "N") in plain.facts().relations
 
 
 def test_declared_loop_type_is_authoritative():
@@ -269,12 +266,12 @@ if __name__ == "__main__":
     test_symbols_is_a_read_only_view_of_the_params()
     test_scopes_round_trip_to_their_owners()
     test_inner_scope_shadows_outer_after_round_trip()
-    test_deepcopy_keys_scopes_by_the_copied_owners()
+    test_a_copy_has_its_own_declarations()
     test_nested_sdfg_round_trips_its_own_repo()
-    test_scopes_of_removed_owners_are_ignored()
+    test_removed_owners_take_their_declarations_along()
     test_edge_scopes_declare_no_facts()
     test_divisibility_relations_require_integer_symbols()
-    test_shape_symbols_take_predicates_only_from_explicit_declarations()
+    test_shape_symbols_keep_their_predicates()
     test_declared_loop_type_is_authoritative()
     test_declared_consume_type_is_authoritative()
     test_declared_dynamic_map_connector_type_is_authoritative()

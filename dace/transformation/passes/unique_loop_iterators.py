@@ -187,7 +187,7 @@ class UniqueLoopIterators(ppl.Pass):
                 )
             elif old in sdfg.symbols and not self.read_in(sdfg, old):
                 # Nothing reads the old name any more; its declaration would leak as a free symbol of the SDFG.
-                sdfg.remove_symbol(old)
+                sdfg.drop_symbol(old)
 
         for state in sdfg.states():
             for node in state.nodes():

@@ -334,11 +334,7 @@ class ExpandGemvPBLAS(ExpandTransformation):
 
         transA = node.transA
 
-        Px = dace.symbol("Px", dtype=dace.int32, integer=True, positive=True)
-        Py = dace.symbol("Py", dtype=dace.int32, integer=True, positive=True)
-        for size in (Px, Py):
-            if size.name not in sdfg.symbols:
-                sdfg.add_symbol(size)
+        Px, Py = blas_helpers.declare_process_grid(sdfg)
 
         @dace.program
         def _gemNv_pblas(_A: dtype[m, n], _x: dtype[n], _y: dtype[m]):

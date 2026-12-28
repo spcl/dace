@@ -117,11 +117,6 @@ def test_division_of_unknown_sign_is_not_bounded():
     assert (
         ask(Relation(RelationKind.LE, ZERO, cast(sympy.Expr, symbolic.int_floor(N, 2))), Facts.none()) is Truth.UNKNOWN
     )
-    shifted = sympy.Mod(ITERATOR - 2, 2, evaluate=False)
-    assert (
-        ask(Relation(RelationKind.LE, ZERO, shifted), facts_of(Relation(RelationKind.LE, ZERO, ITERATOR)))
-        is Truth.UNKNOWN
-    )
     assert (
         ask(
             Relation(RelationKind.LE, ZERO, cast(sympy.Expr, symbolic.int_floor(N, K))),
@@ -129,6 +124,13 @@ def test_division_of_unknown_sign_is_not_bounded():
         )
         is Truth.UNKNOWN
     )
+
+
+def test_a_floor_modulo_is_bounded_for_any_sign_of_its_dividend():
+    """``sympy.Mod`` floors like Python (C++ ``py_mod``), ``CMod`` truncates like C++."""
+    minus_one = sympy.Integer(-1)
+    assert ask(Relation(RelationKind.EQ, sympy.Mod(ITERATOR, 2), minus_one), facts_of()) is Truth.FALSE
+    assert ask(Relation(RelationKind.EQ, symbolic.CMod(ITERATOR, 2), minus_one), facts_of()) is Truth.UNKNOWN
 
 
 def test_int_ceil_bounds():
@@ -320,14 +322,45 @@ def test_a_sum_of_quotients_divides_once():
     assert symbolic.symstr(sympy.ceiling(x / 2 + y / 2), cpp_mode=True) == "(-py_floor(-x - y, 2))"
 
 
-def test_a_ceiling_of_a_quotient_truncates_like_int_ceil():
-    """``ceiling(x/4)`` is bounded like ``int_ceil``: by ``x/4 + 1`` only for ``x >= 0``."""
+def test_a_ceiling_of_a_quotient_is_exact():
+    """``ceiling(x/4)`` is bounded by ``x/4 + 1`` for any sign of ``x``."""
     x = symbolic.symbol("x", dace.int64)
-    upper = symbolic.Relation(symbolic.RelationKind.LE, sympy.ceiling(x / 4), x / 4 + 1)
-    assert symbolic.ask(upper, Facts.none()) is symbolic.Truth.UNKNOWN
-    assert symbolic.holds(upper, Facts((predicate_relation(Predicate.NONNEGATIVE, x),), frozenset({"x"})))
+    assert symbolic.provably_le(sympy.ceiling(x / 4), x / 4 + 1, Facts.none())
     # ``int_ceil`` is ``(x + y - 1) / y``, which holds for a nonnegative dividend and ``y > 0`` only
     assert "int_ceil" not in symbolic.symstr(sympy.ceiling(-x / 4), cpp_mode=True)
+
+
+# Reproducer: a real remainder counted as an integer, so ``Mod(x, 1/2) <= 0`` was proven
+def test_a_real_remainder_is_not_an_integer():
+    x = sympy.Symbol("x")
+    query = Relation(RelationKind.LE, sympy.Mod(x, sympy.Rational(1, 2)), ZERO)
+    assert ask(query, Facts.none()) is Truth.UNKNOWN
+
+
+# Reproducer: every ``Min`` term made a proof five times slower
+def test_a_sum_of_many_extrema_is_decided():
+    names = [symbolic.symbol(f"n{index}") for index in range(8)]
+    facts = Facts([predicate_relation(Predicate.NONNEGATIVE, name) for name in names], frozenset(map(str, names)))
+    total = sum(sympy.Min(names[index - 2], names[index - 1], names[index]) for index in range(8))
+    assert symbolic.provably_nonnegative(total, facts)
+
+
+def test_a_flattened_index_stays_inside_its_array():
+    row, column = symbolic.symbol("r"), symbolic.symbol("c")
+    facts = Facts([as_relation(f) for f in ("0 <= r", "r < N", "0 <= c", "c < M")], INTEGERS | {"r", "c"})
+    assert ask(Relation(RelationKind.LT, row * M + column, N * M), facts) is Truth.TRUE
+
+
+def test_contradicting_facts_mark_an_unreachable_point():
+    facts = Facts([as_relation(N > K), as_relation(K > N)], INTEGERS, check=False)
+    assert not facts.reachable
+    assert ask(as_relation(N > K), facts) is Truth.UNKNOWN
+
+
+def test_a_contradiction_names_only_the_relations_involved():
+    with pytest.raises(InconsistentPremisesError) as error:
+        facts_of(as_relation(N > K), as_relation(K > N), as_relation(M > 0))
+    assert "M" not in str(error.value).removeprefix("Inconsistent")
 
 
 def test_ceiling_div_takes_the_plain_integers_of_a_squeezed_range():
@@ -416,7 +449,13 @@ if __name__ == "__main__":
     test_a_case_split_over_a_clamp_of_a_division_is_decided()
     test_a_strided_range_counts_whole_elements_on_both_sides_of_a_copy()
     test_a_sum_of_quotients_divides_once()
-    test_a_ceiling_of_a_quotient_truncates_like_int_ceil()
+    test_a_ceiling_of_a_quotient_is_exact()
+    test_a_real_remainder_is_not_an_integer()
+    test_a_sum_of_many_extrema_is_decided()
+    test_a_flattened_index_stays_inside_its_array()
+    test_contradicting_facts_mark_an_unreachable_point()
+    test_a_contradiction_names_only_the_relations_involved()
+    test_a_floor_modulo_is_bounded_for_any_sign_of_its_dividend()
     test_ceiling_div_takes_the_plain_integers_of_a_squeezed_range()
     test_the_tail_of_a_strip_mined_loop_is_consistent_over_nonnegative_bounds()
     test_a_given_fact_stays_provable_beside_a_bound_that_mixes_its_symbols()

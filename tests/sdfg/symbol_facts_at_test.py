@@ -66,8 +66,8 @@ def test_a_map_is_ascending_whatever_its_step():
     assert symbolic.ask(le("0", "j"), SymbolResolver().facts_at(state, tasklet)) is symbolic.Truth.TRUE
 
 
-def test_a_range_empty_by_the_facts_yields_facts_rather_than_a_contradiction():
-    """``j in K:N`` under ``N + 1 <= K`` gives facts without the range instead of raising."""
+def test_a_range_empty_by_the_facts_is_not_reachable():
+    """No execution enters ``j in K:N`` under ``N + 1 <= K``. The facts around the map stay provable."""
     sdfg = dace.SDFG("facts_at_empty_range")
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("K", dace.int64)
@@ -78,8 +78,9 @@ def test_a_range_empty_by_the_facts_yields_facts_rather_than_a_contradiction():
         "m", {"j": "K:N"}, {}, "a = 1.0", {"a": dace.Memlet("A[j]")}, external_edges=True
     )
     facts = SymbolResolver().facts_at(state, tasklet)
-    assert symbolic.ask(le("N + 1", "K"), facts) is symbolic.Truth.TRUE
+    assert not facts.reachable
     assert symbolic.ask(le("K", "j"), facts) is symbolic.Truth.UNKNOWN
+    assert symbolic.ask(le("N + 1", "K"), SymbolResolver().facts_at(state)) is symbolic.Truth.TRUE
 
 
 def test_nested_sdfg_inherits_outer_ranges_through_its_symbol_mapping():
@@ -349,13 +350,33 @@ def test_an_assigned_division_is_no_exact_fact():
     assert symbolic.ask(symbolic.as_relation("2 * i == N"), facts) is symbolic.Truth.UNKNOWN
 
 
+# Reproducer: assignments that read the iterator gave no fact, those that read a float or a scalar gave a wrong one
+def test_an_assignment_is_a_fact_if_its_value_is_a_constant_integer():
+    _, after = loop_assigning({"q": "i + 1"})
+    assert symbolic.ask(le("1", "q"), SymbolResolver().facts_at(after)) is symbolic.Truth.TRUE
+
+    sdfg = dace.SDFG("inexact_assignments")
+    sdfg.add_symbol("x", dace.float64)
+    sdfg.add_scalar("s", dace.int32, transient=True)
+    second = sdfg.add_state_after(sdfg.add_state(is_start_block=True), assignments={"k": "s"})
+    assert SymbolResolver().facts_at(second).relations == ()
+    loop = LoopRegion("loop", "i < M", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(second, loop, dace.InterstateEdge(assignments={"M": "x"}))
+    body = loop.add_state(is_start_block=True)
+    assert symbolic.ask(le("i", "M - 1"), SymbolResolver().facts_at(body)) is symbolic.Truth.UNKNOWN
+
+
+# Reproducer: a name with a float value counted as an integer loop bound
+# Reproducer: ``k == s`` held in a state that writes the scalar ``s``
 if __name__ == "__main__":
+    test_an_assignment_is_a_fact_if_its_value_is_a_constant_integer()
     test_loop_body_knows_the_iterator_range()
     test_loop_header_does_not_know_the_iterator_range()
     test_map_body_knows_the_parameter_range()
     test_map_entry_does_not_know_its_own_parameter_range()
     test_a_map_is_ascending_whatever_its_step()
-    test_a_range_empty_by_the_facts_yields_facts_rather_than_a_contradiction()
+    test_a_range_empty_by_the_facts_is_not_reachable()
     test_nested_sdfg_inherits_outer_ranges_through_its_symbol_mapping()
     test_nested_sdfg_premise_provable_from_the_mapping_is_valid()
     test_nested_sdfg_premise_unprovable_from_the_mapping_is_invalid()

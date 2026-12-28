@@ -8,7 +8,7 @@ import contextvars
 import itertools
 import pydoc
 import warnings
-from collections.abc import KeysView
+from collections.abc import KeysView, Mapping
 from copy import deepcopy as dcpy
 from typing import Any, Optional, Union
 
@@ -39,7 +39,8 @@ from dace.properties import (
 )
 from dace.sdfg import graph
 from dace.sdfg import tasklet_validation as tval
-from dace.sdfg.type_inference import infer_iteration_symbol_type, infer_types
+from dace.sdfg.symbol_scope import scoped_declarations_property
+from dace.sdfg.type_inference import infer_expr_type, infer_iteration_symbol_type, infer_types
 from dace.symbolic import issymbolic, pystr_to_symbolic
 
 #: Reserved implementation of every library node, including ones defined outside DaCe: a tasklet
@@ -1000,7 +1001,9 @@ class NestedSDFG(CodeNode):
             undeclared_symbols = sorted(s for s in symbols if s not in self.sdfg.symbols)
             if undeclared_symbols:
                 raise ValueError(f"Symbols {undeclared_symbols} are mapped into the nested SDFG but not declared in it")
-            self.validate_premises(state)
+            from dace.sdfg.state import SymbolResolver  # Avoid import loop
+
+            self.validate_premises(state, context.get("symbol_resolver") or SymbolResolver())
 
             # The shapes of connector descriptors are not "used" by the nested SDFG, but they are given by the mapping
             symbols |= connector_symbols
@@ -1012,17 +1015,34 @@ class NestedSDFG(CodeNode):
             # Recursively validate nested SDFG
             self.sdfg.validate(references, **context)
 
-    def validate_premises(self, state: "dace.sdfg.SDFGState") -> None:
-        """Raises if a fact the nested SDFG declares for its mapped symbols is not provable at this node."""
-        # Avoid import loop
-        from dace.sdfg.state import SymbolResolver
+    def declare_mapped_symbols(self, outer_types: Mapping[str, dtypes.typeclass]) -> None:
+        """Declares the mapped symbols in the nested SDFG, with the types of their values.
 
+        A symbol that only a shape declares takes the type of its value too.
+
+        :param outer_types: The types of the names visible at this node.
+        """
+        repo = self.sdfg.symbol_repo
+        for name, value in self.symbol_mapping.items():
+            if name in repo.params.types and name not in repo.shape_declared:
+                continue
+            dtype = infer_expr_type(value, outer_types)
+            if name not in repo.params.types and dtype is not None:
+                self.sdfg.add_symbol(name, dtype)
+            elif dtype is not None and issymbolic(value):  # A number does not know its width
+                self.sdfg.set_symbol_type(name, dtype)
+
+    def validate_premises(self, state: "dace.sdfg.SDFGState", symbols: "dace.sdfg.state.SymbolResolver") -> None:
+        """Raises ``ValueError`` if a premise of the nested SDFG is not provable here. Accepts any premise where no execution
+        reaches the node."""
         premises = self.sdfg.symbol_repo.params.declared_relations()
         mapped = {name: pystr_to_symbolic(value) for name, value in self.symbol_mapping.items()}
         checked = [r for r in premises if dace.symbolic.relation_names(r) <= mapped.keys()]
         if not checked:
             return
-        facts = SymbolResolver().facts_at(state, self)
+        facts = symbols.facts_at(state, self)
+        if not facts.reachable:
+            return
         for relation in checked:
             outer = relation.replaced(mapped)
             if not dace.symbolic.holds(outer, facts):
@@ -1035,8 +1055,11 @@ class NestedSDFG(CodeNode):
 
 
 # Scope entry class
+@make_properties
 class EntryNode(Node):
     """A type of node that opens a scope (e.g., Map or Consume)."""
+
+    scoped_declarations = scoped_declarations_property()
 
     def validate(self, sdfg, state):
         self.map.validate(sdfg, state, self)
@@ -1131,12 +1154,7 @@ class MapEntry(EntryNode):
 
     def new_symbols(self, sdfg, state, symbols) -> dict[str, dtypes.typeclass]:
         result = {}
-        # Dynamic map ranges first: a bound may name one, and the connector type is the declared
-        # answer for it. Inferring the parameter without them falls back to the dtype the bound's
-        # symbol instance happens to carry, and that is not a stable property -- symbol identity is
-        # by name, so an expression rebuilt from a string (any ``replace_dict`` substitution) mints
-        # its names untyped, while deserialization rebuilds them from the declared table. The same
-        # map would then report two different parameter types across a save/load round trip.
+        # Types the dynamic inputs first: the map bounds may read them
         dyn_inputs = {c for c in self.in_connectors if not c.startswith("IN_")}
         for e in state.in_edges(self):
             if e.dst_conn in dyn_inputs:

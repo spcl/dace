@@ -9,6 +9,7 @@ from copy import deepcopy as dcpy
 from dace import dtypes, subsets, symbolic
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, dynamic_map_inputs, nodes, replace
+from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import SDFGState, StateSubgraphView
 from dace.transformation import transformation
 from dace.transformation.subgraph import helpers
@@ -311,6 +312,8 @@ class MultiExpansion(transformation.SubgraphTransformation):
                         graph.add_memlet_path(
                             edge.src, *path, memlet=edge.data, src_conn=edge.src_conn, dst_conn=edge.dst_conn
                         )
+
+            hand_over_declarations(map_entry, map_entry_inner)
 
             for edge in graph.in_edges(map_exit):
                 graph.remove_edge(edge)

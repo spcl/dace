@@ -54,7 +54,13 @@ from dace.sdfg.graph import (
     generate_element_id,
 )
 from dace.sdfg.replace import replace_in_codeblock
-from dace.sdfg.type_inference import infer_expr_type, infer_iteration_symbol_type
+from dace.sdfg.symbol_scope import (
+    IteratorRange,
+    OpenScope,
+    VisibleFacts,
+    scoped_declarations_property,
+)
+from dace.sdfg.type_inference import infer_iteration_symbol_type
 from dace.sdfg.validation import validate_state
 from dace.subsets import Range, Subset
 
@@ -150,7 +156,7 @@ class BlockGraphView:
     def sdfg(self) -> "SDFG": ...
 
     def forget_bound_names(self) -> None:
-        """Drops the names cached for this graph's SDFG, if it has one; see ``SDFG.forget_bound_names``."""
+        """Drops the names cached for this graph's SDFG, if it has one; see ``SDFG.cached_bound_names``."""
         if self.sdfg is not None:
             self.sdfg.forget_bound_names()
 
@@ -1584,17 +1590,16 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             node.sdfg.parent_sdfg = self.sdfg
             node.sdfg.parent_nsdfg_node = node
         if self.sdfg is not None and isinstance(node, nd.EntryNode):
-            from dace.sdfg.symbol_repo import bound_names  # Avoid import loop
+            from dace.sdfg.scope_owners import bound_names  # Avoid import loop
 
-            bound = bound_names(node)
-            self.sdfg.release_scope_bound_symbols(bound)
-            self.sdfg.extend_bound_names(scoped=bound)
+            self.sdfg.register_scoped_names(bound_names(node))
         self._clear_scopedict_cache()
         return super().add_node(node)
 
     def remove_node(self, node):
         self._clear_scopedict_cache()
-        self.forget_bound_names()
+        if isinstance(node, nd.EntryNode):
+            self.forget_bound_names()
         super().remove_node(node)
 
     def add_edge(self, u, u_connector, v, v_connector, memlet):
@@ -1615,23 +1620,20 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             v.add_in_connector(v_connector, force=True)
 
         self._clear_scopedict_cache()
-        if self.sdfg is not None and isinstance(v, nd.EntryNode):
-            if v_connector and not v_connector.startswith("IN_"):
-                self.sdfg.release_scope_bound_symbols([v_connector])
-                self.sdfg.extend_bound_names(scoped=[v_connector])
+        if self.sdfg is not None and is_dynamic_input(v, v_connector):
+            self.sdfg.register_scoped_names({v_connector})
         result = super().add_edge(u, u_connector, v, v_connector, memlet)
         memlet.try_initialize(self.sdfg, self, result)
         return result
 
     def remove_edge(self, edge):
         self._clear_scopedict_cache()
-        self.forget_bound_names()
+        if is_dynamic_input(edge.dst, edge.dst_conn):
+            self.forget_bound_names()
         super().remove_edge(edge)
 
     def remove_edge_and_connectors(self, edge):
-        self._clear_scopedict_cache()
-        self.forget_bound_names()
-        super().remove_edge(edge)
+        self.remove_edge(edge)
         if edge.src_conn in edge.src.out_connectors:
             edge.src.remove_out_connector(edge.src_conn)
         if edge.dst_conn in edge.dst.in_connectors:
@@ -1743,9 +1745,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
     def sdfg_symbols(self) -> dict[str, dtypes.typeclass]:
         """
-        Returns the symbols of the SDFG this state belongs to: its own symbols and the free symbols
-        of its data descriptors. The same for every state of that SDFG, and the expensive part of
-        ``symbols_defined_at_state()``, which is why it can be resolved separately.
+        Returns the types of the symbols the SDFG declares.
 
         :return: A dictionary mapping symbol names to their types.
         """
@@ -1773,54 +1773,8 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
                                computed once and replayed for the other states.
         :return: A dictionary mapping symbol names to their types.
         """
-        from dace.sdfg.sdfg import SDFG
-
-        sdfg: SDFG = self.sdfg
-
-        symbols = collections.OrderedDict(self.sdfg_symbols() if sdfg_symbols is None else sdfg_symbols)
-
-        # The blocks from this state up to the SDFG, each one nested in the next
-        path = [self]
-        while path[-1] is not sdfg and path[-1].parent_graph is not None:
-            path.append(path[-1].parent_graph)
-
-        # From the outermost region inward, add the symbols each control flow region defines and the ones of the
-        # inter-state edges along the paths to the block of the path it contains
-        for graph, block in reversed(list(zip(path[1:], path[:-1]))):
-            # The symbols the region defines only depend on the regions around it
-            if graph is not sdfg:
-                cached = region_updates.get((graph, None)) if region_updates is not None else None
-                if cached is None:
-                    cached = {k: v for k, v in graph.new_symbols(symbols).items() if v is not None}
-                    if region_updates is not None:
-                        region_updates[(graph, None)] = [cached]
-                    symbols.update(cached)
-                else:
-                    # Replaying the same updates in the same order yields the same symbols (and order)
-                    for update in cached:
-                        symbols.update(update)
-
-            # The symbols of the inter-state edges leading to the block only depend on the block
-            cached = region_updates.get((graph, block)) if region_updates is not None else None
-            if cached is not None:
-                for update in cached:
-                    symbols.update(update)
-                continue
-            updates: list[dict[str, dtypes.typeclass]] = []
-            try:
-                graph.start_block
-                edges = graph.edge_bfs(block, reverse=True)
-            except ValueError:
-                # Cannot determine starting block (possibly some inter-state edges do not yet exist)
-                edges = graph.edges()
-            for e in edges:
-                update = e.data.new_symbols(sdfg, symbols)
-                symbols.update(update)
-                updates.append(update)
-            if region_updates is not None and block is not self:
-                region_updates[(graph, block)] = updates
-
-        return symbols
+        symbols = self.sdfg_symbols() if sdfg_symbols is None else sdfg_symbols
+        return symbols_entering(self, symbols, region_updates)
 
     def symbols_defined_at(
         self, node: nd.Node, *, state_symbols: dict[str, dtypes.typeclass] | None = None
@@ -2027,15 +1981,12 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
                 symbol_mapping.setdefault(cst, cst)
             s.symbol_mapping = symbol_mapping
 
-            for sym, symval in s.symbol_mapping.items():
-                if sym not in sdfg.symbols:
-                    if defined_symbols is None:
-                        defined_symbols = self.defined_symbols() if self.sdfg is not None else {}
-                    dtype = infer_expr_type(symval, defined_symbols)
-                    # A symbol no environment types keeps the dtype of its object
-                    if dtype is None and isinstance(symval, symbolic.symbol):
-                        dtype = symval.declaration.dtype
-                    sdfg.add_symbol(sym, dtype or dtypes.typeclass(int))
+            if defined_symbols is None and s.symbol_mapping:
+                defined_symbols = self.defined_symbols() if self.sdfg is not None else {}
+            s.declare_mapped_symbols(defined_symbols)
+            # The parent may still be under construction
+            for sym in s.symbol_mapping.keys() - sdfg.symbols.keys():
+                sdfg.add_symbol(sym, dtypes.typeclass(int))
 
         return s
 
@@ -2811,6 +2762,71 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         return node.expand(self, implementation, **expansion_kwargs)
 
 
+def symbols_entering(
+    target: "ControlFlowBlock",
+    sdfg_symbols: Mapping[str, dtypes.typeclass],
+    region_updates: dict[tuple["ControlFlowBlock", Optional["ControlFlowBlock"]], list[dict[str, dtypes.typeclass]]]
+    | None = None,
+) -> dict[str, dtypes.typeclass]:
+    """The types of the symbols visible when control enters a block.
+
+    :param target: The block.
+    :param sdfg_symbols: The types of the symbols the SDFG declares.
+    :param region_updates: A cache shared by calls for one SDFG, see ``SDFGState.symbols_defined_at_state``.
+    :return: The symbol names and their types.
+    """
+    sdfg = target.sdfg
+    symbols = collections.OrderedDict(sdfg_symbols)
+
+    # The blocks from this one up to the SDFG, each one nested in the next
+    path = [target]
+    while path[-1] is not sdfg and path[-1].parent_graph is not None:
+        path.append(path[-1].parent_graph)
+
+    # From the outermost region inward, add the symbols each control flow region defines and the ones of the
+    # inter-state edges along the paths to the block of the path it contains
+    for graph, block in reversed(list(zip(path[1:], path[:-1]))):
+        # The symbols the region defines only depend on the regions around it
+        if graph is not sdfg:
+            cached = region_updates.get((graph, None)) if region_updates is not None else None
+            if cached is None:
+                cached = {k: v for k, v in graph.new_symbols(symbols).items() if v is not None}
+                if region_updates is not None:
+                    region_updates[(graph, None)] = [cached]
+                symbols.update(cached)
+            else:
+                # Replaying the same updates in the same order yields the same symbols (and order)
+                for update in cached:
+                    symbols.update(update)
+
+        # The symbols of the inter-state edges leading to the block only depend on the block
+        cached = region_updates.get((graph, block)) if region_updates is not None else None
+        if cached is not None:
+            for update in cached:
+                symbols.update(update)
+            continue
+        updates: list[dict[str, dtypes.typeclass]] = []
+        try:
+            graph.start_block
+            edges = graph.edge_bfs(block, reverse=True)
+        except ValueError:
+            # Cannot determine starting block (possibly some inter-state edges do not yet exist)
+            edges = graph.edges()
+        for e in edges:
+            update = e.data.new_symbols(sdfg, symbols)
+            symbols.update(update)
+            updates.append(update)
+        if region_updates is not None and block is not target:
+            region_updates[(graph, block)] = updates
+
+    return symbols
+
+
+def is_dynamic_input(node: nd.Node, connector: str | None) -> bool:
+    """Whether ``connector`` gives a map or consume scope a value for its range."""
+    return isinstance(node, nd.EntryNode) and bool(connector) and not connector.startswith("IN_")
+
+
 def may_be_start_block(block: "ControlFlowBlock") -> bool:
     """Whether control may enter ``block`` first in its region, before any incoming edge runs."""
     try:
@@ -2830,22 +2846,75 @@ def numeric_expression(value: Any) -> sympy.Expr | None:
     logical = (symbolic.OR, symbolic.AND, symbolic.Is, symbolic.IsNot)
     if not isinstance(expression, sympy.Expr) or isinstance(expression, logical):
         return None
-    return expression if symbolic.integral_quotient(expression) else None
+    return expression if symbolic.is_integral(expression) else None
+
+
+def loop_scope(loop: "LoopRegion", outer_types: Mapping[str, dtypes.typeclass]) -> OpenScope:
+    """What a loop binds. The range is empty if the loop is inverted, or its bounds or the sign of its step are
+    unknown.
+
+    :param loop: The loop.
+    :param outer_types: The types of the names visible around the loop.
+    """
+    from dace.transformation.passes.analysis import loop_analysis  # Avoid import loop
+
+    # A loop rebinds its iterator even without an init statement
+    types = loop.new_symbols(outer_types) or {loop.loop_variable: None}
+    bounds = (
+        loop_analysis.get_init_assignment(loop),
+        loop_analysis.get_loop_end(loop),
+        loop_analysis.get_loop_stride(loop),
+    )
+    if loop.inverted or None in bounds or not loop_analysis.range_holds(loop, bounds, outer_types):
+        return OpenScope(types, loop.scoped_declarations, [])
+    step = sympy.sympify(bounds[2])
+    has_known_sign = step.is_negative or step.is_positive
+    return OpenScope(
+        types, loop.scoped_declarations, [IteratorRange(loop.loop_variable, *bounds)] if has_known_sign else []
+    )
+
+
+def incoming_assignments(block: "ControlFlowBlock", nonintegers: AbstractSet[str]) -> list[symbolic.Relation]:
+    """The assignments that always run directly before the state ``block``, as equalities.
+
+    :param block: The block.
+    :param nonintegers: The names with other types than integers. An assignment that reads them may round.
+    """
+    if not isinstance(block, SDFGState) or block.parent_graph is None or may_be_start_block(block):
+        return []
+    incoming = block.parent_graph.in_edges(block)
+    if len(incoming) != 1:
+        return []
+    assignments = incoming[0].data.assignments
+    values = {name: numeric_expression(value) for name, value in assignments.items()}
+    # The state may write data containers, and the edge changes the assigned names
+    changing = nonintegers | assignments.keys() | block.sdfg.arrays.keys()
+    return [
+        symbolic.Relation(symbolic.RelationKind.EQ, symbolic.symbol(name), value)
+        for name, value in values.items()
+        if value is not None
+        and not symbolic.arrays(value)
+        and not changing & {str(free) for free in value.free_symbols}
+    ]
+
+
+def mapped_values(nsdfg: nd.NestedSDFG) -> dict[str, sympy.Expr]:
+    """The numeric values the symbol mapping of ``nsdfg`` gives to names its SDFG does not assign."""
+    from dace.sdfg.scope_owners import interstate_bound_names  # Avoid import loop
+
+    assigned = interstate_bound_names(nsdfg.sdfg)
+    values = {name: numeric_expression(value) for name, value in nsdfg.symbol_mapping.items() if name not in assigned}
+    return {
+        name: value for name, value in values.items() if value is not None and not value.atoms(symbolic.UndefinedSymbol)
+    }
 
 
 class SymbolResolver:
-    """Resolves the symbols visible at a node, reusing the part that only depends on the state.
+    """Resolves the symbols and facts visible at a node.
 
-    ``SDFGState.symbols_defined_at_state()`` is the same answer for every node of one state, and
-    callers such as memlet propagation ask for many nodes of the same state. Pass one resolver to
-    the entry points that belong together; each of them makes its own if it is not given one.
-
-    The reuse is per state on purpose: what a state sees depends on the control flow regions
-    around it and on the inter-state edges that lead to it. Only the state and the scope
-    asked about last are kept, one per SDFG: callers resolve the nodes of one state and one scope
-    together, and a copy of every symbol for every state of a large SDFG costs gigabytes. A resolver
-    is only valid while the symbols, data descriptors, control flow regions, inter-state edges and
-    scopes stay unchanged; call :meth:`forget` after a change. :meth:`facts_at` caches the facts of each scope.
+    Walks the symbol scopes from the SDFG inward: regions, loops, states and scope entries. An inner scope hides outer
+    names. Caches the facts of every scope, and the symbols of the last state and scope of each SDFG. Share one resolver
+    between related calls. Call :meth:`forget` after the SDFG changes.
     """
 
     def __init__(self) -> None:
@@ -2858,7 +2927,8 @@ class SymbolResolver:
         #: Per SDFG, the scope resolved last and the symbols every node directly inside it sees.
         self._per_scope: dict[SDFG, tuple[SDFGState, nd.EntryNode, dict[str, dtypes.typeclass]]] = {}
         self._facts: dict[tuple[ControlFlowBlock, nd.EntryNode | None], symbolic.Facts] = {}
-        self._sdfg_facts: dict[SDFG, tuple[symbolic.Facts, tuple[list[symbolic.Relation], set[str]]]] = {}
+        #: What is known inside each SDFG, region, state and scope entry. Each one extends the one around it.
+        self._visible: dict[ControlFlowBlock | nd.EntryNode, VisibleFacts] = {}
 
     def defined_at(self, state: "SDFGState", node: nd.Node) -> dict[str, dtypes.typeclass]:
         last = self._per_state.get(state.sdfg)
@@ -2890,7 +2960,7 @@ class SymbolResolver:
     def facts_at(self, block: "ControlFlowBlock", node: nd.Node | None = None) -> symbolic.Facts:
         """Facts inside ``block`` (a loop's body), or at ``node`` of the state ``block``. Includes the SDFG's facts, the
         ranges of enclosing maps and of loops whose step sign is known, and the enclosing SDFG's facts translated through
-        the symbol mapping."""
+        the symbol mapping. The facts of a scope with an empty range are not reachable."""
         if node is None:
             return self.facts_in_scope(block, None)
         if not isinstance(block, SDFGState):
@@ -2905,137 +2975,81 @@ class SymbolResolver:
         return self._facts[key]
 
     def derive_facts(self, block: "ControlFlowBlock", entry: nd.EntryNode | None) -> symbolic.Facts:
-        # Avoid cyclic imports
-        from dace.sdfg.symbol_repo import integer_names, scope_facts
-        from dace.transformation.passes.analysis import loop_analysis
+        """Turns what is visible inside ``entry``, or inside ``block``, into facts."""
+        visible = self.visible_in_block(block) if entry is None else self.visible_in_entry(block, entry)
+        return symbolic.Facts(visible.relations, visible.integers, check=False)
 
-        sdfg = block.sdfg
-        if sdfg not in self._sdfg_facts:
-            self._sdfg_facts[sdfg] = (sdfg.facts(), self.outer_facts(sdfg))
-        own, (outer_relations, outer_integers) = self._sdfg_facts[sdfg]
-        relations = [*outer_relations, *own.relations]
-        integers = outer_integers | own.integers
-        if isinstance(block, SDFGState) and block.parent_graph is not None:
-            incoming = block.parent_graph.in_edges(block)
-            if len(incoming) == 1 and not may_be_start_block(block):
-                assignments = incoming[0].data.assignments
-                for name, value in assignments.items():
-                    expression = numeric_expression(value)
-                    # Array elements and assigned names may change
-                    if (
-                        expression is not None
-                        and not symbolic.arrays(expression)
-                        and not assignments.keys() & {str(free) for free in expression.free_symbols}
-                    ):
-                        relation = symbolic.Relation(symbolic.RelationKind.EQ, symbolic.symbol(name), expression)
-                        relations.append(relation)
-        scopes: list[tuple[Any, Mapping[str, dtypes.typeclass | None], list[tuple[str, Any, Any, Any]]]] = []
-        region = block
-        while region is not None and region is not sdfg:
+    def visible_in_sdfg(self, sdfg: "SDFG") -> VisibleFacts:
+        """What is known everywhere in ``sdfg``: its own facts and those around its nesting node."""
+        if sdfg not in self._visible:
+            outer_relations, outer_integers = self.outer_facts(sdfg)
+            visible = VisibleFacts((*outer_relations, *sdfg.facts().relations), frozenset(outer_integers), frozenset())
+            self._visible[sdfg] = visible.with_types({**sdfg.symbols, **nd._constant_types(sdfg)})
+        return self._visible[sdfg]
+
+    def visible_in_region(self, region: "ControlFlowBlock") -> VisibleFacts:
+        """What is known everywhere in ``region``. Every loop adds its scope to what is known around it."""
+        if region is region.sdfg:
+            return self.visible_in_sdfg(region)
+        if region not in self._visible:
+            # A region under construction has no parent yet
+            around = region.sdfg if region.parent_graph is None else region.parent_graph
+            visible = self.visible_in_region(around)
             if isinstance(region, LoopRegion) and region.loop_variable:
-                bounds: tuple[Any, Any, Any] = (
-                    loop_analysis.get_init_assignment(region),
-                    loop_analysis.get_loop_end(region),
-                    loop_analysis.get_loop_stride(region),
-                )
-                if None not in bounds and not loop_analysis.range_holds(region, bounds, sdfg):
-                    bounds = (None, None, None)
-                scopes.append(
-                    (
-                        region,
-                        # Rebinds the iterator even without an init
-                        region.new_symbols(sdfg.symbols) or {region.loop_variable: None},
-                        # Inverted loops get no range
-                        [(region.loop_variable, *bounds)] if None not in bounds and not region.inverted else [],
-                    )
-                )
-            region = region.parent_graph
-        scopes.reverse()
-        if entry is not None:
-            if not isinstance(block, SDFGState):
-                raise TypeError(f"Scope facts need a state, got {type(block).__name__}")
-            maps: list[nd.EntryNode] = []
-            while entry is not None:
-                maps.append(entry)
-                entry = cast(nd.EntryNode | None, block.scope_dict()[entry])
-            for map_entry in reversed(maps):
-                map_bound = map_entry.new_symbols(sdfg, block, self.defined_at(block, map_entry))
-                # Uses the exact expression of approximated bounds
-                ranges = (
-                    [
-                        (param, *(b.expr if isinstance(b, symbolic.SymExpr) else b for b in rng[:3]))
-                        for param, rng in zip(map_entry.map.params, map_entry.map.range.ranges)
-                    ]
-                    if isinstance(map_entry, nd.MapEntry)
-                    else []
-                )
-                scopes.append((map_entry, map_bound, ranges))
+                visible = visible.enter(loop_scope(region, self.symbols_at_block(region)))
+            self._visible[region] = visible
+        return self._visible[region]
 
-        # Names typed as something other than an integer cannot bound an integer range
-        noninteger = sdfg.symbols.keys() - integer_names(sdfg.symbols)
-        from_ranges: list[symbolic.Relation] = []
-        for owner, bound, ranges in scopes:
-            # Drops outer facts on rebound names
-            relations = [relation for relation in relations if not symbolic.relation_names(relation) & bound.keys()]
-            bound_integers = integer_names(bound)
-            integers = (integers - bound.keys()) | bound_integers
-            noninteger = (noninteger - bound.keys()) | {
-                name for name, stype in bound.items() if stype is not None and name not in bound_integers
-            }
-            for name, low, high, step in ranges:
-                read = {str(free) for side in (low, high, step) for free in sympy.sympify(side).free_symbols}
-                if name not in bound_integers or read & noninteger:
-                    continue
-                sign = sympy.sympify(step)
-                if sign.is_negative:
-                    low, high = high, low
-                elif not sign.is_positive and isinstance(owner, LoopRegion):  # Maps are ascending
-                    continue
-                # Skips provably empty ranges
-                if not (sympy.sympify(high) - sympy.sympify(low)).is_negative:
-                    range_bounds = [
-                        symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(low), symbolic.symbol(name)),
-                        symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol(name), sympy.sympify(high)),
-                    ]
-                    relations += range_bounds
-                    from_ranges += range_bounds
-            if owner in sdfg.symbol_repo.scopes:
-                declared = scope_facts(sdfg.symbol_repo.scopes[owner])
-                relations.extend(declared.relations)
-                integers |= declared.integers
-        # Checked lazily; ``fallback`` omits range bounds for ranges that turn out empty
-        return symbolic.Facts(
-            tuple(relations),
-            frozenset(integers),
-            check=False,
-            fallback=tuple(relation for relation in relations if relation not in from_ranges),
-        )
+    def visible_in_block(self, block: "ControlFlowBlock") -> VisibleFacts:
+        """What is known inside ``block``. A state also knows the assignments that lead to it."""
+        if not isinstance(block, SDFGState):
+            return self.visible_in_region(block)
+        if block not in self._visible:
+            around = block.sdfg if block.parent_graph is None else block.parent_graph
+            visible = self.visible_in_region(around).with_types(self.symbols_at_block(block))
+            self._visible[block] = visible.with_relations(incoming_assignments(block, visible.nonintegers))
+        return self._visible[block]
+
+    def visible_in_entry(self, state: "SDFGState", entry: nd.EntryNode) -> VisibleFacts:
+        """What is known inside the scope of ``entry``."""
+        if entry not in self._visible:
+            parent = state.entry_node(entry)
+            around = self.visible_in_block(state) if parent is None else self.visible_in_entry(state, parent)
+            self._visible[entry] = around.enter(self.entry_scope(state, entry))
+        return self._visible[entry]
+
+    def symbols_at_block(self, block: "ControlFlowBlock") -> dict[str, dtypes.typeclass]:
+        """The types of the constants and symbols visible when control enters ``block``."""
+        sdfg = block.sdfg
+        return {**symbols_entering(block, sdfg.symbols, self._region_updates), **nd._constant_types(sdfg)}
+
+    def entry_scope(self, state: "SDFGState", entry: nd.EntryNode) -> OpenScope:
+        """What a map or consume entry binds."""
+        types = entry.new_symbols(state.sdfg, state, self.defined_at(state, entry))
+        if not isinstance(entry, nd.MapEntry):
+            return OpenScope(types, entry.scoped_declarations, [])
+        ranges = [
+            # Uses the exact expression of approximated bounds
+            IteratorRange(name, *(side.expr if isinstance(side, symbolic.SymExpr) else side for side in bounds[:3]))
+            for name, bounds in zip(entry.map.params, entry.map.range.ranges)
+        ]
+        return OpenScope(types, entry.scoped_declarations, ranges)
 
     def outer_facts(self, sdfg: "SDFG") -> tuple[list[symbolic.Relation], set[str]]:
-        """Outer relations and integer names at the nesting node of ``sdfg``, with outer names renamed ``outer:<name>``."""
+        """The facts around the nesting node of ``sdfg``, and the names known to be integers there. Outer names become
+        ``outer:<name>``."""
         nsdfg = sdfg.parent_nsdfg_node
         if nsdfg is None or sdfg.parent is None:
             return [], set()
         outer = self.facts_at(sdfg.parent, nsdfg)
-        from dace.sdfg.symbol_repo import interstate_bound_names  # Avoid import loop
-
-        # Excludes names ``sdfg`` assigns
-        assigned = interstate_bound_names(sdfg)
-        mapped = {
-            name: expression
-            for name, value in nsdfg.symbol_mapping.items()
-            if name not in assigned and (expression := numeric_expression(value)) is not None
-        }
-        known = outer.known()
-        names = {name for relation in known for name in symbolic.relation_names(relation)}
+        mapped = mapped_values(nsdfg)
+        names = {name for relation in outer.relations for name in symbolic.relation_names(relation)}
         names |= {str(free) for value in mapped.values() for free in value.free_symbols}
         renamed = {name: sympy.Symbol(f"outer:{name}") for name in names}
-        relations = [relation.replaced(renamed) for relation in known]
+        relations = [relation.replaced(renamed) for relation in outer.relations]
         relations += [
             symbolic.Relation(symbolic.RelationKind.EQ, symbolic.symbol(name), symbolic.replace_symbols(value, renamed))
             for name, value in mapped.items()
-            # Skips undefined (``?``) values
-            if not value.atoms(symbolic.UndefinedSymbol)
         ]
         return relations, {f"outer:{name}" for name in outer.integers}
 
@@ -3046,7 +3060,7 @@ class SymbolResolver:
         """
         # Clears all facts: nested SDFGs derive theirs from enclosing ones
         self._facts.clear()
-        self._sdfg_facts.clear()
+        self._visible.clear()
         self._region_updates.clear()
         if self._per_sdfg.pop(sdfg, None) is None:
             return
@@ -3193,9 +3207,8 @@ class AbstractControlFlowRegion(
                 block.propagate_memlets(nested_memlets, symbols)
                 sdprop._append_border_memlet_candidates(candidates, nested_memlets)
 
-        # Loop range facts apply to the body candidates, not to the border memlets
         inside = symbols.facts_at(self)
-        facts = symbols.facts_at(self.parent_graph) if isinstance(self, LoopRegion) else inside
+        facts = self.border_facts(symbols)
         for direction in border_memlets:
             for connector in border_memlets[direction]:
                 propagated = sdprop._propagate_border_memlet_candidates(
@@ -3208,6 +3221,10 @@ class AbstractControlFlowRegion(
                 border_memlets[direction][connector] = sdprop._merge_border_memlet(
                     border_memlets[direction][connector], propagated, self.sdfg.arrays[array_name], facts
                 )
+
+    def border_facts(self, symbols: "SymbolResolver") -> symbolic.Facts:
+        """The facts that hold where the region starts and ends."""
+        return symbols.facts_at(self)
 
     @property
     def root_sdfg(self) -> "SDFG":
@@ -3421,21 +3438,12 @@ class AbstractControlFlowRegion(
         else:
             sdfg = self.sdfg
         node.sdfg = sdfg
-        if isinstance(node, SDFGState) and sdfg is not None:
-            from dace.sdfg.symbol_repo import bound_names  # Avoid import loop
-
-            bound = {name for entry in node.scope_entries() for name in bound_names(entry)}
-            sdfg.release_scope_bound_symbols(bound)
-            sdfg.extend_bound_names(scoped=bound)
         if isinstance(node, AbstractControlFlowRegion):
             for n in node.all_control_flow_blocks():
                 n.sdfg = sdfg
-            if sdfg is not None:
-                from dace.sdfg.symbol_repo import interstate_bound_names, scope_bound_names  # Avoid import loop
-
-                bound = scope_bound_names(node)
-                sdfg.release_scope_bound_symbols(bound)
-                sdfg.extend_bound_names(bound, interstate_bound_names(node))
+        if sdfg is not None:
+            sdfg.register_bound_names(node)
+        if isinstance(node, AbstractControlFlowRegion):
             # ``cfg_id`` is a position in ``cfg_list``, so a region that is not in the list
             # reports 0 -- the same id as the root and as every other unregistered region.
             # Appending instead would assign positions in insertion order while this assigns
@@ -3868,6 +3876,7 @@ class LoopRegion(ControlFlowRegion):
         "of an iteration) if the condition no longer holds.",
     )
     loop_variable = Property(dtype=str, default="", category="Semantics", desc="The loop variable, if given")
+    scoped_declarations = scoped_declarations_property()
     unroll = Property(
         dtype=bool,
         default=False,
@@ -4250,6 +4259,10 @@ class LoopRegion(ControlFlowRegion):
         if self.update_statement:
             replace_in_codeblock(self.update_statement, replacements)
 
+    def border_facts(self, symbols: "SymbolResolver") -> symbolic.Facts:
+        """The facts that hold around the loop. The range of the iterator only holds inside."""
+        return symbols.facts_at(self.parent_graph)
+
     def propagate_memlets(
         self, border_memlets: dict[str, dict[str, mm.Memlet | None]], symbols: "SymbolResolver"
     ) -> None:
@@ -4269,7 +4282,7 @@ class LoopRegion(ControlFlowRegion):
         :note: ``border_memlets`` mapping is updated in-place.
         """
         body_facts = symbols.facts_at(self)
-        facts = symbols.facts_at(self.parent_graph)
+        facts = self.border_facts(symbols)
         # Avoid cyclic import
         from dace.transformation.passes.analysis import loop_analysis
 
@@ -4465,8 +4478,10 @@ class LoopRegion(ControlFlowRegion):
                 self.loop_variable = str(repl[self.loop_variable])
 
         from dace.sdfg.replace import replace_properties_dict
+        from dace.sdfg.scope_owners import replace_declared_names  # Avoid import loop
 
         replace_properties_dict(self, repl, symrepl)
+        replace_declared_names(self, repl)
 
         super().replace_dict(repl, symrepl, replace_in_graph, replace_keys)
 
@@ -4555,7 +4570,8 @@ class ConditionalBlock(AbstractControlFlowRegion):
         # invalidate here instead. Without this the branch's blocks keep ``sdfg is None``.
         for n in branch.all_control_flow_blocks():
             n.sdfg = self.sdfg
-        self.forget_bound_names()
+        if self.sdfg is not None:
+            self.sdfg.register_bound_names(branch)
         if reset_cfg_list:
             self.reset_cfg_list()
 

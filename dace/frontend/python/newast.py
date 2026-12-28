@@ -44,6 +44,7 @@ from dace.sdfg.propagation import (
     propagate_subset,
 )
 from dace.sdfg.replace import replace_datadesc_names
+from dace.sdfg.scope_owners import scope_bound_names
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -55,7 +56,6 @@ from dace.sdfg.state import (
     NamedRegion,
     SymbolResolver,
 )
-from dace.sdfg.symbol_repo import scope_bound_names
 from dace.sdfg.type_inference import infer_iteration_symbol_type
 from dace.symbolic import inequal_symbols, pystr_to_symbolic
 from dace.utils import until

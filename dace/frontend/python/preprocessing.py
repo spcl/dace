@@ -21,7 +21,7 @@ from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError, SDFGClosure, SDFGConvertible, StringLiteral
 from dace.sdfg import SDFG
-from dace.sdfg.symbol_repo import Scope, scope_facts
+from dace.sdfg.symbol_scope import SymbolScope, scope_facts
 
 
 class DaceRecursionError(Exception):
@@ -221,7 +221,7 @@ def decide(condition: sympy.Basic, scope: dict[str, Any]) -> symbolic.Truth:
     if relation is None:
         return symbolic.Truth.UNKNOWN
     program_symbols = [value for value in scope.values() if isinstance(value, symbolic.symbol)]
-    declared = Scope(
+    declared = SymbolScope(
         {s.name: s.declaration.dtype for s in program_symbols},
         {s.name: s.declaration.predicates for s in program_symbols},
     )

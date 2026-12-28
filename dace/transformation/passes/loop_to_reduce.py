@@ -26,6 +26,7 @@ import sympy
 
 from dace import SDFG, SDFGState, data, dtypes, nodes, properties, subsets, symbolic
 from dace import memlet as mm
+from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.symbolic import AND, OR, Subscript, bitwise_and, bitwise_or
 from dace.transformation import pass_pipeline as ppl
@@ -521,7 +522,9 @@ def _lift(parent: ControlFlowRegion, loop: LoopRegion, info: _Reduction):
         assigns = dict(e.data.assignments or {})
         assigns.update(extra_assignments)
         cond = e.data.condition.as_string if e.data.condition is not None else "1"
-        parent.add_edge(red_state, e.dst, dace.InterstateEdge(condition=cond, assignments=assigns))
+        exit_edge = dace.InterstateEdge(condition=cond, assignments=assigns)
+        hand_over_declarations(e.data, exit_edge)
+        parent.add_edge(red_state, e.dst, exit_edge)
     parent.remove_node(loop)
 
     arr = red_state.add_read(info.array)

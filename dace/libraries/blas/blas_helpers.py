@@ -417,6 +417,18 @@ def reject_overlapping_output(
             raise ValueError(f"{node.label}: {output} overlaps {edge.dst_conn} on {read.data}")
 
 
+def declare_process_grid(sdfg: "dace.SDFG") -> tuple[symbolic.symbol, symbolic.symbol]:
+    """Declares the sizes of the PBLAS process grid.
+
+    :return: The number of rows and columns of the grid.
+    """
+    rows, columns = (symbolic.symbol(name, dtypes.int32, positive=True) for name in ("Px", "Py"))
+    for size in (rows, columns):
+        if size.name not in sdfg.symbols:
+            sdfg.add_symbol(size)
+    return rows, columns
+
+
 def connector_sdfg(node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace.SDFG") -> "dace.SDFG":
     """A nested SDFG with one array per connector of ``node``, in the shape and strides of its :func:`operand`."""
     nsdfg = dace.SDFG(f"{node.label}_sdfg")

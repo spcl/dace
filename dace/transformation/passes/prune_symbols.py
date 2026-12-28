@@ -100,8 +100,8 @@ class RemoveUnusedSymbols(ppl.Pass):
             result |= symbolic.symbols_in_code(code.as_string)
 
         # Keeps symbols named by declared relations
-        for relation in sdfg.symbol_repo.params.relations:
-            result |= symbolic.relation_names(relation)
+        for _, names in sdfg.symbol_repo.relations_with_names(sdfg):
+            result |= names
 
         for desc in sdfg.arrays.values():
             result |= set(map(str, desc.free_symbols))

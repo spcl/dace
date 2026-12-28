@@ -232,7 +232,7 @@ class ConstantPropagation(ppl.Pass):
         for sym in result:
             if sym in sdfg.symbols:
                 # Remove from symbol repository and nested SDFG symbol mapping
-                sdfg.remove_symbol(sym)
+                sdfg.drop_symbol(sym)
 
         result = set(result.keys())
 

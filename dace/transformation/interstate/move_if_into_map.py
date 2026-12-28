@@ -19,6 +19,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.nodes import AccessNode, MapEntry, NestedSDFG, Tasklet
+from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 from dace.transformation import helpers as xfh
@@ -182,7 +183,7 @@ class MoveIfIntoMap(transformation.MultiStateTransformation):
         for name in match.locals:
             enclosing.remove_data(name, validate=False)
         for name in match.assigned & enclosing.symbols.keys():
-            enclosing.remove_symbol(name)
+            enclosing.drop_symbol(name)
 
     @staticmethod
     def guard_inner_body(match: GuardMatch, cond_block: ConditionalBlock, nsdfg: NestedSDFG) -> None:
@@ -200,7 +201,9 @@ class MoveIfIntoMap(transformation.MultiStateTransformation):
         inner.add_node(moved, ensure_unique_name=True)
         for e in guard_edges:
             dst = moved if e.dst is cond_block else copies[e.dst]
-            inner.add_edge(copies[e.src], dst, InterstateEdge(assignments=dict(e.data.assignments)))
+            unconditional = InterstateEdge(assignments=e.data.assignments)
+            hand_over_declarations(e.data, unconditional)
+            inner.add_edge(copies[e.src], dst, unconditional)
 
 
 def names_read(expr: str, arrays: Mapping[str, Data]) -> tuple[set[str], set[str]]:

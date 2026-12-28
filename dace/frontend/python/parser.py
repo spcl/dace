@@ -8,7 +8,7 @@ import os
 import sys
 import types as pytypes
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, ForwardRef, Union, get_args, get_origin
 
 import sympy
@@ -87,6 +87,52 @@ def _get_locals_and_globals(f):
     return result
 
 
+#: Prefix of the unknowns in ``infer_symbols_from_datadescriptor``, whose names may also occur in the given values
+SOLVE_PREFIX = "__SOLVE_"
+
+
+def layout_pairs(desc: Data, value: Any) -> Iterator[tuple[Any, Any]]:
+    """Pairs the shape, strides and offset of a descriptor with those of an array-like value."""
+    # NumPy arrays give strides in bytes
+    element_size = getattr(value, "itemsize", 1)
+    strides = [stride // element_size for stride in value.strides] if hasattr(value, "strides") else []
+    offset = list(value.offset) if hasattr(value, "offset") else []
+    return zip([*desc.shape, *desc.strides, *desc.offset], [*value.shape, *strides, *offset])
+
+
+def with_unknowns(expr: Any) -> Any:
+    """A layout expression of a called SDFG with each symbol renamed to an unknown."""
+    if not isinstance(expr, sympy.Basic):
+        return expr
+    # ``solve`` inverts ``Pow``, not its code generation form ``ipow``
+    powers = expr.replace(symbolic.ipow, lambda base, exponent: base**exponent)
+    return powers.subs({sym: symbolic.symbol(f"{SOLVE_PREFIX}{sym}") for sym in symbolic.symlist(powers).values()})
+
+
+def solve_integers(equations: list[sympy.Expr], unknowns: set[str], exclude: set[str]) -> dict[str, sympy.Expr]:
+    """Solves equations over integers.
+
+    :param equations: Expressions that are zero.
+    :param unknowns: The names to solve for.
+    :param exclude: The names that solutions must not depend on.
+    :return: The solution of each unknown that has one, in terms of the original symbols.
+    :raise ValueError: If there is no solution, or more than one.
+    """
+    originals = {str(free): free for equation in equations for free in equation.free_symbols}
+    integers = frozenset(originals) | unknowns | exclude
+    results = sympy.solve(
+        [symbolic.with_integers(equation, integers) for equation in equations],
+        *(sympy.Symbol(name, integer=True) for name in sorted(unknowns)),
+        dict=True,
+        exclude={sympy.Symbol(name, integer=True) for name in exclude},
+    )
+    if len(results) > 1:
+        raise ValueError(f"Ambiguous values for symbols in inference. Options: {results}")
+    if not results or not results[0]:
+        raise ValueError("Cannot infer values for symbols in inference.")
+    return {str(name): symbolic.replace_symbols(value, originals) for name, value in results[0].items()}
+
+
 def infer_symbols_from_datadescriptor(
     sdfg: SDFG, args: dict[str, Any], exclude: set[str] | None = None
 ) -> dict[str, Any]:
@@ -99,79 +145,33 @@ def infer_symbols_from_datadescriptor(
                  values. This may also include symbols.
     :param exclude: An optional set of symbols to ignore on inference.
     :return: A dictionary mapping from symbol names that are not in ``args``
-             to their inferred values.
+             to their inferred values. Leaves out a symbol whose value depends on
+             another undetermined symbol.
     :raise ValueError: If symbol values are ambiguous.
     """
-    exclude = exclude or set()
-    exclude = {symbolic.symbol(s) for s in exclude}
-    equations = []
-    symbols = set()
+    equations: list[sympy.Expr] = []
+    names: set[str] = set()
+    for name, value in args.items():
+        if name not in sdfg.arrays or not hasattr(value, "shape"):
+            continue
+        for expected, given in layout_pairs(sdfg.arrays[name], value):
+            names |= symbolic.symlist(expected).keys()
+            equation = with_unknowns(expected) - given
+            if symbolic.issymbolic(equation):
+                equations.append(equation)
 
-    # Collect equations and symbols from arguments and shapes
-    for arg_name, arg_val in args.items():
-        if arg_name in sdfg.arrays:
-            desc = sdfg.arrays[arg_name]
-            if not hasattr(arg_val, "shape"):
-                continue
-            symbolic_values = list(desc.shape) + list(desc.strides) + list(desc.offset)
-            given_values = list(arg_val.shape)
-            given_strides = []
-            if hasattr(arg_val, "strides"):
-                # NumPy arrays use bytes in strides
-                factor = getattr(arg_val, "itemsize", 1)
-                given_strides = [s // factor for s in arg_val.strides]
-            given_offset = list(arg_val.offset) if hasattr(arg_val, "offset") else []
-            given_values += given_strides + given_offset
-
-            for sym_dim, real_dim in zip(symbolic_values, given_values):
-                repldict = {}
-                for sym in symbolic.symlist(sym_dim).values():
-                    newsym = symbolic.symbol("__SOLVE_" + str(sym))
-                    if str(sym) in args:
-                        exclude.add(newsym)
-                    else:
-                        symbols.add(newsym)
-                        exclude.add(sym)
-                    repldict[sym] = newsym
-
-                # ``ipow`` is a codegen-only spelling of ``Pow``; restore ``Pow`` so ``solve`` can
-                # invert the shape. A Function-head rewrite can't ride in ``repldict`` (symbol
-                # rename), so do it here.
-                if isinstance(sym_dim, sympy.Basic):
-                    sym_dim = sym_dim.replace(symbolic.ipow, lambda b, e: b**e)
-
-                # Replace symbols with __SOLVE_ symbols so as to allow
-                # the same symbol in the called SDFG
-                if repldict:
-                    sym_dim = sym_dim.subs(repldict)
-
-                if symbolic.issymbolic(sym_dim - real_dim):
-                    equations.append(sym_dim - real_dim)
-
-    if len(symbols) == 0:
+    unknown = names - args.keys()
+    if not unknown:
         return {}
-
-    # Dimensions, strides and offsets are integers
-    integer_names = frozenset(str(free) for equation in equations for free in equation.free_symbols)
-    integer_equations = [symbolic.with_integers(equation, integer_names) for equation in equations]
-    integer_symbols = [symbolic.with_integers(sym, integer_names) for sym in symbols]
-    integer_exclude = {symbolic.with_integers(sym, integer_names) for sym in exclude}
-    results = sympy.solve(integer_equations, *integer_symbols, dict=True, exclude=integer_exclude)
-    if len(results) > 1:
-        raise ValueError(f"Ambiguous values for symbols in inference. Options: {str(results)}")
-    if len(results) == 0:
-        raise ValueError("Cannot infer values for symbols in inference.")
-
-    result = results[0]
-    if not result:
-        raise ValueError("Cannot infer values for symbols in inference.")
-
-    originals = {str(free): free for equation in equations for free in equation.free_symbols}
-    # Removes the __SOLVE_ prefix; skips solutions that still name a placeholder
+    solutions = solve_integers(
+        equations,
+        {SOLVE_PREFIX + name for name in unknown},
+        {*(exclude or ()), *unknown, *(SOLVE_PREFIX + name for name in names & args.keys())},
+    )
     return {
-        str(k)[8:]: symbolic.replace_symbols(v, originals)
-        for k, v in result.items()
-        if not any(str(s).startswith("__SOLVE_") for s in v.free_symbols)
+        name.removeprefix(SOLVE_PREFIX): value
+        for name, value in solutions.items()
+        if not any(str(free).startswith(SOLVE_PREFIX) for free in value.free_symbols)
     }
 
 
@@ -482,10 +482,10 @@ class DaceProgram(pycommon.SDFGConvertible):
         return eval(arg, self.global_vars, extra_constants)
 
     def descriptor_of(self, value: Any) -> Data:
-        """The descriptor of an argument. Types expressions by the program's symbols only."""
+        """The descriptor of an argument."""
         if symbolic.issymbolic(value) and not isinstance(value, symbolic.symbol):
             symbols = {k: v.declaration.dtype for k, v in self.global_vars.items() if isinstance(v, symbolic.symbol)}
-            return data.Scalar(symbolic.symtype(value, symbols))
+            return pycommon.expression_descriptor(value, symbols)
         return create_datadescriptor(value)
 
     def _create_sdfg_args(self, sdfg: SDFG, args: tuple[Any], kwargs: dict[str, Any]) -> dict[str, Any]:

@@ -1,4 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Symbols, symbolic expressions, and their parsing, printing and serialization."""
+
 import ast
 import math
 import pickle
@@ -38,7 +40,9 @@ from dace.symbolic_facts import (  # noqa: F401
     holds,
     predicate_relation,
     provably_le,
+    provably_negative,
     provably_nonnegative,
+    provably_positive,
     relation_names,
     with_integers,
 )
@@ -99,6 +103,8 @@ class SymbolDeclaration(NamedTuple):
 
     dtype: dtypes.typeclass
     predicates: frozenset[Predicate]
+    #: Whether the dtype was given, not the default
+    explicit: bool = False
 
 
 class symbol(sympy.Symbol):
@@ -109,6 +115,7 @@ class symbol(sympy.Symbol):
     declaration: SymbolDeclaration
 
     def __new__(cls, name=None, dtype=None, **assumptions):
+        explicit = dtype is not None
         if dtype is None:
             dtype = DEFAULT_SYMBOL_TYPE
         if name is None:
@@ -130,6 +137,7 @@ class symbol(sympy.Symbol):
         self.declaration = SymbolDeclaration(
             dtype,
             frozenset(predicate for predicate in Predicate if assumptions.get(predicate.name.lower())),
+            explicit,
         )
         self._constraints = []
         return self
@@ -236,7 +244,7 @@ class UndefinedSymbol(symbol):
             dtype = DEFAULT_SYMBOL_TYPE
         # Bypass the name validation
         self = sympy.Symbol.__xnew__(cls, "?", **assumptions)
-        self.declaration = SymbolDeclaration(dtype, frozenset())
+        self.declaration = SymbolDeclaration(dtype, frozenset(), explicit=True)
         self._constraints = []
         return self
 
@@ -1036,7 +1044,7 @@ def subs_reachable(expr, repl_dict: dict, keys_by_name: dict[str, list]):
     return subs_folded(expr, {key: value for key, value in repl_dict.items() if key in reachable})
 
 
-# Integer symbol names used by ``subs_folded`` during ``SDFG.replace_dict``
+#: The integer symbol names ``subs_folded`` uses during ``SDFG.replace_dict``
 substituted_integers: ContextVar[frozenset[str]] = ContextVar("substituted_integers", default=frozenset())
 
 
@@ -1111,22 +1119,25 @@ def sympy_numeric_fix(expr):
     return expr
 
 
-def as_integers(expr: sympy.Expr) -> sympy.Expr:
-    """``expr`` with its symbols replaced by integer symbols of the same names. Keeps each ``Dummy`` distinct."""
+def assuming(expr: sympy.Expr, **assumptions: bool) -> sympy.Expr:
+    """``expr`` over SymPy symbols of the same names with ``assumptions``. Keeps each ``Dummy`` distinct."""
     return expr.xreplace(
         {
-            s: sympy.Dummy(s.name, integer=True) if isinstance(s, sympy.Dummy) else sympy.Symbol(s.name, integer=True)
+            s: (sympy.Dummy if isinstance(s, sympy.Dummy) else sympy.Symbol)(s.name, **assumptions)
             for s in expr.free_symbols
             if isinstance(s, sympy.Symbol)
         }
     )
 
 
-def integral_quotient(quotient: sympy.Expr) -> bool:
-    """Whether a quotient of integer operands is an integer. Symbols declared with another dtype are not integers."""
-    if any(isinstance(s, symbol) and s.declaration.dtype not in dtypes.INTEGER_TYPES for s in quotient.free_symbols):
-        return False
-    return as_integers(quotient).is_integer is True
+def as_integers(expr: sympy.Expr) -> sympy.Expr:
+    """``expr`` with its symbols replaced by integer symbols of the same names."""
+    return assuming(expr, integer=True)
+
+
+def is_integral(expr: sympy.Expr) -> bool:
+    """Whether ``expr`` is an integer when all its symbols are. An expression does not know the types of its symbols."""
+    return as_integers(expr).is_integer is True
 
 
 def ceiling_div(numerator: sympy.Expr, step: sympy.Expr) -> sympy.Expr:
@@ -1159,7 +1170,7 @@ class int_floor(sympy.Function):
             # expression stays comparable and simplifiable instead of hiding behind an int_floor node.
             # This also folds a divisor of 1 or -1, for an integer x only.
             quotient = x / y
-            if integral_quotient(quotient):
+            if is_integral(quotient):
                 return quotient
 
     def _eval_is_integer(self):
@@ -1176,13 +1187,13 @@ class py_floor(sympy.Function):
         if x.is_Number and y.is_Number and y != 0:
             return x // y
         quotient = x / y
-        if integral_quotient(quotient):
+        if is_integral(quotient):
             return quotient
         if (x.is_nonnegative and y.is_positive) or (x.is_nonpositive and y.is_negative):
             return int_floor(x, y)
         # Whole multiples of an integer divisor leave the floor exactly: (2*N + 3) // 2 == N + 3 // 2
         if y.is_Integer and x.is_Add:
-            whole = sympy.Add(*(term for term in x.args if integral_quotient(term / y)))
+            whole = sympy.Add(*(term for term in x.args if is_integral(term / y)))
             if whole != 0:
                 return whole / y + py_floor(x - whole, y)
 
@@ -1194,10 +1205,10 @@ def divides_like_c(x: sympy.Expr, y: sympy.Expr, facts: Facts) -> bool:
     """Whether C's ``/`` and ``%`` floor ``x / y`` as Python's do: over a nonnegative ``x`` and a positive ``y``."""
     if x.is_nonnegative and y.is_positive:
         return True
-    return provably_nonnegative(x, facts) and holds(Relation(RelationKind.LT, sympy.Integer(0), y), facts)
+    return provably_nonnegative(x, facts) and provably_positive(y, facts)
 
 
-def ceiling_division(x: sympy.Expr, y: sympy.Expr, facts: Facts) -> sympy.Expr:
+def printed_ceiling(x: sympy.Expr, y: sympy.Expr, facts: Facts) -> sympy.Expr:
     """Python's ``-(-x // y)``: the fast :class:`int_ceil` where it is exact, a nonnegative ``x`` and a positive ``y``,
     else ``-py_floor(-x, y)`` (C++ ``int_ceil`` rounds a negative ``x`` wrongly)."""
     if divides_like_c(x, y, facts):
@@ -1205,14 +1216,11 @@ def ceiling_division(x: sympy.Expr, y: sympy.Expr, facts: Facts) -> sympy.Expr:
     return -py_floor(-x, y)
 
 
-def integer_operand(expr: sympy.Basic) -> bool:
-    """Whether ``expr`` is an integer: by SymPy's assumptions, or over DaCe symbols declared with integer dtypes."""
-    if expr.is_integer:
-        return True
-    return (
-        all(isinstance(s, symbol) and s.declaration.dtype in dtypes.INTEGER_TYPES for s in expr.free_symbols)
-        and as_integers(expr).is_integer is True
-    )
+def are_integers(exprs: Iterable[sympy.Expr], facts: Facts | None) -> bool:
+    """Whether all expressions are integers under ``facts``. Without facts, every symbol counts as an integer."""
+    if facts is None:
+        return all(is_integral(expr) for expr in exprs)
+    return all(with_integers(expr, facts.integers).is_integer for expr in exprs)
 
 
 class __int_floor(int_floor):
@@ -1229,7 +1237,7 @@ class CMod(sympy.Function):
         if x.is_Number and y.is_Number and y != 0:
             return x - y * sympy.Integer(int(x / y))
         # An exact multiple leaves no remainder under either rounding
-        if integral_quotient(x / y):
+        if is_integral(x / y):
             return sympy.Integer(0)
         if x.is_nonnegative and y.is_positive:
             return sympy.Mod(x, y)
@@ -1237,6 +1245,9 @@ class CMod(sympy.Function):
     def _eval_is_integer(self):
         return self.args[0].is_integer and self.args[1].is_integer
 
+
+#: The functions whose C++ form depends on the types and signs of their operands
+ROUNDING_FUNCTIONS = (sympy.floor, sympy.ceiling, sympy.Mod, py_floor, int_floor, CMod)
 
 MODULO_FUNCTIONS = {"CMod": CMod, "FtnMod": CMod, "Mod": sympy.Mod, "PyMod": sympy.Mod, "FtnModulo": sympy.Mod}
 
@@ -1257,7 +1268,7 @@ class int_ceil(sympy.Function):
             # Exact division has nothing to round up, so it is just the quotient. This folds int_ceil(N, 1),
             # which an unpadded (alignment == 1) descriptor carries, back to an integer N.
             quotient = x / y
-            if integral_quotient(quotient):
+            if is_integral(quotient):
                 return quotient
 
     def _eval_is_integer(self):
@@ -1598,9 +1609,8 @@ class Subscript(sympy.Function):
 
 
 def sympy_intdiv_fix(expr, facts: Facts = Facts.none()):
-    """Fix for SymPy printing out reciprocal values when they should be
-    integral in "ceiling/floor" sympy functions. The facts decide which divisions C's operators compute.
-    """
+    """Writes ``floor`` and ``ceiling`` of a quotient as integer divisions. The facts decide which divisions C's operators
+    compute."""
     nexpr = expr
     if not isinstance(expr, sympy.Basic):
         return expr
@@ -1619,7 +1629,7 @@ def sympy_intdiv_fix(expr, facts: Facts = Facts.none()):
             # Simple ceiling
             m = ceil.match(sympy.ceiling(a / b))
             if m is not None:
-                nexpr = nexpr.subs(ceil, ceiling_division(m[a], m[b], facts))
+                nexpr = nexpr.subs(ceil, printed_ceiling(m[a], m[b], facts))
                 processed += 1
                 continue
             # Match ceiling of multiplication with our custom integer functions
@@ -1635,8 +1645,8 @@ def sympy_intdiv_fix(expr, facts: Facts = Facts.none()):
                 continue
             # Composite numerator or divisor (nested ceilings included); sympy also distributes a sum, e.g. "ceiling((N - 9) / 2)": recombine it
             numerator, denominator = sympy.fraction(sympy.together(ceil.args[0]))
-            if integer_operand(numerator) and integer_operand(denominator):
-                nexpr = nexpr.subs(ceil, ceiling_division(numerator, denominator, facts))
+            if is_integral(numerator) and is_integral(denominator):
+                nexpr = nexpr.subs(ceil, printed_ceiling(numerator, denominator, facts))
                 processed += 1
                 continue
         for floor in nexpr.find(sympy.floor):
@@ -1648,7 +1658,7 @@ def sympy_intdiv_fix(expr, facts: Facts = Facts.none()):
                 continue
             # Composite numerator or divisor (nested floors included); sympy also distributes a sum, e.g. "(N - 9) // 2" is "floor(N/2 - 9/2)": recombine it
             numerator, denominator = sympy.fraction(sympy.together(floor.args[0]))
-            if integer_operand(numerator) and integer_operand(denominator):
+            if is_integral(numerator) and is_integral(denominator):
                 nexpr = nexpr.subs(floor, py_floor(numerator, denominator))
                 processed += 1
                 continue
@@ -2699,24 +2709,55 @@ def fold_extrema(expr: sympy.Expr, facts: Facts) -> sympy.Expr:
     return expr.replace(lambda node: isinstance(node, (sympy.Min, sympy.Max)), fold)
 
 
+def solve_for_name(equation: sympy.Expr, defined: str) -> tuple[sympy.Symbol, sympy.Expr] | None:
+    """Solves ``equation == 0`` for a name that has a constant coefficient, or returns None. Tries ``defined`` first,
+    then the last name."""
+    for name in sorted(equation.free_symbols, key=lambda name: (str(name) == defined, str(name)), reverse=True):
+        polynomial = equation.as_poly(name)
+        if polynomial is not None and polynomial.degree() == 1 and polynomial.LC().is_number:
+            return name, sympy.expand(name - equation / polynomial.LC())
+    return None
+
+
+def equal_values(facts: Facts) -> dict[sympy.Symbol, sympy.Expr]:
+    """The values that the equalities in ``facts`` give to names. Skips names renamed from another scope."""
+    values: dict[sympy.Symbol, sympy.Expr] = {}
+    for relation in facts.relations:
+        if relation.kind is not RelationKind.EQ or any(":" in name for name in relation_names(relation)):
+            continue
+        difference = with_integers(sympy.sympify(relation.rhs - relation.lhs), frozenset())
+        # An assignment ``name == value`` defines its left side
+        solved = solve_for_name(sympy.expand(difference.xreplace(values)), str(relation.lhs))
+        if solved is not None:
+            name, value = solved
+            values = {known: sympy.expand(old.xreplace({name: value})) for known, old in values.items()}
+            values[name] = value
+    return values
+
+
+def with_assumptions(expr: sympy.Expr, facts: Facts) -> sympy.Expr:
+    """``expr`` over SymPy symbols that carry the assumptions ``facts`` prove."""
+    return expr.xreplace(
+        {
+            name: sympy.Symbol(name.name, **facts.assumptions(name.name))
+            for name in expr.free_symbols
+            if isinstance(name, sympy.Symbol) and not isinstance(name, sympy.Dummy)
+        }
+    )
+
+
 @cached_proof
 def simplify(expr: SymbolicType, facts: Facts = Facts.none()) -> SymbolicType:
-    """Simplifies ``expr`` under ``facts``. The result is written in the original symbols."""
+    """Simplifies ``expr`` under ``facts``. The result uses the symbols of ``expr`` where the names agree."""
     expr = fold_extrema(sympy.sympify(expr), facts)
-    names = {s.name: s for s in expr.free_symbols if isinstance(s, sympy.Symbol) and not isinstance(s, sympy.Dummy)}
-    solved = {str(target): value for target, value in facts.substitution.items()}
-    rewritten = expr.xreplace({s: solved.get(name, s) for name, s in names.items()})
-    plain = {s for s in rewritten.free_symbols if isinstance(s, sympy.Symbol) and not isinstance(s, sympy.Dummy)}
-    assumed = {s: sympy.Symbol(s.name, **facts.assumptions(s.name)) for s in plain}
-    result = sympy.simplify(rewritten.xreplace(assumed)).xreplace(facts.slacks)
-    # Keeps the expression if it names renamed outer symbols or fact variables
-    if any(":" in s.name or isinstance(s, sympy.Dummy) for s in result.free_symbols if isinstance(s, sympy.Symbol)):
-        return expr
+    original = {free.name: free for free in expr.free_symbols if isinstance(free, sympy.Symbol)}
+    substituted = with_integers(expr, frozenset()).xreplace(equal_values(facts))
+    result = sympy.simplify(with_assumptions(substituted, facts))
     return result.xreplace(
         {
-            s: names[s.name] if s.name in names else symbol(s.name)
-            for s in result.free_symbols
-            if isinstance(s, sympy.Symbol)
+            free: original.get(free.name) or symbol(free.name)
+            for free in result.free_symbols
+            if isinstance(free, sympy.Symbol) and not isinstance(free, sympy.Dummy)
         }
     )
 
@@ -2755,19 +2796,22 @@ def is_zero(expr: SymbolicType) -> bool:
     return number is not None and bool(number == 0)
 
 
-#: Returns the facts at the code being generated; see :func:`printing_facts`.
-_printing_facts: ContextVar[Callable[[], Facts]] = ContextVar("printing_facts", default=Facts.none)
+#: Returns the facts at the code being generated, or None outside code generation; see :func:`printing_facts`.
+_printing_facts: ContextVar[Callable[[], Facts | None]] = ContextVar("printing_facts", default=lambda: None)
 
 
 @contextmanager
 def printing_facts(provider: Callable[[], Facts]) -> Iterator[None]:
-    """Prints expressions under the facts ``provider`` returns, so a division they prove nonnegative becomes C's.
-    The provider is called once, when an expression first needs it. What it prints itself uses no facts."""
+    """Prints expressions under the facts ``provider`` returns. A division of integers that the facts prove nonnegative
+    becomes C's. Calls the provider once, when an expression first needs it. The provider itself prints without facts."""
 
     @lru_cache(maxsize=1)
     def lookup() -> Facts:
-        with printing_facts(Facts.none):
+        without_facts = _printing_facts.set(lambda: None)
+        try:
             return provider()
+        finally:
+            _printing_facts.reset(without_facts)
 
     token = _printing_facts.set(lookup)
     try:
@@ -2776,21 +2820,22 @@ def printing_facts(provider: Callable[[], Facts]) -> Iterator[None]:
         _printing_facts.reset(token)
 
 
-def facts_to_print(expr: Any) -> Facts:
-    """The facts that decide how ``expr`` prints: none unless it rounds a division. Part of the key of any cache of
-    printed expressions."""
+def facts_to_print(expr: Any) -> Facts | None:
+    """The facts that decide how ``expr`` prints, or None if it rounds no division or no facts are known. Part of the key
+    of any cache of printed expressions."""
     if isinstance(expr, SymExpr):
         expr = expr.expr
-    if not isinstance(expr, sympy.Basic) or not expr.has(sympy.floor, sympy.ceiling, sympy.Mod, py_floor):
-        return Facts.none()
-    return _printing_facts.get()().about({str(s) for s in expr.free_symbols})
+    if not isinstance(expr, sympy.Basic) or not expr.has(*ROUNDING_FUNCTIONS):
+        return None
+    facts = _printing_facts.get()()
+    return None if facts is None else facts.about({str(s) for s in expr.free_symbols})
 
 
 class DaceSympyPrinter(sympy.printing.str.StrPrinter):
     """Several notational corrections for integer math and C++ translation
     that sympy.printing.cxxcode does not provide."""
 
-    def __init__(self, arrays, cpp_mode=False, *args, facts: Facts = Facts.none(), **kwargs):
+    def __init__(self, arrays, cpp_mode=False, *args, facts: Facts | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.arrays = arrays or set()
         self.cpp_mode = cpp_mode
@@ -2854,9 +2899,9 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
             return f"(({self._print(expr.args[0])}) {binop[base]} ({self._print(expr.args[1])}))"
         # ``int_floor`` truncates: ``/`` in C++ on integers, the runtime ``int_floor`` on a floating-point quotient,
         # and its function spelling in Python, since ``//`` in an SDFG string floors (``py_floor``).
-        if base == "int_floor" or (base == "py_floor" and self.cpp_mode and divides_like_c(*expr.args, self.facts)):
+        if base == "int_floor" or (base == "py_floor" and self.cpp_mode and self.divides_like_c(*expr.args)):
             dividend, divisor = (self._print(arg) for arg in expr.args)
-            if self.cpp_mode and integer_operand(expr.args[0]) and integer_operand(expr.args[1]):
+            if self.cpp_mode and are_integers(expr.args, self.facts):
                 return f"(({dividend}) / ({divisor}))"
             return f"int_floor({dividend}, {divisor})"
         if str(expr.func) == "ipow" and self.cpp_mode:
@@ -2879,12 +2924,16 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
             return self._print(expr.args[0])
         return f"ceil({self._print(expr.args[0])})"
 
+    def divides_like_c(self, dividend: sympy.Expr, divisor: sympy.Expr) -> bool:
+        """Whether C's ``/`` and ``%`` round this division as Python's do."""
+        return divides_like_c(dividend, divisor, self.facts or Facts.none())
+
     def _print_Mod(self, expr):
         # Floored; ``%`` is C's and agrees only on a nonnegative dividend and a positive divisor
         dividend, divisor = expr.args
-        if divides_like_c(dividend, divisor, self.facts):
+        if self.divides_like_c(dividend, divisor):
             # C++ ``%`` takes integers only; ``c_mod`` agrees here and takes a floating-point remainder too
-            if self.cpp_mode and not (integer_operand(dividend) and integer_operand(divisor)):
+            if self.cpp_mode and not are_integers(expr.args, self.facts):
                 return f"c_mod({self._print(dividend)}, {self._print(divisor)})"
             return f"(({self._print(dividend)}) % ({self._print(divisor)}))"
         return f"{'py_mod' if self.cpp_mode else 'Mod'}({self._print(dividend)}, {self._print(divisor)})"
@@ -2892,7 +2941,7 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
     def _print_CMod(self, expr):
         dividend, divisor = expr.args
         # C++ ``%`` takes integers only; ``c_mod`` truncates a floating-point remainder with ``std::fmod``
-        if self.cpp_mode and not (integer_operand(dividend) and integer_operand(divisor)):
+        if self.cpp_mode and not are_integers(expr.args, self.facts):
             return f"c_mod({self._print(dividend)}, {self._print(divisor)})"
         return f"(({self._print(dividend)}) % ({self._print(divisor)}))"
 
@@ -2982,7 +3031,7 @@ def symstr(sym, arrayexprs: frozenset[str] | None = None, cpp_mode=False) -> str
 
 
 @lru_cache(maxsize=16384, typed=True)
-def _symstr(sym, arrayexprs: frozenset[str] | None, cpp_mode: bool, facts: Facts) -> str:
+def _symstr(sym, arrayexprs: frozenset[str] | None, cpp_mode: bool, facts: Facts | None) -> str:
     if isinstance(sym, SymExpr):
         return symstr(sym.expr, arrayexprs, cpp_mode=cpp_mode)
 
@@ -3002,7 +3051,7 @@ def _symstr(sym, arrayexprs: frozenset[str] | None, cpp_mode: bool, facts: Facts
 
     try:
         sym = sympy_numeric_fix(sym)
-        sym = sympy_intdiv_fix(sym, facts)
+        sym = sympy_intdiv_fix(sym, facts or Facts.none())
         sym = sympy_divide_fix(sym)
 
         sstr = DaceSympyPrinter(arrayexprs, cpp_mode, facts=facts).doprint(sym)
@@ -3141,9 +3190,7 @@ class SympyAwareUnpickler(pickle.Unpickler):
 
 
 def inequal_symbols(a: sympy.Expr | Any, b: sympy.Expr | Any) -> bool:
-    """
-    Compares 2 symbolic expressions and returns True if they are not equal.
-    """
+    """Whether two symbolic expressions differ. Compares symbols by name."""
     # Check for UndefinedSymbol in either expression
     if isinstance(a, sympy.Basic):
         for atom in a.atoms():
@@ -3157,11 +3204,8 @@ def inequal_symbols(a: sympy.Expr | Any, b: sympy.Expr | Any) -> bool:
     if not isinstance(a, sympy.Expr) or not isinstance(b, sympy.Expr):
         return a != b
     else:
-        # NOTE: We simplify in an attempt to remove inconvenient methods, such
-        # as `ceiling` and `floor`, if the symbol assumptions allow it.
-        # We subtract and compare to zero according to the SymPy documentation
-        # (https://docs.sympy.org/latest/tutorial/gotchas.html).
-        return (a - b).simplify() != 0
+        # Equal names are the same symbol, also for plain SymPy symbols
+        return assuming(a - b, real=True).simplify() != 0
 
 
 def equal(a: SymbolicType, b: SymbolicType, is_length: bool = True) -> bool | None:

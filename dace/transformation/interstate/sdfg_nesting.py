@@ -17,7 +17,6 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.replace import rename_clashing_tasklet_connectors
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.symbol_repo import move_scopes
 from dace.transformation import helpers, transformation
 
 
@@ -668,7 +667,6 @@ class InlineSDFG(transformation.SingleStateTransformation):
         state.add_nodes_from(subgraph.nodes())
         for edge in subgraph.edges():
             state.add_edge(edge.src, edge.src_conn, edge.dst, edge.dst_conn, Memlet.from_memlet(edge.data))
-        move_scopes(nsdfg, sdfg)
 
         #######################################################
         # Reconnect inlined SDFG
@@ -1349,12 +1347,10 @@ class NestSDFG(transformation.MultiStateTransformation):
             if isinstance(blk, LoopRegion):
                 defined_syms |= set(blk.new_symbols({}).keys())
 
-        defined_syms |= set(nested_sdfg.constants.keys())
-
         for s in defined_syms:
             type = outer_sdfg.symbols.get(s)
             if type is not None:
-                outer_sdfg.remove_symbol(s)
+                outer_sdfg.drop_symbol(s)
                 # update or add the symbol in the nested sdfg
                 if s in nested_sdfg.symbols:
                     nested_sdfg.set_symbol_type(s, type)

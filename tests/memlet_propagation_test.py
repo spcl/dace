@@ -250,6 +250,7 @@ def test_nested_sdfg_connector_in_mapped_symbols():
     """
     M = dace.symbol("M")
     outer = dace.SDFG("prop_mapped_connector")
+    outer.add_symbol("M", dace.int64)
     outer.add_array("A", [M + 1], dace.float64)
     outer.add_array("B", [M + 1], dace.float64)
     state = outer.add_state()

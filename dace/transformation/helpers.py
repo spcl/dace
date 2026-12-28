@@ -17,6 +17,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, graph, nodes, utils
 from dace.sdfg.graph import Edge, MultiConnectorEdge, SubgraphView
 from dace.sdfg.scope import ScopeSubgraphView, ScopeTree
+from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     ConditionalBlock,
@@ -26,7 +27,6 @@ from dace.sdfg.state import (
     ReturnBlock,
     SymbolResolver,
 )
-from dace.sdfg.symbol_repo import move_scopes
 
 
 def nest_sdfg_subgraph(sdfg: SDFG, subgraph: SubgraphView, start: SDFGState | None = None) -> SDFGState:
@@ -222,10 +222,9 @@ def nest_sdfg_subgraph(sdfg: SDFG, subgraph: SubgraphView, start: SDFGState | No
             if s in sdfg.symbols and s not in nsdfg.symbols:
                 nsdfg.add_symbol(s, sdfg.symbols[s])
         cnode = new_state.add_nested_sdfg(nsdfg, read_set, write_set, mapping)
-        move_scopes(sdfg, nsdfg)
         for s in assigned - used_elsewhere - incoming:
             if s in sdfg.symbols:
-                sdfg.remove_symbol(s)
+                sdfg.drop_symbol(s)
 
         # Connect input/output data of the subgraph to the NestedSDFG node.
         for name in read_set:
@@ -302,8 +301,7 @@ def nest_state_subgraph(
     :param state: The state containing the subgraph.
     :param subgraph: Subgraph to nest.
     :param name: An optional name for the nested SDFG.
-    :param bound_inside: Symbols the caller binds inside the nested SDFG next; they are neither mapped nor
-                         declared (see ``SDFGState.add_nested_sdfg``).
+    :param bound_inside: Symbols the nested SDFG binds itself. They are not mapped or declared.
     :return: The nested SDFG node.
     :raise KeyError: Some or all nodes in the subgraph are not located in
                      this state, or the state does not belong to the given
@@ -492,7 +490,6 @@ def nest_state_subgraph(
         set(output_names.values()) | output_arrays.keys(),
         bound_inside=bound_inside,
     )
-    move_scopes(sdfg, nsdfg)
 
     # Reconnect memlets to nested SDFG
     reconnected_in = set()
@@ -1148,7 +1145,9 @@ def split_interstate_edges(cfg: ControlFlowRegion) -> None:
             if e.data.assignments and not e.data.is_unconditional():
                 tmpstate = cfg.add_state()
                 cfg.add_edge(e.src, tmpstate, InterstateEdge(condition=e.data.condition))
-                cfg.add_edge(tmpstate, e.dst, InterstateEdge(assignments=e.data.assignments))
+                assigning = InterstateEdge(assignments=e.data.assignments)
+                hand_over_declarations(e.data, assigning)
+                cfg.add_edge(tmpstate, e.dst, assigning)
                 cfg.remove_edge(e)
 
 

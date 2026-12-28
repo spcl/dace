@@ -8,8 +8,24 @@ from dace import sdfg, subsets, symbolic
 from dace.config import Config
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation import transformation
+
+
+def may_overlap(
+    subset_a: subsets.Subset | None, subset_b: subsets.Subset | None, state: SDFGState, resolver: SymbolResolver
+) -> bool:
+    """Whether two subsets may overlap under the facts in ``state``. A missing subset overlaps nothing."""
+    # ``intersects`` does not decide a SubsetUnion
+    if isinstance(subset_a, subsets.SubsetUnion) or isinstance(subset_b, subsets.SubsetUnion):
+        return True
+    if subset_a is None or subset_b is None:
+        return False
+    return (
+        subset_a == subset_b
+        or subsets.intersects(subset_a, subset_b, resolver.facts_at(state)) is not symbolic.Truth.FALSE
+    )
 
 
 # Helper class for finding connected component correspondences
@@ -139,18 +155,11 @@ class StateFusion(transformation.MultiStateTransformation):
             subset_b = dst_subset
 
         resolver = SymbolResolver()
-        # Simple all-pairs check
-        for ea in edges_a:
-            for eb in edges_b:
-                sa, sb = subset_a(ea, graph_a), subset_b(eb, graph_b)
-                # ``intersects`` does not decide a SubsetUnion: indeterminate
-                if isinstance(sa, subsets.SubsetUnion) or isinstance(sb, subsets.SubsetUnion):
-                    return True
-                if sa is None or sb is None:
-                    continue
-                if sa == sb or subsets.intersects(sa, sb, resolver.facts_at(graph_a)) is not symbolic.Truth.FALSE:
-                    return True
-        return False
+        return any(
+            may_overlap(subset_a(ea, graph_a), subset_b(eb, graph_b), graph_a, resolver)
+            for ea in edges_a
+            for eb in edges_b
+        )
 
     def has_path(
         self,
@@ -529,6 +538,7 @@ class StateFusion(transformation.MultiStateTransformation):
             if edge.data.assignments:
                 for src, dst, other_data in graph.in_edges(first_state):
                     other_data.assignments.update(edge.data.assignments)
+                    hand_over_declarations(edge.data, other_data)
             graph.remove_edge(edge)
 
         # Special case 1: first state is empty

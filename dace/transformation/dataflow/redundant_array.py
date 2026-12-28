@@ -3,7 +3,7 @@
 
 import copy
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 import networkx as nx
 from networkx.exception import NetworkXError, NodeNotFound
@@ -17,6 +17,11 @@ from dace.transformation import helpers
 from dace.transformation import transformation as pm
 
 # Helper methods #############################################################
+
+
+def overlaps_any(subset: subsets.Subset, others: Iterable[subsets.Subset], facts: symbolic.Facts) -> bool:
+    """Whether ``subset`` may overlap one of the other subsets."""
+    return any(subsets.intersects(other, subset, facts) is not symbolic.Truth.FALSE for other in others)
 
 
 def _subset_has_shape(subset: subsets.Range, shape: Sequence[symbolic.SymbolicType]) -> bool:
@@ -393,14 +398,8 @@ class RedundantArray(pm.SingleStateTransformation):
                         except (NotImplementedError, ValueError) as ex:
                             warnings.warn(f"validate_subsets failed: {ex}")
                             return False
-                        for oset in true_out_subsets:
-                            if (
-                                subsets.intersects(oset, subset, resolver.facts_at(graph, in_array))
-                                is not symbolic.Truth.FALSE
-                            ):
-                                subsets_intersect = True
-                                break
-                        if subsets_intersect:
+                        if overlaps_any(subset, true_out_subsets, resolver.facts_at(graph, in_array)):
+                            subsets_intersect = True
                             break
                     if not subsets_intersect:
                         continue
@@ -963,14 +962,8 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                             except (NotImplementedError, ValueError) as ex:
                                 warnings.warn(f"validate_subsets failed: {ex}")
                                 return False
-                            for iset in true_in_subsets:
-                                if (
-                                    subsets.intersects(iset, subset, resolver.facts_at(graph, out_array))
-                                    is not symbolic.Truth.FALSE
-                                ):
-                                    subsets_intersect = True
-                                    break
-                            if subsets_intersect:
+                            if overlaps_any(subset, true_in_subsets, resolver.facts_at(graph, out_array)):
+                                subsets_intersect = True
                                 break
                         if not subsets_intersect:
                             continue

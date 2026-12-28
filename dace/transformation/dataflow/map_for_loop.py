@@ -5,6 +5,7 @@ import dace
 from dace import symbolic
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import LoopRegion
 from dace.transformation import transformation
 
@@ -86,6 +87,7 @@ class MapToForLoop(transformation.SingleStateTransformation):
             f"{loop_idx} = {replace_param(loop_from)}",
             f"{loop_idx} = {loop_idx} + {replace_param(loop_step)}",
         )
+        hand_over_declarations(map_entry, loop_region)
         nsdfg.add_node(loop_region, is_start_block=True)
         nsdfg.remove_node(nstate)
         loop_region.add_node(nstate, is_start_block=True)

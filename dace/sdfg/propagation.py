@@ -265,7 +265,7 @@ class AffineSMemlet(SeparableMemletPattern):
             return (result_begin, re.subs(self.param, node_re).expand(), self.multiplier * node_rs, 1)
 
         # Special case: multiplier < 0
-        if is_negative(self.multiplier, facts):
+        if symbolic.provably_negative(self.multiplier, facts):
             result_begin = rb.subs(self.param, node_rlast).expand()
             result_end = re.subs(self.param, node_rb).expand()
 
@@ -537,7 +537,7 @@ class GenericSMemlet(SeparableMemletPattern):
         b = sympy.Wild("b", exclude=self.params)
         match = expr.match(a * self.params[idx] + b)
 
-        return match is not None and is_negative(match[a], facts)
+        return match is not None and symbolic.provably_negative(match[a], facts)
 
 
 def _maybe_affine_transform(expr: sympy.Basic) -> bool:
@@ -547,11 +547,6 @@ def _maybe_affine_transform(expr: sympy.Basic) -> bool:
     coefficients. Matching is kind of slow compared to checking a couple
     properties."""
     return expr.is_Mul or (expr.is_Add and any(arg.is_Mul for arg in expr.args))
-
-
-def is_negative(expr: symbolic.SymbolicType, facts: symbolic.Facts) -> bool:
-    """Whether ``expr`` is provably negative."""
-    return symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, sympy.sympify(expr), sympy.Integer(0)), facts)
 
 
 def _subexpr(dexpr, repldict):
@@ -1917,8 +1912,7 @@ def propagate_subset(
     :param params: A list of variable names.
     :param rng: A subset with dimensionality len(params) that contains the
                 range to propagate with.
-    :param facts: The facts that hold where the memlets are, for some value of ``params`` in ``rng``: their images
-                  are united, and are only accessed when the range is not empty.
+    :param facts: The facts that hold inside the range.
     :param defined_variables: A set of symbols defined that will remain the
                               same throughout propagation. If None, assumes
                               that all symbols outside of ``params``, except

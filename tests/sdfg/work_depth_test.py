@@ -9,6 +9,7 @@ from pytest import raises
 import dace
 from dace import symbolic
 from dace.frontend.python.parser import DaceProgram
+from dace.libraries.blas import Ger
 from dace.sdfg.performance_evaluation.helpers import get_uuid
 from dace.sdfg.performance_evaluation.work_depth import (
     analyze_sdfg,
@@ -542,6 +543,52 @@ x += 3
     assert count_depth_code(code14) == 4, "Depth should be 4"
 
 
+# Reproducer: equality assumptions left sums and maxima unevaluated (work_depth.py, symbolic.simplify)
+def test_equality_assumptions_evaluate_the_result():
+    n = dace.symbol("n")
+
+    @dace.program
+    def program(A: dace.float64[n], B: dace.float64[n]):
+        for i in range(n):
+            if A[0] > 0:
+                for j in range(i):
+                    B[j] = A[j] * 2
+            else:
+                for j in range(5):
+                    B[j] = A[j] + 1
+
+    assert analyze_sdfg(program.to_sdfg(), {}, get_tasklet_work_depth, ["n==8"]) == (43, 43)
+    facts = symbolic.Facts(map(symbolic.as_relation, ["y<x", "y==3"]), frozenset())
+    assert simplify(sp.Max(x, y), facts) == x
+
+
+# Reproducer: the depth of a library node in a nested SDFG lost its sign (work_depth.py)
+def test_unknown_depth_of_a_nested_library_node_stays_positive():
+    inner = dace.SDFG("inner")
+    outer = dace.SDFG("outer")
+    for sdfg in (inner, outer):
+        sdfg.add_symbol("n", dace.int64)
+        for name in ("x", "y"):
+            sdfg.add_array(name, ["n"], dace.float64)
+        for name in ("A", "R"):
+            sdfg.add_array(name, ["n", "n"], dace.float64)
+
+    state = inner.add_state()
+    ger = Ger("ger", n="n", m="n")
+    for name in ("x", "y", "A"):
+        state.add_edge(state.add_read(name), None, ger, f"_{name}", inner.make_array_memlet(name))
+    state.add_edge(ger, "_res", state.add_write("R"), None, inner.make_array_memlet("R"))
+
+    state = outer.add_state()
+    node = state.add_nested_sdfg(inner, {"x", "y", "A"}, {"R"}, {"n": "n"})
+    for name in ("x", "y", "A"):
+        state.add_edge(state.add_read(name), None, node, name, outer.make_array_memlet(name))
+    state.add_edge(node, "R", state.add_write("R"), None, outer.make_array_memlet("R"))
+
+    result = analyze_sdfg(outer, {}, get_tasklet_work_depth, [])
+    assert result == (dace.symbol("ger_work"), dace.symbol("ger_depth"))
+
+
 if __name__ == "__main__":
     test_map_write_conflict_work(False)
     test_map_write_conflict_work(True)
@@ -558,3 +605,5 @@ if __name__ == "__main__":
         test_assumption_system_contradictions(assumptions)
 
     test_depth_counter_vs_work_counter()
+    test_equality_assumptions_evaluate_the_result()
+    test_unknown_depth_of_a_nested_library_node_stays_positive()

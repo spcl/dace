@@ -79,6 +79,8 @@ def replace_dict(
     :param repl: Dictionary of replacements (key -> value).
     :param symrepl: Optional cached dictionary of ``repl`` as symbolic expressions.
     """
+    from dace.sdfg.scope_owners import replace_declared_names  # Avoid import loop
+
     if symrepl is None:
         symrepl = {
             symbolic.pystr_to_symbolic(symname): symbolic.pystr_to_symbolic(new_name)
@@ -132,6 +134,8 @@ def replace_dict(
     # Replace in node properties
     for node in subgraph.nodes():
         replace_properties_dict(node, repl, symrepl, sdfg)
+        if isinstance(node, nodes.EntryNode):
+            replace_declared_names(node, repl)
 
     # Replace in memlets
     for edge in subgraph.edges():

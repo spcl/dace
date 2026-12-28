@@ -317,7 +317,8 @@ pass tries to convert Scalars to symbols, if they fulfill all the constraints of
 
 Symbols that are defined outside a state can also be given to an SDFG as parameters. This is used when data containers
 have symbolic sizes. We say that a symbol that does not have a defined value is a *free symbol*. The free symbols of an
-SDFG have to be added to the symbol store (``sdfg.symbols``) using :func:`~dace.sdfg.sdfg.SDFG.add_symbol`.
+SDFG have to be declared, either with :func:`~dace.sdfg.sdfg.SDFG.add_symbol` or by a data container dimension that is
+the symbol itself. ``sdfg.symbols`` is a read-only view of their types.
 
 The SDFG also stores what is known about their values, see :ref:`sdfg-symbol-facts`.
 
@@ -384,8 +385,9 @@ Premises are written as predicates or relations:
   sdfg.add_symbol_relation(A > 2)  # With a constant
   sdfg.add_symbol_relation("B == 2*X - 7")  # Equality is written as text (or sympy.Eq)
 
-Transformations ask for the facts at a point in the program and query them. The answer is true, false, or unknown, and a
-transformation must treat unknown as "may not hold":
+Transformations query the facts at a point in the program. Z3 answers true, false, or unknown. A transformation must
+treat unknown as "may not hold". If no execution reaches a point, such as the body of a loop with an empty range,
+``facts.reachable`` is false and questions about symbols are unknown.
 
 .. code-block:: python
 
@@ -395,19 +397,26 @@ transformation must treat unknown as "may not hold":
 
 The design follows these rules:
 
-* **A symbol is a name.** Its type and premises are stored in the symbol repository of the SDFG (``sdfg.symbol_repo``).
-  Two symbols with the same name in one scope are the same symbol.
-* **Nothing is assumed without a premise.** A symbol has no known sign by default. The one exception is a symbol that
-  gives the size of a data container, which is nonnegative.
-* **Declarations have a scope.** The iterator of a loop, the parameters of a map, and the symbols a state transition
-  assigns can be declared for that scope only, for example ``sdfg.symbol_repo.add("i", dace.int32, at=loop)``. An inner
-  scope that defines the same name hides the outer declaration. State transitions can only declare types.
-* **Premises are checked.** The compiled program checks the premises on its symbols on every call and raises a
-  ``ValueError`` if one does not hold. Validation checks that the premises of a nested SDFG follow from the facts around
-  it. Premises that contradict each other raise an :class:`~dace.symbolic_facts.InconsistentPremisesError`. Relations
-  declared for a loop or map scope are trusted and have no check at runtime.
-* **Assigned symbols lose their premises.** A premise describes the value at the start of the program, so it is not used
-  for a symbol that a state transition assigns.
+* **A symbol is a name.** The symbol repository of the SDFG (``sdfg.symbol_repo``) stores its type and premises.
+* **Dimensions can declare symbols.** A dimension such as ``[N]`` declares ``N`` with its type and premises. A dimension
+  such as ``[N + 1]`` needs :func:`~dace.sdfg.sdfg.SDFG.add_symbol` first.
+* **Nothing is assumed without a premise.** The exceptions are unsigned symbols and symbols that give the size of a data
+  container. Both are nonnegative.
+* **Declarations have a scope.** Loops, map and consume entries, and state transitions carry the declarations of the
+  names they bind (``scoped_declarations``). Add one with ``sdfg.symbol_repo.add("i", dace.int32, at=loop)``. An inner
+  name hides an outer one. A nested SDFG has its own repository. State transitions declare types only. Copying, moving,
+  renaming, and saving a loop or map keeps its declarations.
+* **Python calls check premises.** A call raises a ``ValueError`` if a premise on a symbol that the program takes does
+  not hold. Set ``frontend.check_premises`` to false for faster calls. The generated code contains no checks, so C and
+  C++ callers must pass valid values. A premise on a symbol that the program does not take is not checked. Relations
+  declared for a loop or map are trusted.
+* **Premises must be consistent.** Contradicting premises raise an
+  :class:`~dace.symbolic_facts.InconsistentPremisesError`. Validation checks that the premises of a nested SDFG follow
+  from the facts around it.
+* **Assigned symbols lose their premises.** A premise describes the value at the start of the program. Facts do not
+  include it for a symbol that a state transition assigns.
+
+DaCe repairs old SDFG files that list loop iterators or map parameters as symbols when it loads them.
 
 .. _division-modulo:
 

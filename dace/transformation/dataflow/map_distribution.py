@@ -11,6 +11,7 @@ import dace
 from dace import data, subsets, symbolic
 from dace.sdfg import dealias, nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.scope_owners import hand_over_declarations
 from dace.transformation import transformation as pm
 from dace.transformation.subgraph.helpers import subgraph_from_maps
 
@@ -226,6 +227,7 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
                 raise NotImplementedError
 
         map_entry.map.params = params
+        hand_over_declarations(map_entry)
         map_entry.map.range = subsets.Range(ranges)
 
 
@@ -490,6 +492,7 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
                 raise NotImplementedError
 
         map_entry.map.params = params
+        hand_over_declarations(map_entry)
         map_entry.map.range = subsets.Range(ranges)
 
 

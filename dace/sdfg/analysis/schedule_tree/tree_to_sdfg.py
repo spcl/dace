@@ -1448,9 +1448,7 @@ def from_schedule_tree(
         result._arrays[key] = copy.deepcopy(container)
     result.constants_prop = copy.deepcopy(stree.constants)
     for name, dtype in stree.symbols.items():
-        if not isinstance(dtype, dtypes.typeclass):
-            raise TypeError(f'Symbol "{name}" of the schedule tree has no type')
-        result.add_symbol(name, dtype)
+        result.add_symbol(name, dtype.declaration.dtype if isinstance(dtype, symbolic.symbol) else dtype)
     # Skips the facts the descriptors already give (``0 <= N`` of an extent)
     descriptor_facts = result.facts()
     for relation in stree.facts.relations:

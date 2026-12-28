@@ -17,6 +17,7 @@ from dace.sdfg import SDFGState, nodes
 from dace.sdfg import graph as dgraph
 from dace.sdfg import state as dstate
 from dace.sdfg.state import LoopRegion
+from dace.utils import find_new_name
 
 if TYPE_CHECKING:
     from dace.autodiff.backward_pass_generator import BackwardPassGenerator
@@ -534,16 +535,15 @@ def _get_assign_tasklet(
 
         # First, Get the missing dimensions
         # Iterate through the subset
+        sdfg = forward_state.sdfg
+        used_names = set().union(sdfg.arrays, sdfg.symbols, sdfg.constants_prop, *sdfg.cached_bound_names())
         for element in last_edge.data.subset:
             if str(element[0]) in last_edge.data.free_symbols:
                 # This is a symbol we will keep in the store memlet
                 memlet_access_iterators.append(str(element[0]))
             else:
                 # This is a range tuple we need to add an iterator for
-                # Picks a map parameter name unused by the SDFG and earlier dimensions
-                free_symbol, index = "si", 0
-                while free_symbol in param_dict or forward_state.sdfg.is_name_used(free_symbol):
-                    free_symbol, index = f"si_{index}", index + 1
+                free_symbol = find_new_name("si", {*param_dict, *used_names})
                 memlet_access_iterators.append(free_symbol)
                 param_dict.update({free_symbol: element})
 

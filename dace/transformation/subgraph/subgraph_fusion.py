@@ -15,6 +15,7 @@ from dace.properties import EnumProperty, ListProperty, Property, make_propertie
 from dace.sdfg import SDFG, dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import _propagate_node, propagate_subset
+from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import SDFGState, StateSubgraphView, SymbolResolver
 from dace.sdfg.utils import consolidate_edges_scope
 from dace.transformation import transformation
@@ -899,6 +900,8 @@ class SubgraphFusion(transformation.SubgraphTransformation):
         global_map = nodes.Map(label="outer_fused", params=maps[0].params, ndrange=maps[0].range)
         global_map_entry = nodes.MapEntry(global_map)
         global_map_exit = nodes.MapExit(global_map)
+        for entry in map_entries:
+            hand_over_declarations(entry, global_map_entry)
 
         schedule = map_entries[0].schedule
         global_map_entry.schedule = schedule

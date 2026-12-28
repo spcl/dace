@@ -11,6 +11,7 @@ from dace import properties
 from dace.frontend.python import astutils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
+from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.sdfg import SDFG, InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, ReturnBlock, UnstructuredControlFlow
 from dace.sdfg.utils import dfs_conditional
@@ -200,7 +201,9 @@ class ControlFlowRaising(ppl.Pass):
                         branch_nodes = OrderedSet(dfs_conditional(graph, [oe.dst], lambda _, x: x is not merge_block))
                         branch_start = branch.add_state(branch_name + "_start", is_start_block=True)
                         branch.add_nodes_from(branch_nodes)
-                        branch.add_edge(branch_start, oe.dst, InterstateEdge(assignments=oe.data.assignments))
+                        branch_edge = InterstateEdge(assignments=oe.data.assignments)
+                        hand_over_declarations(oe.data, branch_edge)
+                        branch.add_edge(branch_start, oe.dst, branch_edge)
                         added = set()
                         for e in graph.all_edges(*branch_nodes):
                             if not (e in added):

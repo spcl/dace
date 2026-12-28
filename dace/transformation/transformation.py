@@ -744,6 +744,7 @@ class ExpandTransformation(PatternTransformation):
                 dict.fromkeys(node.out_connectors),
                 name=node.name,
                 debuginfo=node.debuginfo,
+                defined_symbols=state.symbols_defined_at(node),
             )
         elif isinstance(expansion, nd.CodeNode):
             expansion.debuginfo = node.debuginfo

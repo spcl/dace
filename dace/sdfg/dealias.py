@@ -16,7 +16,6 @@ from dace.sdfg.memlet_utils import MemletReplacer
 from dace.sdfg.replace import replace_datadesc_names
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SymbolResolver
-from dace.sdfg.symbol_repo import scope_bound_names
 from dace.transformation.helpers import unsqueeze_memlet
 from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
 
@@ -1449,19 +1448,11 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     # Only the ones the nested SDFG reads: a mapping entry is a read, so mapping a symbol the parent assigns further
     # down would make it free in the parent.
     needed = {str(s) for s in sdfg.free_symbols}
-    shadowed = scope_bound_names(sdfg)
-    for sym_name, sym_type in symbol_types.items():
-        # Skip parent symbols that are shadowed by unrelated internal data containers, constants or scopes
-        if sym_name not in needed or sym_name in sdfg.arrays or sym_name in sdfg.constants_prop or sym_name in shadowed:
-            continue
-        if sym_name not in sdfg.symbols:
-            # Add the symbol to the SDFG and the parent node's symbol mapping
-            sdfg.add_symbol(sym_name, sym_type)
-        # A symbol the mapping already binds carries a meaning of its own -- the parent may have
-        # renamed the symbol this one stands for, for instance -- so only the ones with no entry
-        # yet are bound to the parent's symbol of the same name.
-        if sym_name not in parent_node.symbol_mapping:
+    for sym_name in symbol_types:
+        # An entry of the mapping may give the name another value, so it stays
+        if sym_name in needed and sym_name not in parent_node.symbol_mapping:
             parent_node.symbol_mapping[sym_name] = symbolic.pystr_to_symbolic(sym_name)
+    parent_node.declare_mapped_symbols(symbol_types)
 
     # Containers read only by meta code never receive a ``views`` edge above, so redirect those
     # accesses to the parent container they alias.

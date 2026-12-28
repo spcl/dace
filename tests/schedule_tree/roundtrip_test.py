@@ -9,12 +9,12 @@ import pytest
 
 import dace
 from dace import library
+from dace.codegen.premises import program_premises
 from dace.properties import CodeBlock
 from dace.sdfg import dealias
 from dace.sdfg.analysis.schedule_tree import tree_to_sdfg as t2s
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import BreakBlock, ConditionalBlock, LoopRegion, NamedRegion, ReturnBlock
-from dace.sdfg.symbol_repo import program_premises
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.transformation import ExpandTransformation
@@ -1312,31 +1312,28 @@ def test_roundtrip_filters_only_descriptor_facts() -> None:
     assert dace.symbolic.ask(extent_fact, roundtripped.facts()) is dace.symbolic.Truth.TRUE
 
 
-def test_roundtrip_exports_nested_facts_through_symbol_mappings() -> None:
-    outer = dace.SDFG("nested_facts_outer")
-    for name in ("N", "M"):
-        outer.add_symbol(name, dace.int64)
-    n, m = dace.symbolic.symbol("N"), dace.symbolic.symbol("M")
-    equal = dace.symbolic.Relation(dace.symbolic.RelationKind.EQ, n, m)
-    outer.add_symbol_relation(equal)
-
+# Reproducer: a premise of a nested SDFG became a premise of the whole program (sdfg_to_tree.py)
+def test_roundtrip_keeps_nested_facts_out_of_the_program() -> None:
     inner = dace.SDFG("nested_facts_inner")
-    inner.add_symbol("k", dace.int64)
-    inner.add_symbol("n", dace.int64)
-    inner.add_transient("T", [1], dace.int64)
-    k, inner_n = dace.symbolic.symbol("k"), dace.symbolic.symbol("n")
-    inner.add_symbol_relation(dace.symbolic.Relation(dace.symbolic.RelationKind.LE, k, inner_n))
+    inner.add_array("B", [1], dace.int64)
+    inner.add_symbol(dace.symbol("k", dace.int64, positive=True))
     state = inner.add_state(is_start_block=True)
-    tasklet = state.add_tasklet("use", {}, {"o"}, "o = k + n")
-    state.add_edge(tasklet, "o", state.add_write("T"), None, dace.Memlet("T[0]"))
-    outer.add_state(is_start_block=True).add_nested_sdfg(inner, {}, {}, symbol_mapping={"k": "N", "n": "M"})
+    tasklet = state.add_tasklet("use", {}, {"o"}, "o = k")
+    state.add_edge(tasklet, "o", state.add_write("B"), None, dace.Memlet("B[0]"))
 
-    mapped = dace.symbolic.Relation(dace.symbolic.RelationKind.LE, n, m)
-    stree = outer.as_schedule_tree()
-    assert {equal, mapped} <= set(stree.facts.relations)
+    # ``0 < N`` only holds inside the map
+    outer = dace.SDFG("nested_facts_outer")
+    outer.add_symbol("N", dace.int64)
+    outer.add_array("A", [1], dace.int64)
+    state = outer.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("m", {"i": "0:N"})
+    nested = state.add_nested_sdfg(inner, {}, {"B"}, {"k": "N"})
+    state.add_nedge(entry, nested, dace.Memlet())
+    state.add_memlet_path(nested, exit_node, state.add_write("A"), src_conn="B", memlet=dace.Memlet("A[0]"))
+    outer.validate()
 
-    roundtripped = t2s.from_schedule_tree(stree)
-    assert {equal, mapped} <= set(roundtripped.symbol_repo.params.relations)
+    roundtripped = t2s.from_schedule_tree(outer.as_schedule_tree())
+    assert not program_premises(roundtripped)
 
 
 if __name__ == "__main__":
@@ -1391,4 +1388,4 @@ if __name__ == "__main__":
         test_roundtrip_empty_memlet_boundaries(name)
     test_roundtrip_keeps_what_the_program_checks_on_entry()
     test_roundtrip_filters_only_descriptor_facts()
-    test_roundtrip_exports_nested_facts_through_symbol_mappings()
+    test_roundtrip_keeps_nested_facts_out_of_the_program()

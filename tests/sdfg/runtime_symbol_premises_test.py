@@ -1,13 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
-import ctypes
-
 import numpy as np
 import pytest
 
 import dace
 from dace import symbolic
-from dace.sdfg.symbol_repo import premise_check, program_premises
+from dace.codegen.premises import PremiseCheck, program_premises
+from dace.config import set_temporary
+from dace.symbolic_facts import Relation, RelationKind
 
 M = dace.symbol("M", dace.int64)
 N = dace.symbol("N", dace.int64)
@@ -40,11 +40,42 @@ def test_a_broken_declared_fact_raises_on_initialize_and_on_every_call():
         compiled(A=A, M=-1, P=0)
 
 
-def test_the_exported_init_refuses_values_that_break_a_fact():
-    sdfg = ordered_symbols_program()
-    compiled = sdfg.compile()
-    init = compiled._lib.get_symbol(f"__dace_init_{sdfg.name}", restype=ctypes.c_void_p)
-    assert init(ctypes.c_longlong(9), ctypes.c_longlong(8)) is None
+def test_the_config_switches_the_checks_off():
+    with set_temporary("frontend", "check_premises", value=False):
+        compiled = ordered_symbols_program().compile()
+        A = np.zeros(1, dtype=np.int64)
+        compiled(A=A, M=9, P=8)
+    assert A[0] == 17
+
+
+def test_generated_code_contains_no_checks():
+    with_premises, without = ordered_symbols_program(), sum_of_ordered_symbols.to_sdfg()
+    without.set_symbol_predicates("P", frozenset())
+    assert [obj.clean_code for obj in with_premises.generate_code()] == [
+        obj.clean_code for obj in without.generate_code()
+    ]
+
+
+def test_every_relation_kind_is_checked_exactly():
+    two = symbolic.pystr_to_symbolic("2")
+    cases = [
+        (Relation(RelationKind.LT, M, N), (1, 2), (2, 2)),
+        (Relation(RelationKind.LE, M, N), (2, 2), (3, 2)),
+        (Relation(RelationKind.EQ, M, N), (2, 2), (2**62 + 1, 2**62)),
+        (Relation(RelationKind.NE, M, N), (1, 2), (2, 2)),
+        (Relation(RelationKind.DIVIDES, M, N), (3, 6), (4, 6)),
+        (Relation(RelationKind.DIVIDES, M, N), (0, 0), (0, 6)),
+        (Relation(RelationKind.LT, M / N, two), (3, 2), (4, 2)),
+        (Relation(RelationKind.LT, M / N, two), (3, 2), (3, 0)),
+        # Reproducer: the fractions cancel in ``rhs - lhs``, and C++ truncated both halves
+        (Relation(RelationKind.LT, M / 2, N - M / 2), (1, 5), (3, 3)),
+        (Relation(RelationKind.EQ, symbolic.int_floor(M, 2), N), (-3, -1), (-3, -2)),
+        (Relation(RelationKind.EQ, symbolic.py_floor(M, 2), N), (-3, -2), (-3, -1)),
+    ]
+    for premise, good, bad in cases:
+        check = PremiseCheck(premise)
+        assert check.names == ["M", "N"]
+        assert check.holds(good) and not check.holds(bad), premise
 
 
 def test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry():
@@ -77,7 +108,7 @@ def test_fast_call_names_the_values_of_a_broken_fact():
 
 
 def test_constants_are_substituted_before_declared_facts_are_filtered():
-    """``K <= N`` with ``N`` specialized to 5 is checked on entry; an unreadable fact is still refused."""
+    """``K <= N`` with ``N`` specialized to 5 is checked on entry."""
     k, z = dace.symbol("K", dace.int64), dace.symbol("Z", dace.int64)
 
     @dace.program
@@ -98,12 +129,9 @@ def test_constants_are_substituted_before_declared_facts_are_filtered():
     compiled(A=A, K=3)
     assert A[0] == 8
 
-    # A relation still naming a symbol outside the signature stays out of the checks and is refused loudly.
-    unreadable = symbolic.Relation(symbolic.RelationKind.LE, k, z)
-    sdfg.add_symbol_relation(unreadable)
+    # The program does not take ``Z``, so nothing checks a premise on it
+    sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LE, k, z))
     assert program_premises(sdfg) == [substituted]
-    with pytest.raises(ValueError, match=r"names \['Z'\].*does not take"):
-        premise_check(sdfg.name, "long long K", [substituted, unreadable], {"K": dace.int64})
 
 
 def test_a_fact_between_a_signed_and_an_unsigned_symbol_accepts_negative_values():
@@ -161,7 +189,9 @@ def test_a_nested_fact_is_not_checked_against_the_value_on_entry():
 if __name__ == "__main__":
     test_a_broken_declared_fact_raises_on_initialize_and_on_every_call()
     test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry()
-    test_the_exported_init_refuses_values_that_break_a_fact()
+    test_the_config_switches_the_checks_off()
+    test_generated_code_contains_no_checks()
+    test_every_relation_kind_is_checked_exactly()
     test_fast_call_names_the_values_of_a_broken_fact()
     test_constants_are_substituted_before_declared_facts_are_filtered()
     test_a_fact_between_a_signed_and_an_unsigned_symbol_accepts_negative_values()

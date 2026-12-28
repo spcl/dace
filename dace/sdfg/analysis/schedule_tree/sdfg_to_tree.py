@@ -22,6 +22,7 @@ from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.memlet_utils import MemletReplacer
 from dace.sdfg.propagation import align_memlet
+from dace.sdfg.scope_owners import scope_bound_names
 from dace.sdfg.sdfg import SDFG, InterstateEdge
 from dace.sdfg.state import (
     BreakBlock,
@@ -36,7 +37,7 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
-from dace.sdfg.symbol_repo import integer_names, scope_bound_names
+from dace.sdfg.symbol_scope import integer_names
 from dace.transformation.passes.analysis import StateReachability
 
 NODE_TO_SCOPE_TYPE = {
@@ -809,61 +810,53 @@ def _prepare_sdfg_for_conversion(sdfg: SDFG, *, toplevel: bool) -> None:
         dealias.dealias_sdfg_recursive(sdfg)
 
 
+def _merge_code(merged: dict[str | None, CodeBlock], added: dict[str | None, CodeBlock]) -> None:
+    """Adds code blocks to those of the same code generation target, without duplicates."""
+    for target, block in added.items():
+        if target not in merged:
+            merged[target] = CodeBlock(block.as_string, block.language)
+        elif block.as_string.strip() and block.as_string not in merged[target].as_string:
+            merged[target] = CodeBlock(merged[target].as_string + "\n" + block.as_string, block.language)
+
+
+def _merge_descriptors(sdfg: SDFG, stree: tn.ScheduleTreeRoot, scoped: set[str]) -> None:
+    """
+    Adds the transients, symbols, constants and callbacks of an SDFG to the root of a tree.
+
+    :param sdfg: The SDFG, whose names are unique in the tree.
+    :param stree: The tree root.
+    :param scoped: The names that loops and maps bind, which are no symbols of the tree.
+    """
+    stree.containers.update({k: v for k, v in sdfg.arrays.items() if v.transient})
+    stree.symbols.update({k: v for k, v in sdfg.symbols.items() if k not in stree.symbols and k not in scoped})
+    stree.constants.update({k: v for k, v in sdfg.constants_prop.items() if k not in stree.constants})
+    for name, callback in sdfg.callback_mapping.items():
+        stree.callback_mapping.setdefault(name, callback)
+
+
 def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot) -> None:
     """
     Creates a single descriptor repository from an SDFG and all nested SDFGs. This includes
-    data containers, symbols, constants, etc.
+    data containers, symbols, constants, facts, etc. Only the facts of the top-level SDFG hold everywhere in the tree.
 
     :param sdfg: The top-level SDFG to create the repository from.
     :param stree: The tree root in which to make the unified descriptor repository.
     """
+    relations = sdfg.facts().relations
     stree.containers = sdfg.arrays
     stree.symbols = dict(sdfg.symbols)
     stree.constants = sdfg.constants_prop
     stree.callback_mapping = dict(sdfg.callback_mapping)
     stree.arg_names = list(sdfg.arg_names)
-    relations = list(stree.facts.relations)
 
-    # Since the SDFG is assumed to be de-aliased and contain unique names, we union the contents of
-    # the nested SDFGs' descriptor repositories. A name a loop or map scope binds is defined by that scope.
-    bound = set().union(*(scope_bound_names(nsdfg) for nsdfg in sdfg.all_sdfgs_recursive()))
-    for nsdfg in sdfg.all_sdfgs_recursive():
-        transients = {k: v for k, v in nsdfg.arrays.items() if v.transient}
-        symbols = {k: v for k, v in nsdfg.symbols.items() if k not in stree.symbols and k not in bound}
-        constants = {k: v for k, v in nsdfg.constants_prop.items() if k not in stree.constants}
-        stree.containers.update(transients)
-        stree.symbols.update(symbols)
-        stree.constants.update(constants)
-        for name, callback in nsdfg.callback_mapping.items():
-            stree.callback_mapping.setdefault(name, callback)
-
-        if nsdfg is not sdfg:
-            current = nsdfg
-            # Only declared relations propagate, translated through each enclosing symbol mapping
-            nested_relations = list(current.symbol_repo.facts().relations)
-            while current.parent_nsdfg_node is not None:
-                replacements = symbolic.symbol_replacements(current.parent_nsdfg_node.symbol_mapping)
-                nested_relations = [relation.replaced(replacements) for relation in nested_relations]
-                current = current.parent_sdfg
-            relations.extend(nested_relations)
-
-        # Code blocks of all SDFGs are merged per code generation target, without duplicates
-        for merged, code in (
-            (stree.global_code, nsdfg.global_code),
-            (stree.init_code, nsdfg.init_code),
-            (stree.exit_code, nsdfg.exit_code),
-        ):
-            for target, block in code.items():
-                if target not in merged:
-                    merged[target] = CodeBlock(block.as_string, block.language)
-                elif block.as_string.strip() and block.as_string not in merged[target].as_string:
-                    merged[target] = CodeBlock(merged[target].as_string + "\n" + block.as_string, block.language)
-
-    declared = stree.symbols.keys()
-    stree.facts = symbolic.Facts(
-        [relation for relation in relations if symbolic.relation_names(relation) <= declared],
-        integer_names(stree.symbols),
-    )
+    sdfgs = list(sdfg.all_sdfgs_recursive())
+    scoped = set().union(*(scope_bound_names(nsdfg) for nsdfg in sdfgs))
+    for nsdfg in sdfgs:
+        _merge_descriptors(nsdfg, stree, scoped)
+        _merge_code(stree.global_code, nsdfg.global_code)
+        _merge_code(stree.init_code, nsdfg.init_code)
+        _merge_code(stree.exit_code, nsdfg.exit_code)
+    stree.facts = symbolic.Facts(relations, integer_names(stree.symbols))
 
 
 def _nested_schedule_tree(sdfg: SDFG, allocations: dict[int, list[str]]) -> tn.ScheduleTreeScope:
@@ -908,7 +901,7 @@ def as_schedule_tree(sdfg: SDFG, *, in_place: bool = False) -> tn.ScheduleTreeRo
 
     _prepare_sdfg_for_conversion(sdfg, toplevel=True)
 
-    result = tn.ScheduleTreeRoot(name=sdfg.name, children=[], facts=sdfg.facts())
+    result = tn.ScheduleTreeRoot(name=sdfg.name, children=[])
     _create_unified_descriptor_repository(sdfg, result)
     result.add_children(_block_schedule_tree(sdfg, _find_allocations(sdfg)))
 

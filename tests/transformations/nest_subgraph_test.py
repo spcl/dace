@@ -9,6 +9,7 @@ from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import sdfg_to_tree
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.graph import SubgraphView
+from dace.sdfg.scope_owners import scope_owners
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, StateSubgraphView
 from dace.transformation.helpers import nest_sdfg_control_flow, nest_sdfg_subgraph, nest_state_subgraph
 from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
@@ -510,7 +511,7 @@ def test_inlining_keeps_the_declared_type_of_a_loop_variable():
 
     InlineMultistateSDFG.apply_to(sdfg, nested_sdfg=nested)
 
-    assert sdfg.symbol_repo.scope(loop).types["i"] == dace.int32
+    assert loop.scoped_declarations.types["i"] == dace.int32
     code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
     assert "int64_t i;" not in code
     data = np.zeros(10)
@@ -534,30 +535,35 @@ def loop_with_declared_scopes() -> tuple[dace.SDFG, LoopRegion, nodes.MapEntry]:
     return sdfg, loop, entry
 
 
+def declared_scopes(sdfg: dace.SDFG) -> dict:
+    """The declarations each scope owner in ``sdfg`` carries."""
+    return {owner: owner.scoped_declarations for owner in scope_owners(sdfg) if owner.scoped_declarations is not None}
+
+
 def test_nesting_and_inlining_control_flow_move_scope_declarations():
     sdfg, loop, entry = loop_with_declared_scopes()
-    declared = {owner: sdfg.symbol_repo.scope(owner) for owner in (loop, entry)}
+    declared = {owner: owner.scoped_declarations for owner in (loop, entry)}
 
     state = nest_sdfg_subgraph(sdfg, SubgraphView(sdfg, [loop]))
     nested = next(n for n in state.nodes() if isinstance(n, nodes.NestedSDFG))
-    assert nested.sdfg.symbol_repo.scopes == declared
-    assert not sdfg.symbol_repo.scopes
+    assert declared_scopes(nested.sdfg) == declared
+    assert not declared_scopes(sdfg)
 
     InlineMultistateSDFG.apply_to(sdfg, nested_sdfg=nested)
-    assert sdfg.symbol_repo.scopes == declared
+    assert declared_scopes(sdfg) == declared
 
 
 def test_nesting_and_inlining_a_state_subgraph_move_scope_declarations():
     sdfg, loop, entry = loop_with_declared_scopes()
-    declared = sdfg.symbol_repo.scope(entry)
+    declared = entry.scoped_declarations
     body = loop.start_block
 
     nested = nest_state_subgraph(sdfg, body, body.scope_subgraph(entry))
-    assert nested.sdfg.symbol_repo.scopes == {entry: declared}
-    assert entry not in sdfg.symbol_repo.scopes
+    assert declared_scopes(nested.sdfg) == {entry: declared}
+    assert entry not in declared_scopes(sdfg)
 
     InlineSDFG.apply_to(sdfg, nested_sdfg=nested)
-    assert sdfg.symbol_repo.scopes[entry] is declared
+    assert declared_scopes(sdfg)[entry] is declared
 
 
 if __name__ == "__main__":

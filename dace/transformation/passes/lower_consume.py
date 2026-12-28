@@ -9,6 +9,7 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, InterstateEdge, SDFGState
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.scope_owners import hand_over_declarations
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -241,6 +242,7 @@ def lower_consume(sdfg: SDFG, state: SDFGState, entry: nodes.ConsumeEntry) -> no
             map_exit.add_out_connector(e.src_conn, exit_node.out_connectors[e.src_conn])
         state.add_edge(map_exit, e.src_conn, e.dst, e.dst_conn, e.data)
     stream_src, stream_src_conn, stream_outer_memlet = stream_edge.src, stream_edge.src_conn, stream_edge.data
+    hand_over_declarations(entry, map_entry)
     # Keeps the map in the scope of the stream's source until the stream is connected (after nesting)
     placeholder = state.add_nedge(stream_src, map_entry, Memlet())
     state.remove_node(entry)
@@ -335,7 +337,7 @@ def _build_pe_loop(
     # A body reads the chunk length by name, which nesting took for a free symbol
     for name in (count_name(consume), pending_name(consume)):
         if name in nsdfg.symbols:
-            nsdfg.remove_symbol(name)
+            nsdfg.drop_symbol(name)
         if nsdfg.parent_nsdfg_node is not None:
             nsdfg.parent_nsdfg_node.symbol_mapping.pop(name, None)
 
