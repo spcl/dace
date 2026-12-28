@@ -8,6 +8,8 @@ from ordered_set import OrderedSet
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import Memlet, data, dtypes
 from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
     ConvertScalarsToLengthOneArrays,
@@ -112,3 +114,28 @@ def clear_other_subset(memlet: Memlet, src: nodes.Node, dst: nodes.Node) -> None
     """Drop ``other_subset`` once the edge no longer runs between two containers."""
     if not isinstance(src, nodes.AccessNode) or not isinstance(dst, nodes.AccessNode):
         memlet.other_subset = None
+
+
+def stage_on_host(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge) -> None:
+    """Copies the element that ``edge`` reads into a host scalar, which the edge's destination reads in its place."""
+    name, desc = sdfg.add_scalar(
+        f"{edge.dst_conn}_host",
+        sdfg.arrays[edge.data.data].dtype,
+        transient=True,
+        storage=dtypes.StorageType.Default,
+        find_new_name=True,
+    )
+    staged = state.add_access(name)
+    state.remove_edge(edge)
+    state.add_edge(edge.src, edge.src_conn, staged, None, deepcopy(edge.data))
+    state.add_edge(staged, None, edge.dst, edge.dst_conn, Memlet.from_array(name, desc))
+
+
+def stage_kernel_ranges_on_host(sdfg: SDFG) -> None:
+    """The host launches a kernel, so it must not read the kernel's range from device memory."""
+    for state in sdfg.states():
+        for node in state.scope_children()[None]:
+            if isinstance(node, nodes.MapEntry):
+                for edge in sdutil.dynamic_map_inputs(state, node):
+                    if helpers.is_array_stored_on_GPU(sdfg, edge.data.data):
+                        stage_on_host(sdfg, state, edge)

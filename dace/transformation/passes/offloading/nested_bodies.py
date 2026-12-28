@@ -1,12 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A nested SDFG at a host level is placed as a level of its own, after the level around it."""
 
-from copy import deepcopy
-
 import dace.transformation.passes.offloading.offloading_helpers as helpers
-from dace import Memlet, data, dtypes
+from dace import data, dtypes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState, nodes
+from dace.transformation.passes.offloading.single_element import stage_on_host
 
 
 def prepare_body(sdfg: SDFG, state: SDFGState, nsdfg_node: nodes.NestedSDFG) -> None:
@@ -29,19 +28,7 @@ def stage_device_scalar_bindings(sdfg: SDFG, state: SDFGState, nsdfg_node: nodes
             continue
         if not helpers.is_read(body, edge.dst_conn, outside_kernels=True):
             continue
-        host_scalar, _ = sdfg.add_scalar(
-            f"{edge.dst_conn}_host",
-            body.arrays[edge.dst_conn].dtype,
-            transient=True,
-            storage=dtypes.StorageType.Default,
-            find_new_name=True,
-        )
-        staged = state.add_access(host_scalar)
-        state.remove_edge(edge)
-        state.add_edge(edge.src, edge.src_conn, staged, None, deepcopy(edge.data))
-        state.add_edge(
-            staged, None, nsdfg_node, edge.dst_conn, Memlet.from_array(host_scalar, sdfg.arrays[host_scalar])
-        )
+        stage_on_host(sdfg, state, edge)
         body.arrays[edge.dst_conn].storage = dtypes.StorageType.Default
 
 

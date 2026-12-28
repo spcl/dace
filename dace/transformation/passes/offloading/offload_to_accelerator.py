@@ -14,7 +14,11 @@ from dace.transformation.passes.offloading.launching_maps_to_loops import Launch
 from dace.transformation.passes.offloading.locations import Locations, Wants
 from dace.transformation.passes.offloading.nested_bodies import prepare_body
 from dace.transformation.passes.offloading.placement import Placement
-from dace.transformation.passes.offloading.single_element import retype_single_elements, single_element_copies_into_map
+from dace.transformation.passes.offloading.single_element import (
+    retype_single_elements,
+    single_element_copies_into_map,
+    stage_kernel_ranges_on_host,
+)
 from dace.transformation.passes.offloading.size1_wrappers import wrap_host_code
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.transformation import explicit_cf_compatible
@@ -77,6 +81,7 @@ class OffloadToAccelerator(ppl.Pass):
                 ]
             ).apply_pass(sdfg, {})
         single_element_copies_into_map(sdfg)
+        stage_kernel_ranges_on_host(sdfg)
 
         for state in sdfg.states():
             for node in helpers.host_level_nested_sdfgs(state):

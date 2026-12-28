@@ -22,6 +22,7 @@ from shared_graphs import (
     host_work_between_the_kernels_of_a_host_map,
     host_write_then_kernel_arm,
     kernel_in_a_host_map_summing_into_a_scalar,
+    kernel_range_read_from_an_array,
     nested_kernel_reading_a_host_value,
     two_host_regions_crossed_by_two_dots,
 )
@@ -198,6 +199,8 @@ PROGRAMS = {
     "host_map_over_two_parameters": host_map_over_two_parameters,
     "copy_that_adds_to_an_array": copy_that_adds_to_an_array,
     "dots_added_up_by_a_host_map": dots_added_up_by_a_host_map,
+    "kernel_range_read_from_an_array": lambda: kernel_range_read_from_an_array(written_by_a_kernel=False),
+    "kernel_range_a_kernel_writes_first": lambda: kernel_range_read_from_an_array(written_by_a_kernel=True),
 }
 
 

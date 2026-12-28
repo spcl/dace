@@ -287,3 +287,34 @@ def dots_added_up_by_a_host_map() -> dace.SDFG:
     state.add_memlet_path(result, exit_node, state.add_write("B"), memlet=Memlet("B[0]", wcr="lambda x, y: x + y"))
     sdfg.validate()
     return sdfg
+
+
+def kernel_range_read_from_an_array(written_by_a_kernel: bool) -> dace.SDFG:
+    """``for i in map[0 : n[0]]: B[i] = n[1] * A[i]``, where a kernel before it can set ``n[0]`` in the same state."""
+    sdfg = dace.SDFG(f"kernel_range_read_from_an_array_{written_by_a_kernel}")
+    for name in "AB":
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_transient("n", [2], dace.int64)
+    start = sdfg.add_state("start", is_start_block=True)
+    start.add_mapped_tasklet("sizes", {"i": "0:2"}, {}, "o = i + 3", {"o": Memlet("n[i]")}, external_edges=True)
+    state = sdfg.add_state_after(start, "main")
+    sizes = state.add_access("n")
+    if written_by_a_kernel:
+        state.add_mapped_tasklet(
+            "resize",
+            {"i": "0:1"},
+            {},
+            "o = 5",
+            {"o": Memlet("n[i]")},
+            output_nodes={"n": sizes},
+            external_edges=True,
+        )
+    entry, exit_node = state.add_map("scale", {"i": "0:end"})
+    entry.add_in_connector("end")
+    state.add_edge(sizes, None, entry, "end", Memlet("n[0]"))
+    scale = state.add_tasklet("scale", ["a", "f"], ["b"], "b = a * f")
+    state.add_memlet_path(state.add_read("A"), entry, scale, dst_conn="a", memlet=Memlet("A[i]"))
+    state.add_memlet_path(sizes, entry, scale, dst_conn="f", memlet=Memlet("n[1]"))
+    state.add_memlet_path(scale, exit_node, state.add_write("B"), src_conn="b", memlet=Memlet("B[i]"))
+    sdfg.validate()
+    return sdfg
