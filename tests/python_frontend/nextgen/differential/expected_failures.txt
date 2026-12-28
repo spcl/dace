@@ -131,7 +131,6 @@ lowering_core_f8_if_array                            wrong        WP10
 lowering_mechanisms_f3_index_view_aliases_target     wrong        WP1
 lowering_mechanisms_f5_mask_rank                     wrong        WP10
 lowering_mechanisms_f6_size_one_axis                 rejected     WP10
-lowering_rules_f6_break_in_fallback_if               rejected     WP3
 lowering_rules_f7_range_start_from_callback          rejected     WP3
 non_frontend_f4_combiner_in_tasklet                  wrong        WP12
 non_frontend_f5_schedule_tree_roundtrip              wrong        WP12
