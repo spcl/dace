@@ -240,3 +240,7 @@ def test_effects():
         assert check(source), source
     for source in ("(a := 1)", "range(3)", "sum(a)", "next(a)", "max(a)", "abs(*a)", "a[log(1)]", "[log(x) for x in y]"):
         assert check(source), source
+
+
+if __name__ == "__main__":
+    pytest.main([__file__])

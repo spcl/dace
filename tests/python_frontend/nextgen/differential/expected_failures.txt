@@ -84,15 +84,11 @@ annotation_is_not_a_cast                             wrong        WP7
 array_identity_test                                  rejected     WP1
 asarray_is_not_a_copy                                wrong        WP1
 attribute_set_by_callee                              wrong        WP6
-augassign_index_evaluated_once                       wrong        WP8
 boolean_mask_keeps_rank                              rejected     WP10,WP9
 callback_exception_stops_loop                        crash        WP5
 callback_keeps_program_array                         wrong        WP5
-chained_assignment_value                             wrong        WP8
 folded_global_list_between_calls                     wrong        WP6
-for_else_break_in_handler                            wrong        WP8
 inlined_call_returns_alias                           wrong        WP1
-lambda_argument_evaluated_once                       wrong        WP8
 list_accumulator                                     wrong        WP2
 list_alias_append                                    wrong        WP2
 list_append_then_use                                 wrong        WP2
@@ -102,7 +98,6 @@ loop_bound_from_callback_nested                      rejected     WP3
 none_test_joined_over_branches                       wrong        WP7
 optional_rebound_under_none_test                     rejected     WP7
 positional_ufunc_output                              wrong        WP10
-read_before_call_order                               wrong        WP8
 rebinding_alias_to_scalar_zero_fills_argument        wrong        WP1
 rebinding_argument_to_scalar                         wrong        WP1
 return_none_or_array                                 wrong        WP9
@@ -112,23 +107,13 @@ scalar_assigned_inside_try                           wrong        WP7
 scatter_duplicates_last_wins                         wrong        WP10
 symbolic_broadcast_size_one                          wrong        WP10
 tuple_captures_values_not_names                      wrong        WP2
-unpacking_iterates                                   wrong        WP8
 write_seen_by_later_callback                         wrong        WP5
 
 # probes_findings
 architecture_f7_option_changed_between_calls         wrong        WP6
 callback_exception_stops_later_writes_reviewer       wrong        WP5
 callback_result_keeps_its_type_reviewer              wrong        WP7
-canonical_pipeline_f10_generator_header_call         wrong        WP8,WP6
-canonical_pipeline_f13_shadowed_range                wrong        WP8
-canonical_pipeline_f14_match_guard_capture           wrong        WP8
-canonical_pipeline_f15_dict_display_order            wrong        WP8
-canonical_pipeline_f4_break_in_match_case            wrong        WP8
-canonical_pipeline_f5_unpack_generator               rejected     WP8
-canonical_pipeline_f6_loop_variable_in_region        wrong        WP8
-canonical_pipeline_f7_user_prange                    wrong        WP8
 canonical_pipeline_f8_return_in_try                  rejected     WP9
-canonical_pipeline_f9_chain_in_generator             rejected     WP8
 conditional_import_alias_reviewer                    wrong        WP6
 fallback_of_branch_containing_return_reviewer        rejected     WP3
 index_array_aliases_target_reviewer                  wrong        WP1

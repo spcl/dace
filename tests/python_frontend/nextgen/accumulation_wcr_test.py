@@ -579,7 +579,9 @@ def test_no_conflict_report_without_a_race(program, arguments):
 
 def _detect(source: str) -> ast.stmt:
     """Run only :class:`DetectAccumulations` over a statement."""
-    return passes.DetectAccumulations().transform_statement(ast.parse(source).body[0])
+    detection = passes.DetectAccumulations()
+    detection.context = PipelineContext("f", "<test>", {}, {})
+    return detection.transform_statement(ast.parse(source).body[0])
 
 
 @pytest.mark.parametrize(
