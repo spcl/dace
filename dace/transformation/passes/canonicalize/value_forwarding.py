@@ -919,6 +919,29 @@ def written_apart(state: SDFGState, writer: nodes.Node, read: subsets.Subset | N
     )
 
 
+def written_apart_beside(
+    state: SDFGState,
+    writer: nodes.AccessNode,
+    reader: nodes.AccessNode,
+    read: subsets.Subset | None,
+    resolver: SymbolResolver | None,
+) -> bool:
+    """Whether every write into ``writer`` is made in the map scope of ``reader``, provably apart from ``read`` in the
+    same iteration. Other iterations are independent of this one, wherever in the body the read happens."""
+    scope = state.entry_node(reader)
+    if scope is None or read is None or resolver is None:
+        return False
+    facts = resolver.facts_in_scope(state, scope)
+    return all(
+        state.entry_node(leaf.src) is scope
+        and (target := leaf.data.get_dst_subset(leaf, state)) is not None
+        and subsets.intersects(read, target, facts) == symbolic.Truth.FALSE
+        for edge in state.in_edges(writer)
+        if not edge.data.is_empty()
+        for leaf in state.memlet_tree(edge).leaves()
+    )
+
+
 def source_stable_for_consumers(
     state: SDFGState,
     copy_edge: MultiConnectorEdge[Memlet],
@@ -941,6 +964,7 @@ def source_stable_for_consumers(
         writer not in before
         and not all(point in after for point in write_points(state, writer))
         and not written_apart(state, writer, subset, resolver)
+        and not written_apart_beside(state, writer, copy_edge.dst, subset, resolver)
         for writer in writers(state, viewed)
     ):
         return False

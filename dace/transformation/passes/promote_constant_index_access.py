@@ -388,6 +388,12 @@ class PromoteConstantIndexAccess(ppl.Pass):
                         # Cross-array memlet (e.g. AccessNode-to-AccessNode copy); refuse.
                         per_arr_mixed.add(name)
                         continue
+                    # A connector describes the whole array, which the promoted scalar cannot stand in for
+                    if any(
+                        isinstance(end, nodes.NestedSDFG) for e in state.memlet_tree(edge) for end in (e.src, e.dst)
+                    ):
+                        per_arr_mixed.add(name)
+                        continue
                     if memlet.wcr is not None:
                         per_arr_has_wcr[name] = True
                     sub = memlet.subset
