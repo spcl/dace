@@ -164,6 +164,8 @@ class LoweringState:
             except PROGRAM_ERRORS:
                 raise
             except Exception as error:
+                if getattr(error, "__noskipcall__", False):  # Raised by the code of a user (``__sdfg__``)
+                    raise
                 reason = internal_error(error)
             transaction.failed, transaction.reason = True, reason
             transaction.rollback()

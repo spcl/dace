@@ -991,10 +991,14 @@ def create_callee_sdfg(callee: Any, arguments: tuple[Any, ...], keywords: dict[s
     """Converts a called object to an SDFG. Errors must reach the user rather than turn into a callback."""
     from dace.frontend.python.parser import DaceProgram  # Avoid import loop
 
-    if isinstance(callee, DaceProgram):
-        # ``__sdfg__`` would simplify the callee, but only the simplification of the caller should decide this
-        return callee.to_sdfg(*arguments, simplify=False, save=False, **keywords)
-    return callee.__sdfg__(*arguments, **keywords)
+    try:
+        if isinstance(callee, DaceProgram):
+            # ``__sdfg__`` would simplify the callee, but only the simplification of the caller should decide this
+            return callee.to_sdfg(*arguments, simplify=False, save=False, **keywords)
+        return callee.__sdfg__(*arguments, **keywords)
+    except Exception as error:
+        error.__noskipcall__ = True  # See ``LoweringState.speculate``
+        raise
 
 
 def _sdfg_convertible_argument(argument: ast.expr, state: LoweringState) -> Any:
