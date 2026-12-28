@@ -1350,8 +1350,23 @@ class callback(typeclass):
             except TypeError:  # Unhashable type
                 pass
             symbols = args[0] if args else None
-            owner = argument_to_pyobject.owner_of(a) if isinstance(argument_to_pyobject, MemoryOwners) else None
+            owner = None
+            if isinstance(argument_to_pyobject, MemoryOwners) and isinstance(
+                a, builtins.int
+            ):  # Otherwise, a single result
+                owner = argument_to_pyobject.owner_of(a)
             return data.make_reference_from_descriptor(arg, a, symbols, owner)
+
+        def _object_array_converter(arg: data.Data, a: int, *args):
+            """
+            NumPy releases the previous elements of an array of objects that it assigns. The array of the program is
+            uninitialized memory in the beginning, so that this must not happen.
+            """
+            pointers = copy.copy(arg)
+            pointers.dtype = uint64
+            symbols = args[0] if args else None
+            data.make_reference_from_descriptor(pointers, a, symbols)[...] = 0
+            return data.make_reference_from_descriptor(arg, a, symbols)
 
         def _identity(a, *args):
             return a
@@ -1375,7 +1390,9 @@ class callback(typeclass):
         returns_value = self.is_scalar_function()
         ret_converters = []
         for arg in self.return_types:
-            if isinstance(arg, data.Array):
+            if isinstance(arg, data.Array) and isinstance(arg.dtype, pyobject):
+                ret_converters.append(partial(_object_array_converter, arg))
+            elif isinstance(arg, data.Array):
                 ret_converters.append(partial(_pyobject_converter, arg))
             elif isinstance(arg, data.Scalar) and arg.dtype == string:
                 ret_converters.append(lambda a, *args: ctypes.cast(a, ctypes.c_char_p).value.decode("utf-8"))

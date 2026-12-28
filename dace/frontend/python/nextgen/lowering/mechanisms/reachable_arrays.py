@@ -6,8 +6,10 @@ The functions that a callback calls can access arrays that are visible outside o
 of an object. Preprocessing finds these arrays in the source code of the functions. If this is not possible, the callback
 may access all of them.
 
-Functions could also keep arrays that they received in an earlier call. This is only taken into account with the
-configuration entry ``frontend.conservative_callbacks``.
+Functions can also keep arrays that they received in an earlier call, and an exception in a callback ends the program, so
+that the caller sees the contents of all arrays at this point. For these reasons, every callback accesses all arrays that
+are visible outside of the program or that any callback receives, unless the configuration entry
+``frontend.conservative_callbacks`` is disabled.
 """
 
 from typing import Any
@@ -105,7 +107,7 @@ def connect_reachable_arrays(root: tn.ScheduleTreeRoot) -> None:
             is_allocated = name in seen or not defined & {str(s) for s in root.containers[name].free_symbols}
             if is_allocated and all(any(scope is other for other in scopes) for scope in needed):
                 node.reachable_arrays.append(name)
-        node.reachable_arrays += visible
+        node.reachable_arrays = list(dict.fromkeys(node.reachable_arrays + visible))
 
 
 def _dataflow_scopes(node: tn.ScheduleTreeNode) -> list[tn.DataflowScope]:

@@ -117,6 +117,25 @@ def test_array():
         assert np.array_equal(A, [7, 7, 7])
 
 
+def test_array_of_objects():
+    """The array of the program does not contain any objects before the first assignment."""
+
+    def helper(n):
+        return list(range(n))
+
+    @dace.program
+    def program(A: dace.float64[4]):
+        for i in range(3):
+            a = helper(10)
+            b = a[2:5]
+            A[i] = b[1]
+
+    for _ in range(3):
+        A = np.zeros(4)
+        program(A)
+        assert np.array_equal(A, [3, 3, 3, 0])
+
+
 def test_ranges():
     assert dtypes._checked_result(255, dace.uint8) == 255
     assert dtypes._checked_result(1e300, dace.float32) == 1e300  # Loses precision, as a declared type

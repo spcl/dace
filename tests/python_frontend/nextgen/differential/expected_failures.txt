@@ -86,7 +86,6 @@ asarray_is_not_a_copy                                wrong        WP1
 attribute_set_by_callee                              wrong        WP6
 augassign_index_evaluated_once                       wrong        WP8
 boolean_mask_keeps_rank                              rejected     WP10,WP9
-callback_keeps_program_array                         wrong        WP5
 chained_assignment_value                             wrong        WP8
 folded_global_list_between_calls                     wrong        WP6
 for_else_break_in_handler                            wrong        WP8
@@ -112,7 +111,6 @@ scatter_duplicates_last_wins                         wrong        WP10
 symbolic_broadcast_size_one                          wrong        WP10
 tuple_captures_values_not_names                      wrong        WP2
 unpacking_iterates                                   wrong        WP8
-write_seen_by_later_callback                         wrong        WP5
 
 # probes_findings
 architecture_f7_option_changed_between_calls         wrong        WP6
@@ -145,7 +143,7 @@ overlap_through_name_alias_reviewer                  wrong        WP1
 promoted_scalar_after_branches_reviewer              wrong        WP3
 semantics_f12_cmath_sqrt                             wrong        WP7
 semantics_f7_view_of_overwritten_local               wrong        WP1
-semantics_f8_callback_return_hint                    wrong        WP5
+semantics_f8_callback_return_hint                    rejected     WP5
 semantics_f8_local_hint                              wrong        WP7
 tests_f1_array_shift                                 wrong        WP13
 tests_f1_stream_shift                                crash        WP13
