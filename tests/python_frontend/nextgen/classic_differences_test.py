@@ -340,6 +340,24 @@ def argument_is_reassigned(a: F4):
 
 
 @program("Calls")
+def view_of_previous_value(a: F4):
+    x = a + 1
+    y = x[0:2]
+    x = a * 2
+    return y
+
+
+def _identity(value):
+    return value
+
+
+@program("Calls")
+def function_returns_argument(a: F4):
+    b = _identity(a)
+    b[0] = 7
+
+
+@program("Calls")
 def formatted_string(a: F4):
     LOG.append(f"{a[0]:.2f}")
 

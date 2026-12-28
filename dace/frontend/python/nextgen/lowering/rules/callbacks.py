@@ -69,7 +69,8 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
 
     # Conditionally assigned names keep their value, or are None if they had none
     unassigned = flow.bound - _always_bound(statements)
-    for name in sorted(flow.bound - flow.modified):
+    changes_shapes = statement.reason.startswith(_CHANGING_SHAPES)  # These names become objects below
+    for name in sorted(flow.bound - flow.modified) if not changes_shapes else ():
         _separate_array(name, name in flow.reads | unassigned, state)
     inputs = _CallbackInputs(statement, flow, state)
     for name in sorted(flow.bound):
@@ -78,7 +79,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
             if name in flow.reads | unassigned:
                 inputs.add(name)
             _add_result(name, statement, state)
-    if statement.reason.startswith(_CHANGING_SHAPES):
+    if changes_shapes:
         for name in sorted(flow.bound):
             _replace_array_by_object(name, name in flow.reads | unassigned, inputs, statement, state)
     for name in sorted(flow.reads | unassigned):
@@ -149,17 +150,17 @@ def _check_length(statement: ast.stmt) -> ast.stmt:
 def _separate_array(name: str, is_read: bool, state: LoweringState) -> None:
     """
     Gives a name that a callback assigns its own array, if it refers to an array that must not change, such as an
-    argument.
+    argument or a part of another array.
 
     :param name: The name.
     :param is_read: Whether the callback uses the previous value as well.
     :param state: The active lowering state.
     """
     binding = state.context.resolve(name)
-    if binding is None or binding.kind != "container" or not state.context.is_shared_array(name):
+    if binding is None or binding.kind != "container" or binding.container in state.context.aliases.reversed:
         return
     descriptor = state.context.containers[binding.container]
-    if type(descriptor) is not data.Array:
+    if type(descriptor) not in (data.Array, data.ArrayView, data.ArrayReference) or not state.context.is_captured(name):
         return
     container = state.context.add_container(name, data.Array(descriptor.dtype, descriptor.shape))
     if is_read:
@@ -190,8 +191,8 @@ def _replace_array_by_object(
     if is_read:
         previous = context.fresh_name(f"__previous_{name}")
         inputs.containers[previous] = binding.container
-        # The object must not refer to memory of the program, unless the callback modifies an array with another name
-        code = previous if context.is_shared_array(name) else f"{previous}.copy()"
+        # The object must not refer to memory of the program, unless something else refers to the array as well
+        code = previous if context.is_captured(name) else f"{previous}.copy()"
         inputs.values[name] = ast.parse(code, mode="eval").body
     _add_result(name, statement, state)
 

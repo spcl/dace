@@ -88,7 +88,7 @@ def test_mask_with_fixed_dimension():
 
 
 def test_index_array_into_reversed_view():
-    """The view is a Python object, as DaCe has no reversed views."""
+    """The interpreter runs the statement, as indices from an array need a container for the view."""
 
     def function(a, b, matrix, indices, mask):
         a[::-1][indices] = b
@@ -108,29 +108,17 @@ def test_reversed_copies():
     _check(function)
 
 
-@pytest.mark.parametrize("change", ("view", "in_place", "source"))
-def test_modified_reversed_view(change):
-    """Slices are views in NumPy. DaCe copies reversed slices, so that programs must not modify them."""
+def test_modified_reversed_view():
+    """Slices are views in NumPy, in both directions."""
 
-    @dace.program
-    def view(a: dace.float64[6], b: dace.float64[6]):
+    def function(a, b, matrix, indices, mask):
         c = b[::-1]
         c[0] = 1
-
-    @dace.program
-    def in_place(a: dace.float64[6], b: dace.float64[6]):
-        c = b[::-1]
         c += 1
-
-    @dace.program
-    def source(a: dace.float64[6], b: dace.float64[6]):
-        c = b[::-1]
-        b[0] = 1
+        b[0] = 5
         a[:] = c
 
-    program = {"view": view, "in_place": in_place, "source": source}[change]
-    with pytest.raises(DaceSyntaxError, match="reversed view"):
-        program.to_schedule_tree()
+    _check(function)
 
 
 def test_reversed_with_symbolic_bounds():
@@ -199,9 +187,7 @@ if __name__ == "__main__":
     test_mask_with_fixed_dimension()
     test_index_array_into_reversed_view()
     test_reversed_copies()
-    test_modified_reversed_view("view")
-    test_modified_reversed_view("in_place")
-    test_modified_reversed_view("source")
+    test_modified_reversed_view()
     test_reversed_with_symbolic_bounds()
     test_size_of_strided_slices()
     test_empty_reversed_slice()

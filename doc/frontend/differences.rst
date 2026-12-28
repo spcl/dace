@@ -48,6 +48,12 @@ The classic frontend compiles the following programs without an error or a warni
    * - ``t = m.T``, followed by a write to ``t`` or ``m``
      - Both change, because ``t`` is a view
      - Only one of them changes
+   * - ``x = a + 1``, ``y = x[0:5]``, ``x = a * 2``
+     - ``y`` keeps its values
+     - ``y`` changes
+   * - ``b = f(a)``, where ``f`` returns its argument, followed by a write to ``b``
+     - Both change, because they are the same array
+     - ``a`` keeps its values
    * - ``a = a + 1`` for an argument ``a``
      - ``a`` is a new array, and the argument keeps its values
      - The argument changes
