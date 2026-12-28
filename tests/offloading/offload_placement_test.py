@@ -932,7 +932,34 @@ def test_thread_block_maps_stay_and_share_their_buffer():
     assert sdfg.arrays["T"].storage == dtypes.StorageType.Default, "code generation makes it shared memory"
 
 
+# Reproducer (never remove): the threads of a kernel shared its scratch array in device memory (#2553)
+def test_a_transient_one_kernel_of_a_nested_sdfg_uses_is_a_register():
+    body = dace.SDFG("body")
+    body.add_array("A", [LENGTH], dace.float64)
+    body.add_transient("scratch", [2], dace.float64)
+    work = body.add_state()
+    entry, exit_node = work.add_map("scale", {"i": f"0:{LENGTH}"})
+    fill = work.add_tasklet("fill", ["a"], ["o"], "o = 2 * a")
+    keep = work.add_tasklet("keep", ["s"], ["o"], "o = s")
+    scratch = work.add_access("scratch")
+    work.add_memlet_path(work.add_read("A"), entry, fill, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    work.add_edge(fill, "o", scratch, None, dace.Memlet("scratch[1]"))
+    work.add_edge(scratch, None, keep, "s", dace.Memlet("scratch[1]"))
+    work.add_memlet_path(keep, exit_node, work.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i]"))
+    sdfg = dace.SDFG("nested_scratch")
+    sdfg.add_array("A", [LENGTH], dace.float64)
+    state = sdfg.add_state()
+    call = state.add_nested_sdfg(body, {"A"}, {"A"})
+    state.add_edge(state.add_read("A"), None, call, "A", dace.Memlet(f"A[0:{LENGTH}]"))
+    state.add_edge(call, "A", state.add_write("A"), None, dace.Memlet(f"A[0:{LENGTH}]"))
+
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    assert body.arrays["scratch"].storage == dtypes.StorageType.Register
+
+
 if __name__ == "__main__":
+    test_a_transient_one_kernel_of_a_nested_sdfg_uses_is_a_register()
     test_thread_block_maps_stay_and_share_their_buffer()
     test_an_interstate_read_does_not_hand_the_next_state_the_device_name()
     test_fusing_the_wrappers_does_not_validate_before_the_copies_exist()

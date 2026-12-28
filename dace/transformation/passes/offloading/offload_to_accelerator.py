@@ -57,43 +57,31 @@ class OffloadToAccelerator(ppl.Pass):
             )
         assign_schedules(sdfg)
 
-        placed_on_gpu = self.offload_level(sdfg)
-        helpers.register_kernel_local_transients(sdfg, placed_on_gpu)
+        self.offload_level(sdfg)
+        helpers.register_kernel_local_transients(sdfg)
         helpers.refuse_by_value_scalars_the_device_writes(sdfg)
         return helpers.device_resident(sdfg) or None
 
-    def offload_level(self, sdfg: SDFG) -> OrderedSet[str]:
-        """Places the data of one host level, then of every nested SDFG at it; returns the transients put on the
-        device."""
+    def offload_level(self, sdfg: SDFG) -> None:
+        """Places the data of one host level, then of every nested SDFG at it."""
         # Host code and each kernel declare a constant locally, so it is a register on either side.
         for name in sdfg.constants:
             if name in sdfg.arrays:
                 sdfg.arrays[name].storage = dtypes.StorageType.Register
         accumulating_copies_to_code(sdfg)
-        wants, wrapped = self.settle(sdfg)
-        placed_on_gpu = Placement(sdfg, wants).apply()
-        if wrapped:
-            ppl.Pipeline(
-                [
-                    FullMapFusion(
-                        strict_dataflow=True, perform_vertical_map_fusion=True, perform_horizontal_map_fusion=True
-                    )
-                ]
-            ).apply_pass(sdfg, {})
+        Placement(sdfg, self.settle(sdfg)).apply()
         single_element_copies_into_map(sdfg)
         stage_kernel_ranges_on_host(sdfg)
 
         for state in sdfg.states():
             for node in helpers.host_level_nested_sdfgs(state):
                 prepare_body(sdfg, state, node)
-                placed_on_gpu |= self.offload_level(node.sdfg)
-        return placed_on_gpu
+                self.offload_level(node.sdfg)
 
-    def settle(self, sdfg: SDFG) -> tuple[dict[SDFGState, Wants], bool]:
+    def settle(self, sdfg: SDFG) -> dict[SDFGState, Wants]:
         """Re-types single elements and wraps the host code of hybrid states until no state wants a container on
-        both sides; returns what the states want and whether anything was wrapped."""
+        both sides; returns what the states want."""
         retyped: OrderedSet[tuple[str, bool]] = OrderedSet()
-        wrapped = False
         for iteration in range(MAX_ITERATIONS):
             locations = Locations(sdfg)
             wants = {state: locations.of_state(state) for state in sdfg.states()}
@@ -101,9 +89,17 @@ class OffloadToAccelerator(ppl.Pass):
             retyped |= changed
             for state in locations.hybrid_states:
                 wrap_host_code(sdfg, state)
-            if not locations.hybrid_states and not changed:
-                return wants, wrapped
-            wrapped = wrapped or bool(locations.hybrid_states)
+            if locations.hybrid_states:
+                # No validation: host code may still read an array that the caller stored on the device.
+                fusion = FullMapFusion(
+                    strict_dataflow=True,
+                    perform_vertical_map_fusion=True,
+                    perform_horizontal_map_fusion=True,
+                    validate=False,
+                )
+                ppl.Pipeline([fusion]).apply_pass(sdfg, {})
+            elif not changed:
+                return wants
         raise RuntimeError(f"OffloadToAccelerator did not reach a fixpoint in {MAX_ITERATIONS} iterations")
 
 

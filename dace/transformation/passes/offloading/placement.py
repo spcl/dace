@@ -37,7 +37,7 @@ Where = dict[str, bool]
 class Placement:
     """Place the containers of one SDFG, given what each of its states wants; run it with :meth:`apply`."""
 
-    __slots__ = ("fixed_storage", "initial", "placed_on_gpu", "plan", "scope_local", "sdfg", "touched_by", "wants")
+    __slots__ = ("fixed_storage", "initial", "plan", "scope_local", "sdfg", "touched_by", "wants")
 
     def __init__(self, sdfg: SDFG, wants: dict[SDFGState, Wants]) -> None:
         self.sdfg = sdfg
@@ -47,29 +47,27 @@ class Placement:
             for name, desc in sdfg.arrays.items()
             if not desc.transient and helpers.is_array(name, sdfg)
         }
-        # A shared-memory or register container one kernel holds, or no device code uses, is never placed.
+        # Never placed: a transient that one kernel holds, and a shared-memory or register container that no device
+        # code uses.
         touching = helpers.kernels_touching(sdfg)
         on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
         self.scope_local = OrderedSet(
             name
             for name, desc in sdfg.arrays.items()
-            if desc.storage in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register)
-            and (name not in on_device or (len(touching[name]) == 1 and touching[name][0] is not None))
+            if (desc.transient and len(touching.get(name, ())) == 1 and touching[name][0] is not None)
+            or (desc.storage in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register) and name not in on_device)
         )
         self.fixed_storage = OrderedSet(self.scope_local)
-        #: Transients this placement put in device memory.
-        self.placed_on_gpu: OrderedSet[str] = OrderedSet()
         self.plan = twins.CopyPlan(sdfg)
         self.touched_by: dict[SDFGState, OrderedSet[str]] = {}
 
-    def apply(self) -> OrderedSet[str]:
-        """Rename the accesses and insert the copies; return the transients put in device memory."""
+    def apply(self) -> None:
+        """Rename the accesses and insert the copies."""
         where, last = self.walk(self.sdfg, dict(self.initial), {})
         if where is not None:
             self.restore(where, self.initial, self.sdfg, last, before=False)
         self.plan.insert()
         twins.place_views(self.sdfg)
-        return self.placed_on_gpu
 
     def walk(self, region: ControlFlowRegion, where: Where, loop_entry: Where) -> tuple[Where | None, ControlFlowBlock]:
         """Walk ``region`` from ``where``; return where it ends (None if it leaves through ``return``, ``break`` or
@@ -240,8 +238,6 @@ class Placement:
             return
         desc.storage = dtypes.StorageType.GPU_Global if on_gpu else dtypes.StorageType.Default
         self.fixed_storage.add(name)
-        if on_gpu:
-            self.placed_on_gpu.add(name)
 
     def edge_reads(self, region: ControlFlowRegion, block: ControlFlowBlock) -> OrderedSet[str]:
         """The arrays the interstate edges into ``block`` read."""

@@ -277,9 +277,9 @@ def kernels_touching(sdfg: SDFG) -> dict[str, OrderedSet[nodes.MapEntry | None]]
     return touching
 
 
-def register_kernel_local_transients(sdfg: SDFG, placed_on_gpu: Container[str]) -> None:
-    """Make a register of every transient (Default, or put on the device by this pass) that only one kernel accesses.
-    In a kernel with thread-block maps it is ``Default``: code generation knows whether the threads share it."""
+def register_kernel_local_transients(sdfg: SDFG) -> None:
+    """Make a register of every ``Default`` transient that only one kernel accesses. In a kernel with thread-block maps
+    it stays ``Default``: code generation knows whether the threads share it."""
     for nested in sdfg.all_sdfgs_recursive():
         with_blocks = OrderedSet(
             enclosing_kernel(state.scope_dict(), node)
@@ -290,14 +290,15 @@ def register_kernel_local_transients(sdfg: SDFG, placed_on_gpu: Container[str]) 
         for name, owners in kernels_touching(nested).items():
             desc = nested.arrays.get(name)
             if (
-                desc is None
-                or not desc.transient
-                or isinstance(desc, (data.View, data.Stream))
-                or not (desc.storage == dtypes.StorageType.Default or (nested is sdfg and name in placed_on_gpu))
+                desc is not None
+                and desc.transient
+                and desc.storage == dtypes.StorageType.Default
+                and not isinstance(desc, (data.View, data.Stream))
+                and len(owners) == 1
+                and owners[0] is not None
+                and owners[0] not in with_blocks
             ):
-                continue
-            if len(owners) == 1 and owners[0] is not None:
-                desc.storage = dtypes.StorageType.Default if owners[0] in with_blocks else dtypes.StorageType.Register
+                desc.storage = dtypes.StorageType.Register
 
 
 def new_map_identifiers(state: SDFGState, map_label: str, map_param: str) -> tuple[str, str]:
