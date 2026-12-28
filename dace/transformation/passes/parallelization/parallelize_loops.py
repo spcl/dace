@@ -916,7 +916,9 @@ def probe(
             name = xform.last_refusal.container
             if name is None or name in xform.contract_arrays:
                 return False
-            proof = array_facts.conflict_free_under_facts(sd, loop, name, name in xform.assume_wcr)
+            proof = array_facts.conflict_free_under_facts(
+                sd, loop, name, name in xform.assume_wcr, symbols=xform.symbol_resolver
+            )
             if proof is None:
                 return False
             used += [f for f in proof if f not in used]

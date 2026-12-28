@@ -233,18 +233,20 @@ def segment_case(loop: LoopRegion, context: ContractContext) -> SegmentCase | No
         if parallel and not any(
             wcr is not None
             for state, edge in array_facts.write_edges(loop, name)
-            for _, _, wcr, _ in array_facts.stored_accesses(state, edge)
+            for _, _, wcr, _ in array_facts.stored_accesses(state, edge, context.session.resolver)
         ):
             continue
         contract = frozenset({name})
         if not context.session.verdict(loop, contract, contract).accepted:
             continue
-        hypotheses = array_facts.segment_hypotheses(sdfg, loop, name)
+        hypotheses = array_facts.segment_hypotheses(sdfg, loop, name, context.session.resolver)
         tabled = next(
             (
                 (table, fact)
                 for table, fact in hypotheses
-                if array_facts.conflict_free_under_facts(sdfg, loop, name, assumed=[(table, fact)])
+                if array_facts.conflict_free_under_facts(
+                    sdfg, loop, name, assumed=[(table, fact)], symbols=context.session.resolver
+                )
             ),
             None,
         )
@@ -2861,7 +2863,7 @@ def carried_case(loop: LoopRegion, context: ContractContext) -> CarriedDistance 
         Refusal.NON_UNIQUE_WRITE,
     ):
         return None
-    distance = carried_distance(loop)
+    distance = carried_distance(loop, context.session.resolver)
     if distance is None or (loop.pinned_by and guarded_by(loop, distance.condition)):
         return None
     # The write is one-to-one and the check rules out the read meeting another iteration's write
