@@ -891,6 +891,28 @@ def test_a_complex_accumulator_compiles_into_a_kernel():
     assert np.all(A == 1 + 2j)
 
 
+# Reproducer (never remove): a ``constexpr`` array bound through a map to a ``double *`` did not compile (spcl/dace #2769)
+def test_an_array_a_call_in_a_map_takes_by_pointer_is_not_promoted():
+    sdfg = dace.SDFG("pointer_table_in_a_map")
+    sdfg.add_transient("table", [3], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    sdfg.append_global_code("static double total(double *t) { return t[0] + t[1] + t[2]; }")
+    fill = sdfg.add_state()
+    fill.add_mapped_tasklet("fill", {"j": "0:3"}, {}, "o = 1.5", {"o": dace.Memlet("table[j]")}, external_edges=True)
+    sdfg.add_state_after(fill).add_mapped_tasklet(
+        "use",
+        {"i": "0:4"},
+        {"t": dace.Memlet("table[0:3]")},
+        "o = total(t);",
+        {"o": dace.Memlet("B[i]")},
+        external_edges=True,
+        language=dace.Language.CPP,
+    )
+    B = np.zeros(4)
+    sdfg(B=B)
+    assert (B == 4.5).all()
+
+
 if __name__ == "__main__":
     test_scalar_constant_single_write()
     test_array_full_constant_write()
@@ -925,3 +947,4 @@ if __name__ == "__main__":
     test_a_value_computed_from_constants_is_promoted_and_computes_the_same()
     test_a_complex_transient_is_not_promoted()
     test_a_complex_accumulator_compiles_into_a_kernel()
+    test_an_array_a_call_in_a_map_takes_by_pointer_is_not_promoted()
