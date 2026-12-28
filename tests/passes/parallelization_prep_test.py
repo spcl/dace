@@ -7,6 +7,7 @@ import json
 
 import numpy as np
 import pytest
+import sympy
 
 import dace
 from dace import symbolic
@@ -438,6 +439,16 @@ def test_a_short_floored_wrap_loop_stays_correct_without_a_peel(offset):
         assert np.array_equal(got, expected), n
 
 
+# Reproducer (never remove): two split relations were joined with C's ``&&`` into a Python condition
+def test_a_modulo_split_under_two_relations_has_a_python_condition():
+    sdfg, loop = cmod_loop_sdfg("two_relations", "i % 4")
+    n, m = symbolic.symbol("N"), symbolic.symbol("M")
+    relations = [sympy.StrictLessThan(1, n), sympy.StrictLessThan(2, m)]
+    conditional = ModuloBandSplit()._specialize_modulo_rewrite(sdfg, loop, lambda target: False, relations)
+    condition = conditional.branches[0][0].as_string
+    assert condition.count(" and ") == 1 and "&&" not in condition
+
+
 if __name__ == "__main__":
     import _pytest.monkeypatch
 
@@ -463,3 +474,4 @@ if __name__ == "__main__":
     test_a_split_point_near_the_end_adds_no_iteration_to_a_short_loop()
     for offset in (2, -2):
         test_a_short_floored_wrap_loop_stays_correct_without_a_peel(offset)
+    test_a_modulo_split_under_two_relations_has_a_python_condition()

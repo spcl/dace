@@ -14,7 +14,6 @@ from typing import Any
 import sympy
 
 from dace import properties, subsets, symbolic
-from dace.codegen.common import sym2cpp
 from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, nodes
@@ -1413,7 +1412,7 @@ class LoopPeelingPass(ppl.Pass):
             if rewrite(loop):
                 self._clean_peeled_remainder(sdfg)
             return
-        condition = " && ".join(sym2cpp(r) for r in sorted(relations, key=str))
+        condition = " and ".join(f"({r})" for r in sorted(relations, key=str))
 
         def _parallelize(par_loop, par_region, _owner):
             if rewrite(par_loop):
