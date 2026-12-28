@@ -1771,7 +1771,7 @@ class CPUCodeGen(TargetCodeGenerator):
         callsite_stream.write(after_memlets_stream.getvalue())
 
         # Instrumentation: Pre-tasklet
-        instr = self._dispatcher.instrumentation.get(tasklet_instrumentation(node, state_dfg))
+        instr = self._dispatcher.instrumentation[node.instrument]
         if instr is not None:
             instr.on_node_begin(sdfg, cfg, state_dfg, node, outer_stream_begin, inner_stream, function_stream)
 
@@ -2580,14 +2580,6 @@ class CPUCodeGen(TargetCodeGenerator):
         isvar = data.Scalar(dtype)
         callsite_stream.write(f"{isvar.as_arg(with_types=True, name=name)};\n", sdfg)
         self._frame.dispatcher.defined_vars.add(name, DefinedType.Scalar, dtype.ctype)
-
-
-def tasklet_instrumentation(node: nodes.Tasklet, state: SDFGState) -> dtypes.InstrumentationType:
-    """The node's instrumentation, else its state's: library expansions (a copy's ``cudaMemcpyAsync``
-    tasklet) carry no instrumentation of their own."""
-    if node.instrument == dtypes.InstrumentationType.No_Instrumentation:
-        return state.instrument
-    return node.instrument
 
 
 def hands_on_unchanged(
