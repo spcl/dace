@@ -155,6 +155,9 @@ def memlet_copy_to_absolute_strides(
     # Take both source and destination subset into account for computing copy shape.
     src_subset = memlet.get_src_subset(edge, state)
     dst_subset = memlet.get_dst_subset(edge, state)
+    crosses_scope = edge.src is not src_node or edge.dst is not dst_node
+    if memlet.other_subset is None and src_node.data == dst_node.data and crosses_scope:
+        src_subset = dst_subset = memlet.subset  # The container passes through a scope unchanged
     is_src_write = not memlet._is_data_src
 
     if dispatcher is not None:

@@ -315,7 +315,9 @@ class InsertExplicitCopies(ppl.Pass):
             inner_subset = outer_memlet.get_dst_subset(edge, state)
         else:
             inner_subset = outer_memlet.get_src_subset(edge, state)
-        if inner_subset is None or outer_memlet.other_subset is None:
+        if outer_memlet.other_subset is None and inner_node.data == outer.data:
+            inner_subset = copy.deepcopy(outer_subset)  # The container passes through the scope unchanged
+        elif inner_subset is None or outer_memlet.other_subset is None:
             inner_subset = _derive_matching_dst_subset(outer_subset, inner_desc)
         else:
             inner_subset = copy.deepcopy(inner_subset)

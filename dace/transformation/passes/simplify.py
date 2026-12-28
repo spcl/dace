@@ -15,6 +15,7 @@ from dace.transformation.passes.dead_state_elimination import DeadStateEliminati
 from dace.transformation.passes.empty_loop_elimination import EmptyLoopElimination
 from dace.transformation.passes.fusion_inline import FuseStates, InlineControlFlowRegions, InlineSDFGs
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
+from dace.transformation.passes.normalize_memlets import NormalizeMemlets
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 from dace.transformation.passes.reference_reduction import ReferenceToView
@@ -43,6 +44,7 @@ SIMPLIFY_PASSES = [
     ConsolidateEdges,
     ContinueToCondition,
     EmptyLoopElimination,
+    NormalizeMemlets,
 ]
 
 _recursive_passes = [

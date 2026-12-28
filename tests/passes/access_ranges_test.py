@@ -1,4 +1,4 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests the AccessRanges analysis pass."""
 
 import dace
@@ -47,8 +47,7 @@ def test_simple_ranges():
     # Construct read/write memlets
     memlet1 = dace.Memlet("A[0:N, 0:N]")
     memlet1._is_data_src = False
-    memlet2 = dace.Memlet("A[1:21, 1:21] -> [0:20, 0:20]")
-    memlet2._is_data_src = False
+    memlet2 = dace.Memlet("B[0:20, 0:20] -> [1:21, 1:21]")  # A direct copy names its source
     memlet3 = dace.Memlet("A[0, 0]")
     memlet4 = dace.Memlet("A[0, 0]")
     memlet4._is_data_src = False
