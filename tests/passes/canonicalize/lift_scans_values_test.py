@@ -25,8 +25,8 @@ def check(program, reference, symbols: dict, **arrays) -> int:
     return sum(isinstance(found[0], Scan) for found in sdfg.all_nodes_recursive())
 
 
-def random(*shape: int) -> np.ndarray:
-    return np.random.default_rng(sum(shape)).random(shape)
+def random(seed: int, *shape: int) -> np.ndarray:
+    return np.random.default_rng(seed).random(shape)
 
 
 @dace.program
@@ -45,7 +45,7 @@ def test_split_recurrences_keep_a_factor_filled_before_the_loop():
             a[i] = 0.5 * x[i] * a[i - 1] + y[i]
             b[i] = 0.5 * x[i] * b[i - 1] + z[i]
 
-    arrays = dict(x=random(7), y=random(8)[:7], z=random(9)[:7], a=random(10)[:7], b=random(11)[:7])
+    arrays = dict(x=random(0, 7), y=random(1, 7), z=random(2, 7), a=random(3, 7), b=random(4, 7))
     assert check(shared_factor, reference, {"N": 7}, **arrays) == 2
 
 
