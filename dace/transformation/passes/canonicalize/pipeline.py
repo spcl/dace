@@ -861,8 +861,9 @@ SETTLED_UNITS: tuple[type[ppl.Pass], ...] = (
 
 
 class Settled:
-    """The change clock of one run of units: a unit of :data:`SETTLED_UNITS` is skipped when no unit has changed the
-    graph since it last ran."""
+    """The change clock of one run of units: a unit of :data:`SETTLED_UNITS` is skipped when no change was counted
+    since it last ran. The top-level run does not count the changes of :class:`StructuralCleanup`: a skipped unit may
+    then leave a rewrite the cleanup made possible. That costs form, never values."""
 
     __slots__ = ("clock", "ran_at")
 
@@ -1054,7 +1055,7 @@ def canonicalize_under_authority(sdfg: SDFG, pipeline: CanonicalizationPipeline)
     """The body of :func:`canonicalize`, run with the SDFG's symbol dtypes already in scope."""
     with private_large_fills(pipeline.target == "cpu"):
         pipeline.apply_pass(sdfg, {})
-    # Guard stage runs last, so nothing cleans its redundant empty states here; a rerun does.
+    # Outside the recipe: both run for every choice of ``stages``, and canon_stats does not record them.
     EmptyStateElimination().apply_pass(sdfg, {})
     DeadStateElimination().apply_pass(sdfg, {})
     # Single-source regions leave the entry implicit: pins serialize inconsistently.
