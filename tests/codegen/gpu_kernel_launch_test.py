@@ -8,6 +8,7 @@ import pytest
 
 import dace
 from dace import dtypes
+from dace.libraries.standard.nodes.sync import Sync, SyncScope
 
 GLOBAL = dtypes.StorageType.GPU_Global
 IMPLEMENTATIONS = ("old", "new")
@@ -117,6 +118,27 @@ def test_a_data_dependent_thread_block_map_runs(implementation):
     assert np.array_equal(cp.asnumpy(out), [values[b:e].sum() for b, e in zip(row[:-1], row[1:])])
 
 
+# Reproducer (never remove): a kernel with a grid barrier was not launched cooperatively (#2259 review, F9)
+@pytest.mark.parametrize(
+    "scope, launch", ((SyncScope.GRID, "LaunchCooperativeKernel"), (SyncScope.BLOCK, "LaunchKernel"))
+)
+def test_a_kernel_with_a_grid_barrier_launches_cooperatively(scope, launch):
+    sdfg = dace.SDFG(f"barrier_{scope.name.lower()}")
+    sdfg.add_array("A", [32], dace.int32, storage=GLOBAL)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("blocks", {"b": "0:4"}, schedule=dtypes.ScheduleType.GPU_Device)
+    tasklet, block, block_exit = state.add_mapped_tasklet(
+        "write", {"t": "0:32"}, {}, "o = t", {"o": dace.Memlet("A[t]")}, schedule=dtypes.ScheduleType.GPU_ThreadBlock
+    )
+    sync = Sync("wait", scope=scope)
+    state.add_node(sync)
+    state.add_nedge(entry, sync, dace.Memlet())
+    state.add_nedge(sync, block, dace.Memlet())
+    state.add_memlet_path(block_exit, exit_node, state.add_write("A"), src_conn="OUT_A", memlet=dace.Memlet("A[0:32]"))
+    _, device = generated(sdfg, "new")
+    assert re.search(rf"(cuda|hip){launch}\(", device), device
+
+
 if __name__ == "__main__":
     test_a_range_connector_is_defined_where_the_range_is_evaluated()
     for name in ("limit", "bounds"):
@@ -126,3 +148,5 @@ if __name__ == "__main__":
     test_the_thread_block_of_a_data_dependent_map_has_a_size_at_launch()
     for generator in IMPLEMENTATIONS:
         test_a_data_dependent_thread_block_map_runs(generator)
+    test_a_kernel_with_a_grid_barrier_launches_cooperatively(SyncScope.GRID, "LaunchCooperativeKernel")
+    test_a_kernel_with_a_grid_barrier_launches_cooperatively(SyncScope.BLOCK, "LaunchKernel")

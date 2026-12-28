@@ -28,6 +28,8 @@ from dace.codegen.targets.new_gpu_helpers.gpu_utils import (
     num_gpu_streams,
 )
 from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
+    GRID_BARRIER_CALLS,
+    calls_in_kernel,
     chiplet_count,
     compute_pool_release,
     distribute_over_chiplets,
@@ -453,11 +455,13 @@ class NewGPUCodeGen(TargetCodeGenerator):
             state_id,
             scope_entry,
         )
+        # A grid barrier needs every block resident at once, which only a cooperative launch guarantees
+        launch = "LaunchCooperativeKernel" if kernel_spec.synchronizes_grid else "LaunchKernel"
         kargs = ", ".join(["(void *)&" + arg for arg in kernel_args_as_input])
         self._localcode.write(
             f"""
             void  *{kernel_name}_args[] = {{ {kargs} }};
-            gpuError_t __err = {self.backend}LaunchKernel((void*){kernel_name}, dim3({gdims}), dim3({bdims}), {kernel_name}_args, {sym2cpp(dynsmem_size)}, {KERNEL_STREAM_ARG});
+            gpuError_t __err = {self.backend}{launch}((void*){kernel_name}, dim3({gdims}), dim3({bdims}), {kernel_name}_args, {sym2cpp(dynsmem_size)}, {KERNEL_STREAM_ARG});
             """,
             cfg,
             state_id,
@@ -1204,7 +1208,9 @@ class KernelSpec:
             m.schedule == dtypes.ScheduleType.GPU_ThreadBlock
             for m, _ in gpu_helpers.gpu_scope_maps(kernel_parent_state.scope_subgraph(kernel_map_entry))
         )
-        self.chiplets: int = chiplet_count(kernel_map_entry, cudaCodeGen.backend)
+        #: Whether the blocks of the grid wait for each other. Then the device must hold all of them, so none is added.
+        self.synchronizes_grid: bool = calls_in_kernel(kernel_parent_state, kernel_map_entry, GRID_BARRIER_CALLS)
+        self.chiplets: int = 1 if self.synchronizes_grid else chiplet_count(kernel_map_entry, cudaCodeGen.backend)
         self.grid_dims, self.chiplet_chunk = distribute_over_chiplets(
             kernel_map_entry, list(self.grid_dims), self.chiplets
         )

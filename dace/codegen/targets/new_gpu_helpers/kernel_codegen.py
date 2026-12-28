@@ -577,16 +577,24 @@ def chiplet_padding_condition(kernel_map: nodes.Map) -> str:
     return "%s < %s" % (kernel_map.params[-1], _topy(subsets.Range(kernel_map.range[::-1]).max_element()[0] + 1))
 
 
-#: What the C++ code of a tasklet calls to make threads wait for each other
-BARRIER_CALLS = ("__syncthreads", "this_grid().sync")
+#: What the C++ code of a tasklet calls to make the blocks of a grid, or the threads of a block, wait for each other
+GRID_BARRIER_CALLS = ("this_grid().sync",)
+BARRIER_CALLS = ("__syncthreads", *GRID_BARRIER_CALLS)
+
+
+def calls_in_kernel(state: SDFGState, kernel: nodes.MapEntry, calls: tuple[str, ...]) -> bool:
+    """Whether a C++ tasklet of ``kernel`` contains one of ``calls``."""
+    return any(
+        isinstance(node, nodes.Tasklet)
+        and node.language == dtypes.Language.CPP
+        and any(call in node.code.as_string for call in calls)
+        for node, _ in state.scope_subgraph(kernel).all_nodes_recursive()
+    )
 
 
 def threads_communicate(state: SDFGState, kernel: nodes.MapEntry) -> bool:
     """Whether threads of ``kernel`` wait for each other, or pass elements through a stream."""
-    for node, parent in state.scope_subgraph(kernel).all_nodes_recursive():
-        if isinstance(node, nodes.Tasklet) and node.language == dtypes.Language.CPP:
-            if any(call in node.code.as_string for call in BARRIER_CALLS):
-                return True
-        elif isinstance(node, nodes.AccessNode) and isinstance(node.desc(parent.sdfg), dt.Stream):
-            return True
-    return False
+    return calls_in_kernel(state, kernel, BARRIER_CALLS) or any(
+        isinstance(node, nodes.AccessNode) and isinstance(node.desc(parent.sdfg), dt.Stream)
+        for node, parent in state.scope_subgraph(kernel).all_nodes_recursive()
+    )
