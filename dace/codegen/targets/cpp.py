@@ -250,7 +250,7 @@ def is_cuda_codegen_in_device(framecode) -> bool:
 def allocated_for_another_sdfg(name: str, desc: data.Data, sdfg: SDFG | None, framecode) -> bool:
     """Whether a transient is allocated by an SDFG other than ``sdfg``, so its name needs the SDFG prefix.
 
-    GPU_Shared and Register data are kernel- resp. thread-scoped, so they cannot collide across nested SDFGs.
+    GPU_Shared and Register data of a scope cannot collide across nested SDFGs. That with a longer lifetime can.
     """
     return (
         desc.transient
@@ -258,7 +258,10 @@ def allocated_for_another_sdfg(name: str, desc: data.Data, sdfg: SDFG | None, fr
         and framecode is not None
         and (sdfg, name) in framecode.where_allocated
         and framecode.where_allocated[(sdfg, name)] is not sdfg
-        and desc.storage not in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register)
+        and (
+            desc.lifetime.outlives_sdfg
+            or desc.storage not in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register)
+        )
     )
 
 
@@ -904,7 +907,10 @@ def current_stream_declaration(sdfg: SDFG, state_dfg: SDFGState, node: nodes.Tas
     The new GPU codegen carries the stream in a ``gpuStream_t`` in-connector, which the legacy
     name is bound to; the old GPU codegen reads the node's ``_cuda_stream``, or the null stream.
     """
-    if is_devicelevel_gpu(sdfg, state_dfg, node) or not connected_to_gpu_memory(node, state_dfg, sdfg):
+    # A callback or a tasklet on pinned memory may have a stream without touching ``GPU_Global`` data
+    if is_devicelevel_gpu(sdfg, state_dfg, node) or not (
+        hasattr(node, "_cuda_stream") or connected_to_gpu_memory(node, state_dfg, sdfg)
+    ):
         return None
     backend = common.get_gpu_backend()
     stream_conn = next((cname for cname, ctype in node.in_connectors.items() if ctype == dtypes.gpuStream_t), None)
