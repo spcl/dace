@@ -45,3 +45,42 @@ Defects that the plan does not mention and that the change made visible or that 
   and library calls such as `np.split`). With an alias, `test_representation_of_calls[False-True]` lost a write:
   `InlineSDFG` drops the order of a write to one output that only follows from another output of the node. This is a defect
   in `dace/transformation/interstate/sdfg_nesting.py`, which WP1 (rule 3) can also run into.
+- A list that is only an argument of one call (`chain([1], [2, 3])`) is created by the callback for the call.
+
+## Tests
+
+- New: `tests/python_frontend/nextgen/wp2_sequences_test.py` (62 tests): programs compared with CPython, and unit tests of
+  the two analyses. Programs that must stay native are checked for callbacks.
+- Changed: `python_semantics_test.py::test_modified_sequence_is_an_error` expected the deleted error. It is now
+  `test_modified_sequence` and compares the result with CPython.
+- `expected_failures.txt`: removed all 36 lines of WP2 and `augassign_index_evaluated_once` (WP8). `rebinding_types` and
+  `rebinding_types__1` are now `wrong` instead of `rejected`.
+
+## For other packages
+
+- WP7: `rebinding_types` no longer recurses without bound. It now returns garbage, because the callback for `x = str(x)`
+  writes a string into the container of the number `x`. This is the defect of `callback_result_keeps_its_type_reviewer`.
+- WP8: `DesugarStatements._hoist_calls_in_index` only covers calls in the index of an augmented assignment. Replace it by
+  the general solution (`TODO(WP8)`).
+- WP1: no alias registry was needed. An array in a sequence that can be rebound gets a second name, which
+  `is_shared_array` sees.
+- WP3: `_create_modified_lists` replaces the assertion of rule 5. It does not need a transaction.
+
+## Files outside of the ownership of WP2
+
+| File | Change |
+| --- | --- |
+| `dace/frontend/python/parser.py` | `_modified_lists`, used by `_describe_argument` |
+| `dace/frontend/python/preprocessing.py` | `_changes_items` in `LoopUnroller.visit_For` |
+| `canonical/passes.py` | `_hoist_calls_in_index` |
+| `semantics/context.py` | `sequences`, `ownership_analysis`, `analyze_sequences`; saved in `inline_scope` |
+| `semantics/inference.py`, `semantics/accesses.py` | `_compare_sequences`; subscripts of opaque objects |
+| `semantics/joins.py`, `lowering/emitter.py` | Sequences of a branch are stored in the branch |
+| `lowering/mechanisms/iteration.py`, `rules/calls.py`, `lowering/replacement_calls.py` | Modified comprehensions, results of programs, node results |
+
+## Known limits
+
+- An object that the source code of a called function hides (C functions, decorated functions) counts as modifying.
+- `DaceProgram` analyzes its parameters once. If a function that it calls is replaced later, the result can be outdated.
+- List arguments that the program does not modify are still arrays, so `values + values` adds their elements.
+- Programs return lists that never change as tuples or arrays, as before (WP9).
