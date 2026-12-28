@@ -875,6 +875,29 @@ def test_a_read_prefix_across_the_lanes_is_refused():
     assert not MoveLoopIntoMap.can_be_applied_to(sdfg, loop=loop)
 
 
+# Reproducer (never remove): a branch inside the map body read a neighbouring lane, the interchange did not see the
+# read and moved the loop into the map.
+def test_a_condition_in_the_map_body_reading_another_lane_keeps_the_loop():
+    @dace.program
+    def neighbour_guard(a: dace.float64[6, 16]):
+        for t in range(1, 6):
+            for i in dace.map[1:15]:
+                if a[t - 1, i + 1] > 0:
+                    a[t, i] = a[t - 1, i] + 1
+
+    a = np.zeros((6, 16))
+    a[0] = np.arange(1, 17)
+    expected = a.copy()
+    neighbour_guard.f(expected)
+    sdfg = neighbour_guard.to_sdfg(simplify=True)
+    MoveLoopIntoMapGated(target="cpu").apply_pass(sdfg, {})
+    for node, _ in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.MapEntry):
+            node.map.schedule = dace.ScheduleType.Sequential
+    sdfg(a=a)
+    np.testing.assert_array_equal(a, expected)
+
+
 if __name__ == "__main__":
     test_forward_loops_semantic_eq()
     test_backward_loops_semantic_eq()
@@ -909,3 +932,4 @@ if __name__ == "__main__":
     test_a_read_window_that_slides_with_the_loop_moves_into_the_map()
     test_a_read_prefix_that_grows_with_the_loop_moves_into_the_map()
     test_a_read_prefix_across_the_lanes_is_refused()
+    test_a_condition_in_the_map_body_reading_another_lane_keeps_the_loop()
