@@ -92,16 +92,8 @@ class ArmKind(enum.Enum):
 class GuardFact:
     """One guard the family rewrites."""
 
-    block: ConditionalBlock
-    condition: sympy.Basic
-    conditions: tuple[sympy.Basic | None, ...]
-    reads: tuple[str, ...]
     invariant_up_to: ControlFlowRegion | nodes.MapEntry | None
     arms: tuple[ArmKind, ...]
-
-
-#: Opaque placeholder for a guard condition the house parser rejects: never constant, never equal to another guard.
-UNKNOWN_CONDITION: sympy.Basic = sympy.Symbol("__unknown_guard_condition")
 
 
 def first_condition(block: ConditionalBlock) -> CodeBlock | None:
@@ -110,26 +102,6 @@ def first_condition(block: ConditionalBlock) -> CodeBlock | None:
         if pair[0] is not None:
             return pair[0]
     return None
-
-
-def symbolic_condition(text: str) -> sympy.Basic:
-    """SymPy form of guard text via the house parser."""
-    return symbolic.pystr_to_symbolic(text)
-
-
-def branch_conditions(block: ConditionalBlock) -> tuple[sympy.Basic | None, ...]:
-    """Parsed condition per branch, None for else; unparseable guards stay opaque."""
-    parsed: list[sympy.Basic | None] = []
-    for cond, branch in block.branches:
-        if cond is None:
-            parsed.append(None)
-            continue
-        try:
-            parsed.append(symbolic_condition(cond.as_string))
-        except (SyntaxError, TypeError, sympy.SympifyError):
-            # Opaque guard: never constant, never equal to another guard.
-            parsed.append(UNKNOWN_CONDITION)
-    return tuple(parsed)
 
 
 def condition_reads(owner: SDFG, cond: CodeBlock) -> tuple[str, ...]:
@@ -160,7 +132,7 @@ def enclosing_entries(state: SDFGState, node: nodes.Node) -> list[nodes.MapEntry
     return entries
 
 
-def invariant_scope(block: ConditionalBlock, reads: OrderedSet[str]) -> ControlFlowRegion | nodes.MapEntry | None:
+def invariant_scope(block: ConditionalBlock, reads: tuple[str, ...]) -> ControlFlowRegion | nodes.MapEntry | None:
     """Outermost scope where ``reads`` stay unchanged; binding loops/maps and clobbering edges stop promotion."""
     owner = block.sdfg
     start = block.parent_graph
@@ -349,27 +321,9 @@ def guard_facts(sdfg: SDFG) -> list[GuardFact]:
             owner = block.sdfg
             if owner is None:
                 continue
-            try:
-                condition = symbolic_condition(cond.as_string)
-            except (SyntaxError, TypeError, sympy.SympifyError):
-                # Rejected condition is opaque, never trivially true; folding requires no reads.
-                condition = UNKNOWN_CONDITION
-            reads_tuple = condition_reads(owner, cond)
-            reads_set: OrderedSet[str] = OrderedSet()
-            for name in reads_tuple:
-                reads_set.add(name)
-            scope = invariant_scope(block, reads_set)
-            arms_list: list[ArmKind] = [classify_arm(owner, pair[1]) for pair in block.branches]
-            found.append(
-                GuardFact(
-                    block=block,
-                    condition=condition,
-                    conditions=branch_conditions(block),
-                    reads=reads_tuple,
-                    invariant_up_to=scope,
-                    arms=tuple(arms_list),
-                )
-            )
+            scope = invariant_scope(block, condition_reads(owner, cond))
+            arms = tuple(classify_arm(owner, branch) for _, branch in block.branches)
+            found.append(GuardFact(invariant_up_to=scope, arms=arms))
     return found
 
 

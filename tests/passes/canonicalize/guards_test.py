@@ -23,10 +23,10 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.guard_values import scalar_loads
 from dace.transformation.passes.canonicalize.guards import (
-    UNKNOWN_CONDITION,
     ArmKind,
     GuardFact,
     NormalizeGuards,
+    condition_reads,
     distribute_guard,
     guard_facts,
     guarded_chains,
@@ -180,17 +180,17 @@ def facts_for(program: Any) -> tuple[dace.SDFG, list[GuardFact]]:
     return sdfg, guard_facts(sdfg)
 
 
-def fact_with_read(facts: list[GuardFact], name: str) -> GuardFact:
-    """First fact reading ``name``."""
-    for fact in facts:
-        if name in fact.reads:
-            return fact
-    raise AssertionError(f"no fact reads {name}: {[fact.reads for fact in facts]}")
-
-
 def all_guards(sdfg: SDFG) -> list[ConditionalBlock]:
     """Every conditional block of ``sdfg``, nested SDFGs included, in deterministic order."""
     return [block for block in sdfg.all_control_flow_blocks(recursive=True) if isinstance(block, ConditionalBlock)]
+
+
+def sole_guard_reads(sdfg: SDFG) -> tuple[str, ...]:
+    """The names the first condition of the only guard of ``sdfg`` reads."""
+    (block,) = all_guards(sdfg)
+    condition = block.branches[0][0]
+    assert condition is not None
+    return condition_reads(block.sdfg, condition)
 
 
 def const_sdfg(condition: str) -> SDFG:
@@ -212,7 +212,7 @@ def test_guard_over_loop_found() -> None:
     sdfg, facts = facts_for(guarded_loop)
     assert len(facts) == 1
     fact = facts[0]
-    assert len(fact.reads) > 0
+    assert len(sole_guard_reads(sdfg)) > 0
     assert isinstance(fact.invariant_up_to, SDFG)
     assert fact.arms == (ArmKind.MIXED,)
     assert MoveIfIntoLoop().apply_pass(sdfg, {}) is not None
@@ -223,7 +223,7 @@ def test_loop_variant_guard_stays_inside() -> None:
     sdfg, facts = facts_for(loop_var_in_cond)
     assert len(facts) == 1
     fact = facts[0]
-    assert "i" in fact.reads
+    assert "i" in sole_guard_reads(sdfg)
     assert isinstance(fact.invariant_up_to, LoopRegion)
     assert MoveIfIntoLoop().apply_pass(sdfg, {}) is None
 
@@ -241,7 +241,7 @@ def test_branch_maps_are_maps_only() -> None:
     sdfg, facts = facts_for(limiter)
     assert len(facts) == 1
     fact = facts[0]
-    assert "M" in fact.reads
+    assert "M" in sole_guard_reads(sdfg)
     assert isinstance(fact.invariant_up_to, SDFG)
     assert fact.arms == (ArmKind.MAPS_ONLY, ArmKind.MAPS_ONLY)
     assert NormalizeGuards().merge_guards(sdfg) == 1
@@ -251,7 +251,7 @@ def test_unsafe_branch_still_found_but_member_refuses() -> None:
     """Row 5 refusal: the guard is found even when the rewrite must keep the branch."""
     sdfg, facts = facts_for(divisor_guarded)
     assert len(facts) == 1
-    assert "M" in facts[0].reads
+    assert "M" in sole_guard_reads(sdfg)
     assert NormalizeGuards().apply_pass(sdfg, {}) is None
 
 
@@ -286,7 +286,7 @@ def test_constant_guard_found_and_lifted() -> None:
     sdfg = const_sdfg("1 == 1")
     facts = guard_facts(sdfg)
     assert len(facts) == 1
-    assert facts[0].reads == ()
+    assert sole_guard_reads(sdfg) == ()
     assert isinstance(facts[0].invariant_up_to, SDFG)
     assert NormalizeGuards().apply_pass(sdfg, {}) is not None
 
@@ -296,7 +296,7 @@ def test_dynamic_guard_found_but_kept() -> None:
     sdfg = const_sdfg("A[0]")
     facts = guard_facts(sdfg)
     assert len(facts) == 1
-    assert "A" in facts[0].reads
+    assert "A" in sole_guard_reads(sdfg)
     assert NormalizeGuards().apply_pass(sdfg, {}) is None
 
 
@@ -305,7 +305,7 @@ def test_map_index_guard_stays_in_map() -> None:
     sdfg, facts = facts_for(stride_pick)
     assert len(facts) == 1
     fact = facts[0]
-    assert "i" in fact.reads
+    assert "i" in sole_guard_reads(sdfg)
     assert isinstance(fact.invariant_up_to, nodes.MapEntry)
     assert ArmKind.ONE_ELEMENT in fact.arms
 
@@ -340,29 +340,12 @@ def test_stores_only_arm_found() -> None:
     assert NormalizeGuards().apply_pass(sdfg, {}) is None
 
 
-def test_branch_conditions_recorded() -> None:
-    """Per-branch conditions: one entry per branch, ``None`` exactly where the branch is an ``else``."""
-    sdfg, facts = facts_for(limiter)
-    assert len(facts) == 1
-    fact = facts[0]
-    assert len(fact.conditions) == len(fact.block.branches) == 2
-    assert fact.conditions[0] is not None and fact.conditions[1] is None
-    assert fact.condition == fact.conditions[0]
-    _, chain_facts = facts_for(clip_chain)
-    for chain_fact in chain_facts:
-        assert len(chain_fact.conditions) == len(chain_fact.block.branches)
-        for cond, branch in zip(chain_fact.conditions, chain_fact.block.branches):
-            assert (cond is None) == (branch[0] is None)
-
-
 def test_unparseable_condition_is_opaque() -> None:
-    """Unparseable guard: the fact is opaque, never constant, and the guard is kept."""
+    """Unparseable guard: its names are still read, it is never constant, and it is kept."""
     sdfg = const_sdfg("a @ b")
     facts = guard_facts(sdfg)
     assert len(facts) == 1
-    assert facts[0].condition is UNKNOWN_CONDITION
-    assert facts[0].conditions == (UNKNOWN_CONDITION,)
-    assert len(facts[0].reads) > 0
+    assert len(sole_guard_reads(sdfg)) > 0
     assert NormalizeGuards().apply_pass(sdfg, {}) is None
     assert len(all_guards(sdfg)) == 1
 
@@ -744,7 +727,6 @@ if __name__ == "__main__":
     test_coexisting_guards_both_found()
     test_hoistable_and_index_guards_separated()
     test_stores_only_arm_found()
-    test_branch_conditions_recorded()
     test_unparseable_condition_is_opaque()
     test_normalize_folds_constant_guard()
     test_normalize_keeps_dynamic_guard()
