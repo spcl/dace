@@ -3992,7 +3992,9 @@ class LiftScans(ppl.Pass):
             return False
         index = AccessIndex(sdfg)
         loop_states = set(loop.states())
-        if index.edge_sources(name) or not any(state in loop_states for state in index.states(name)):
+        if index.edge_sources(name) or index.read_by_control_outside(name, loop):
+            return False
+        if not any(state in loop_states for state in index.states(name)):
             return False
         if not all(
             state in loop_states or ScalarFission.overwritten_unread(state, name, index) for state in index.states(name)

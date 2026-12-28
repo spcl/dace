@@ -41,13 +41,14 @@ class AccessIndex:
     A rewrite keeps the index exact by calling :meth:`forget` on every state it changed.
     """
 
-    __slots__ = ("sdfg", "by_state", "states_of", "edges_of", "mentioned")
+    __slots__ = ("sdfg", "by_state", "states_of", "edges_of", "headers_of", "mentioned")
 
     def __init__(self, sdfg: SDFG) -> None:
         self.sdfg = sdfg
         self.by_state: dict[SDFGState, dict[str, list[nd.AccessNode]]] = {}
         self.states_of: dict[str, list[SDFGState]] | None = None
         self.edges_of: dict[str, list[ControlFlowBlock]] | None = None
+        self.headers_of: dict[str, list[ControlFlowBlock]] | None = None
         self.mentioned: dict[ControlFlowBlock, frozenset[str] | None] = {}
 
     def nodes(self, state: SDFGState, name: str) -> list[nd.AccessNode]:
@@ -78,14 +79,33 @@ class AccessIndex:
                     self.edges_of[symbol_name].append(edge.src)
         return self.edges_of.get(name, [])
 
+    def read_by_control_outside(self, name: str, region: ControlFlowRegion) -> bool:
+        """Whether a loop header or branch condition that is not inside ``region`` names ``name``."""
+        if self.headers_of is None:
+            self.headers_of = defaultdict(list)
+            for block in self.sdfg.all_control_flow_blocks():
+                for code in block.get_meta_codeblocks():
+                    for symbol_name in code.get_free_symbols():
+                        self.headers_of[symbol_name].append(block)
+        readers = self.headers_of.get(name)
+        if not readers:
+            return False
+        inside = set(region.all_control_flow_blocks())
+        return any(block not in inside for block in readers)
+
     def interstate_names(self) -> set[str]:
         """Every name free on some interstate edge."""
         self.edge_sources("")
         return set(self.edges_of)
 
-    def confined_to(self, name: str, states: set[SDFGState]) -> bool:
-        """Whether every access of ``name`` lies in ``states`` and no interstate edge names it."""
-        return all(state in states for state in self.states(name)) and not self.edge_sources(name)
+    def confined_to(self, name: str, region: ControlFlowRegion, states: set[SDFGState]) -> bool:
+        """Whether every access of ``name`` lies in ``states``, the states of ``region``, no interstate edge names it
+        and no loop header or branch condition outside ``region`` does."""
+        return (
+            all(state in states for state in self.states(name))
+            and not self.edge_sources(name)
+            and not self.read_by_control_outside(name, region)
+        )
 
     def mentions(self, block: ControlFlowBlock) -> frozenset[str] | None:
         """The names ``block`` may access at its own level: its access nodes, the free symbols of its interstate
@@ -126,6 +146,7 @@ class AccessIndex:
         self.mentioned.clear()
         self.states_of = None
         self.edges_of = None
+        self.headers_of = None
 
 
 def rename_memlet_tree(state: SDFGState, edge, old: str, new: str, node: nd.AccessNode) -> None:

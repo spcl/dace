@@ -223,7 +223,7 @@ class BufferExpansion(ppl.Pass):
             if ix is None:
                 continue
             loop_states = set(loop.states())
-            if not self._has_candidate_buffer(loop_states, write_index, accesses):
+            if not self._has_candidate_buffer(loop, loop_states, write_index, accesses):
                 continue  # no privatizable-buffer candidate -> never expanded, so skip the probe
             if session.verdict(loop).accepted:
                 continue  # already parallelizable -> expanding would only grow the SDFG
@@ -269,7 +269,10 @@ class BufferExpansion(ppl.Pass):
 
     @staticmethod
     def _has_candidate_buffer(
-        loop_states: set[SDFGState], write_index: dict[str, set[SDFGState]], index: AccessIndex
+        loop: LoopRegion,
+        loop_states: set[SDFGState],
+        write_index: dict[str, set[SDFGState]],
+        index: AccessIndex,
     ) -> bool:
         """Whether ``loop_states`` could hold a privatizable buffer -- the cheap gate on the probe.
 
@@ -283,7 +286,7 @@ class BufferExpansion(ppl.Pass):
         the probe on it changes only which loops are probed, never which are expanded.
         """
         for name, write_states in write_index.items():
-            if not write_states.isdisjoint(loop_states) and index.confined_to(name, loop_states):
+            if not write_states.isdisjoint(loop_states) and index.confined_to(name, loop, loop_states):
                 return True
         return False
 
@@ -358,7 +361,7 @@ class BufferExpansion(ppl.Pass):
                 # One slot per iteration needs slots of one size (stockham_fft's ``tmp[R, R**i]``)
                 if loop_analysis.sized_by(desc, varying):
                     continue
-                if not index.confined_to(name, loop_states):
+                if not index.confined_to(name, loop, loop_states):
                     continue
                 # Do not expand a buffer that feeds (or is produced by) a library node. It
                 # is a fixed-shape operand (e.g. a GEMM's 2D ``Norb x Norb`` slice), so

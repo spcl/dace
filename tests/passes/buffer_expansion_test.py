@@ -692,5 +692,25 @@ def test_a_buffer_that_grows_with_the_loop_keeps_the_values(program, symbols, si
     np.testing.assert_allclose(y, expected, rtol=1e-12)
 
 
+# Reproducer (never remove): the loop temporary a later `if` reads was widened to one slot per iteration, which
+# left the condition naming a value nothing defines.
+def test_a_temporary_read_by_a_later_condition_stays_a_scalar():
+    @dace.program
+    def later_condition(a: dace.float64[20], b: dace.float64[20], out: dace.float64[1]):
+        t = 0.0
+        for i in range(20):
+            t = a[i] * 2
+            b[i] = t
+        if t > 5:
+            out[0] = 1.0
+
+    a, b, out = np.arange(20.0), np.zeros(20), np.zeros(1)
+    sdfg = later_condition.to_sdfg()
+    canonicalize(sdfg, target="cpu")
+    sdfg(a=a, b=b, out=out)
+    assert out[0] == 1.0
+    assert np.array_equal(b, 2 * a)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
