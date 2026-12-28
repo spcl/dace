@@ -56,7 +56,47 @@ is **not linear** as the acceptance asks, since a loop still discovers its types
 Parse time of a synthetic straight-line program with 100 / 400 / 800 statements (CPU time, noisy machine): 1.05 / 3.54 /
 7.24 s before, 0.74 / 2.55 / 7.52 s after. The largest sample (`polybench.py`) needs MPI, so it was not measured.
 
-@@RESULTS@@
+## Probes
+
+All 497 probes ran once: 0 of the baseline-`ok` probes regressed, 16 changed to `ok` (250 to 266), 11 others changed (below).
+
+Changed to `ok`: `promoted_scalar_after_branches_reviewer`, `loop_bound_from_callback_nested`,
+`fallback_of_branch_containing_return_reviewer`, `lowering_rules_f6_break_in_fallback_if`,
+`lowering_rules_f7_range_start_from_callback`, `rebinding_types__0`, `boolean_mask_read__2`, `ufunc_out_where_kwargs__3`,
+`linalg_solvers__0`, `matmul_dot_einsum`, `matmul_dot_einsum__9`; and of other packages: `array_identity_test` (WP1),
+`array_truthiness_error`, `lowering_core_f8_if_array`, `lowering_mechanisms_f6_size_one_axis`, `shape_attributes__10`
+(WP10). Their lines are gone from `expected_failures.txt`. The loop depth test passes, and its expected failure is removed.
+
+Other changes: `rebinding_types` and `rebinding_types__1` are now `wrong` (see "What remains"). `augassign_side_effect_index`
+(and splits), `boolean_mask_read`, `linalg_solvers`, `list_ops`, `list_ops__4` and `shape_attributes` are still `rejected`,
+with other callback counts. No baseline-`ok` probe has more callbacks.
+
+## Verification
+
+- **Probes:** complete run with `-j 1`, compared with `baseline.jsonl`. It ran on snapshots of the branch while the last
+  commits were made: about half on `6173d2aea`, the rest on `7d83a2787`. For the final code, the
+  schedule trees of all probes were compared with those of the earlier snapshot: they only differ in callback categories,
+  one renamed container (`new`), and a probe that had timed out while parsing. `convergence_loop` regressed in the first
+  half (the C++ keyword) and is `ok` in the final code.
+- **`tests/python_frontend/nextgen`** (without `differential/`, strict mode): one complete run, on
+  `6173d2aea`, before the last three code commits: 1291 passed, 15 failed, 1 xfailed.
+  - 13 also fail at the base commit on this machine: 8 `callback_settings_test::test_force_callbacks` (no BLAS for CMake)
+    and 5 in `object_receiver_test` (no MPI).
+  - `parallel_parsing_test::test_nested_workers_share_the_limit[PROCESS]` failed once under load and passed when repeated.
+  - `schedule_tree_lowering_test::..._optional_none_branch` was a real regression of this branch, fixed afterwards.
+- **After the last code commit:** `schedule_tree_lowering_test`, `control_flow_semantics_test` and the new test file
+  passed (97). The full directory was **not** repeated on the final commit.
+- **`tests/schedule_tree`:** all run; only `test_input_is_copied_to_gpu` fails (no CUDA, also at the base commit).
+- **`tests/python_frontend`:** only `callee_autodetect`, `callback_autodetect`, `loops`, `conditionals` and
+  `device_annotations`: 105 passed, 4 failed because CuPy is not installed.
+- **Without strict mode:** the 66 test functions in the nextgen directory that expect an exception pass, so the blanket
+  catch does not hide an error that a test expects. `test_errors_are_the_same` failed first, and led to the exception for
+  errors in a user's `__sdfg__`.
+- **Not run:** `tests/numpy`, the rest of `tests/python_frontend`, `tests/passes`, and `probe_test.py`. Its list was
+  compared with the statuses of the probe run instead.
+
+Tests added: `tests/python_frontend/nextgen/wp3_transactional_fallback_test.py` (34 tests).
+
 
 ## Files outside of the package
 
@@ -93,6 +133,9 @@ Parse time of a synthetic straight-line program with 100 / 400 / 800 statements 
 - `rebinding_types` and `rebinding_types__1` changed from `rejected` to `wrong`. The `RecursionError` hid that
   `x = str(x)` stores a string in the `float64` container of `x`, the defect of
   `callback_result_keeps_its_type_reviewer` (WP7, semantics F7). `x = n * 0.5; x = str(x); return x` alone shows it.
+- `scalar_extraction_types__1` still raises `AttributeError`: the callback runs `.item()` on a scalar that it receives as a
+  Python `float`. This happens at run time, so no fallback applies (WP10). With the pandas probe, it is the only one left
+  that the acceptance excludes by exception type.
 - A program that is parsed again shows its callback warnings twice, which also raises the callback count of probes.
 
 ## Open questions
