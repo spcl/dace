@@ -61,7 +61,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import read_only_outward
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
-from dace.transformation.interstate.loop_to_map import Refusal, stores_may_meet
+from dace.transformation.interstate.loop_to_map import Refusal, connector_shift, stores_may_meet
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.canonicalize.dependences import copied_side
 from dace.transformation.passes.canonicalize.guard_values import loop_guard_values
@@ -88,6 +88,9 @@ from dace.transformation.passes.scatter_conflict_guard import (
     value_is_injective_affine,
 )
 from dace.transformation.passes.vectorization.utils.map_predicates import NO_VECTORIZE_MARKER
+
+#: The name of the value loaded from the index array in a slot expression.
+SLOT_VALUE = "scatter_slot_value"
 
 
 @properties.make_properties
@@ -655,8 +658,15 @@ def _scatter_idx_targets_for_loop(
                     if dim_nodes is not None:
                         dim_nodes_by_arr.setdefault(arr, dim_nodes)
         # Form 3: nested-SDFG data-dependent write.
-        for arr, tgts in _nested_dynamic_scatter_idx_arrays(state, sdfg, loop_var).items():
-            loop_arrays.setdefault(arr, set()).update(tgts)
+        for arr, targets in _nested_dynamic_scatter_idx_arrays(state, sdfg, region).items():
+            for target, slot in targets.items():
+                if slot is None:
+                    return {}
+                seen = slots.setdefault(target, [])
+                if any(str(other) != str(slot) and not apart_by_constant(other, slot) for other in seen):
+                    return {}
+                seen.append(slot)
+                loop_arrays.setdefault(arr, set()).add(target)
 
     result: dict[str, tuple[set[str], ScatterIndexSlice | None]] = {}
     for arr, tgts in loop_arrays.items():
@@ -845,7 +855,7 @@ def loop_slot_uses(region: LoopRegion, sdfg: SDFG, idx_name: str) -> list[tuple[
     loaded = {symbol for symbol, (array, _) in bindings.items() if array == idx_name}
     loaded |= {symbol for symbol, (outer, _) in chained.items() if outer == idx_name}
     through = {symbol: inner for symbol, (_, inner) in chained.items() if bindings[inner][0] == idx_name}
-    element = "scatter_slot_value"
+    element = SLOT_VALUE
     uses: list[tuple[str, str, symbolic.SymbolicType]] = []
     chains_used: set[str] = set()
     for state in region.states():
@@ -865,6 +875,12 @@ def loop_slot_uses(region: LoopRegion, sdfg: SDFG, idx_name: str) -> list[tuple[
                     if inline is not None:
                         uses.append((inline, element, extent))
                 uses += tasklet_slot_uses(state, edge, idx_name, desc)
+        for target, slot in _nested_dynamic_scatter_idx_arrays(state, sdfg, region).get(idx_name, {}).items():
+            if slot is None:
+                continue
+            for (begin, _, _), extent in zip(slot.ndrange(), sdfg.arrays[target].shape):
+                if element in {str(sym) for sym in symbolic.pystr_to_symbolic(begin).free_symbols}:
+                    uses.append((str(begin), element, extent))
     for e in region.all_interstate_edges():
         for lhs, rhs in (e.data.assignments or {}).items():
             if lhs not in chains_used:
@@ -1977,7 +1993,9 @@ def _tasklet_indexed_write(
     return arrays
 
 
-def _nested_dynamic_scatter_idx_arrays(state, sdfg: SDFG, loop_var: str) -> dict[str, set[str]]:
+def _nested_dynamic_scatter_idx_arrays(
+    state: SDFGState, sdfg: SDFG, region: LoopRegion
+) -> dict[str, dict[str, subsets.Range | None]]:
     """Integer index-array names driving a nested-SDFG data-dependent write in ``state``.
 
     Matches the shape a ``dace.map`` scatter (``dst[idx[i]] = ...``) lowers to: a
@@ -1990,10 +2008,11 @@ def _nested_dynamic_scatter_idx_arrays(state, sdfg: SDFG, loop_var: str) -> dict
 
     :param state: The loop-body state to scan.
     :param sdfg: The SDFG owning ``state``'s arrays.
-    :param loop_var: The loop variable the index read must reference.
-    :returns: ``{index array name: set of arrays scattered into}`` (empty if none).
+    :param region: The loop whose variable the index read must reference.
+    :returns: ``{index array name: {array scattered into: its slot (:func:`nested_write_slot`)}}``.
     """
-    arrays: dict[str, set[str]] = {}
+    loop_var = region.loop_variable
+    arrays: dict[str, dict[str, subsets.Range | None]] = {}
     for node in state.data_nodes():
         desc = sdfg.arrays.get(node.data)
         if desc is None or desc.transient:
@@ -2024,8 +2043,84 @@ def _nested_dynamic_scatter_idx_arrays(state, sdfg: SDFG, loop_var: str) -> dict
                 if ie.data is None or ie.data.subset is None:
                     continue
                 if loop_var in {str(sym) for sym in ie.data.subset.free_symbols}:
-                    arrays.setdefault(ie.src.data, set()).add(node.data)
+                    slot = nested_write_slot(e.src, e.src_conn, ie.dst_conn, region, sdfg)
+                    targets = arrays.setdefault(ie.src.data, {})
+                    if node.data in targets and str(targets[node.data]) != str(slot):
+                        slot = None
+                    targets[node.data] = slot
     return arrays
+
+
+def nested_write_slot(
+    node: nodes.NestedSDFG, out_conn: str, idx_conn: str, region: LoopRegion, sdfg: SDFG
+) -> subsets.Range | None:
+    """The one slot the nest ``node`` writes through ``out_conn``, in ``sdfg``'s terms, with the value loaded from
+    ``idx_conn`` named :data:`SLOT_VALUE`; a check of that array's values decides the scatter only for such a slot.
+
+    :returns: ``None`` unless every write is at the same point, each dimension that reads the value is ``a*value + b``
+        with ``b`` fixed over ``region``, and the value is read at a new element every iteration.
+    """
+    out_shift = connector_shift(node, out_conn)
+    idx_shift = connector_shift(node, idx_conn)
+    if out_shift is None or idx_shift is None or len(idx_shift) != 1:
+        return None
+    mapping = {str(name): symbolic.pystr_to_symbolic(str(value)) for name, value in node.symbol_mapping.items()}
+
+    def outside(expression: symbolic.SymbolicType) -> symbolic.SymbolicType | None:
+        if not all(str(sym) in mapping or str(sym) == SLOT_VALUE for sym in expression.free_symbols):
+            return None
+        return expression.subs({sym: mapping[str(sym)] for sym in expression.free_symbols if str(sym) in mapping})
+
+    loaded: dict[str, ast.AST] = {}
+    for edge in node.sdfg.all_interstate_edges():
+        for name, text in edge.data.assignments.items():
+            tree = ast.parse(str(text), mode="eval").body
+            if isinstance(tree, ast.Subscript) and getattr(tree.value, "id", None) == idx_conn:
+                loaded[name] = tree.slice
+
+    reads: list[ast.AST] = []
+    slots: dict[str, subsets.Range] = {}
+    for state in node.sdfg.states():
+        for access in state.data_nodes():
+            if access.data != out_conn:
+                continue
+            for edge in state.in_edges(access):
+                if edge.data.is_empty():
+                    continue
+                dims = []
+                for (begin, end, _), shift in zip(edge.data.get_dst_subset(edge, state).ndrange(), out_shift):
+                    text = str(begin)
+                    free = {str(sym) for sym in symbolic.pystr_to_symbolic(begin).free_symbols}
+                    reads += [loaded[name] for name in sorted(free & loaded.keys())]
+                    inline = inline_index_slot(text, idx_conn, SLOT_VALUE)
+                    if inline is not None:
+                        reads += [
+                            sub.slice
+                            for sub in ast.walk(ast.parse(text, mode="eval"))
+                            if isinstance(sub, ast.Subscript) and getattr(sub.value, "id", None) == idx_conn
+                        ]
+                        text = inline
+                    value = symbolic.pystr_to_symbolic(text)
+                    value = value.subs(
+                        {sym: symbolic.symbol(SLOT_VALUE) for sym in value.free_symbols if str(sym) in loaded}
+                    )
+                    value = outside(value)
+                    if value is None or begin != end:
+                        return None
+                    dims.append((value + shift, value + shift, 1))
+                slot = subsets.Range(dims)
+                slots[str(slot)] = slot
+    if len(slots) != 1 or not reads or len({astutils.unparse(read) for read in reads}) != 1:
+        return None
+    index = outside(symbolic.pystr_to_symbolic(astutils.unparse(reads[0])))
+    if index is None:
+        return None
+    if not index_read_injective(ast.parse(str(index + idx_shift[0]), mode="eval").body, region):
+        return None
+    slot = next(iter(slots.values()))
+    if not any(SLOT_VALUE in {str(sym) for sym in begin.free_symbols} for begin, _, _ in slot.ndrange()):
+        return None
+    return slot if slot_follows_index(slot, {SLOT_VALUE}, region) else None
 
 
 def _write_index_input_connectors(nsdfg_node: nodes.NestedSDFG, out_conn: str) -> set[str]:

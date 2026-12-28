@@ -7,8 +7,10 @@ import numpy as np
 import dace
 from dace.codegen.cpf import render
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
+from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
+from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from tests.codegen.cpf.conftest import assert_standalone, build_standalone, call_standalone
 
 N = dace.symbol("N")
@@ -116,11 +118,41 @@ def test_readable_code_counts_from_the_lowest_slot_value():
                 assert arguments["count"][0] == expected, (language, tags, expected)
 
 
+def nested_scatter(write: str, read: str = "idx[i]") -> dace.SDFG:
+    """``for i: k = read; dst[write] = src[i]`` with the body in a nested SDFG, as no frontend program keeps it."""
+    sdfg = dace.SDFG("nested_scatter")
+    body = dace.SDFG("nested_scatter_body")
+    for owner in (sdfg, body):
+        owner.add_array("src", [N], dace.float64)
+        owner.add_array("idx", [N], dace.int64)
+        owner.add_array("dst", [N], dace.float64)
+    body.add_symbol("i", dace.int64)
+    body.add_symbol("k", dace.int64)
+    bind = body.add_state("bind", is_start_block=True)
+    store = body.add_state_after(bind, "store", assignments={"k": read})
+    copy = store.add_tasklet("copy", {"inp"}, {"out"}, "out = inp")
+    store.add_edge(store.add_read("src"), None, copy, "inp", dace.Memlet("src[i]"))
+    store.add_edge(copy, "out", store.add_write("dst"), None, dace.Memlet(f"dst[{write}]"))
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+    node = state.add_nested_sdfg(body, {"src", "idx"}, {"dst"}, symbol_mapping={"N": N, "i": "i"})
+    state.add_edge(state.add_read("src"), None, node, "src", dace.Memlet("src[i]"))
+    state.add_edge(state.add_read("idx"), None, node, "idx", dace.Memlet("idx[i]"))
+    state.add_edge(node, "dst", state.add_write("dst"), None, dace.Memlet("dst[0:N]", volume=1))
+    sdfg.validate()
+    return sdfg
+
+
 def guarded(program):
     """``program`` canonicalized, with the count of each conflict check returned to the caller."""
     sdfg = program.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")
     finalize_for_target(sdfg, "cpu")
+    return compiled_with_answers(sdfg)
+
+
+def compiled_with_answers(sdfg: dace.SDFG):
     counts = {}
     for node, state in sdfg.all_nodes_recursive():
         if isinstance(node, ScatterConflictCheck):
@@ -212,7 +244,34 @@ def test_blocks_apart_by_the_scale_of_the_index_stay_guarded():
     np.testing.assert_array_equal(out, expected)
 
 
+# Reproducer (never remove): a scatter whose store is in a nested SDFG was checked as if the loaded value were the slot,
+# so dst[k + 3] skipped the negative values of idx and the map raced.
+def test_offset_slot_inside_a_nest_checks_every_slot_index():
+    sdfg = nested_scatter("k + 3")
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    compiled, counts = compiled_with_answers(sdfg)
+    n = 40000
+    src = np.arange(n, dtype=float)
+    dst = np.zeros(n)
+    distinct = np.random.default_rng(0).permutation(n) - 3
+    assert run(compiled, counts, src=src, idx=distinct, dst=dst, N=n) == 0
+    np.testing.assert_array_equal(dst[distinct + 3], src)
+    assert run(compiled, counts, src=src, idx=np.full(n, -1), dst=dst, N=n) == 1
+    assert dst[2] == n - 1
+
+
+# Reproducer (never remove): the same check answered for dst[k // 2], dst[k + i] and a value read once for all
+# iterations, none of which distinct values of idx make distinct.
+def test_a_slot_inside_a_nest_that_distinct_values_do_not_separate_is_not_guarded():
+    for write, read in (("k // 2", "idx[i]"), ("(k + i) % N", "idx[i]"), ("k + i", "idx[i]"), ("k", "idx[0]")):
+        sdfg = nested_scatter(write, read)
+        ScatterToGuardedMaps().apply_pass(sdfg, {})
+        assert not any(isinstance(node, ScatterConflictCheck) for node, _ in sdfg.all_nodes_recursive()), write
+
+
 if __name__ == "__main__":
+    test_offset_slot_inside_a_nest_checks_every_slot_index()
+    test_a_slot_inside_a_nest_that_distinct_values_do_not_separate_is_not_guarded()
     test_a_slot_of_two_varying_values_is_not_guarded_by_each_alone()
     test_blocks_apart_by_the_scale_of_the_index_stay_guarded()
     test_every_expansion_counts_from_the_lowest_slot_value()
