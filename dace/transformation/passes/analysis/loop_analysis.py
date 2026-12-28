@@ -844,13 +844,14 @@ def sized_by(desc: data.Data, names: Iterable[str]) -> bool:
 
 def read_outside(sdfg: "SDFG", region: ControlFlowRegion, symbols: set[str], containers: set[str]) -> bool:
     """Whether anything outside ``region`` reads one of ``symbols`` -- the binding chain the rewrite drops --
-    or accesses one of ``containers``."""
-    if not symbols and not containers:
+    or accesses one of ``containers``. Interstate edges, loop headers and branch conditions read both kinds."""
+    names = symbols | containers
+    if not names:
         return False
     inside = {id(b) for b in region.all_control_flow_blocks()} | {id(region)}
     inside_edges = {id(e) for e in region.all_interstate_edges()}
     for edge in sdfg.all_interstate_edges():
-        if id(edge) not in inside_edges and edge.data.read_symbols() & (symbols | containers):
+        if id(edge) not in inside_edges and edge.data.read_symbols() & names:
             return True
     for block in sdfg.all_control_flow_blocks():
         if id(block) in inside:
@@ -858,13 +859,8 @@ def read_outside(sdfg: "SDFG", region: ControlFlowRegion, symbols: set[str], con
         if isinstance(block, SDFGState):
             if symbols & block.free_symbols or any(n.data in containers for n in block.data_nodes()):
                 return True
-        elif isinstance(block, LoopRegion):
-            codes = [block.init_statement, block.loop_condition, block.update_statement]
-            if any(c is not None and {str(s) for s in c.get_free_symbols()} & symbols for c in codes):
-                return True
-        elif isinstance(block, ConditionalBlock):
-            if any(c is not None and {str(s) for s in c.get_free_symbols()} & symbols for c, _ in block.branches):
-                return True
+        elif any({str(s) for s in code.get_free_symbols()} & names for code in block.get_meta_codeblocks()):
+            return True
     return False
 
 

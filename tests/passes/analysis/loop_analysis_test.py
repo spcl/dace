@@ -1,14 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for induction-variable detection in loop_analysis."""
 
+import numpy as np
 import pytest
 import sympy
 
 import dace
 from dace import symbolic
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.analysis import AccessSets
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 
 def _make_loop(loop_var="i", init="i = 0", cond="i < N", update="i = i + 1", inverted=False):
@@ -205,6 +207,41 @@ def test_access_sets_read_an_array_named_by_the_loop_update():
     sdfg.add_array("step", [1], dace.int64)
     access_sets = AccessSets().apply_pass(sdfg, {})
     assert "step" in access_sets[loop][0]
+
+
+# Reproducer (never remove): read_outside did not see a container read by a branch condition or a loop header, so
+# LoopToReduce dropped the temporary a later `if` reads and the code did not compile.
+def test_read_outside_sees_containers_read_by_conditions():
+    @dace.program
+    def later_if(a: dace.float64[20], out: dace.float64[2]):
+        best = -1.0
+        t = 0.0
+        for i in range(20):
+            t = a[i]
+            if t > best:
+                best = t
+        if t < 5:
+            out[1] = 1.0
+        out[0] = best
+
+    sdfg = later_if.to_sdfg(simplify=False)
+    loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion))
+    condition_names = [
+        name
+        for block in sdfg.all_control_flow_blocks()
+        if isinstance(block, ConditionalBlock) and block.parent_graph is not loop
+        for code in block.get_meta_codeblocks()
+        for name in code.get_free_symbols()
+        if name in sdfg.arrays
+    ]
+    assert condition_names
+    assert loop_analysis.read_outside(sdfg, loop, set(), {condition_names[-1]})
+
+    a, out = np.arange(20.0)[::-1].copy(), np.zeros(2)
+    sdfg = later_if.to_sdfg()
+    canonicalize(sdfg, target="cpu")
+    sdfg(a=a, out=out)
+    assert np.array_equal(out, [19.0, 1.0])
 
 
 if __name__ == "__main__":
