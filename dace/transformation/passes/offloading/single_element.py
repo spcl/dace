@@ -36,12 +36,12 @@ def retype_single_elements(sdfg: SDFG, asked: OrderedSet[tuple[str, bool]]) -> O
     )
 
     if to_arrays:
-        ConvertScalarsToLengthOneArrays(recursive=True, preserve_abi=True, filter=to_arrays).apply_pass(sdfg, {})
+        ConvertScalarsToLengthOneArrays(recursive=False, preserve_abi=True, filter=to_arrays).apply_pass(sdfg, {})
         for name in to_arrays:
             sdfg.arrays[name].lifetime = dtypes.AllocationLifetime.SDFG
     if to_scalars:
         before = OrderedSet(sdfg.arrays)
-        ConvertLengthOneArraysToScalars(recursive=True, preserve_abi=True, filter=to_scalars).apply_pass(sdfg, {})
+        ConvertLengthOneArraysToScalars(recursive=False, preserve_abi=True, filter=to_scalars).apply_pass(sdfg, {})
         # A staged scalar inherits its array's storage; no kernel writes it, so it lives on the host.
         for name in OrderedSet(sdfg.arrays) - before:
             if isinstance(sdfg.arrays[name], data.Scalar) and helpers.is_array_stored_on_GPU(sdfg, name):

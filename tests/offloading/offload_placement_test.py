@@ -1016,7 +1016,41 @@ def test_an_array_that_wrapped_code_writes_is_no_constant_argument():
     assert is_written(sdfg, "A")
 
 
+# Reproducer (never remove): one scalar that a kernel wrote turned the scalars of every nested SDFG into arrays (#2553)
+def test_the_scalars_in_the_body_of_a_kernel_stay_scalars():
+    body = dace.SDFG("body")
+    body.add_array("a", [1], dace.float64)
+    body.add_array("b", [1], dace.float64)
+    body.add_scalar("local", dace.float64, transient=True)
+    work = body.add_state()
+    double = work.add_tasklet("double", ["i"], ["o"], "o = 2 * i")
+    keep = work.add_tasklet("keep", ["i"], ["o"], "o = i")
+    local = work.add_access("local")
+    work.add_edge(work.add_read("a"), None, double, "i", dace.Memlet("a[0]"))
+    work.add_edge(double, "o", local, None, dace.Memlet("local[0]"))
+    work.add_edge(local, None, keep, "i", dace.Memlet("local[0]"))
+    work.add_edge(keep, "o", work.add_write("b"), None, dace.Memlet("b[0]"))
+
+    sdfg = dace.SDFG("scalars_in_a_body")
+    for name in "AB":
+        sdfg.add_array(name, [LENGTH], dace.float64)
+    sdfg.add_scalar("total", dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": f"0:{LENGTH}"})
+    call = state.add_nested_sdfg(body, {"a"}, {"b"})
+    state.add_memlet_path(state.add_read("A"), entry, call, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(call, exit_node, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
+    reduce = state.add_reduce("lambda x, y: x + y", None, 0)
+    state.add_nedge(state.add_read("A"), reduce, dace.Memlet(f"A[0:{LENGTH}]"))
+    state.add_nedge(reduce, state.add_write("total"), dace.Memlet("total[0]"))
+
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    assert isinstance(sdfg.arrays["total"], data.Array), "the kernel writes it"
+    assert isinstance(body.arrays["local"], data.Scalar), "each thread has its own"
+
+
 if __name__ == "__main__":
+    test_the_scalars_in_the_body_of_a_kernel_stay_scalars()
     test_an_array_that_wrapped_code_only_reads_is_not_copied_back()
     test_an_array_that_wrapped_code_writes_is_no_constant_argument()
     test_a_transient_one_kernel_of_a_nested_sdfg_uses_is_a_register()
