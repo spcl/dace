@@ -289,6 +289,12 @@ class AccessSets(ppl.Pass):
                     readset.add(anode.data)
             if any(not e.data.is_empty() for e in state.out_edges(anode)):
                 readset.add(anode.data)
+        # A scalar that a nested SDFG's condition reads enters it through the symbol mapping, without a memlet
+        for node in state.nodes():
+            if isinstance(node, nd.NestedSDFG):
+                readset.update(
+                    str(s) for v in node.symbol_mapping.values() for s in v.free_symbols if str(s) in state.sdfg.arrays
+                )
         return readset, writeset
 
     def _collect_sets(

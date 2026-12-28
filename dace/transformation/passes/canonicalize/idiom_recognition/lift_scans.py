@@ -716,7 +716,7 @@ def _carrier_read_edge(state: SDFGState, sdfg: SDFG, edge) -> Any:
 
 
 def _read_survives_rewrite(
-    loop: LoopRegion, sdfg: SDFG, carriers: Any, severed: list[Any], rewritten: Sequence[SDFGState] = ()
+    loop: LoopRegion, carriers: Any, severed: list[Any], rewritten: Sequence[SDFGState] = ()
 ) -> bool:
     """Refuse if any carrier read outside the severed/rewritten set would see pre-loop values."""
     gone = {id(edge) for edge in severed}
@@ -728,12 +728,7 @@ def _read_survives_rewrite(
                 not e.data.is_empty() and id(e) not in gone for e in state.out_edges(node)
             ):
                 return True
-    for region in loop.all_control_flow_regions():
-        meta = region.get_meta_read_memlets(sdfg.arrays) if isinstance(region, ConditionalBlock) else []
-        for memlet in [*meta, *(m for e in region.edges() for m in e.data.get_read_memlets(sdfg.arrays))]:
-            if memlet.data in carriers:
-                return True
-    return False
+    return not loop_analysis.control_reads(loop).isdisjoint(carriers)
 
 
 def fission_blocked_scan_tasklets(loop: LoopRegion, owner: SDFG) -> bool:
@@ -917,7 +912,7 @@ def scan_fission_plans(state, loop, owner, loop_var, symbol_lifted):
     for subs in carrier_reads.values():
         if len(subs) > 1:
             return None
-    if _read_survives_rewrite(loop, owner, set(carriers), severed, []):
+    if _read_survives_rewrite(loop, set(carriers), severed, []):
         return None
     for out_name, (tasklet, plan, edge, update, carry_edge) in covered.items():
         read = _carrier_read_edge(state, owner, carry_edge)
@@ -1076,7 +1071,7 @@ def _match_all(loop: LoopRegion, sdfg: SDFG, allow_multi_slot: bool = False) -> 
         for state in branch.states()
         if state is not s.body_state
     ]
-    if _read_survives_rewrite(loop, sdfg, carrier_set, severed, holds):
+    if _read_survives_rewrite(loop, carrier_set, severed, holds):
         return []
     # A carry read of what this iteration wrote is no recurrence
     for s, read in zip(matched, severed):
@@ -1264,19 +1259,8 @@ def _acc_used_outside_body(sdfg: SDFG, acc_name: str, body_state: SDFGState) -> 
                 if n.data == acc_name and is_read(state, n):
                     # ``acc`` is read in this state -- a downstream consumer.
                     return True
-        for ise in sd.all_interstate_edges():
-            for s in ise.data.free_symbols:
-                if str(s) == acc_name:
-                    return True
-            for rhs in (ise.data.assignments or {}).values():
-                if acc_name in str(rhs):
-                    return True
-        # Branch conditions and loop headers read containers too
-        for block in sd.all_control_flow_blocks():
-            if not isinstance(block, SDFGState) and any(
-                acc_name in {str(s) for s in code.get_free_symbols()} for code in block.get_meta_codeblocks()
-            ):
-                return True
+        if acc_name in loop_analysis.control_reads(sd):
+            return True
     return False
 
 
@@ -2574,7 +2558,7 @@ def match_affine_scan(loop: LoopRegion, sdfg: SDFG) -> _AffineScan | None:
     k_r2 = symbolic.simplify(k_w - 2) if coef2_code is not None and den_code is None else None
     if not carrier_reads_admissible(state, out_name, loop_var, 0, [], k_w, k_r, write_coef, k_r2):
         return None
-    if _read_survives_rewrite(loop, sdfg, {out_name}, reads):
+    if _read_survives_rewrite(loop, {out_name}, reads):
         return None
     if not all(affine_wire_is_private(state, n, chain) for n in chain if isinstance(n, nodes.AccessNode)):
         return None

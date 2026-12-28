@@ -2251,11 +2251,7 @@ def read_bounds(
     """``(box, guard)`` of every read of ``name`` in ``loop``, as :func:`write_bounds` gives them for stores; ``None`` if
     one cannot be written over the iterator and names ``loop`` does not assign, or a read sits in an interstate edge or
     a header, which has no access node to bound."""
-    arrays = loop.sdfg.arrays
-    if any(m.data == name for e in loop.all_interstate_edges() for m in e.data.get_read_memlets(arrays)):
-        return None
-    headers = [loop, *(b for b in loop.all_control_flow_blocks() if isinstance(b, (LoopRegion, ConditionalBlock)))]
-    if any(m.data == name for b in headers for m in b.get_meta_read_memlets()):
+    if name in loop_analysis.control_reads(loop):
         return None
     from dace.transformation.interstate.loop_to_map import exact_accesses  # avoid an import loop
 

@@ -1438,6 +1438,24 @@ def test_dde_local_in_scope(is_read):
         assert np.array_equal(a, np.arange(20))
 
 
+@dace.program
+def flag_carried_into_a_map_condition(a: dace.float64[8], b: dace.float64[8, 4]):
+    flag = 0.0
+    for i in range(8):
+        for j in dace.map[0:4]:
+            if flag > 0:
+                b[i, j] = 1.0
+        flag = a[i]
+
+
+@pytest.mark.parametrize("simplified", [False, True])
+def test_dde_keeps_a_write_a_nested_condition_reads_through_the_symbol_mapping(simplified):
+    sdfg = flag_carried_into_a_map_condition.to_sdfg(simplify=simplified)
+    b = np.zeros((8, 4))
+    sdfg(a=np.arange(8.0), b=b)
+    assert np.array_equal(b[:, 0], [0, 0, 1, 1, 1, 1, 1, 1])
+
+
 if __name__ == "__main__":
     test_dse_simple()
     test_dse_unconditional()
@@ -1492,3 +1510,5 @@ if __name__ == "__main__":
     test_a_live_map_stays_ordered_after_the_data_its_dead_part_read()
     test_a_live_body_ordered_after_a_dead_value_keeps_its_map()
     test_dde_keeps_data_written_through_live_view()
+    for simplified in (False, True):
+        test_dde_keeps_a_write_a_nested_condition_reads_through_the_symbol_mapping(simplified)

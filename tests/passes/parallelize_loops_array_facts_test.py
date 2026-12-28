@@ -941,3 +941,26 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__]))
+
+
+def test_a_running_sum_a_condition_reads_is_not_conflict_free():
+    sdfg = dace.SDFG("running_sum_condition")
+    sdfg.add_array("a", [8], dace.float64)
+    sdfg.add_array("b", [8], dace.float64)
+    sdfg.add_scalar("acc", dace.float64, transient=True)
+    loop = LoopRegion("loop", "i < 8", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    large = ConditionalBlock("large")
+    loop.add_node(large, is_start_block=True)
+    branch = ControlFlowRegion("then", sdfg=sdfg)
+    large.add_branch(CodeBlock("acc > 3"), branch)
+    state = branch.add_state("flag", is_start_block=True)
+    flag = state.add_tasklet("flag", set(), {"y"}, "y = 1")
+    state.add_edge(flag, "y", state.add_write("b"), None, dace.Memlet("b[i]"))
+    state = loop.add_state_after(large, "sum")
+    add = state.add_tasklet("add", {"x"}, {"y"}, "y = x")
+    state.add_edge(state.add_read("a"), None, add, "x", dace.Memlet("a[i]"))
+    state.add_edge(add, "y", state.add_write("acc"), None, dace.Memlet("acc[0]", wcr="lambda p, q: p + q"))
+    sdfg.validate()
+
+    assert array_facts.conflict_free_under_facts(sdfg, loop, "acc", True) is None
