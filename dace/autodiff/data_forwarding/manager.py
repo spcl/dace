@@ -267,7 +267,7 @@ class DataForwardingManager:
                 write_matches = [
                     (nd, parent)
                     for nd, parent in loop.all_nodes_recursive()
-                    if isinstance(nd, nodes.AccessNode) and nd.data == node.data and len(parent.in_edges(nd)) > 0
+                    if isinstance(nd, nodes.AccessNode) and nd.data == node.data and parent.in_degree(nd) > 0
                 ]
                 if write_matches:
                     overwritten = True
