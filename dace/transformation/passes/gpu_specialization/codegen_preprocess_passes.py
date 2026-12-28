@@ -6,13 +6,14 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, Memlet, dtypes, nodes, properties
+from dace import SDFG, dtypes, nodes, properties
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg import SDFGState, infer_types
 from dace.sdfg.scope import is_devicelevel_gpu
+from dace.transformation import gpu_helpers, transformation
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
-from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
+from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap, to_3d_dims, validate_block_size_limits
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import insert_sync_after
 from dace.transformation.passes.scalar_promotion import invalidate_array_connectors
 
 
@@ -57,13 +58,44 @@ class ExpandLibraryNodes(ppl.Pass):
         return True
 
 
+def has_thread_block_map(state: SDFGState, kernel: nodes.MapEntry) -> bool:
+    return any(
+        inner.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+        for inner, _ in gpu_helpers.gpu_scope_maps(state.scope_subgraph(kernel))
+    )
+
+
+def check_block_size(state: SDFGState, kernel: nodes.MapEntry) -> None:
+    """Checks the size of the thread block of a kernel that has thread-block maps.
+
+    :raises ValueError: ``gpu_block_size`` conflicts with the maps, or the block exceeds the limits of the device.
+    """
+    dims = gpu_helpers.kernel_dimensions(kernel, state.scope_subgraph(kernel))
+    preset = kernel.map.gpu_block_size
+    differ = len(dims.detected_block_sizes) > 1
+    # The maximum hides a preset size below that of a thread-block map
+    if preset is not None and (differ or to_3d_dims(list(preset)) != dims.block_size):
+        raise ValueError(
+            f'The `gpu_block_size` {preset} of kernel "{kernel.map.label}" conflicts with its thread-block maps, which '
+            f"need {dims.block_size}. Use `gpu_block_size` only without thread-block maps. For more information, see "
+            "https://spcldace.readthedocs.io/en/latest/optimization/gpu.html"
+        )
+    if differ:
+        warnings.warn(
+            f'Thread-block maps of different sizes in kernel "{kernel.map.label}": {dims.detected_block_sizes}. '
+            f"Over-approximating to block size {dims.block_size}. If this was not the intent, try tiling one of the "
+            "thread-block maps to match."
+        )
+    validate_block_size_limits(kernel, dims.block_size)
+
+
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class AddThreadBlockMaps(ppl.Pass):
-    """Tile every ``GPU_Device`` map without a ``GPU_ThreadBlock`` map and infer the ``(grid, block)`` dimensions.
+    """Tiles every kernel without a thread-block map, so that every kernel has one, and checks the size of the others.
 
-    Returns the ``(grid, block)`` dimensions per kernel. Tiling comes late: earlier, the outer-loop symbol
-    would leak into the host-side allocation sizes of the arrays lifted out of the kernel.
+    Tiling comes late: earlier, the outer-loop symbol would leak into the host-side allocation sizes of the arrays
+    lifted out of the kernel.
     """
 
     def modifies(self) -> ppl.Modifies:
@@ -72,17 +104,32 @@ class AddThreadBlockMaps(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[nodes.MapEntry, tuple[list, list]]:
-        # Import cycle: dace.codegen.targets imports this module
-        from dace.transformation.passes.analysis.infer_gpu_grid_and_block_size import InferGPUGridAndBlockSize
-
-        old_nodes = {node for node, _ in sdfg.all_nodes_recursive()}
-        sdfg.apply_transformations_once_everywhere(AddThreadBlockMap)
-        new_nodes = {node for node, _ in sdfg.all_nodes_recursive()} - old_nodes
-        tb_inserted_kernels = {
-            n for n in new_nodes if isinstance(n, nodes.MapEntry) and n.schedule == dtypes.ScheduleType.GPU_Device
-        }
-        return InferGPUGridAndBlockSize().apply_pass(sdfg, tb_inserted_kernels) or {}
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """:returns: the number of kernels tiled, or ``None``."""
+        for _, state, kernel in gpu_helpers.gpu_kernels(sdfg):
+            if kernel.map.schedule != dtypes.ScheduleType.GPU_Device:
+                # A grid-strided device map becomes one (see ``LowerStridedGPUMaps``)
+                raise NotImplementedError(
+                    f"Kernel {kernel.map.label} has schedule {kernel.map.schedule.name}: LowerPersistentGPUMaps must "
+                    "lower it before GPU code generation"
+                )
+            nested = [
+                inner.label
+                for inner, _ in gpu_helpers.gpu_scope_maps(state.scope_subgraph(kernel))
+                if inner is not kernel.map and inner.schedule == dtypes.ScheduleType.GPU_Device
+            ]
+            if nested:
+                raise NotImplementedError(
+                    f"GPU_Device map {nested[0]} is nested in a kernel: LowerNestedGPUDeviceMaps must lower it before "
+                    "GPU code generation"
+                )
+            if has_thread_block_map(state, kernel):
+                check_block_size(state, kernel)
+        tiled = sdfg.apply_transformations_once_everywhere(AddThreadBlockMap)
+        for _, state, kernel in gpu_helpers.gpu_kernels(sdfg):
+            if not has_thread_block_map(state, kernel):
+                raise NotImplementedError(f"Kernel {kernel.map.label} has GPU maps but no thread-block map around them")
+        return tiled or None
 
 
 @properties.make_properties
@@ -152,10 +199,6 @@ def stream_unaware_gpu_callbacks(top_sdfg: SDFG) -> list[tuple[SDFGState, nodes.
     return found
 
 
-#: Label of the device-wide fence placed after a stream-unaware host callback.
-DEVICE_SYNC_TASKLET_LABEL = "gpu_callback_device_synchronization"
-
-
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class SynchronizeStreamUnawareGPUCallbacks(ppl.Pass):
@@ -176,7 +219,7 @@ class SynchronizeStreamUnawareGPUCallbacks(ppl.Pass):
         targets = [
             (state, node)
             for state, node, _ in stream_unaware_gpu_callbacks(sdfg)
-            if not any(succ.label == DEVICE_SYNC_TASKLET_LABEL for succ in state.successors(node))
+            if not any(isinstance(succ, Sync) and succ.scope == SyncScope.DEVICE for succ in state.successors(node))
         ]
         for state, node in targets:
             warnings.warn(
@@ -185,11 +228,5 @@ class SynchronizeStreamUnawareGPUCallbacks(ppl.Pass):
                 "and use it (e.g. cupy ExternalStream) to keep the work asynchronous.",
                 UserWarning,
             )
-            # Expanded in place: runs after ExpandLibraryNodes
-            fence = Sync(DEVICE_SYNC_TASKLET_LABEL, scope=SyncScope.DEVICE)
-            state.add_node(fence)
-            for succ in list(state.successors(node)):
-                state.add_nedge(fence, succ, Memlet())
-            state.add_nedge(node, fence, Memlet())
-            fence.expand(state)
+            insert_sync_after(state, node, "gpu_callback_device_synchronization", SyncScope.DEVICE)
         return len(targets) or None

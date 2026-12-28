@@ -1362,6 +1362,15 @@ class Map:
         serialize_if=lambda m: m.schedule in (dtypes.ScheduleType.GPU_Device, dtypes.ScheduleType.GPU_ThreadBlock),
     )
 
+    gpu_chiplets = Property(
+        dtype=int,
+        default=1,
+        category="Scheduling",
+        desc="Number of chiplets the thread-blocks of this kernel are distributed over (set by "
+        "``DistributeOverChiplets`` for the new GPU code generator)",
+        serialize_if=lambda m: m.gpu_chiplets != 1,
+    )
+
     def __init__(
         self,
         label,

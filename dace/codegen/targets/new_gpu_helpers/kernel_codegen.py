@@ -2,9 +2,7 @@
 """Kernel launch, index and runtime code of the new GPU code generator."""
 
 import functools
-import warnings
 
-import networkx as nx
 import sympy
 from ordered_set import OrderedSet
 
@@ -19,6 +17,7 @@ from dace.config import Config
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.transformation.passes import analysis as ap
 from dace.transformation.passes import gpu_shared_memory
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import BARRIER_CALLS, calls_in_kernel
 
 
 def gpu_runtime_code(
@@ -207,41 +206,28 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
     )
 
 
-def compute_pool_release(top_sdfg: SDFG, pool_release: dict) -> bool:
-    """Record in ``pool_release`` where each pooled array is last used and released, as
-    ``(sdfg, name) -> (state, terminator nodes)``; an empty terminator set means the end of the state.
+def pool_release_states(top_sdfg: SDFG) -> dict[tuple[SDFG, str], SDFGState]:
+    """The last state that uses each pooled array of lifetime ``Global``, after which the host releases it.
 
-    :returns: whether any SDFG in the hierarchy has pooled arrays.
+    An array without such a state, such as one that a loop uses in every iteration, is not in the result. It is freed at
+    the end of its lifetime. A persistent array lives on across calls, and an external one is not ours to free.
     """
-    has_pool = False
-    reachability = access_nodes = None
+    released: dict[tuple[SDFG, str], SDFGState] = {}
+    reachability = access_states = None
     for sdfg in top_sdfg.all_sdfgs_recursive():
-        pooled = pooled_transients(sdfg)
+        pooled = [a for a in pooled_transients(sdfg) if sdfg.arrays[a].lifetime is dtypes.AllocationLifetime.Global]
         if not pooled:
             continue
-        has_pool = True
-        # Only a program-long array is released early: a persistent one lives on across calls, and an external
-        # one is not ours to free
-        pooled = OrderedSet(a for a in pooled if sdfg.arrays[a].lifetime is dtypes.AllocationLifetime.Global)
         if reachability is None:
             reachability = ap.StateReachability().apply_pass(top_sdfg, {})
-            access_nodes = ap.FindAccessStates().apply_pass(top_sdfg, {})
-        record_pool_releases(sdfg, pooled, reachability[sdfg.cfg_id], access_nodes[sdfg.cfg_id], pool_release)
-    return has_pool
-
-
-def record_pool_releases(
-    sdfg: SDFG, pooled: OrderedSet, reachable: dict, access_sets: dict, pool_release: dict
-) -> None:
-    """Release every array of ``pooled`` after the last state that accesses it. An array without such
-    a state, such as one that a loop uses in every iteration, is freed at the end of its lifetime."""
-    for state in sdfg.states():
-        # A state in a loop reaches itself
-        last_state_arrays = OrderedSet(
-            s for s in access_sets if s in pooled and state in access_sets[s] and not access_sets[s] & reachable[state]
-        )
-        for aname in last_state_arrays:
-            pool_release[(sdfg, aname)] = release_point(state, aname)
+            access_states = ap.FindAccessStates().apply_pass(top_sdfg, {})
+        for name in pooled:
+            users = access_states[sdfg.cfg_id].get(name, ())
+            # A state in a loop reaches itself
+            last = [state for state in users if not users & reachability[sdfg.cfg_id][state]]
+            for state in last:
+                released[(sdfg, name)] = state
+    return released
 
 
 def pooled_transients(sdfg: SDFG) -> OrderedSet:
@@ -249,20 +235,6 @@ def pooled_transients(sdfg: SDFG) -> OrderedSet:
         aname
         for aname, arr in sdfg.arrays.items()
         if isinstance(arr, (dt.Array, dt.Scalar, dt.Structure)) and arr.pool is True and arr.transient
-    )
-
-
-def release_point(state: SDFGState, aname: str) -> tuple[SDFGState, OrderedSet]:
-    """Where a pooled array last used in ``state`` is released: after the nodes reading the access node that
-    every other access of it reaches, or, without one or inside a scope, at the end of the state."""
-    ans = [an for an in state.data_nodes() if an.data == aname]
-    terminator = next(
-        (an1 for an1 in ans if all(nx.has_path(state.nx, an2, an1) for an2 in ans if an2 is not an1)), None
-    )
-    if terminator is None or state.entry_node(terminator) is not None:
-        return state, OrderedSet()
-    return state, OrderedSet(
-        state.exit_node(e.dst) if isinstance(e.dst, nodes.EntryNode) else e.dst for e in state.out_edges(terminator)
     )
 
 
@@ -372,70 +344,7 @@ def dynamic_shared_memory_request(kernel_name: str, static_bytes: int, dynsmem_s
     return request
 
 
-def detected_chiplet_count(backend: str) -> int:
-    """
-    Returns the number of chiplets of the GPU of this machine, or 1 if it cannot be determined.
-
-    Called when the ``compiler.cuda.chiplet_number`` configuration entry is left at its default of 0,
-    which means that the number of chiplets has not been configured by the user. A detected number is
-    written back to that entry, so that the rest of the process sees the number the code is generated
-    for. Only the HIP backend is queried, chiplets being a feature of AMD GPUs, and a failure to
-    determine the number leaves the entry alone and disables the distribution.
-    """
-    if backend != "hip":
-        return 1
-    chiplets = common.get_gpu_chiplet_count()
-    if chiplets is None:
-        return 1
-    Config.set("compiler", "cuda", "chiplet_number", value=chiplets)
-    return chiplets
-
-
-def chiplet_count(
-    kernelmap_entry: nodes.MapEntry,
-    backend: str,
-) -> int:
-    """
-    Returns the number of chiplets (XCDs on AMD GPUs) the grid of the given kernel is distributed over,
-    or 1 if the distribution does not apply to it.
-
-    The distribution pads the first grid dimension to a multiple of the number of chiplets and permutes
-    it within itself, leaving the second and third grid dimensions untouched. It therefore applies to
-    kernels of any dimensionality. Kernels whose map has the
-    ``allow_chiplet_threadblock_distribution`` property set to False are left alone as well.
-
-    The number of chiplets comes from the ``compiler.cuda.chiplet_number`` configuration entry, whose
-    default of 0 means that it is detected automatically (see ``detected_chiplet_count``).
-
-    :param kernelmap_entry: Entry node of the kernel map.
-    :param backend: The GPU backend the code is generated for.
-    """
-    chiplets = int(Config.get("compiler", "cuda", "chiplet_number"))
-    if chiplets < 0:
-        raise ValueError(
-            f"Invalid number of chiplets ({chiplets}) configured. Modify the "
-            "`compiler.cuda.chiplet_number` configuration entry to a positive number, or to 0 "
-            "to detect the number of chiplets of the GPU automatically."
-        )
-
-    # A kernel that opts out of the distribution gets no diagnostics and no chiplet query
-    if not kernelmap_entry.map.allow_chiplet_threadblock_distribution:
-        return 1
-    if chiplets == 0:
-        chiplets = detected_chiplet_count(backend)
-    if chiplets == 1:
-        return 1
-
-    if backend != "hip":
-        warnings.warn(
-            f'`compiler.cuda.chiplet_number` is set to {chiplets}, but the "{backend}" backend '
-            "targets GPUs without chiplets. Distributing the grid over chiplets relies on the "
-            "round-robin thread-block scheduling of multi-chiplet AMD GPUs."
-        )
-    return chiplets
-
-
-def distribute_over_chiplets(kernelmap_entry: nodes.MapEntry, grid_size: list, chiplets: int) -> tuple[list, int]:
+def distribute_over_chiplets(grid_size: list, chiplets: int) -> tuple[list, int]:
     """
     Pads the first grid dimension for ``chiplets`` chiplets, returning the new grid and the number of blocks of
     that dimension every chiplet owns (1 and the grid unchanged without a distribution).
@@ -448,16 +357,10 @@ def distribute_over_chiplets(kernelmap_entry: nodes.MapEntry, grid_size: list, c
     ``ceil(grid_size[0] / chiplets)`` blocks of the first dimension (see ``kernel_index_definitions``), together
     with the whole of the other dimensions.
     """
-    if chiplets <= 1:
+    if chiplets == 1:
         return grid_size, 1
     chunk = symbolic.int_ceil(grid_size[0], chiplets)
-    padded = [chunk * chiplets] + grid_size[1:]
-    if Config.get_bool("debugprint"):
-        print(
-            f'Distributing the grid of kernel "{kernelmap_entry.map.label}" over {chiplets} chiplets, adjusting '
-            f"its size from {grid_size} to {padded}."
-        )
-    return padded, chunk
+    return [chunk * chiplets] + grid_size[1:], chunk
 
 
 def splits_blocks(backend: str, index_type: dtypes.typeclass, grid_size: list, block_size: list) -> bool:
@@ -481,10 +384,8 @@ def split_grid(grid_dims: list, block_dims: list) -> tuple[str, str]:
     return code, "__dace_row, int_ceil(__dace_blocks, __dace_row), 1"
 
 
-def kernel_block_index(
-    i: int, block_dims: list, per_thread: bool, chiplets: int, chunk, split_blocks: bool, index_type: dtypes.typeclass
-) -> str:
-    """The block (and, ``per_thread``, thread) index a kernel map's dimension ``i < 3`` is computed from."""
+def kernel_block_index(i: int, chiplets: int, chunk, split_blocks: bool, index_type: dtypes.typeclass) -> str:
+    """The block index a kernel map's dimension ``i < 3`` is computed from."""
     if i == 0:
         bidx_x = _widen_register("blockIdx.x", index_type)
         if split_blocks:
@@ -501,25 +402,17 @@ def kernel_block_index(
             block_expr = "((%s %% %d) * %s + %s / %d)" % (bidx_x, chiplets, _topy(chunk), bidx_x, chiplets)
     else:
         block_expr = _widen_register("blockIdx.%s" % _named_idx(min(i, 2)), index_type)
-    # A fixed number of threads per block, without a thread-block map, offsets by the thread index
-    if per_thread:
-        block_expr = "(%s * %s + threadIdx.%s)" % (block_expr, _topy(block_dims[i]), _named_idx(i))
     return block_expr
 
 
 def kernel_index_definitions(
     kernel_map: nodes.Map,
-    block_dims: list,
-    per_thread: bool,
     chiplets: int,
     chunk,
     split_blocks: bool,
     index_types: dict[str, dtypes.typeclass],
 ) -> list[tuple[str, str]]:
-    """``(parameter, expression)`` for every parameter of a kernel map, from the block and thread indices.
-
-    :param per_thread: The kernel has no thread-block map, so every thread handles one iteration.
-    """
+    """``(parameter, expression)`` for every parameter of a kernel map, from the block indices."""
     krange = subsets.Range(kernel_map.range[::-1])
     kdims = krange.size()
     dsym = [symbolic.symbol("__DAPB%d" % i, nonnegative=True, integer=True) for i in range(len(krange))]
@@ -527,9 +420,7 @@ def kernel_index_definitions(
     result = []
     # First three dimensions are evaluated directly
     for i in range(min(len(krange), 3)):
-        block_expr = kernel_block_index(
-            i, block_dims, per_thread, chiplets, chunk, split_blocks, index_types[kernel_map.params[-i - 1]]
-        )
+        block_expr = kernel_block_index(i, chiplets, chunk, split_blocks, index_types[kernel_map.params[-i - 1]])
         # Delinearize third dimension if necessary
         if i == 2 and len(krange) > 3:
             block_expr = f"({block_expr} / ({_topy(functools.reduce(sympy.Mul, kdims[3:], 1))}))"
@@ -537,8 +428,6 @@ def kernel_index_definitions(
     # Delinearize beyond the third dimension: true dim i = z / ('*'.join(kdims[i+1:])) % kdims[i]
     for i in range(3, len(krange)):
         block_expr = _widen_register("blockIdx.z", index_types[kernel_map.params[-i - 1]])
-        if per_thread:
-            block_expr = "(%s * %s + threadIdx.z)" % (block_expr, _topy(block_dims[2]))
         block_expr = "((%s / (%s)) %% (%s))" % (
             block_expr,
             _topy(functools.reduce(sympy.Mul, kdims[i + 1 :], 1)),
@@ -548,48 +437,9 @@ def kernel_index_definitions(
     return result
 
 
-def kernel_grid_conditions(kernel_map: nodes.Map, block_dims: list, chiplets: int, split_blocks: bool) -> list[str]:
-    """One condition per parameter (empty if always true) that masks the out-of-range threads of the trailing
-    blocks of a kernel without a thread-block map, e.g. ``i >= 0 && i < N``."""
-    krange = subsets.Range(kernel_map.range[::-1])
-    dsym = [symbolic.symbol("__DAPB%d" % i, nonnegative=True, integer=True) for i in range(len(krange))]
-    dsym_end = [d + bs - 1 for d, bs in zip(dsym, block_dims)]
-    conditions = []
-    for i, (v, minel, maxel) in enumerate(zip(kernel_map.params[::-1], krange.min_element(), krange.max_element())):
-        terms = []
-        # Optimize conditions if they are always true
-        if i >= 3 or (dsym[i] >= minel) != True:
-            terms.append("%s >= %s" % (v, _topy(minel)))
-        # A distributed or split first dimension is padded, so its trailing blocks always have to be masked out
-        if (
-            i >= 3
-            or ((chiplets > 1 or split_blocks) and i == 0)
-            or ((dsym_end[i] < maxel) != False and not symbolic.is_multiple(dsym_end[i], block_dims[i]))
-            or (block_dims[i] > maxel) == True
-        ):
-            terms.append("%s < %s" % (v, _topy(maxel + 1)))
-        conditions.append(" && ".join(terms))
-    return conditions
-
-
 def chiplet_padding_condition(kernel_map: nodes.Map) -> str:
-    """Masks the blocks the chiplet padding adds beyond the first dimension of a kernel with a thread-block map."""
+    """Masks the blocks the chiplet padding adds beyond the first dimension of a kernel."""
     return "%s < %s" % (kernel_map.params[-1], _topy(subsets.Range(kernel_map.range[::-1]).max_element()[0] + 1))
-
-
-#: What the C++ code of a tasklet calls to make the blocks of a grid, or the threads of a block, wait for each other
-GRID_BARRIER_CALLS = ("this_grid().sync",)
-BARRIER_CALLS = ("__syncthreads", *GRID_BARRIER_CALLS)
-
-
-def calls_in_kernel(state: SDFGState, kernel: nodes.MapEntry, calls: tuple[str, ...]) -> bool:
-    """Whether a C++ tasklet of ``kernel`` contains one of ``calls``."""
-    return any(
-        isinstance(node, nodes.Tasklet)
-        and node.language == dtypes.Language.CPP
-        and any(call in node.code.as_string for call in calls)
-        for node, _ in state.scope_subgraph(kernel).all_nodes_recursive()
-    )
 
 
 def threads_communicate(state: SDFGState, kernel: nodes.MapEntry) -> bool:

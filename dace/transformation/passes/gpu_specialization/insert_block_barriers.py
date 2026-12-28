@@ -15,6 +15,7 @@ from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, Control
 from dace.transformation import gpu_helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import StateReachability
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import insert_sync_after
 
 #: Storage that the threads of a block see in common
 COMMON_STORAGES = (dtypes.StorageType.GPU_Shared, dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned)
@@ -136,7 +137,8 @@ class InsertBlockBarriers(ppl.Pass):
             elif continues:
                 unit = state.all_nodes_between(node, last) | {node, last} if last is not node else [node]
                 if touches_common_memory(unit, state):
-                    self.place_after(state, last)
+                    insert_sync_after(state, last, "sync_threads", SyncScope.BLOCK)
+                    self.placed += 1
 
     @staticmethod
     def nodes_after(state: SDFGState, node: nodes.Node, exit_node: nodes.ExitNode | None) -> OrderedSet:
@@ -195,12 +197,3 @@ class InsertBlockBarriers(ppl.Pass):
     @staticmethod
     def states_of(block: ControlFlowBlock) -> list[SDFGState]:
         return list(block.states()) if isinstance(block, AbstractControlFlowRegion) else [block]
-
-    def place_after(self, state: SDFGState, node: nodes.Node) -> None:
-        sync = Sync("sync_threads", scope=SyncScope.BLOCK)
-        successors = OrderedSet(state.successors(node))
-        state.add_node(sync)
-        for successor in successors:
-            state.add_nedge(sync, successor, Memlet())
-        state.add_nedge(node, sync, Memlet())
-        self.placed += 1

@@ -12,6 +12,8 @@ from dace import data, dtypes
 from dace.libraries.standard.helper import CURRENT_STREAM_NAME
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
+from dace.libraries.standard.nodes.sync import Sync, SyncScope
+from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
 
@@ -229,3 +231,28 @@ def classify_sdfg(sdfg: SDFG) -> NodeKind:
     """Where ``sdfg`` computes, folded over all its states."""
     # Control-flow code (loop and branch conditions) runs on the host but counts as neutral
     return fold_kinds(classify_state_top_level(state) for state in sdfg.states())
+
+
+#: What the C++ code of a tasklet calls to make the blocks of a grid, or the threads of a block, wait for each other
+GRID_BARRIER_CALLS = ("this_grid().sync",)
+BARRIER_CALLS = ("__syncthreads", *GRID_BARRIER_CALLS)
+
+
+def calls_in_kernel(state: SDFGState, kernel: nodes.MapEntry, calls: tuple[str, ...]) -> bool:
+    """Whether a C++ tasklet of ``kernel`` contains one of ``calls``."""
+    return any(
+        isinstance(node, nodes.Tasklet)
+        and node.language == dtypes.Language.CPP
+        and any(call in node.code.as_string for call in calls)
+        for node, _ in state.scope_subgraph(kernel).all_nodes_recursive()
+    )
+
+
+def insert_sync_after(state: SDFGState, node: nodes.Node, label: str, scope: SyncScope) -> None:
+    """Places a :class:`~dace.libraries.standard.nodes.sync.Sync` of ``scope`` between ``node`` and its successors."""
+    successors = OrderedSet(state.successors(node))
+    sync = Sync(label, scope=scope)
+    state.add_node(sync)
+    for successor in successors:
+        state.add_nedge(sync, successor, Memlet())
+    state.add_nedge(node, sync, Memlet())

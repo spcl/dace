@@ -13,7 +13,6 @@ from dace.codegen.targets.cuda import _named_idx
 from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
     chiplet_padding_condition,
     flat_thread_id,
-    kernel_grid_conditions,
     kernel_index_definitions,
     kernel_launch_qualifiers,
 )
@@ -115,7 +114,7 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
         callsite_stream: CodeIOStream,
     ):
 
-        with ScopeManager(cfg, dfg_scope, state_id, callsite_stream, brackets_on_enter=False) as scope_manager:
+        with ScopeManager(cfg, dfg_scope, state_id, callsite_stream) as scope_manager:
             scope_manager.open(prefix=self.kernel_signature(dfg_scope))
             # Device code cannot read a host ``constexpr`` array at file scope
             self.codegen._frame.generate_constants(sdfg, callsite_stream)
@@ -126,8 +125,6 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
 
             for var_name, expr in kernel_index_definitions(
                 kernel_spec.kernel_map,
-                kernel_spec.block_dims,
-                kernel_spec.per_thread,
                 kernel_spec.chiplets,
                 kernel_spec.chiplet_chunk,
                 kernel_spec.split_blocks,
@@ -136,16 +133,8 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
                 ctype = kernel_spec.index_types[var_name].ctype
                 callsite_stream.write(f"{ctype} {var_name} = {expr};", cfg, state_id, kernel_entry_node)
                 self._dispatcher.defined_vars.add(var_name, DefinedType.Scalar, ctype)
-            # Without a thread-block map every thread handles one iteration and masks the trailing blocks
-            if kernel_spec.per_thread:
-                conditions = kernel_grid_conditions(
-                    kernel_spec.kernel_map, kernel_spec.block_dims, kernel_spec.chiplets, kernel_spec.split_blocks
-                )
-            else:
-                padded = kernel_spec.chiplets > 1 or kernel_spec.split_blocks
-                conditions = [chiplet_padding_condition(kernel_spec.kernel_map)] if padded else []
-            for condition in filter(None, conditions):
-                scope_manager.open(condition=condition)
+            if kernel_spec.chiplets > 1 or kernel_spec.split_blocks:
+                scope_manager.open(condition=chiplet_padding_condition(kernel_spec.kernel_map))
 
             self.codegen._frame.allocate_arrays_in_scope(sdfg, cfg, kernel_entry_node, function_stream, callsite_stream)
 
@@ -178,6 +167,7 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
     ):
 
         with ScopeManager(cfg, dfg_scope, state_id, callsite_stream) as scope_manager:
+            scope_manager.open()
             node = dfg_scope.source_nodes()[0]
             scope_map = node.map
             kernel_block_dims = self._current_kernel_spec.block_dims
@@ -246,6 +236,7 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
     ):
 
         with ScopeManager(cfg, dfg_scope, state_id, callsite_stream) as scope_manager:
+            scope_manager.open()
             kernel_spec = self._current_kernel_spec
             block_dims = kernel_spec.block_dims
             warpSize = common.gpu_warp_size()
@@ -386,20 +377,15 @@ class ScopeManager:
         dfg_scope: ScopeSubgraphView,
         state_id: int,
         callsite_stream: CodeIOStream,
-        brackets_on_enter: bool = True,
     ):
         self.cfg = cfg
         self.state_id = state_id
         self.callsite_stream = callsite_stream
-        self.brackets_on_enter = brackets_on_enter
         self.opened = 0
         self.entry_node = dfg_scope.source_nodes()[0]
         self.exit_node = dfg_scope.sink_nodes()[0]
 
     def __enter__(self):
-        """Open a bracket when ``brackets_on_enter`` is set (the default)."""
-        if self.brackets_on_enter:
-            self.open()
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):

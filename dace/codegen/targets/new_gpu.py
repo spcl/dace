@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """New GPU code generator: emits kernels, streams, and host glue for GPU SDFGs."""
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from ordered_set import OrderedSet
 
@@ -22,14 +22,9 @@ from dace.codegen.targets.cuda import _DYNAMIC_SHARED_MEMORY_SYMBOL, CUDACodeGen
 from dace.codegen.targets.gpu_data_streams import allocate_data_stream, deallocate_data_stream, mark_device_queues
 from dace.codegen.targets.new_gpu_helpers.gpu_utils import (
     assigned_stream_expr,
-    generate_sync_debug_call,
     num_gpu_streams,
 )
 from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
-    GRID_BARRIER_CALLS,
-    calls_in_kernel,
-    chiplet_count,
-    compute_pool_release,
     distribute_over_chiplets,
     dynamic_map_input_args,
     dynamic_shared_memory_request,
@@ -37,6 +32,8 @@ from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
     location_condition,
     location_index_exprs,
     plan_shared_memory,
+    pool_release_states,
+    pooled_transients,
     reset_shared_code,
     split_grid,
     splits_blocks,
@@ -48,7 +45,6 @@ from dace.codegen.targets.new_gpu_helpers.scope_strategies import (
     ThreadBlockScopeGenerator,
     WarpScopeGenerator,
 )
-from dace.config import Config
 from dace.frontend import operations
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
@@ -59,6 +55,7 @@ from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 from dace.transformation import gpu_helpers
 from dace.transformation.passes import gpu_shared_memory
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUCodegenPreprocessPipeline
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GRID_BARRIER_CALLS, calls_in_kernel
 from dace.transformation.passes.gpu_specialization.insert_block_barriers import InsertBlockBarriers
 
 if TYPE_CHECKING:
@@ -118,10 +115,8 @@ class NewGPUCodeGen(TargetCodeGenerator):
 
         self._global_sdfg: SDFG = sdfg
 
-        self.pool_release: dict[tuple[SDFG, str], tuple[SDFGState, set[nodes.Node]]] = {}
-        # Every pooled array released early, which the end of its lifetime must not free again
-        self.pool_released_early: set[tuple[SDFG, str]] = OrderedSet()
-        self.has_pool = False
+        # The state after which each pooled array is released early. The end of its lifetime must not free it again
+        self.pool_release: dict[tuple[SDFG, str], SDFGState] = {}
         # Read by the CPU codegen of a calling codegen; this one passes no extra nested-SDFG arguments
         self.extra_nsdfg_args: list[tuple[str, str, str]] = []
 
@@ -143,7 +138,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
 
         self._current_kernel_spec: KernelSpec | None = None
         self._num_gpu_streams: int = 0
-        self._kernel_dimensions_map: dict[nodes.MapEntry, tuple[list, list]] = {}
         self._kernel_arglists: dict[nodes.MapEntry, dict[str, dt.Data]] = {}
 
     def preprocess(self, sdfg: SDFG):
@@ -171,11 +165,8 @@ class NewGPUCodeGen(TargetCodeGenerator):
                 )
         # Streams popped on the device become work queues, which every use must agree on
         mark_device_queues(sdfg)
-        pipeline_results: dict[str, Any] = {}
-        GPUCodegenPreprocessPipeline().apply_pass(sdfg, pipeline_results)
+        GPUCodegenPreprocessPipeline().apply_pass(sdfg, {})
         self._globalcode.write(plan_shared_memory(sdfg))
-
-        self._kernel_dimensions_map = pipeline_results.get("AddThreadBlockMaps") or {}
 
         # Library-node expansion adds new nested SDFGs with new cfg_ids; re-seed
         # the framecode's symbol/constant cache so lookups succeed for them.
@@ -188,9 +179,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
         # Its barriers come after the pipeline expanded the library nodes
         sdfg.expand_library_nodes(recursive=True)
 
-        if compute_pool_release(sdfg, self.pool_release):
-            self.has_pool = True
-        self.pool_released_early = OrderedSet(self.pool_release)
+        self.pool_release = pool_release_states(sdfg)
 
         shared_transients = {}
         for state, node, defined_syms in sdutil.traverse_sdfg_with_defined_symbols(sdfg, recursive=True):
@@ -425,16 +414,9 @@ class NewGPUCodeGen(TargetCodeGenerator):
         dimcheck = " || ".join(single_dimchecks)
 
         if dimcheck:
-            emptygrid_warning = ""
-            if Config.get("debugprint") == "verbose" or Config.get_bool("compiler", "cuda", "syncdebug"):
-                emptygrid_warning = (
-                    f'printf("Warning: Skipping launching kernel \\"{kernel_name}\\" due to an empty grid.\\n");'
-                )
-
             self._localcode.write(
                 f"""
                     if ({dimcheck}) {{
-                        {emptygrid_warning}
                         return;
                     }}""",
                 cfg,
@@ -467,7 +449,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
         )
 
         self._localcode.write(f'DACE_KERNEL_LAUNCH_CHECK(__err, "{kernel_name}", {gdims}, {bdims});\n')
-        self._localcode.write(generate_sync_debug_call())
 
         self._localcode.write("}", cfg, state_id, scope_entry)
 
@@ -522,7 +503,9 @@ class NewGPUCodeGen(TargetCodeGenerator):
             code = self.block_accumulate_code(sdfg, cfg.state(state_id), edge, src_node, dst_node)
             callsite_stream.write(code, cfg, state_id, [src_node, dst_node])
             return
-        self._cpu_codegen.copy_memory(sdfg, cfg, dfg, state_id, src_node, dst_node, edge, None, callsite_stream)
+        self._cpu_codegen.copy_memory(
+            sdfg, cfg, dfg, state_id, src_node, dst_node, edge, function_stream, callsite_stream
+        )
 
     def block_accumulate_code(
         self,
@@ -565,7 +548,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
         A state is claimed when it holds a pooled allocation that still needs to be released,
         or when code generation is already inside a device-side kernel.
         """
-        return any(s is state for s, _ in self.pool_release.values()) or self._in_device_code
+        return state in self.pool_release.values() or self._in_device_code
 
     def node_dispatch_predicate(self, sdfg, state, node):
         """Return True iff ``node`` should be emitted by this codegen.
@@ -590,9 +573,8 @@ class NewGPUCodeGen(TargetCodeGenerator):
 
         # Release the pooled arrays this state uses last. Its kernels may still run, so the release goes to the stream.
         if not self._in_device_code:
-            handled_keys = OrderedSet()
             backend = self.backend
-            for (pool_sdfg, name), (pool_state, _) in self.pool_release.items():
+            for (pool_sdfg, name), pool_state in self.pool_release.items():
                 if (pool_sdfg is not sdfg) or (pool_state is not state):
                     continue
 
@@ -606,13 +588,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
                 callsite_stream.write(
                     f"DACE_GPU_CHECK({backend}FreeAsync({ptrname}, {assigned_stream_expr(user)}));\n", pool_sdfg
                 )
-                callsite_stream.write(generate_sync_debug_call())
-
-                handled_keys.add((pool_sdfg, name))
-
-            # Removed after the iteration over the dict
-            for key in handled_keys:
-                del self.pool_release[key]
 
         for instr in self._frame._dispatcher.instrumentation.values():
             if instr is not None:
@@ -711,7 +686,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
     ):
 
         tasklet: nodes.Tasklet = node
-        with ScopeManager(cfg, dfg, state_id, callsite_stream, brackets_on_enter=False) as scope_manager:
+        with ScopeManager(cfg, dfg, state_id, callsite_stream) as scope_manager:
             # ``location`` guards run the tasklet on a specific slice of threads/warps/blocks.
             for name, index_expr in location_index_exprs(self._current_kernel_spec.block_dims):
                 if name in tasklet.location:
@@ -893,7 +868,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
                 state_id,
                 node,
             )
-            allocation_stream.write(generate_sync_debug_call())
         else:
             allocation_stream.write(
                 f"DACE_GPU_CHECK({self.backend}Malloc((void**)&{dataname}, {arrsize_malloc}));\n", cfg, state_id, node
@@ -1005,8 +979,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
 
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
             if nodedesc.pool:
-                # Frees pooled arrays not in ``pool_released_early``; generate_state frees the others
-                if (sdfg, node.data) not in self.pool_released_early:
+                if (sdfg, node.data) not in self.pool_release:  # generate_state frees the others
                     gpu_stream = assigned_stream_expr(node)
                     callsite_stream.write(
                         f"DACE_GPU_CHECK({self.backend}FreeAsync({dataname}, {gpu_stream}));\n", cfg, state_id, node
@@ -1028,7 +1001,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
             self._frame,
             self._global_sdfg,
             self.backend,
-            self.has_pool,
+            any(pooled_transients(nested) for nested in self._global_sdfg.all_sdfgs_recursive()),
             self._initcode,
             self._exitcode,
             self._globalcode.getvalue(),
@@ -1153,18 +1126,14 @@ class KernelSpec:
 
         cudaCodeGen._in_device_code = restore_in_device_code
 
-        self.grid_dims, self.block_dims = cudaCodeGen._kernel_dimensions_map[kernel_map_entry]
-        # Without a thread-block map, a kernel's own map spans the threads rather than the blocks
-        self.per_thread: bool = not any(
-            m.schedule == dtypes.ScheduleType.GPU_ThreadBlock
-            for m, _ in gpu_helpers.gpu_scope_maps(kernel_parent_state.scope_subgraph(kernel_map_entry))
+        dimensions = gpu_helpers.kernel_dimensions(
+            kernel_map_entry, kernel_parent_state.scope_subgraph(kernel_map_entry)
         )
-        #: Whether the blocks of the grid wait for each other. Then the device must hold all of them, so none is added.
+        self.grid_dims, self.block_dims = dimensions.grid_size, dimensions.block_size
+        #: Whether the blocks of the grid wait for each other. Then the device must hold all of them.
         self.synchronizes_grid: bool = calls_in_kernel(kernel_parent_state, kernel_map_entry, GRID_BARRIER_CALLS)
-        self.chiplets: int = 1 if self.synchronizes_grid else chiplet_count(kernel_map_entry, cudaCodeGen.backend)
-        self.grid_dims, self.chiplet_chunk = distribute_over_chiplets(
-            kernel_map_entry, list(self.grid_dims), self.chiplets
-        )
+        self.chiplets: int = self.kernel_map.gpu_chiplets
+        self.grid_dims, self.chiplet_chunk = distribute_over_chiplets(list(self.grid_dims), self.chiplets)
         self.index_types: dict[str, dtypes.typeclass] = common.gpu_map_index_types(
             sdfg, kernel_parent_state, kernel_map_entry
         )

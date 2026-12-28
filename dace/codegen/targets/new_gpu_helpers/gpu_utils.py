@@ -1,17 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Helpers of the new GPU codegen."""
 
-from dace import Config
 from dace.codegen import common
 from dace.sdfg import SDFG, nodes
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GPU_STREAM_ARRAY
-
-
-def generate_sync_debug_call() -> str:
-    if not Config.get_bool("compiler", "cuda", "syncdebug"):
-        return ""
-    backend: str = common.get_gpu_backend()
-    return f"DACE_GPU_CHECK({backend}GetLastError());\nDACE_GPU_CHECK({backend}DeviceSynchronize());\n"
 
 
 def assigned_stream_expr(node: nodes.Node) -> str:
