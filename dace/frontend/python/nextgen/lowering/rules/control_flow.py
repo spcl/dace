@@ -120,6 +120,9 @@ def _python_object_in(test: ast.expr, state: LoweringState) -> str | None:
     """
     elements = {id(node.value) for node in ast.walk(test) if isinstance(node, (ast.Subscript, ast.Attribute))}
     elements.update(id(each) for node in ast.walk(test) if isinstance(node, ast.Call) for each in node.args)
+    for node in ast.walk(test):  # ``array is None`` is a null test in generated code
+        if isinstance(node, ast.Compare) and all(isinstance(each, (ast.Is, ast.IsNot)) for each in node.ops):
+            elements.update(id(each) for each in (node.left, *node.comparators))
     for node in ast.walk(test):
         binding = state.context.resolve(node.id) if isinstance(node, ast.Name) else None
         descriptor = state.context.containers.get(binding.container) if binding is not None else None

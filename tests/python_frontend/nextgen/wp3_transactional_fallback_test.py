@@ -38,7 +38,8 @@ def _compare(function, *args, strict=True):
         for left, right in zip(*values):
             np.testing.assert_allclose(np.squeeze(right), left)
     for left, right in zip(expected_args, actual_args):
-        np.testing.assert_allclose(right, left)
+        if left is not None:
+            np.testing.assert_allclose(right, left)
     return [str(each.message) for each in caught if "creating callback" in str(each.message)]
 
 
@@ -391,6 +392,17 @@ def test_array_identity():
         return r
 
     assert not _compare(program, np.ones(3))
+
+
+def test_none_test_of_optional_array():
+    def program(field: dace.float64[4] | None, A: dace.float64[4]):
+        if field is None:
+            A[:] = 1
+        elif field is not None and A[0] > 2:
+            A[:] = field
+
+    for field, first in ((None, 0.0), (np.arange(4.0), 3.0), (np.arange(4.0), 0.0)):
+        assert not _compare(program, field, np.full(4, first))
 
 
 def test_size_of_boolean_selection():
