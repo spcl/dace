@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 A record of programs in which the classic frontend does not behave as Python and NumPy do. This frontend must run all of
-them correctly, or reject them (see ``REJECTED``). ``doc/frontend/differences.rst`` describes them for users.
+them correctly. ``doc/frontend/differences.rst`` describes them for users.
 
 ``python classic_differences_test.py`` prints the outcome of each program with both frontends.
 """
@@ -617,14 +617,10 @@ def outcome(function: Callable) -> str:
     return "correct" if is_same and all(same(values[name], expected_values[name]) for name in values) else "wrong"
 
 
-#: Programs that this frontend rejects with an error message, as they are not possible in a compiled program
-REJECTED = [boolean_selection]
-
-
 @pytest.mark.parametrize("function", ALL, ids=lambda function: function.__name__)
 def test_behaves_as_python(function, monkeypatch):
     monkeypatch.setenv("DACE_frontend_use_nextgen", "1")
-    assert outcome(function) == ("rejected" if function in REJECTED else "correct")
+    assert outcome(function) == "correct"
 
 
 if __name__ == "__main__":

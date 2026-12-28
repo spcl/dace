@@ -18,11 +18,9 @@ produced, not just that something lowered.
 """
 
 import numpy as np
-import pytest
 
 import dace
 from dace.frontend.python import nextgen
-from dace.frontend.python.common import DaceSyntaxError
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 M = dace.symbol("M")
@@ -370,57 +368,56 @@ def test_masked_accumulation():
     np.testing.assert_allclose(A, expected)
 
 
-def test_masked_read_lowers_but_cannot_be_returned():
+def _return_callback(program) -> tn.PythonCallbackNode:
+    """The callback that returns an array whose size the caller does not know."""
+    tree = nextgen.parse_program(program)
+    (callback,) = [node for node in tree.preorder_traversal() if isinstance(node, tn.PythonCallbackNode)]
+    return callback
+
+
+def test_masked_read_is_returned_as_an_object():
     """
-    ``A[mask] + 1.0`` has a result length known only at runtime. It lowers --
-    the mask is gathered into a symbolically sized container first, and the
-    computation runs over that -- but the result cannot cross the program
-    boundary, because a compiled program's caller allocates the return value
-    before the call. Refused by name; see ``boolean_gather_test.py`` for the
-    forms that do work (consuming it inside the same program).
+    ``A[mask] + 1.0`` has a result length known only at runtime. The program
+    computes it, but a compiled program's caller allocates the return value
+    before the call, so a callback returns the result as a Python object.
     """
 
     @dace.program
     def program(A: dace.float64[20, 30], mask: dace.bool[20, 30]):
         return A[mask] + 1.0
 
-    with pytest.raises(DaceSyntaxError, match="only known while the program runs"):
-        nextgen.parse_program(program)
+    assert "only known while the program runs" in _return_callback(program).reason
+    A = np.random.rand(20, 30)
+    assert np.array_equal(program(A, A > 0.5), A[A > 0.5] + 1.0)
 
 
-def test_refusal_names_the_source_expression_not_the_temporary():
+def test_reason_names_the_source_expression_not_the_temporary():
     """
-    The refusal above is only useful if the reader can tell *which* expression
-    it is about. Canonicalization hoists ``A[A > 15]`` into ``__anf0 = A > 15;
-    __anf1 = A[__anf0]``, and the message used to name ``__anf1`` (sized by
-    ``__nnz170``) -- two generated names with no way back to the program text.
-    Provenance recorded at the hoist resolves them, transitively, so nested
-    temporaries render as what the user wrote rather than as each other.
+    The reason of the callback names the expression of the user.
+    Canonicalization hoists ``A[A > 15]`` into ``__anf0 = A > 15; __anf1 =
+    A[__anf0]``. Provenance recorded at the hoist resolves these names,
+    transitively, so nested temporaries render as what the user wrote.
     """
 
     @dace.program
     def program(A: dace.float64[20, 30]):
         return A[A > 15]
 
-    with pytest.raises(DaceSyntaxError) as raised:
-        nextgen.parse_program(program)
-    message = str(raised.value)
-    assert 'Cannot return "A[A > 15]"' in message
-    assert 'the number of elements "A > 15" selects' in message
-    assert "__anf" not in message and "__nnz" not in message
+    reason = _return_callback(program).reason
+    assert 'The size of "A[A > 15]"' in reason
+    assert 'the number of elements "A > 15" selects' in reason
+    assert "__anf" not in reason and "__nnz" not in reason
 
     @dace.program
     def nested(A: dace.float64[20, 30]):
         return np.sum(A[A > 15]) + A[A > 15]
 
-    with pytest.raises(DaceSyntaxError) as raised:
-        nextgen.parse_program(nested)
     # Two levels of hoisting deep: the outer temporary's recorded expression
     # mentions the inner ones, which resolve in turn.
-    assert 'Cannot return "numpy.sum(A[A > 15]) + A[A > 15]"' in str(raised.value)
+    assert 'The size of "numpy.sum(A[A > 15]) + A[A > 15]"' in _return_callback(nested).reason
 
 
-def test_refusal_inside_an_inlined_callee_names_the_callee_source():
+def test_reason_inside_an_inlined_callee_names_the_callee_source():
     """
     A callee is canonicalized by its own pipeline run, whose temporary names
     restart from zero, so the caller's name-keyed provenance must not answer
@@ -436,11 +433,9 @@ def test_refusal_inside_an_inlined_callee_names_the_callee_source():
     def program(A: dace.float64[20, 30]):
         return selector(A)
 
-    with pytest.raises(DaceSyntaxError) as raised:
-        nextgen.parse_program(program)
-    message = str(raised.value)
-    assert 'Cannot return "selector(A)"' in message
-    assert 'the number of elements "A > 15" selects' in message
+    reason = _return_callback(program).reason
+    assert 'The size of "selector(A)"' in reason
+    assert 'the number of elements "A > 15" selects' in reason
 
 
 # --- The boundary with scalar indirection
@@ -493,8 +488,8 @@ if __name__ == "__main__":
     test_write_broadcasts_the_value()
     test_masked_write()
     test_masked_accumulation()
-    test_masked_read_lowers_but_cannot_be_returned()
-    test_refusal_names_the_source_expression_not_the_temporary()
-    test_refusal_inside_an_inlined_callee_names_the_callee_source()
+    test_masked_read_is_returned_as_an_object()
+    test_reason_names_the_source_expression_not_the_temporary()
+    test_reason_inside_an_inlined_callee_names_the_callee_source()
     test_scalar_indirection_still_lowers()
     test_mixed_indexing_does_not_raise_syntaxerror()

@@ -47,7 +47,6 @@ import pytest
 import dace
 from dace.config import Config
 from dace.frontend.python import nextgen
-from dace.frontend.python.common import DaceSyntaxError
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 N = dace.symbol("N")
@@ -262,12 +261,11 @@ def test_boolean_gather_combined_with_integer_index_still_falls_back():
     assert _callbacks(tree)
 
 
-def test_returning_a_mask_gather_is_refused_with_the_reason():
+def test_returning_a_mask_gather():
     """
     A compiled program's caller allocates the return value before the call, so
-    a size only known mid-call cannot cross that boundary. Refused as a hard
-    error rather than a callback: a callback would have to write the same
-    unallocatable ``__return``.
+    a size only known mid-call cannot cross that boundary. The elements are
+    selected without a callback, and only returned by one.
     """
 
     @dace.program
@@ -275,8 +273,11 @@ def test_returning_a_mask_gather_is_refused_with_the_reason():
         B = A[mask]
         return B
 
-    with pytest.raises(DaceSyntaxError, match="only known while the program runs"):
-        nextgen.parse_program(program)
+    tree = nextgen.parse_program(program)
+    assert sum(isinstance(node, tn.PythonCallbackNode) for node in tree.preorder_traversal()) == 1
+    A = np.random.rand(50)
+    for mask in (A > 0.5, A > 2, A > -1):
+        assert np.array_equal(program(A, mask), A[mask])
 
 
 if __name__ == "__main__":
@@ -294,4 +295,4 @@ if __name__ == "__main__":
     test_mask_on_one_dimension_written_as_an_expression()
     test_mask_covering_only_part_of_the_selected_region_falls_back()
     test_boolean_gather_combined_with_integer_index_still_falls_back()
-    test_returning_a_mask_gather_is_refused_with_the_reason()
+    test_returning_a_mask_gather()
