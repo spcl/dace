@@ -373,10 +373,12 @@ def replace_loop(
     parent.remove_node(loop)
 
 
-def neutral_extreme(numeric_type: type, op: dtypes.ReductionType) -> int | float:
-    """The neutral element of a Max (most negative value) or Min (most positive value) over ``numeric_type``."""
-    limits = np.finfo(numeric_type) if np.issubdtype(numeric_type, np.floating) else np.iinfo(numeric_type)
-    return numeric_type(limits.min if op == dtypes.ReductionType.Max else limits.max).item()
+def copy_element(state: SDFGState, source: nodes.AccessNode, index: Any, scalar: str) -> None:
+    """Copy ``source[index]`` into ``scalar``."""
+    memlet = mm.Memlet(
+        data=source.data, subset=subsets.Range([(index, index, 1)]), other_subset=subsets.Range([(0, 0, 1)])
+    )
+    state.add_edge(source, None, state.add_write(scalar), None, memlet)
 
 
 class ArgReductionLift:
@@ -1748,7 +1750,15 @@ class ArgReductionLift:
         # Reduce state replaces the loop.
         reduce_state = m.parent.add_state(m.loop.label + "_argmax")
         entry = reduce_state
-        if m.keeps_seed:
+        symbol_carrier = m.carrier_kind == "symbol"
+        iter_lo = self._seed_iteration(m, start) if symbol_carrier and not m.keeps_seed else start
+        if symbol_carrier and not m.keeps_seed:
+            # The fold starts at the seed iteration's element, as the loop does: a NaN there stays
+            entry = m.parent.add_state(m.loop.label + "_argmax_seed")
+            m.parent.add_edge(entry, reduce_state, dace.InterstateEdge())
+            first = self._gather_range(m, iter_lo, iter_lo)[0]
+            copy_element(entry, entry.add_read(m.input_array), first, out_name)
+        elif m.keeps_seed:
             entry = m.parent.add_state(m.loop.label + "_argmax_seed")
             m.parent.add_edge(entry, reduce_state, dace.InterstateEdge())
             if m.carrier_kind == "symbol":
@@ -1766,7 +1776,6 @@ class ArgReductionLift:
                 entry.add_edge(entry.add_read(out_name), None, seed, "_in", copy.deepcopy(memlet))
                 entry.add_edge(seed, "_out", entry.add_write(out_name), None, memlet)
         # Rebind symbol carriers after reduce; drop their pre-loop bind unless keeping the seed.
-        symbol_carrier = m.carrier_kind == "symbol"
         replace_loop(
             m.parent,
             m.loop,
@@ -1779,17 +1788,12 @@ class ArgReductionLift:
         read = reduce_state.add_read(m.input_array)
         write = reduce_state.add_write(out_name)
 
-        # ``identity=None`` folds the pre-loop init already on the same AccessNode into the WCR.
-        if symbol_carrier and not m.keeps_seed:
-            identity = neutral_extreme(sdfg.arrays[m.input_array].dtype.type, m.op)
-        else:
-            identity = None
-        node = Reduce(name=f"{m.loop.label}_argmax_reduce", wcr=extreme_wcr(m.op), axes=[0], identity=identity)
+        # ``identity=None`` folds the value already in the output into the WCR.
+        node = Reduce(name=f"{m.loop.label}_argmax_reduce", wcr=extreme_wcr(m.op), axes=[0], identity=None)
         node.add_in_connector("_in")
         node.add_out_connector("_out")
         reduce_state.add_node(node)
         # Slice in array-position space handles shifted gathers.
-        iter_lo = self._seed_iteration(m, start) if symbol_carrier and not m.keeps_seed else start
         pos_lo, pos_hi = self._gather_range(m, iter_lo, end)
         input_memlet = mm.Memlet(data=m.input_array, subset=subsets.Range([(pos_lo, pos_hi, m.stride)]))
         reduce_state.add_edge(read, None, node, "_in", input_memlet)
@@ -1899,10 +1903,13 @@ class ArgReductionLift:
         # Reduce over buf subsumes the pre-loop carrier seed.
         replace_loop(m.parent, m.loop, mat_state, reduce_state, drop=drop, bind=bind)
 
+        if symbol_carrier:
+            # A new output: the fold starts at the seed iteration's value, as the loop does
+            copy_element(mat_state, mat_state.sink_nodes()[0], 0, out_name)
         read = reduce_state.add_read(buf)
         write = reduce_state.add_write(out_name)
-        identity = neutral_extreme(arr_dtype.type, m.op)
-        node = Reduce(name=f"{m.loop.label}_argf_reduce", wcr=extreme_wcr(m.op), axes=[0], identity=identity)
+        # The seed is in the output already, a NaN that the fold must keep included
+        node = Reduce(name=f"{m.loop.label}_argf_reduce", wcr=extreme_wcr(m.op), axes=[0], identity=None)
         node.add_in_connector("_in")
         node.add_out_connector("_out")
         reduce_state.add_node(node)
