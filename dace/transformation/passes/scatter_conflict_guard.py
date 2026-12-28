@@ -128,7 +128,7 @@ def scatter_index_is_provably_injective(sdfg: SDFG, idx_name: str) -> bool:
        ``LoopRegion`` ``for j in range(0, M): idx[j] = a*j + b`` where ``M`` is the array's
        full extent, the write lands at the point ``[j]`` (so iterating ``j`` over ``[0, M)``
        covers every element), and the stored value is an affine function of ``j`` with a
-       non-zero integer leading coefficient. An affine map with ``a != 0`` over a contiguous
+       non-zero integer leading coefficient and an offset that holds still over the loop. An affine map with ``a != 0`` over a contiguous
        integer domain is injective, so the values are pairwise distinct.
 
     Anything outside these forms -- a parameter array (unknown contents), multiple or partial
@@ -204,7 +204,14 @@ def scatter_index_is_provably_injective(sdfg: SDFG, idx_name: str) -> bool:
     value_expr = finder.assignments.get(write.src_conn)
     if value_expr is None:
         return False
-    return value_is_injective_affine(value_expr, region.loop_variable)
+    if not value_is_injective_affine(value_expr, region.loop_variable):
+        return False
+    # ``b`` holds one value over the whole loop: no input of the tasklet, and no symbol the body assigns
+    offset = symbolic.affine_coefficients(str(value_expr), region.loop_variable)[1]
+    varying = write.src.in_connectors.keys() | {
+        name for e in region.all_interstate_edges() for name in e.data.assignments
+    }
+    return all(str(sym) in sdfg.symbols and str(sym) not in varying for sym in offset.free_symbols)
 
 
 def value_is_injective_affine(value_expr: str, loop_var: str) -> bool:

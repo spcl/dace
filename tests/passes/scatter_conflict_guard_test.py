@@ -46,6 +46,7 @@ def assert_cfg_list_matches_reset(sdfg: dace.SDFG) -> None:
 
 
 N = dace.symbol("N")
+M = dace.symbol("M")
 
 # TSVC scatter kernels (1-D, integer index ``ip``)
 
@@ -517,6 +518,25 @@ def test_strided_affine_producer_elides_guard():
     assert np.allclose(a, a_ref)
 
 
+# Reproducer (never remove): idx[j] = t + j with a data value t counted as distinct, so the scatter ran as a map with
+# no check at all (review versioning-scatter-2)
+def test_a_data_offset_plus_the_iterator_is_not_provably_injective():
+    @dace.program
+    def data_offset(out: dace.float64[M], off: dace.int64[N], x: dace.float64[N]):
+        idx = np.ndarray([N], dtype=np.int64)
+        t = 0
+        for j in range(N):
+            t = (t * 3 + off[j]) % 7
+            idx[j] = t + j
+        for i in range(N):
+            k = idx[i]
+            out[k] = x[i]
+
+    sdfg = data_offset.to_sdfg(simplify=True)
+    [name] = [n for n, desc in sdfg.arrays.items() if n.startswith("idx")]
+    assert not scatter_index_is_provably_injective(sdfg, name)
+
+
 def test_conflicting_param_idx_keeps_guard():
     """A parameter ``ip`` (unknown runtime contents) is NOT provably injective: the guard is
     kept, and with a permutation the guarded scatter is value-correct vs numpy."""
@@ -766,6 +786,7 @@ if __name__ == "__main__":
     test_tag_array_omitted_when_no_scatter_target_is_visible()
     test_affine_identity_producer_elides_guard()
     test_strided_affine_producer_elides_guard()
+    test_a_data_offset_plus_the_iterator_is_not_provably_injective()
     test_conflicting_param_idx_keeps_guard()
     test_non_injective_producer_not_provably_injective()
     test_constant_permutation_idx_is_injective()
