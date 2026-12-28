@@ -1280,6 +1280,37 @@ def _acc_used_outside_body(sdfg: SDFG, acc_name: str, body_state: SDFGState) -> 
     return False
 
 
+def read_later(loop: LoopRegion, name: str, body_state: SDFGState) -> bool:
+    """Whether anything that may run after an iteration of ``body_state`` reads the container ``name``: what follows
+    ``loop``, and all of a loop around it, whose next pass runs the code before ``loop`` again."""
+    block, region = loop, loop.parent_graph
+    while True:
+        if isinstance(region, ConditionalBlock):
+            block, region = region, region.parent_graph
+            continue
+        again = isinstance(region, LoopRegion)
+        later = list(region.nodes()) if again else [b for b in region.bfs_nodes(block) if b is not block]
+        edges = list(region.edges()) if again else [e for b in (block, *later) for e in region.out_edges(b)]
+        codes = list((region if again else block).get_meta_codeblocks())
+        for outer in later:
+            inner = [outer]
+            if not isinstance(outer, SDFGState):
+                inner += outer.all_control_flow_blocks()
+                edges += outer.all_interstate_edges()
+            for b in inner:
+                if not isinstance(b, SDFGState):
+                    codes += b.get_meta_codeblocks()
+                elif b is not body_state and any(n.data == name and is_read(b, n) for n in b.data_nodes()):
+                    return True
+        if any(name in e.data.read_symbols() for e in edges):
+            return True
+        if any(name in {str(s) for s in code.get_free_symbols()} for code in codes):
+            return True
+        if isinstance(region, SDFG):
+            return False
+        block, region = region, region.parent_graph
+
+
 def _find_carried_arrays(state: SDFGState, sdfg: SDFG, loop_var: str) -> list[str]:
     """Non-transient arrays read and written on loop_var-dependent subsets; descends into NestedSDFG maps."""
     arrays_with_carrier_subset: set = set()
@@ -2621,11 +2652,9 @@ def carrier_slices(loop: LoopRegion, sdfg: SDFG) -> list[tuple[str, OrderedSet]]
             if not reads_only_finished(state, slices[name], earlier, stores[earlier], loop_var):
                 return None
     written = [n for n in covered if isinstance(n, nodes.AccessNode) and is_written(state, n)]
-    # A carried array stored in two slices, or a transient whose value the code around the loop reads under this name
+    # A carried array stored in two slices, or a transient whose value later code reads under this name
     if any(
-        _acc_used_outside_body(sdfg, n.data, state)
-        if sdfg.arrays[n.data].transient
-        else sum(n in p for p in slices.values()) > 1
+        read_later(loop, n.data, state) if sdfg.arrays[n.data].transient else sum(n in p for p in slices.values()) > 1
         for n in written
     ):
         return None
