@@ -5,7 +5,7 @@ Canonicalization passes, which reduce a preprocessed Python AST to the Canonical
 
 :func:`default_passes` fixes the order, which matters:
 
-- :class:`RecognizeExplicitDataflow` runs first, so that no other pass rewrites the bodies of tasklets.
+- :class:`RecognizeExplicitDataflow` runs before all passes that change expressions, so that no other pass rewrites the bodies of tasklets.
 - :class:`DetectAccumulations` and :class:`NormalizeMapUpdates` precede the passes that move the read of ``b`` in
   ``b = b + x`` out of the statement.
 - :class:`DesugarStatements` and :class:`NormalizeLoops` leave fewer forms of statements for :class:`ANFTransform`,
@@ -39,6 +39,7 @@ from dace.frontend.python.nextgen.canonical.cpa import (
 from dace.frontend.python.nextgen.canonical.effects import is_settled, let, let_parts, may_have_effects
 from dace.frontend.python.nextgen.canonical.exits import extract_exits
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
+from dace.frontend.python.nextgen.semantics.calls import SYMBOLIC_INTRINSICS
 from dace.frontend.python.replacements.array_creation import index_grid
 
 _TERMINAL_STMTS = (ast.Break, ast.Continue, ast.Pass)
@@ -134,6 +135,33 @@ class _BodyTransformer:
         if isinstance(statement, CANONICAL_LEAVES):
             return statement
         return self._recurse(statement)
+
+
+class RenameHiddenFunctions:
+    """
+    Renames variables that are called and have the name of a function that DaCe knows without a module, such as ``sum``
+    or ``floor``. Lowering resolves such functions by name, and would otherwise call them instead of the variable.
+    """
+
+    name = "rename-hidden-functions"
+
+    def apply(self, tree: ast.FunctionDef, context) -> ast.FunctionDef:
+        nodes = [node for statement in tree.body for node in ast.walk(statement)]
+        called = {node.func.id for node in nodes if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+        assigned = {node.id for node in nodes if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+        # Only assignments can be renamed, unlike parameters, nested functions, and names in ``global`` statements
+        others = [node.arg for node in ast.walk(tree.args) if isinstance(node, ast.arg)]
+        others += [name for node in nodes if not isinstance(node, (ast.Name, ast.arg)) for name in _bound_names(node)]
+        names = {
+            name: ast.Name(context.fresh_name(f"__{name}_"), ast.Load())
+            for name in sorted(called & assigned - set(others))
+            if hasattr(builtins, name) or name in SYMBOLIC_INTRINSICS or oprepo.Replacements.get(name) is not None
+        }
+        if names:
+            tree.body = [_ScopedReplacer(names).visit(statement) for statement in tree.body]
+            ast.fix_missing_locations(tree)
+            context.hide_globals(tree)
+        return tree
 
 
 class RecognizeExplicitDataflow(_BodyTransformer):
@@ -1001,9 +1029,8 @@ class DesugarStatements(_BodyTransformer):
         statements: list[ast.stmt] = []
         temporaries: list[str] = []
         for element in value.elts:
-            temp = self.context.fresh_name("__unpack")
-            temporaries.append(temp)
-            statements.append(_assign(temp, element, statement))
+            statements += self._name_elements(element)
+            temporaries.append(statements[-1].targets[0].id)
 
         # Tuples of target expression, temporaries that it binds, and whether it binds a list
         bindings: list[tuple[ast.expr, list[str], bool]] = []
@@ -1028,6 +1055,19 @@ class DesugarStatements(_BodyTransformer):
                 bound = _name_load(temps[0], statement)
             statements.append(_located(ast.Assign(targets=[element], value=bound), statement))
         return statements
+
+    def _name_elements(self, value: ast.expr) -> list[ast.stmt]:
+        """
+        Assigns a value to a new name in the last statement. The elements of tuples and lists are assigned to names as
+        well, since the following assignments can change the variables that they refer to.
+        """
+        statements: list[ast.stmt] = []
+        if isinstance(value, (ast.Tuple, ast.List)):
+            for index, element in enumerate(value.elts):
+                if not isinstance(element, (ast.Constant, ast.Starred)):
+                    statements += self._name_elements(element)
+                    value.elts[index] = _name_load(statements[-1].targets[0].id, element)
+        return [*statements, _assign(self.context.fresh_name("__unpack"), value, value)]
 
     def _name_unpacked_targets(self, statement: ast.Assign) -> list[ast.stmt] | None:
         """
@@ -2257,6 +2297,7 @@ def _merge_opaque(first: OpaqueStmt, second: OpaqueStmt) -> OpaqueStmt:
 def default_passes() -> list[_BodyTransformer]:
     """Returns the canonicalization passes in the order in which they run."""
     return [
+        RenameHiddenFunctions(),
         RecognizeExplicitDataflow(),
         DetectAccumulations(),
         NormalizeMapUpdates(),

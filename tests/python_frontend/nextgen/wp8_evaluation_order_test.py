@@ -164,6 +164,7 @@ CASES = {
     "unpack_own_name": "def f(A):\n    b, A, c = A\n    return b, A, c",
     "unpack_index": "def f(A):\n    b = 0\n    A[b], b, c = [3, 2, 1]\n    return b",
     "unpack_order": "def f(A, B):\n    A[log(0)], A[log(1)], A[log(2)] = B",
+    "unpack_exchanged_tuple": "def f(A):\n    a, b, c = A\n    a, (b, c) = b, (c, a)\n    return a, b, c",
     "unpack_starred": "def f(A):\n    a, *b = A\n    return a, b",
     "unpack_swap": "def f(A):\n    A[0], A[1] = A[1], A[0]",
     "unpack_loop": "def f():\n    s = 0\n    for a, b in [(1, 2), (3, 4)]:\n        s += a * b\n    return s",
@@ -209,6 +210,7 @@ CASES = {
     # Names of built-in functions
     "shadowed_sum": "def f(A, sum=log):\n    return sum(3) + sum([i for i in range(3)])[1]",
     "shadowed_range": "def f(A):\n    range = lambda n: [4, 2, n]\n    s = []\n    for i in range(3):\n        s.append(i)\n    return s",
+    "shadowed_in_nested_scope": "def f(A):\n    sum = log\n    g = [sum(sum(a) + 1) for a in A]\n    return g, sum(5)",
     "shadowed_enumerate": "def f(A, enumerate=reversed):\n    return [i for i in enumerate(A)]",
     "chain_in_generator": "def f(A):\n    return sum(1 for a in A if 0 < a < 5), any(0 < a < 5 for a in A)",
 }

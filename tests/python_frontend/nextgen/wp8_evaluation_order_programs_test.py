@@ -183,6 +183,22 @@ def shadowed_builtins(A: dace.float64[4]):
     return s
 
 
+def constant_value(A) -> float:
+    return -1.0
+
+
+def shadowed_functions(A: dace.float64[4]):
+    sum = max = constant_value
+    floor = constant_value
+    return sum(A) + max(A) * 2 + floor(A) * 4
+
+
+def unpack_exchanged_tuple(A: dace.float64[4]):
+    (a, b), c = (A[:2], A[3])
+    a, (b, c) = b, (c, a)
+    return a + b * 10 + c * 100
+
+
 def chain_in_generator(A: dace.float64[4]):
     return sum(1 for i in range(4) if 0 < A[i] < 3)
 
@@ -240,6 +256,8 @@ PROGRAMS = [
     (unpack_expression, (np.arange(2.0), np.arange(2.0))),
     (unpack_exchanged, (3.0,)),
     (shadowed_builtins, (VECTOR,)),
+    (shadowed_functions, (VECTOR,)),
+    (unpack_exchanged_tuple, (VECTOR,)),
     (chain_in_generator, (VECTOR,)),
     (region_exits, (np.arange(6.0),)),
     (region_exits, (np.zeros(6),)),
