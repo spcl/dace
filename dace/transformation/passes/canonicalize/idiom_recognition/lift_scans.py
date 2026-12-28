@@ -2606,12 +2606,14 @@ def carrier_slices(loop: LoopRegion, sdfg: SDFG) -> list[tuple[str, OrderedSet]]
         for earlier in order[:position]:
             if not reads_only_finished(state, slices[name], earlier, stores[earlier], loop_var):
                 return None
-    shared = [
-        n.data
-        for n in covered
-        if isinstance(n, nodes.AccessNode) and is_written(state, n) and sum(n in p for p in slices.values()) > 1
-    ]
-    if any(not sdfg.arrays[d].transient or _acc_used_outside_body(sdfg, d, state) for d in shared):
+    written = [n for n in covered if isinstance(n, nodes.AccessNode) and is_written(state, n)]
+    # A carried array stored in two slices, or a transient whose value the code around the loop reads under this name
+    if any(
+        _acc_used_outside_body(sdfg, n.data, state)
+        if sdfg.arrays[n.data].transient
+        else sum(n in p for p in slices.values()) > 1
+        for n in written
+    ):
         return None
     return [(name, slices[name]) for name in order]
 
@@ -2643,8 +2645,10 @@ def attach_carrier_pieces(
     parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, slices: list[tuple[str, OrderedSet]]
 ) -> list[LoopRegion]:
     """Add to ``parent`` one copy of ``loop`` per slice, each keeping only that slice's nodes and computing its
-    transients under names of its own, so that each is private to its loop."""
+    transients under names of its own, so that each is private to its loop. A transient the body only reads holds
+    values from before the loop and keeps its name."""
     position = {node: i for i, node in enumerate(loop.start_block.nodes())}
+    written = {n.data for n in loop.start_block.data_nodes() if is_written(loop.start_block, n)}
     pieces = []
     # Each slice, in dependence order: a copy of the loop keeping only that slice's nodes
     for name, part in slices:
@@ -2653,8 +2657,10 @@ def attach_carrier_pieces(
         body = piece.start_block
         body.remove_nodes_from([n for i, n in enumerate(body.nodes()) if i not in kept])
         private = {}
-        # Each transient the piece keeps: a fresh name for it
-        for container in sorted({n.data for n in body.data_nodes() if sdfg.arrays[n.data].transient}):
+        # Each transient the piece computes: a fresh name for it
+        for container in sorted(
+            {n.data for n in body.data_nodes() if n.data in written and sdfg.arrays[n.data].transient}
+        ):
             private[container] = sdfg.add_datadesc(container, copy.deepcopy(sdfg.arrays[container]), find_new_name=True)
         parent.add_node(piece, ensure_unique_name=True)
         body.replace_dict(private)
