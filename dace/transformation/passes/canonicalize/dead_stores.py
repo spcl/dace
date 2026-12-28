@@ -1618,55 +1618,66 @@ def independent_last_subset(sdfg: SDFG, last: Range, scan_axis: int) -> Range | 
     return Range(ranges) if used else None
 
 
-def sink_apply_sdfg(sdfg: SDFG, loops: list[LoopRegion]) -> int:
-    """Move every last-only scan store of ``loops`` after its loop; how many stores moved."""
-    flow: dict[int, tuple[Any, ...]] = {}
+class SinkFacts(NamedTuple):
+    """What the search for :class:`SinkableStore` reads of one SDFG (:func:`stored_accesses`, :func:`flow_of`)."""
+
+    accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]]
+    nested_parents: dict[str, dict[str, Any]]
+    named: OrderedSet[str]
+    edge_reads: dict[str, list[tuple[Any, Range]]]
+    assigned: OrderedSet[str]
+
+
+def sink_facts(sdfg: SDFG, flow: dict[int, tuple[Any, ...]]) -> SinkFacts | None:
+    """The :class:`SinkFacts` of ``sdfg``, or ``None`` when it holds no array a store could sink into."""
     accesses, nested_parents = stored_accesses(sdfg, flow)
-    if not accesses:
-        return 0
-    named, edge_reads, assigned = flow_of(sdfg, flow)[1:]
-    count = 0
-    for loop in loops:
-        count += sink_apply_loop(sdfg, loop, accesses, named, edge_reads, assigned, nested_parents)
-    return count
+    return SinkFacts(accesses, nested_parents, *flow_of(sdfg, flow)[1:]) if accesses else None
 
 
-def sink_apply_loop(
-    sdfg: SDFG,
-    loop: LoopRegion,
-    accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]],
-    named: OrderedSet[str],
-    edge_reads: dict[str, list[tuple[Any, Range]]],
-    assigned: OrderedSet[str],
-    nested_parents: dict[str, dict[str, Any]],
-) -> int:
-    """Move the last-only scan stores of ``loop`` after it; how many stores moved."""
-    # A perfect nest is one scan: its final iteration (every iterator at its end) writes the last element
-    nest = perfect_nest(loop)
+class SinkableStore(NamedTuple):
+    """A store of a scan loop of which later reads observe only the last iteration's value."""
+
+    state: SDFGState
+    edge: MultiConnectorEdge[Memlet]
+    #: The accumulator the store copies, which holds the last value after the loop
+    acc: nodes.AccessNode
+    #: The element the last iteration writes
+    last: Range
+    #: The entry of :func:`stored_accesses` for an output of the nested SDFG, whose readers are in the parent
+    parent: dict[str, Any] | None
+
+
+def nest_ends(nest: list[LoopRegion], assigned: OrderedSet[str]) -> dict[str, Any] | None:
+    """The last value of each iterator of ``nest``, whose levels all count up from 0 by 1 to an end nothing in
+    ``assigned`` moves, or ``None``."""
     ends: dict[str, Any] = {}
     for level in nest:
         if not level.loop_variable or loop_analysis.loop_jumps(level):
-            return 0
-        init, stride, end = (
-            loop_analysis.get_init_assignment(level),
-            loop_analysis.get_loop_stride(level),
-            loop_analysis.get_loop_end(level),
-        )
+            return None
+        init = loop_analysis.get_init_assignment(level)
+        stride = loop_analysis.get_loop_stride(level)
+        end = loop_analysis.get_loop_end(level)
         if init is None or stride is None or end is None:
-            return 0
+            return None
         if (
             symbolic.equal(init, 0, is_length=False) is not True
             or symbolic.equal(stride, 1, is_length=False) is not True
         ):
-            return 0
-        if set(symbolic.symlist(end)) & (assigned | ends.keys()):
-            return 0
+            return None
+        if any(part in assigned or part in ends for part in symbolic.symlist(end)):
+            return None
         ends[level.loop_variable] = end
+    return ends
+
+
+def sinkable_stores(sdfg: SDFG, nest: list[LoopRegion], ends: dict[str, Any], facts: SinkFacts) -> list[SinkableStore]:
+    """The last-only scan stores of ``nest``, a perfect nest with the last iterator values ``ends``."""
+    accesses, nested_parents, named, edge_reads, assigned = facts
+    loop = nest[0]
     loop_var, end = loop.loop_variable, ends[loop.loop_variable]
     loop_states = set(loop.states())
     loop_regions = set(loop.all_control_flow_regions())
-    parents = {}
-    stores = []  # (state, store edge, acc node, last subset)
+    stores: list[SinkableStore] = []
     for state in nest[-1].nodes():
         if not isinstance(state, SDFGState):
             continue
@@ -1694,39 +1705,45 @@ def sink_apply_loop(
                 continue
             if any(r in loop_regions or not same_subset(sub, last) for r, sub in edge_reads.get(node.data, ())):
                 continue
-            if parent is not None:
-                scan_axis = next(
-                    axis for axis, bounds in enumerate(subset.ranges) if loop_var in symbolic.symlist(bounds)
-                )
-                replacements = symbolic.symbol_replacements(parent["node"].symbol_mapping)
-                parent_end = symbolic.replace_symbols(symbolic.pystr_to_symbolic(end), replacements)
-                mapped_last = Range(
-                    [tuple(symbolic.replace_symbols(bound, replacements) for bound in bounds) for bounds in last.ranges]
-                )
-                outer_last = independent_last_subset(sdfg, mapped_last, scan_axis)
-                if (
-                    outer_last is None
-                    or parent["name"] in parent["named"]
-                    or set(symbolic.symlist(parent_end)) & parent["assigned"]
-                    or not scan_ok(
-                        parent["sdfg"],
-                        node,
-                        outer_last,
-                        set(),
-                        parent["accesses"],
-                        data_name=parent["name"],
-                    )
-                    or any(
-                        not same_subset(subset, outer_last)
-                        for region, subset in parent["edge_reads"].get(parent["name"], ())
-                    )
-                ):
-                    continue
-            if not acc_final(state, acc, loop_states):
+            if parent is not None and not last_only_in_parent(sdfg, node, subset, last, loop_var, end, parent):
                 continue
-            if parent is not None:
-                parents[parent["state"]] = (parent["sdfg"], parent["node"])
-            stores.append((state, edge, acc, last))
+            if acc_final(state, acc, loop_states):
+                stores.append(SinkableStore(state, edge, acc, last, parent))
+    return stores
+
+
+def last_only_in_parent(
+    sdfg: SDFG, node: nodes.AccessNode, subset: Range, last: Range, loop_var: str, end: Any, parent: dict[str, Any]
+) -> bool:
+    """Whether the SDFG around the nested ``sdfg`` reads of its output ``node``, stored at ``subset``, only ``last``."""
+    scan_axis = next(axis for axis, bounds in enumerate(subset.ranges) if loop_var in symbolic.symlist(bounds))
+    replacements = symbolic.symbol_replacements(parent["node"].symbol_mapping)
+    parent_end = symbolic.replace_symbols(symbolic.pystr_to_symbolic(end), replacements)
+    mapped_last = Range(
+        [tuple(symbolic.replace_symbols(bound, replacements) for bound in bounds) for bounds in last.ranges]
+    )
+    outer_last = independent_last_subset(sdfg, mapped_last, scan_axis)
+    return (
+        outer_last is not None
+        and parent["name"] not in parent["named"]
+        and not set(symbolic.symlist(parent_end)) & parent["assigned"]
+        and scan_ok(parent["sdfg"], node, outer_last, set(), parent["accesses"], data_name=parent["name"])
+        and all(same_subset(read, outer_last) for _, read in parent["edge_reads"].get(parent["name"], ()))
+    )
+
+
+def sink_apply_sdfg(sdfg: SDFG, loops: list[LoopRegion]) -> int:
+    """Move every last-only scan store of ``loops`` after its loop; how many stores moved."""
+    facts = sink_facts(sdfg, {})
+    return 0 if facts is None else sum(sink_apply_loop(sdfg, loop, facts) for loop in loops)
+
+
+def sink_apply_loop(sdfg: SDFG, loop: LoopRegion, facts: SinkFacts) -> int:
+    """Move the last-only scan stores of ``loop`` after it, ``facts`` following; how many stores moved."""
+    # A perfect nest is one scan: its final iteration (every iterator at its end) writes the last element
+    nest = perfect_nest(loop)
+    ends = nest_ends(nest, facts.assigned)
+    stores = [] if ends is None else sinkable_stores(sdfg, nest, ends, facts)
     if not stores:
         return 0
     # Every level runs at least once, or no iteration stored and the scan keeps what it held
@@ -1750,7 +1767,10 @@ def sink_apply_loop(
         loop.parent_graph.add_edge(loop, join, InterstateEdge(condition=bypass))
     after.executions = 1
     after.dynamic_executions = False
-    for state, edge, acc, last in stores:
+    parents: dict[SDFGState, tuple[SDFG, nodes.NestedSDFG]] = {}
+    for state, edge, acc, last, parent in stores:
+        if parent is not None:
+            parents[parent["state"]] = (parent["sdfg"], parent["node"])
         scan = edge.dst
         if isinstance(edge.src, nodes.Tasklet):
             tasklet = edge.src
@@ -1765,7 +1785,7 @@ def sink_apply_loop(
         after.add_nedge(
             src, dst, Memlet(data=scan.data, subset=last, other_subset=Range.from_array(sdfg.arrays[acc.data]))
         )
-        accesses[scan.data] = [(s, n) for s, n in accesses[scan.data] if n is not scan] + [(after, dst)]
+        facts.accesses[scan.data] = [(s, n) for s, n in facts.accesses[scan.data] if n is not scan] + [(after, dst)]
     for parent_state, (parent_sdfg, nested) in parents.items():
         symbols = SymbolResolver()
         propagate_memlets_nested_sdfg(parent_sdfg, parent_state, nested, symbols)
@@ -2381,103 +2401,15 @@ def nested_store_liveness(
 def scan_sink_stores(sdfg: SDFG, flow: dict[int, tuple[Any, ...]] | None = None) -> dict[int, subsets.Range]:
     """The loop stores only the last iteration's value of which a later read observes, by write edge id. ``flow`` is
     shared by the calls for the SDFGs of one unchanged tree (:func:`flow_of`)."""
-    flow = {} if flow is None else flow
-    accesses, nested_parents = stored_accesses(sdfg, flow)
-    if not accesses:
+    facts = sink_facts(sdfg, {} if flow is None else flow)
+    if facts is None:
         return {}
-    named, edge_reads, assigned = flow_of(sdfg, flow)[1:]
     found: dict[int, subsets.Range] = {}
     for loop in [region for region in sdfg.all_control_flow_regions() if isinstance(region, LoopRegion)]:
         nest = perfect_nest(loop)
-        ends: dict[str, Any] = {}
-        valid = True
-        for level in nest:
-            if not level.loop_variable or loop_analysis.loop_jumps(level):
-                valid = False
-                break
-            init = loop_analysis.get_init_assignment(level)
-            stride = loop_analysis.get_loop_stride(level)
-            end = loop_analysis.get_loop_end(level)
-            if init is None or stride is None or end is None:
-                valid = False
-                break
-            if (
-                symbolic.equal(init, 0, is_length=False) is not True
-                or symbolic.equal(stride, 1, is_length=False) is not True
-            ):
-                valid = False
-                break
-            if any(part in assigned or part in ends for part in symbolic.symlist(end)):
-                valid = False
-                break
-            ends[level.loop_variable] = end
-        if not valid:
-            continue
-        loop_var = loop.loop_variable
-        end = ends.get(loop_var if loop_var is not None else "")
-        if loop_var is None or end is None:
-            continue
-        loop_states: dict[SDFGState, bool] = dict.fromkeys(loop.states(), True)
-        loop_regions: dict[Any, bool] = dict.fromkeys(loop.all_control_flow_regions(), True)
-        for state in nest[-1].nodes():
-            if not isinstance(state, SDFGState):
-                continue
-            for node in state.data_nodes():
-                if node.data not in accesses or node.data in named or state.in_degree(node) != 1:
-                    continue
-                edge = state.in_edges(node)[0]
-                if edge.data.wcr is not None or edge.data.data is None:
-                    continue
-                parent = nested_parents.get(node.data)
-                if parent is not None and len(nest) > 1:
-                    continue
-                subset = edge.data.get_dst_subset(edge, state)
-                if len(nest) > 1:
-                    last = nest_last_subset(subset, ends, assigned)
-                else:
-                    last = last_subset(subset, loop_var, end, allow_independent=parent is not None)
-                if last is None:
-                    continue
-                acc = store_source(state, edge)
-                if acc is None or not scan_ok(sdfg, node, last, loop_states, accesses[node.data]):
-                    continue
-                # A store nobody reads is dead, not a scan: sinking it would pin the loop sequential for nothing
-                if parent is None and node.data not in edge_reads and not read_anywhere(accesses[node.data]):
-                    continue
-                if any(
-                    region in loop_regions or not same_subset(read, last)
-                    for region, read in edge_reads.get(node.data, ())
-                ):
-                    continue
-                if parent is not None:
-                    subset_axes = next(
-                        axis for axis, bounds in enumerate(subset.ranges) if loop_var in symbolic.symlist(bounds)
-                    )
-                    replacements = symbolic.symbol_replacements(parent["node"].symbol_mapping)
-                    parent_end = symbolic.replace_symbols(symbolic.pystr_to_symbolic(end), replacements)
-                    mapped = subsets.Range(
-                        [
-                            tuple(symbolic.replace_symbols(bound, replacements) for bound in bounds)
-                            for bounds in last.ranges
-                        ]
-                    )
-                    outer_last = independent_last_subset(sdfg, mapped, subset_axes)
-                    if (
-                        outer_last is None
-                        or parent["name"] in parent["named"]
-                        or any(part in parent["assigned"] for part in symbolic.symlist(parent_end))
-                        or not scan_ok(
-                            parent["sdfg"], node, outer_last, set(), parent["accesses"], data_name=parent["name"]
-                        )
-                        or any(
-                            not same_subset(read, outer_last)
-                            for region, read in parent["edge_reads"].get(parent["name"], ())
-                        )
-                    ):
-                        continue
-                if not acc_final(state, acc, loop_states):
-                    continue
-                found[id(edge)] = last
+        ends = nest_ends(nest, facts.assigned)
+        if ends is not None:
+            found.update((id(store.edge), store.last) for store in sinkable_stores(sdfg, nest, ends, facts))
     return found
 
 
