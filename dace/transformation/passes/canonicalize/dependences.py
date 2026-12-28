@@ -759,6 +759,26 @@ def loop_direction(loop: LoopRegion) -> int | None:
     return None
 
 
+def writes_every_iteration(block: ControlFlowBlock, name: str) -> bool:
+    """Whether every run of ``block`` writes all it may write of ``name``: no branch, empty loop or scope decides."""
+    if isinstance(block, SDFGState):
+        return all(
+            isinstance(edge.src, (nodes.Tasklet, nodes.AccessNode))
+            and block.entry_node(edge.src) is None
+            and not edge.data.dynamic
+            for node in block.data_nodes()
+            if node.data == name
+            for edge in block.in_edges(node)
+            if not edge.data.is_empty()
+        )
+    return (
+        isinstance(block, LoopRegion)
+        and loop_analysis.loop_provably_at_least_one_iteration(block)
+        and not loop_analysis.loop_jumps(block)
+        and all(writes_every_iteration(child, name) for child in block.nodes())
+    )
+
+
 def statement_dependences(
     statements: list[Statement],
     axes: tuple[str, ...],
@@ -853,17 +873,20 @@ def statement_dependences(
                     for write in first[name]:
                         for read in second[name]:
                             if overlapping(write, read):
-                                # A first write that moves is harmless only where nothing reads between the two
-                                varies = varies or bool(
-                                    bound & (read.names | (write.names if name in readers else set()))
-                                )
+                                if kind == DepKind.OUTPUT and not varies:
+                                    # A first write that moves is harmless only where nothing reads between the two,
+                                    # a later one only where it happens in every iteration
+                                    moving = read.names | (write.names if name in readers else set())
+                                    varies = bool(bound & moving) or not writes_every_iteration(
+                                        statements[dst].node, name
+                                    )
                                 distances.append(distance_between(write, read, src, dst))
                             elif within_iteration(write, read):
                                 distances.append((sp.Integer(0),) * len(axes))
                 if not distances:
                     continue
                 distance = common_distance(distances)
-                # A later statement writing the same elements every iteration has the last value of each
+                # A later statement writing the same elements in every iteration has the last value of each
                 if distance is None and kind == DepKind.OUTPUT and not varies:
                     distance = (sp.Integer(0),) * len(axes)
                 if distance is not None and kind == DepKind.ANTI:

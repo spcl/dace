@@ -1011,5 +1011,28 @@ def test_two_writers_keep_the_last_value(program):
     np.testing.assert_array_equal(have, want)
 
 
+@dace.program
+def conditional_later_writer(z: dace.float64[20], x: dace.float64[20], y: dace.float64[20]):
+    for i in range(1, 19):
+        z[9] = x[i]
+        if i < 9:
+            z[9] = y[i]
+
+
+# Reproducer (never remove): a later writer of a fixed element was taken to write it in every iteration, so its loop
+# ran last and its value survived although the branch was not taken at the end.
+def test_a_conditional_later_writer_does_not_overtake():
+    reference = conditional_later_writer.to_sdfg(simplify=True)
+    reference.name = "conditional_later_writer_ref"
+    sdfg = conditional_later_writer.to_sdfg(simplify=True)
+    distribute_loops(sdfg)
+    rng = np.random.default_rng(3)
+    x, y = rng.random(20), rng.random(20)
+    want, have = np.zeros(20), np.zeros(20)
+    reference(z=want, x=x, y=y)
+    sdfg(z=have, x=x, y=y)
+    np.testing.assert_array_equal(have, want)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
