@@ -780,3 +780,42 @@ def test_nested_sdfg_mapping_keeps_matching_the_connected_shape():
 
     assert [str(c.symbol_mapping["m"]) for c in calls] == ["m", "m"]
     sdfg.validate()
+
+
+def test_memoized_free_symbols_are_up_to_date(monkeypatch):
+    """The pass keeps the free symbols of each state while it modifies states and data descriptors."""
+    sdfg = dace.SDFG("memoized_free_symbols")
+    for sym in ("n", "m", "k", "l"):
+        sdfg.add_symbol(sym, dace.int64)
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_transient("tmp", ["m"], dace.float64)
+    state = sdfg.add_state("init", is_start_block=True)
+    for i, assignments in enumerate([{"m": "n"}, {"k": "m + 1"}, {"l": "k + 1"}]):
+        state = sdfg.add_state_after(state, f"s{i}", assignments=assignments)
+        tasklet = state.add_tasklet("t", {}, {"o"}, "o = 1")
+        state.add_edge(tasklet, "o", state.add_write("tmp"), None, dace.Memlet("tmp[0]"))
+        tasklet = state.add_tasklet("t", {"i"}, {"o"}, "o = i")
+        state.add_edge(state.add_read("tmp"), None, tasklet, "i", dace.Memlet("tmp[0]"))
+        index = next(iter(assignments))
+        state.add_edge(tasklet, "o", state.add_write("A"), None, dace.Memlet(f"A[{index}]"))
+
+    checked = 0
+    symbols_read = SymbolPropagation._symbols_read
+
+    def check(self, sd):
+        nonlocal checked
+        result = symbols_read(self, sd)
+        for state, free_symbols in self._state_free_symbols.items():
+            assert free_symbols == state._collect_used_symbols(True)
+            checked += 1
+        return result
+
+    monkeypatch.setattr(SymbolPropagation, "_symbols_read", check)
+    assert SymbolPropagation().apply_pass(sdfg, {}) == {"m", "k", "l"}
+    assert checked > 0
+    assert sdfg.free_symbols == {"n"}
+    assert [str(s) for s in sdfg.arrays["tmp"].shape] == ["n"]
+
+
+if __name__ == "__main__":
+    pytest.main([__file__])

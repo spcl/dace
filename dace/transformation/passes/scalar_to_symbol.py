@@ -576,8 +576,24 @@ def remove_symbol_indirection(sdfg: sd.SDFG):
     :param sdfg: The SDFG to run the pass on.
     :note: Operates in-place.
     """
+
+    def has_subscripts(tasklet: nodes.Tasklet) -> bool:
+        if tasklet.code.language is dtypes.Language.Python:
+            return any(isinstance(node, ast.Subscript) for stmt in tasklet.code.code for node in ast.walk(stmt))
+        return "[" in tasklet.code.as_string
+
+    # Finding the symbols that are defined at each node is slow, and few tasklets contain indirect accesses
+    indirect = {
+        node
+        for state in sdfg.states()
+        for node in state.nodes()
+        if isinstance(node, nodes.Tasklet) and has_subscripts(node)
+    }
+    if not indirect:
+        return
+
     for state, node, defined_syms in sdutils.traverse_sdfg_with_defined_symbols(sdfg):
-        if not isinstance(node, nodes.Tasklet):
+        if node not in indirect:
             continue
         # Strip subscripts one by one
         while True:

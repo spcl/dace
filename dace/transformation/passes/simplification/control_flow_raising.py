@@ -157,7 +157,8 @@ class ControlFlowRaising(ppl.Pass):
         metadata = get_transformation_metadata([LoopLifting])
         # Lifting a loop only changes its region, and adds the region of the loop, which is visited later
         for region in sdfg.all_control_flow_regions(recursive=True):
-            while True:
+            # All kinds of loops have a back edge
+            while not nx.is_directed_acyclic_graph(region.nx):
                 matches = match_patterns(sdfg, LoopLifting, metadata=metadata, regions=[region])
                 match = next(matches, None)
                 if match is None:

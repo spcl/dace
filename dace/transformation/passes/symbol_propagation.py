@@ -18,6 +18,7 @@ from dace.sdfg.state import (
     ControlFlowBlock,
     ControlFlowRegion,
     LoopRegion,
+    memoize_state_free_symbols,
 )
 from dace.symbolic import pystr_to_symbolic
 from dace.transformation import pass_pipeline as ppl
@@ -187,8 +188,7 @@ def nested_sdfg_shape_symbols(state: SDFGState) -> set[str]:
 
 def reads_data(value, owner: SDFG, data_bound: set[str] = frozenset()) -> bool:
     """``value`` names a data container of ``owner``, or one of its ``data_bound`` symbols."""
-    names = free_symbol_names(value)
-    return bool(names & owner.arrays.keys() or names & data_bound)
+    return any(name in data_bound or name in owner.arrays for name in free_symbol_names(value))
 
 
 @dataclass(unsafe_hash=True)
@@ -208,9 +208,20 @@ class SymbolPropagation(ppl.Pass):
         return modified != ppl.Modifies.Nothing
 
     def apply_pass(self, sdfg: SDFG, _) -> set[str] | None:
-        # Assumption: Symbols can only change in InterStateEdges
+        # The free symbols of a state are used for its own replacements, for finding dead assignments, and as part of
+        # the free symbols of its SDFG, but only few states are modified
+        with memoize_state_free_symbols() as self._state_free_symbols:
+            return self._apply_pass(sdfg)
 
-        before_free: set[str] = {str(s) for s in sdfg.free_symbols}
+    def _before_modification(self, sdfg: SDFG) -> None:
+        """Keeps the free symbols from before the first modification, to test that none are introduced."""
+        if self._free_before is None:
+            self._free_before = sdfg.free_symbols
+
+    def _apply_pass(self, sdfg: SDFG) -> set[str] | None:
+        # Assumption: Symbols can only change in InterStateEdges
+        self._root = sdfg
+        self._free_before: set[str] | None = None
 
         all_cfg_blks = {
             node: parent for node, parent in sdfg.all_nodes_recursive() if isinstance(node, ControlFlowBlock)
@@ -269,8 +280,11 @@ class SymbolPropagation(ppl.Pass):
         if eliminated:
             propagated |= eliminated
 
+        if self._free_before is None:  # Nothing was modified
+            return None
+
         # A new free symbol means a value rendered into a name that does not resolve.
-        new_free: set[str] = {str(s) for s in sdfg.free_symbols} - before_free
+        new_free: set[str] = sdfg.free_symbols - self._free_before
         if new_free:
             raise ValueError(
                 f"SymbolPropagation introduced free symbol(s) {sorted(new_free)}: a propagated "
@@ -343,10 +357,17 @@ class SymbolPropagation(ppl.Pass):
         # ``K = i + 1`` would size a transient by a loop variable and allocate it outside.
         safe_subs = {sym: rhs for sym, rhs in bindings.items() if rhs is not None and not is_array_access(rhs)}
         if safe_subs:
+            desc_symbols = {str(s) for desc in sd.arrays.values() for s in desc.free_symbols}
+            safe_subs = {sym: rhs for sym, rhs in safe_subs.items() if sym in desc_symbols}
+        if safe_subs:
             invariant = {str(s) for s in sd.free_symbols} | set(sd.constants_prop.keys())
             safe_subs = {sym: rhs for sym, rhs in safe_subs.items() if free_symbol_names(rhs) <= invariant}
         if safe_subs:
+            self._before_modification(self._root)
             sd.replace_dict(safe_subs, replace_keys=False, replace_in_graph=False)
+            # The free symbols of a state include those of the containers it accesses
+            for state in sd.states():
+                self._state_free_symbols.pop(state, None)
 
         used_in_ir = self._symbols_read(sd)
 
@@ -354,6 +375,7 @@ class SymbolPropagation(ppl.Pass):
         for e in sd.all_interstate_edges():
             for lhs in list(e.data.assignments.keys()):
                 if lhs not in used_in_ir:
+                    self._before_modification(self._root)
                     del e.data.assignments[lhs]
                     eliminated.add(lhs)
         # Drop orphaned declarations, else nested-SDFG validation demands the symbol.
@@ -603,21 +625,28 @@ class SymbolPropagation(ppl.Pass):
         while changed and iters < max_iters:
             iters += 1
             changed = False
+            replaced = False
 
             # Only what the block still reads: ``replace_in_codeblock`` shadows a name in a C++
             # tasklet by prepending ``auto i = ...;``, and a second round prepends it again.
             if isinstance(cfg_blk, LoopRegion):
                 meta_read = meta_read_symbols(cfg_blk)
-                cfg_blk.replace_meta_accesses(
-                    {s: v for s, v in new_in_syms.items() if s in meta_read and s not in loop_carried}
-                )
+                subs = {s: v for s, v in new_in_syms.items() if s in meta_read and s not in loop_carried}
             elif isinstance(cfg_blk, ConditionalBlock):
                 meta_read = meta_read_symbols(cfg_blk)
-                cfg_blk.replace_meta_accesses({s: v for s, v in new_in_syms.items() if s in meta_read})
+                subs = {s: v for s, v in new_in_syms.items() if s in meta_read}
             elif isinstance(cfg_blk, SDFGState):
-                cfg_blk.replace_dict({s: v for s, v in state_subs.items() if s in free_sym})
+                subs = {s: v for s, v in state_subs.items() if s in free_sym}
             else:
-                pass  # Nested CFGs inherit their parent's symbols
+                subs = {}  # Nested CFGs inherit their parent's symbols
+            if subs:
+                self._before_modification(self._root)
+                replaced = True
+                if isinstance(cfg_blk, SDFGState):
+                    cfg_blk.replace_dict(subs)
+                    self._state_free_symbols.pop(cfg_blk, None)
+                else:
+                    cfg_blk.replace_meta_accesses(subs)
 
             # Same rule out: a substitution naming a key of this edge reads its own output.
             for edge in out_edges:
@@ -626,7 +655,12 @@ class SymbolPropagation(ppl.Pass):
                 edge_subs = {
                     s: v for s, v in new_out_syms.items() if s in edge_free and not (free_symbol_names(v) & edge_keys)
                 }
-                edge.data.replace_dict(edge_subs, replace_keys=False)
+                if edge_subs:
+                    self._before_modification(self._root)
+                    replaced = True
+                    edge.data.replace_dict(edge_subs, replace_keys=False)
+            if not replaced:
+                break
 
             # The next round starts from what this one leaves behind.
             new_free_sym = {str(s) for s in cfg_blk.free_symbols}

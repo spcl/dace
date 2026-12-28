@@ -66,13 +66,18 @@ class ArrayElimination(ppl.Pass):
             state_order = list(cfg.blockorder_topological_sort(sdfg, recursive=True, ignore_nonstate_blocks=True))
         except KeyError:
             return None
+        accessed: dict[SDFGState, list[str]] = defaultdict(list)
+        for name, states in access_sets.items():
+            for state in states:
+                accessed[state].append(name)
         for state in reversed(state_order):
             # Find all data descriptors that will no longer be used after this state
             reachable_states = reachable[state]
             removable_data: OrderedSet[str] = OrderedSet(
                 name
-                for name, states in access_sets.items()
-                if state in states and not any(s is not state and s in reachable_states for s in states)
+                for name in accessed[state]
+                if state in access_sets[name]
+                and not any(s is not state and s in reachable_states for s in access_sets[name])
             )
 
             # Find duplicate access nodes as an ordered list

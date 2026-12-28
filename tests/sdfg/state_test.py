@@ -5,7 +5,7 @@ from copy import deepcopy
 import dace
 from dace import subsets as sbs
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import ControlFlowRegion
+from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 
 
 def test_read_write_set():
@@ -348,6 +348,45 @@ def test_removing_a_path_between_access_nodes_and_a_tasklet_removes_only_the_tas
     assert not tasklet.in_connectors and not tasklet.out_connectors
 
 
+def test_read_and_write_set_names_match_subsets():
+    """The names are found without the subsets, including in a subgraph and with empty memlets."""
+    sdfg = dace.SDFG("names")
+    for name in "ABCD":
+        sdfg.add_array(name, [10], dace.float64)
+    state = sdfg.add_state()
+    a, b, c, d = (state.add_access(name) for name in "ABCD")
+    state.add_nedge(a, b, dace.Memlet("A[0:10]"))
+    state.add_nedge(b, c, dace.Memlet("B[0:10]"))
+    state.add_nedge(c, d, dace.Memlet())  # Only orders the nodes
+
+    assert state.read_and_write_sets() == ({"A", "B"}, {"B", "C"})
+    subgraph = StateSubgraphView(state, [b, c, d])
+    assert subgraph.read_and_write_sets() == ({"B"}, {"C"})
+    reads, writes = state._read_and_write_sets()
+    assert state.read_and_write_sets() == (set(reads), set(writes))
+
+
+def test_source_and_sink_nodes():
+    region = ControlFlowRegion("region")
+    first, second, third = (region.add_state(name) for name in ("first", "second", "third"))
+    region.add_edge(first, second, dace.InterstateEdge())
+    assert region.source_nodes() == [first, third]
+    assert region.sink_nodes() == [second, third]
+    region.add_edge(third, third, dace.InterstateEdge())
+    assert region.source_nodes() == [first]
+    assert region.sink_nodes() == [second]
+    region.remove_node(first)
+    assert region.source_nodes() == [second]
+
+
+def test_data_names_include_structure_members():
+    sdfg = dace.SDFG("members")
+    sdfg.add_array("A", [10], dace.float64)
+    assert set(sdfg.arrays.keys()) == {"A"}
+    sdfg.add_datadesc("S", dace.data.Structure({"x": dace.data.Array(dace.float64, [10])}, name="S"))
+    assert set(sdfg.arrays.keys()) == {"A", "S", "S.x"}
+
+
 if __name__ == "__main__":
     test_read_and_write_set_selection()
     test_read_and_write_set_filter()
@@ -363,3 +402,6 @@ if __name__ == "__main__":
     test_start_block_survives_removal_of_another_block()
     test_start_block_reset_when_start_block_removed()
     test_removing_a_path_between_access_nodes_and_a_tasklet_removes_only_the_tasklet_connectors()
+    test_read_and_write_set_names_match_subsets()
+    test_source_and_sink_nodes()
+    test_data_names_include_structure_members()

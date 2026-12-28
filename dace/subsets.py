@@ -696,7 +696,7 @@ class Range(Subset):
                 elif type(d) is int or isinstance(d, sp.Number):
                     continue
                 else:
-                    result.update(symbolic.symlist(d).keys())
+                    result.update(symbolic.free_symbol_names(d))
         return result
 
     def get_free_symbols_by_indices(self, indices: list[int]) -> set[str]:

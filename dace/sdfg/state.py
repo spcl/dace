@@ -4,6 +4,8 @@
 import abc
 import ast
 import collections
+import contextlib
+import contextvars
 import copy
 import functools
 import itertools
@@ -63,6 +65,28 @@ if TYPE_CHECKING:
 NodeT = Union[nd.Node, "ControlFlowBlock"]
 EdgeT = MultiConnectorEdge[mm.Memlet] | Edge["dace.sdfg.InterstateEdge"]
 GraphT = Union["ControlFlowRegion", "SDFGState"]
+
+_state_free_symbols_memo: contextvars.ContextVar[dict["SDFGState", set[str]] | None] = contextvars.ContextVar(
+    "state_free_symbols_memo", default=None
+)
+
+
+@contextlib.contextmanager
+def memoize_state_free_symbols():
+    """
+    Within this context, the free symbols of each state are computed at most once, both when queried for a state and as
+    part of the free symbols of a control flow region or an SDFG.
+
+    :return: A context manager yielding the memo, which maps states to their free symbols.
+    :note: The caller must remove a state from the memo when the state changes, and all states of an SDFG when its data
+           descriptors change. The contents of nested SDFGs do not matter, only their symbol mappings.
+    """
+    memo: dict[SDFGState, set[str]] = {}
+    token = _state_free_symbols_memo.set(memo)
+    try:
+        yield memo
+    finally:
+        _state_free_symbols_memo.reset(token)
 
 
 def _get_debug_info(explicit_lineinfo: dtypes.DebugInfo | None) -> dtypes.DebugInfo | None:
@@ -752,6 +776,14 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
         if not with_contents:
             return set()
 
+        memo = _state_free_symbols_memo.get()
+        if memo is None or not all_symbols or not isinstance(self, SDFGState):
+            return self._collect_used_symbols(all_symbols)
+        if self not in memo:
+            memo[self] = self._collect_used_symbols(all_symbols)
+        return set(memo[self])
+
+    def _collect_used_symbols(self, all_symbols: bool) -> set[str]:
         state = self.graph if isinstance(self, SubgraphView) else self
         sdfg = state.sdfg
         new_symbols = set()
@@ -952,8 +984,18 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
         :return: A two-tuple of sets of things denoting
                  ({data read}, {data written}).
         """
-        read_set, write_set = self._read_and_write_subsets()
-        return set(read_set.keys()), set(write_set.keys())
+        # NOTE: The names do not need the subsets that ``_read_and_write_subsets`` collects.
+        read_set: set[str] = set()
+        write_set: set[str] = set()
+        for node in self.nodes():
+            if not isinstance(node, nd.AccessNode):
+                continue
+            # Empty memlets do not carry any data
+            if node.data not in read_set and any(not e.data.is_empty() for e in self.out_edges(node)):
+                read_set.add(node.data)
+            if node.data not in write_set and any(not e.data.is_empty() for e in self.in_edges(node)):
+                write_set.add(node.data)
+        return read_set, write_set
 
     def unordered_arglist(
         self, defined_syms=None, shared_transients=None

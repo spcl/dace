@@ -127,6 +127,9 @@ class NestedDict(dict):
 
     def keys(self):
         result = super().keys()
+        # Fast path: collecting the few different types is much faster than testing every data descriptor
+        if not any(issubclass(t, dt.Structure) for t in set(map(type, self.values()))):
+            return result
         for k, v in self.items():
             if isinstance(v, dt.Structure):
                 result |= {k + "." + x for x in v.keys()}
@@ -1682,11 +1685,9 @@ class SDFG(ControlFlowRegion):
         read_set = set()
         write_set = set()
         for state in self.states():
-            # Get dictionaries of subsets read and written from each state
-            rs, ws = state._read_and_write_subsets()
-            # NOTE: ``set |= dict.keys()`` creates a new set, so the sets are updated in-place instead
-            read_set.update(rs.keys())
-            write_set.update(ws.keys())
+            rs, ws = state.read_and_write_sets()
+            read_set |= rs
+            write_set |= ws
 
         array_names = self.arrays.keys()
         for edge in self.all_interstate_edges():
