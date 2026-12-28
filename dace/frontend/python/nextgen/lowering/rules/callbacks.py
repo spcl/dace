@@ -45,6 +45,9 @@ MODIFYING_FUNCTIONS = frozenset(
     {"copyto", "fill_diagonal", "place", "put", "put_along_axis", "putmask", "shuffle", "asarray", "ravel"}
 )
 
+#: Methods that change a list
+_LIST_MODIFYING_METHODS = frozenset({"append", "clear", "extend", "insert", "pop", "remove", "reverse", "sort"})
+
 #: Reasons for a callback that assigns arrays of different shapes to one name
 _CHANGING_SHAPES = ("[loop-stability]", "[join-merge]")
 
@@ -63,7 +66,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     statements = [_check_length(_reconstitute_source(original, state)) for original in statement.originals]
     flow = name_flow(statements)
 
-    for name in sorted(flow.modified | _captured_names(statements)):
+    for name in sorted(flow.modified | _captured_names(statements) | _changed_lists(statements)):
         _replace_list_by_object(name, statement, state)
 
     # Conditionally assigned names keep their value, or are None if they had none
@@ -198,6 +201,16 @@ def _captured_names(statements: list[ast.stmt]) -> set[str]:
         if isinstance(statement, ast.Assign):
             functions += [node for node in nodes if isinstance(node, ast.Lambda)]
     return {name for function in functions for name in name_flow(function).reads}
+
+
+def _changed_lists(statements: list[ast.stmt]) -> set[str]:
+    """The names on which the statements call a method that changes a list, such as ``values.append(x)``."""
+    functions = [call.func for call in _calls(statements) if isinstance(call.func, ast.Attribute)]
+    return {
+        function.value.id
+        for function in functions
+        if isinstance(function.value, ast.Name) and function.attr in _LIST_MODIFYING_METHODS
+    }
 
 
 def _replace_list_by_object(name: str, statement: OpaqueStmt, state: LoweringState) -> None:

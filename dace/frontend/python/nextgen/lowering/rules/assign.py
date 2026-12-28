@@ -53,6 +53,22 @@ def _aliasing_required(statement: ast.stmt) -> bool:
     return getattr(statement, "aliasing_required", False)
 
 
+def _is_slice_of_object(value: ast.expr, state: LoweringState) -> bool:
+    """
+    Whether an expression is a slice of a Python object such as a list, which is an object as well instead of an array.
+    Results of calls whose type the user can declare are not included (see :mod:`.opaque_values`).
+    """
+    if not isinstance(value, ast.Subscript) or not isinstance(value.value, ast.Name):
+        return False
+    if not isinstance(value.slice, ast.Slice):
+        return False
+    binding = state.context.resolve(value.value.id)
+    if binding is None or binding.kind != "container" or binding.container in state.context.untyped_call_results:
+        return False
+    descriptor = state.context.containers[binding.container]
+    return isinstance(descriptor, data.Scalar) and isinstance(descriptor.dtype, dtypes.pyobject)
+
+
 @rule(ast.Assign)
 def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
     statement = copy.copy(statement)  # The body of a loop may be lowered repeatedly
@@ -94,6 +110,11 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
 
         statement.value = static_values.materialize_call_arguments(value, state)
         calls.lower_call_assign(statement, state)
+        return
+
+    if isinstance(target, ast.Name) and _is_slice_of_object(value, state):
+        reason = f'the type of "{state.context.describe_expression(value)}" is not known'
+        fallback.fallback_to_callback(statement, state, reason, category="pyobject-propagation")
         return
 
     # Properties of descriptors (``A.shape[0]``, ``A.ndim``) are compile-time values, but would be lowered as reads

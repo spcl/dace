@@ -215,6 +215,20 @@ def test_alias_of_list_changed_by_nested_function():
     compare(function, 3)
 
 
+def test_alias_of_list_changed_by_method():
+
+    def function(n):
+        values = [1, 2, 3]
+        other = values
+        other.append(n)
+        part = values[:]
+        part.append(99)
+        part[0] = 7
+        return len(values), values[3], len(part), part[0], values[0]
+
+    compare(function, 3)
+
+
 # Global variables
 
 
