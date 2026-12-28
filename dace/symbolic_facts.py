@@ -254,12 +254,14 @@ def constant_truth(query: Relation) -> Truth:
     difference = sympy.sympify(query.rhs) - sympy.sympify(query.lhs)
     if not difference.is_number:
         return Truth.UNKNOWN
-    answer = {
-        RelationKind.LT: difference.is_positive,
-        RelationKind.LE: difference.is_nonnegative,
-        RelationKind.EQ: difference.is_zero,
-        RelationKind.NE: difference.is_nonzero,
-    }[query.kind]
+    if query.kind is RelationKind.LT:
+        answer = difference.is_positive
+    elif query.kind is RelationKind.LE:
+        answer = difference.is_nonnegative
+    elif query.kind is RelationKind.EQ:
+        answer = difference.is_zero
+    else:
+        answer = difference.is_nonzero
     return Truth.UNKNOWN if answer is None else Truth.TRUE if answer else Truth.FALSE
 
 

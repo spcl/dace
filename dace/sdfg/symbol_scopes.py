@@ -20,9 +20,11 @@ if TYPE_CHECKING:
 
 
 def binding_elements(region: AbstractControlFlowRegion) -> Iterator["BindingElement"]:
-    """Every interstate edge, loop and scope entry in ``region``, in a fixed order. Excludes nested SDFGs."""
+    """Every loop, scope entry and interstate edge in ``region`` that binds or declares names, in a fixed order. Excludes
+    nested SDFGs."""
     for edge in region.edges():
-        yield edge.data
+        if edge.data.assignments or edge.data.symbol_repo is not None:
+            yield edge.data
     for block in region.nodes():
         if isinstance(block, SDFGState):
             yield from block.scope_entries()

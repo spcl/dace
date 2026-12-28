@@ -139,7 +139,7 @@ class StateFusion(transformation.MultiStateTransformation):
             edges_b = [e for n in group_b for e in graph_b.in_edges(n)]
             subset_b = dst_subset
 
-        resolver = SymbolResolver()
+        facts = SymbolResolver().facts_at(graph_a)
         # Simple all-pairs check
         for ea in edges_a:
             for eb in edges_b:
@@ -147,7 +147,7 @@ class StateFusion(transformation.MultiStateTransformation):
                 # ``intersects`` does not decide a SubsetUnion: indeterminate
                 if isinstance(sa, subsets.SubsetUnion) or isinstance(sb, subsets.SubsetUnion):
                     return True
-                if subsets.intersects(sa, sb, resolver.facts_at(graph_a)) is not symbolic.Truth.FALSE:
+                if subsets.intersects(sa, sb, facts) is not symbolic.Truth.FALSE:
                     return True
         return False
 
