@@ -395,3 +395,20 @@ def loop_until_a_sum_is_small() -> dace.SDFG:
     add_up.add_edge(reduce, None, add_up.add_write("total"), None, Memlet("total[0]"))
     sdfg.validate()
     return sdfg
+
+
+def kernel_overwriting_the_element_it_divides_by() -> dace.SDFG:
+    """``p = A[0]; A = A / p`` in one state, the division in a kernel."""
+    sdfg = dace.SDFG("kernel_overwriting_the_element_it_divides_by")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_scalar("p", dace.float64, transient=True)
+    state = sdfg.add_state()
+    values, pivot = state.add_read("A"), state.add_access("p")
+    state.add_nedge(values, pivot, Memlet("A[0] -> [0]"))
+    entry, exit_node = state.add_map("divide", {"i": "0:N"})
+    divide = state.add_tasklet("divide", ["a", "d"], ["o"], "o = a / d")
+    state.add_memlet_path(values, entry, divide, dst_conn="a", memlet=Memlet("A[i]"))
+    state.add_memlet_path(pivot, entry, divide, dst_conn="d", memlet=Memlet("p[0]"))
+    state.add_memlet_path(divide, exit_node, state.add_write("A"), src_conn="o", memlet=Memlet("A[i]"))
+    sdfg.validate()
+    return sdfg

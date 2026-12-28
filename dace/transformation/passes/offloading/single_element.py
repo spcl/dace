@@ -67,7 +67,8 @@ def single_element_copies_into_map(sdfg: SDFG) -> None:
 def is_movable_copy(sdfg: SDFG, state: SDFGState, access: nodes.Node) -> bool:
     """A single-element container copied from another container and read only through a pass-through connector of
     one map (another reader would be left inside the map's scope; a dynamic input is not passed-on data; an empty
-    memlet only orders, it copies nothing)."""
+    memlet only orders, it copies nothing). If the state writes the other container again, the kernel would read the new
+    value."""
     return (
         isinstance(access, nodes.AccessNode)
         and state.in_degree(access) == 1
@@ -77,6 +78,11 @@ def is_movable_copy(sdfg: SDFG, state: SDFGState, access: nodes.Node) -> bool:
         and isinstance(state.out_edges(access)[0].dst, nodes.MapEntry)
         and (state.out_edges(access)[0].dst_conn or "").startswith("IN_")
         and (isinstance(sdfg.arrays[access.data], data.Scalar) or helpers.is_length1_array(access.data, sdfg))
+        and not any(
+            node.data == state.in_edges(access)[0].src.data and state.in_degree(node) > 0
+            for node in state.data_nodes()
+            if node is not state.in_edges(access)[0].src
+        )
     )
 
 

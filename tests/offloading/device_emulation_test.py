@@ -22,6 +22,7 @@ from shared_graphs import (
     host_work_between_the_kernels_of_a_host_map,
     host_write_then_kernel_arm,
     kernel_in_a_host_map_summing_into_a_scalar,
+    kernel_overwriting_the_element_it_divides_by,
     kernel_range_read_from_an_array,
     loop_until_a_sum_is_small,
     nested_body_reading_a_device_scalar,
@@ -207,6 +208,8 @@ PROGRAMS = {
     "kernel_range_a_kernel_writes_first": lambda: kernel_range_read_from_an_array(written_by_a_kernel=True),
     # Reproducer (never remove): the condition of a loop kept reading the value from before the loop (#2553)
     "loop_until_a_sum_is_small": loop_until_a_sum_is_small,
+    # Reproducer (never remove): the read of ``A[0]`` moved into the kernel that overwrites it (#2553)
+    "kernel_overwriting_the_element_it_divides_by": kernel_overwriting_the_element_it_divides_by,
 }
 
 
