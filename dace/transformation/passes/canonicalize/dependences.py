@@ -567,6 +567,20 @@ def pair_distance(
         return None
     axis_names = set(axes)
     used_dims: set[int] = set()
+    # A statement's own iterator takes its values on each side by itself: one value on both only where a dimension
+    # is the same function of it alone on both
+    pinned: set[str] = set()
+    for (wrb, wre, _), (rrb, rre, _) in zip(write_dims, read_dims):
+        write_expr = parsed_bound(wrb)
+        if wrb != wre or rrb != rre or write_expr != apply_aliases(parsed_bound(rrb), aliases):
+            continue
+        names = bound_names(write_expr) & (params | axis_names)
+        if len(names) != 1 or not names <= params:
+            continue
+        parts = symbolic.affine_coefficients(write_expr, next(iter(names)))
+        if parts is not None and parts[0] != 0:
+            pinned |= names
+    unpinned = params - pinned - axis_names
     result: list[sp.Basic] = []
     for axis in axes:
         # Every point dimension naming the axis, as (write, read) index
@@ -583,7 +597,8 @@ def pair_distance(
             if axis not in bound_names(write_expr) | bound_names(read_expr):
                 continue
             used_dims.add(dim)
-            hits.append((write_expr, read_expr))
+            if not (bound_names(write_expr) | bound_names(read_expr)) & unpinned:
+                hits.append((write_expr, read_expr))
         distance = forced_shift(hits, axis)
         if distance is None or bound_names(distance) & (axis_names | params):
             return None
