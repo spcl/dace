@@ -836,7 +836,8 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
 
         self._frame.generate_state(sdfg, cfg, state, function_stream, callsite_stream)
 
-        # Emit cudaFree for pooled transients whose lifetime ends in this state.
+        # Release the pooled transients whose lifetime ends in this state. Their kernels may still be running, which a
+        # plain free does not wait for in pool memory, so the release is queued on the stream of the array's user.
         if not self._in_device_code:
             handled_keys: OrderedSet[tuple[SDFG, str]] = OrderedSet()
             backend = self.backend
@@ -850,8 +851,15 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
                 if isinstance(data_descriptor, dt.Array) and data_descriptor.start_offset != 0:
                     ptrname = f"({ptrname} - {sym2cpp(data_descriptor.start_offset)})"
 
-                callsite_stream.write(f"DACE_GPU_CHECK({backend}Free({ptrname}));\n", pool_sdfg)
-                callsite_stream.write(generate_sync_debug_call())
+                # The release state has no access node when the array lives until the end of its SDFG (a loop uses
+                # it); an array without any is never allocated
+                users = [n for n in state.data_nodes() if n.data == name] or [
+                    n for s in pool_sdfg.states() for n in s.data_nodes() if n.data == name
+                ]
+                if users:
+                    gpu_stream = assigned_stream_expr(users[-1])
+                    callsite_stream.write(f"DACE_GPU_CHECK({backend}FreeAsync({ptrname}, {gpu_stream}));\n", pool_sdfg)
+                    callsite_stream.write(generate_sync_debug_call())
 
                 handled_keys.add((pool_sdfg, name))
 
@@ -1171,8 +1179,13 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             )
 
         if node.setzero:
+            # On the stream of the kernels: one queued on the default stream is not ordered before theirs
             allocation_stream.write(
-                f"DACE_GPU_CHECK({self.backend}Memset({dataname}, 0, {arrsize_malloc}));\n", cfg, state_id, node
+                f"DACE_GPU_CHECK({self.backend}MemsetAsync({dataname}, 0, {arrsize_malloc}, "
+                f"{assigned_stream_expr(node)}));\n",
+                cfg,
+                state_id,
+                node,
             )
         if isinstance(nodedesc, dt.Array) and nodedesc.start_offset != 0:
             allocation_stream.write(f"{dataname} += {sym2cpp(nodedesc.start_offset)};\n", cfg, state_id, node)
@@ -1481,11 +1494,10 @@ class KernelSpec:
 
         args_typed = []
         kernel_args_typed = []
-        for name, data in self.arglist.items():
-            if data.lifetime == dtypes.AllocationLifetime.Persistent:
-                arg_name = ptr(name, data, sdfg, cudaCodeGen._frame)
-            else:
-                arg_name = name
+        for (name, data), device_name in zip(self.arglist.items(), self.args_as_input):
+            # The parameter takes the name the kernel body uses, which carries the SDFG prefix for an array another
+            # SDFG allocates. A structure member's is an expression (``s->x``), which no parameter can be called.
+            arg_name = name if "." in name else device_name
             const = "const " if name in self.kernel_constants else ""
             args_typed.append(const + typed_argument(name, data, arg_name))
             # Only the ``__global__`` prototype may carry ``__grid_constant__``, not the host launcher

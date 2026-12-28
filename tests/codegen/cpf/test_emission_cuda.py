@@ -610,7 +610,7 @@ def test_a_zeroed_persistent_device_buffer_is_zeroed_on_every_call():
         check_compiles=False,
     )
     entry = entry_body(rendering.code, name)
-    assert re.search(r"cudaMemset\(__state->\w*tmp, 0,", entry), entry
+    assert re.search(r"cudaMemsetAsync\(__state->\w*tmp, 0, [^;]*, __state->gpu_context->streams\[0\]\)", entry), entry
     assert "static double *__cpf_persistent_tmp" in rendering.code
 
 
