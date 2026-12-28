@@ -138,7 +138,8 @@ def sink_chained_iv_update(loop: LoopRegion, sdfg: SDFG) -> bool:
         return False
     chain = [loop.out_edges(block)[0] for block in order[:-1]]
     writers: dict[str, int] = {}
-    for edge in chain:
+    # Those of nested blocks too: a counter a branch resets is no chain of bumps
+    for edge in loop.all_interstate_edges():
         for name in edge.data.assignments:
             writers[name] = writers.get(name, 0) + 1
     for position, edge in enumerate(chain):
