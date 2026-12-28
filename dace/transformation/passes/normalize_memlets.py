@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Pass that brings the memlets between two access nodes into one normal form."""
+"""Pass that ensures that memlets between two access nodes are normalized."""
 
 import copy
 from typing import Any
@@ -36,7 +36,7 @@ def _omitted_region(memlet: Memlet, desc: data.Data, lifted: bool, outside_scope
 
 
 def normalize_memlet(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
-    """Brings one memlet into the form that ``NormalizeMemlets`` describes.
+    """Ensures that a memlet is normalized, see ``NormalizeMemlets`` for the normal form.
 
     :param state: The state that contains the edge.
     :param edge: The edge of the memlet to modify in-place.
@@ -102,7 +102,7 @@ def normalize_memlet(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool
 
 @transformation.explicit_cf_compatible
 class NormalizeMemlets(ppl.Pass):
-    """Makes every memlet between two access nodes describe its ends in the same way:
+    """Ensures that memlets between two access nodes are normalized:
 
     ======================== ======== =============== ==========================================
     Path                     ``data`` ``subset``      ``other_subset``
