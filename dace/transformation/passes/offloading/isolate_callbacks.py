@@ -37,10 +37,9 @@ class IsolateCallbacks(ppl.Pass):
         """
         isolated = 0
         callbacks = helpers.callback_symbol_names(sdfg)
-        pending = list(sdfg.states())
+        pending = [state for level in helpers.host_levels(sdfg) for state in level.states()]
         while pending:
             state = pending.pop()
-            pending += [inner for nested in helpers.host_level_nested_sdfgs(state) for inner in nested.sdfg.states()]
             top_level = state.scope_children()[None]
             callback = next((node for node in top_level if helpers.is_callback_tasklet(node, callbacks)), None)
             if callback is None or not any(

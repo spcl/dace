@@ -2,7 +2,7 @@
 """Facts about containers and nodes shared by the offloading phases."""
 
 import math
-from collections.abc import Callable, Container, Iterable
+from collections.abc import Callable, Container, Iterable, Iterator
 
 from ordered_set import OrderedSet
 
@@ -64,6 +64,15 @@ def holds(node: nodes.Node, predicate: Callable[[nodes.Node], bool]) -> bool:
 def host_level_nested_sdfgs(state: SDFGState) -> list[nodes.NestedSDFG]:
     """The nested SDFGs outside every map of ``state``: one in a map is device code."""
     return [node for node in state.scope_children()[None] if isinstance(node, nodes.NestedSDFG)]
+
+
+def host_levels(sdfg: SDFG) -> Iterator[SDFG]:
+    """``sdfg`` and every SDFG nested in it outside all maps, outer ones first. The caller may change each before it asks
+    for the next."""
+    yield sdfg
+    for state in list(sdfg.states()):
+        for node in host_level_nested_sdfgs(state):
+            yield from host_levels(node.sdfg)
 
 
 def is_device_node(node: nodes.Node) -> bool:
@@ -297,30 +306,6 @@ def kernels_touching(sdfg: SDFG) -> dict[str, OrderedSet[nodes.MapEntry | None]]
         for node in state.data_nodes():
             touching.setdefault(node.data, OrderedSet()).add(enclosing_kernel(scopes, node))
     return touching
-
-
-def register_kernel_local_transients(sdfg: SDFG) -> None:
-    """Make a register of every ``Default`` transient that only one kernel accesses. In a kernel with thread-block maps
-    it stays ``Default``: code generation knows whether the threads share it."""
-    for nested in sdfg.all_sdfgs_recursive():
-        with_blocks = OrderedSet(
-            enclosing_kernel(state.scope_dict(), node)
-            for state in nested.states()
-            for node in state.nodes()
-            if isinstance(node, nodes.MapEntry) and node.map.schedule in dtypes.GPU_THREAD_SCHEDULES
-        )
-        for name, owners in kernels_touching(nested).items():
-            desc = nested.arrays.get(name)
-            if (
-                desc is not None
-                and desc.transient
-                and desc.storage == dtypes.StorageType.Default
-                and not isinstance(desc, (data.View, data.Stream))
-                and len(owners) == 1
-                and owners[0] is not None
-                and owners[0] not in with_blocks
-            ):
-                desc.storage = dtypes.StorageType.Register
 
 
 def new_map_identifiers(state: SDFGState, map_label: str, map_param: str) -> tuple[str, str]:

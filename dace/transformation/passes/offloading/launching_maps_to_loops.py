@@ -43,9 +43,7 @@ class LaunchingMapsToLoops(ppl.Pass):
         loops = 0
         labels = OrderedSet(self.labels)
         callbacks = helpers.callback_symbol_names(sdfg)
-        pending = [sdfg]
-        while pending:
-            level = pending.pop()
+        for level in helpers.host_levels(sdfg):
             while (found := launching_map(level, labels, callbacks)) is not None:
                 if len(found.map.params) > 1:
                     named = found.map.label in labels
@@ -56,7 +54,6 @@ class LaunchingMapsToLoops(ppl.Pass):
                 if InlineMultistateSDFG.can_be_applied_to(level, nested_sdfg=body):
                     InlineMultistateSDFG.apply_to(level, nested_sdfg=body)
                 loops += 1
-            pending += [node.sdfg for state in level.states() for node in helpers.host_level_nested_sdfgs(state)]
         if loops:
             sdfg.reset_cfg_list()
         return loops or None

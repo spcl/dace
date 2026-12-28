@@ -4,22 +4,20 @@ from typing import Any
 from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
-from dace import Memlet, dtypes, properties, subsets
+from dace import dtypes, properties
 from dace.sdfg import SDFG, SDFGState, nodes
-from dace.sdfg.memlet_utils import memlet_to_map
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, UnstructuredControlFlow
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes import FoldConstantTables, FullMapFusion
+from dace.transformation.passes.offloading.accumulating_copies_to_code import AccumulatingCopiesToCode
 from dace.transformation.passes.offloading.isolate_callbacks import IsolateCallbacks
+from dace.transformation.passes.offloading.kernel_locals_to_registers import KernelLocalsToRegisters
 from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
 from dace.transformation.passes.offloading.locations import Locations, Wants
 from dace.transformation.passes.offloading.nested_bodies import prepare_body
 from dace.transformation.passes.offloading.placement import Placement
-from dace.transformation.passes.offloading.single_element import (
-    retype_single_elements,
-    single_element_copies_into_map,
-    stage_kernel_ranges_on_host,
-)
+from dace.transformation.passes.offloading.read_elements_in_kernels import ReadElementsInKernels
+from dace.transformation.passes.offloading.single_element import retype_single_elements, stage_kernel_ranges_on_host
 from dace.transformation.passes.offloading.size1_wrappers import wrap_host_code
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.transformation import explicit_cf_compatible
@@ -41,7 +39,7 @@ class OffloadToAccelerator(ppl.Pass):
         return False
 
     def depends_on(self) -> OrderedSet[type[ppl.Pass]]:
-        return OrderedSet([ControlFlowRaising, LaunchingMapsToLoops, IsolateCallbacks])
+        return OrderedSet([ControlFlowRaising, LaunchingMapsToLoops, IsolateCallbacks, AccumulatingCopiesToCode])
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> OrderedSet[str] | None:
         """
@@ -56,7 +54,8 @@ class OffloadToAccelerator(ppl.Pass):
         assign_schedules(sdfg)
 
         self.offload_level(sdfg)
-        helpers.register_kernel_local_transients(sdfg)
+        ReadElementsInKernels().apply_pass(sdfg, {})
+        KernelLocalsToRegisters().apply_pass(sdfg, {})
         helpers.refuse_by_value_scalars_the_device_writes(sdfg)
         return helpers.device_resident(sdfg) or None
 
@@ -66,9 +65,7 @@ class OffloadToAccelerator(ppl.Pass):
         for name in sdfg.constants:
             if name in sdfg.arrays:
                 sdfg.arrays[name].storage = dtypes.StorageType.Register
-        accumulating_copies_to_code(sdfg)
         Placement(sdfg, self.settle(sdfg)).apply()
-        single_element_copies_into_map(sdfg)
         stage_kernel_ranges_on_host(sdfg)
 
         for state in sdfg.states():
@@ -117,35 +114,6 @@ def unstructured_control_flow(sdfg: SDFG) -> list[ControlFlowBlock]:
     return found
 
 
-def accumulating_copies_to_code(sdfg: SDFG) -> None:
-    """Turns each copy with a WCR outside every map into a kernel, or a tasklet for one element: no transfer adds."""
-    for state in sdfg.states():
-        top_level = state.scope_children()[None]
-        for edge in state.edges():
-            if edge.data.wcr is None or not all(
-                isinstance(node, nodes.AccessNode) and node in top_level for node in (edge.src, edge.dst)
-            ):
-                continue
-            if edge.data.num_elements() != 1:
-                entry, _ = memlet_to_map(edge, state, sdfg)
-                entry.map.schedule = dtypes.ScheduleType.GPU_Device
-                continue
-            # A side without a subset starts at its first element.
-            source, target = (
-                subset or subsets.Range([(0, 0, 1)] * len(node.desc(sdfg).shape))
-                for node, subset in (
-                    (edge.src, edge.data.get_src_subset(edge, state)),
-                    (edge.dst, edge.data.get_dst_subset(edge, state)),
-                )
-            )
-            add = state.add_tasklet(f"accumulate_{edge.dst.data}", ["__in"], ["__out"], "__out = __in")
-            state.remove_edge(edge)
-            state.add_edge(edge.src, edge.src_conn, add, "__in", Memlet(data=edge.src.data, subset=source))
-            state.add_edge(
-                add, "__out", edge.dst, edge.dst_conn, Memlet(data=edge.dst.data, subset=target, wcr=edge.data.wcr)
-            )
-
-
 def assign_schedules(sdfg: SDFG, host_level: bool = True) -> None:
     """Schedules the maps and library nodes of a host level ``GPU_Device`` and those below one ``Sequential``, except
     the thread-block maps."""
@@ -165,11 +133,5 @@ def fold_constant_tables(sdfg: SDFG) -> None:
     """Runs ``FoldConstantTables`` on ``sdfg`` and every SDFG nested at one of its host levels, after
     ``ControlFlowRaising``."""
     ControlFlowRaising().apply_pass(sdfg, {})
-
-    def fold(level: SDFG) -> None:
+    for level in helpers.host_levels(sdfg):
         FoldConstantTables().apply_pass(level, {})
-        for state in level.states():
-            for node in helpers.host_level_nested_sdfgs(state):
-                fold(node.sdfg)
-
-    fold(sdfg)
