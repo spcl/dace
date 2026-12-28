@@ -1049,7 +1049,38 @@ def test_the_scalars_in_the_body_of_a_kernel_stay_scalars():
     assert isinstance(body.arrays["local"], data.Scalar), "each thread has its own"
 
 
+# Reproducer (never remove): a tasklet that wrote a view used the array behind another node of that view (#2553)
+def test_a_view_of_two_arrays_does_not_mix_them_up():
+    """A kernel reads ``A`` through ``v``; host code writes ``B`` through ``v``. They share no array."""
+    sdfg = dace.SDFG("view_of_two_arrays")
+    for name in "ABC":
+        sdfg.add_array(name, [LENGTH], dace.float64)
+    sdfg.add_view("v", [LENGTH], dace.float64)
+    state = sdfg.add_state()
+    whole = f"0:{LENGTH}"
+    read, write = state.add_access("v"), state.add_access("v")
+    state.add_edge(state.add_read("A"), None, read, "views", dace.Memlet(f"A[{whole}]"))
+    state.add_mapped_tasklet(
+        "kernel",
+        {"i": whole},
+        {"a": dace.Memlet("v[i]")},
+        "o = a",
+        {"o": dace.Memlet("C[i]")},
+        input_nodes={"v": read},
+        external_edges=True,
+    )
+    one = state.add_tasklet("one", [], ["o"], "o = 1")
+    state.add_edge(one, "o", write, None, dace.Memlet("v[0]"))
+    state.add_edge(write, "views", state.add_write("B"), None, dace.Memlet(f"B[{whole}]"))
+    sdfg.validate()
+
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    kernels = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
+    assert [entry.map.label for entry in kernels] == ["kernel_map"], "the tasklet stays on the host"
+
+
 if __name__ == "__main__":
+    test_a_view_of_two_arrays_does_not_mix_them_up()
     test_the_scalars_in_the_body_of_a_kernel_stay_scalars()
     test_an_array_that_wrapped_code_only_reads_is_not_copied_back()
     test_an_array_that_wrapped_code_writes_is_no_constant_argument()

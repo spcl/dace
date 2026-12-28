@@ -8,7 +8,6 @@ from ordered_set import OrderedSet
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import data, dtypes
 from dace.sdfg import SDFG, SDFGState, nodes
-from dace.sdfg.graph import MultiConnectorEdge
 
 
 class Wants(NamedTuple):
@@ -60,36 +59,11 @@ class Locations:
             cpu |= wants.cpu
         return Wants(gpu, cpu | helpers.control_flow_reads(self.sdfg, self.sdfg))
 
-    def used_by_edge(self, state: SDFGState, edge: MultiConnectorEdge, is_out_edge: bool) -> OrderedSet[str]:
-        sdfg = self.sdfg
-        if edge.data.is_empty():
-            return OrderedSet()
-        name = edge.data.data
-        desc = sdfg.arrays[name]
-        if helpers.is_array(name, sdfg):
-            return OrderedSet([name])
-        anchor: nodes.Node | None
-        if isinstance(desc, data.View):
-            anchor = next((node for node in state.data_nodes() if node.data == name), None)
-        elif isinstance(desc, data.Scalar):  # might be a scalar access of an array slice
-            anchor = edge.dst if is_out_edge else edge.src
-        elif helpers.is_unoffloadable(desc) or isinstance(desc, data.Stream) or name in sdfg.constants:
-            # Structures, container arrays, streams and constants have no single location.
-            return OrderedSet()
-        else:
-            raise RuntimeError(f"Unknown data type (not array, scalar, view or stream) on edge {edge}: {edge.data}")
-        if isinstance(anchor, nodes.AccessNode):
-            return helpers.get_data_used_by_access_nodes(sdfg, state, anchor, downstream=is_out_edge)
-        return OrderedSet()
-
     def used_by_node(self, state: SDFGState, node: nodes.Node) -> OrderedSet[str]:
-        arrays: OrderedSet[str] = OrderedSet()
-        for edge in state.in_edges(node):
-            arrays |= self.used_by_edge(state, edge, False)
-        for edge in state.out_edges(node):
-            arrays |= self.used_by_edge(state, edge, True)
-        arrays |= helpers.get_data_used_by_access_nodes(self.sdfg, state, node, downstream=False)
-        arrays |= helpers.get_data_used_by_access_nodes(self.sdfg, state, node, downstream=True)
+        names = OrderedSet(edge.data.data for edge in state.all_edges(node) if not edge.data.is_empty())
+        arrays = OrderedSet(name for name in names if helpers.is_array(name, self.sdfg))
+        for downstream in (False, True):
+            arrays |= helpers.get_data_used_by_access_nodes(self.sdfg, state, node, downstream)
         return arrays
 
     def used_by_kernel(self, state: SDFGState, entry: nodes.MapEntry) -> OrderedSet[str]:
