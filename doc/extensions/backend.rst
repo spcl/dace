@@ -196,6 +196,41 @@ relevant SDFG, state, node(s), and a pair of :class:`CodeIOStream` objects
 into which to emit code at the local (current scope) and global
 (translation-unit-level) positions.
 
+Registering variables
+---------------------
+
+Other parts of the generated code have to know how to access the variables that
+a target declares. ``allocate_array`` therefore adds each variable to
+``defined_vars``, with its
+:class:`~dace.codegen.dispatcher.DefinedType` (e.g., ``Pointer``) and its data
+type:
+
+.. code-block:: python
+
+        def allocate_array(self, sdfg, cfg, dfg, state_id, node, nodedesc,
+                           global_stream, declaration_stream, allocation_stream):
+            name = node.data
+            ctype = nodedesc.dtype.ctype
+            size = sym2cpp(nodedesc.total_size)
+            declaration_stream.write(f"{ctype} *{name};", cfg, state_id, node)
+            allocation_stream.write(f"{name} = my_alloc<{ctype}>({size});", cfg, state_id, node)
+            self._dispatcher.defined_vars.add(name, DefinedType.Pointer, dtypes.pointer(nodedesc.dtype))
+
+The data type must be a :class:`~dace.dtypes.typeclass`, not a string. Use
+``dtypes.opaque`` for C++ types that are not data types in DaCe:
+
+.. code-block:: python
+
+            self._dispatcher.defined_vars.add(name, DefinedType.Object, dtypes.opaque("my::matrix<float>"))
+
+The type never contains ``const``. If the generated code may not write to the
+data through the variable, pass ``read_only=True`` instead.
+
+``defined_vars.get(name)`` returns the ``DefinedType`` and the data type of a
+variable, and ``defined_vars.is_read_only(name)`` returns whether it is
+read-only. See ``samples/codegen/tensor_cores.py`` for a complete target that
+registers its own C++ objects.
+
 Build environments and linked libraries
 ---------------------------------------
 

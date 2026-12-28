@@ -512,6 +512,29 @@ CEILING_AND_SIMILAR = {
 }
 
 
+@pytest.mark.parametrize("cast", ("int", "float", "double"))
+@pytest.mark.parametrize("argument", ("n", "0.5*n", "n + 1"))
+def test_casts_of_symbolic_expressions_are_kept(cast: str, argument: str):
+    """A cast of an expression with symbols is neither replaced by another function nor removed."""
+    expression = symbolic.pystr_to_symbolic(f"{cast}({argument}) + 1")
+    serialized = symbolic.serialize_symbolic(expression)
+    restored = symbolic.deserialize_symbolic(serialized)
+    assert restored == expression
+    assert symbolic.serialize_symbolic(restored) == serialized
+    assert symbolic.symstr(restored, cpp_mode=True) == symbolic.symstr(expression, cpp_mode=True)
+
+
+def test_cast_of_floating_point_symbol_is_kept():
+    """Without the cast, the expression would have another value."""
+    symbol = symbolic.symbol("x", dace.float64)
+    expression = symbolic.pystr_to_symbolic("int(x)", symbol_map={"x": symbol})
+    restored = symbolic.deserialize_symbolic(symbolic.serialize_symbolic(expression))
+    assert restored.func.__name__ == "int"
+    (argument,) = restored.args
+    # The SDFG stores the type of the symbol
+    assert argument == symbol
+
+
 @pytest.mark.parametrize("build", CEILING_AND_SIMILAR.values(), ids=list(CEILING_AND_SIMILAR))
 def test_serialization_is_fixed_point(build):
     """serialize -> parse -> serialize must be byte-identical (and idempotent)."""

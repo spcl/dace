@@ -2398,7 +2398,11 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
             return SymExpr(*args)
 
         if isinstance(node.func, ast.Name) and node.func.id in dtypes.CTYPE_TO_TYPECLASS and len(node.args) == 1:
-            return _cast_symbolic_value(self.visit(node.args[0]), dtypes.CTYPE_TO_TYPECLASS[node.func.id])
+            value = self.visit(node.args[0])
+            if isinstance(value, sympy.Basic) and value.free_symbols:
+                # Only constants can be stored with another type. In other expressions, the cast is a function call.
+                return _construct_function_uncached(sympy.Function(node.func.id), value)
+            return _cast_symbolic_value(value, dtypes.CTYPE_TO_TYPECLASS[node.func.id])
 
         if isinstance(node.func, ast.Name) and node.func.id == "complex" and len(node.args) == 2:
             re = self.visit(node.args[0])
