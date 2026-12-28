@@ -164,7 +164,7 @@ def _convert_python_object(value: ast.expr, function: str, dtype: dtypes.typecla
 
 def _resolve_condition(test: ast.expr, state: LoweringState) -> ast.expr:
     """Replaces the names in a condition, and evaluates what is known at compile time."""
-    test = elementwise.replace_boolean_inversion(test, state)
+    test = elementwise.replace_boolean_inversion(normalize.materialize_identity_tests(test, state), state)
     test = _fold_symbolic_temporaries(test, state, keep_fractions=True)
     test = normalize.materialize_process_grid_comparisons(normalize.fold_known_comparisons(test, state), state)
     test = resolve_condition_names(test, state)
@@ -248,6 +248,9 @@ def _lower_while_loop(statement: ast.While, state: LoweringState) -> None:
             ast.Constant(value=True),
             [ast.fix_missing_locations(ast.copy_location(stop, statement)), *body],
         )
+    if normalize.has_runtime_identity(test, state):  # The result can change in every iteration
+        stop = ast.If(test=ast.UnaryOp(op=ast.Not(), operand=test), body=[ast.Break()], orelse=[])
+        test, body = ast.Constant(value=True), [ast.fix_missing_locations(ast.copy_location(stop, statement)), *body]
     condition = _resolve_condition(test, state)
     loop = LoopRegion(f"while_{statement.lineno}", condition_expr=astutils.unparse(condition))
     with state.emitter.scope(tn.WhileScope(loop=loop, children=[])):

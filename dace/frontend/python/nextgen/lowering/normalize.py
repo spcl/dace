@@ -18,7 +18,7 @@ from dace.frontend.python.nextgen.lowering import replacement_calls
 from dace.frontend.python.nextgen.lowering.access import DataAccess, promote_index_reads, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import advanced_indexing, elementwise
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
-from dace.frontend.python.nextgen.semantics import values
+from dace.frontend.python.nextgen.semantics import none_tests, values
 from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, index_slots, substitute_slots
 from dace.memlet import Memlet
 from dace.sdfg import nodes
@@ -65,6 +65,57 @@ def fold_known_comparisons(node: ast.expr, state: LoweringState) -> ast.expr:
             return ast.copy_location(ast.Constant(value=inferred.value), compare_node)
 
     return ast.fix_missing_locations(_Folder().visit(astutils.copy_tree(node)))
+
+
+def materialize_identity_tests(node: ast.expr, state: LoweringState) -> ast.expr:
+    """
+    Replaces tests of whether two arrays are the same object (``A is B``) by their result. If it is only known at run
+    time, it becomes a symbol, which is defined by a comparison of the pointers.
+
+    :param node: The expression, in canonical form.
+    :param state: The active lowering state.
+    :return: The expression, or a copy.
+    :raises DaceSyntaxError: If the pointers do not decide the result, or cannot be compared at this point.
+    """
+    context = state.context
+
+    class _Replacer(ast.NodeTransformer):
+        def visit_Compare(self, compare: ast.Compare) -> ast.AST:
+            operands = none_tests.identity_operands(compare)
+            if operands is None:
+                return compare
+            inferred = none_tests.fold_identity(compare, state.inference)
+            if inferred is not None:
+                return ast.copy_location(ast.Constant(inferred.value), compare)
+            accesses = [resolve_access(operand, state) for operand in operands]
+            if not all(access is not None and isinstance(access.descriptor, data.Array) for access in accesses):
+                return compare
+            containers = [access.container for access in accesses]
+            objects = frozenset().union(*map(context.aliases.objects, containers))
+            has_views = any(each not in context.containers or each in context.aliases.views for each in objects)
+            if state.emitter.in_dataflow_scope or has_views:
+                raise DaceSyntaxError(
+                    None, compare, f'Cannot find out whether "{astutils.unparse(compare)}", as arrays may share memory'
+                )
+            operator = "is" if isinstance(compare.ops[0], ast.Is) else "is not"
+            symbol = context.fresh_name("__same_array")
+            state.emitter.define_symbol(symbol, f"{containers[0]} {operator} {containers[1]}", dtypes.bool_)
+            context.bind_symbol(symbol, dtypes.bool_)
+            return ast.copy_location(ast.Name(symbol, ast.Load()), compare)
+
+    if not any(none_tests.identity_operands(each) for each in ast.walk(node)):
+        return node
+    return ast.fix_missing_locations(_Replacer().visit(astutils.copy_tree(node)))
+
+
+def has_runtime_identity(node: ast.expr, state: LoweringState) -> bool:
+    """Whether an expression tests if two arrays are the same object, and the result is only known at run time."""
+    for test in ast.walk(node):
+        operands = none_tests.identity_operands(test)
+        if operands is not None and all(none_tests.is_array(operand, state.inference) for operand in operands):
+            if none_tests.fold_identity(test, state.inference) is None:
+                return True
+    return False
 
 
 def fold_constant_operators(value: ast.expr, state: LoweringState) -> ast.expr:

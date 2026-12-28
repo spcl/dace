@@ -224,6 +224,8 @@ def _inline_nested_call(
         state.emitter.define_symbol(symbol_name, assignment)
     for view_container, source_container in pending_views:
         state.emitter.emit_view(view_container, source_container)
+        aliases = state.context.aliases
+        aliases.same_object[view_container] = aliases.same_object.get(source_container, source_container)
 
     return_prefix = state.context.fresh_name(f"__call_{callee.name}_ret")
     scope = tn.FunctionCallScope(

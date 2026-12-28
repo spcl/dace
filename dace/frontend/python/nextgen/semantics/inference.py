@@ -352,7 +352,7 @@ class InferenceService:
 
     def _infer_operator(self, node: ast.expr) -> Inferred:
         if isinstance(node, ast.Compare):
-            identity = none_tests.fold_none_test(node, self)
+            identity = none_tests.fold_none_test(node, self) or none_tests.fold_identity(node, self)
             if identity is not None:
                 return identity
         if isinstance(node, ast.BinOp):

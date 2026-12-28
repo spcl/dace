@@ -49,6 +49,8 @@ class AliasRegistry:
         self.reversed: dict[str, Any] = {}
         #: The containers that each reference was set to
         self.references: dict[str, set[str]] = {}
+        #: Views that only describe an array with another shape, but are the same object in Python
+        self.same_object: dict[str, str] = {}
         #: Containers whose memory Python code may keep
         self.escaped: set[str] = set()
         #: Containers that a name must not overwrite, since an iteration of a loop needs their previous value
@@ -128,6 +130,29 @@ class AliasRegistry:
                 remaining.extend(self.references[current])
                 if not self.references[current]:
                     result.add(current)  # Not known, for example a reference in an argument
+            else:
+                result.add(current)
+        return frozenset(result)
+
+    def objects(self, container: str) -> frozenset[str]:
+        """
+        The containers that stand for the Python objects that a container can be. A view is an object of its own, whereas
+        a reference is one of the objects that it was set to.
+        """
+        container = self.same_object.get(container, container)
+        if container not in self.references:
+            return frozenset((container,))
+        result: set[str] = set()
+        visited: set[str] = set()
+        remaining = [container]
+        while remaining:
+            current = self.same_object.get(remaining[-1], remaining[-1])
+            remaining.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            if self.references.get(current):
+                remaining.extend(self.references[current])
             else:
                 result.add(current)
         return frozenset(result)

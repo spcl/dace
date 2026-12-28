@@ -67,6 +67,7 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
         # Must precede inference, which would treat the null test as an elementwise comparison
         if _bind_as_null_test(target.id, value, state):
             return
+    value = statement.value = normalize.materialize_identity_tests(value, state)
 
     if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Attribute):
         # Writes to a view of the array (``A.flat[idx] = ...``, ``A.T[idx] = ...``)
