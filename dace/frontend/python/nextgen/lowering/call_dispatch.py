@@ -141,8 +141,9 @@ def _promote_scalar_arguments(call: ast.Call, state: LoweringState) -> Inferred 
             state.emitter.define_symbol(symbol_name, read, access.descriptor.dtype)
             state.record_index_symbol(read, symbol_name, (access.container,))
             defined.append((read, symbol_name))
-        state.promoted_scalars.append((name, state.context.bindings.get(name)))
+        previous = state.context.bindings.get(name)
         state.context.bind_symbol(name, access.descriptor.dtype, symbol_name=symbol_name)
+        state.promoted_scalars.append((name, previous, state.context.bindings[name]))
         promoted = True
 
     inferred = state.inference.calls.infer_call(call) if promoted else None

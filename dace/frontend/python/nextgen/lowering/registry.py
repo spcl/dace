@@ -49,11 +49,12 @@ class LoweringState:
         #: For each :attr:`index_symbols` entry, the scope, the position after the definition, and the names that it
         #: reads
         self.index_symbol_sites: dict[str, tuple[Any, int, frozenset[str]]] = {}
-        #: The containers that store index expressions of the current statement, so that each is only computed once
+        #: The containers that store index expressions of the current statement, so that each is only computed once.
+        #: Statements in the current one have their own (see :func:`lower_statement`).
         self.index_arrays: dict[str, str] = {}
-        #: Names that refer to a symbol instead of a scalar in the current statement, and their previous meaning. Later
-        #: statements must read the scalar, as a called function can change it.
-        self.promoted_scalars: list[tuple[str, Any]] = []
+        #: Names that refer to a symbol instead of a scalar in the current statement, with their previous and their
+        #: temporary meaning. Later statements must read the scalar, as a called function can change it.
+        self.promoted_scalars: list[tuple[str, Any, Any]] = []
         #: For each loop around the current statement, the points at which an iteration ends
         #: (``mechanisms.loop_carried.LoopExit``).
         self.loop_exits: list[list[Any]] = []
@@ -158,11 +159,13 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
     statement = state.inference.accesses.replace_index_objects(statement)
     mark = state.emitter.checkpoint()
     saved_bindings = state.context.snapshot()
-    state.index_arrays = {}
-    state.promoted_scalars = []
+    outer = state.index_arrays, state.promoted_scalars
+    state.index_arrays, state.promoted_scalars = {}, []
     try:
         handler(statement, state)
-        for source_name, previous in state.promoted_scalars:
+        for source_name, previous, promoted in reversed(state.promoted_scalars):
+            if state.context.bindings.get(source_name) is not promoted:
+                continue  # The statement assigns the name (``n = numpy.ones(n).sum()``)
             if previous is None:
                 state.context.bindings.pop(source_name, None)
             else:
@@ -175,3 +178,5 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
         state.context.restore(saved_bindings)
         # The category shows that no rule expected this error, which makes a bug more likely
         fallback.fallback_to_callback(statement, state, reason, category="safety-net")
+    finally:
+        state.index_arrays, state.promoted_scalars = outer
