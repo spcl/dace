@@ -2,7 +2,8 @@
 """Sync placement of ``AutoGPUStreamScheduler`` after a host state that follows queued GPU work."""
 
 import dace
-from tests.utils import GPUStreamPipeline, stream_syncs
+from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
+from tests.utils import stream_syncs
 
 
 def host_after_copy_in(host_writes: str) -> dace.SDFG:

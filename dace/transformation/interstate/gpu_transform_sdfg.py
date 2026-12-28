@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains inter-state transformations of an SDFG to run on the GPU."""
 
 from collections import defaultdict
@@ -18,6 +18,36 @@ from dace.transformation import helpers as xfh
 from dace.transformation import transformation
 
 gpu_storage = [dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared, dtypes.StorageType.CPU_Pinned]
+
+
+def _overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
+    """
+    Checks whether a state overwrites a data container completely, such that its previous contents are not necessary.
+    Writes through views are followed to the nodes that write the view.
+
+    :param state: The state that contains the access node.
+    :param node: The access node of the container that is written.
+    :return: True if one of the writes to the access node sets all elements, or False if this is not certain.
+    """
+    full_subset = sbs.Range.from_array(node.desc(state.sdfg))
+    for edge in state.in_edges(node):
+        if edge.data.is_empty() or edge.data.get_dst_subset(edge, state) != full_subset:
+            continue
+        for write in state.memlet_tree(edge):
+            if write.data.dynamic or write.data.wcr is not None:
+                break
+            volume, size = write.data.volume, write.data.get_dst_subset(write, state).num_elements()
+            if volume / size != floor(volume / size):
+                break
+            if isinstance(write.src, nodes.AccessNode) and isinstance(write.src.desc(state.sdfg), data.View):
+                # If the view is of the written container, the memlet only describes the viewed elements
+                view_edge = sdutil.get_view_edge(state, write.src)
+                writes_view = view_edge is not None and view_edge.src is write.src
+                if writes_view and not _overwrites_all_elements(state, write.src):
+                    break
+        else:
+            return True
+    return False
 
 
 def _recursive_out_check(node, state, gpu_scalars):
@@ -304,28 +334,11 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
             # when copying back to the host. This is done by adding the array to the `inputs_nodes,` which will copy
             # the entire array to the GPU.
             if (onodename, onode) not in input_nodes:
-                found_full_write = False
-                full_subset = sbs.Range.from_array(onode)
-                try:
-                    for state in sdfg.states():
-                        for node in state.nodes():
-                            if isinstance(node, nodes.AccessNode) and node.data == onodename:
-                                for e in state.in_edges(node):
-                                    if e.data.get_dst_subset(e, state) == full_subset:
-                                        is_full = True
-                                        for pe in state.memlet_tree(e):
-                                            vol = pe.data.volume
-                                            size = pe.data.get_dst_subset(pe, state).num_elements()
-                                            if pe.data.dynamic or vol / size != floor(vol / size):
-                                                is_full = False
-                                                break
-                                        if not is_full:
-                                            continue
-                                        found_full_write = True
-                                        raise StopIteration
-                except StopIteration:
-                    assert found_full_write
-                if not found_full_write:
+                if not any(
+                    node.data == onodename and _overwrites_all_elements(state, node)
+                    for state in sdfg.states()
+                    for node in state.data_nodes()
+                ):
                     input_nodes.append((onodename, onode))
 
         check_memlets: list[memlet.Memlet] = []
@@ -532,7 +545,7 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
                             and not isinstance(nodedesc, (data.Stream, data.View))
                             and len(dsyms - const_syms) == 0
                         ):
-                            nodedesc.lifetime = dtypes.AllocationLifetime.SDFG
+                            nodedesc.lifetime = dtypes.AllocationLifetime.Region(levels_up=-1)
                     elif nodedesc.storage not in gpu_storage:
                         # Make internal transients registers
                         if self.register_trans:

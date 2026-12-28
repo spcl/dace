@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import networkx as nx
 import numpy as np
 
@@ -616,6 +616,65 @@ def test_a_read_behind_an_ordering_edge_is_a_read():
     assert not StateFusion.can_be_applied_to(sdfg, first_state=first, second_state=second)
 
 
+def test_side_effects_are_not_fused():
+    """A tasklet that declares side effects (e.g., an atomic update that publishes what was written before it) stays
+    in its own state, so that it runs after the previous state rather than concurrently with it."""
+    sdfg = dace.SDFG("side_effects_not_fused")
+    sdfg.add_array("data", [4], dace.float64)
+    sdfg.add_array("counter", [1], dace.int32)
+    first = sdfg.add_state("first", is_start_block=True)
+    second = sdfg.add_state_after(first, "second")
+    t1 = first.add_tasklet("write", {}, {"o"}, "o = 1")
+    first.add_edge(t1, "o", first.add_write("data"), None, dace.Memlet("data[0]"))
+    t2 = second.add_tasklet("publish", {}, {"o"}, "o = 1", side_effects=True)
+    second.add_edge(t2, "o", second.add_write("counter"), None, dace.Memlet("counter[0]"))
+    assert sdfg.apply_transformations(StateFusion) == 0
+    t2.side_effects = None  # Without the declaration, the independent states fuse
+    assert sdfg.apply_transformations(StateFusion) == 1
+
+
+@dace.program
+def publishes(data: dace.float64[4], counter: dace.int32[1]):
+    data[:] = 1
+    left = dace.atomic.add(counter, 0, -1)
+    S = dace.define_stream(dace.int32, 4)
+    S.append(left)
+
+
+def test_atomics_and_pushes_declare_side_effects():
+    sdfg = publishes.to_sdfg(simplify=True)
+    tasklets = {n.label: n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)}
+    assert tasklets["atomic_add"].side_effects and tasklets["S_append"].side_effects
+
+
+def test_a_read_through_an_output_node_orders_a_later_overwrite():
+    """The first state writes A[0] and reads A[1] through the same (output) access node; the second state
+    overwrites A[1]. Fusing must keep the read before the overwrite."""
+    sdfg = dace.SDFG("output_node_read_then_overwritten")
+    sdfg.add_array("A", [2], dace.int64)
+    sdfg.add_array("B", [1], dace.int64)
+    first = sdfg.add_state("first", is_start_block=True)
+    write = first.add_tasklet("write", {}, {"o"}, "o = 1")
+    a = first.add_access("A")
+    read = first.add_tasklet("read", {"i"}, {"o"}, "o = i")
+    first.add_edge(write, "o", a, None, dace.Memlet("A[0]"))
+    first.add_edge(a, None, read, "i", dace.Memlet("A[1]"))
+    first.add_edge(read, "o", first.add_write("B"), None, dace.Memlet("B[0]"))
+    second = sdfg.add_state_after(first, "second")
+    overwrite = second.add_tasklet("overwrite", {}, {"o"}, "o = 5")
+    second.add_edge(overwrite, "o", second.add_write("A"), None, dace.Memlet("A[1]"))
+
+    sdfg.apply_transformations_repeated(StateFusion)
+    sdfg.validate()
+    state = next(s for s in sdfg.states() if read in s.nodes())
+    if overwrite in state.nodes():
+        assert nx.has_path(state.nx, read, overwrite)
+    A = np.array([0, 7], np.int64)
+    B = np.zeros(1, np.int64)
+    sdfg(A=A, B=B)
+    assert B[0] == 7 and list(A) == [1, 5]
+
+
 if __name__ == "__main__":
     test_fuse_assignments()
     test_fuse_assignments_2()
@@ -640,3 +699,6 @@ if __name__ == "__main__":
     test_copy_without_other_subset_is_compared_at_its_destination()
     test_one_writer_ordered_through_a_match_does_not_order_its_sibling()
     test_a_read_behind_an_ordering_edge_is_a_read()
+    test_side_effects_are_not_fused()
+    test_atomics_and_pushes_declare_side_effects()
+    test_a_read_through_an_output_node_orders_a_later_overwrite()

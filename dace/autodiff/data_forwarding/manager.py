@@ -1,8 +1,8 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 
 import dace.autodiff.utils as ad_utils
-from dace import config
+from dace import config, symbolic
 from dace import data as dt
 from dace.autodiff import data_forwarding
 
@@ -12,6 +12,61 @@ from dace.autodiff.base_abc import AutoDiffException
 # DaCe imports
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg import graph as dgraph
+from dace.sdfg import utils as sdfg_utils
+from dace.sdfg.state import LoopRegion
+from dace.subsets import Range
+
+
+def _check_mapped_output(node: nodes.NestedSDFG, name: str, path: list[dgraph.MultiConnectorEdge]) -> None:
+    """Require each map iteration to own the part of this output that its backward pass reads."""
+    for edge in path[:-1]:
+        if not isinstance(edge.dst, nodes.MapExit):
+            raise AutoDiffException(f"Cannot forward nested SDFG output '{name}' across non-map scope {edge.dst}")
+    params = {
+        param
+        for edge in path[:-1]
+        for param, (first, last, _) in zip(edge.dst.map.params, edge.dst.map.range)
+        if first != last
+    }
+    if not params:
+        return
+
+    # The outer memlet may pass the entire array even when the body only accesses b[i].
+    accesses = {"in": {name: None}, "out": {name: None}}
+    node.sdfg.propagate_memlets(accesses)
+    read, write = accesses["in"][name], accesses["out"][name]
+    desc = node.sdfg.arrays[name]
+    distinguished: set[str] = set()
+    packed = (
+        isinstance(desc, dt.Array)
+        and not isinstance(desc, dt.View)
+        and (desc.is_packed_c_strides() or desc.is_packed_fortran_strides())
+    )
+    if packed and write is not None and write.subset is not None and (read is None or read.subset is not None):
+        read_subset = write.subset if read is None else read.subset
+        assigned = {key for edge in node.sdfg.all_interstate_edges() for key in edge.data.assignments}
+        assigned.update(r.loop_variable for r in node.sdfg.all_control_flow_regions() if isinstance(r, LoopRegion))
+        bindings = symbolic.symbol_replacements(node.symbol_mapping)
+        # A common point coordinate that varies affinely with one map parameter distinguishes its iterations.
+        for (start, end, _), (write_start, write_end, _), offset in zip(read_subset, write.subset, desc.offset):
+            if not start == end == write_start == write_end:
+                continue
+            index = symbolic.pystr_to_symbolic(start + offset)
+            if any(str(s) not in node.symbol_mapping or str(s) in assigned for s in index.free_symbols):
+                continue
+            expr = symbolic.replace_symbols(index, bindings)
+            map_syms = [s for s in expr.free_symbols if str(s) in params]
+            if len(map_syms) == 1:
+                (symbol,) = map_syms
+                if expr.is_polynomial(symbol):
+                    slope = expr.diff(symbol)
+                    if slope.is_number and slope.is_integer and slope.is_nonzero:
+                        distinguished.add(str(symbol))
+    if not params.issubset(distinguished):
+        raise AutoDiffException(
+            f"Cannot forward nested SDFG output '{name}': "
+            "map iterations may overwrite the value needed by the backward pass"
+        )
 
 
 class DataForwardingManager:
@@ -142,6 +197,20 @@ class DataForwardingManager:
                 - Connect the output of the NestedSDFG to the node in the backward pass
         """
 
+        # Forwarding takes a read edge. For a nested SDFG output, model the read at the end of
+        # its write path, where the completed value can be saved before a later overwrite.
+        output_path = forward_state.memlet_path(starting_edge) if starting_edge.src is target_node else []
+        if output_path:
+            if any(e.data.wcr for e in output_path):
+                raise AutoDiffException(
+                    f"Cannot forward nested SDFG output '{starting_edge.src_conn}' with write-conflict resolution"
+                )
+            _check_mapped_output(target_node, starting_edge.src_conn, output_path)
+            memlet = copy.deepcopy(output_path[-1].data)
+            starting_edge = dgraph.MultiConnectorEdge(
+                forward_node, None, target_node, starting_edge.src_conn, memlet, None
+            )
+
         # First, we check if the node has been overwritten
         overwritten, recomputable = self._check_node_overwrite(forward_state=forward_state, node=forward_node)
 
@@ -179,16 +248,42 @@ class DataForwardingManager:
                 self._connect_forward_accessnode_not_overwritten(
                     forward_state, backward_state, forward_node, target_node, starting_edge
                 )
-                return
+            else:
+                data_forwarding.resolve_overwrite_with_store(
+                    bwd_generator=self.bwd_generator,
+                    forward_state=forward_state,
+                    backward_state=backward_state,
+                    forward_node=forward_node,
+                    target_node=target_node,
+                    starting_edge=starting_edge,
+                )
 
-            data_forwarding.resolve_overwrite_with_store(
-                bwd_generator=self.bwd_generator,
-                forward_state=forward_state,
-                backward_state=backward_state,
-                forward_node=forward_node,
-                target_node=target_node,
-                starting_edge=starting_edge,
-            )
+        if output_path:
+            target = self.bwd_generator.reverse_map[target_node]
+            read = sdfg_utils.in_edge_with_name(target, backward_state, starting_edge.dst_conn)
+            if (
+                self.bwd_generator.separate_sdfgs
+                and forward_state.sdfg.parent_sdfg is None
+                and read.data.data in self.bwd_generator.backward_input_arrays
+            ):
+                # The caller supplies this output (or its stored array) to both SDFGs.
+                forward_state.sdfg.arrays[read.data.data].transient = False
+            if len(output_path) == 1:
+                return
+            # Route the saved value through the reversed scopes using the subset written by this iteration.
+            entries = []
+            for edge in reversed(output_path[:-1]):
+                if edge.dst not in self.bwd_generator.reverse_map:
+                    raise AutoDiffException(f"Missing reversed scope entry for {edge.dst}")
+                entries.append(self.bwd_generator.reverse_map[edge.dst])
+            memlet = copy.deepcopy(output_path[0].data)
+            memlet.data = read.data.data
+            # A stored array in a loop can have extra leading dimensions indexed by the loop iterators.
+            extra = len(read.data.subset) - len(memlet.subset)
+            if extra > 0:
+                memlet.subset = Range(read.data.subset[:extra]) + memlet.subset
+            backward_state.remove_edge(read)
+            backward_state.add_memlet_path(read.src, *entries, target, dst_conn=read.dst_conn, memlet=memlet)
 
     def _check_node_overwrite(self, forward_state: SDFGState, node: nodes.AccessNode) -> tuple[bool, bool]:
         """

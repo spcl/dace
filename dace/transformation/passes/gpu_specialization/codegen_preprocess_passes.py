@@ -4,13 +4,15 @@
 import warnings
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, Memlet, dtypes, nodes, properties
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
-from dace.sdfg import infer_types
+from dace.sdfg import SDFGState, infer_types
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
-from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import stream_unaware_gpu_callbacks
 from dace.transformation.passes.scalar_promotion import invalidate_array_connectors
 
 
@@ -130,6 +132,24 @@ class ReinferConnectorTypes(ppl.Pass):
             and before.get(key, missing) != after.get(key, missing)
         )
         return changed or None
+
+
+def stream_unaware_gpu_callbacks(top_sdfg: SDFG) -> list[tuple[SDFGState, nodes.Tasklet, OrderedSet]]:
+    """Host callbacks that touch ``GPU_Global`` data without naming ``__dace_current_stream``, with that data."""
+    found = []
+    for sd in top_sdfg.all_sdfgs_recursive():
+        for state in sd.states():
+            for node in state.nodes():
+                if not (isinstance(node, nodes.Tasklet) and node.side_effects) or is_devicelevel_gpu(sd, state, node):
+                    continue
+                touched = OrderedSet(
+                    e.data.data
+                    for e in state.all_edges(node)
+                    if not e.data.is_empty() and sd.arrays[e.data.data].storage == dtypes.StorageType.GPU_Global
+                )
+                if touched and "__dace_current_stream" not in node.code.as_string:
+                    found.append((state, node, touched))
+    return found
 
 
 #: Label of the device-wide fence placed after a stream-unaware host callback.

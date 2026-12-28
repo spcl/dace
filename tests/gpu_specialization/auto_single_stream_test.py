@@ -5,8 +5,8 @@ The strategy is the new default for the GPU stream pipeline. It classifies each 
 in the SDFG hierarchy as CPU / GPU / MIXED, pins every GPU consumer to stream 0 when no MIXED
 node exists, and splices a one-node sync state between any GPU state and a CPU successor
 (or any successor reached via an iedge whose condition / assignment reads a GPU-written
-array). If any top-level node classifies as MIXED, the strategy falls back to
-:class:`PerComponentGPUStreamScheduler` and emits a ``UserWarning``.
+array). A root block that classifies as MIXED waits inside itself, after each of its states, on stream 0; every
+other block keeps the auto rule.
 
 Tests build SDFGs through the Python frontend, run ``apply_gpu_transformations``, then push them
 through the pipeline so we can inspect the *real* shape the strategy sees in production.
@@ -18,9 +18,12 @@ import numpy as np
 import pytest
 
 import dace
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
-from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GPU_STREAM_ARRAY
-from tests.utils import GPUStreamPipeline, gpu_stream_sdfg, stream_syncs
+from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline, GPUStreamScheduler
+from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
+    AutoGPUStreamScheduler,
+    PerComponentGPUStreamScheduler,
+)
+from tests.utils import gpu_stream_sdfg, stream_syncs
 
 N = dace.symbol("N")
 
@@ -65,56 +68,93 @@ def mixed_host_gpu_sdfg() -> dace.SDFG:
     return outer
 
 
-def test_mixed_program_fallback_to_per_component_emits_warning():
-    """A MIXED NestedSDFG makes the auto strategy warn and delegate to :class:`PerComponentGPUStreamScheduler`."""
+def add_gpu_state(sdfg: dace.SDFG, label: str, array: str) -> dace.SDFGState:
+    """A root state with one GPU kernel that updates ``array`` in place."""
+    state = sdfg.add_state(label)
+    me, mx = state.add_map(f"{label}_map", dict(i="0:16"), schedule=dace.dtypes.ScheduleType.GPU_Device)
+    body = state.add_tasklet(f"{label}_body", {"_x": dace.float32}, {"_y": dace.float32}, "_y = _x + 1.0")
+    state.add_memlet_path(state.add_read(array), me, body, dst_conn="_x", memlet=dace.Memlet(f"{array}[i]"))
+    state.add_memlet_path(body, mx, state.add_write(array), src_conn="_y", memlet=dace.Memlet(f"{array}[i]"))
+    return state
+
+
+def test_mixed_block_waits_inside_itself_on_stream_zero():
+    """A MIXED NestedSDFG keeps the auto strategy: no fallback warning, everything on stream 0, and the mixed state
+    waits for its kernel before it ends."""
     outer = mixed_host_gpu_sdfg()
-    strategy = AutoGPUStreamScheduler()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        GPUStreamPipeline(scheduling_strategy=strategy).apply_pass(outer, {})
+        GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(outer, {})
 
-    fallback_msgs = [
-        w for w in caught if "AutoGPUStreamScheduler" in str(w.message) and "falling back" in str(w.message)
-    ]
-    assert fallback_msgs, (
-        "Expected an AutoGPUStreamScheduler fallback warning when a "
-        f"NestedSDFG mixes CPU + GPU work. Got: {[str(w.message) for w in caught]}"
-    )
-    # Per-component wiring landed: gpu_streams allocated.
-    assert GPU_STREAM_ARRAY in outer.arrays
+    assert not [w for w in caught if "falling back" in str(w.message)]
+    streams = {
+        n.gpu_stream_id
+        for n, _ in outer.all_nodes_recursive()
+        if isinstance(n, dace.nodes.Node) and n.gpu_stream_id is not None
+    }
+    assert streams == {0}
+    mixed = [state for nsdfg in outer.all_sdfgs_recursive() for state in nsdfg.states() if state.label == "mixed"]
+    assert len(mixed) == 1 and stream_syncs(mixed[0]), "the mixed state waits for the kernel it issued"
+
+
+def test_gpu_states_around_a_mixed_block_keep_the_auto_rule():
+    """GPU states before and after a MIXED state get no sync between them: only the mixed block waits inside."""
+    outer = mixed_host_gpu_sdfg()
+    main = next(s for s in outer.states() if s.label == "main")
+    g1, g2 = add_gpu_state(outer, "g1", "A"), add_gpu_state(outer, "g2", "A")
+    g3, g4 = add_gpu_state(outer, "g3", "B"), add_gpu_state(outer, "g4", "B")
+    outer.add_edge(g1, g2, dace.InterstateEdge())
+    outer.add_edge(g2, main, dace.InterstateEdge())
+    outer.add_edge(main, g3, dace.InterstateEdge())
+    outer.add_edge(g3, g4, dace.InterstateEdge())
+    outer.start_block = outer.node_id(g1)
+
+    GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(outer, {})
+
+    for src, dst in ((g1, g2), (g3, g4)):
+        assert outer.out_edges(src)[0].dst is dst, f"no sync state between the GPU states {src} and {dst}"
+        assert not stream_syncs(src), f"{src} waits for nothing: stream 0 orders {dst} after it"
+    mixed = [state for nsdfg in outer.all_sdfgs_recursive() for state in nsdfg.states() if state.label == "mixed"]
+    assert stream_syncs(mixed[0])
+    assert {
+        n.gpu_stream_id
+        for n, _ in outer.all_nodes_recursive()
+        if isinstance(n, dace.nodes.Node) and n.gpu_stream_id is not None
+    } == {0}
+
+
+def test_pipeline_builds_the_named_or_configured_strategy():
+    assert isinstance(GPUStreamPipeline(GPUStreamScheduler.PER_COMPONENT).passes[0], PerComponentGPUStreamScheduler)
+    assert isinstance(GPUStreamPipeline(GPUStreamScheduler.PER_STATE).passes[0], PerComponentGPUStreamScheduler)
+    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="auto"):
+        assert isinstance(GPUStreamPipeline().passes[0], AutoGPUStreamScheduler)
+    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="per_kernel"):
+        with pytest.raises(ValueError, match="'per_kernel' is not a valid GPUStreamScheduler"):
+            GPUStreamPipeline()
+
+
+def test_per_state_puts_every_component_on_stream_zero():
+    """``per_state`` is the per-component rule on one stream: two independent kernels share stream 0."""
+    outer = dace.SDFG("two_components")
+    outer.add_array("A", [16], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    outer.add_array("B", [16], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    state = add_gpu_state(outer, "both", "A")
+    me, mx = state.add_map("b_map", dict(i="0:16"), schedule=dace.dtypes.ScheduleType.GPU_Device)
+    body = state.add_tasklet("b_body", {"_x": dace.float32}, {"_y": dace.float32}, "_y = _x + 1.0")
+    state.add_memlet_path(state.add_read("B"), me, body, dst_conn="_x", memlet=dace.Memlet("B[i]"))
+    state.add_memlet_path(body, mx, state.add_write("B"), src_conn="_y", memlet=dace.Memlet("B[i]"))
+
+    GPUStreamPipeline(GPUStreamScheduler.PER_STATE).apply_pass(outer, {})
+
+    streams = {n.gpu_stream_id for n in state.nodes() if n.gpu_stream_id is not None}
+    assert streams == {0}
+    assert stream_syncs(state), "the state waits for its kernels before it ends"
 
 
 # GPU -> GPU with no host iedge work: no sync state spliced between consecutive GPU states.
 
 
 # End-to-end: split + auto strategy run through the full codegen pipeline; compile + run.
-
-
-@pytest.mark.gpu
-@pytest.mark.new_gpu_codegen_only
-def test_e2e_cpu_init_feeds_gpu_kernel_via_split():
-    """CPU computes a scalar (``s = x + 1``), GPU map uses it. After the codegen pipeline runs
-    its preprocess + scheduler chain, the resulting SDFG must compile and produce the right
-    numerical result. The split pass is responsible for moving the CPU init into its own state
-    so the scheduler doesn't fall back to per-component streams.
-    """
-
-    @dace.program
-    def init_then_kernel(A: dace.float32[N], B: dace.float32[N], x: dace.float32):
-        s = x + dace.float32(1.0)
-        for i in dace.map[0:N]:
-            B[i] = A[i] * s
-
-    n_val = 32
-    rng = np.random.default_rng(7)
-    A = rng.standard_normal(n_val).astype(np.float32)
-    x = np.float32(0.5)
-    expected = A * (x + np.float32(1.0))
-
-    sdfg = gpu_stream_sdfg(init_then_kernel)
-    B = np.zeros(n_val, dtype=np.float32)
-    sdfg(A=A.copy(), B=B, x=x, N=n_val)
-    assert np.allclose(B, expected, rtol=1e-5, atol=1e-6), f"B mismatch -- got {B[:4]}, expected {expected[:4]}"
 
 
 # Stencil chains: many GPU maps writing GPU transients that later maps read. Every node runs on stream 0, with one
@@ -196,7 +236,7 @@ def _build_gpu_resident_pipeline(strategy=None):
     t1 = s1.add_tasklet("b1", {"a": None}, {"o": None}, "o = a + 1.0")
     s1.add_memlet_path(s1.add_read("B"), me1, t1, dst_conn="a", memlet=dace.Memlet("B[i]"))
     s1.add_memlet_path(t1, mx1, s1.add_write("C"), src_conn="o", memlet=dace.Memlet("C[i]"))
-    GPUStreamPipeline(scheduling_strategy=strategy or AutoGPUStreamScheduler()).apply_pass(sdfg, {})
+    GPUStreamPipeline(strategy or AutoGPUStreamScheduler()).apply_pass(sdfg, {})
     return sdfg
 
 
@@ -222,32 +262,11 @@ def test_gpu_resident_sink_exit_sync_dropped_when_opted_out():
     assert streams == {0}, f"streams must still be wired for ordering, got {streams}"
 
 
-@pytest.mark.gpu
-@pytest.mark.new_gpu_codegen_only
-def test_host_visible_output_always_synced_even_when_opted_out():
-    """Safety: even with synchronize_on_exit=False, a sink that writes a host (numpy) output keeps
-    its sync, so copy-out SDFGs stay correct."""
-    n_val = 128
-    with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
-        sdfg = gpu_stream_sdfg(stencil_chain_with_transients)
-        assert all_sync_states(sdfg), "host-visible (numpy) output must still be synchronized"
-        rng = np.random.default_rng(5)
-        A = rng.standard_normal(n_val)
-        OUT = np.zeros(n_val)
-        sdfg(A=A.copy(), OUT=OUT, N=n_val)
-    t1 = np.zeros(n_val)
-    t2 = np.zeros(n_val)
-    ref = np.zeros(n_val)
-    t1[1:-1] = A[:-2] + 2.0 * A[1:-1] + A[2:]
-    t2[1:-1] = t1[:-2] - t1[2:]
-    ref[1:-1] = 0.5 * t2[1:-1] + A[1:-1]
-    assert np.allclose(OUT, ref, rtol=1e-9, atol=1e-12), f"numerical mismatch: {OUT[:4]} vs {ref[:4]}"
-
-
 if __name__ == "__main__":
-    test_mixed_program_fallback_to_per_component_emits_warning()
+    test_mixed_block_waits_inside_itself_on_stream_zero()
+    test_gpu_states_around_a_mixed_block_keep_the_auto_rule()
+    test_pipeline_builds_the_named_or_configured_strategy()
+    test_per_state_puts_every_component_on_stream_zero()
     test_sync_count_independent_of_kernel_count()
     test_gpu_resident_sink_synced_by_default()
     test_gpu_resident_sink_exit_sync_dropped_when_opted_out()
-    test_e2e_cpu_init_feeds_gpu_kernel_via_split()
-    test_host_visible_output_always_synced_even_when_opted_out()

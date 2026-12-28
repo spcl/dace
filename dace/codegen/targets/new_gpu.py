@@ -18,14 +18,20 @@ from dace.codegen.target import TargetCodeGenerator
 from dace.codegen.targets import cpp
 from dace.codegen.targets.cpp import mangle_dace_state_struct_name, ptr, sym2cpp
 from dace.codegen.targets.cpu import hands_on_unchanged
-from dace.codegen.targets.cuda import (
-    _DYNAMIC_SHARED_MEMORY_SYMBOL,
+from dace.codegen.targets.cuda import _DYNAMIC_SHARED_MEMORY_SYMBOL, CUDACodeGen
+from dace.codegen.targets.new_gpu_helpers.gpu_utils import (
+    assigned_stream_expr,
+    generate_sync_debug_call,
+    host_read_device_copies,
+    issues_on_gpu_stream,
+    num_gpu_streams,
+)
+from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
     chiplet_count,
     compute_pool_release,
     distribute_over_chiplets,
     dynamic_map_input_args,
     dynamic_shared_memory_request,
-    gpu_cmake_options,
     gpu_runtime_code,
     gpu_scope_maps_recursive,
     location_condition,
@@ -34,13 +40,6 @@ from dace.codegen.targets.cuda import (
     reset_shared_code,
     split_grid,
     splits_blocks,
-)
-from dace.codegen.targets.new_gpu_helpers.gpu_utils import (
-    assigned_stream_expr,
-    generate_sync_debug_call,
-    host_read_device_copies,
-    issues_on_gpu_stream,
-    num_gpu_streams,
 )
 from dace.codegen.targets.new_gpu_helpers.scope_strategies import (
     KernelScopeGenerator,
@@ -82,13 +81,6 @@ UNSUPPORTED_GPU_SCHEDULES = [
 
 #: The stream parameter of a kernel wrapper
 KERNEL_STREAM_ARG = "gpu_stream"
-
-#: Lifetimes that allocate an array for the whole program rather than inside a state or scope.
-GLOBAL_LIFETIMES = (
-    dtypes.AllocationLifetime.Global,
-    dtypes.AllocationLifetime.Persistent,
-    dtypes.AllocationLifetime.External,
-)
 
 
 @registry.autoregister_params(name="new_gpu")
@@ -307,7 +299,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
             self._in_device_code = False
             host_ptrname = cpp.ptr(name, data_desc, sdfg, self._frame)
 
-            is_global: bool = data_desc.lifetime in GLOBAL_LIFETIMES
+            is_global: bool = data_desc.lifetime.outlives_sdfg
             defined_type, ctype = dispatcher.defined_vars.get(host_ptrname, is_global=is_global)
 
             self._in_device_code = True
@@ -433,7 +425,12 @@ class NewGPUCodeGen(TargetCodeGenerator):
         if kernel_spec.split_blocks:
             code, gdims = split_grid(grid_dims, block_dims)
             self._localcode.write(code, cfg, state_id, scope_entry)
-        self._localcode.write(dynamic_shared_memory_request(kernel_name, dynsmem_size), cfg, state_id, scope_entry)
+        self._localcode.write(
+            dynamic_shared_memory_request(kernel_name, scope_entry._cuda_static_shared_memory, dynsmem_size),
+            cfg,
+            state_id,
+            scope_entry,
+        )
         kargs = ", ".join(["(void *)&" + arg for arg in kernel_args_as_input])
         self._localcode.write(
             f"""
@@ -809,7 +806,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
                 sdfg, cfg, dfg, state_id, node, function_stream, declaration_stream, allocation_stream
             )
 
-        if nodedesc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
+        if nodedesc.lifetime.outlives_call:
             nodedesc = update_persistent_desc(nodedesc, sdfg)
 
         # gpuStream_t handles are materialised by the GPU stream manager, not here.
@@ -943,7 +940,11 @@ class NewGPUCodeGen(TargetCodeGenerator):
         array_ctype = f"{nodedesc.dtype.ctype} *"
 
         declaration_stream.write(
-            f"__shared__ {nodedesc.dtype.ctype} {dataname}[{sym2cpp(arrsize)}];\n", cfg, state_id, node
+            f"__shared__ __align__({gpu_shared_memory.DYNAMIC_SHARED_MEMORY_ALIGNMENT}) {nodedesc.dtype.ctype} "
+            f"{dataname}[{sym2cpp(arrsize)}];\n",
+            cfg,
+            state_id,
+            node,
         )
 
         self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, array_ctype)
@@ -971,7 +972,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
             dataname = f"({dataname} - {sym2cpp(nodedesc.start_offset)})"
 
         if self._dispatcher.declared_arrays.has(dataname):
-            is_global = nodedesc.lifetime in GLOBAL_LIFETIMES
+            is_global = nodedesc.lifetime.outlives_sdfg
             self._dispatcher.declared_arrays.remove(dataname, is_global=is_global)
 
         if isinstance(nodedesc, dace.data.Stream):
@@ -1025,7 +1026,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
 
     @staticmethod
     def cmake_options():
-        return gpu_cmake_options()
+        return CUDACodeGen.cmake_options()
 
     def define_out_memlet(
         self,
@@ -1091,7 +1092,7 @@ class KernelSpec:
 
         args_typed = []
         for name, data in self.arglist.items():
-            if data.lifetime == dtypes.AllocationLifetime.Persistent:
+            if data.lifetime is dtypes.AllocationLifetime.Persistent:
                 arg_name = ptr(name, data, sdfg, cudaCodeGen._frame)
             else:
                 arg_name = name

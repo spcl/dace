@@ -567,7 +567,7 @@ class cuFFTIFFTExpansion(ExpandCuFFT):
 
 for node_type, cuda_expansion in ((FFT, cuFFTFFTExpansion), (IFFT, cuFFTIFFTExpansion)):
     library.register_expansion(node_type, "hipFFT")(
-        hip_dialect.hip_expansion(cuda_expansion, env.hipFFT, hip_dialect.FFT)
+        hip_dialect.hip_expansion(f"hipFFT{node_type.__name__}Expansion", cuda_expansion, env.hipFFT, hip_dialect.FFT)
     )
 
 

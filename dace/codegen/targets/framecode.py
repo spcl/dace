@@ -3,8 +3,10 @@ import collections
 import copy
 import pathlib
 import re
+import warnings
 from typing import Any
 
+import networkx as nx
 import numpy as np
 
 import dace
@@ -18,9 +20,18 @@ from dace.codegen.target import TargetCodeGenerator
 from dace.sdfg import SDFG, SDFGState, nodes, utils
 from dace.sdfg import scope as sdscope
 from dace.sdfg.analysis import cfg as cfg_analysis
-from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, ControlFlowRegion, LoopRegion, SymbolResolver
+from dace.sdfg.state import (
+    AbstractControlFlowRegion,
+    BreakBlock,
+    ConditionalBlock,
+    ContinueBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SymbolResolver,
+)
 from dace.sdfg.type_inference import infer_expr_type
-from dace.transformation.passes.analysis import StateReachability, loop_analysis
+from dace.transformation.passes.analysis import loop_analysis
 
 
 def _get_or_eval_sdfg_first_arg(func, sdfg):
@@ -69,6 +80,9 @@ class DaCeCodeGenerator:
             list[tuple[SDFG, SDFGState | None, nodes.AccessNode | None, bool, bool, bool]],
         ] = collections.defaultdict(list)
         self.where_allocated: dict[tuple[SDFG, str], SDFG] = {}
+        # The local constants that hold the pointers to persistent data in the program function while its states are
+        # generated (see ``cpp.ptr``)
+        self.function_pointers: dict[tuple[SDFG, str], str] = {}
         self.fsyms: dict[tuple[int, bool], set[str]] = {}
         fsyms = self.free_symbols(sdfg)
         self.arglist = sdfg.arglist(scalars_only=False, free_symbols=fsyms)
@@ -634,6 +648,43 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
 
         return states_generated
 
+    def _hoist_persistent_pointers(self, sdfg: SDFG, callsite_stream: CodeIOStream) -> dict[tuple[SDFG, str], str]:
+        """
+        Declares local constants with the pointers to the persistent and external CPU arrays of the top-level SDFG
+        at the beginning of the program function. Their state struct members do not change during a call, but
+        compilers reload them after stores they cannot prove unrelated, which they give up on in large functions.
+
+        :param sdfg: The top-level SDFG.
+        :param callsite_stream: The stream of the program function.
+        :return: The local constant of each array, by SDFG and name.
+        """
+        from dace.codegen.targets import cpp  # Avoid import loop
+
+        if not config.Config.get_bool("compiler", "cpu", "hoist_persistent_pointers"):
+            return {}
+        pointers: dict[tuple[SDFG, str], str] = {}
+        for name, desc in sdfg.arrays.items():
+            if (
+                not desc.transient
+                or type(desc) is not data.Array
+                or not desc.lifetime.outlives_call
+                or desc.storage
+                not in (dtypes.StorageType.Default, dtypes.StorageType.CPU_Heap, dtypes.StorageType.CPU_Pinned)
+            ):
+                continue
+            member = cpp.ptr(name, desc, sdfg, self)
+            if not member.startswith("__state->"):
+                continue
+            try:
+                defined_type, ctype = self._dispatcher.defined_vars.get(member, is_global=True)
+            except KeyError:  # Not allocated by the CPU code generator
+                continue
+            local = "__p" + member[len("__state->") :]
+            callsite_stream.write(f"{ctype} const {local} = {member};", sdfg)
+            self._dispatcher.defined_vars.add_global(local, defined_type, ctype)
+            pointers[(sdfg, name)] = local
+        return pointers
+
     def _get_schedule(self, scope: nodes.EntryNode | SDFGState | SDFG) -> dtypes.ScheduleType:
         TOP_SCHEDULE = dtypes.ScheduleType.Sequential
         if scope is None:
@@ -686,11 +737,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         # Gather shared transients, free symbols, and first/last appearance
         shared_transients = {}
         fsyms = {}
-        reachability = StateReachability().apply_pass(top_sdfg, {})
         access_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.AccessNode]]]] = {}
-        # Per SDFG cfg_id, built on first need
-        dominance: dict[int, tuple[DominatorTree, DominatorTree]] = {}
         code_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.Node]]]] = {}
+        dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] = {}
         for sdfg in top_sdfg.all_sdfgs_recursive():
             shared_transients[sdfg.cfg_id] = sdfg.shared_transients(check_toplevel=False, include_nested_data=True)
             fsyms[sdfg.cfg_id] = self.symbols_and_constants(sdfg)
@@ -699,9 +748,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             # Look for all states in which a scope-allocated array is used in
             instances: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = collections.defaultdict(list)
             code_uses: dict[str, list[tuple[SDFGState, nodes.Node]]] = collections.defaultdict(list)
-            array_names = (
-                sdfg.arrays.keys()
-            )  # set(k for k, v in sdfg.arrays.items() if v.lifetime == dtypes.AllocationLifetime.Scope)
+            array_names = sdfg.arrays.keys()  # set(k for k, v in sdfg.arrays.items() if v.lifetime.is_automatic)
             # A use with no access node of its own is stood in for by an access node that is in no state; a view's
             # pointer comes from its viewed edge, so a view is never stood in for
             standin_names = {n for n in array_names if not isinstance(sdfg.arrays[n], data.View)}
@@ -748,6 +795,10 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             top_transient = top_desc.transient
             top_storage = top_desc.storage
             top_lifetime = top_desc.lifetime
+            if top_lifetime.is_region and top_lifetime.levels_up != -1 and not isinstance(desc, data.Array):
+                # Only arrays can be declared and allocated at different locations
+                warn_adjusted_lifetime(name, desc, "only arrays can be allocated within the regions of an SDFG")
+                top_lifetime = dtypes.AllocationLifetime.Region(levels_up=-1)
             if not top_transient:
                 continue
             if name in sdfg.constants_prop:
@@ -770,7 +821,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             last_state_instance, last_node_instance = access_instances[sdfg.cfg_id].get(name, [(None, None)])[-1]
 
             # Cases
-            if top_lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
+            if top_lifetime.outlives_call:
                 # Persistent memory is allocated in initialization code and
                 # exists in the library state structure
 
@@ -808,7 +859,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             # a kernel).
             alloc_scope: nodes.EntryNode | SDFGState | SDFG = None
             alloc_state: SDFGState = None
-            if name in shared_transients[sdfg.cfg_id] or top_lifetime is dtypes.AllocationLifetime.SDFG:
+            if name in shared_transients[sdfg.cfg_id]:
                 # SDFG descriptors are allocated in the beginning of their SDFG
                 alloc_scope = sdfg
                 if first_state_instance is not None:
@@ -816,23 +867,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 # If unused, skip
                 if first_node_instance is None:
                     continue
-            elif top_lifetime == dtypes.AllocationLifetime.State:
-                # State memory is either allocated in the beginning of the
-                # containing state or the SDFG (if used in more than one state)
-                curstate: SDFGState = None
-                multistate = False
-                for state in sdfg.states():
-                    if any(n.data == name for n in state.data_nodes()):
-                        if curstate is not None:
-                            multistate = True
-                            break
-                        curstate = state
-                if multistate:
-                    alloc_scope = sdfg
-                else:
-                    alloc_scope = curstate
-                    alloc_state = curstate
-            elif top_lifetime == dtypes.AllocationLifetime.Scope:
+            elif top_lifetime.is_automatic or top_lifetime.is_scope or top_lifetime.is_region:
                 # Scope memory (default) is either allocated in the innermost
                 # scope (e.g., Map, Consume) it is used in (i.e., greatest
                 # common denominator), or in the SDFG if used in multiple states
@@ -900,6 +935,25 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 else:
                     alloc_scope = curscope
                     alloc_state = curstate
+                    if not top_lifetime.is_automatic and curstate is not None:
+                        # The scopes around all accesses, starting with the innermost
+                        entries = []
+                        while isinstance(curscope, nodes.EntryNode):
+                            entries.append(curscope)
+                            curscope = curstate.entry_node(curscope)
+                        num_levels = len(entries) + 1
+                        level = sdscope.allocating_scope_level(entries, desc)
+                        requested_level = num_levels - 1
+                        if top_lifetime.is_scope:
+                            requested_level = sdscope.nesting_level(top_lifetime.levels_up, num_levels)
+                            if not -num_levels <= top_lifetime.levels_up < num_levels:
+                                warn_adjusted_lifetime(name, desc, f"there are {num_levels} levels")
+                        if level != requested_level:
+                            warn_adjusted_lifetime(name, desc, f"{top_storage} cannot be allocated outside of a kernel")
+                        if level < len(entries):
+                            alloc_scope = entries[level]
+                        else:
+                            alloc_scope = curstate if top_lifetime.is_scope else sdfg
             else:
                 raise TypeError(f'Unrecognized allocation lifetime "{desc.lifetime}"')
 
@@ -935,12 +989,93 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
 
             if curscope is None:
                 curscope = top_sdfg
+            if curscope is not alloc_scope and not top_lifetime.is_automatic:
+                warn_adjusted_lifetime(name, desc, f"{top_storage} memory cannot be allocated there")
+
+            # Allocating in every iteration of a loop loses the values that the loop carries. Thus, by default, allocate
+            # just before the outermost loop in which the size stays the same. This is also correct if the loop carries no
+            # values, as the contents of a new allocation are undefined. Containers with defined contents (zeroed memory,
+            # streams) are allocated where they are used.
+            in_innermost_region = False
+            is_automatic = top_lifetime.is_automatic or (top_lifetime.is_scope and alloc_scope is sdfg)
+            if top_lifetime.is_scope and alloc_scope is sdfg:
+                warn_adjusted_lifetime(name, desc, "it is used in several states")
+            is_zeroed = any(node.setzero for _, node in access_instances[sdfg.cfg_id].get(name, []))
+            if (
+                ((is_automatic and not is_zeroed) or top_lifetime.is_region)
+                and isinstance(desc, (data.Array, data.Scalar))
+                and not isinstance(desc, (data.View, data.Reference))
+                and first_state_instance is not None
+                and cursdfg is sdfg
+                and not isinstance(curscope, nodes.EntryNode)
+                and self._can_allocate(sdfg, first_state_instance, desc, sdfg)
+            ):
+                changing_sizes = {str(s) for s in desc.free_symbols} - set(fsyms[sdfg.cfg_id])
+                states = dtypes.deduplicate([state for state, _ in access_instances[sdfg.cfg_id][name]])
+                block = None
+                if is_automatic:
+                    if not changing_sizes:
+                        if any(in_cycle(state) for state in states):
+                            curscope = sdfg
+                    else:
+                        loops = [
+                            b for b in blocks_with_constant_size(states, changing_sizes) if isinstance(b, LoopRegion)
+                        ]
+                        if loops:
+                            block = loops[-1]
+                        elif in_unstructured_loop(states, changing_sizes):
+                            warnings.warn(
+                                f'Container "{name}" is allocated in every iteration of a loop that has no loop region, '
+                                "as its size is only known after the SDFG starts. Values do not carry over between "
+                                "iterations."
+                            )
+                else:
+                    around = cfg_analysis.blocks_around(states)
+                    level = sdscope.nesting_level(top_lifetime.levels_up, len(around) + 1)
+                    if not -len(around) - 1 <= top_lifetime.levels_up <= len(around):
+                        warn_adjusted_lifetime(name, desc, f"there are {len(around) + 1} levels")
+                    can_allocate_separately = desc.storage in (
+                        dtypes.StorageType.CPU_Heap,
+                        dtypes.StorageType.CPU_Pinned,
+                        dtypes.StorageType.GPU_Global,
+                    )
+                    if level < len(around) and not changing_sizes and not can_allocate_separately:
+                        # The allocation is the declaration of a variable, which has to be visible to all uses
+                        if level == 0 and len(states) == 1:
+                            curscope = states[0]
+                        else:
+                            warn_adjusted_lifetime(name, desc, f"{top_storage} is allocated once per function")
+                    elif level < len(around) or changing_sizes:
+                        # Allocating in a region is the same as allocating just before the next inner region. If control
+                        # flow leaves the region from there, the allocation has to be further out to be freed.
+                        candidates = blocks_with_constant_size(states, changing_sizes)
+                        if level > len(candidates):
+                            level = len(candidates)
+                            symbols = ", ".join(sorted(changing_sizes))
+                            warn_adjusted_lifetime(name, desc, f"its size changes in the region (symbols: {symbols})")
+                        requested_level = level
+                        while 0 < level < len(candidates) and leaves_parent_region(candidates[level - 1]):
+                            level += 1
+                        if level != requested_level:
+                            warn_adjusted_lifetime(name, desc, "break or continue would skip its deallocation")
+                        block = candidates[level - 1] if level > 0 else None
+                        in_innermost_region = level == 0
+
+                if block is not None:
+                    self.to_allocate[sdfg].append((sdfg, None, nodes.AccessNode(name), True, False, False))
+                    self.to_allocate[block].append(
+                        (sdfg, first_state_instance, first_node_instance, False, True, False)
+                    )
+                    self.to_allocate[block].append((sdfg, last_state_instance, last_node_instance, False, False, True))
+                    self.where_allocated[(sdfg, name)] = sdfg
+                    continue
 
             # Check if Array/View is dependent on non-free SDFG symbols
             # NOTE: Tuple is (SDFG, State, Node, declare, allocate, deallocate)
             fsymbols = fsyms[sdfg.cfg_id]
-            if not isinstance(curscope, nodes.EntryNode) and utils.is_nonfree_sym_dependent(
-                first_node_instance, desc, first_state_instance, fsymbols
+            if not isinstance(curscope, nodes.EntryNode) and (
+                in_innermost_region
+                or utils.is_nonfree_sym_dependent(first_node_instance, desc, first_state_instance, fsymbols)
             ):
                 # Allocate in first State, deallocate in last State
                 if first_state_instance != last_state_instance:
@@ -956,27 +1091,25 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         self.where_allocated[(sdfg, name)] = cursdfg
                         continue
 
-                    if any(inst not in reachability[sdfg.cfg_id][first_state_instance] for inst in instances):
-                        if sdfg.cfg_id not in dominance:
-                            dominance[sdfg.cfg_id] = dominator_trees(sdfg)
-                        first_state_instance, last_state_instance = _get_dominator_and_postdominator(
-                            instances, *dominance[sdfg.cfg_id]
+                    access_states = {state for state, _ in instances}
+                    first_block, last_block = paired_allocation_blocks(
+                        [state for state, _ in instances], dom_cache=dom_cache
+                    )
+                    if first_block is first_state_instance and not in_innermost_region:
+                        self.to_allocate[curscope].append(
+                            (sdfg, first_state_instance, first_node_instance, True, False, False)
                         )
+                    else:
                         # Declare in SDFG scope
                         # NOTE: Even if we declare the data at a common dominator, we keep the first and last node
                         # instances. This is especially needed for Views which require both the SDFGState and the
                         # AccessNode.
                         self.to_allocate[curscope].append((sdfg, None, nodes.AccessNode(name), True, False, False))
-                    else:
-                        self.to_allocate[curscope].append(
-                            (sdfg, first_state_instance, first_node_instance, True, False, False)
-                        )
 
-                    curscope = allocation_block(first_state_instance, desc, {state for state, _ in instances})
-                    self.to_allocate[curscope].append(
-                        (sdfg, first_state_instance, first_node_instance, False, True, False)
-                    )
-                    curscope = last_state_instance
+                    curscope = allocation_block(first_block, desc, access_states)
+                    alloc_state = curscope if isinstance(curscope, SDFGState) else first_state_instance
+                    self.to_allocate[curscope].append((sdfg, alloc_state, first_node_instance, False, True, False))
+                    curscope = last_block
                     # A control flow region has no state to dispatch the deallocation through
                     dealloc_state = curscope if isinstance(curscope, SDFGState) else instances[-1][0]
                     self.to_allocate[curscope].append((sdfg, dealloc_state, last_node_instance, False, False, True))
@@ -1182,7 +1315,12 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         #######################################################################
         # Generate actual program body
 
+        if is_top_level:
+            self.function_pointers = self._hoist_persistent_pointers(sdfg, callsite_stream)
         states_generated = self.generate_states(sdfg, global_stream, callsite_stream)
+        if is_top_level:
+            # Code generated from here on (e.g., deallocation in the exit function) uses the state struct
+            self.function_pointers = {}
 
         #######################################################################
 
@@ -1310,6 +1448,104 @@ def allocation_block(state: SDFGState, desc: data.Data, access_states: set[SDFGS
     return block
 
 
+def blocks_in_cycle(region: ControlFlowRegion, block: ControlFlowBlock) -> set[ControlFlowBlock]:
+    """The blocks of a region that share a cycle with one of its blocks, or an empty set if it is in no cycle."""
+    if isinstance(region, ConditionalBlock) or not any(True for _ in region.successors(block)):
+        return set()
+    descendants = nx.descendants(region.nx, block)
+    cycle = descendants & nx.ancestors(region.nx, block)
+    has_self_loop = any(successor is block for successor in region.successors(block))
+    return cycle | {block} if cycle or has_self_loop else set()
+
+
+def assigned_symbols(region: AbstractControlFlowRegion) -> set[str]:
+    """The symbols that a region (or SDFG) assigns: on its edges, or as the variables of its loops."""
+    assigned = {symbol for edge in region.all_interstate_edges() for symbol in edge.data.assignments}
+    for block in (region, *region.all_control_flow_regions()):
+        if isinstance(block, LoopRegion) and block.loop_variable:
+            assigned.add(block.loop_variable)
+    return assigned
+
+
+def in_cycle(state: SDFGState) -> bool:
+    """Whether a state may run more than once in one execution of its SDFG: in a loop region, or in a cycle of blocks."""
+    block = state
+    while not isinstance(block, SDFG):
+        region = block.parent_graph
+        if isinstance(region, LoopRegion):
+            return True
+        if blocks_in_cycle(region, block):
+            return True
+        block = region
+    return False
+
+
+def in_unstructured_loop(states: list[SDFGState], sizes: set[str]) -> bool:
+    """
+    Whether a cycle of control flow blocks (i.e., not a loop region) contains all accesses of a container, and does not
+    change its size.
+
+    :param states: The states that access the container.
+    :param sizes: The symbols in the size of the container that are assigned in the SDFG.
+    """
+    block = states[0]
+    while not isinstance(block, SDFG):
+        region = block.parent_graph
+        cycle = blocks_in_cycle(region, block)
+        inside = {state for other in cycle for state in ([other] if isinstance(other, SDFGState) else other.states())}
+        if cycle and inside.issuperset(states):
+            assigned = {
+                symbol
+                for edge in region.edges()
+                if edge.src in cycle and edge.dst in cycle
+                for symbol in edge.data.assignments
+            }
+            for other in cycle:
+                if isinstance(other, AbstractControlFlowRegion):
+                    assigned |= assigned_symbols(other)
+            return not assigned & sizes
+        block = region
+    return False
+
+
+def warn_adjusted_lifetime(name: str, desc: data.Data, reason: str) -> None:
+    """Warns that a data container is allocated at a different level than its lifetime requests."""
+    lifetime = str(desc.lifetime).removeprefix("AllocationLifetime.")
+    if desc.lifetime.is_scope or desc.lifetime.is_region:
+        lifetime = f"{desc.lifetime.name}(levels_up={desc.lifetime.levels_up})"
+    warnings.warn(f'Container "{name}" cannot have the lifetime {lifetime}, using the closest one: {reason}.')
+
+
+def blocks_with_constant_size(states: list[SDFGState], sizes: set[str]) -> list[ControlFlowBlock]:
+    """
+    Finds the blocks around all accesses of a container in which the size of the container stays the same. The container
+    can be allocated just before each of these blocks, but not before the blocks around them, which change the size.
+
+    :param states: The states that access the container.
+    :param sizes: The symbols in the size of the container that are assigned in the SDFG.
+    :return: The blocks, starting with the innermost.
+    """
+    if not sizes <= assigned_symbols(states[0].sdfg):
+        return []  # A symbol has no value before the blocks
+    result = []
+    for block in cfg_analysis.blocks_around(states):
+        if assigned_symbols(block) & sizes:
+            break
+        result.append(block)
+    return result
+
+
+def leaves_parent_region(block: ControlFlowBlock) -> bool:
+    """Whether a ``break`` or ``continue`` in a block ends an iteration of a loop around the block."""
+    if isinstance(block, LoopRegion):
+        return False
+    if isinstance(block, (BreakBlock, ContinueBlock)):
+        return True
+    if isinstance(block, ConditionalBlock):
+        return any(leaves_parent_region(branch) for _, branch in block.branches)
+    return isinstance(block, ControlFlowRegion) and any(leaves_parent_region(inner) for inner in block.nodes())
+
+
 class DominatorTree:
     """The tree of ``immediate`` (a root maps to itself) with DFS entry/exit times: ``a`` dominates ``b`` iff ``b``'s
     interval lies within ``a``'s, so no transitive closure is built."""
@@ -1348,37 +1584,112 @@ class DominatorTree:
         return self.entry[a] <= self.entry[b] and self.exit[b] <= self.exit[a]
 
 
-def dominator_trees(sdfg: SDFG) -> tuple[DominatorTree, DominatorTree]:
-    """The dominator and post-dominator trees of the blocks of ``sdfg``, across its control flow regions."""
-    idom: dict[ControlFlowBlock, ControlFlowBlock] = {}
-    ipostdom: dict[ControlFlowBlock, ControlFlowBlock] = {}
-    utils.get_control_flow_block_dominators(sdfg, idom, None, ipostdom, None)
-    return DominatorTree(idom), DominatorTree(ipostdom)
+def common_dominator(tree: DominatorTree, blocks) -> Any:
+    """The nearest block that dominates every one of ``blocks`` in ``tree``."""
+    cur = blocks[0]
+    while any(not tree.dominates(cur, block) for block in blocks):
+        cur = tree.immediate[cur]
+    return cur
 
 
-def _get_dominator_and_postdominator(
-    accesses: list[tuple[SDFGState, nodes.AccessNode]], dom: DominatorTree, postdom: DominatorTree
-):
+def region_dominators(
+    region: ControlFlowRegion,
+    dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] | None = None,
+) -> tuple[DominatorTree, DominatorTree, object]:
+    """The dominator and post-dominator trees of ``region``'s own blocks, and the exit node its sinks lead to."""
+    if dom_cache is not None and region in dom_cache:
+        return dom_cache[region]
+    exit_node = object()
+    graph = nx.DiGraph()
+    graph.add_nodes_from(region.nodes())
+    graph.add_edges_from((edge.src, edge.dst) for edge in region.edges())
+    graph.add_edges_from((sink, exit_node) for sink in region.sink_nodes())
+    result = (
+        DominatorTree(utils.immediate_dominators(graph, region.start_block)),
+        DominatorTree(utils.immediate_dominators(graph.reverse(), exit_node)),
+        exit_node,
+    )
+    if dom_cache is not None:
+        dom_cache[region] = result
+    return result
+
+
+def paired_blocks_in(
+    region: ControlFlowRegion,
+    blocks: list[ControlFlowBlock],
+    dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] | None = None,
+) -> tuple | None:
+    """Blocks ``(first, last)`` of ``region`` where ``first`` dominates and ``last`` post-dominates ``blocks`` and
+    each other in ``region``'s own graph, or ``None`` when no block of ``region`` post-dominates them."""
+    dom, postdom, exit_node = region_dominators(region, dom_cache)
+    if any(block not in dom.immediate or block not in postdom.immediate for block in blocks):
+        return None
+    first, last = common_dominator(dom, blocks), common_dominator(postdom, blocks)
+    while True:
+        new_first = common_dominator(dom, [*blocks, last]) if last is not exit_node else first
+        new_last = common_dominator(postdom, [*blocks, new_first])
+        if new_first is first and new_last is last:
+            return None if last is exit_node else (first, last)
+        first, last = new_first, new_last
+
+
+def paired_allocation_blocks(
+    states: list[SDFGState],
+    dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] | None = None,
+) -> tuple[ControlFlowBlock, ControlFlowBlock]:
+    """The block whose entry allocates and the block whose exit frees a container accessed in ``states``.
+
+    Both are blocks of one control flow region, the first dominating and the second post-dominating every access and
+    each other there, so each allocation is freed exactly once, wherever the accesses sit in branches or loop bodies.
+    The region is the innermost one holding every access; a conditional counts as one block of its parent.
     """
-    Gets the closest common dominator and post-dominator for a list of states.
-    Used for determining allocation of data used in branched states.
-    """
-    states = [a for a, _ in accesses]
-    data_name = accesses[0][1].data
+    chains = []
+    for state in states:
+        chain = [state]
+        while not isinstance(chain[-1], SDFG):
+            chain.append(chain[-1].parent_graph)
+        chains.append(chain)
+    region = next(
+        r
+        for r in chains[0][1:]
+        if not isinstance(r, ConditionalBlock) and all(any(r is other for other in chain) for chain in chains[1:])
+    )
+    blocks = []
+    for chain in chains:
+        block = chain[next(i for i, r in enumerate(chain) if r is region) - 1]
+        if not any(block is other for other in blocks):
+            blocks.append(block)
+    while True:
+        pair = paired_blocks_in(region, blocks, dom_cache)
+        if pair is not None:
+            return entered_block(pair[0], chains, dom_cache), pair[1]
+        if isinstance(region, SDFG):
+            raise NotImplementedError(f"No block pair allocates and frees a container accessed in {states}")
+        blocks = [region]
+        region = region.parent_graph
+        while isinstance(region, ConditionalBlock):
+            blocks, region = [region], region.parent_graph
 
-    start_state = states[0]
-    while any(not dom.dominates(start_state, n) for n in states):
-        if dom.immediate[start_state] is start_state:
-            raise NotImplementedError(f'Could not find an appropriate dominator for allocation of "{data_name}"')
-        start_state = dom.immediate[start_state]
 
-    end_state = states[-1]
-    while any(not postdom.dominates(end_state, n) for n in states):
-        if postdom.immediate[end_state] is end_state:
-            raise NotImplementedError(f'Could not find an appropriate post-dominator for deallocation of "{data_name}"')
-        end_state = postdom.immediate[end_state]
-
-    # TODO(later): If any of the symbols were not yet defined, or have changed afterwards, fail
-    # raise NotImplementedError
-
-    return start_state, end_state
+def entered_block(
+    block: ControlFlowBlock,
+    chains: list[list[ControlFlowBlock]],
+    dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] | None = None,
+) -> ControlFlowBlock:
+    """Descends from a region that runs its body once per entry (not a loop or a conditional) to the block in it that
+    every entry passes and that dominates the accesses on ``chains`` there: an allocation at that block follows the
+    assignments the region makes first (a call region binding the size symbols of its result)."""
+    while isinstance(block, ControlFlowRegion) and not isinstance(block, LoopRegion):
+        inner = []
+        for chain in chains:
+            at = next((i for i, r in enumerate(chain) if r is block), None)
+            if at is not None and not any(chain[at - 1] is other for other in inner):
+                inner.append(chain[at - 1])
+        dom, postdom, _ = region_dominators(block, dom_cache)
+        if not inner or any(b not in dom.immediate for b in inner):
+            return block
+        dom_block = common_dominator(dom, inner)
+        if not postdom.dominates(dom_block, block.start_block):
+            return block
+        block = dom_block
+    return block

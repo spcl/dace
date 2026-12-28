@@ -9,8 +9,8 @@ from dace.codegen import common
 from dace.codegen.dispatcher import DefinedType, TargetDispatcher
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.targets.cpp import sym2cpp
-from dace.codegen.targets.cuda import (
-    _named_idx,
+from dace.codegen.targets.cuda import _named_idx
+from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
     chiplet_padding_condition,
     flat_thread_id,
     kernel_grid_conditions,

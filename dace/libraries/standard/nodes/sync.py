@@ -29,7 +29,7 @@ class SyncScope(enum.Enum):
 #: The in-connector of a stream barrier on one stream, and the prefix of each in-connector of one on several streams
 STREAM_CONNECTOR = "__stream"
 #: The type of :data:`STREAM_CONNECTOR`
-GPU_STREAM = dtypes.opaque("gpuStream_t")
+GPU_STREAM = dtypes.gpuStream_t
 
 
 def sync_code(scope: SyncScope, backend: str, mask: str | None = None, stream: str = "nullptr") -> str:
