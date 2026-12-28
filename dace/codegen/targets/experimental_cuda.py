@@ -20,7 +20,7 @@ from dace.codegen.target import TargetCodeGenerator
 from dace.codegen.targets import cpp
 from dace.codegen.targets.cpp import mangle_dace_state_struct_name, ptr, sym2cpp
 from dace.codegen.targets.cpu import CPUCodeGen
-from dace.codegen.targets.cuda import _DYNAMIC_SHARED_MEMORY_SYMBOL, is_grid_constant
+from dace.codegen.targets.cuda import _DYNAMIC_SHARED_MEMORY_SYMBOL, compute_pool_release, is_grid_constant
 from dace.codegen.targets.experimental_cpu import ExperimentalCPUCodeGen, format_index_access, hands_on_unchanged
 from dace.codegen.targets.experimental_cuda_helpers.gpu_utils import (
     assigned_stream_expr,
@@ -31,7 +31,6 @@ from dace.codegen.targets.experimental_cuda_helpers.gpu_utils import (
 )
 from dace.codegen.targets.experimental_cuda_helpers.kernel_codegen import (
     chiplet_count,
-    compute_pool_release,
     distribute_over_chiplets,
     dynamic_map_input_args,
     dynamic_shared_memory_request,
