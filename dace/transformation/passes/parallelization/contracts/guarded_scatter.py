@@ -33,6 +33,8 @@ import dataclasses
 from collections.abc import Iterable
 from typing import Any, NamedTuple
 
+import sympy
+
 import dace
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace import memlet as mm
@@ -186,13 +188,19 @@ class ScatterToGuardedMaps(ppl.Pass):
         # A whole copy of one row of a two-dimensional input nothing writes (qe_cegterg's ``gmap = nlk[k, :npw]``)
         # is injective when every row of that input is: checked once at the entry, O(rows * cols), not per copy.
         row_guarded: dict[tuple[int, str], str] = {}
+        row_copies: dict[tuple[int, str], str] = {}
+        row_lowest: dict[str, list[symbolic.SymbolicType]] = {}
         for loop in scatter_loops:
             if owning_sdfg(sdfg, loop) is not sdfg:
                 continue
             for idx_name in sorted(_scatter_idx_arrays_for_loop(loop, sdfg) & idx_arrays):
                 source = row_guard_source(sdfg, loop, idx_name)
                 if source is not None:
-                    row_guarded[(id(loop), idx_name)] = insert_row_injective_guard(sdfg, source)
+                    row_copies[(id(loop), idx_name)] = source
+                    row_lowest.setdefault(source, []).append(scatter_index_window(sdfg, idx_name)[0])
+        # One check per source, counting from the lowest slot of any of its copies
+        for key, source in row_copies.items():
+            row_guarded[key] = insert_row_injective_guard(sdfg, source, sympy.Min(*row_lowest[source]))
 
         # An index array rewritten inside a loop that also encloses its scatter is checked right
         # before that scatter, on the window it reads: a guard hoisted to the definition would run

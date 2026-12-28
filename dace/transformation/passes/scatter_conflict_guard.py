@@ -550,13 +550,22 @@ def build_guard_states(
     return check_state, trap_state, count_name, trap_sym
 
 
-def insert_row_injective_guard(sdfg: SDFG, source: str) -> str:
+def insert_row_injective_guard(sdfg: SDFG, source: str, lowest: symbolic.SymbolicType = 0) -> str:
     """Check once, at ``sdfg``'s entry, that each row of the two-dimensional integer input ``source``, which nothing
     writes, holds pairwise distinct entries (``DISTINCT`` by row): one ``ScatterConflictCheck`` per row, O(rows * cols)
     in all. A scatter through a whole copy of any one row is then conflict-free. Returns the symbol counting the rows
-    that hold a value twice, bound on the guard's exit; a second call for ``source`` returns the same symbol."""
+    that hold a value twice, bound on the guard's exit; a second call for ``source`` returns the same symbol.
+
+    :param lowest: The smallest entry that can be a slot (:func:`scatter_index_window` of the copies scattered
+        through). Entries below it are not counted.
+    """
     total = f"__row_guard_dups_{source}"
     if total in sdfg.symbols:
+        for region in sdfg.all_control_flow_regions():
+            if region.label == f"_row_guard_{source}":
+                for node, _ in region.all_nodes_recursive():
+                    if isinstance(node, ScatterConflictCheck):
+                        node.lowest = sympy.Min(node.lowest, lowest)
         return total
     rows, cols = sdfg.arrays[source].shape
     row = f"__row_guard_r_{source}"
@@ -570,7 +579,14 @@ def insert_row_injective_guard(sdfg: SDFG, source: str) -> str:
     sdfg.add_symbol(total, dtypes.int64)
     window = ScatterIndexSlice(dim=1, offset="0", extent=str(cols), stride="1", fixed={0: row})
     check, no_trap, count, flag = build_guard_states(
-        sdfg, source, emit_trap=False, index_slice=window, region=loop, domain=domain, derive_domain=False
+        sdfg,
+        source,
+        emit_trap=False,
+        index_slice=window,
+        region=loop,
+        domain=domain,
+        derive_domain=False,
+        lowest=lowest,
     )
     found = loop.add_state(f"_row_guard_found_{source}")
     summed = loop.add_state(f"_row_guard_sum_{source}")

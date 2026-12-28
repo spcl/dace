@@ -15,6 +15,7 @@ from tests.codegen.cpf.conftest import assert_standalone, build_standalone, call
 
 N = dace.symbol("N")
 M = dace.symbol("M")
+R = dace.symbol("R")
 
 
 @dace.program
@@ -65,6 +66,13 @@ def blocks_of_index(out: dace.float64[M], idx: dace.int64[N], x: dace.float64[N]
         for d in range(3):
             acc = 0.5 * acc + d
             out[3 * k + d] = acc
+
+
+@dace.program
+def shifted_row(idx: dace.int64[R, N], k: dace.int64, x: dace.float64[N], out: dace.float64[M]):
+    g = idx[k, :].copy()
+    for i in range(N):
+        out[g[i] + N] = x[i]
 
 
 def check_sdfg(implementation: str, lowest: int, tags: int | None) -> dace.SDFG:
@@ -216,6 +224,25 @@ def test_repeated_sentinel_of_a_masked_scatter_passes():
     np.testing.assert_array_equal(out, expected)
 
 
+# Reproducer (never remove): the once-per-row check skipped negative entries, so out[g + N] with a row holding -1 twice
+# passed it.
+def test_the_row_check_counts_every_slot_index_under_a_positive_offset():
+    sdfg = shifted_row.to_sdfg(simplify=True)
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    assert any(region.label == "_row_guard_idx" for region in sdfg.all_control_flow_regions())
+    compiled, counts = compiled_with_answers(sdfg)
+    n = 4000
+    x = np.arange(n, dtype=float)
+    rows = np.stack([np.random.default_rng(seed).permutation(n) - n for seed in (0, 1)]).astype(np.int64)
+    out = np.zeros(n)
+    assert run(compiled, counts, idx=rows, k=1, x=x, out=out, R=2, N=n, M=n) == 0
+    np.testing.assert_array_equal(out[rows[1] + n], x)
+    # the answer is the last row's
+    rows[1] = -1
+    assert run(compiled, counts, idx=rows, k=1, x=x, out=out, R=2, N=n, M=n) == 1
+    assert out[n - 1] == n - 1
+
+
 def checks_of(program) -> int:
     sdfg = program.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")
@@ -270,6 +297,7 @@ def test_a_slot_inside_a_nest_that_distinct_values_do_not_separate_is_not_guarde
 
 
 if __name__ == "__main__":
+    test_the_row_check_counts_every_slot_index_under_a_positive_offset()
     test_offset_slot_inside_a_nest_checks_every_slot_index()
     test_a_slot_inside_a_nest_that_distinct_values_do_not_separate_is_not_guarded()
     test_a_slot_of_two_varying_values_is_not_guarded_by_each_alone()
