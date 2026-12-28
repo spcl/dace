@@ -1832,6 +1832,14 @@ class OffloadToAccelerator(ppl.Pass):
                 changed = True
         return changed
 
+    def callback_arrays(self, sdfg: SDFG, state: SDFGState) -> OrderedSet[str]:
+        """The arrays that the callbacks of ``state`` read and write, on the host."""
+        arrays: OrderedSet[str] = OrderedSet()
+        for node in state.nodes():
+            if node in self._callbacks:
+                arrays |= self.get_arrays_used_by_node(sdfg, state, node)
+        return arrays
+
     def set_schedule(self, node, schedule: dtypes.ScheduleType) -> None:
         # Sequential specifically: Default can be lowered to CUDA in the wrong places.
         if schedule is dtypes.ScheduleType.Sequential and has_GPU_schedule(node):
@@ -2042,8 +2050,9 @@ class OffloadToAccelerator(ppl.Pass):
                     )
 
             if launcher:
-                # Unclaimed by the body means device data, or every iteration pays for a copy of it.
-                gpu_set |= input_and_output - cpu_set
+                # Unclaimed by the body means device data, or every iteration pays for a copy of it. A callback claims
+                # its data also where the edge of its Python state keeps it out of the map's scope.
+                gpu_set |= input_and_output - cpu_set - self.callback_arrays(sdfg, state)
 
         # function body, calls recursive helper
         gpu_set: OrderedSet[str] = OrderedSet()
@@ -2175,11 +2184,11 @@ class OffloadToAccelerator(ppl.Pass):
             )
         overlap = (gpu_set & cpu_set) | (resident - pinned)
         if overlap:
-            called = [node for node in state.nodes() if node in self._callbacks]
-            if any(self.get_arrays_used_by_node(sdfg, state, node) for node in called):
+            called = self.callback_arrays(sdfg, state)
+            if called:
                 raise NotImplementedError(
-                    f"state {state} calls back into Python with an array beside device work, and no state can be split "
-                    f"around the callback: {called}"
+                    f"state {state} calls back into Python with {called} beside device work, and no state can be "
+                    "split around the callback"
                 )
             self._hybrid_states.add(state)
             gpu_set |= cpu_set - pinned
