@@ -61,12 +61,59 @@ Changed assertions:
 - `inlining_test.py`: results no longer have a container of their own.
 - `nextgen_reference_test.py`: counts the references that are set, as loops can be lowered more than once.
 
+## Verification
+
+- Full probe suite at `c43cf8100` (`-j 1 --compare baseline.jsonl`): 13 changed, 0 regressed, no callback count changed.
+  263 `ok` (baseline 250).
+- Full probe suite at `a3d5197ed`, the last code change: 14 changed, 0 regressed, no callback count
+  changed. The 14th is the known data race `integer_array_assign_duplicates_last_wins`.
+- `tests/python_frontend/nextgen` without `differential/`, at the earlier commit `f5e31dceb`: 1308 passed, 18 failed. 13
+  also fail on the baseline (no BLAS: 8 in `callback_settings_test.py`; no mpi4py: 5 in `object_receiver_test.py`). The
+  other 5 are fixed or were tests of the old error; their files pass since. The directory was not run again.
+- At `a3d5197ed`: 17 related files in `nextgen` (callbacks, references, loops, joins, calls, index order), and
+  `tests/sdfg/reference_test.py`, `tests/schedule_tree/{to_sdfg,nested_sdfg_roundtrip,nesting}_test.py`: 473 passed, only
+  the 8 BLAS failures.
+- 115 random programs with aliases, loops, branches and calls (not in the repository; some seeds only at earlier
+  commits). The failures left are listed under "Remaining".
+- Not run: `tests/numpy`, the rest of `tests/python_frontend`, `tests/schedule_tree`, `tests/passes`. These matter for the
+  two shared passes and for `numpy.asarray`, which the classic frontend uses as well.
+- Not measured: whether a baseline probe gains an array copy or allocation. Results of calls and unpacked tuples lose one.
+
+## Probes
+
+Now `ok`, and removed from `expected_failures.txt`: all 13 with the owner WP1, which includes the ten acceptance probes.
+
+## Commits
+
+- `d48567fca` New Python frontend: alias registry, rebinding allocates new arrays, inlined calls return aliases
+- `bb6b1e1f2` New Python frontend: overlap analysis uses the alias registry, numpy.asarray returns its operand
+- `16f8f4fc8` New Python frontend: reversed slices are views
+- `7899c96e5` New Python frontend: identity of arrays is decided from the registry
+- `3503e8f4f` New Python frontend: reversed views in calls, transpositions and gathers
+- `f5e31dceb` New Python frontend: tests of the alias model, liveness of names around jumps
+- `0642dd440` New Python frontend: callbacks that assign names of captured arrays, order of SDFG results, documentation
+- `26a66ff32` New Python frontend: callback results can refer to arrays, arrays with several names are one object in callbacks
+- `c43cf8100` New Python frontend: arrays that Python objects refer to stay allocated
+- `878f9cd61` Add the WP1 report
+- `a3d5197ed` New Python frontend: references keep the layout of their arrays, callbacks access the arrays of their objects
+
+## Open questions
+
+- Is a pointer comparison acceptable for `A is B`, instead of the callback in the plan?
+- `b = dace.ndarray(...); b = 0` still fills the array, which differs from Python. Should it?
+
 ## Remaining
+
+- An array that a callback stores in an object is another object than the array of the next callback, so `obj is x` is
+  False although both are the same array (WP5, WP11).
+- More loops and branches with conflicting aliases become callbacks, whose results have no known type. Slicing such a
+  result is still an error (WP11).
 
 - `x` in `T = (x, A); x = A * 2; T[0]` is still the new `x`: elements of sequences are names (WP2).
 - Calls to an SDFG (`inline=False`, `function_call_regions=False`) still return copies.
 - Python functions that keep an array argument (`log.append(x)`) are not recorded (`record_escape`, WP5). Objects that
   outlive the program can refer to memory that was released.
+- A callback that assigns a name bound to a captured array writes the result to a new array, so that it is not an alias
+  of the array in the callback.
 - A name bound to an argument, rebound in a loop that runs zero times, and then written: the write reaches a copy.
-- A callback that assigns a name bound to an array still copies the result into a new array, not an alias.
 - `declared` references that a loop exchanges are not known to be different, so an overlapping operation copies.
