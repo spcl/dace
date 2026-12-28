@@ -1053,5 +1053,8 @@ class RerollUnrolledLoops(ppl.Pass):
         quot = self.simplify_py_floor(as_expr(loop_end) - as_expr(init), step)
         last_i = init + step * quot
         new_excl = symbolic.simplify(as_expr(last_i) + m * g)
+        if step < m * g:
+            # Overlapping lanes end beyond the last step: no trip must still mean no iteration
+            new_excl = sympy.Min(new_excl, as_expr(init) + m * g * (as_expr(quot) + 1))
         loop.update_statement = dace.properties.CodeBlock(f"{loop_var} = {loop_var} + {g}")
         loop.loop_condition = dace.properties.CodeBlock(f"{loop_var} < ({symbolic.symstr(new_excl)})")

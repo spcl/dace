@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """WhileToFor: a while loop that counts gets its counter, and the program computes what it did."""
 
 import numpy as np
@@ -162,6 +163,46 @@ def test_a_branch_condition_reads_a_symbol_outside_the_loop():
     assert read_outside(loop, "k", skip_body=True)
 
 
+def bound_written_by_the_body() -> dace.SDFG:
+    """``i = 0; while i < lim[0]: lim[0] -= 1; i += 1; out[0] = i``."""
+    sdfg = dace.SDFG("bound_written_by_the_body")
+    sdfg.add_array("lim", [1], dace.int32)
+    sdfg.add_array("out", [1], dace.int64)
+    sdfg.add_symbol("i", dace.int64)
+    before = sdfg.add_state("before", is_start_block=True)
+    loop = LoopRegion("w", "i < lim[0]")
+    sdfg.add_node(loop)
+    sdfg.add_edge(before, loop, dace.InterstateEdge(assignments={"i": "0"}))
+    body = loop.add_state("shrink", is_start_block=True)
+    shrink = body.add_tasklet("shrink", {"a"}, {"b"}, "b = a - 1")
+    body.add_edge(body.add_read("lim"), None, shrink, "a", dace.Memlet("lim[0]"))
+    body.add_edge(shrink, "b", body.add_write("lim"), None, dace.Memlet("lim[0]"))
+    loop.add_edge(body, loop.add_state("bumped"), dace.InterstateEdge(assignments={"i": "i + 1"}))
+    after = sdfg.add_state("after")
+    sdfg.add_edge(loop, after, dace.InterstateEdge())
+    store = after.add_tasklet("store", {}, {"o"}, "o = i")
+    after.add_edge(store, "o", after.add_write("out"), None, dace.Memlet("out[0]"))
+    return sdfg
+
+
+# Reproducer (never remove): the exit value was evaluated with the bound the body had left behind.
+def test_a_counter_read_after_a_loop_that_writes_its_bound():
+    for through_canonicalize in (False, True):
+        sdfg = bound_written_by_the_body()
+        if through_canonicalize:
+            canonicalize(sdfg, validate=True)
+        else:
+            WhileToFor().apply_pass(sdfg, {})
+        for start in (0, 1, 2, 9):
+            lim, out = np.array([start], np.int32), np.zeros(1, np.int64)
+            sdfg(lim=lim, out=out)
+            want_lim, i = start, 0
+            while i < want_lim:
+                want_lim -= 1
+                i += 1
+            assert (lim[0], out[0]) == (want_lim, i), (start, through_canonicalize, lim, out)
+
+
 if __name__ == "__main__":
     test_both_loops_of_an_unrolled_body_and_its_remainder_get_a_counter()
     test_canonical_unrolled_loops_compute_the_reference_and_go_parallel()
@@ -171,3 +212,4 @@ if __name__ == "__main__":
     test_a_counter_that_does_not_step_by_a_constant_is_left_alone()
     test_a_loop_whose_condition_reads_data_computes_the_reference()
     test_a_branch_condition_reads_a_symbol_outside_the_loop()
+    test_a_counter_read_after_a_loop_that_writes_its_bound()

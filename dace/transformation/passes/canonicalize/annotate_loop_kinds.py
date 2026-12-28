@@ -959,7 +959,9 @@ def witnessed_carrying_access(loop: LoopRegion) -> str | None:
     return witness_search(loop).label
 
 
-def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = None) -> Search:
+def witness_search(
+    loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = None, session: ProbeSession | None = None
+) -> Search:
     """:func:`witnessed_carrying_access`, with the values a refused conflict rests on."""
     counter = loop_range(loop, {}) if loop.loop_variable else None
     if counter is None:
@@ -985,7 +987,11 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
     # private copy has: the one conflict on scratch that proves an order. Every write must be a site for that.
     unseen = unseen_writes(loop)
     sites = [site for site in sites if site.access.array not in scratch & unseen]
-    sizes = size_symbols(loop.sdfg)
+    sizes = None if session is None else session.sizes.get(loop.sdfg)
+    if sizes is None:
+        sizes = size_symbols(loop.sdfg)
+        if session is not None:
+            session.sizes[loop.sdfg] = sizes
     fixed = fixed_symbols(loop) - sizes
     declared = declared_conditions(loop, traps or [])
     read = OrderedSet(name for site in sites if site.guard for name in guard_arrays(site.guard))
@@ -1330,7 +1336,7 @@ def loop_hint(
     required = order_requirement(reason)
     if required is not None:
         return required
-    searched = witness_search(loop, traps)
+    searched = witness_search(loop, traps, session)
     access = proof_of_carry(loop, reason, searched.label)
     if access is not None:
         return SEQUENTIAL_PROVEN.format(reason=proven_reason(access)) + carrier_note(loop, access)

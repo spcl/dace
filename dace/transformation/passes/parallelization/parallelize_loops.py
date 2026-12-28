@@ -62,6 +62,8 @@ class ProbeSession:
         self.invariants: dict[SDFG, LiftInvariants] = {}
         self.contexts: dict[SDFG, LiftContext] = {}
         self.loop_facts: dict[LoopRegion, LoopFacts] = {}
+        #: Per SDFG the symbols a conflict witness may choose (``annotate_loop_kinds.size_symbols``)
+        self.sizes: dict[SDFG, set[str]] = {}
         # A copy: forgetting drops the entries of changed loops without touching the sweep's own record
         self.refusals = None if refusals is None else dict(refusals)
         self.verdicts: dict[tuple[LoopRegion, frozenset[str], frozenset[str], frozenset[str], bool], Verdict] = {}
@@ -130,6 +132,7 @@ class ProbeSession:
         for changed in touched:
             self.invariants.pop(changed, None)
             self.contexts.pop(changed, None)
+            self.sizes.pop(changed, None)
         for loop in [loop for loop in self.loop_facts if loop.sdfg in touched]:
             del self.loop_facts[loop]
         for key in [key for key in self.verdicts if key[0].sdfg in touched]:

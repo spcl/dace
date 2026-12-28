@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalize on manually-unrolled (lane-chain) loops -- TSVC ``s353`` shape.
 
 A loop with step ``S != 1`` whose body is ``S`` manually-unrolled lanes (the
@@ -976,6 +977,44 @@ def test_reroll_and_unroll_reach_one_fixpoint(program, size, unroll_limit, loops
     got = a0.copy()
     sdfg(a=got, b=b, N=size)
     assert np.allclose(got, a0 + b)
+
+
+@dace.program
+def overlapping_lanes(A: dace.float64[32], B: dace.float64[32], s0: dace.int32, N: dace.int32):
+    for i in range(s0, N, 2):
+        B[i] = 2.0 * A[i]
+        B[i + 1] = 2.0 * A[i + 1]
+        B[i + 2] = 2.0 * A[i + 2]
+
+
+@dace.program
+def overlapping_lanes_from_zero(A: dace.float64[32], B: dace.float64[32], N: dace.int32):
+    for i in range(0, N, 2):
+        B[i] = 2.0 * A[i]
+        B[i + 1] = 2.0 * A[i + 1]
+        B[i + 2] = 2.0 * A[i + 2]
+
+
+# Reproducer (never remove): lanes wider than the step gave a zero-trip loop a bound above its start, so it ran.
+@pytest.mark.parametrize("through_canonicalize", [False, True])
+@pytest.mark.parametrize("program, starts", [(overlapping_lanes, (0, 1, 5)), (overlapping_lanes_from_zero, (0,))])
+def test_overlapping_lanes_keep_a_zero_trip_loop_empty(program, starts, through_canonicalize):
+    sdfg = program.to_sdfg(simplify=True)
+    if through_canonicalize:
+        canonicalize(sdfg, validate=True)
+    else:
+        assert RerollUnrolledLoops().apply_pass(sdfg, {}) is not None
+    for s0 in starts:
+        for n in (0, s0 - 3, s0, s0 + 1, s0 + 2, s0 + 7):
+            if n < 0:
+                continue
+            a, b = np.arange(1.0, 33.0), np.zeros(32)
+            want = np.zeros(32)
+            for i in range(s0, n, 2):
+                want[i : i + 3] = 2.0 * a[i : i + 3]
+            symbols = {"s0": s0} if program is overlapping_lanes else {}
+            sdfg(A=a, B=b, N=n, **symbols)
+            assert np.array_equal(b, want), (s0, n, np.flatnonzero(b != want))
 
 
 if __name__ == "__main__":
