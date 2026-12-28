@@ -9,9 +9,9 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, UnstructuredControlFlow
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes import FoldConstantTables, FullMapFusion
-from dace.transformation.passes.offloading.host_maps import HostMapSpec, find_host_maps
+from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
 from dace.transformation.passes.offloading.locations import Locations, Wants
-from dace.transformation.passes.offloading.nested_bodies import host_level_nested_sdfgs, prepare_body
+from dace.transformation.passes.offloading.nested_bodies import prepare_body
 from dace.transformation.passes.offloading.placement import Placement
 from dace.transformation.passes.offloading.single_element import retype_single_elements, single_element_copies_into_map
 from dace.transformation.passes.offloading.size1_wrappers import wrap_host_code
@@ -31,16 +31,6 @@ class OffloadToAccelerator(ppl.Pass):
     flow that ``ControlFlowRaising`` cannot raise: raises ``NotImplementedError``.
     """
 
-    def __init__(self, host_maps: HostMapSpec = None, **kwargs: Any) -> None:
-        """
-        :param host_maps: maps that keep a host schedule, see
-            :data:`~dace.transformation.passes.offloading.host_maps.HostMapSpec`. Not a ``Property``: a
-            ``MapEntry`` does not serialize.
-        """
-        super().__init__(**kwargs)
-        # make_properties admits a plain attribute only with a leading underscore.
-        self._host_maps = host_maps
-
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
 
@@ -48,7 +38,7 @@ class OffloadToAccelerator(ppl.Pass):
         return False
 
     def depends_on(self) -> OrderedSet[type[ppl.Pass]]:
-        return OrderedSet([ControlFlowRaising])
+        return OrderedSet([ControlFlowRaising, LaunchingMapsToLoops])
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> OrderedSet[str] | None:
         """
@@ -60,22 +50,21 @@ class OffloadToAccelerator(ppl.Pass):
                 "OffloadToAccelerator requires structured control flow, which ControlFlowRaising "
                 f"could not produce: these blocks branch through interstate edges: {offending}"
             )
-        host_map_entries = find_host_maps(sdfg, self._host_maps)
-        assign_schedules(sdfg, host_map_entries)
+        assign_schedules(sdfg)
 
-        placed_on_gpu = self.offload_level(sdfg, host_map_entries)
+        placed_on_gpu = self.offload_level(sdfg)
         helpers.register_kernel_local_transients(sdfg, placed_on_gpu)
         helpers.refuse_by_value_scalars_the_device_writes(sdfg)
         return helpers.device_resident(sdfg) or None
 
-    def offload_level(self, sdfg: SDFG, host_map_entries: OrderedSet[nodes.MapEntry]) -> OrderedSet[str]:
+    def offload_level(self, sdfg: SDFG) -> OrderedSet[str]:
         """Places the data of one host level, then of every nested SDFG at it; returns the transients put on the
         device."""
         # Host code and each kernel declare a constant locally, so it is a register on either side.
         for name in sdfg.constants:
             if name in sdfg.arrays:
                 sdfg.arrays[name].storage = dtypes.StorageType.Register
-        wants, wrapped = self.settle(sdfg, host_map_entries)
+        wants, wrapped = self.settle(sdfg)
         placed_on_gpu = Placement(sdfg, wants).apply()
         if wrapped:
             ppl.Pipeline(
@@ -88,23 +77,23 @@ class OffloadToAccelerator(ppl.Pass):
         single_element_copies_into_map(sdfg)
 
         for state in sdfg.states():
-            for node in list(host_level_nested_sdfgs(state, host_map_entries)):
+            for node in helpers.host_level_nested_sdfgs(state):
                 prepare_body(sdfg, state, node)
-                placed_on_gpu |= self.offload_level(node.sdfg, host_map_entries)
+                placed_on_gpu |= self.offload_level(node.sdfg)
         return placed_on_gpu
 
-    def settle(self, sdfg: SDFG, host_map_entries: OrderedSet[nodes.MapEntry]) -> tuple[dict[SDFGState, Wants], bool]:
+    def settle(self, sdfg: SDFG) -> tuple[dict[SDFGState, Wants], bool]:
         """Re-types single elements and wraps the host code of hybrid states until no state wants a container on
         both sides; returns what the states want and whether anything was wrapped."""
         retyped: OrderedSet[tuple[str, bool]] = OrderedSet()
         wrapped = False
         for iteration in range(MAX_ITERATIONS):
-            locations = Locations(sdfg, host_map_entries)
+            locations = Locations(sdfg)
             wants = {state: locations.of_state(state) for state in sdfg.states()}
             changed = retype_single_elements(sdfg, retyped)
             retyped |= changed
             for state in locations.hybrid_states:
-                wrap_host_code(sdfg, state, host_map_entries)
+                wrap_host_code(sdfg, state)
             if not locations.hybrid_states and not changed:
                 return wants, wrapped
             wrapped = wrapped or bool(locations.hybrid_states)
@@ -126,36 +115,26 @@ def unstructured_control_flow(sdfg: SDFG) -> list[ControlFlowBlock]:
     return found
 
 
-def assign_schedules(sdfg: SDFG, host_map_entries: OrderedSet[nodes.MapEntry], host_level: bool = True) -> None:
-    """Schedules the maps and library nodes of a host level ``GPU_Device`` and those below one ``Sequential``. A host
-    map keeps its body a host level, and so does a nested SDFG at one."""
-
-    def walk(
-        children: dict[nodes.Node | None, list[nodes.Node]], entry: nodes.MapEntry | None, host_level: bool
-    ) -> None:
-        for node in children[entry]:
-            if isinstance(node, (nodes.MapEntry, nodes.LibraryNode)):
-                on_device = host_level and node not in host_map_entries
-                node.schedule = dtypes.ScheduleType.GPU_Device if on_device else dtypes.ScheduleType.Sequential
-            if isinstance(node, nodes.MapEntry):
-                walk(children, node, host_level and node in host_map_entries)
-            elif isinstance(node, nodes.NestedSDFG):
-                assign_schedules(node.sdfg, host_map_entries, host_level)
-
+def assign_schedules(sdfg: SDFG, host_level: bool = True) -> None:
+    """Schedules the maps and library nodes of a host level ``GPU_Device`` and those below one ``Sequential``."""
     for state in sdfg.states():
-        walk(state.scope_children(), None, host_level)
+        for node, scope in state.scope_dict().items():
+            on_device = host_level and scope is None
+            if isinstance(node, (nodes.MapEntry, nodes.LibraryNode)):
+                node.schedule = dtypes.ScheduleType.GPU_Device if on_device else dtypes.ScheduleType.Sequential
+            elif isinstance(node, nodes.NestedSDFG):
+                assign_schedules(node.sdfg, on_device)
 
 
-def fold_constant_tables(sdfg: SDFG, host_maps: HostMapSpec = None) -> None:
+def fold_constant_tables(sdfg: SDFG) -> None:
     """Runs ``FoldConstantTables`` on ``sdfg`` and every SDFG nested at one of its host levels, after
     ``ControlFlowRaising``."""
     ControlFlowRaising().apply_pass(sdfg, {})
-    host_map_entries = find_host_maps(sdfg, host_maps)
 
     def fold(level: SDFG) -> None:
         FoldConstantTables().apply_pass(level, {})
         for state in level.states():
-            for node in host_level_nested_sdfgs(state, host_map_entries):
+            for node in helpers.host_level_nested_sdfgs(state):
                 fold(node.sdfg)
 
     fold(sdfg)

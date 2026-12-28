@@ -26,8 +26,8 @@ from the whole control flow, not per kernel, and inserts a copy where an array c
 loops, conditionals, ``break``, ``continue`` and ``return`` are supported, and the copies of a branch stay inside it.
 The control flow must be structured: the pass runs ``ControlFlowRaising`` first, and an ``UnstructuredControlFlow``
 region it cannot raise, or a block leaving through several or a conditional interstate edge, raises
-``NotImplementedError``. ``host_maps`` names maps that stay on the host so the maps under them become the kernels;
-maps holding a callback or a library call that only the host can issue stay on the host regardless.
+``NotImplementedError``. ``host_maps`` names maps that become loops on the host, so the maps under them become the
+kernels. A map holding a callback or a library call that only the host can issue always becomes a loop.
 
 **Threads**: Each Map scope that has a ``GPU_Device`` schedule will create a GPU kernel call. The number of blocks,
 and threads in each block, are determined by the Map's parameters. The number of elements in a ``GPU_Device`` map will

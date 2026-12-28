@@ -1,26 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A nested SDFG at a host level is placed as a level of its own, after the level around it."""
 
-from collections.abc import Iterator
 from copy import deepcopy
-
-from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import Memlet, data, dtypes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState, nodes
-
-
-def host_level_nested_sdfgs(
-    state: SDFGState, host_maps: OrderedSet[nodes.MapEntry], entry: nodes.MapEntry | None = None
-) -> Iterator[nodes.NestedSDFG]:
-    """Nested SDFGs at ``state``'s top level or under host maps only: one below a kernel is device code."""
-    for node in state.scope_children()[entry]:
-        if isinstance(node, nodes.NestedSDFG):
-            yield node
-        elif isinstance(node, nodes.MapEntry) and node in host_maps:
-            yield from host_level_nested_sdfgs(state, host_maps, node)
 
 
 def prepare_body(sdfg: SDFG, state: SDFGState, nsdfg_node: nodes.NestedSDFG) -> None:
@@ -56,6 +42,7 @@ def stage_device_scalar_bindings(sdfg: SDFG, state: SDFGState, nsdfg_node: nodes
         state.add_edge(
             staged, None, nsdfg_node, edge.dst_conn, Memlet.from_array(host_scalar, sdfg.arrays[host_scalar])
         )
+        body.arrays[edge.dst_conn].storage = dtypes.StorageType.Default
 
 
 def inherit_binding_storage(sdfg: SDFG, state: SDFGState, nsdfg_node: nodes.NestedSDFG) -> None:

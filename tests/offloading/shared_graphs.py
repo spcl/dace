@@ -136,3 +136,117 @@ def nested_kernel_reading_a_host_value() -> dace.SDFG:
     state.add_edge(call, "C", state.add_write("C"), None, Memlet("C[0:N]"))
     sdfg.validate()
     return sdfg
+
+
+def host_work_between_the_kernels_of_a_host_map() -> dace.SDFG:
+    """``for h: T = A[4 * h : 4 * h + 4]; T[0] += 1; B[4 * h : 4 * h + 4] = 2 * T``."""
+    sdfg = dace.SDFG("host_work_between_the_kernels_of_a_host_map")
+    for name in "AB":
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_transient("T", [4], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("host", {"h": "0:2"})
+    first, first_exit = state.add_map("first", {"i": "0:4"})
+    second, second_exit = state.add_map("second", {"i": "0:4"})
+    copy = state.add_tasklet("copy", ["a"], ["t"], "t = a")
+    double = state.add_tasklet("double", ["t"], ["b"], "b = 2 * t")
+    filled = state.add_access("T")
+    state.add_memlet_path(state.add_read("A"), entry, first, copy, dst_conn="a", memlet=Memlet("A[4 * h + i]"))
+    state.add_memlet_path(copy, first_exit, filled, src_conn="t", memlet=Memlet("T[i]"))
+    changed = add_host_sum(state, [filled], "T[0]")
+    state.add_memlet_path(changed, second, double, dst_conn="t", memlet=Memlet("T[i]"))
+    state.add_memlet_path(
+        double, second_exit, exit_node, state.add_write("B"), src_conn="b", memlet=Memlet("B[4 * h + i]")
+    )
+    sdfg.validate()
+    return sdfg
+
+
+def kernel_in_a_host_map_summing_into_a_scalar() -> dace.SDFG:
+    """``s = 0; for h: s += sum(range(4)); B[0] = s + 1``, the sum over the range in a kernel."""
+    sdfg = dace.SDFG("kernel_in_a_host_map_summing_into_a_scalar")
+    sdfg.add_array("B", [N], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    start = sdfg.add_state("start", is_start_block=True)
+    zero = start.add_tasklet("zero", [], ["o"], "o = 0")
+    start.add_edge(zero, "o", start.add_write("s"), None, Memlet("s[0]"))
+    state = sdfg.add_state_after(start, "sum")
+    entry, exit_node = state.add_map("host", {"h": "0:2"})
+    inner, inner_exit = state.add_map("inner", {"i": "0:4"})
+    term = state.add_tasklet("term", [], ["o"], "o = i")
+    state.add_nedge(entry, inner, Memlet())
+    state.add_nedge(inner, term, Memlet())
+    total = Memlet("s[0]", wcr="lambda x, y: x + y")
+    state.add_memlet_path(term, inner_exit, exit_node, state.add_write("s"), src_conn="o", memlet=total)
+    end = sdfg.add_state_after(state, "end")
+    add_host_sum(end, [end.add_read("s")], "B[0]")
+    sdfg.validate()
+    return sdfg
+
+
+def block_bound_read_on_the_host(in_condition: bool) -> dace.SDFG:
+    """ICON's block bound: a host tasklet loads ``e`` from a table that the kernels read too, and the body of the map
+    over the blocks reads it as the extent of its kernel, or in a branch condition."""
+    body = dace.SDFG("body")
+    body.add_scalar("e", dace.int32)
+    body.add_array("table", [4], dace.int32)
+    body.add_symbol("h", dace.int64)
+    for name in "AB":
+        body.add_array(name, [N], dace.float64)
+    head = body.add_state("head", is_start_block=True)
+    if in_condition:
+        guard = ConditionalBlock("guard")
+        body.add_node(guard)
+        body.add_edge(head, guard, InterstateEdge())
+        arm = ControlFlowRegion("arm", sdfg=body)
+        guard.add_branch(CodeBlock("h + 2 < e"), arm)
+        work = arm.add_state("work", is_start_block=True)
+    else:
+        body.add_symbol("end", dace.int32)
+        work = body.add_state_after(head, "work", assignments={"end": "e"})
+    work.add_mapped_tasklet(
+        "scale",
+        {"i": "0:4" if in_condition else "0:end"},
+        {"a": Memlet("A[4 * h + i]"), "t": Memlet("table[0]")},
+        "o = a * t",
+        {"o": Memlet("B[4 * h + i]")},
+        external_edges=True,
+    )
+
+    sdfg = dace.SDFG("block_bound_read_on_the_host")
+    for name in "AB":
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_transient("table", [4], dace.int32)
+    sdfg.add_scalar("e", dace.int32, transient=True)
+    start = sdfg.add_state("start", is_start_block=True)
+    start.add_mapped_tasklet("table", {"i": "0:4"}, {}, "o = i + 1", {"o": Memlet("table[i]")}, external_edges=True)
+    state = sdfg.add_state_after(start, "main")
+    table, bound = state.add_read("table"), state.add_access("e")
+    load = state.add_tasklet("load", ["t"], ["o"], "o = t")
+    state.add_edge(table, None, load, "t", Memlet("table[2]"))
+    state.add_edge(load, "o", bound, None, Memlet("e[0]"))
+    entry, exit_node = state.add_map("host", {"h": "0:2"})
+    call = state.add_nested_sdfg(body, {"e", "table", "A"}, {"B"}, symbol_mapping={"h": "h", "N": "N"})
+    for source, memlet in ((bound, "e[0]"), (table, "table[0:4]"), (state.add_read("A"), "A[0:N]")):
+        state.add_memlet_path(source, entry, call, dst_conn=source.data, memlet=Memlet(memlet))
+    state.add_memlet_path(call, exit_node, state.add_write("B"), src_conn="B", memlet=Memlet("B[0:N]"))
+    sdfg.validate()
+    return sdfg
+
+
+def host_map_over_two_parameters() -> dace.SDFG:
+    """``for g, h: B[4 * g + 2 * h + i] = 2 * A[...]`` for two ``i`` in a kernel."""
+    sdfg = dace.SDFG("host_map_over_two_parameters")
+    for name in "AB":
+        sdfg.add_array(name, [N], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("host", {"g": "0:2", "h": "0:2"})
+    inner, inner_exit = state.add_map("inner", {"i": "0:2"})
+    double = state.add_tasklet("double", ["a"], ["b"], "b = 2 * a")
+    element = "4 * g + 2 * h + i"
+    state.add_memlet_path(state.add_read("A"), entry, inner, double, dst_conn="a", memlet=Memlet(f"A[{element}]"))
+    state.add_memlet_path(
+        double, inner_exit, exit_node, state.add_write("B"), src_conn="b", memlet=Memlet(f"B[{element}]")
+    )
+    sdfg.validate()
+    return sdfg

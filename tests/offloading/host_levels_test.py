@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Host levels below the top: a map kept on the host launches the kernels in it, and a nested SDFG at a host
-level places its own data."""
+"""Host levels below the top: a map that launches from the host becomes a loop, and a nested SDFG at a host level places
+its own data."""
 
 import sys
 
@@ -11,7 +11,7 @@ import dace
 from dace import dtypes
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading import OffloadToAccelerator
-from dace.transformation.passes.offloading.nested_bodies import stage_device_scalar_bindings
+from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
 
 N = dace.symbol("N")
 
@@ -32,20 +32,18 @@ def row_sums_with_a_device_reduce() -> dace.SDFG:
 
 
 def test_a_map_around_a_host_issued_library_call_launches_it_from_the_host():
-    """A cub device reduce cannot be issued from a kernel, so the map around it stays host code."""
+    """A cub device reduce cannot be issued from a kernel, so the map around it becomes a loop on the host."""
     sdfg = row_sums_with_a_device_reduce()
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
     sdfg.validate()
-    schedules = {
-        node.label: node.schedule
-        for node, _ in sdfg.all_nodes_recursive()
-        if isinstance(node, (dace.nodes.MapEntry, dace.nodes.LibraryNode))
-    }
-    assert schedules == {"rows": dtypes.ScheduleType.Sequential, "Reduce": dtypes.ScheduleType.GPU_Device}
-    state = next(state for state in sdfg.states() if state.label == "rows")
-    reduce = next(node for node in state.nodes() if isinstance(node, dace.nodes.LibraryNode))
-    operands = [edge.data.data for edge in state.memlet_path(state.in_edges(reduce)[0])]
-    assert all(sdfg.arrays[name].storage == dtypes.StorageType.GPU_Global for name in operands), operands
+    assert not any(isinstance(node, dace.nodes.MapEntry) for node, _ in sdfg.all_nodes_recursive())
+    ((reduce, state),) = [
+        (node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.LibraryNode)
+    ]
+    assert isinstance(state.parent_graph, dace.sdfg.state.LoopRegion)
+    assert reduce.schedule == dtypes.ScheduleType.GPU_Device
+    operands = {edge.data.data for edge in state.all_edges(reduce)}
+    assert all(state.sdfg.arrays[name].storage == dtypes.StorageType.GPU_Global for name in operands), operands
 
 
 def test_a_map_around_an_in_kernel_reduce_is_the_kernel():
@@ -153,7 +151,7 @@ def test_a_device_element_staged_for_a_host_body_computes_what_numpy_computes():
     np.testing.assert_allclose(out.get(), np.full(8, 1.0))
 
 
-def device_scalar_bound_through_a_host_map() -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.NestedSDFG]:
+def device_scalar_bound_through_a_host_map() -> dace.SDFG:
     """``for jb in map[0:2]: B[jb] = body(s=A)`` with the scalar ``A`` in device memory, which the body's host tasklet
     reads through ``s``."""
     body = dace.SDFG("read_s")
@@ -174,20 +172,20 @@ def device_scalar_bound_through_a_host_map() -> tuple[dace.SDFG, dace.SDFGState,
     state.add_memlet_path(state.add_read("A"), entry, call, dst_conn="s", memlet=dace.Memlet("A[0]"))
     state.add_memlet_path(call, exit_, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[0:2]"))
     sdfg.validate()
-    return sdfg, state, call
+    return sdfg
 
 
-def test_a_device_scalar_bound_through_a_host_map_is_staged_inside_the_map():
-    """The staging read the scalar through a new top-level access node with the map's ``OUT_`` connector, outside
-    the scope the binding sits in."""
-    sdfg, state, call = device_scalar_bound_through_a_host_map()
-
-    stage_device_scalar_bindings(sdfg, state, call)
-
+def test_a_device_scalar_a_host_maps_body_reads_on_the_host_is_read_from_host_memory():
+    """The body of a map that becomes a loop is a host level: its host tasklet reads a copy of ``A``."""
+    sdfg = device_scalar_bound_through_a_host_map()
+    ppl.Pipeline([LaunchingMapsToLoops(["blocks"]), OffloadToAccelerator()]).apply_pass(sdfg, {})
     sdfg.validate()
-    (edge,) = [e for e in state.in_edges(call) if e.dst_conn == "s"]
-    assert sdfg.arrays[edge.data.data].storage == dtypes.StorageType.Default, edge.data
-    assert state.entry_node(edge.src) is not None, "the staged scalar left the host map"
+    ((bump, state),) = [
+        (node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.Tasklet)
+    ]
+    assert state.entry_node(bump) is None, "one host read needs no kernel"
+    (read,) = state.in_edges(bump)
+    assert state.sdfg.arrays[read.data.data].storage != dtypes.StorageType.GPU_Global, read.data
 
 
 if __name__ == "__main__":
@@ -195,7 +193,7 @@ if __name__ == "__main__":
     test_a_map_around_an_in_kernel_reduce_is_the_kernel()
     test_a_nested_sdfg_at_the_top_level_is_a_host_level_of_its_own()
     test_a_device_element_a_body_reads_on_the_host_is_staged_on_the_host()
-    test_a_device_scalar_bound_through_a_host_map_is_staged_inside_the_map()
+    test_a_device_scalar_a_host_maps_body_reads_on_the_host_is_read_from_host_memory()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         test_a_host_launched_device_reduce_computes_what_numpy_computes()
         test_a_nested_host_level_computes_what_numpy_computes()

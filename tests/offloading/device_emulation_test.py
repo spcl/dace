@@ -13,9 +13,13 @@ import tempfile
 import numpy as np
 import pytest
 from shared_graphs import (
+    block_bound_read_on_the_host,
     dot_over_a_value_the_host_reads_first,
     host_code_on_both_sides_of_a_dot,
+    host_map_over_two_parameters,
+    host_work_between_the_kernels_of_a_host_map,
     host_write_then_kernel_arm,
+    kernel_in_a_host_map_summing_into_a_scalar,
     nested_kernel_reading_a_host_value,
     two_host_regions_crossed_by_two_dots,
 )
@@ -24,6 +28,7 @@ import dace
 from dace import Memlet, dtypes
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
 
 N = dace.symbol("N")
 LENGTH = 8
@@ -67,9 +72,10 @@ def emulate_device(sdfg: dace.SDFG) -> dace.SDFG:
 
 
 def offloaded_on_the_host(sdfg: dace.SDFG) -> dace.SDFG:
+    """``sdfg`` offloaded and emulated; a map labelled ``host`` becomes a loop."""
     off = copy.deepcopy(sdfg)
     off.name = f"{sdfg.name}_offloaded"
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(off, {})
+    ppl.Pipeline([LaunchingMapsToLoops(["host"]), OffloadToAccelerator()]).apply_pass(off, {})
     emulate_device(off).validate()
     return off
 
@@ -182,6 +188,12 @@ PROGRAMS = {
     "two_host_regions_crossed_by_two_dots": two_host_regions_crossed_by_two_dots,
     "dot_over_a_value_the_host_reads_first": dot_over_a_value_the_host_reads_first,
     "nested_kernel_reading_a_host_value": nested_kernel_reading_a_host_value,
+    # Reproducers (never remove): data that changes side inside a map kept on the host had no place for its copy (#2553)
+    "host_work_between_the_kernels_of_a_host_map": host_work_between_the_kernels_of_a_host_map,
+    "kernel_in_a_host_map_summing_into_a_scalar": kernel_in_a_host_map_summing_into_a_scalar,
+    "block_bound_read_on_an_edge": lambda: block_bound_read_on_the_host(in_condition=False),
+    "block_bound_read_in_a_condition": lambda: block_bound_read_on_the_host(in_condition=True),
+    "host_map_over_two_parameters": host_map_over_two_parameters,
 }
 
 

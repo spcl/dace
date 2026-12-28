@@ -3254,15 +3254,16 @@ class SDFG(ControlFlowRegion):
 
         :param validate: validate the SDFG afterwards.
         :param simplify: simplify the SDFG afterwards.
-        :param host_maps: labels or ``MapEntry`` nodes of maps that keep a host schedule, so the maps under them
-                          become the kernels.
+        :param host_maps: labels of maps to run as host loops, so the maps under them become the kernels.
         """
         # Avoiding import loops
         from dace.transformation import pass_pipeline as ppl
         from dace.transformation.passes.offloading import OffloadToAccelerator, fold_constant_tables
+        from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
 
-        fold_constant_tables(self, host_maps)
-        ppl.Pipeline([OffloadToAccelerator(host_maps=host_maps)]).apply_pass(self, {})
+        LaunchingMapsToLoops(host_maps or []).apply_pass(self, {})
+        fold_constant_tables(self)
+        ppl.Pipeline([OffloadToAccelerator()]).apply_pass(self, {})
         if simplify:
             self.simplify()
         if validate:

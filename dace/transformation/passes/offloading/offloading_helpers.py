@@ -60,6 +60,11 @@ def holds(node: nodes.Node, predicate: Callable[[nodes.Node], bool]) -> bool:
     return predicate(node)
 
 
+def host_level_nested_sdfgs(state: SDFGState) -> list[nodes.NestedSDFG]:
+    """The nested SDFGs outside every map of ``state``: one in a map is device code."""
+    return [node for node in state.scope_children()[None] if isinstance(node, nodes.NestedSDFG)]
+
+
 def is_device_node(node: nodes.Node) -> bool:
     """A map or library node scheduled on the device."""
     return isinstance(node, (nodes.MapEntry, nodes.LibraryNode)) and node.schedule in dtypes.GPU_SCHEDULES

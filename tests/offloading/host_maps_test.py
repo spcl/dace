@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Maps the offloading keeps on the host, and the things it must never offload.
+"""Maps the offloading runs as loops on the host, and the things it must never offload.
 
-Structural tests asserting the schedule each map gets, so no GPU is needed.
+Structural tests asserting which maps become loops and which kernels, so no GPU is needed.
 """
 
 import sys
@@ -14,7 +14,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading import OffloadToAccelerator
-from dace.transformation.passes.offloading.host_maps import find_host_maps
+from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
 from dace.transformation.passes.offloading.offloading_helpers import callback_symbol_names, is_callback_tasklet
 
 NB = dace.symbol("NB")
@@ -54,6 +54,14 @@ def map_schedules(sdfg: dace.SDFG) -> dict:
     }
 
 
+def loop_variables(sdfg: dace.SDFG) -> list[str]:
+    return [
+        region.loop_variable
+        for region in sdfg.all_control_flow_regions(recursive=True)
+        if isinstance(region, LoopRegion)
+    ]
+
+
 def outer_map_label(sdfg: dace.SDFG) -> str:
     """The label of the map over ``jb`` -- the one whose body is the kernel."""
     for node, parent in sdfg.all_nodes_recursive():
@@ -70,7 +78,7 @@ def test_without_host_maps_the_outer_map_is_the_kernel():
     """The control: with nothing named, the outer map is offloaded and its body is sequential."""
     sdfg = zekinh_sdfg()
     outer = outer_map_label(sdfg)
-    assert not find_host_maps(sdfg, None) and not find_host_maps(sdfg, [])
+    assert LaunchingMapsToLoops().apply_pass(sdfg, {}) is None
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
 
     schedules = map_schedules(sdfg)
@@ -80,25 +88,23 @@ def test_without_host_maps_the_outer_map_is_the_kernel():
     assert all(s == dace.ScheduleType.Sequential for s in inner), schedules
 
 
-@pytest.mark.parametrize("by_node", [False, True], ids=["label", "map_entry"])
-def test_a_named_host_map_keeps_the_host_and_its_body_becomes_the_kernel(by_node: bool):
-    """The ICON shape: ``jb`` launches, so it stays host and ``jk``/``jc`` become the kernels."""
+def test_a_named_map_becomes_a_loop_and_its_body_becomes_the_kernel():
+    """The ICON shape: ``jb`` launches, so it is a loop on the host and ``jk``/``jc`` become the kernels."""
     sdfg = zekinh_sdfg()
     outer = outer_map_label(sdfg)
-    entry = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and n.map.label == outer)
-    ppl.Pipeline([OffloadToAccelerator(host_maps=[entry if by_node else outer])]).apply_pass(sdfg, {})
+    ppl.Pipeline([LaunchingMapsToLoops([outer]), OffloadToAccelerator()]).apply_pass(sdfg, {})
 
+    assert loop_variables(sdfg) == ["jb"]
     schedules = map_schedules(sdfg)
-    assert schedules[outer] != dace.ScheduleType.GPU_Device, schedules
-    inner = [s for label, s in schedules.items() if label != outer]
-    assert inner and all(s == dace.ScheduleType.GPU_Device for s in inner), schedules
+    assert outer not in schedules
+    assert schedules and all(s == dace.ScheduleType.GPU_Device for s in schedules.values()), schedules
 
 
-def test_host_maps_rejects_anything_that_is_not_a_label_or_a_map():
-    sdfg = zekinh_sdfg()
-    for spec in ([object()], "nblks", True):
-        with pytest.raises(TypeError, match="map labels or MapEntry nodes"):
-            find_host_maps(sdfg, spec)
+def test_host_maps_rejects_anything_that_is_not_a_list_of_labels():
+    entry = next(n for n, _ in zekinh_sdfg().all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+    for spec in ([entry], "nblks"):
+        with pytest.raises(TypeError, match="list of map labels"):
+            LaunchingMapsToLoops(spec)
 
 
 def test_a_frontend_callback_is_never_offloaded():
@@ -146,21 +152,21 @@ def callback_in_a_map_sdfg() -> dace.SDFG:
     task = state.add_tasklet("call_host", {"__inp", "__istate"}, {"__out", "__ostate"}, "__out = host_only(__inp)")
     state.add_memlet_path(state.add_read("A"), entry, task, dst_conn="__inp", memlet=dace.Memlet("A[i]"))
     state.add_memlet_path(task, exit_, state.add_write("B"), src_conn="__out", memlet=dace.Memlet("B[i]"))
-    state.add_edge(state.add_read("__pystate"), None, task, "__istate", dace.Memlet("__pystate[0]"))
-    state.add_edge(task, "__ostate", state.add_write("__pystate"), None, dace.Memlet("__pystate[0]"))
+    before, after = state.add_read("__pystate"), state.add_write("__pystate")
+    state.add_nedge(entry, before, dace.Memlet())
+    state.add_edge(before, None, task, "__istate", dace.Memlet("__pystate[0]"))
+    state.add_edge(task, "__ostate", after, None, dace.Memlet("__pystate[0]"))
+    state.add_nedge(after, exit_, dace.Memlet())
     sdfg.validate()
     return sdfg
 
 
-def test_a_map_around_a_callback_stays_on_the_host():
-    """A kernel cannot issue a callback, so the map holding one is host code, not a launch."""
+def test_a_map_around_a_callback_becomes_a_loop():
+    """A kernel cannot issue a callback, so the map holding one is a loop without being named."""
     sdfg = callback_in_a_map_sdfg()
-    entry = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
-    assert entry in find_host_maps(sdfg, None), "a map around a callback is host code without being named"
-
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
     sdfg.validate()
-    assert map_schedules(sdfg)["over_i"] != dace.ScheduleType.GPU_Device
+    assert not map_schedules(sdfg) and loop_variables(sdfg) == ["i"]
 
 
 def test_a_sequential_scan_in_a_loop_region_is_not_offloaded():
@@ -202,14 +208,20 @@ def zekinh_inputs(nb: int = 3, nlev: int = 4, nproma: int = 5) -> dict:
 
 
 def test_a_named_host_map_hands_its_kernels_device_memory():
-    """The body of ``jb`` is a nested SDFG: its arrays take the storage of what they bind, the device twins."""
+    """The arrays that enter and leave the kernels under ``jb`` are the device twins."""
     sdfg = zekinh_sdfg()
-    outer = outer_map_label(sdfg)
-    sdfg.apply_gpu_transformations(host_maps=[outer], simplify=False)
-    assert map_schedules(sdfg)[outer] != dace.ScheduleType.GPU_Device
-    nested = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
-    bound = [name for name, desc in nested.sdfg.arrays.items() if not desc.transient]
-    assert bound and all(nested.sdfg.arrays[name].storage == dace.StorageType.GPU_Global for name in bound)
+    sdfg.apply_gpu_transformations(host_maps=[outer_map_label(sdfg)], simplify=False)
+    kernels = [
+        (node, state)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
+    ]
+    bound = [
+        state.sdfg.arrays[edge.data.data].storage
+        for entry, state in kernels
+        for edge in (*state.in_edges(entry), *state.out_edges(state.exit_node(entry)))
+    ]
+    assert bound and all(storage == dace.StorageType.GPU_Global for storage in bound)
 
 
 @pytest.mark.gpu
@@ -230,11 +242,10 @@ def test_a_named_host_map_computes_what_numpy_computes():
 
 if __name__ == "__main__":
     test_without_host_maps_the_outer_map_is_the_kernel()
-    test_a_named_host_map_keeps_the_host_and_its_body_becomes_the_kernel(False)
-    test_a_named_host_map_keeps_the_host_and_its_body_becomes_the_kernel(True)
-    test_host_maps_rejects_anything_that_is_not_a_label_or_a_map()
+    test_a_named_map_becomes_a_loop_and_its_body_becomes_the_kernel()
+    test_host_maps_rejects_anything_that_is_not_a_list_of_labels()
     test_a_frontend_callback_is_never_offloaded()
-    test_a_map_around_a_callback_stays_on_the_host()
+    test_a_map_around_a_callback_becomes_a_loop()
     test_a_sequential_scan_in_a_loop_region_is_not_offloaded()
     test_a_named_host_map_hands_its_kernels_device_memory()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
