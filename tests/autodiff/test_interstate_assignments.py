@@ -7,6 +7,7 @@ import pytest
 import dace
 from dace.autodiff import AutoDiffException, add_backward_pass
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.analysis import loop_analysis
 
 N = 5
 
@@ -243,8 +244,9 @@ def test_interstate_conditional_flag_in_loop():
 
 
 @pytest.mark.autodiff
-def test_interstate_symbolic_loop_bound():
-    """Tape capacity supports symbolic loop bounds and zero-trip loops."""
+@pytest.mark.parametrize("update", ["i = i + 1", "i = i - (-1)"])
+def test_interstate_symbolic_loop_bound(update: str):
+    """Both spellings of a positive stride must support symbolic bounds and zero-trip loops."""
     M = dace.symbol("M", dace.int32)
     sdfg = dace.SDFG("interstate_sym_bound")
     sdfg.add_symbol("M", dace.int32)
@@ -253,7 +255,7 @@ def test_interstate_symbolic_loop_bound():
     sdfg.add_array("y", [M], dace.float64)
     sdfg.add_array("loss", [1], dace.float64)
 
-    loop = LoopRegion("loop_i", "i < M", "i", "i = 0", "i = i + 1")
+    loop = LoopRegion("loop_i", "i < M", "i", "i = 0", update)
     sdfg.add_node(loop, is_start_block=True)
 
     s1 = loop.add_state("assign_src", is_start_block=True)
@@ -516,13 +518,68 @@ def test_interstate_unbounded_loop_raises_autodiff_exception():
         add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["loss"], simplify=False)
 
 
+def _nested_assignment_sdfg(bound: str) -> dace.SDFG:
+    """Assign k on every iteration of an inner loop whose bound depends on i."""
+    sdfg = dace.SDFG("interstate_nested_bound")
+    sdfg.add_symbol("K", dace.int32)
+    sdfg.add_array("x", [10], dace.float64)
+    sdfg.add_array("y", [10], dace.float64)
+    outer = LoopRegion("outer", "i < 10", "i", "i = 0", "i = i + 1")
+    inner = LoopRegion("inner", f"j < {bound}", "j", "j = 0", "j = j + 1")
+    sdfg.add_node(outer, is_start_block=True)
+    outer.add_node(inner, is_start_block=True)
+    source = inner.add_state("source", is_start_block=True)
+    body = inner.add_state("body")
+    inner.add_edge(source, body, dace.InterstateEdge(assignments={"k": "i"}))
+    tasklet = body.add_tasklet("copy", {"a"}, {"b"}, "b = a")
+    body.add_edge(body.add_read("x"), None, tasklet, "a", dace.Memlet("x[k]"))
+    body.add_edge(tasklet, "b", body.add_write("y"), None, dace.Memlet("y[i]"))
+    return sdfg
+
+
+@pytest.mark.autodiff
+@pytest.mark.parametrize("bound", ["9*i - i*i + 1", "K*i + 50"])
+def test_interstate_unsafe_nested_bound(bound: str):
+    """The maximum may be inside the range or at either endpoint depending on K."""
+    sdfg = _nested_assignment_sdfg(bound)
+    with pytest.raises(AutoDiffException, match="Cannot statically bound interstate tape size for loop 'inner'"):
+        add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["y"], simplify=False, separate_sdfgs=True)
+
+
+@pytest.mark.autodiff
+def test_interstate_affine_nested_bound():
+    """A negative coefficient puts the longest inner loop at i = 0."""
+    sdfg = _nested_assignment_sdfg("10 - i")
+    add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["y"], simplify=False, separate_sdfgs=True)
+    # Ten outer iterations of at most ten trips, plus the final value transferred to the backward SDFG.
+    assert sdfg.arrays["__ad_sym_tape_k"].shape == (101,)
+
+
+@pytest.mark.autodiff
+def test_interstate_multiple_loop_updates():
+    """Reversing a double-negative stride must also undo the other update in the loop header."""
+    sdfg = _nested_assignment_sdfg("10 - i")
+    sdfg.add_symbol("offset", dace.int32)
+    sdfg.start_block.update_statement = dace.properties.CodeBlock("i = i - (-1); offset = offset + 2")
+    backward = add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["y"], simplify=False, separate_sdfgs=True)
+    outer = next(block for block in backward.nodes() if isinstance(block, LoopRegion))
+    updates = loop_analysis.get_assignments(outer.update_statement)
+    assert loop_analysis.get_loop_stride(outer) == -1
+    assert dace.symbolic.pystr_to_symbolic(updates["offset"]) == dace.symbol("offset") - 2
+
+
 if __name__ == "__main__":
     test_interstate_assignment_in_loop(False, True)
     test_interstate_symbol_reassigned_multiple_times()
     test_interstate_symbol_read_from_overwritten_array()
     test_interstate_conditional_flag_in_loop()
-    test_interstate_symbolic_loop_bound()
+    test_interstate_symbolic_loop_bound("i = i + 1")
+    test_interstate_symbolic_loop_bound("i = i - (-1)")
     test_interstate_assignment_separate_sdfgs()
     test_interstate_assignment_in_nested_sdfg(True)
     test_interstate_self_updating_input_symbol()
     test_interstate_unbounded_loop_raises_autodiff_exception()
+    test_interstate_unsafe_nested_bound("9*i - i*i + 1")
+    test_interstate_unsafe_nested_bound("K*i + 50")
+    test_interstate_affine_nested_bound()
+    test_interstate_multiple_loop_updates()

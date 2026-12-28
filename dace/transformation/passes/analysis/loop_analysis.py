@@ -9,6 +9,10 @@ from dace import symbolic
 from dace.frontend.python import astutils
 from dace.sdfg.state import LoopRegion
 
+#: Inclusive (low, high) bounds of each iterator, by name.
+Bounds = tuple[symbolic.SymbolicType, symbolic.SymbolicType]
+Ranges = dict[str, Bounds]
+
 
 def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
     """
@@ -112,6 +116,49 @@ def get_loop_stride(loop: LoopRegion) -> symbolic.SymbolicType | None:
     if update_assignment:
         return update_assignment - symbolic.pystr_to_symbolic(loop.loop_variable)
     return None
+
+
+def ordered_range(
+    begin: symbolic.SymbolicType, end: symbolic.SymbolicType, step: symbolic.SymbolicType | None
+) -> Bounds | None:
+    """Return inclusive (low, high) bounds, or None if the stride direction is unknown."""
+    if step is None:
+        return None
+    step = sympy.sympify(step)  # A map range step may be a Python int.
+    if step.is_positive:
+        return begin, end
+    if step.is_negative:
+        return end, begin
+    return None
+
+
+def loop_range(loop: LoopRegion) -> Bounds | None:
+    """Return inclusive bounds on the loop iterator in either direction, if known."""
+    start = get_init_assignment(loop)
+    end = get_loop_end(loop)
+    if start is None or end is None:
+        return None
+    return ordered_range(start, end, get_loop_stride(loop))
+
+
+def affine_bound(expr: sympy.Expr, ranges: Ranges, *, maximize: bool) -> sympy.Expr | None:
+    """Bound an expression over iterator ranges, leaving other symbols untouched.
+
+    Each iterator must have a constant coefficient of known sign. Otherwise there
+    is no guaranteed extremum at the chosen endpoints, so return None.
+    """
+    corners = {}
+    for sym in expr.free_symbols:
+        if sym.name not in ranges:
+            continue
+        coeff = sympy.diff(expr, sym)
+        if not coeff.is_number or coeff.is_negative is None:
+            return None
+        low, high = ranges[sym.name]
+        if coeff.is_negative:
+            low, high = high, low
+        corners[sym] = high if maximize else low
+    return expr.subs(corners) if corners else expr
 
 
 def _provably_le(a: symbolic.SymbolicType, b: symbolic.SymbolicType) -> bool:

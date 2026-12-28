@@ -23,12 +23,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.symbolic import equalize_symbol, ipow
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.analysis import loop_analysis
-
-#: Inclusive ``(low, high)`` of an iterator.
-Bounds = tuple[symbolic.SymbolicType, symbolic.SymbolicType]
-#: The live iteration ranges, by iterator name.
-Ranges = dict[str, Bounds]
+from dace.transformation.passes.analysis.loop_analysis import Ranges, affine_bound, loop_range, ordered_range
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,41 +67,12 @@ class SignFacts:
         return facts
 
 
-def ordered_range(
-    begin: symbolic.SymbolicType, end: symbolic.SymbolicType, step: symbolic.SymbolicType | None
-) -> Bounds | None:
-    """Inclusive ``(low, high)`` of ``begin..end`` by ``step``, or None when the sign of ``step`` is unknown: guessing
-    ascending would prove a negative exponent non-negative."""
-    if step is None:
-        return None
-    step = sympy.sympify(step)  # a range step may be a raw Python int, which has no is_positive
-    if step.is_positive:
-        return (begin, end)
-    if step.is_negative:
-        return (end, begin)
-    return None
-
-
-def loop_range(loop: LoopRegion) -> Bounds | None:
-    start = loop_analysis.get_init_assignment(loop)
-    end = loop_analysis.get_loop_end(loop)
-    if start is None or end is None:
-        return None
-    return ordered_range(start, end, loop_analysis.get_loop_stride(loop))
-
-
 def proven_nonnegative(exp: sympy.Expr, ranges: Ranges, facts: SignFacts) -> bool:
     """Whether ``exp`` is ``>= 0`` at the minimizing corner of the iterator ranges it is affine in."""
-    corners = {}
-    for sym in exp.free_symbols:
-        if sym.name not in ranges:
-            continue
-        coeff = sympy.diff(exp, sym)
-        if not coeff.is_number:
-            return False  # non-affine in an iterator: no simple corner minimum
-        low, high = ranges[sym.name]
-        corners[sym] = high if coeff.is_negative else low
-    residual = equalize_symbol(exp.subs(corners) if corners else exp)
+    minimum = affine_bound(exp, ranges, maximize=False)
+    if minimum is None:
+        return False
+    residual = equalize_symbol(minimum)
     with sympy.assuming(*facts.assumptions(residual.free_symbols)):
         return sympy.ask(sympy.Q.nonnegative(residual)) is True
 

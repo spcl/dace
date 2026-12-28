@@ -603,46 +603,29 @@ class BackwardPassGenerator:
         if not enclosing_loops:
             return 1
 
-        loop_bounds: dict[str, tuple[sp.Expr, sp.Expr]] = {}
+        loop_bounds: loop_analysis.Ranges = {}
         total_bound: sp.Expr = sp.Integer(1)
-
-        def _substitute_outer(expr: sp.Expr, maximize: bool) -> sp.Expr:
-            res = sp.expand(expr)
-            for sym in list(res.free_symbols):
-                name = str(sym)
-                if name in loop_bounds:
-                    low, high = loop_bounds[name]
-                    coeff = res.coeff(sym)
-                    if coeff == 0:
-                        raise AutoDiffException(
-                            f"Cannot determine monotonic bound for '{expr}' with respect to outer loop variable '{name}'."
-                        )
-                    is_neg = (coeff < 0) == True
-                    replacement = (low if is_neg else high) if maximize else (high if is_neg else low)
-                    res = sp.expand(res.subs(sym, replacement))
-            return res
 
         # Process outer loops first so their bounds are available to inner loops.
         for loop in reversed(enclosing_loops):
-            start = loop_analysis.get_init_assignment(loop)
-            last = loop_analysis.get_loop_end(loop)
-            if start is None or last is None:
+            bounds = loop_analysis.loop_range(loop)
+            if bounds is None:
                 raise AutoDiffException(
                     f"Cannot determine tape capacity for interstate assignment inside loop '{loop.label}': "
-                    f"unable to extract loop bounds."
+                    "unknown loop bounds or stride direction."
                 )
-            stride_sign = ad_utils.get_stride_sign(loop)
-            trip = (last - start + 1) if stride_sign > 0 else (start - last + 1)
-            low = start if stride_sign > 0 else last
-            high = last if stride_sign > 0 else start
-
-            trip = _substitute_outer(trip, maximize=True)
-            low = _substitute_outer(low, maximize=False)
-            high = _substitute_outer(high, maximize=True)
-
-            if loop.loop_variable:
-                loop_bounds[loop.loop_variable] = (low, high)
-            total_bound = total_bound * sp.Max(1, trip)
+            low, high = bounds
+            # Bound the span before its endpoints so shared terms cancel, e.g. range(i, i + 2).
+            trip = loop_analysis.affine_bound(high - low + 1, loop_bounds, maximize=True)
+            lower = loop_analysis.affine_bound(low, loop_bounds, maximize=False)
+            upper = loop_analysis.affine_bound(high, loop_bounds, maximize=True)
+            if trip is None or lower is None or upper is None:
+                raise AutoDiffException(
+                    f"Cannot statically bound interstate tape size for loop '{loop.label}': "
+                    f"bounds {bounds} must be affine in outer iterators with numeric coefficients."
+                )
+            loop_bounds[loop.loop_variable] = (lower, upper)
+            total_bound *= sp.Max(1, trip)
 
         total_bound = symbolic.simplify(total_bound)
         unknown_syms = {str(s) for s in total_bound.free_symbols} - allowed_syms
@@ -1202,22 +1185,18 @@ class BackwardPassGenerator:
 
         return init_expr
 
-    def _reverse_loop_update_statement(self, loop: LoopRegion) -> str:
-        """Given a loop region as a parameter, create the update statement for the reversed version of this loop."""
-
-        # Get the original update statement
-        fwd_update = loop.update_statement.as_string
-
-        stride_sign = ad_utils.get_stride_sign(loop)
-
-        # If the stride is positive
-        if stride_sign > 0:
-            update_statement = fwd_update.replace("+", "-")
-        else:
-            # If the stride is negative
-            update_statement = fwd_update.replace("-", "+")
-
-        return update_statement
+    @staticmethod
+    def _reverse_loop_update_statement(loop: LoopRegion) -> str:
+        """Undo additive updates to the iterator and any loop-carried cursors in reverse order."""
+        updates = loop_analysis.get_assignments(loop.update_statement)
+        reversed_updates = []
+        for name, expr in reversed(updates.items()):
+            var = symbolic.pystr_to_symbolic(name)
+            stride = symbolic.pystr_to_symbolic(expr) - var
+            if var in stride.free_symbols:
+                raise AutoDiffException(f"Cannot reverse update '{name} = {expr}' in loop '{loop.label}'")
+            reversed_updates.append(f"{name} = {name} - ({stride})")
+        return "\n".join(reversed_updates)
 
     def _match_loop_region(self, fwd_loop: LoopRegion) -> LoopRegion:
         """Create the backward LoopRegion and fill it with the reversal of the forward LoopRegion."""
