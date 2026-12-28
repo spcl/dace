@@ -131,6 +131,9 @@ class _Liveness:
                 statement.live_in_next_iteration = read | (live - assigned)
                 self.annotate(statement.body, read | live, live, read | live)
                 self.annotate(statement.orelse, live, after_loop, next_iteration)
+            elif isinstance(statement, cpa.OpaqueStmt) and statement.native is not None:
+                results = {statement.native.name, statement.native.item}
+                self.annotate(statement.native.statements, live | results, _NOTHING, _NOTHING)
             if isinstance(statement, ast.If):
                 before = [
                     self.annotate(branch, live, after_loop, next_iteration)

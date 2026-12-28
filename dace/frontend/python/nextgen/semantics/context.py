@@ -573,11 +573,14 @@ class ProgramContext:
             return True
         return any(name != source_name and binding.container == container for name, binding in self.bindings.items())
 
-    def is_captured(self, source_name: str) -> bool:
+    def is_captured(self, source_name: str, used: Collection[str] = ()) -> bool:
         """
         Whether anything other than a name can reach the memory of its array: the caller, a name that is used later (also
         through a view, a reference, or a sequence), or an object in Python. Assigning a new value to the name must not
         overwrite such an array.
+
+        :param source_name: The name.
+        :param used: Names that the current statement uses after or while it assigns the name.
         """
         container = self.bindings[source_name].container
         if isinstance(self.containers[container], data.Scalar):
@@ -587,7 +590,10 @@ class ProgramContext:
         # The name of the same container has always counted as a use, even if nothing reads it
         if any(name != source_name and binding.container == container for name, binding in self.bindings.items()):
             return True
-        return self.is_reachable(container, source_name, self.current_names(), self.live_names.current())
+        live = self.live_names.current()
+        return self.is_reachable(
+            container, source_name, self.current_names(), live.union(used) if live is not None else None
+        )
 
     def can_be_set(self, container: str) -> bool:
         """

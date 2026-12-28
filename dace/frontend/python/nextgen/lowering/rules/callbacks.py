@@ -71,7 +71,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     unassigned = flow.bound - _always_bound(statements)
     changes_shapes = statement.reason.startswith(_CHANGING_SHAPES)  # These names become objects below
     for name in sorted(flow.bound - flow.modified) if not changes_shapes else ():
-        _separate_array(name, name in flow.reads | unassigned, state)
+        _separate_array(name, name in flow.reads | unassigned, flow.reads, state)
     inputs = _CallbackInputs(statement, flow, state)
     for name in sorted(flow.bound):
         binding = state.context.resolve(name)
@@ -80,8 +80,15 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
                 inputs.add(name)
             _add_result(name, statement, state)
     if changes_shapes:
+        shared = {
+            name
+            for name in flow.bound
+            if name in state.context.bindings
+            and state.context.bindings[name].kind == "container"
+            and state.context.is_captured(name, flow.reads)
+        }
         for name in sorted(flow.bound):
-            _replace_array_by_object(name, name in flow.reads | unassigned, inputs, statement, state)
+            _replace_array_by_object(name, name in flow.reads | unassigned, name in shared, inputs, statement, state)
     for name in sorted(flow.reads | unassigned):
         inputs.add(name)
     for name in sorted(flow.bound & inputs.symbols.keys()):  # The result has another type than the symbol
@@ -138,11 +145,29 @@ def _record_references(results: set[str], inputs: "_CallbackInputs", state: Lowe
     def is_object(container: str) -> bool:
         return isinstance(context.containers[container].dtype, dtypes.pyobject)
 
-    given = [each for each in inputs.containers.values() if isinstance(context.containers[each], data.Array) or is_object(each)]
+    given = [
+        each
+        for each in inputs.containers.values()
+        if isinstance(context.containers[each], data.Array) or is_object(each)
+    ]
     for name in results:
         container = context.container_of(name)
         if given and is_object(container):
             context.aliases.record_reference(container, *given)
+            _keep_allocated(given, state)
+
+
+def _keep_allocated(containers: list[str], state: LoweringState) -> None:
+    """Allocates arrays until the program ends, as Python objects can use their memory after the last access."""
+    # TODO(WP5): Objects that outlive the program, and arrays in maps
+    if state.emitter.in_dataflow_scope:
+        return
+    for container in containers:
+        for root in state.context.aliases.roots(container):
+            descriptor = state.context.containers.get(root)
+            if type(descriptor) is data.Array and descriptor.transient:
+                if descriptor.lifetime.is_automatic:
+                    descriptor.lifetime = dtypes.AllocationLifetime.SDFG
 
 
 def _leave_program(state: LoweringState) -> None:
@@ -166,20 +191,23 @@ def _check_length(statement: ast.stmt) -> ast.stmt:
     return ast.fix_missing_locations(statement)
 
 
-def _separate_array(name: str, is_read: bool, state: LoweringState) -> None:
+def _separate_array(name: str, is_read: bool, used: set[str], state: LoweringState) -> None:
     """
     Gives a name that a callback assigns its own array, if it refers to an array that must not change, such as an
     argument or a part of another array.
 
     :param name: The name.
     :param is_read: Whether the callback uses the previous value as well.
+    :param used: All names that the callback reads.
     :param state: The active lowering state.
     """
     binding = state.context.resolve(name)
     if binding is None or binding.kind != "container" or binding.container in state.context.aliases.reversed:
         return
     descriptor = state.context.containers[binding.container]
-    if type(descriptor) not in (data.Array, data.ArrayView, data.ArrayReference) or not state.context.is_captured(name):
+    if type(descriptor) not in (data.Array, data.ArrayView, data.ArrayReference) or not state.context.is_captured(
+        name, used
+    ):
         return
     container = state.context.add_container(name, data.Array(descriptor.dtype, descriptor.shape))
     if is_read:
@@ -189,7 +217,12 @@ def _separate_array(name: str, is_read: bool, state: LoweringState) -> None:
 
 
 def _replace_array_by_object(
-    name: str, is_read: bool, inputs: "_CallbackInputs", statement: OpaqueStmt, state: LoweringState
+    name: str,
+    is_read: bool,
+    is_shared: bool,
+    inputs: "_CallbackInputs",
+    statement: OpaqueStmt,
+    state: LoweringState,
 ) -> None:
     """
     Gives a name that a callback assigns a Python object as its value, if it refers to an array, since the array cannot
@@ -197,6 +230,7 @@ def _replace_array_by_object(
 
     :param name: The name.
     :param is_read: Whether the callback uses the previous value as well.
+    :param is_shared: Whether something else refers to the array as well.
     :param inputs: The inputs of the callback, which receive the previous value.
     :param statement: The statement that runs in the callback.
     :param state: The active lowering state.
@@ -211,7 +245,7 @@ def _replace_array_by_object(
         previous = context.fresh_name(f"__previous_{name}")
         inputs.add_container(previous, binding.container)
         # The object must not refer to memory of the program, unless something else refers to the array as well
-        code = previous if context.is_captured(name) else f"{previous}.copy()"
+        code = previous if is_shared else f"{previous}.copy()"
         inputs.values[name] = ast.parse(code, mode="eval").body
     _add_result(name, statement, state)
 

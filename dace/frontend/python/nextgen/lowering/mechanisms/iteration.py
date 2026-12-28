@@ -21,6 +21,7 @@ from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.mechanisms import static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
+from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.frontend.python.nextgen.semantics.liveness import inherit_liveness
 from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, item_hint
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -109,6 +110,14 @@ def _unpack(value: ast.expr, count: int, state: LoweringState) -> list[ast.expr]
     return []
 
 
+def forget_iterables(before: BindingSnapshot, state: LoweringState) -> None:
+    """Removes the names of the arrays that a loop iterated over, as nothing uses them after the loop."""
+    names = [name for name in state.context.bindings if name.startswith(ITERABLE_PREFIX)]
+    for name in names:
+        if name not in before.bindings:
+            del state.context.bindings[name]
+
+
 def collect_items(comprehension: CollectedItems, state: LoweringState) -> bool:
     """
     Creates an array with the items of a list comprehension.
@@ -142,6 +151,7 @@ def collect_items(comprehension: CollectedItems, state: LoweringState) -> bool:
         store = ast.Assign(targets=[element], value=ast.Name(comprehension.item, ast.Load()))
         loop.body = [*loop.body, ast.fix_missing_locations(ast.copy_location(store, loop))]
         _lower_natively([loop], state)
+        forget_iterables(before, state)
         return True
     except UnsupportedFeatureError:
         state.emitter.rollback(mark)
