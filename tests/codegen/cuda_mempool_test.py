@@ -334,6 +334,16 @@ def test_memory_pool_single_state_loop(implementation, state_after_loop):
     assert code.index("MallocAsync") < loop_start < loop_end < frees[0]
 
 
+# Reproducer (never remove): pooled memory was released with a free that does not wait for running kernels (#2259 review, F2)
+def test_early_release_is_queued_on_the_stream():
+    """The kernels that use the array may still run when the host releases it. Only a release on their stream waits."""
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
+        sdfg = pooled_through_two_states(dace.AllocationLifetime.Global)
+        code = "".join(obj.clean_code for obj in sdfg.generate_code())
+    assert not re.search(rf"{common.get_gpu_backend()}Free\(tmp\)", code), code
+    assert count_frees_on_stream_zero(code, "tmp") == 1, code
+
+
 if __name__ == "__main__":
     test_memory_pool()
     test_memory_pool_state()
@@ -346,3 +356,4 @@ if __name__ == "__main__":
             test_pooled_array_is_freed_once(generator, allocation_lifetime)
         for state_after in [False, True]:
             test_memory_pool_single_state_loop(generator, state_after)
+    test_early_release_is_queued_on_the_stream()

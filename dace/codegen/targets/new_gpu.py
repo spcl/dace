@@ -614,7 +614,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
 
         self._frame.generate_state(sdfg, cfg, state, function_stream, callsite_stream)
 
-        # Emit cudaFree for pooled transients whose lifetime ends in this state.
+        # Release the pooled arrays this state uses last. Its kernels may still run, so the release goes to the stream.
         if not self._in_device_code:
             handled_keys = OrderedSet()
             backend = self.backend
@@ -628,7 +628,10 @@ class NewGPUCodeGen(TargetCodeGenerator):
                 if isinstance(data_descriptor, dt.Array) and data_descriptor.start_offset != 0:
                     ptrname = f"({ptrname} - {sym2cpp(data_descriptor.start_offset)})"
 
-                callsite_stream.write(f"DACE_GPU_CHECK({backend}Free({ptrname}));\n", pool_sdfg)
+                user = next(node for node in state.data_nodes() if node.data == name)
+                callsite_stream.write(
+                    f"DACE_GPU_CHECK({backend}FreeAsync({ptrname}, {assigned_stream_expr(user)}));\n", pool_sdfg
+                )
                 callsite_stream.write(generate_sync_debug_call())
 
                 handled_keys.add((pool_sdfg, name))
