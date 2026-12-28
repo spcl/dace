@@ -10,7 +10,9 @@ import pytest
 from device_emulation_test import offloaded_on_the_host
 
 import dace
+from dace import dtypes
 from dace.properties import CodeBlock
+from dace.sdfg import infer_types
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.auto.data_placement import ApplyGPUStorage
@@ -160,6 +162,38 @@ def test_a_callback_runs_on_the_host_with_the_values_of_the_kernel(program, devi
     assert calls > 0 and CALLED_WITH[:calls] == CALLED_WITH[calls:]
 
 
+def reversed_through_a_block_buffer() -> dace.SDFG:
+    """One block writes ``buffer[i]`` from ``private``, a value of one thread, then each thread reads ``buffer[31 - i]``."""
+    sdfg = dace.SDFG("reversed_through_a_block_buffer")
+    for name in ("A", "B"):
+        sdfg.add_array(name, [32], dace.float64)
+    sdfg.add_transient("buffer", [32], dace.float64)
+    sdfg.add_transient("private", [2], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    kernel, kernel_exit = state.add_map("kernel", {"b": "0:1"}, schedule=dtypes.ScheduleType.GPU_Device)
+    fill, fill_exit = state.add_map("fill", {"i": "0:32"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+    read, read_exit = state.add_map("read", {"i": "0:32"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+    first, second, last = (state.add_tasklet(name, {"x"}, {"y"}, "y = x") for name in ("first", "second", "last"))
+    private, buffer = state.add_access("private"), state.add_access("buffer")
+    state.add_memlet_path(state.add_read("A"), kernel, fill, first, dst_conn="x", memlet=dace.Memlet("A[i]"))
+    state.add_edge(first, "y", private, None, dace.Memlet("private[1]"))
+    state.add_edge(private, None, second, "x", dace.Memlet("private[1]"))
+    state.add_memlet_path(second, fill_exit, buffer, src_conn="y", memlet=dace.Memlet("buffer[i]"))
+    state.add_memlet_path(buffer, read, last, dst_conn="x", memlet=dace.Memlet("buffer[31 - i]"))
+    state.add_memlet_path(last, read_exit, kernel_exit, state.add_write("B"), src_conn="y", memlet=dace.Memlet("B[i]"))
+    return sdfg
+
+
+# Reproducer (never remove): a buffer that two thread-block maps of one kernel share became a register, so each thread had
+# its own, _correct_transient_storage_locations and register_kernel_local_transients (cf795bd247)
+def test_a_buffer_that_thread_blocks_share_is_no_register():
+    sdfg = reversed_through_a_block_buffer()
+    sdfg.apply_gpu_transformations()
+    infer_types.set_default_schedule_and_storage_types(sdfg, None)
+    assert sdfg.arrays["buffer"].storage == dtypes.StorageType.GPU_Shared
+    assert sdfg.arrays["private"].storage == dtypes.StorageType.Register
+
+
 if __name__ == "__main__":
     test_an_early_return_hands_back_what_the_host_wrote()
     test_a_host_write_between_two_kernels_reaches_the_device()
@@ -168,3 +202,4 @@ if __name__ == "__main__":
         for device_arguments in (False, True):
             for one_state in (False, True):
                 test_a_callback_runs_on_the_host_with_the_values_of_the_kernel(program, device_arguments, one_state)
+    test_a_buffer_that_thread_blocks_share_is_no_register()

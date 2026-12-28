@@ -38,7 +38,12 @@ from dace.sdfg.state import (
 from dace.symbolic_facts import is_small_extent
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, MapFission, TrivialMapElimination
-from dace.transformation.helpers import isolate_nested_sdfg, nest_sdfg_subgraph, nest_state_subgraph
+from dace.transformation.helpers import (
+    gpu_map_has_explicit_threadblocks,
+    isolate_nested_sdfg,
+    nest_sdfg_subgraph,
+    nest_state_subgraph,
+)
 from dace.transformation.interstate.map_loop_interchange import isolate_map
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes import FuseMaps
@@ -84,6 +89,7 @@ from dace.transformation.passes.offloading.offloading_helpers import (
     is_stream,
     is_view,
     link_early_returns,
+    outermost_kernel,
     register_kernel_local_transients,
     remove_empty_fallthrough_branches,
     remove_empty_return_entries,
@@ -2680,12 +2686,13 @@ class OffloadToAccelerator(ppl.Pass):
         # A container accessed only inside one kernel is thread-private; any other device use (two kernels or a
         # kernel and host) makes it a cross-launch/host buffer placed by the analysis.
         touched_by: dict[str, OrderedSet[nodes.MapEntry | None]] = {}
+        with_thread_blocks: dict[nodes.MapEntry | None, bool] = {None: False}
         for state in sdfg.states():
             scopes = state.scope_dict()
             for node in state.data_nodes():
-                kernel = enclosing_kernel(scopes, node)
-                while kernel is not None and enclosing_kernel(scopes, kernel) is not None:
-                    kernel = enclosing_kernel(scopes, kernel)
+                kernel = outermost_kernel(scopes, node)
+                if kernel not in with_thread_blocks:
+                    with_thread_blocks[kernel] = gpu_map_has_explicit_threadblocks(state, kernel)
                 touched_by.setdefault(node.data, OrderedSet()).add(kernel)
         one_kernel = OrderedSet(name for name, by in touched_by.items() if len(by) == 1 and None not in by)
         on_device: OrderedSet[str] = OrderedSet()
@@ -2696,12 +2703,23 @@ class OffloadToAccelerator(ppl.Pass):
             for name, desc in sdfg.arrays.items()
             if desc.storage in SCOPE_LOCAL_STORAGE and (name in one_kernel or name not in on_device)
         )
-        # ``Register`` is what a kernel scope resolves ``Default`` to
+        # ``Register`` is what a kernel scope resolves ``Default`` to. With thread-block maps in the kernel, the threads
+        # can share the container: code generation decides, and no side is wanted for it.
+        undecided: OrderedSet[str] = OrderedSet()
         for name in one_kernel:
             desc = sdfg.arrays[name]
             if desc.transient and desc.storage == dtypes.StorageType.Default:
-                desc.storage = dtypes.StorageType.Register
-                seen_transients.add(name)
+                if with_thread_blocks[next(iter(touched_by[name]))]:
+                    undecided.add(name)
+                else:
+                    desc.storage = dtypes.StorageType.Register
+                    seen_transients.add(name)
+
+        def drop_undecided(node: OffloadingIRNode):
+            node.gpu_set -= undecided
+            node.cpu_set -= undecided
+
+        traverse_IR(IR, drop_undecided)
 
         def _correct_transients(node: OffloadingIRNode):
             for name in node.gpu_set:
