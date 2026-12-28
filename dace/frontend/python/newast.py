@@ -1568,6 +1568,7 @@ class ProgramVisitor(ExtNodeVisitor):
         :param start: The value of the iterator if no loop over it runs.
         :return: The state after the loop.
         """
+        # TODO: Keep the value of the previous outer iteration if this loop does not run in the last one
         name = loop.loop_variable
         last = self.sdfg.find_new_symbol(f"{name}_last")
         if name not in self.ended_iterators and self.cfg_target is not self.sdfg:

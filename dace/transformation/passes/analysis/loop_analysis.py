@@ -43,6 +43,7 @@ def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
 
 def header_has_true_division(loop: LoopRegion) -> bool:
     """Whether a statement or the condition of the loop contains ``/``. See ``symbolic.has_true_division``."""
+    # TODO: Support loop headers in C++, which do not parse as Python
     header = (loop.init_statement, loop.loop_condition, loop.update_statement)
     return any(code is not None and symbolic.has_true_division(code.as_string) for code in header)
 

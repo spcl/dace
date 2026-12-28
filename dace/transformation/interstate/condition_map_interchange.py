@@ -60,6 +60,7 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
 
         # Prepend the condition computation
         cond_sym = graph.sdfg.add_symbol(f"{self.cond_block.label}_cond", dtypes.bool, find_new_name=True)
+        # TODO: Fails if the condition is inside a loop: the state belongs in ``graph``, not in the SDFG
         graph.sdfg.add_state_before(self.cond_block, assignments={cond_sym: branch_cond.as_string})
         cond_syms = [cond_sym]
         branch_cond = CodeBlock(cond_sym)
