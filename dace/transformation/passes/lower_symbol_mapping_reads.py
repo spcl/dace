@@ -19,7 +19,7 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.propagation import connector_offset_shift
 from dace.sdfg.replace import replace_properties_dict
-from dace.sdfg.state import SDFGState
+from dace.sdfg.state import SDFGState, is_written
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.helpers import nest_state_subgraph
@@ -197,15 +197,30 @@ class LowerSymbolMappingReads(ppl.Pass):
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class LowerSymbolMappingScalarReads(LowerSymbolMappingReads):
-    """Give every Scalar that a symbol mapping names an edge, for simplification.
+    """Give every Scalar that a symbol mapping names and its SDFG writes an edge, for simplification.
 
     The frontend maps a scalar that a condition inside a map body tests, with no connector or memlet, so state fusion
-    ordered nothing after that read and scalar fission renamed the writes away from it.
+    ordered nothing after that read and scalar fission renamed the writes away from it. A Scalar nothing writes has no
+    order to keep and stays mapped, where a guard on it is seen to be the same for the whole map.
     """
 
     CATEGORY: str = "Simplification"
 
     def reads(self, value: Any, sdfg: SDFG) -> bool:
-        return any(
-            isinstance(sdfg.arrays.get(str(s)), data.Scalar) for s in symbolic.pystr_to_symbolic(value).free_symbols
+        scalars = {
+            str(s)
+            for s in symbolic.pystr_to_symbolic(value).free_symbols
+            if isinstance(sdfg.arrays.get(str(s)), data.Scalar)
+        }
+        return bool(scalars) and any(
+            node.data in scalars and is_written(state, node) for state in sdfg.states() for node in state.data_nodes()
         )
+
+    def lower(self, state: SDFGState, node: nodes.NestedSDFG) -> int:
+        lowered = super().lower(state, node)
+        for name, value in list(node.symbol_mapping.items()):
+            desc = state.sdfg.arrays.get(str(value))
+            if isinstance(desc, data.Scalar) and node.sdfg.symbols[name] != desc.dtype:
+                retype(node.sdfg, name, desc.dtype)
+                lowered += 1
+        return lowered

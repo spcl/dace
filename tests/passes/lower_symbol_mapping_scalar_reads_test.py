@@ -85,3 +85,29 @@ def test_a_floating_point_scalar_is_not_truncated():
     a, b = np.tile(np.linspace(0.0, 1.0, 8)[:, None], (1, 4)), np.zeros((8, 4))
     sdfg(a=a, b=b, thr=0.5, N=8)
     assert np.array_equal(b, a > 0.5)
+
+
+@dace.program
+def guarded_by_an_argument(a: dace.float64[N], b: dace.float64[N], thr: dace.float64):
+    for i in dace.map[0:N]:
+        if thr > 0:
+            b[i] = a[i]
+
+
+def test_an_argument_nothing_writes_stays_mapped_with_its_type():
+    sdfg = guarded_by_an_argument.to_sdfg(simplify=True)
+    (nest,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG)]
+    (name,) = [inner for inner, value in nest.symbol_mapping.items() if str(value) == "thr"]
+    assert nest.sdfg.symbols[name] == dace.float64
+    b = np.zeros(4)
+    sdfg(a=np.ones(4), b=b, thr=0.5, N=4)
+    assert np.array_equal(b, np.ones(4))
+
+
+if __name__ == "__main__":
+    test_access_sets_read_a_symbol_mapped_scalar()
+    for canonical in (False, True):
+        test_a_flag_a_later_iteration_tests(canonical)
+    test_two_loops_that_set_the_same_temporary_become_maps()
+    test_a_floating_point_scalar_is_not_truncated()
+    test_an_argument_nothing_writes_stays_mapped_with_its_type()
