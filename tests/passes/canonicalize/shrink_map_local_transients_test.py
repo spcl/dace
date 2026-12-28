@@ -396,7 +396,8 @@ def test_a_dimension_spelled_two_ways_is_shared():
 def lane_scratch_sdfg(name: str, variant: str = "private") -> dace.SDFG:
     """``b[l] = 2 * a[l] + 1`` per lane of ``map[l]``, through ``s[l]`` of a ``(n,)`` transient the map hands to its
     nested body, which writes and then reads it (graupel's ``fnew``). ``variant``: ``cross_lane`` reads ``s[(l + 1) %
-    n]``, ``written_before`` fills ``s`` before the map, ``read_after`` copies ``s`` to ``c`` after it, ``in_a_loop``
+    n]``, ``written_before`` fills ``s`` before the map, ``read_after`` copies ``s`` to ``c`` after it, ``read_by_condition``
+    tests ``s[3]`` in a branch after it, ``in_a_loop``
     repeats the map and adds the value ``s`` held before."""
     body = dace.SDFG(f"{name}_body")
     for symbol in ("l", "n"):
@@ -450,6 +451,13 @@ def lane_scratch_sdfg(name: str, variant: str = "private") -> dace.SDFG:
     state.add_memlet_path(nested, exit_node, scratch_out, src_conn="s", memlet=dace.Memlet("s[l]"))
     if variant == "read_after":
         state.add_nedge(scratch_out, state.add_write("c"), dace.Memlet("s[0:n]"))
+    if variant == "read_by_condition":
+        check = dace.sdfg.state.ConditionalBlock("check")
+        sdfg.add_node(check)
+        sdfg.add_edge(state, check, dace.InterstateEdge())
+        branch = dace.sdfg.state.ControlFlowRegion("then", sdfg=sdfg)
+        check.add_branch(dace.properties.CodeBlock("s[3] > 0"), branch)
+        branch.add_state("nothing", is_start_block=True)
     sdfg.validate()
     return sdfg
 
@@ -469,7 +477,7 @@ def test_a_lane_private_scratch_of_a_nested_body_becomes_one_element_of_the_body
     np.testing.assert_array_equal(b, 2 * a + 1)
 
 
-@pytest.mark.parametrize("variant", ["cross_lane", "written_before", "read_after", "in_a_loop"])
+@pytest.mark.parametrize("variant", ["cross_lane", "written_before", "read_after", "read_by_condition", "in_a_loop"])
 def test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays(variant: str):
     sdfg = lane_scratch_sdfg(f"lane_scratch_{variant}", variant)
     ShrinkMapLocalTransients().apply_pass(sdfg, {})
@@ -642,6 +650,7 @@ if __name__ == "__main__":
     test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays("cross_lane")
     test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays("written_before")
     test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays("read_after")
+    test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays("read_by_condition")
     test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays("in_a_loop")
     test_a_fusion_temporary_whose_other_element_died_is_a_canonical_scalar()
     test_a_scratch_row_read_at_its_first_element_is_a_canonical_scalar()

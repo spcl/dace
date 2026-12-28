@@ -91,6 +91,29 @@ def test_an_iterator_read_after_its_loop_keeps_one_name():
     assert export.code.as_string.strip() == f"out = {loop.loop_variable}"
 
 
+# Reproducer (never remove): an iterator a later condition reads was renamed inside its loop alone, since only states
+# and edges counted as reads.
+def test_an_iterator_read_by_a_later_condition_keeps_its_name():
+    from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+
+    sdfg = dace.SDFG("iterator_read_by_condition")
+    sdfg.add_array("a", [8], dace.float64)
+    loop = LoopRegion("loop", "_it < 8", "_it", "_it = 0", "_it = _it + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    tasklet = body.add_tasklet("set", {}, {"out"}, "out = _it")
+    body.add_edge(tasklet, "out", body.add_write("a"), None, dace.Memlet("a[_it]"))
+    check = ConditionalBlock("check")
+    sdfg.add_node(check)
+    sdfg.add_edge(loop, check, dace.InterstateEdge())
+    branch = ControlFlowRegion("then", sdfg=sdfg)
+    check.add_branch(dace.properties.CodeBlock("_it > 0"), branch)
+    branch.add_state("nothing", is_start_block=True)
+    ReadableNames().apply_pass(sdfg, {})
+    assert check.branches[0][0].get_free_symbols() == {loop.loop_variable}
+    sdfg.validate()
+
+
 # Reproducer: CPF: race-free forms, TaskletFusion and guard fixes, loop-kind annotations (8fbddbc0a7)
 def test_a_map_parameter_named_like_its_enclosing_loop_counter_is_renamed():
     """vexx_k: a map over ``i`` inside the ``for i`` loop rendered as ``for (int64_t i ...)`` inside ``for (i ...)``,
@@ -116,4 +139,5 @@ if __name__ == "__main__":
     test_a_transient_with_a_reserved_stem_is_renamed_and_computes_the_same()
     test_a_renamed_symbol_reaches_the_cpp_code_of_a_library_expansion()
     test_an_iterator_read_after_its_loop_keeps_one_name()
+    test_an_iterator_read_by_a_later_condition_keeps_its_name()
     test_a_map_parameter_named_like_its_enclosing_loop_counter_is_renamed()

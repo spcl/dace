@@ -571,6 +571,8 @@ class StateValues:
         if src is None or dst is None:
             raise Refused("copy without both subsets")
         src_axes, dst_axes = list(src.ndrange()), list(dst.ndrange())
+        if any(step != 1 for _, _, step in (*src_axes, *dst_axes)):
+            raise Refused("strided copy")
         bind = self.frame.bind
         moving_src = [a for a, (b, e, _) in enumerate(src_axes) if not same(plain(b), plain(e))]
         moving_dst = [a for a, (b, e, _) in enumerate(dst_axes) if not same(plain(b), plain(e))]

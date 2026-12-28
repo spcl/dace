@@ -46,53 +46,6 @@ def offset(memlet_subset_ranges, value):
     return (memlet_subset_ranges[0] + value, memlet_subset_ranges[1] + value, memlet_subset_ranges[2])
 
 
-def _collect_nested_lane_accesses(body: SDFGState, nsdfg: nodes.NestedSDFG, reads: list, writes: list) -> bool:
-    """Append the per-lane accesses hidden inside ``nsdfg`` to ``reads`` / ``writes``.
-
-    ``LoopToMap`` nests the map body, leaving WHOLE-ARRAY memlets on the NestedSDFG's connectors
-    -- the per-lane indices that decide whether a carry crosses map lanes only exist inside. The
-    inner subsets are rewritten into the outer symbol and index space; ``False`` where the offsets
-    cannot be restated there. An inner symbol with no mapping (a nested loop's own iterator) is left
-    alone, which can only make two subsets look MORE different, i.e. can only lead to a refusal.
-    """
-    outer_data = {}
-    for e in body.in_edges(nsdfg):
-        if e.dst_conn and e.data is not None and e.data.data is not None:
-            outer_data[e.dst_conn] = e.data.data
-    for e in body.out_edges(nsdfg):
-        if e.src_conn and e.data is not None and e.data.data is not None:
-            outer_data[e.src_conn] = e.data.data
-    subs = {symbol(k): symbolic.pystr_to_symbolic(v) for k, v in nsdfg.symbol_mapping.items()}
-    for state in nsdfg.sdfg.states():
-        for node in state.data_nodes():
-            name = outer_data.get(node.data)
-            if name is None:
-                continue
-            shift = propagation.connector_offset_shift(
-                nsdfg.sdfg.arrays[node.data], body.sdfg.arrays[name], nsdfg.symbol_mapping
-            )
-            if shift is None:
-                return False
-            for edge, bucket, incoming in [(ie, writes, True) for ie in state.in_edges(node)] + [
-                (oe, reads, False) for oe in state.out_edges(node)
-            ]:
-                if edge.data is None:
-                    continue
-                # ``get_*_subset`` resolves which side of the memlet indexes ``node`` even when the
-                # memlet's ``data`` names the OTHER endpoint (a copy edge), where ``.subset`` would
-                # be the other container's range.
-                sub = edge.data.get_dst_subset(edge, state) if incoming else edge.data.get_src_subset(edge, state)
-                sub = sub if sub is not None else edge.data.subset
-                if sub is None:
-                    continue
-                rewritten = [tuple(symbolic.pystr_to_symbolic(t).subs(subs) for t in dim) for dim in sub.ndrange()]
-                outer = sbs.Range(rewritten)
-                if any(shift):
-                    outer.offset(shift, False)
-                bucket.append((name, outer))
-    return True
-
-
 def scatters_off_lane(body: SDFGState, nsdfg: nodes.NestedSDFG, mparams: set[str]) -> bool:
     """Whether ``nsdfg`` stores into a container of ``body`` without WCR at a position that names symbols but no map
     parameter (``fx[nodelist[e, c]]`` through a symbol it loads): the lanes then write apart only by a property of the
@@ -367,9 +320,19 @@ def ends_in_nested_sdfg(state: SDFGState, edge: gr.MultiConnectorEdge) -> nodes.
     return next((n for n in (path[0].src, path[-1].dst) if isinstance(n, nodes.NestedSDFG)), None)
 
 
+def control_memlets(sdfg: sd.SDFG) -> list[Memlet]:
+    """The reads the interstate edges, loop headers and branch conditions of ``sdfg`` make, scalars included."""
+    found = [m for e in sdfg.all_interstate_edges() for m in e.data.get_read_memlets(sdfg.arrays, include_scalars=True)]
+    for block in sdfg.all_control_flow_blocks():
+        if isinstance(block, (LoopRegion, ConditionalBlock)):
+            found += block.get_meta_read_memlets(sdfg.arrays, include_scalars=True)
+    return found
+
+
 def nested_accesses(state: SDFGState, nsdfg: nodes.NestedSDFG, outer_name, subs: dict) -> list | None:
-    """``(container, subset, is_write)`` of the accesses inside ``nsdfg`` and every SDFG nested deeper, in the
-    symbols of the scope that holds ``nsdfg``. Subsets come from the innermost memlets, which are exact; a connector
+    """``(container, subset, is_write)`` of the accesses inside ``nsdfg`` and every SDFG nested deeper, the reads of
+    its interstate edges, loop headers and branch conditions included, in the symbols of the scope that holds
+    ``nsdfg``. Subsets come from the innermost memlets, which are exact; a connector
     memlet is coarse. ``outer_name`` gives a container's name in that scope and the offset shift to it, or ``None``.
     ``None`` where a connector's indices cannot be restated in the container's."""
     outer = {}
@@ -391,24 +354,29 @@ def nested_accesses(state: SDFGState, nsdfg: nodes.NestedSDFG, outer_name, subs:
             outer[conn] = (name, shift)
     inner_subs = {symbol(k): symbolic.pystr_to_symbolic(v).subs(subs) for k, v in nsdfg.symbol_mapping.items()}
     found = []
+
+    def add(container: str, sub: sbs.Subset, write: bool) -> None:
+        name, shift = outer[container]
+        subset = sbs.Range(
+            [tuple(symbolic.pystr_to_symbolic(t).subs(inner_subs) for t in dim) for dim in sub.ndrange()]
+        )
+        if shift:
+            subset.offset(shift, False)
+        found.append((name, subset, write))
+
+    for memlet in control_memlets(nsdfg.sdfg):
+        if memlet.data in outer:
+            add(memlet.data, memlet.subset, False)
     for inner in nsdfg.sdfg.states():
         for node in inner.data_nodes():
             if node.data not in outer:
                 continue
-            name, shift = outer[node.data]
             for edge in inner.all_edges(node):
                 if edge.data.is_empty() or ends_in_nested_sdfg(inner, edge) is not None:
                     continue
                 write = edge.dst is node
                 sub = edge.data.get_dst_subset(edge, inner) if write else edge.data.get_src_subset(edge, inner)
-                sub = sub if sub is not None else edge.data.subset
-                rewritten = [
-                    tuple(symbolic.pystr_to_symbolic(t).subs(inner_subs) for t in dim) for dim in sub.ndrange()
-                ]
-                subset = sbs.Range(rewritten)
-                if shift:
-                    subset.offset(shift, False)
-                found.append((name, subset, write))
+                add(node.data, sub if sub is not None else edge.data.subset, write)
         for node in inner.nodes():
             if isinstance(node, nodes.NestedSDFG):
                 deeper = nested_accesses(inner, node, outer.get, inner_subs)
@@ -1012,6 +980,9 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
                 return False
 
         # Check that everything else outside the Map is independent of the loop's itervar
+        accumulated = OrderedSet(e.dst.data for e in body.edges() if e.data.wcr and isinstance(e.dst, nodes.AccessNode))
+        accumulated.update(body.memlet_path(e)[-1].dst.data for e in body.in_edges(map_exit) if e.data.wcr)
+        after_map = OrderedSet(nx.descendants(body.nx, map_exit))
         for e in body.edges():
             if e.src in subgraph.nodes() or e.dst in subgraph.nodes():
                 continue
@@ -1024,6 +995,14 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             if isinstance(e.dst, nodes.AccessNode) and e.dst.data in read_set:
                 # Outside the Map it runs once after the interchange: fine for a repeat of the same value, not for
                 # what a later iteration reads back (``x[0] += 1`` ahead of the Map). The Map's own writes count too.
+                return False
+            if e.data.is_empty():
+                continue
+            # Run once, it accumulates once instead of once per iteration, or copies a value of another iteration:
+            # only what follows the Map sees the last iteration's
+            if e.data.wcr is not None or (isinstance(e.dst, nodes.AccessNode) and e.dst.data in accumulated):
+                return False
+            if isinstance(e.src, nodes.AccessNode) and e.src.data in write_set and e.src not in after_map:
                 return False
         for n in body.nodes():
             if n in subgraph.nodes():
@@ -1124,8 +1103,11 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             if isinstance(node, nodes.NestedSDFG):
                 if scatters_off_lane(body, node, mparams):
                     return False
-                if not _collect_nested_lane_accesses(body, node, lane_reads, lane_writes):
+                found = nested_accesses(body, node, lambda name: (name, []), {})
+                if found is None:
                     return False
+                for name, subset, write in found:
+                    (lane_writes if write else lane_reads).append((name, subset))
         for wdata, wsub in lane_writes:
             for rdata, rsub in lane_reads:
                 if rdata == wdata and _differs_on_map_axis(rsub, wsub, mparams):
@@ -1139,7 +1121,8 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             if found is None or any(a[0] in exported and not pins_lane(a[1], mparams) for a in found):
                 return False
 
-        return True
+        # The interchange removes the iterator: nothing outside the loop may read it
+        return not loop_analysis.counter_used_outside_loop(itervar, self.loop, sdfg)
 
     def apply(self, graph: ControlFlowRegion, sdfg: sd.SDFG):
         if self.cfg_body and single_map_body(self.loop) is None:

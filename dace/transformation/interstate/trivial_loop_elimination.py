@@ -98,6 +98,10 @@ class TrivialLoopElimination(transformation.MultiStateTransformation):  # type: 
         # Obtain iteration variable, range and stride
         itervar = loop.loop_variable
         start = loop_analysis.get_init_assignment(loop)
+        stride = loop_analysis.get_loop_stride(loop)
+        # Shapes sized by the iterator are substituted below, so only blocks and edges count
+        uses = loop_analysis.symbol_use_sites(sdfg)[0]
+        read_later = loop_analysis.counter_used_outside_loop(itervar, loop, sdfg, uses, set())
 
         if self.is_zero_trip():
             # The body never runs: delete the loop outright. What remains of the region is its
@@ -150,6 +154,9 @@ class TrivialLoopElimination(transformation.MultiStateTransformation):  # type: 
                 graph.add_edge(n, sink, InterstateEdge())
         for e in graph.out_edges(loop):
             graph.add_edge(sink, e.dst, e.data)
+        if read_later:
+            # The loop left its iterator one stride past the only iteration
+            graph.add_state_after(sink, loop.label + "_exit", assignments={itervar: symbolic.symstr(start + stride)})
         for e in loop.edges():
             graph.add_edge(e.src, e.dst, e.data)
 

@@ -56,7 +56,7 @@ def read_outside(loop: LoopRegion, name: str, skip_body: bool = False) -> bool:
             continue
         if isinstance(block, SDFGState) and reads_symbol(block, name):
             return True
-        if isinstance(block, LoopRegion) and block is not loop and name in block.loop_condition.get_free_symbols():
+        if block is not loop and any(name in code.get_free_symbols() for code in block.get_meta_codeblocks()):
             return True
     return False
 

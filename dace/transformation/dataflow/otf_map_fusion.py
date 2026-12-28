@@ -47,7 +47,10 @@ def read_elsewhere(sdfg: SDFG, access_node: nodes.AccessNode) -> bool:
         for node in state.data_nodes():
             if node is not access_node and node.data == name and state.out_degree(node) > 0:
                 return True
-    return any(name in edge.data.read_symbols() for edge in sdfg.all_interstate_edges())
+    # In the function: the passes package imports this module
+    from dace.transformation.passes.analysis import loop_analysis
+
+    return name in loop_analysis.control_reads(sdfg)
 
 
 @make_properties

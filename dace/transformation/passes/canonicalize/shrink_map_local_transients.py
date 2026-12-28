@@ -19,7 +19,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
 from dace.transformation.passes import privatize_transients
-from dace.transformation.passes.analysis.loop_analysis import assigned_symbols, enclosing_loops
+from dace.transformation.passes.analysis.loop_analysis import assigned_symbols, control_reads, enclosing_loops
 from dace.transformation.passes.privatize_transients import nest_connector, path_leaves
 
 #: Storages whose buffer is a plain allocation this pass may resize.
@@ -51,9 +51,7 @@ def named_in_text(sdfg: SDFG, name: str, code: dict[int, str]) -> bool:
         texts = [code_text(sdfg.init_code), code_text(sdfg.exit_code)]
         for state in sdfg.states():
             texts += [code_text(n.code) for n in state.nodes() if isinstance(n, nodes.Tasklet)]
-        for edge in sdfg.all_interstate_edges():
-            texts.append(code_text(edge.data.condition))
-            texts += [code_text(a) for a in edge.data.assignments.values()]
+        texts += control_reads(sdfg)
         code[id(sdfg)] = "\n".join(texts)
     return re.search(rf"\b{re.escape(name)}\b", code[id(sdfg)]) is not None
 
@@ -550,8 +548,10 @@ class ShrinkMapLocalTransients(ppl.Pass):
         code: dict[int, str] = {}
         for sd in sdfg.all_sdfgs_recursive():
             uses = uses_by_name(sd)
+            # A value read by an interstate edge, a loop header or a condition stays where that read finds it
+            control = control_reads(sd)
             for name, desc in list(sd.arrays.items()):
-                if not self.is_candidate(sd, name, desc):
+                if name in control or not self.is_candidate(sd, name, desc):
                     continue
                 binding = lane_private_binding(uses, name, code)
                 sliced = None if binding is not None else slice_private_binding(sd, uses, name, code)

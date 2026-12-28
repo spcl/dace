@@ -9,9 +9,11 @@ import pytest
 import dace
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.passes.lift_transients import lift_transients
 from dace.transformation.passes.privatize_transients import (
     PrivatizeTransients,
+    control_flow_read,
     privatize_refusal,
     privatize_transient,
 )
@@ -172,9 +174,22 @@ def test_privatize_refuses_read_before_write():
     assert "t" in sut.arrays
 
 
+# Reproducer (never remove): a scalar a branch condition reads was not counted as read by control flow.
+def test_control_flow_read_sees_a_scalar_in_a_condition():
+    sdfg = dace.SDFG("condition_reads_scalar")
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    check = ConditionalBlock("check")
+    sdfg.add_node(check, is_start_block=True)
+    branch = ControlFlowRegion("then", sdfg=sdfg)
+    check.add_branch(dace.properties.CodeBlock("t > 0"), branch)
+    branch.add_state("nothing", is_start_block=True)
+    assert control_flow_read(sdfg, "t") is not None
+
+
 if __name__ == "__main__":
     test_privatize_inverts_lift()
     test_privatize_refusal_is_none_when_legal()
     test_privatize_pass_reports_privatized()
     test_privatize_refuses_cross_iteration_use()
     test_privatize_refuses_read_before_write()
+    test_control_flow_read_sees_a_scalar_in_a_condition()

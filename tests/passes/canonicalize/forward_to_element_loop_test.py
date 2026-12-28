@@ -188,6 +188,31 @@ def test_a_staged_product_inside_a_nested_sdfg_forwards():
     assert np.allclose(c, a @ b.T)
 
 
+# Reproducer (never remove): the accumulator a later condition reads was removed, leaving the condition naming
+# nothing (InvalidSDFGError in canonicalize).
+def test_an_accumulator_a_later_condition_reads_stays_staged():
+    n = dace.symbol("n")
+
+    @dace.program
+    def condition_after(A: dace.float64[n, n], B: dace.float64[n], C: dace.float64[n], D: dace.float64[n]):
+        for i in range(n):
+            acc = 0.0
+            for j in range(n):
+                acc += A[i, j] * B[j]
+            C[i] = acc
+            if acc > 0:
+                D[i] = 1.0
+
+    A, B = np.arange(36.0).reshape(6, 6) - 10, np.arange(6.0) - 2
+    for simplify in (False, True):
+        C, D = np.zeros(6), np.zeros(6)
+        sdfg = condition_after.to_sdfg(simplify=simplify)
+        canonicalize(sdfg)
+        sdfg(A=A, B=B, C=C, D=D, n=6)
+        np.testing.assert_allclose(C, A @ B)
+        np.testing.assert_array_equal(D, A @ B > 0)
+
+
 if __name__ == "__main__":
     test_a_product_staged_in_a_scalar_lifts_like_the_direct_spelling()
     test_a_staged_conjugate_overlap_lifts_to_one_einsum()
@@ -198,3 +223,4 @@ if __name__ == "__main__":
     test_a_plain_row_sum_keeps_its_register_scalar()
     test_a_maximum_of_products_keeps_its_register_scalar()
     test_a_staged_product_inside_a_nested_sdfg_forwards()
+    test_an_accumulator_a_later_condition_reads_stays_staged()

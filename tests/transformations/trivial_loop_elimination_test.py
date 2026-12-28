@@ -128,5 +128,21 @@ class TrivialLoopEliminationTest(unittest.TestCase):
         self.assertEqual(sdfg.apply_transformations(TrivialLoopElimination), 0)
 
 
+# Reproducer (never remove): the iterator a later state reads lost its value with the one-trip loop.
+def test_the_iterator_of_a_one_trip_loop_keeps_its_exit_value():
+    sdfg = dace.SDFG("one_trip_exit")
+    sdfg.add_array("o", [1], dace.float64)
+    loop = LoopRegion("loop", "k < 4", "k", "k = 3", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    loop.add_state("body", is_start_block=True)
+    after = sdfg.add_state_after(loop, "after")
+    tasklet = after.add_tasklet("t", {}, {"y"}, "y = k")
+    after.add_edge(tasklet, "y", after.add_write("o"), None, dace.Memlet("o[0]"))
+    sdfg.apply_transformations(TrivialLoopElimination)
+    o = np.zeros(1)
+    sdfg(o=o)
+    assert o[0] == 4
+
+
 if __name__ == "__main__":
     unittest.main()
