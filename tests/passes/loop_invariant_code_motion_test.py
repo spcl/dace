@@ -1887,6 +1887,58 @@ def test_an_element_read_ahead_of_a_loop_that_may_make_no_trip_is_in_bounds(read
     assert np.array_equal(out, np.full(3, 2.0))
 
 
+def _load_in_a_loop_that_may_make_no_trip(loop: LoopRegion) -> None:
+    body = loop.add_state("body", is_start_block=True)
+    load = body.add_tasklet("load", {"x"}, {"y"}, "y = x")
+    value = body.add_access("t")
+    body.add_edge(body.add_read("a"), None, load, "x", mm.Memlet("a[k]"))
+    body.add_edge(load, "y", value, None, mm.Memlet("t[0]"))
+    body.add_edge(value, None, body.add_write("out"), None, mm.Memlet("out[j]"))
+
+
+def _sdfg_reading_at_k(name: str) -> dace.SDFG:
+    sdfg = dace.SDFG(name)
+    for symbol in ("n", "k"):
+        sdfg.add_symbol(symbol, dace.int64)
+    sdfg.add_array("a", [4], dace.float64)
+    sdfg.add_array("out", [3], dace.float64)
+    for scalar in ("seen", "t"):
+        sdfg.add_scalar(scalar, dace.float64, transient=True)
+    return sdfg
+
+
+def _read_at_k(sdfg: dace.SDFG) -> dace.SDFGState:
+    state = sdfg.add_state(is_start_block=True)
+    look = state.add_tasklet("look", {"x"}, {"y"}, "y = x")
+    state.add_edge(state.add_read("a"), None, look, "x", mm.Memlet("a[k]"))
+    state.add_edge(look, "y", state.add_write("seen"), None, mm.Memlet("seen[0]"))
+    return state
+
+
+def test_a_read_an_enclosing_loop_moves_the_index_of_proves_nothing():
+    sdfg = _sdfg_reading_at_k("licm_index_moves")
+    first = _read_at_k(sdfg)
+    outer = _build_loop(sdfg, "i", "2", "outer")
+    sdfg.add_edge(first, outer, dace.InterstateEdge())
+    inner = LoopRegion("inner", "j < n", "j", "j = 0", "j = j + 1")
+    outer.add_node(inner, is_start_block=True)
+    _load_in_a_loop_that_may_make_no_trip(inner)
+    outer.add_edge(inner, outer.add_state("step"), dace.InterstateEdge(assignments={"k": "k + 1"}))
+
+    assert not LoopInvariantCodeMotion().apply_pass(sdfg, {})
+
+
+def test_a_read_that_short_circuiting_may_skip_proves_nothing():
+    sdfg = _sdfg_reading_at_k("licm_short_circuit")
+    first = sdfg.add_state(is_start_block=True)
+    loop = LoopRegion("loop", "j < n", "j", "j = 0", "j = j + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(first, loop, dace.InterstateEdge(assignments={"positive": "k < 4 and a[k] > 0"}))
+    _load_in_a_loop_that_may_make_no_trip(loop)
+
+    assert not LoopInvariantCodeMotion().apply_pass(sdfg, {})
+
+
 # Reproducer (never remove): LICM hoisted a store out of a map over an empty range
 @pytest.mark.parametrize("transient", [False, True])
 def test_a_visible_store_stays_in_a_map_that_may_be_empty(transient):
