@@ -3,6 +3,7 @@
 """Values that the offloading must carry between host and device, on emulated device memory (``device_emulation_test``)."""
 
 import copy
+import re
 import tempfile
 
 import numpy as np
@@ -288,6 +289,54 @@ def test_a_program_runs_without_its_optional_argument(present: bool):
     assert not present or np.array_equal(a, want_a)
 
 
+def host_work_around_an_access(writes: bool) -> dace.SDFG:
+    """Beside a kernel that reads ``A``, one tasklet reads ``A[0]``, then a second one reads ``A[1]``: from the value the
+    first one ``writes`` there, or else only ordered after it. A last state reads ``A[1]``."""
+    sdfg = dace.SDFG(f"host_work_around_an_access_{int(writes)}")
+    for name in ("A", "B", "C", "D"):
+        sdfg.add_array(name, [LENGTH], dace.float64)
+    state = sdfg.add_state("mixed", is_start_block=True)
+    source, inner = state.add_read("A"), state.add_access("A")
+    double = {"x": dace.Memlet("A[i]")}, "y = 2.0 * x", {"y": dace.Memlet("B[i]")}
+    state.add_mapped_tasklet("double", {"i": f"0:{LENGTH}"}, *double, external_edges=True, input_nodes={"A": source})
+    first = state.add_tasklet("first", {"x"}, {"y"}, "y = x + 1.0")
+    second = state.add_tasklet("second", {"x"}, {"y"}, "y = x + 3.0")
+    state.add_edge(state.add_read("A"), None, first, "x", dace.Memlet("A[0]"))
+    if writes:
+        state.add_edge(first, "y", inner, None, dace.Memlet("A[1]"))
+    else:
+        state.add_edge(first, "y", state.add_write("C"), None, dace.Memlet("C[0]"))
+        state.add_nedge(first, inner, dace.Memlet())
+    state.add_edge(inner, None, second, "x", dace.Memlet("A[1]"))
+    state.add_edge(second, "y", state.add_write("D"), None, dace.Memlet("D[0]"))
+    last = sdfg.add_state_after(state, "last")
+    copy_ = last.add_tasklet("copy", {"x"}, {"y"}, "y = x")
+    last.add_edge(last.add_read("A"), None, copy_, "x", dace.Memlet("A[1]"))
+    last.add_edge(copy_, "y", last.add_write("C"), None, dace.Memlet("C[1]"))
+    return sdfg
+
+
+# Reproducer (never remove): a size-1 kernel handed a container it only reads out through its exit, so a read-only
+# argument was copied back to the host, _forward_input_only_map_data (offload-trim review, bug 2)
+def test_a_size1_kernel_writes_no_container_that_it_only_reads():
+    sdfg = host_work_around_an_access(writes=False)
+    sdfg.apply_gpu_transformations(simplify=False)
+    written = {node.data for state in sdfg.states() for node in state.data_nodes() if state.in_degree(node) > 0}
+    assert "A" not in written, "the read-only A is copied back"
+    assert_same_values(host_work_around_an_access(writes=False), dict.fromkeys("ABCD", (LENGTH,)), False)
+
+
+def test_a_value_written_and_read_inside_a_size1_kernel_leaves_it():
+    """No exit names the write, so the kernel must not take ``A`` as a constant pointer."""
+    sdfg = host_work_around_an_access(writes=True)
+    assert_same_values(sdfg, dict.fromkeys("ABCD", (LENGTH,)), device_arguments=False)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
+        sdfg.apply_gpu_transformations()
+        device = "".join(unit.clean_code for unit in sdfg.generate_code() if unit.language == "cu")
+    takes = [line for line in device.splitlines() if "size1_wrap" in line and re.search(r"double[^,]*\bA_gpu\b", line)]
+    assert takes and not any(re.search(r"const double[^,]*\bA_gpu\b", line) for line in takes), takes
+
+
 if __name__ == "__main__":
     test_an_early_return_hands_back_what_the_host_wrote()
     test_a_host_write_between_two_kernels_reaches_the_device()
@@ -302,3 +351,5 @@ if __name__ == "__main__":
     test_an_optional_argument_is_copied_only_if_it_is_there()
     test_a_program_runs_without_its_optional_argument(True)
     test_a_program_runs_without_its_optional_argument(False)
+    test_a_size1_kernel_writes_no_container_that_it_only_reads()
+    test_a_value_written_and_read_inside_a_size1_kernel_leaves_it()

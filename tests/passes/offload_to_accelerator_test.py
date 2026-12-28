@@ -1722,38 +1722,6 @@ def test_a_cpu_heap_array_survives_the_round_trip():
     assert np.allclose(b, a * 2.0), "the device result never reached the host array"
 
 
-def test_an_input_only_copy_routed_out_of_a_wrapped_region_reads_only_its_source():
-    """The size-1 wrap routes the region's last access of an input-only container out through its exit, under the
-    memlet the container entered with. Entering as a copy into a scalar (``A[0, 1] -> [0]``), the routed memlet
-    names ``A``'s cells only: the copy's other side is at neither end of the new path (bdf_newton_krylov on GPU)."""
-    sdfg = dace.SDFG("input_only_copy")
-    sdfg.add_array("A", [2, 2], dace.float64, storage=dtypes.StorageType.GPU_Global)
-    sdfg.add_array("B", [1], dace.float64, storage=dtypes.StorageType.GPU_Global)
-    sdfg.add_scalar("s", dace.float64, transient=True, storage=dtypes.StorageType.Register)
-    state = sdfg.add_state()
-    entry, exit_ = state.add_map("size1_wrap_region", dict(__wrap_i="0:1"), schedule=dtypes.ScheduleType.GPU_Device)
-    inner = state.add_access("A")  # a later read of A in the region, ordered by an empty edge
-    tasklet = state.add_tasklet("add", {"a", "b"}, {"out"}, "out = a + b")
-    scalar = state.add_access("s")
-    # Both halves of a copy that crossed the region boundary keep the copy's memlet, as the wrap rewires it.
-    entry.add_in_connector("IN_REGION_IN_0")
-    entry.add_out_connector("OUT_REGION_IN_0")
-    state.add_edge(
-        state.add_access("A"), None, entry, "IN_REGION_IN_0", dace.Memlet(data="A", subset="0, 1", other_subset="0")
-    )
-    state.add_edge(entry, "OUT_REGION_IN_0", scalar, None, dace.Memlet(data="A", subset="0, 1", other_subset="0"))
-    state.add_edge(scalar, None, tasklet, "a", dace.Memlet("s[0]"))
-    state.add_nedge(entry, inner, dace.Memlet())
-    state.add_edge(inner, None, tasklet, "b", dace.Memlet("A[1, 0]"))
-    state.add_memlet_path(tasklet, exit_, state.add_access("B"), src_conn="out", memlet=dace.Memlet("B[0]"))
-    sdfg.validate()
-
-    OffloadToAccelerator()._forward_input_only_map_data(state, entry, exit_)
-    routed = [e for e in state.in_edges(exit_) + state.out_edges(exit_) if e.data.data == "A"]
-    assert len(routed) == 2 and all(e.data.other_subset is None and str(e.data.subset) == "0, 1" for e in routed)
-    sdfg.validate()
-
-
 def test_isolating_a_host_pinned_map_after_a_loop_requeues_only_states():
     """A host-pinned map beside device work is split into a state of its own; the block before that state is a loop
     region, which holds no nodes to split and is not queued again (NestForge's placement fuzz, seed 11)."""
@@ -1830,7 +1798,6 @@ if __name__ == "__main__":
     test_traverse_ir_does_not_recurse_once_per_block()
     test_a_tail_contributes_none_of_its_remaining_siblings()
     test_a_cpu_heap_array_survives_the_round_trip()
-    test_an_input_only_copy_routed_out_of_a_wrapped_region_reads_only_its_source()
     test_isolating_a_host_pinned_map_after_a_loop_requeues_only_states()
     test_a_host_pinned_result_is_copied_back_into_its_device_argument()
 

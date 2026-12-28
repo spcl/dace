@@ -3390,82 +3390,6 @@ class OffloadToAccelerator(ppl.Pass):
             state.add_edge(src, src_conn, access, None, out_memlet)
             state.add_edge(access, None, dst, dst_conn, in_memlet)
 
-    def _find_last_access_nodes_in_map_bfs(
-        self, state: SDFGState, map_entry: nodes.MapEntry, map_exit: nodes.MapExit, data_names: OrderedSet[str]
-    ) -> dict[str, nodes.AccessNode]:
-        if not data_names:
-            return {}
-        last_access: dict[str, nodes.AccessNode] = {}
-        queue = deque([map_entry])
-        visited = {map_entry}
-
-        while queue:
-            node = queue.popleft()
-
-            if isinstance(node, nodes.AccessNode) and node.data in data_names:
-                last_access[node.data] = node
-
-            if node is map_exit:
-                continue
-
-            for edge in state.out_edges(node):
-                child = edge.dst
-                if not child or child in visited:
-                    continue
-                visited.add(child)
-                queue.append(child)
-
-        return last_access
-
-    def _forward_input_only_map_data(
-        self, state: SDFGState, map_entry: nodes.MapEntry, map_exit: nodes.MapExit
-    ) -> None:
-        # Route inputs consumed only inside the map through map_exit so they are not mislabeled as constants.
-
-        # get inputs & isolate those without corresponding outputs
-        input_memlets = [
-            edge.data
-            for edge in state.in_edges(map_entry)
-            if edge.data is not None and not edge.data.is_empty() and edge.data.data is not None
-        ]
-        input_only_data = OrderedSet(
-            memlet.data
-            for memlet in input_memlets
-            if memlet.data is not None
-            and all(
-                edge.data is None or edge.data.is_empty() or edge.data.data != memlet.data
-                for edge in state.out_edges(map_exit)
-            )
-        )
-        # Last accesses of data entering the map and never exiting: unchanged, it would be misdetected as a constant.
-        last_accesses: dict = self._find_last_access_nodes_in_map_bfs(state, map_entry, map_exit, input_only_data)
-
-        # wire the last access through map_exit to a new outside access node
-        for input_memlet in input_memlets:
-            data_name = input_memlet.data
-            if data_name not in last_accesses:
-                continue
-            last_access = last_accesses[data_name]
-
-            # create unique connectors
-            connector_index = 0
-            while (
-                f"IN_INPUT_ONLY_{connector_index}" in map_exit.in_connectors
-                or f"OUT_INPUT_ONLY_{connector_index}" in map_exit.out_connectors
-            ):
-                connector_index += 1
-            in_conn = f"IN_INPUT_ONLY_{connector_index}"
-            out_conn = f"OUT_INPUT_ONLY_{connector_index}"
-
-            # add new external access node & edges to it
-            map_exit.add_in_connector(in_conn)
-            map_exit.add_out_connector(out_conn)
-            outside_access = state.add_access(required(data_name))
-            # The cells of ``data_name`` only: a copy's other side is not at either end of the new path
-            routed = Memlet(data=data_name, subset=deepcopy(input_memlet.subset))
-            state.add_edge(last_access, None, map_exit, in_conn, routed)
-            state.add_edge(map_exit, out_conn, outside_access, None, deepcopy(routed))
-
     def host_level_scopes(self, state: SDFGState, scope_children: dict) -> list:
         """Every scope of ``state`` running as host code: the top level and the body of each taskloop and
         host map (not below a kernel)."""
@@ -3765,9 +3689,6 @@ class OffloadToAccelerator(ppl.Pass):
 
                 # Avoid illegal direct map-to-map connections by routing through an access node.
                 self._insert_access_between_adjacent_maps(state, map_exit)
-
-                # Ensure all map inputs are also outputs to avoid dace erroneusly labeling them as constants
-                self._forward_input_only_map_data(state, map_entry, map_exit)
 
         return new_maps
 
