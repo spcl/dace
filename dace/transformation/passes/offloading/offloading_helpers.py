@@ -1,11 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Facts about containers and nodes shared by the offloading phases."""
 
+import math
 from collections.abc import Callable, Container, Iterable
 
 from ordered_set import OrderedSet
 
-from dace import data, dtypes, utils
+from dace import data, dtypes, symbolic, utils
 from dace.libraries.standard import nodes as stdnodes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState, nodes
@@ -148,6 +149,33 @@ def is_read(sdfg: SDFG, name: str, outside_kernels: bool = False) -> bool:
         ):
             return True
     return False
+
+
+def is_overwritten_by_a_map(sdfg: SDFG, state: SDFGState, name: str) -> bool:
+    """The only access to ``name`` in ``state`` writes each of its elements in a map outside every other map: the map
+    has as many iterations as ``name`` has elements, and no two of them write the same one."""
+    accesses = [node for node in state.data_nodes() if node.data == name]
+    if len(accesses) != 1 or state.in_degree(accesses[0]) != 1 or state.out_degree(accesses[0]) != 0:
+        return False
+    path = state.memlet_path(state.in_edges(accesses[0])[0])
+    write = path[0].data
+    maps = [edge.dst.map for edge in path[:-1]]
+    if not isinstance(path[0].src, nodes.Tasklet) or not maps or write.dynamic or write.wcr is not None:
+        return False
+    params = [param for scope in maps for param in scope.params]
+    shifted: list[str] = []
+    for begin, end, _ in write.subset.ndrange():
+        used = [symbol for symbol in symbolic.pystr_to_symbolic(begin).free_symbols if str(symbol) in params]
+        if begin != end or len(used) > 1:
+            return False
+        if used:
+            if used[0] in (begin - used[0]).free_symbols:  # more than a shift: two iterations can meet
+                return False
+            shifted.append(str(used[0]))
+    iterations = math.prod(scope.range.num_elements() for scope in maps)
+    return sorted(shifted) == sorted(params) and bool(
+        symbolic.equal(iterations, sdfg.arrays[name].total_size, is_length=False)
+    )
 
 
 def is_unoffloadable(desc: data.Data) -> bool:
