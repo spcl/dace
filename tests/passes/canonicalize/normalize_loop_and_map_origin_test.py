@@ -561,6 +561,26 @@ def test_stopped_flip_slices_preserve_durbin_during_canonicalization():
     np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
 
 
+# Reproducer (never remove): rebasing a counter read after its loop moved its final value (canonicalize review)
+@pytest.mark.parametrize("normalization", [NormalizeIterationDomains, NormalizeLoopsAndMaps])
+def test_a_counter_read_after_its_loop_is_not_rebased(normalization):
+    sdfg = dace.SDFG("counter_read_after_loop")
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_array("B", [1], dace.int64)
+    loop = LoopRegion("l", "i < 10", "i", "i = 2", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state(is_start_block=True)
+    one = body.add_tasklet("t", {}, {"o"}, "o = 1")
+    body.add_edge(one, "o", body.add_write("A"), None, dace.Memlet("A[i]"))
+    after = sdfg.add_state_after(loop)
+    last = after.add_tasklet("t2", {}, {"o"}, "o = i")
+    after.add_edge(last, "o", after.add_write("B"), None, dace.Memlet("B[0]"))
+    normalization().apply_pass(sdfg, {})
+    b = np.zeros(1, np.int64)
+    sdfg(A=np.zeros(20), B=b)
+    np.testing.assert_array_equal(b, [10])
+
+
 if __name__ == "__main__":
     test_map_rebased_keeping_stride()
     test_map_value_preserving()
@@ -592,3 +612,5 @@ if __name__ == "__main__":
     test_loop_bound_with_an_integer_division_keeps_its_trip_count()
     test_origin_rebase_updates_stopped_flip_slice_extent()
     test_stopped_flip_slices_preserve_durbin_during_canonicalization()
+    test_a_counter_read_after_its_loop_is_not_rebased(NormalizeIterationDomains)
+    test_a_counter_read_after_its_loop_is_not_rebased(NormalizeLoopsAndMaps)
