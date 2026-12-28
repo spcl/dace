@@ -9,29 +9,36 @@ import sys
 import time
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from numbers import Number
 from os import path
 from typing import Any, Literal, NamedTuple
 
 import numpy
 import sympy
-from ordered_set import OrderedSet
 
 import dace
 from dace import data, dtypes, subsets, symbolic, utils
 from dace import sdfg as sd
 from dace.config import Config
 from dace.frontend.common import op_repository as oprepo
-from dace.frontend.python import astutils, nested_call, preprocessing, replacements
+from dace.frontend.python import astutils, loop_iterators, nested_call, preprocessing, replacements
 from dace.frontend.python.astutils import ExtNodeTransformer, ExtNodeVisitor, rname
 from dace.frontend.python.common import (
     SDFGClosure,
     SDFGConvertible,
     StringLiteral,
+    expression_descriptor,
     inverse_dict_lookup,
 )
-from dace.frontend.python.memlet_parser import DaceSyntaxError, MemletExpr, ParseMemlet, inner_eval_ast, parse_memlet
+from dace.frontend.python.memlet_parser import (
+    DaceSyntaxError,
+    MemletExpr,
+    ParseMemlet,
+    inner_eval_ast,
+    is_negative,
+    parse_memlet,
+)
 from dace.memlet import Memlet
 from dace.properties import CodeBlock, LambdaProperty
 from dace.sdfg import SDFG, SDFGState, dealias, nodes
@@ -723,7 +730,8 @@ def add_indirection_subgraph(
 
 
 def declare_program_symbol(sdfg: SDFG, declared: symbolic.symbol) -> None:
-    """Declares a global symbol of the program with its declaration. Skips declared and scope-bound names."""
+    """Declares a global symbol of the program with its type and premises. Skips names that are declared or that a scope
+    binds. A name that an interstate edge assigns is declared too, as the program reads its value on entry."""
     if declared.name not in sdfg.symbols and declared.name not in sdfg.cached_bound_names()[0]:
         sdfg.add_symbol(declared)
 
@@ -740,7 +748,8 @@ def defined_type(defined: Any) -> dtypes.typeclass:
 
 
 def declare_read_symbol(sdfg: SDFG, name: str, dtype: dtypes.typeclass) -> None:
-    """Declares a read symbol on the SDFG. Skips declared, scope-bound and edge-assigned names."""
+    """Declares a symbol that an expression reads. Skips names that are declared, that a scope binds, or that an
+    interstate edge assigns."""
     if name not in sdfg.symbols and not any(name in bound for bound in sdfg.cached_bound_names()):
         sdfg.add_symbol(name, dtype)
 
@@ -762,11 +771,13 @@ class TaskletTransformer(ExtNodeTransformer):
         scope_vars: dict[str, str] = dict(),
         variables: dict[str, str] = dict(),
         accesses: dict[tuple[str, dace.subsets.Subset, str], str] = dict(),
+        local_names: Collection[str] = (),
     ):
         """Creates an AST parser for tasklets.
 
         :param sdfg: The SDFG to add the tasklet in (used for defined arrays and symbols).
         :param state: The SDFG state to add the tasklet to.
+        :param local_names: Names the tasklet binds, which hide the iterators of ended loops.
         """
         self.visitor = visitor
         self.sdfg = sdfg
@@ -790,6 +801,7 @@ class TaskletTransformer(ExtNodeTransformer):
         self.scope_vars = scope_vars
         self.variables = variables
         self.accesses = accesses
+        self.local_names = local_names
 
         # Disallow keywords
         for stmt in _DISALLOWED_STMTS:
@@ -919,6 +931,8 @@ class TaskletTransformer(ExtNodeTransformer):
         return node
 
     def visit_Name(self, node: ast.Name):
+        if node.id in self.local_names and node.id in self.visitor.iterators.names:
+            return self.generic_visit(node)
         # If accessing a symbol, add it to the SDFG symbol list
         if (
             isinstance(node.ctx, ast.Load)
@@ -936,10 +950,11 @@ class TaskletTransformer(ExtNodeTransformer):
             raise DaceSyntaxError(self, node, f'Symbol "{node.id}" cannot be assigned to within a tasklet scope.')
         # Arrays and scalars are not allowed to be accessed from tasklets without a memlet
         if node.id in self.defined and isinstance(self.defined[node.id], data.Data):
+            name = inverse_dict_lookup(self.variables, node.id) or node.id
             raise DaceSyntaxError(
                 self,
                 node,
-                f'{type(self.defined[node.id]).__name__} "{node.id}" cannot be accessed from within a '
+                f'{type(self.defined[node.id]).__name__} "{name}" cannot be accessed from within a '
                 "tasklet scope without a memlet.",
             )
         return self.generic_visit(node)
@@ -999,6 +1014,7 @@ class DefinedNames(collections.abc.Mapping):
 
     def lookup(self, name: str) -> Any:
         pv = self.pv
+        name = pv.iterators.names.get(name, name)
         arrays = pv.sdfg.arrays
         value = pv.globals.get(name)
         if value is not None and preprocessing.mpi4py_is_usable():
@@ -1074,6 +1090,7 @@ class ProgramVisitor(ExtNodeVisitor):
         annotated_types: dict[str, data.Data] = None,
         closure: SDFGClosure = None,
         simplify: bool | None = None,
+        iterator_names: dict[str, str] | None = None,
     ):
         """ProgramVisitor init method
 
@@ -1088,6 +1105,7 @@ class ProgramVisitor(ExtNodeVisitor):
             scope_vars {Dict[str, str]} -- Scope variables
             closure {SDFGClosure} -- The closure of this program
             simplify {bool} -- Whether to apply simplification pass after parsing nested dace programs
+            iterator_names {Dict[str, str]} -- The loop symbols and scalars that iterator names of outer scopes mean
         """
 
         self.filename = filename
@@ -1155,9 +1173,7 @@ class ProgramVisitor(ExtNodeVisitor):
 
         # Tmp fix for missing state symbol propagation
         self.symbols = dict()
-        # Last-value symbols for iterators read after their loop
-        self.ended_loops: dict[str, list[LoopRegion]] = {}
-        self.iterator_copies: dict[str, symbolic.symbol] = {}
+        self.iterators = loop_iterators.IteratorVariables(self.sdfg, self.variables, dict(iterator_names or {}))
 
         self.resolver = SymbolResolver()
 
@@ -1225,6 +1241,7 @@ class ProgramVisitor(ExtNodeVisitor):
         else:
             for stmt in program.body:
                 self.visit_TopLevel(stmt)
+        self.iterators.remove_unread()
         if len(self.sdfg.nodes()) == 0:
             self.sdfg.add_state("EmptyState")
 
@@ -1343,8 +1360,8 @@ class ProgramVisitor(ExtNodeVisitor):
         return types
 
     def edge_bound_symbols(self) -> dict[str, symbolic.symbol]:
-        """Typed symbols assigned on interstate edges, including post-loop iterator values."""
-        return {s.name: s for s in [*self.iterator_copies.values(), *self.promoted_scalars.values()]}
+        """Typed symbols assigned on interstate edges."""
+        return {s.name: s for s in self.promoted_scalars.values()}
 
     def defined_dict(self) -> dict[str, Any]:
         """The names ``defined`` resolves, merged into one dict: a later source overwrites an earlier one."""
@@ -1525,19 +1542,6 @@ class ProgramVisitor(ExtNodeVisitor):
         """Facts at the current control-flow target."""
         return self.resolver.facts_at(self.cfg_target)
 
-    def copy_out_iterator(self, name: str) -> symbolic.symbol:
-        """Returns a typed last-value symbol for a post-loop iterator read."""
-        ended = self.ended_loops[name]
-        first_type, *others = (loop.new_symbols(self.sdfg.symbols)[name] for loop in ended)
-        dtype = dtypes.result_type_of(first_type, first_type, *others)
-        copy = symbolic.symbol(self.sdfg.find_new_symbol(f"{name}_last"), dtype)
-        for loop in ended:
-            first = loop.start_block
-            entry = loop.add_state(f"{name}_copy", is_start_block=True)
-            loop.add_edge(entry, first, dace.InterstateEdge(assignments={copy.name: name}))
-        self.iterator_copies[name] = copy
-        return copy
-
     def _add_loop_region(
         self,
         condition_expr: str,
@@ -1605,6 +1609,8 @@ class ProgramVisitor(ExtNodeVisitor):
         local_vars = {}
         local_vars.update(self.globals)
         local_vars.update(extra_symbols)
+        # The names the scope binds hide the same names of outer scopes
+        outer_vars = {k: v for k, v in {**self.scope_vars, **self.variables}.items() if k not in extra_symbols}
         pv = ProgramVisitor(
             name=name,
             filename=self.filename,
@@ -1613,13 +1619,11 @@ class ProgramVisitor(ExtNodeVisitor):
             global_vars=local_vars,
             constants=self.sdfg.constants,
             scope_arrays={**self.scope_arrays, **self.sdfg.arrays},
-            scope_vars={
-                **self.scope_vars,
-                **self.variables,
-            },
+            scope_vars=outer_vars,
             map_symbols=map_symbols,
             annotated_types=self.annotated_types,
             closure=self.closure,
+            iterator_names={k: v for k, v in self.iterators.names.items() if k not in extra_symbols},
         )
         # A container reaching a subprogram is the caller's, so it is not the subprogram's to allocate.
         # A view has nothing to view in there, so it stands for the container it addresses.
@@ -2269,7 +2273,7 @@ class ProgramVisitor(ExtNodeVisitor):
                         arr,
                         [s],
                         r,
-                        resolver.facts_at(self.cfg_target),
+                        self.facts(),
                         use_dst=False,
                         defined_variables=set(),
                     )
@@ -2359,7 +2363,7 @@ class ProgramVisitor(ExtNodeVisitor):
 
                 for s, r in symbols.items():
                     memlet = propagate_subset(
-                        [memlet], arr, [s], r, resolver.facts_at(self.cfg_target), use_dst=True, defined_variables=set()
+                        [memlet], arr, [s], r, self.facts(), use_dst=True, defined_variables=set()
                     )
                 if _subset_has_indirection(memlet.subset, self):
                     write_node = exit_node
@@ -2537,181 +2541,198 @@ class ProgramVisitor(ExtNodeVisitor):
         return expr.subs(repldict)
 
     def visit_For(self, node: ast.For):
-        # We allow three types of for loops:
-        # 1. `for i in range(...)`: Creates a looping state
-        # 2. `for i in parrange(...)`: Creates a 1D map
-        # 3. `for i,j,k in dace.map[0:M, 0:N, 0:K]`: Creates an ND map
-        # print(ast.dump(node))
-        indices = self._parse_for_indices(node.target)
-        iterator, ranges, ast_ranges, schedule = self._parse_for_iterator(node.iter)
+        """Parses ``for i in range(...)`` as a loop, and ``for i in parrange(...)`` and ``for i, j in dace.map[...]`` as
+        maps."""
+        if loop_iterators.is_range_loop(node):
+            return self._visit_range_loop(node)
+        return self._visit_map_loop(node)
 
+    def _visit_map_loop(self, node: ast.For) -> None:
+        """Parses a ``for`` loop over a map."""
+        indices = self._parse_for_indices(node.target)
+        _, ranges, _, schedule = self._parse_for_iterator(self._resolved_iterators(node.iter))
         if len(indices) != len(ranges):
             raise DaceSyntaxError(self, node, "Number of indices and ranges of for-loop do not match")
+        if node.orelse:
+            raise DaceSyntaxError(self, node, '"else" clause not supported on DaCe maps')
 
-        if iterator == "dace.map":
-            if node.orelse:
-                raise DaceSyntaxError(self, node, '"else" clause not supported on DaCe maps')
-            if schedule is None:
-                schedule = dtypes.ScheduleType.Default
+        state = self._add_state("MapState")
+        params = [(k, ":".join([str(t) for t in v])) for k, v in zip(indices, ranges)]
+        params, map_inputs = self._parse_map_inputs("map_%d" % node.lineno, params, node)
+        me, mx = state.add_map(
+            name="%s_%d" % (self.name, node.lineno),
+            ndrange=params,
+            debuginfo=self.current_lineinfo,
+            schedule=dtypes.ScheduleType.Default if schedule is None else schedule,
+        )
+        body, inputs, outputs, symbols = self._parse_subprogram(
+            self.name,
+            node,
+            extra_symbols=self._symbols_from_params(params, map_inputs),
+            extra_map_symbols=self._symbols_from_params(params, map_inputs),
+        )
+        nsdfg_node = state.add_nested_sdfg(body, inputs.keys(), outputs.keys(), debuginfo=self.current_lineinfo)
+        self._add_nested_symbols(nsdfg_node)
+        self._add_dependencies(state, nsdfg_node, me, mx, inputs, outputs, map_inputs, symbols)
 
-            state = self._add_state("MapState")
-            params = [(k, ":".join([str(t) for t in v])) for k, v in zip(indices, ranges)]
-            params, map_inputs = self._parse_map_inputs("map_%d" % node.lineno, params, node)
-            me, mx = state.add_map(
-                name="%s_%d" % (self.name, node.lineno),
-                ndrange=params,
-                debuginfo=self.current_lineinfo,
-                schedule=schedule,
-            )
-            # body = SDFG('MapBody')
-            body, inputs, outputs, symbols = self._parse_subprogram(
-                self.name,
-                node,
-                extra_symbols=self._symbols_from_params(params, map_inputs),
-                extra_map_symbols=self._symbols_from_params(params, map_inputs),
-            )
-            nsdfg_node = state.add_nested_sdfg(body, inputs.keys(), outputs.keys(), debuginfo=self.current_lineinfo)
-            self._add_nested_symbols(nsdfg_node)
-            self._add_dependencies(state, nsdfg_node, me, mx, inputs, outputs, map_inputs, symbols)
-        elif iterator == "range":
-            # Create an extra typed symbol for the loop iterate
-            sym_name = indices[0]
-            # An existing Python variable used as iterator is written each iteration
-            shadowed = self.variables.pop(sym_name) if self.variables.get(sym_name) in self.sdfg.arrays else None
-            variable = shadowed
-            loop_var = sym_name if variable is None else self.sdfg.find_new_symbol(sym_name)
-            nonnegative = None
-            positive = None
+    def _visit_range_loop(self, node: ast.For) -> SDFGState | None:
+        """Parses a ``for`` loop over ``range``.
 
-            start = self._replace_with_global_symbols(symbolic.pystr_to_symbolic(ranges[0][0]))
-            stop = self._replace_with_global_symbols(symbolic.pystr_to_symbolic(ranges[0][1]))
-            step = self._replace_with_global_symbols(symbolic.pystr_to_symbolic(ranges[0][2]))
-            eoff = -1
-            if (step < 0) == True:
-                eoff = 1
-            try:
-                conditions = [s >= 0 for s in (start, stop, step)]
-                ascending = conditions == [True, True, True]
-                if ascending or (start > stop and step < 0 and stop >= -1):
-                    nonnegative = True
-                    if start != 0 and (ascending or stop >= 0):
-                        positive = True
-            except:
-                pass
+        :return: The state after the ``else`` clause, if there is one.
+        """
+        name, *others = self._parse_for_indices(node.target)
+        if others:
+            raise DaceSyntaxError(self, node, "Number of indices and ranges of for-loop do not match")
+        bounds = self._frozen_iterator_bounds(name, self._resolved_iterators(node.iter))
+        _, (bound_values,), (bound_nodes,), _ = self._parse_for_iterator(bounds)
+        self._declare_range_symbols(node, bound_values)
 
-            data_dtypes = {
-                k: defined_type(v)
-                for k, v in self.defined_dict().items()
-                if isinstance(v, (data.Data, symbolic.symbol))
-            }
-            data_dtypes.update(self.sdfg.symbols)
-            sym_obj = symbolic.symbol(
-                loop_var,
-                infer_iteration_symbol_type(ranges[0][0], ranges[0][1], ranges[0][2], symbols=data_dtypes),
-                nonnegative=nonnegative,
-                positive=positive,
-            )
+        iterator = self._iterator_symbol(name, bound_values)
+        variable = self._iterator_variable(name, iterator.declaration.dtype)
+        descending = is_negative(pystr_to_symbolic(bound_values[2]), self.facts)
+        self.symbols[iterator] = self._iterator_range(bound_values, descending)
 
-            extra_syms = {sym_name: sym_obj, loop_var: sym_obj}
-            bound_names = {str(s) for rng in ranges[0] for s in pystr_to_symbolic(rng).free_symbols}
-            if variable is not None and (
-                variable in bound_names
-                or not isinstance(self.sdfg.arrays[variable], data.Scalar)
-                or not self.sdfg.arrays[variable].transient
-            ):
-                variable, _ = self.sdfg.add_scalar(
-                    f"{sym_name}_value", sym_obj.declaration.dtype, transient=True, find_new_name=True
-                )
+        loop_region = self._add_range_loop_region(f"for_{node.lineno}", iterator.name, bound_nodes, descending)
+        self._parse_loop_body(node, loop_region, name, iterator, variable)
+        self._connect_break_blocks(loop_region)
+        if node.orelse:
+            return self._visit_loop_else(node, loop_region)
+        self.last_block = loop_region
+        return None
 
-            self.symbols[sym_obj] = subsets.Range([(start, stop + eoff, step)])
+    def _frozen_iterator_bounds(self, name: str, bounds: ast.expr) -> ast.expr:
+        """The bounds of a loop that do not change with its iterator variable. Copies the variable if they read it."""
+        variable = self.iterators.reusable(name)
+        if variable is None or variable not in {n.id for n in ast.walk(bounds) if isinstance(n, ast.Name)}:
+            return bounds
+        frozen, _ = self.sdfg.add_scalar(
+            f"{name}_bound", self.sdfg.arrays[variable].dtype, transient=True, find_new_name=True
+        )
+        state = self._add_state(f"{name}_bound")
+        state.add_nedge(state.add_read(variable), state.add_write(frozen), Memlet(data=variable, subset="0"))
+        return astutils.ASTFindReplace({variable: frozen}).visit(astutils.copy_tree(bounds))
 
-            # Add range symbols as necessary
-            for rng in ranges[0]:
-                symrng = pystr_to_symbolic(rng)
-                for atom in symrng.free_symbols:
-                    if symbolic.issymbolic(atom, self.sdfg.constants):
-                        astr = str(atom)
-                        # Check for undefined variables
-                        if astr not in self.defined and not ("." in astr and astr in self.sdfg.arrays):
-                            raise DaceSyntaxError(self, node, f'Undefined variable "{atom}"')
-                        # Add to global SDFG symbols if not a scalar
-                        if isinstance(atom, symbolic.symbol) and not (
-                            astr in self.variables or astr in self.sdfg.arrays
-                        ):
-                            declare_read_symbol(self.sdfg, astr, defined_type(self.defined[astr]))
+    def _declare_range_symbols(self, node: ast.For, bounds: tuple[str, str, str]) -> None:
+        """Declares the symbols that the bounds of a loop read."""
+        for bound in bounds:
+            for atom in pystr_to_symbolic(bound).free_symbols:
+                name = str(atom)
+                if not symbolic.issymbolic(atom, self.sdfg.constants):
+                    continue
+                if name not in self.defined and not ("." in name and name in self.sdfg.arrays):
+                    raise DaceSyntaxError(self, node, f'Undefined variable "{atom}"')
+                if isinstance(atom, symbolic.symbol) and name not in self.variables and name not in self.sdfg.arrays:
+                    declare_read_symbol(self.sdfg, name, defined_type(self.defined[name]))
 
-            # Add loop to SDFG
-            loop_cond = ">" if ((pystr_to_symbolic(ranges[0][2]) < 0) == True) else "<"
-            loop_cond_expr = f"{loop_var} {loop_cond} {astutils.unparse(ast_ranges[0][1])}"
-            incr = {loop_var: f"{loop_var} = {loop_var} + {astutils.unparse(ast_ranges[0][2])}"}
-            loop_region = self._add_loop_region(
-                loop_cond_expr,
-                label=f"for_{node.lineno}",
-                loop_var=loop_var,
-                init_expr=f"{loop_var} = {astutils.unparse(ast_ranges[0][0])}",
-                update_expr=incr[loop_var],
-                inverted=False,
-            )
+    def _iterator_symbol(self, name: str, bounds: tuple[str, str, str]) -> symbolic.symbol:
+        """The typed symbol a loop iterates with. It gets another name if ``name`` already names data or a symbol."""
+        types = {
+            k: defined_type(v) for k, v in self.defined_dict().items() if isinstance(v, (data.Data, symbolic.symbol))
+        }
+        types.update(self.sdfg.symbols)
+        taken = (
+            name in self.sdfg.arrays
+            or name in self.sdfg.symbols
+            or name in {str(s) for s in self.map_symbols}
+            or name in loop_iterators.enclosing_iterators(self.cfg_target)
+        )
+        return symbolic.symbol(
+            self.sdfg.find_new_symbol(name) if taken else name, infer_iteration_symbol_type(*bounds, symbols=types)
+        )
 
-            # Add used symbols as loop inputs
-            used_symbols_set = set(loop_region.used_symbols(all_symbols=True))
-            used_data_descs = {
-                k: v
-                for k, v in self.defined_dict().items()
-                if k in used_symbols_set and isinstance(v, data.Data) and not v.transient
-            }
-            self.inputs.update({k: (self.cfg_target, Memlet.from_array(k, v), []) for k, v in used_data_descs.items()})
+    def _iterator_variable(self, name: str, dtype: dtypes.typeclass) -> str:
+        """The scalar that holds the value of an iterator outside its loop."""
+        is_new = self.iterators.reusable(name) is None
+        previous = self.variables.get(name)
+        variable = self.iterators.declare(name, dtype)
+        if is_new:
+            self._initialize_iterator_variable(name, previous, variable)
+        return variable
 
-            _, first_subblock, _, _ = self._recursive_visit(
-                node.body,
-                f"for_{node.lineno}",
-                node.lineno,
-                extra_symbols=extra_syms,
-                parent=loop_region,
-                unconnected_last_block=False,
-            )
-            loop_region.start_block = loop_region.node_id(first_subblock)
-            self._connect_break_blocks(loop_region)
-            if variable is None:
-                self.ended_loops.setdefault(sym_name, []).append(loop_region)
-                self.iterator_copies.pop(sym_name, None)
-            else:
-                # Writes the last value back; keeps the old value if the loop never runs
-                self.variables.setdefault(sym_name, variable)
-                write_back = loop_region.add_state(f"{sym_name}_write_back")
-                kept = self.cfg_target.add_state_before(loop_region, f"{sym_name}_keep")
-                for target in OrderedSet([variable, self.variables[sym_name]]):
-                    if not isinstance(self.sdfg.arrays[target], data.Scalar):
-                        continue
-                    tasklet = write_back.add_tasklet("write_back", {}, {"out"}, f"out = {loop_var}")
-                    write_back.add_edge(
-                        tasklet, "out", write_back.add_write(target), None, Memlet(data=target, subset="0")
-                    )
-                    if target != shadowed and isinstance(self.sdfg.arrays[shadowed], data.Scalar):
-                        kept.add_nedge(
-                            kept.add_read(shadowed), kept.add_write(target), Memlet(data=shadowed, subset="0")
-                        )
-                loop_region.add_edge(write_back, first_subblock, dace.InterstateEdge())
-                loop_region.start_block = loop_region.node_id(write_back)
-            # Handle else clause
-            if node.orelse:
-                # Continue visiting body
-                for stmt in node.orelse:
-                    self.visit(stmt)
+    def _initialize_iterator_variable(self, name: str, previous: str | None, variable: str) -> None:
+        """Gives a new iterator variable the value ``name`` has before the loop, which a loop without iterations keeps.
 
-                # The state that all "break" edges go to
-                state = self.cfg_target.add_state(f"postloop_{node.lineno}")
-                if self.last_block is not None:
-                    self.cfg_target.add_edge(self.last_block, state, dace.InterstateEdge())
-                self.last_block = state
+        :param name: The iterator name.
+        :param previous: The container of the Python variable ``name``, if there is one.
+        :param variable: The iterator variable.
+        """
+        if previous is not None:
+            if isinstance(self.sdfg.arrays[previous], data.Scalar):
+                self.iterators.copy_scalar(self._add_state(f"{name}_keep"), previous, variable)
+            return
+        # A program argument has its value from the start, so it also holds if a branch skips the loop
+        argument = self.scope_vars.get(name)
+        if isinstance(argument, str) and isinstance(self.sdfg.arrays.get(argument), data.Scalar):
+            self.iterators.copy_scalar(self._add_outermost_state(f"{name}_keep"), argument, variable)
+        elif isinstance(self.globals.get(name), Number):
+            self.iterators.write_value(self._add_outermost_state(f"{name}_keep"), str(self.globals[name]), variable)
 
-                self._generate_orelse(loop_region, state)
+    def _add_outermost_state(self, label: str) -> SDFGState:
+        """Adds a state before the current statement, outside all loops and branches."""
+        if self.cfg_target is self.sdfg:
+            return self._add_state(label)
+        block = self.cfg_target
+        while block.parent_graph is not self.sdfg:
+            block = block.parent_graph
+        return self.sdfg.add_state_before(block, label)
 
-                return state
+    def _iterator_range(self, bounds: tuple[str, str, str], descending: bool) -> subsets.Range:
+        """The values of a loop iterator."""
+        start, stop, step = (self._replace_with_global_symbols(pystr_to_symbolic(bound)) for bound in bounds)
+        return subsets.Range([(start, stop + 1 if descending else stop - 1, step)])
 
-            self.last_block = loop_region
-        else:
-            raise DaceSyntaxError(self, node, f'Unsupported for-loop iterator "{iterator}"')
+    def _add_range_loop_region(
+        self, label: str, iterator: str, bounds: tuple[ast.AST, ast.AST, ast.AST], descending: bool
+    ) -> LoopRegion:
+        """Adds the loop region of a ``range`` loop, and registers the containers its bounds read as inputs."""
+        start, stop, step = (astutils.unparse(bound) for bound in bounds)
+        loop_region = self._add_loop_region(
+            f"{iterator} {'>' if descending else '<'} {stop}",
+            label=label,
+            loop_var=iterator,
+            init_expr=f"{iterator} = {start}",
+            update_expr=f"{iterator} = {iterator} + {step}",
+            inverted=False,
+        )
+        used = loop_region.used_symbols(all_symbols=True)
+        for name, desc in self.defined_dict().items():
+            if name in used and isinstance(desc, data.Data) and not desc.transient:
+                self.inputs[name] = (self.cfg_target, Memlet.from_array(name, desc), [])
+        return loop_region
+
+    def _parse_loop_body(
+        self, node: ast.For, loop_region: LoopRegion, name: str, iterator: symbolic.symbol, variable: str
+    ) -> None:
+        """Parses the body of a loop. The body reads the iterator as a symbol, or as its variable if it changes it."""
+        changes_iterator = loop_iterators.rebinds(node.body, name)
+        self.iterators.bind(name, variable if changes_iterator else iterator.name)
+        symbols = {iterator.name: iterator} if changes_iterator else {name: iterator, iterator.name: iterator}
+        _, first_state, _, _ = self._recursive_visit(
+            node.body,
+            f"for_{node.lineno}",
+            node.lineno,
+            extra_symbols=symbols,
+            parent=loop_region,
+            unconnected_last_block=False,
+        )
+        loop_region.start_block = loop_region.node_id(first_state)
+        if not changes_iterator:
+            self.iterators.bind(name, variable)
+        self.iterators.write_symbol(loop_region, first_state, iterator.name, variable)
+
+    def _visit_loop_else(self, node: ast.For, loop_region: LoopRegion) -> SDFGState:
+        """Parses the ``else`` clause of a loop.
+
+        :return: The state that follows the clause and every ``break``.
+        """
+        for stmt in node.orelse:
+            self.visit(stmt)
+        state = self.cfg_target.add_state(f"postloop_{node.lineno}")
+        if self.last_block is not None:
+            self.cfg_target.add_edge(self.last_block, state, dace.InterstateEdge())
+        self.last_block = state
+        self._generate_orelse(loop_region, state)
+        return state
 
     def _is_test_simple(self, node: ast.AST):
         # Fix for scalar promotion tests
@@ -2747,6 +2768,11 @@ class ProgramVisitor(ExtNodeVisitor):
 
         return parsed_node, test_region
 
+    def _resolved_iterators(self, node: ast.AST, excluded: Collection[str] = ()) -> ast.AST:
+        """A copy of ``node`` that uses the loop symbols and scalars its iterator names mean."""
+        names = {k: v for k, v in self.iterators.names.items() if k != v and k not in excluded}
+        return astutils.ASTFindReplace(names).visit(astutils.copy_tree(node)) if names else node
+
     def _visit_test(self, node: ast.Expr) -> tuple[str, str, ControlFlowRegion | None]:
         is_test_simple = self._is_test_simple(node)
 
@@ -2756,7 +2782,7 @@ class ProgramVisitor(ExtNodeVisitor):
             self.cfg_target.add_node(test_region)
             self._on_block_added(test_region)
         else:
-            parsed_node = astutils.unparse(node)
+            parsed_node = astutils.unparse(self._resolved_iterators(node))
             test_region = None
 
         # Generate conditions
@@ -2950,6 +2976,8 @@ class ProgramVisitor(ExtNodeVisitor):
 
                 side_effects = astutils.evalnode(side_effects, {**self.globals, **self.defined})
 
+        local_names = loop_iterators.tasklet_local_names(node)
+        node = self._resolved_iterators(node, local_names)
         ttrans = TaskletTransformer(
             self,
             self.defined,
@@ -2960,6 +2988,7 @@ class ProgramVisitor(ExtNodeVisitor):
             scope_vars=self.scope_vars,
             variables=self.variables,
             accesses=self.accesses,
+            local_names=local_names,
         )
         node, inputs, outputs, self.accesses = ttrans.parse_tasklet(node, name)
 
@@ -3612,6 +3641,15 @@ class ProgramVisitor(ExtNodeVisitor):
         if storage != dtypes.StorageType.Default:
             self.sdfg.arrays[results[0][0]].storage = storage
 
+    def _scalar_type(self, value: Any) -> dtypes.typeclass | None:
+        """The type of an assigned value, or None if it is no scalar."""
+        if isinstance(value, str):
+            desc = self.sdfg.arrays.get(value)
+            return desc.dtype if isinstance(desc, data.Scalar) else self.sdfg.symbols.get(value)
+        if symbolic.issymbolic(value):
+            return sym_type(value, self.symbol_types())
+        return dtypes.dtype_to_typeclass().get(type(value))
+
     def _visit_assign(self, node, node_target, op, dtype=None, is_return=False):
         if isinstance(node.value, ast.Lambda):
             raise DaceSyntaxError(
@@ -3666,6 +3704,11 @@ class ProgramVisitor(ExtNodeVisitor):
 
         if len(results) != len(elts):
             raise DaceSyntaxError(self, node, "Function returns %d values but %d provided" % (len(results), len(elts)))
+
+        if not op:
+            for target, (result, _) in zip(elts, results):
+                if isinstance(target, ast.Name):
+                    self.iterators.assign(target.id, self._scalar_type(result))
 
         defined_vars = {**self.variables, **self.scope_vars}
         defined_arrays = dace.sdfg.NestedDict({**self.sdfg.arrays, **self.scope_arrays})
@@ -4145,7 +4188,7 @@ class ProgramVisitor(ExtNodeVisitor):
         if not isinstance(arg, str):
             if not constant and symbolic.issymbolic(arg) and not isinstance(arg, symbolic.symbol):
                 # Passes an expression as a scalar typed by this program's symbols
-                return data.Scalar(symbolic.symtype(arg, self.symbol_types()))
+                return expression_descriptor(arg, self.symbol_types())
             return arg
         if arg in self.defined:
             return self.defined[arg]
@@ -4775,7 +4818,7 @@ class ProgramVisitor(ExtNodeVisitor):
                     elif isinstance(parsed_arg, (Number, numpy.number, type(None))):
                         atype = data.create_datadescriptor(type(parsed_arg))
                     elif symbolic.issymbolic(parsed_arg):
-                        atype = data.Scalar(symbolic.symtype(parsed_arg, self.symbol_types()))
+                        atype = expression_descriptor(parsed_arg, self.symbol_types())
                     else:
                         atype = data.create_datadescriptor(parsed_arg)
 
@@ -5363,6 +5406,7 @@ class ProgramVisitor(ExtNodeVisitor):
         # First, if it is defined in the parser, use the definition
         if name in self.variables:
             return self.variables[name]
+        name = self.iterators.names.get(name, name)
 
         # TODO: Why if the following code-block is moved after the code-block
         # looking for `name` in `self.sdfg.symbols`, a lot of tests break?
@@ -5385,11 +5429,6 @@ class ProgramVisitor(ExtNodeVisitor):
 
         if name in __builtins__ or name in replacements.operators.MODULO_CALLS:
             return name
-
-        if name in self.iterator_copies:
-            return self.iterator_copies[name]
-        if name in self.ended_loops:
-            return self.copy_out_iterator(name)
 
         if name not in self.scope_vars:
             raise DaceSyntaxError(self, node, f'Use of undefined variable "{name}"')

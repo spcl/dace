@@ -83,11 +83,16 @@ def _parse_dim_atom(das, atom):
     return result
 
 
-def counts_from_the_end(index: Any, facts: Callable[[], symbolic.Facts]) -> bool:
-    """Whether a subscript is negative under the facts."""
-    return (index < 0) == True or (
-        symbolic.issymbolic(index) and symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, index, 0), facts())
-    )
+def is_negative(value: Any, facts: Callable[[], symbolic.Facts]) -> bool:
+    """Whether a value, such as a subscript, is negative.
+
+    :param value: The value. Only a symbolic one needs the facts.
+    :param facts: Returns the facts at the access.
+    :return: True if the value is a negative number or the facts prove it negative.
+    """
+    if not symbolic.issymbolic(value):
+        return bool(value < 0)
+    return symbolic.holds(symbolic.predicate_relation(symbolic.Predicate.NEGATIVE, value), facts())
 
 
 def _fill_missing_slices(das, ast_ndslice, array, indices, facts):
@@ -116,12 +121,12 @@ def _fill_missing_slices(das, ast_ndslice, array, indices, facts):
             rs = _parse_dim_atom(das, dim[2] or 1)
             # NOTE: try/except for cases where rb/re are not symbols/numbers
             try:
-                if counts_from_the_end(rb, facts):
+                if is_negative(rb, facts):
                     rb += array.shape[indices[idx]]
             except (TypeError, ValueError):
                 pass
             try:
-                if counts_from_the_end(re, facts):
+                if is_negative(re, facts):
                     re += array.shape[indices[idx]]
             except (TypeError, ValueError):
                 pass
@@ -210,7 +215,7 @@ def _fill_missing_slices(das, ast_ndslice, array, indices, facts):
             new_idx += 1
         else:
             r = pyexpr_to_symbolic(das, dim)
-            if counts_from_the_end(r, facts):
+            if is_negative(r, facts):
                 r += array.shape[indices[idx]]
             ndslice[idx] = r
             idx += 1

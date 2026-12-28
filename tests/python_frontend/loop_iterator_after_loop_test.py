@@ -1,7 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import numpy as np
+import pytest
 
 import dace
+from dace.frontend.python.common import DaceSyntaxError
 
 N = dace.symbol("N")
 
@@ -142,6 +144,106 @@ def test_iterator_type_comes_from_the_range_as_a_whole():
     assert "int k;" in default_symbol.to_sdfg(simplify=False).generate_code()[0].clean_code
 
 
+# Reproducer: reads of an iterator outside its loop raised or silently gave another value (newast.py)
+def test_iterator_outside_its_loop_behaves_like_python():
+
+    def read_by_control_flow(A: dace.float64[8], B: dace.float64[8]):
+        for i in range(3):
+            A[i] = 1
+        if i > 1:
+            B[0] = 3
+        while i < 6:
+            B[i] = i
+            i += 1
+
+    def updated_by_a_later_loop(A: dace.float64[8], B: dace.float64[8]):
+        for i in range(5):
+            A[i] = 1
+        for k in range(3):
+            B[k] = i
+            for i in range(2):
+                A[i] += 1
+
+    def assigned_in_branches(A: dace.float64[8], B: dace.float64[8]):
+        for i in range(4):
+            if i == 2:
+                i = 6
+            B[i] += 1
+        if A[7] > 0:
+            i = 7
+        A[0] = i
+
+    def nested_loops_share_the_name(A: dace.float64[8], B: dace.float64[8]):
+        i = 4
+        for i in range(i):
+            for i in range(i):
+                A[i] += 1
+            B[i] += 1
+
+    def map_parameter_shares_the_name(A: dace.float64[8], B: dace.float64[8]):
+        for i in dace.map[0:4]:
+            B[i] = i
+            for i in range(2):
+                A[i + 4] = 1
+
+    def argument_and_copy_share_the_name(A: dace.float64[8], B: dace.float64[8], c: dace.int64 = 6):
+        for c in range(0):
+            A[c] = 1
+        k = 5
+        i = k
+        for i in range(3):
+            A[i] = 1
+        B[0] = c
+        B[1] = k
+        B[2] = i
+
+    def reused_for_an_array(A: dace.float64[8], B: dace.float64[8]):
+        for i in range(3):
+            A[i] = 1
+        i = A + 1
+        B[:] = i
+
+    for function in (
+        read_by_control_flow,
+        updated_by_a_later_loop,
+        assigned_in_branches,
+        nested_loops_share_the_name,
+        map_parameter_shares_the_name,
+        argument_and_copy_share_the_name,
+        reused_for_an_array,
+    ):
+        expected, actual = [np.zeros(8), np.zeros(8)], [np.zeros(8), np.zeros(8)]
+        function(*expected)
+        dace.program(function)(*actual)
+        np.testing.assert_array_equal(actual, expected, err_msg=function.__name__)
+
+
+# Reproducer: a tasklet after the loop read the value past the end of the loop (newast.py)
+def test_tasklet_after_the_loop_reads_no_stale_iterator():
+
+    @dace.program
+    def reads(B: dace.float64[8]):
+        for i in range(3):
+            pass
+        with dace.tasklet:
+            out = i
+            out >> B[0]
+
+    @dace.program
+    def writes_at(B: dace.float64[8]):
+        for i in range(3):
+            pass
+        with dace.tasklet:
+            out = 5
+            out >> B[i]
+
+    with pytest.raises(DaceSyntaxError, match='"i" cannot be accessed'):
+        reads.to_sdfg()
+    B = np.zeros(8)
+    writes_at(B)
+    np.testing.assert_array_equal(B, [0, 0, 5, 0, 0, 0, 0, 0])
+
+
 if __name__ == "__main__":
     test_iterator_after_loop_holds_last_value()
     test_iterator_of_every_loop_that_bound_the_name_is_read()
@@ -150,3 +252,5 @@ if __name__ == "__main__":
     test_variable_reused_as_iterator_leaves_its_bound_alone()
     test_view_reused_as_iterator_is_not_written_through()
     test_iterator_type_comes_from_the_range_as_a_whole()
+    test_iterator_outside_its_loop_behaves_like_python()
+    test_tasklet_after_the_loop_reads_no_stale_iterator()

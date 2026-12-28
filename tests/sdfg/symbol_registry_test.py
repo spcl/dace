@@ -77,12 +77,12 @@ def test_symbol_predicates_check_existing_scope_relations():
     negative = frozenset({symbolic.Predicate.NEGATIVE})
     with pytest.raises(symbolic.InconsistentPremisesError):
         repo.add("i", dace.int32, predicates=negative, at=loop)
-    assert "i" not in repo.scopes[loop].types
+    assert "i" not in loop.scoped_declarations.types
 
     repo.add("i", dace.int32, at=loop)
     with pytest.raises(symbolic.InconsistentPremisesError):
         repo.set_predicates("i", negative, at=loop)
-    assert "i" not in repo.scopes[loop].predicates
+    assert "i" not in loop.scoped_declarations.predicates
 
 
 def test_set_symbol_predicates():
@@ -112,7 +112,7 @@ def test_remove_symbol_drops_predicates_and_refuses_named_ones():
     sdfg.remove_symbol("M")
     assert "M" not in sdfg.symbol_repo.params.predicates
     sdfg.add_symbol_relation(less_than("K", "N"))
-    with pytest.raises(ValueError, match="still name it"):
+    with pytest.raises(ValueError, match="use it"):
         sdfg.remove_symbol("K")
 
 
@@ -156,9 +156,9 @@ def test_loop_variable_cannot_be_added_as_symbol():
 
 def test_scope_takes_over_a_symbol_a_shape_declared():
     sdfg = dace.SDFG("shape_declared_iterators")
-    with pytest.warns(UserWarning) as warnings:
-        sdfg.add_transient("t", [symbolic.pystr_to_symbolic("i + j")], dace.float64)
-    assert {warning.message.args[0].split('"')[1] for warning in warnings} == {"i", "j"}
+    with pytest.warns(UserWarning) as caught:
+        sdfg.add_transient("t", ["i", "j"], dace.float64)
+    assert {warning.message.args[0].split('"')[1] for warning in caught} == {"i", "j"}
     assert {"i", "j"} <= set(sdfg.symbols)
     loop = LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
     sdfg.add_node(loop, is_start_block=True)
@@ -178,14 +178,15 @@ def test_scope_keeps_an_explicitly_declared_symbol():
 def iterator_after_loop_program(A: dace.float64[N]):
     for i in range(10):
         A[i] = A[i] + 1
-    A[0] = i
+    A[0] = A[i]
 
 
 def test_frontend_edge_assigned_names_are_not_symbols():
     sdfg = iterator_after_loop_program.to_sdfg(simplify=False)
     sdfg.validate()
     assert set(sdfg.symbols) == {"N"}
-    assert any("i_last" in edge.data.assignments for edge in sdfg.all_interstate_edges())
+    assigned = {name for edge in sdfg.all_interstate_edges() for name in edge.data.assignments}
+    assert assigned and assigned.isdisjoint(sdfg.symbols)
 
 
 def test_validation_rejects_symbol_bound_by_a_map():
@@ -246,7 +247,7 @@ def test_swapping_two_names_keeps_both():
 
 
 def test_renaming_into_a_declared_name_keeps_its_declaration():
-    """Renaming into a declared name keeps that name's declaration and drops the renamed name's facts."""
+    """Renaming into a declared name keeps that name's type and predicates."""
     sdfg = dace.SDFG("registry_merge")
     sdfg.add_symbol("a", dace.int64, predicates=POSITIVE)
     sdfg.add_symbol("b", dace.int32)
@@ -265,7 +266,9 @@ def test_replacement_reserves_result_scope_names():
     sdfg.replace_dict({"N": "j + 1", "i": "j"})
 
     assert "j" not in sdfg.symbols
-    sdfg.validate()
+    # The size ``j + 1`` uses the map parameter outside the map
+    with pytest.raises(dace.sdfg.InvalidSDFGError, match="only an inner scope binds"):
+        sdfg.validate()
 
 
 def test_simplify_keeps_a_symbol_a_relation_names():
@@ -342,7 +345,7 @@ def test_an_undeclared_shape_symbol_takes_the_dtype_of_its_object():
 
 
 def test_a_name_bound_after_a_lookup_is_used():
-    """``is_name_used`` caches the names scopes and edges bind: binding one after a lookup must still count."""
+    """A name bound after a lookup counts as used."""
     sdfg = dace.SDFG("bound_after_lookup")
     sdfg.add_array("A", [4], dace.float64)
     state = sdfg.add_state(is_start_block=True)
@@ -394,7 +397,20 @@ def test_a_saved_sdfg_lists_its_symbols_for_the_viewer():
     assert sdfg.to_json()["attributes"]["symbols"] == {"N": "int64", "K": "int64"}
 
 
+# Reproducer: ``positive=True`` of a symbol in a shape was dropped
+def test_a_shape_adds_its_predicates_to_a_declared_symbol():
+    sdfg = dace.SDFG("merged_predicates")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [dace.symbol("N", dace.int64, positive=True)], dace.float64)
+    assert sdfg.symbol_repo.params.predicates == {"N": POSITIVE}
+    with pytest.raises(symbolic.InconsistentPremisesError):
+        sdfg.add_array("B", [dace.symbol("N", dace.int64, negative=True)], dace.float64)
+    assert "B" not in sdfg.arrays
+
+
+# Reproducer: renaming a symbol into a declared one dropped its premises
 if __name__ == "__main__":
+    test_a_shape_adds_its_predicates_to_a_declared_symbol()
     test_loop_variable_cannot_be_added_as_symbol()
     test_scope_takes_over_a_symbol_a_shape_declared()
     test_scope_keeps_an_explicitly_declared_symbol()
