@@ -1335,6 +1335,7 @@ def reaching_writes(
                     if wcr_writer(copy_edge) or nested_symbol_mapping_differs(state, copy_edge):
                         continue
                     found[copy_edge] = Fill(value=str(fill.value))
+        resolver = SymbolResolver()
         # Same-iteration stores: each read of the stored element reads the tasklet output.
         for state, loop_variables in ({} if fill_only else loop_body_states(owner)).items():
             for node in list(state.data_nodes()):
@@ -1355,6 +1356,9 @@ def reaching_writes(
                 # The read sees the element the store took from its source, not where the store put it
                 source_subset = write.data.get_src_subset(write, state)
                 if not isinstance(source_subset, subsets.Range):
+                    continue
+                source = owner.arrays[write.src.data]
+                if not source_stable_for_consumers(state, write, write.src, source, reads, source_subset, resolver):
                     continue
                 for read in reads:
                     if nested_symbol_mapping_differs(state, read):
@@ -1381,7 +1385,6 @@ def reaching_writes(
                 found[back.copy_edge] = Copy(src=back.copy_edge.dst.data, subset=copy_module.deepcopy(subset))
         # Scalar copies: reads fold to the source element, results to the producing tasklet.
         counts = scalar_counts(owner)
-        resolver = SymbolResolver()
         for state in [] if fill_only else owner.states():
             for copy_edge in [edge for edge in state.edges() if isinstance(edge.dst, nodes.AccessNode)]:
                 if not isinstance(owner.arrays.get(copy_edge.dst.data), data.Scalar):

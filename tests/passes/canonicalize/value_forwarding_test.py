@@ -21,7 +21,7 @@ from dace import subsets
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize import value_forwarding as vf
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.value_forwarding import Copy, Fill, ForwardValues, Store
@@ -579,6 +579,33 @@ def test_a_converting_offset_copy_keeps_its_rounding():
     np.testing.assert_array_equal(c, a.astype(np.float32))
 
 
+# Reproducer (never remove): b[i] = a[i]; a[i] = 100; c[i] = b[i] + 1 read a behind its second write.
+def test_a_stored_element_is_not_read_from_a_source_overwritten_before_the_read():
+    sdfg = dace.SDFG("source_overwritten_before_the_read")
+    for name in "abcd":
+        sdfg.add_array(name, [6], dace.float64)
+    loop = LoopRegion("loop", "i < 6", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state(is_start_block=True)
+    stored, first = state.add_access("b"), state.add_write("d")
+    state.add_edge(state.add_read("a"), None, stored, None, dace.Memlet("a[i] -> [i]"))
+    state.add_edge(stored, None, first, None, dace.Memlet("b[i] -> [i]"))
+    overwrite = state.add_tasklet("overwrite", {}, {"o"}, "o = 100")
+    overwritten = state.add_write("a")
+    state.add_nedge(first, overwrite, dace.Memlet())
+    state.add_edge(overwrite, "o", overwritten, None, dace.Memlet("a[i]"))
+    use = state.add_tasklet("use", {"x"}, {"o"}, "o = x + 1")
+    state.add_nedge(overwritten, use, dace.Memlet())
+    state.add_edge(stored, None, use, "x", dace.Memlet("b[i]"))
+    state.add_edge(use, "o", state.add_write("c"), None, dace.Memlet("c[i]"))
+    sdfg.validate()
+
+    ForwardValues().apply_pass(sdfg, {})
+    a, b, c, d = np.arange(6.0), np.zeros(6), np.zeros(6), np.zeros(6)
+    sdfg(a=a, b=b, c=c, d=d)
+    assert np.array_equal(c, np.arange(6.0) + 1.0) and np.array_equal(d, np.arange(6.0))
+
+
 if __name__ == "__main__":
     test_offset_copy_finds_shifted_source()
     test_copy_map_finds_column_source()
@@ -609,3 +636,4 @@ if __name__ == "__main__":
     test_forwarding_in_one_nest_keeps_a_same_named_transient_of_another()
     test_a_read_beside_a_write_of_the_source_in_one_map_is_not_forwarded()
     test_a_converting_offset_copy_keeps_its_rounding()
+    test_a_stored_element_is_not_read_from_a_source_overwritten_before_the_read()
