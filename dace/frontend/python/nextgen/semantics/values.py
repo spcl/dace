@@ -4,7 +4,10 @@ Python sequences that are known at compile time.
 
 Lists and tuples are not containers. Operations on them (concatenation, repetition, indexing, and slicing) are evaluated
 by the frontend, and they are only stored in a container if an array operation or library function uses them. The
-elements are canonical atoms, which can also refer to data that is only known at runtime.
+elements are canonical atoms, which can also refer to data that is only known at runtime. The names in them must keep
+their value while a sequence is in use (see ``lowering.mechanisms.static_values.with_current_values``).
+
+Lists that a program modifies are Python objects instead (see :mod:`.list_ownership`).
 """
 
 import ast

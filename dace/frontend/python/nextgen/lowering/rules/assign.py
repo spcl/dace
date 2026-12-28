@@ -102,6 +102,8 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
     if isinstance(target, ast.Attribute) and _reshape_in_place(target, value, statement, state):
         return
 
+    value = statement.value = static_values.selected_element(value, state)
+
     # Sequence literals and compile-time operations on them do not emit nodes
     try:
         value = statement.value = normalize.promote_slice_bounds(value, state)

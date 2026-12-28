@@ -91,9 +91,10 @@ def with_current_values(name: str, sequence: StaticSequence, state: LoweringStat
             if binding is None:
                 continue
             if binding.kind == "static":
+                # The name itself refers to the new sequence after the assignment (``x = [x, x]``)
                 nested = state.context.static_values[each]
                 values = with_current_values(name, nested, state)
-                if values is not nested:
+                if values is not nested or each in rebound or each == name:
                     replacements[each] = state.context.fresh_name(f"__element_{each}_")
                     state.context.bind_static(replacements[each], values)
             elif each in rebound:
@@ -151,6 +152,23 @@ def materialize_call_arguments(call: ast.Call, state: LoweringState) -> ast.Call
     result = astutils.copy_tree(call)
     result.args[0].id = materialize(sequence, state, name_hint="__list").container
     return result
+
+
+def selected_element(value: ast.expr, state: LoweringState) -> ast.expr:
+    """
+    Returns the element of a compile-time sequence that an expression selects (``pair[0]``), so that a name to which it
+    is assigned refers to the same object. Other expressions do not change.
+    """
+    if not isinstance(value, ast.Subscript) or not isinstance(value.value, ast.Name):
+        return value
+    sequence = state.context.static_value_of(value.value.id)
+    if sequence is None:
+        return value
+    try:
+        element = values.fold_subscript(sequence, value, state.inference.constant_int)
+    except UnsupportedFeatureError:
+        return value
+    return ast.copy_location(astutils.copy_tree(element), value) if isinstance(element, ast.expr) else value
 
 
 def fold_static_subscripts(value: ast.expr, state: LoweringState) -> ast.expr:

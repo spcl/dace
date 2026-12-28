@@ -83,6 +83,9 @@ The ``:=`` operator (Named Expression) is parsed as an assignment statement.
 ^^^^^^^^^^^^^^
 
 The DaCe Python-Frontend supports all Python delimiters. Sets and dictionaries, and lists that change, are callbacks.
+A list changes if the program assigns or deletes its items, calls one of its methods (except ``index``, ``count`` and
+``copy``), or passes it to a function that may do so. All names of such a list refer to one Python object, as in Python.
+This includes lists that are arguments: The caller sees their changes, whereas other list arguments become arrays.
 
 6 Expressions
 -------------

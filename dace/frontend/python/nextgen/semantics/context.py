@@ -322,7 +322,7 @@ class ProgramContext:
 
         #: Finds out which lists must exist in the interpreter, and when sequences must copy their elements. See
         #: :meth:`analyze_sequences`
-        self.sequences = SequenceAnalysis([], global_vars.get, (), (), (), OwnershipAnalysis())
+        self.sequences = SequenceAnalysis([], global_vars.get, (), (), OwnershipAnalysis())
         #: The effects of called functions on lists
         self.ownership_analysis = OwnershipAnalysis()
 
@@ -556,20 +556,18 @@ class ProgramContext:
 
         :param body: The canonical body of the function.
         """
-        descriptors = {
-            name: self.containers[binding.container]
+        objects = {
+            name
             for name, binding in self.bindings.items()
-            if binding.kind == "container"
+            if binding.kind == "container" and isinstance(self.containers[binding.container].dtype, dtypes.pyobject)
         }
-        objects = {name for name, each in descriptors.items() if isinstance(each.dtype, dtypes.pyobject)}
-        tensors = {name for name, each in descriptors.items() if isinstance(each, data.Array)} - objects
         scopes = (self.callback_callables, self.globals, vars(builtins))
 
         def value_outside(name: str) -> Any:
             return next((scope[name] for scope in scopes if name in scope), None)
 
         self.sequences = SequenceAnalysis(
-            body, value_outside, self.bindings.keys() - objects, objects, tensors, self.ownership_analysis
+            body, value_outside, self.bindings.keys() - objects, objects, self.ownership_analysis
         )
 
     def is_visible_to_caller(self, source_name: str) -> bool:

@@ -114,10 +114,12 @@ class ListOwnership:
     The result of the analysis.
 
     :param owned: Names whose object must be a Python list if it is a list.
-    :param list_results: Names that refer to the result of a function that can return a list.
+    :param lists: Names that can refer to a list that the program or a called function creates.
+    :param list_results: The names in ``lists`` that refer to the result of a function.
     """
 
     owned: set[str] = field(default_factory=set)
+    lists: set[str] = field(default_factory=set)
     list_results: set[str] = field(default_factory=set)
 
 
@@ -133,7 +135,6 @@ class OwnershipAnalysis:
         names: Callable[[str], Any],
         arrays: Iterable[str] = (),
         objects: Iterable[str] = (),
-        tensors: Iterable[str] = (),
     ) -> ListOwnership:
         """
         Finds the lists that a program modifies.
@@ -142,12 +143,11 @@ class OwnershipAnalysis:
         :param names: Returns the object that a name refers to outside of the statements, or None if it is not known.
         :param arrays: Names that refer to arrays or numbers when the statements start.
         :param objects: Names that refer to other local objects when the statements start.
-        :param tensors: The names in ``arrays`` that are not numbers.
         """
-        flow = _ListFlow(self, body, names, arrays, objects, tensors)
+        flow = _ListFlow(self, body, names, arrays, objects)
         demanded = flow.solve(flow.demands)
         owned = {name for kind, name in demanded if kind == "identity"}
-        return ListOwnership(owned, {name for name in flow.call_results if name in flow.list_results})
+        return ListOwnership(owned, flow.lists, flow.lists & flow.call_results)
 
     def modified_parameters(self, function: types.FunctionType) -> set[str]:
         """The parameters of a DaCe program that refer to an object which the program may modify."""
@@ -190,10 +190,8 @@ class OwnershipAnalysis:
         return FunctionEffect(
             modified={name for name in parameters if ("identity", name) in demanded},
             modified_elements={name for name in parameters if ("elements", name) in demanded},
-            returned={
-                name for name in parameters if ("identity", name) in returned or ("elements", name) in returned
-            },
-            returns_list=_RESULT in flow.list_results,
+            returned={name for name in parameters if ("identity", name) in returned or ("elements", name) in returned},
+            returns_list=_RESULT in flow.lists,
         )
 
 
@@ -207,7 +205,6 @@ class _ListFlow:
         names: Callable[[str], Any],
         arrays: Iterable[str],
         objects: Iterable[str],
-        tensors: Iterable[str] = (),
     ) -> None:
         self.analysis = analysis
         self.names = names
@@ -219,14 +216,12 @@ class _ListFlow:
         self.demands: set[_Property] = set()
         self.updated: set[str] = set()  #: Names with an augmented assignment, which modifies lists
         self.call_results: set[str] = set()  #: Names that refer to the result of a Python function
-        self.comprehensions: set[str] = set()  #: Names of lists that a comprehension creates
 
         # Which names can refer to an object other than an array or a number, and which ones to a list
         self.bindings: list[tuple[str, ast.expr | None]] = []
         self._collect_bindings(body)
         self.objects = self._fixpoint(objects, self._can_be_object)
-        self.tensors = self._fixpoint(set(tensors), self._can_be_array)
-        self.list_results = self._fixpoint(set(), self._can_be_list)
+        self.lists = self._fixpoint(set(), self._can_be_list)
 
         self.visit_body(body)
         self._demand_aliased_updates()
@@ -295,24 +290,6 @@ class _ListFlow:
             if _is_builtin(callee, _ITERATING_FUNCTIONS | _SELECTING_FUNCTIONS):
                 return any(self._can_be_object(argument, objects) for argument in node.args)
         return True
-
-    def _can_be_array(self, node: ast.expr | None, tensors: set[str]) -> bool:
-        """Whether a value can be an array, as far as this is visible in the statements."""
-        if isinstance(node, ast.Name):
-            if node.id in self.local_names:
-                return node.id in tensors
-            return isinstance(self.names(node.id), numpy.ndarray)
-        if isinstance(node, (ast.Subscript, ast.Attribute)):
-            return self._can_be_array(node.value, tensors)
-        if isinstance(node, (ast.BinOp, ast.UnaryOp, ast.Compare)):
-            operands = [each for each in ast.iter_child_nodes(node) if isinstance(each, ast.expr)]
-            return any(self._can_be_array(operand, tensors) for operand in operands)
-        if isinstance(node, ast.Call):
-            callee = self.resolve(node.func)
-            if callee is None and isinstance(node.func, ast.Attribute):
-                return self._can_be_array(node.func.value, tensors)
-            return _is_library_function(callee) or hasattr(callee, "__sdfg__")
-        return False
 
     def _can_be_list(self, node: ast.expr | None, lists: set[str]) -> bool:
         """Whether a value is an expression that creates a list, or a name of one."""
@@ -405,9 +382,6 @@ class _ListFlow:
 
     def visit_OpaqueStmt(self, node: cpa.OpaqueStmt) -> None:
         self.visit_body(node.originals)
-        if node.native is not None:
-            # The comprehension becomes an array, unless something requires a list
-            self.comprehensions.add(node.native.name)
 
     def visit_NamedRegionStmt(self, node: cpa.NamedRegionStmt) -> None:
         self.visit_body(node.body)
@@ -538,18 +512,7 @@ class _ListFlow:
 
     def _value_of_BinOp(self, node: ast.BinOp) -> _Value:
         left, right = self.value(node.left), self.value(node.right)
-        # A comprehension can become an array, for which these operators have another meaning
-        if isinstance(node.op, (ast.Add, ast.Mult)):
-            for operand, other in ((node.left, node.right), (node.right, node.left)):
-                if not self._can_be_array(other, self.tensors):
-                    self.demand(self._comprehension(operand))
         return _Value(frozenset(), left.elements | right.elements)
-
-    def _comprehension(self, node: ast.expr) -> list[_Property]:
-        """The name of a list comprehension that an operand refers to, if any."""
-        if isinstance(node, ast.Name) and node.id in self.comprehensions:
-            return [("identity", node.id)]
-        return []
 
     def _value_of_Subscript(self, node: ast.Subscript) -> _Value:
         base = self.value(node.value)
@@ -853,7 +816,6 @@ class SequenceAnalysis:
         names: Callable[[str], Any],
         arrays: Iterable[str],
         objects: Iterable[str],
-        tensors: Iterable[str],
         ownership: OwnershipAnalysis,
     ) -> None:
         """
@@ -861,22 +823,23 @@ class SequenceAnalysis:
         :param names: Returns the object that a name refers to outside of the function, or None if it is not known.
         :param arrays: Parameters that are arrays or numbers.
         :param objects: Parameters that are other objects.
-        :param tensors: Parameters that are arrays.
         :param ownership: The analysis of called functions.
         """
         self._body, self._names, self._ownership_analysis = body, names, ownership
-        self._arrays, self._objects, self._tensors = set(arrays), set(objects), set(tensors)
+        self._arrays, self._objects = set(arrays), set(objects)
         self._rebinding = RebindingAnalysis(body, self._arrays | self._objects)
 
     @functools.cached_property
     def _ownership(self) -> ListOwnership:
-        return self._ownership_analysis.analyze(
-            self._body, self._names, self._arrays, self._objects, self._tensors
-        )
+        return self._ownership_analysis.analyze(self._body, self._names, self._arrays, self._objects)
 
     def is_owned(self, name: str) -> bool:
         """Whether a list that is assigned to a name must exist in the interpreter."""
         return name in self._ownership.owned
+
+    def is_list(self, name: str) -> bool:
+        """Whether a name can refer to a list that the program creates."""
+        return name in self._ownership.lists
 
     def receives_list(self, name: str) -> bool:
         """Whether a name refers to the result of a function that can return a list, which the program modifies."""

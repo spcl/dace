@@ -240,7 +240,8 @@ def _add_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
     state.context.bind(name, container)
     # Only the result of a call can be typed by the user, through an annotation or a return type hint
     if not is_typed and _callee_name(statement) is not None:
-        if not name.startswith("__unpack"):  # The elements of an unpacked result (``a, b = f()``) are objects as well
+        # The elements of an unpacked result (``a, b = f()``) are objects as well, and lists cannot have a declared type
+        if not name.startswith("__unpack") and not state.context.sequences.is_list(name):
             state.context.untyped_call_results.add(container)
         _record_object_type(container, statement, state)
 

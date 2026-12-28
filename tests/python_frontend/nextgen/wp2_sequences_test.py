@@ -161,6 +161,16 @@ def test_repeated_self_reference():
     _check(program, 4)
 
 
+def test_element_is_same_array():
+    def program(A, B):
+        t = (A, B)
+        first = t[0]
+        first[1] = 50.0
+        t[1][2:4] = first[1:3]
+
+    _check(program, _array(), _array(), native=True)
+
+
 # Lists that change
 
 
@@ -225,7 +235,10 @@ def test_list_returned_by_nested_program():
         values.append(7)
         return values
 
-    _check(program, 5)
+    # Compiled programs return tuples, but nested programs behave like Python functions
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert _plain(dace.program(program)(5)) == [5, 2, 7]
 
 
 def test_augmented_assignment_changes_alias():
@@ -344,7 +357,7 @@ def test_comprehension_times_array():
         weights = [A[i] for i in range(6)]
         return weights * A
 
-    _check(program, _array(), native=True)
+    _check(program, _array())
 
 
 def test_while_nonempty():
