@@ -977,5 +977,39 @@ def test_a_descending_loop_orders_by_iterations(offset):
         np.testing.assert_array_equal(have[name], value)
 
 
+@dace.program
+def overwritten_later(z: dace.float64[20, 4], x: dace.float64[20, 4], y: dace.float64[20, 4]):
+    for i in range(1, 19):
+        for j in range(4):
+            z[i - 1, j] = x[i, j]
+        for j in range(4):
+            z[i, j] = y[i, j]
+
+
+@dace.program
+def overwrites_earlier(z: dace.float64[20, 4], x: dace.float64[20, 4], y: dace.float64[20, 4]):
+    for i in range(1, 19):
+        for j in range(4):
+            z[i, j] = x[i, j]
+        for j in range(2):
+            z[i - 1, j] = y[i, j]
+
+
+# Reproducer (never remove): two writers of one array were ordered as written whatever their distance, so the loop
+# whose writes come first ran last and its values survived.
+@pytest.mark.parametrize("program", [overwritten_later, overwrites_earlier])
+def test_two_writers_keep_the_last_value(program):
+    reference = program.to_sdfg(simplify=True)
+    reference.name = f"{reference.name}_ref"
+    sdfg = program.to_sdfg(simplify=True)
+    assert distribute_loops(sdfg) >= 1
+    rng = np.random.default_rng(3)
+    x, y = rng.random((20, 4)), rng.random((20, 4))
+    want, have = np.zeros((20, 4)), np.zeros((20, 4))
+    reference(z=want, x=x, y=y)
+    sdfg(z=have, x=x, y=y)
+    np.testing.assert_array_equal(have, want)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -594,6 +594,10 @@ def pair_distance(
         if wrb != wre or rrb != rre:
             if parsed_bound(wrb) == parsed_bound(rrb) and parsed_bound(wre) == parsed_bound(rre):
                 continue
+            # A range that nothing moves only narrows where the accesses meet: the forced distance stands
+            names = set().union(*(bound_names(parsed_bound(bound)) for bound in (wrb, wre, rrb, rre)))
+            if not names & (axis_names | params):
+                continue
             return None
         write_expr = parsed_bound(wrb)
         read_expr = apply_aliases(parsed_bound(rrb), aliases)
@@ -844,19 +848,30 @@ def statement_dependences(
             ]
             for kind, first, second in kinds:
                 distances: list[tuple[sp.Basic, ...] | None] = []
+                varies = False
                 for name in sorted(set(first) & set(second)):
                     for write in first[name]:
                         for read in second[name]:
                             if overlapping(write, read):
+                                # A first write that moves is harmless only where nothing reads between the two
+                                varies = varies or bool(
+                                    bound & (read.names | (write.names if name in readers else set()))
+                                )
                                 distances.append(distance_between(write, read, src, dst))
                             elif within_iteration(write, read):
                                 distances.append((sp.Integer(0),) * len(axes))
                 if not distances:
                     continue
                 distance = common_distance(distances)
+                # A later statement writing the same elements every iteration has the last value of each
+                if distance is None and kind == DepKind.OUTPUT and not varies:
+                    distance = (sp.Integer(0),) * len(axes)
                 if distance is not None and kind == DepKind.ANTI:
                     distance = tuple(symbolic.simplify(-part) for part in distance)
                 found.append(Dependence(src, dst, kind, distance))
+                # Two writes in an unknown order: neither loop may run first
+                if kind == DepKind.OUTPUT and not (splits_cleanly(kind, distance) or meets_earlier(distance)):
+                    found.append(Dependence(dst, src, kind, None))
     return found
 
 
@@ -869,6 +884,15 @@ def splits_cleanly(kind: DepKind, distance: tuple[sp.Basic, ...] | None) -> bool
     return all(symbolic.simplify(part).is_nonnegative is True for part in distance)
 
 
+def meets_earlier(distance: tuple[sp.Basic, ...] | None) -> bool:
+    """Whether the destination meets the element in an earlier iteration than the source."""
+    return (
+        distance is not None
+        and all(symbolic.simplify(part).is_nonpositive is True for part in distance)
+        and any(symbolic.simplify(part).is_negative is True for part in distance)
+    )
+
+
 def components(stmts: list[Statement], deps: list[Dependence]) -> list[list[int]]:
     """Statement groups one distributed loop each runs, in dependence order."""
     graph = nx.DiGraph()
@@ -876,14 +900,9 @@ def components(stmts: list[Statement], deps: list[Dependence]) -> list[list[int]
     for dep in deps:
         if dep.src == dep.dst:
             continue
-        if (
-            dep.kind == DepKind.FLOW
-            and dep.distance is not None
-            and all(symbolic.simplify(part).is_nonpositive is True for part in dep.distance)
-            and any(symbolic.simplify(part).is_negative is True for part in dep.distance)
-        ):
-            # Read-ahead: the destination's loop runs first, reading the source's elements
-            # before the source's loop writes them, as the fused loop reads them.
+        if dep.kind != DepKind.ANTI and meets_earlier(dep.distance):
+            # The destination meets the element in an earlier iteration (a read-ahead, or a write the source
+            # overwrites later): its loop runs first, as the fused loop does.
             graph.add_edge(dep.dst, dep.src)
             continue
         graph.add_edge(dep.src, dep.dst)
