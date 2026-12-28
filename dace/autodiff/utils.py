@@ -102,7 +102,7 @@ def connector_symbol(name: str, dtype: dtypes.typeclass | None = None) -> symbol
     assert an integer assumption the declaration never made. Floating-point connectors are
     marked ``real=True`` so SymPy can differentiate real-valued functions such as ``Abs``.
     """
-    if isinstance(dtype, dtypes.typeclass) and dtype.type is not None:
+    if dtype is not None and dtype.type is not None:
         if dtype in dtypes.FLOAT_TYPES:
             return symbolic.symbol(name, dtype, real=True)
         return symbolic.symbol(name, dtype)
