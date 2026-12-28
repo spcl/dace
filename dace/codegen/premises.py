@@ -22,11 +22,13 @@ def program_premises(sdfg: "SDFG") -> list[Relation]:
     taken = {name for name in sdfg.used_symbols(all_symbols=False) if name in free and not name.startswith("__dace")}
     constants = {name: value for name, value in sdfg.constants.items() if name not in sdfg.arrays}
     specialized = OrderedSet(relation.replaced(constants) for relation in sdfg.symbol_repo.declared_relations())
-    return sorted((relation for relation in specialized if relation_names(relation) <= taken), key=relation_order)
+    # The constants decide a premise without names. Only a broken one is worth a check
+    open_premises = (r for r in specialized if relation_names(r) or not holds(r, Facts.none()))
+    return sorted((relation for relation in open_premises if relation_names(relation) <= taken), key=relation_order)
 
 
 @functools.lru_cache(maxsize=4096, typed=True)
-def holds_for(premise: Relation, **values: Any) -> bool:
+def holds_for(premise: Relation, /, **values: Any) -> bool:
     """Whether a premise holds for the values of its names. An undefined value, such as ``1 / 0``, breaks it."""
     return holds(premise.replaced({name: sympy.sympify(value) for name, value in values.items()}), Facts.none())
 
@@ -40,7 +42,7 @@ def check_premises(program: str, premises: Iterable[Relation], arguments: Mappin
             value = value.value if isinstance(value, ctypes._SimpleCData) else value
             values[name] = int(value) if isinstance(value, Integral) else value
         if not holds_for(premise, **values):
-            texts = ", ".join(f"{name}={value}" for name, value in values.items())
+            texts = ", ".join(f"{name}={value}" for name, value in values.items()) or "the constants of the program"
             raise ValueError(
                 f'"{program}" was optimized assuming {relation_text(premise)}, which does not hold for {texts}'
             )

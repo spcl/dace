@@ -12,6 +12,7 @@ from dace.sdfg.memlet_utils import MemletSet
 from dace.sdfg.propagation import propagate_subset
 from dace.sdfg.sdfg import SDFG, InterstateEdge, memlets_in_ast
 from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState
+from dace.sdfg.symbol_repo import SymbolRepo
 
 if TYPE_CHECKING:
     from dace import SDFG
@@ -301,7 +302,8 @@ class ScheduleTreeRoot(ScheduleTreeScope):
     name: str
     containers: dict[str, data.Data]
     symbols: Mapping[str, dtypes.typeclass | symbolic.symbol]
-    facts: symbolic.Facts
+    facts: symbolic.Facts  #: What holds everywhere in the tree
+    symbol_repo: SymbolRepo  #: The premises that the program declares
     constants: dict[str, tuple[data.Data, Any]]
     callback_mapping: dict[str, str]
     arg_names: list[str]
@@ -315,7 +317,6 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         *,
         name: str,
         children: list[ScheduleTreeNode],
-        facts: symbolic.Facts | None = None,
         containers: dict[str, data.Data] | None = None,
         symbols: Mapping[str, dtypes.typeclass | symbolic.symbol] | None = None,
         constants: dict[str, tuple[data.Data, Any]] | None = None,
@@ -329,7 +330,8 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         super().__init__(children=children, parent=None)
 
         self.name = name
-        self.facts = facts if facts is not None else symbolic.Facts.none()
+        self.facts = symbolic.Facts.none()
+        self.symbol_repo = SymbolRepo()
         self.containers = containers if containers is not None else dict()
         self.symbols = symbols if symbols is not None else dict()
         self.constants = constants if constants is not None else dict()

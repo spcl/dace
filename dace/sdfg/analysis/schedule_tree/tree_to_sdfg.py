@@ -27,6 +27,7 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
+from dace.sdfg.symbol_repo import NO_PREDICATES
 
 
 class StateBoundaryBehavior(Enum):
@@ -1461,12 +1462,12 @@ def from_schedule_tree(
         result._arrays[key] = copy.deepcopy(container)
     result.constants_prop = copy.deepcopy(stree.constants)
     for name, dtype in stree.symbols.items():
-        result.add_symbol(name, dtype.declaration.dtype if isinstance(dtype, symbolic.symbol) else dtype)
-    # Skips the facts the descriptors already give (``0 <= N`` of an extent)
-    descriptor_facts = result.facts()
-    for relation in stree.facts.relations:
-        if symbolic.ask(relation, descriptor_facts) is not symbolic.Truth.TRUE:
-            result.add_symbol_relation(relation)
+        if isinstance(dtype, symbolic.symbol):
+            result.add_symbol(name, dtype.declaration.dtype, predicates=dtype.declaration.predicates)
+        else:
+            result.add_symbol(name, dtype, predicates=stree.symbol_repo.predicates.get(name, NO_PREDICATES))
+    for relation in stree.symbol_repo.relations:
+        result.add_symbol_relation(relation)
     result.callback_mapping = copy.deepcopy(stree.callback_mapping)
     for code, tree_code in (
         (result.global_code, stree.global_code),

@@ -160,6 +160,17 @@ def test_a_nested_fact_is_not_checked_against_the_value_on_entry():
     assert A[0] == 10
 
 
+# Reproducer (never remove): a symbol named "premise" crashed the check, and constants left trivial premises (premises.py) (#2673)
+def test_premises_of_any_name_and_of_constants_are_checked():
+    check_premises("program", [symbolic.as_relation("premise > 0")], {"premise": 1})
+    sdfg = ordered_symbols_program()
+    sdfg.add_constant("P", 5)
+    assert program_premises(sdfg) == [symbolic.as_relation("M <= 5")]
+    sdfg.add_constant("P", -1)
+    with pytest.raises(ValueError, match="does not hold for the constants of the program"):
+        check_premises("program", program_premises(sdfg), {"M": -5})
+
+
 if __name__ == "__main__":
     test_a_broken_declared_fact_raises_on_initialize_and_on_every_call()
     test_the_config_switches_the_checks_off()
@@ -169,3 +180,4 @@ if __name__ == "__main__":
     test_a_fact_between_a_signed_and_an_unsigned_symbol_accepts_negative_values()
     test_a_fact_with_a_fraction_is_checked_exactly()
     test_a_nested_fact_is_not_checked_against_the_value_on_entry()
+    test_premises_of_any_name_and_of_constants_are_checked()

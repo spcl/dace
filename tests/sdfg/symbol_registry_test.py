@@ -263,6 +263,25 @@ def test_replacing_a_symbol_folds_roundings_of_integers():
     assert sdfg.arrays["half"].shape == (symbolic.symbol("M"),)
 
 
+# Reproducer (never remove): only the last symbol object of a shape counted (SDFG.add_datadesc) (#2673)
+def test_a_shape_declares_every_symbol_object_in_it():
+    positive = dace.symbol("N", dace.int64, positive=True)
+    sdfg = dace.SDFG("repeated_symbol")
+    sdfg.add_array("A", [positive, dace.symbol("N", dace.int64)], dace.float64)
+    assert sdfg.symbol_repo.predicates == {"N": POSITIVE}
+    with pytest.raises(symbolic.InconsistentPremisesError, match="Use one type"):
+        dace.SDFG("two_types").add_array("A", [positive, dace.symbol("N", dace.int32)], dace.float64)
+
+
+# Reproducer (never remove): validation accepted a negative extent, and ``SDFG.facts`` crashed later (validation.py) (#2673)
+def test_validation_rejects_a_negative_extent():
+    sdfg = dace.SDFG("negative_extent")
+    sdfg.add_array("A", [dace.symbol("N", dace.int64, negative=True)], dace.float64)
+    sdfg.add_state(is_start_block=True)
+    with pytest.raises(InvalidSDFGError, match="Inconsistent facts"):
+        sdfg.validate()
+
+
 if __name__ == "__main__":
     test_replacing_a_symbol_folds_roundings_of_integers()
     test_a_computed_size_brings_no_declaration()
@@ -287,3 +306,5 @@ if __name__ == "__main__":
     test_a_rounding_of_a_float_or_a_fraction_stays()
     test_an_undeclared_shape_symbol_takes_the_dtype_of_its_object()
     test_a_saved_sdfg_lists_its_symbols_for_the_viewer()
+    test_a_shape_declares_every_symbol_object_in_it()
+    test_validation_rejects_a_negative_extent()

@@ -199,7 +199,8 @@ def infer_iteration_symbol_type(*bounds, symbols=None) -> dtypes.typeclass:
     :param symbols: Already-declared symbols, as a mapping from name to dtype.
     :return: The dtype to declare the iteration symbol with.
     """
-    inferred = [_range_bound_type(b, symbols or {}) for b in bounds if b is not None]
+    # A bound over an undeclared name has the default type
+    inferred = [_range_bound_type(b, symbols or {}) or symbolic.DEFAULT_SYMBOL_TYPE for b in bounds if b is not None]
     if not inferred:
         return symbolic.DEFAULT_SYMBOL_TYPE
     return dtypes.result_type_of(inferred[0], *inferred)

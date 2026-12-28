@@ -271,7 +271,7 @@ def _validate_symbol_repo(sdfg: "dace.sdfg.SDFG") -> None:
     if unknown:
         raise InvalidSDFGError(f"The premises use the undeclared names {sorted(unknown)}", sdfg, None)
     try:
-        sdfg.symbol_repo.facts()
+        sdfg.facts()
     except (ValueError, TypeError) as error:
         raise InvalidSDFGError(str(error), sdfg, None) from error
 

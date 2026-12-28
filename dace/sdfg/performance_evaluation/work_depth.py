@@ -25,7 +25,10 @@ from dace.symbolic import (
     Facts,
     Predicate,
     Relation,
+    Truth,
     as_relation,
+    ask,
+    comparison_relation,
     free_symbols_and_functions,
     int_floor,
     predicate_relation,
@@ -76,10 +79,23 @@ def known_facts(sdfg: SDFG, assumptions: Sequence[Relation] = ()) -> Facts:
         for loop in nested.nodes()
         if isinstance(loop, LoopRegion)
     ]
+    integers = {quantity.name for quantity in (*positive, *nonnegative)}
     signs = [predicate_relation(Predicate.POSITIVE, quantity) for quantity in positive]
     signs += [predicate_relation(Predicate.NONNEGATIVE, quantity) for quantity in nonnegative]
     own = sdfg.facts()
-    return Facts((*own.relations, *signs, *assumptions), own.integers)
+    return Facts((*own.relations, *signs, *assumptions), own.integers | integers)
+
+
+def simplify_conditions(expr: sp.Basic, facts: Facts) -> sp.Basic:
+    """``expr`` simplified under the facts, with every comparison in it that they decide replaced by its truth value."""
+    expr = simplify(expr, facts)
+    # An equality may also compare truth values
+    comparisons = [c for c in expr.atoms(sp.Rel) if isinstance(c.lhs, sp.Expr) and isinstance(c.rhs, sp.Expr)]
+    answers = {condition: ask(comparison_relation(condition), facts) for condition in comparisons}
+    decided = {
+        condition: sp.S(truth is Truth.TRUE) for condition, truth in answers.items() if truth is not Truth.UNKNOWN
+    }
+    return simplify(expr.xreplace(decided), facts) if decided else expr
 
 
 def symeval(val, symbols):
@@ -704,7 +720,7 @@ def update_value_map(old, new):
 
 def simplify_work_depth(work: sp.Expr, depth: sp.Expr, facts: Facts) -> tuple[sp.Expr, sp.Expr]:
     """Simplifies a work and a depth under the facts."""
-    return simplify(pystr_to_symbolic(work), facts), simplify(pystr_to_symbolic(depth), facts)
+    return simplify_conditions(pystr_to_symbolic(work), facts), simplify_conditions(pystr_to_symbolic(depth), facts)
 
 
 def control_flow_region_work_depth(
@@ -831,7 +847,7 @@ def control_flow_region_work_depth(
                     d_b = branch_depths[b]
                     ap_best = avg_par_expr_val(best_work, best_depth)
                     ap_b = avg_par_expr_val(w_b, d_b)
-                    is_worse = simplify(ap_b < ap_best, facts)  # lower ratio = worse parallelism
+                    is_worse = simplify_conditions(ap_b < ap_best, facts)  # lower ratio = worse parallelism
                     best_work = sp.Piecewise((w_b, is_worse), (best_work, True))
                     best_depth = sp.Piecewise((d_b, is_worse), (best_depth, True))
 
@@ -931,10 +947,10 @@ def control_flow_region_work_depth(
                         new_avg_par = (cse[0] + n_work) / (cse[1] + n_depth)
                         # we take either old work/depth or new work/depth (or both if we cannot determine which one is greater)
                         depth_map[region] = cse[1] + sp.Piecewise(
-                            (n_depth, simplify(new_avg_par < old_avg_par, facts)), (depth_map[region], True)
+                            (n_depth, simplify_conditions(new_avg_par < old_avg_par, facts)), (depth_map[region], True)
                         )
                         work_map[region] = cse[0] + sp.Piecewise(
-                            (n_work, simplify(new_avg_par < old_avg_par, facts)), (work_map[region], True)
+                            (n_work, simplify_conditions(new_avg_par < old_avg_par, facts)), (work_map[region], True)
                         )
             else:
                 depth_map[region] = n_depth
@@ -1384,19 +1400,19 @@ def analyze_sdfg(
             k,
             v,
         ) in w_d_map.items():
-            w_d_map[k] = (simplify(v[0], facts), simplify(v[1], facts))
+            w_d_map[k] = simplify_work_depth(*v, facts)
     elif analyze_tasklet == get_tasklet_work:
         for (
             k,
             v,
         ) in w_d_map.items():
-            w_d_map[k] = simplify(v[0], facts)
+            w_d_map[k] = simplify_conditions(v[0], facts)
     elif analyze_tasklet == get_tasklet_avg_par:
         for (
             k,
             v,
         ) in w_d_map.items():
-            w_d_map[k] = simplify(v[0] / v[1], facts) if (v[1]) != 0 else 0  # work / depth = avg par
+            w_d_map[k] = simplify_conditions(v[0] / v[1], facts) if (v[1]) != 0 else 0  # work / depth = avg par
 
     result_whole_sdfg = w_d_map[get_uuid(sdfg)]
 

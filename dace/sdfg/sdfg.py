@@ -1170,8 +1170,8 @@ class SDFG(ControlFlowRegion):
         self._symbol_repo.add_relation(relation)
 
     def facts(self) -> symbolic.Facts:
-        """The facts declared for this SDFG's symbols. Every symbol that scales a dimension is nonnegative. Excludes
-        symbols that an interstate edge assigns."""
+        """The facts declared for this SDFG's symbols. Every symbol that scales a dimension is nonnegative. A symbol
+        that an interstate edge assigns only keeps the sign of its unsigned type."""
         own = self._symbol_repo.facts()
         dimensions = {dim for desc in self._arrays.values() for dim in desc.shape if isinstance(dim, sympy.Expr)}
         factors = (dim.as_coeff_Mul() for dim in dimensions)
@@ -1189,10 +1189,8 @@ class SDFG(ControlFlowRegion):
             for name in sorted(scaling)
         ]
         assigned = interstate_bound_names(self)
-        return symbolic.Facts(
-            [relation for relation in (*own.relations, *extents) if not symbolic.relation_names(relation) & assigned],
-            own.integers,
-        )
+        lasting = [r for r in (*own.relations, *extents) if not symbolic.relation_names(r) & assigned]
+        return symbolic.Facts((*lasting, *self._symbol_repo.unsigned_relations()), own.integers)
 
     @property
     def symbol_repo(self) -> SymbolRepo:
@@ -2514,8 +2512,9 @@ class SDFG(ControlFlowRegion):
         # declares it. Other expressions, such as ``N + 1``, declare nothing. A declared symbol keeps its type and
         # gains the predicates of the symbol object.
         others = self._arrays.keys() | self.constants_prop.keys() | bound_names | set(self.arg_names)
-        sizes = {s.name: s.declaration for s in _dimensions_and_strides(datadesc) if type(s) is symbolic.symbol}
-        for size, new in sizes.items():
+        sizes = [s for s in _dimensions_and_strides(datadesc) if type(s) is symbolic.symbol]
+        # Symbol objects with a given type come first
+        for size, new in sorted(((s.name, s.declaration) for s in sizes), key=lambda item: not item[1].explicit):
             if size in others or (size not in self.symbols and size in scope_bound_names(self)):
                 continue
             dtype = self.symbols.get(size, new.dtype)

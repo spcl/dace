@@ -1335,6 +1335,22 @@ def test_roundtrip_keeps_nested_facts_out_of_the_program() -> None:
     assert not program_premises(roundtripped)
 
 
+# Reproducer (never remove): a round trip dropped ``N >= 0`` and turned predicates into relations (schedule tree) (#2673)
+def test_roundtrip_keeps_the_declarations():
+    sdfg = dace.SDFG("declarations")
+    sdfg.add_symbol(dace.symbol("K", dace.int64, positive=True))
+    sdfg.add_symbol(dace.symbol("N", dace.int64, nonnegative=True))
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol_relation("M >= 0")
+    sdfg.add_transient("T", ["K", "N", "M"], dace.float64)
+    sdfg.add_state(is_start_block=True)
+    roundtripped = t2s.from_schedule_tree(sdfg.as_schedule_tree())
+    assert roundtripped.symbol_repo == sdfg.symbol_repo
+
+    tree = tn.ScheduleTreeRoot(name="tree", children=[], symbols={"K": dace.symbol("K", dace.int64, positive=True)})
+    assert t2s.from_schedule_tree(tree).add_symbol(dace.symbol("K", dace.int64, positive=True)) == "K"
+
+
 if __name__ == "__main__":
     test_implicit_inline_and_constants()
     test_name_propagation()
@@ -1388,3 +1404,4 @@ if __name__ == "__main__":
     test_roundtrip_keeps_what_the_program_checks_on_entry()
     test_roundtrip_filters_only_descriptor_facts()
     test_roundtrip_keeps_nested_facts_out_of_the_program()
+    test_roundtrip_keeps_the_declarations()

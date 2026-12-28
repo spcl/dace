@@ -380,6 +380,56 @@ def test_a_premise_ends_at_a_loop_that_updates_the_symbol_in_place():
     assert symbolic.ask(positive, sdfg.facts()) is symbolic.Truth.UNKNOWN
 
 
+# Reproducer (never remove): a truncated division proved a premise of a nested SDFG (NestedSDFG.validate_premises) (#2673)
+def test_a_division_proves_no_nested_premise():
+    outer = nested_with_positive_k("N / 2")
+    outer.add_symbol_relation("N > 0")
+    with pytest.raises(dace.sdfg.InvalidSDFGError, match='the value "N/2" of "k" proves nothing'):
+        outer.validate()
+
+
+# Reproducer (never remove): an unsigned symbol accepted ``-1`` (NestedSDFG.validate_mapped_types) (#2673)
+def test_an_unsigned_nested_symbol_rejects_a_negative_value():
+    outer = nested_with_positive_k("-1")
+    [inner] = [sdfg for sdfg in outer.all_sdfgs_recursive() if sdfg is not outer]
+    inner.remove_symbol("k")
+    inner.add_symbol("k", dace.uint64)
+    inner.parent_nsdfg_node.symbol_mapping["k"] = "-1"
+    with pytest.raises(dace.sdfg.InvalidSDFGError, match='has the type uint64_t, but its value "-1" needs int'):
+        outer.validate()
+
+
+# Reproducer (never remove): C++ divided a floating-point symbol without truncating it (NestedSDFG.validate_mapped_types) (#2673)
+def test_a_nested_symbol_rejects_an_integer_division_of_a_floating_point_symbol():
+    outer = nested_with_positive_k("int_floor(x, 2)")
+    outer.add_symbol("x", dace.float64)
+    with pytest.raises(dace.sdfg.InvalidSDFGError, match="divides the floating-point symbols"):
+        outer.validate()
+
+
+# Reproducer (never remove): a map whose bound reads a hidden outer name looked unreachable (SymbolResolver) (#2673)
+def test_a_map_bound_reads_the_outer_name_it_hides():
+    sdfg = dace.SDFG("facts_at_hidden_name")
+    sdfg.add_symbol("N", dace.int64)
+    state = sdfg.add_state(is_start_block=True)
+    outer, _ = state.add_map("outer", {"i": "0:N", "j": "0:N"})
+    entry, _ = state.add_map("inner", {"i": "j + 1:N", "j": "0:i", "k": "k:N"})
+    state.add_nedge(outer, entry, dace.Memlet())
+    node = state.add_tasklet("t", {}, {}, "pass")
+    state.add_nedge(entry, node, dace.Memlet())
+    facts = SymbolResolver().facts_at(state, node)
+    # The bound of the second parameter reads the first parameter of the same map
+    assert facts.reachable and set(facts.relations) == {le("0", "j"), le("j", "i - 1")}
+
+
+# Reproducer (never remove): an unsigned symbol that an edge assigns lost its sign (SDFG.facts) (#2673)
+def test_an_assigned_unsigned_symbol_stays_nonnegative():
+    sdfg = dace.SDFG("facts_at_assigned_unsigned")
+    sdfg.add_symbol("U", dace.uint32)
+    second = sdfg.add_state_after(sdfg.add_state(is_start_block=True), assignments={"U": "U + 1"})
+    assert symbolic.ask(le("0", "U"), SymbolResolver().facts_at(second)) is symbolic.Truth.TRUE
+
+
 if __name__ == "__main__":
     test_a_premise_ends_at_a_loop_that_updates_the_symbol_in_place()
     test_a_truncated_start_bounds_no_iterator("loop", "N / 2 * 2")
@@ -426,3 +476,8 @@ if __name__ == "__main__":
     test_a_condition_is_no_provable_expression("la is not None")
     test_the_start_block_trusts_no_assignment_of_a_back_edge()
     test_an_assigned_division_is_no_exact_fact()
+    test_a_division_proves_no_nested_premise()
+    test_an_unsigned_nested_symbol_rejects_a_negative_value()
+    test_a_nested_symbol_rejects_an_integer_division_of_a_floating_point_symbol()
+    test_a_map_bound_reads_the_outer_name_it_hides()
+    test_an_assigned_unsigned_symbol_stays_nonnegative()

@@ -589,6 +589,23 @@ def test_unknown_depth_of_a_nested_library_node_stays_positive():
     assert result == (dace.symbol("ger_work"), dace.symbol("ger_depth"))
 
 
+# Reproducer (never remove): assumptions no longer decided comparisons (work_depth.py) (#2673)
+@pytest.mark.parametrize("assumption, avg_par, work", [("N>M", M, N), ("M>N", N, M)])
+def test_assumptions_decide_comparisons(assumption: str, avg_par: sp.Expr, work: sp.Expr):
+    @dace.program
+    def larger_branch(x: dace.float64[N], y: dace.float64[M]):
+        if N > M:
+            for i in dace.map[0:N]:
+                x[i] = x[i] + 1
+        else:
+            for i in dace.map[0:M]:
+                y[i] = y[i] + 1
+
+    sdfg = larger_branch.to_sdfg()
+    assert analyze_sdfg(sdfg, {}, get_tasklet_avg_par, [assumption]) == avg_par
+    assert analyze_sdfg(sdfg, {}, get_tasklet_work_depth, [assumption], detailed_analysis=True) == (work, 1)
+
+
 if __name__ == "__main__":
     test_map_write_conflict_work(False)
     test_map_write_conflict_work(True)
@@ -607,3 +624,5 @@ if __name__ == "__main__":
     test_depth_counter_vs_work_counter()
     test_equality_assumptions_evaluate_the_result()
     test_unknown_depth_of_a_nested_library_node_stays_positive()
+    test_assumptions_decide_comparisons("N>M", M, N)
+    test_assumptions_decide_comparisons("M>N", N, M)

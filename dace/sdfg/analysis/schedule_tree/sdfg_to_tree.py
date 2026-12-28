@@ -821,6 +821,7 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
     relations = sdfg.facts().relations
     stree.containers = sdfg.arrays
     stree.symbols = dict(sdfg.symbols)
+    stree.symbol_repo = sdfg.symbol_repo
     stree.constants = sdfg.constants_prop
     stree.callback_mapping = dict(sdfg.callback_mapping)
     stree.arg_names = list(sdfg.arg_names)

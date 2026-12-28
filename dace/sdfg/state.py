@@ -2964,9 +2964,11 @@ class SymbolResolver:
         """What is known inside the scope of ``entry``, given what is known around it."""
         ranges = []
         if isinstance(entry, nd.MapEntry):
-            for name, bounds in zip(entry.map.params, entry.map.range.ranges):
+            for index, (name, bounds) in enumerate(zip(entry.map.params, entry.map.range.ranges)):
                 exact = [symbolic.provable_expression(bound) for bound in bounds[:3]]
-                if None not in exact:
+                # In a bound, this parameter and the ones after it still name outer symbols
+                hidden = set(entry.map.params[index:])
+                if None not in exact and hidden.isdisjoint(str(s) for bound in exact for s in bound.free_symbols):
                     ranges.append((name, *exact))
         types = entry.new_symbols(state.sdfg, state, self.defined_at(state, entry))
         return facts_inside(around, types, ranges)

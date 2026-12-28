@@ -83,6 +83,14 @@ class SymbolRepo:
         signs = [r for name, ps in self.predicates.items() for r in predicate_relations(ps, symbolic.symbol(name))]
         return [*signs, *self.relations]
 
+    def unsigned_relations(self) -> list[Relation]:
+        """The signs that unsigned types give. They hold for every value of a name."""
+        return [
+            predicate_relation(Predicate.NONNEGATIVE, symbolic.symbol(name))
+            for name, dtype in self.types.items()
+            if dtype in UNSIGNED_TYPES
+        ]
+
     def facts(self) -> Facts:
         """The declared facts. Unsigned types imply nonnegative names.
 
@@ -93,12 +101,7 @@ class SymbolRepo:
         for relation in self.relations:
             if relation.kind is RelationKind.DIVIDES and not relation_names(relation) <= integers:
                 raise TypeError(f"Divisibility relations require integer symbols: {relation_text(relation)}")
-        unsigned = [
-            predicate_relation(Predicate.NONNEGATIVE, symbolic.symbol(name))
-            for name, dtype in self.types.items()
-            if dtype in UNSIGNED_TYPES
-        ]
-        return Facts((*unsigned, *self.declared_relations()), integers)
+        return Facts((*self.unsigned_relations(), *self.declared_relations()), integers)
 
     def connected_to(self, names: Iterable[str]) -> "SymbolRepo":
         """The declarations that ``names`` reach through shared names in relations."""

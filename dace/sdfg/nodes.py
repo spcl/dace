@@ -39,7 +39,7 @@ from dace.properties import (
 )
 from dace.sdfg import graph
 from dace.sdfg import tasklet_validation as tval
-from dace.sdfg.symbol_repo import holds_integer, is_narrower
+from dace.sdfg.symbol_repo import holds_integer, is_integer_type, is_narrower
 from dace.sdfg.type_inference import infer_expr_type, infer_iteration_symbol_type, infer_types
 from dace.symbolic import issymbolic, pystr_to_symbolic
 
@@ -1032,27 +1032,51 @@ class NestedSDFG(CodeNode):
         outer_types = {**containers, **symbols.defined_at(state, self), **_constant_types(state.sdfg)}
         for name, value in self.symbol_mapping.items():
             declared, number = self.sdfg.symbols.get(name), pystr_to_symbolic(value)
+            if number.has(dace.symbolic.int_floor, dace.symbolic.CMod):
+                floating = sorted(str(s) for s in number.free_symbols if outer_types.get(str(s)) in dtypes.FLOAT_TYPES)
+                if floating:
+                    raise ValueError(
+                        f'The value "{value}" of "{name}" in {self.label} divides the floating-point symbols {floating} '
+                        f"as integers. Compute it in a tasklet, or use integer symbols."
+                    )
             if number.is_number and (not number.is_Integer or holds_integer(declared, int(number))):
                 continue
             needed = infer_iteration_symbol_type(value, symbols=outer_types)
-            if is_narrower(declared, needed):
+            # An integer type of the same size may not hold a number either: ``-1`` in an unsigned type
+            if is_narrower(declared, needed) or (number.is_Integer and is_integer_type(declared)):
                 raise ValueError(
                     f'Symbol "{name}" of {self.label} has the type {declared}, but its value "{value}" needs {needed}. '
                     f"Declare it as {needed} in the nested SDFG."
                 )
 
+    def provable_value(self, name: str, value: Any) -> sp.Expr | None:
+        """The value of a mapped symbol as an expression to reason about, or None if the program may compute another
+        number."""
+        number = pystr_to_symbolic(value)
+        if number.is_Float and self.sdfg.symbols.get(name) in dtypes.FLOAT_TYPES:
+            return number
+        return dace.symbolic.provable_expression(value)
+
     def validate_premises(self, state: "dace.sdfg.SDFGState", symbols: "dace.sdfg.state.SymbolResolver") -> None:
         """Raises ``ValueError`` if a premise of the nested SDFG is not provable here. Accepts any premise where no execution
         reaches the node."""
         premises = self.sdfg.symbol_repo.declared_relations()
-        mapped = {name: pystr_to_symbolic(value) for name, value in self.symbol_mapping.items()}
-        checked = [r for r in premises if dace.symbolic.relation_names(r) <= mapped.keys()]
+        checked = [r for r in premises if dace.symbolic.relation_names(r) <= self.symbol_mapping.keys()]
         if not checked:
             return
         facts = symbols.facts_at(state, self)
         if not facts.reachable:
             return
         for relation in checked:
+            values = {name: self.symbol_mapping[name] for name in sorted(dace.symbolic.relation_names(relation))}
+            mapped = {name: self.provable_value(name, value) for name, value in values.items()}
+            for name, value in values.items():
+                if mapped[name] is None:
+                    raise ValueError(
+                        f'{self.label} needs {dace.symbolic.relation_text(relation)}, but the value "{value}" of '
+                        f'"{name}" proves nothing: only integer arithmetic without "/" does. Write an integer division '
+                        f'as "//", or assign the value to a symbol and declare the premise on that symbol.'
+                    )
             outer = relation.replaced(mapped)
             if dace.symbolic.holds(outer, facts):
                 continue
@@ -1179,7 +1203,7 @@ class MapEntry(EntryNode):
         # Add map params
         known = {**symbols, **_constant_types(sdfg), **result}
         for p, rng in zip(self._map.params, self._map.range):
-            result[p] = infer_iteration_symbol_type(rng[0], rng[1], symbols=known)
+            known[p] = result[p] = infer_iteration_symbol_type(rng[0], rng[1], symbols=known)
 
         return result
 

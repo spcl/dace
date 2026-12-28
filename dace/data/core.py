@@ -1149,9 +1149,9 @@ class Structure(Data):
                 fields_and_types[k] = v.dtype
             elif isinstance(v, dtypes.typeclass):
                 fields_and_types[k] = v
-            elif isinstance(v, (sp.Basic, symbolic.SymExpr)):
+            elif isinstance(v, symbolic.symbol):
                 symbols |= v.free_symbols
-                fields_and_types[k] = v.declaration.dtype if isinstance(v, symbolic.symbol) else symbolic.symtype(v, {})
+                fields_and_types[k] = v.declaration.dtype
             elif isinstance(v, (int, np.integer)):
                 fields_and_types[k] = dtypes.typeclass(type(v))
             else:

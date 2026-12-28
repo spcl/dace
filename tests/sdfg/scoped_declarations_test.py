@@ -5,6 +5,7 @@ import dace
 from dace import symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.type_inference import infer_iteration_symbol_type
 from dace.sdfg.utils import inline_control_flow_regions
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.loop_unroll import LoopUnroll
@@ -128,6 +129,17 @@ def test_loading_an_old_file_drops_listed_iterators():
     assert "i" not in loaded.symbols
 
 
+# Reproducer (never remove): an undeclared bound gave an iterator no type, and a bound over an earlier parameter
+# of the same map gave the default type (type_inference.py, nodes.py) (#2673)
+def test_every_iterator_has_a_type():
+    assert infer_iteration_symbol_type("N", symbols={}) == dace.int32
+    sdfg = dace.SDFG("triangular_map")
+    sdfg.add_symbol("N", dace.int64)
+    state = sdfg.add_state(is_start_block=True)
+    entry, _ = state.add_map("m", {"i": "0:N", "j": "0:i"})
+    assert entry.new_symbols(sdfg, state, sdfg.symbols) == {"i": dace.int64, "j": dace.int64}
+
+
 if __name__ == "__main__":
     test_unrolling_keeps_the_declarations_of_inner_loops()
     test_an_assigned_name_takes_the_type_of_its_value_or_the_default()
@@ -135,3 +147,4 @@ if __name__ == "__main__":
     test_a_nested_sdfg_takes_the_types_of_its_parent()
     test_the_type_of_an_iterator_follows_its_range()
     test_loading_an_old_file_drops_listed_iterators()
+    test_every_iterator_has_a_type()
