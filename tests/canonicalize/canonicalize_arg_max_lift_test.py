@@ -2374,5 +2374,25 @@ def test_a_seed_read_from_an_array_overwritten_before_the_loop_is_refused():
     assert out[0] == want_value and idx[0] == want_index
 
 
+@dace.program
+def abs_max_from_its_first_element(a: dace.float64[N], out: dace.float64[1]):
+    m = abs(a[0])
+    for i in range(1, N):
+        if abs(a[i]) > m:
+            m = abs(a[i])
+    out[0] = m
+
+
+# Reproducer (never remove): the fold started at the most negative value and dropped a NaN seed
+# (canonicalize review argmax-contraction-0)
+def test_an_abs_maximum_keeps_a_nan_in_its_first_element():
+    sdfg = abs_max_from_its_first_element.to_sdfg(simplify=True)
+    canonicalize(sdfg)
+    a = np.array([np.nan, 3, 2, 5, 0, 1, 2, 1.0])
+    out = np.zeros(1)
+    sdfg(a=a, out=out, N=len(a))
+    assert np.isnan(out[0])
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

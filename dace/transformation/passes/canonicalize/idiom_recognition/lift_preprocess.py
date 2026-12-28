@@ -96,7 +96,8 @@ def fuse_body_states(loop: LoopRegion) -> int:
             if len(outs) != 1:
                 continue
             e = outs[0]
-            if e.data is None:
+            # merge_state_into drops the edge, so it may carry nothing
+            if e.data.assignments or not e.data.is_unconditional():
                 continue
             s2 = e.dst
             if not isinstance(s2, SDFGState):

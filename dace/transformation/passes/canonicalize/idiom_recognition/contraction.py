@@ -660,6 +660,9 @@ def product_scale(tasklet: nodes.Tasklet) -> sympy.Basic | None:
         ratio = symbolic.simplify(expr / expected)
     except (TypeError, ValueError, ZeroDivisionError):
         return None
+    # A repeated factor leaves its connector in the ratio (``a * a * b``): a name of the tasklet only, no coefficient
+    if {str(s) for s in as_basic(ratio).free_symbols} & tasklet.in_connectors.keys():
+        return None
     return ratio if as_basic(ratio).is_Number or isinstance(ratio, symbolic.symbol) else None
 
 

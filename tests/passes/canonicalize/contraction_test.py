@@ -376,6 +376,30 @@ def test_sum_of_products_has_two_specs() -> None:
     assert isinstance(found, list) and len(found) == 2
 
 
+@dace.program
+def repeated_factor(A: dace.float64[N, M], B: dace.float64[M, N], C: dace.float64[N, N]):
+    for i in range(N):
+        for j in range(N):
+            for k in range(M):
+                with dace.tasklet:
+                    a << A[i, k]
+                    b << B[k, j]
+                    o = a * a * b
+                    o >> C(1, lambda x, y: x + y)[i, j]
+
+
+# Reproducer (never remove): a connector repeated in a product became the Einsum's alpha, an undeclared symbol
+# (canonicalize review argmax-contraction-1)
+def test_a_repeated_factor_is_no_coefficient():
+    sdfg = repeated_factor.to_sdfg()
+    canonicalize(sdfg)
+    sdfg.validate()
+    rng = np.random.default_rng(0)
+    A, B, C = rng.random((4, 3)), rng.random((3, 4)), np.zeros((4, 4))
+    sdfg(A=A, B=B, C=C, N=4, M=3)
+    assert np.allclose(C, (A * A) @ B)
+
+
 if __name__ == "__main__":
     test_scalar_loop_matmul_is_a_contraction()
     test_scalar_loop_alpha_folds_into_alpha()
@@ -396,3 +420,4 @@ if __name__ == "__main__":
     test_sum_of_products_has_two_specs()
     test_an_epilogue_beside_the_accumulation_is_not_dropped()
     test_an_ordering_only_edge_in_the_epilogue_still_lifts()
+    test_a_repeated_factor_is_no_coefficient()

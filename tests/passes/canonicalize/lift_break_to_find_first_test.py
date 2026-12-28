@@ -471,6 +471,29 @@ def test_pure_expansion_still_declares_a_symbol_only_the_descriptor_names():
     nsdfg.validate()
 
 
+@dace.program
+def threshold_picked_under_a_guard(a: dace.int64[N], b: dace.int64[N], idx: dace.int64[N], out: dace.int64[1]):
+    for i in range(N):
+        k = idx[i]
+        if b[i] > 0:
+            k = idx[k]
+        if a[i] > k:
+            out[0] = i
+            break
+
+
+# Reproducer (never remove): the search used the value ``k`` had before the guard reassigned it
+# (canonicalize review carried-masked-1)
+def test_a_symbol_a_block_of_the_body_reassigns_keeps_the_loop():
+    a, b, idx = np.zeros(16, np.int64), np.ones(16, np.int64), np.zeros(16, np.int64)
+    a[5], a[9], idx[0] = 3, 2000, 10
+    sdfg = threshold_picked_under_a_guard.to_sdfg(simplify=False)
+    canonicalize(sdfg)
+    out = np.full(1, -1)
+    sdfg(a=a, b=b, idx=idx, out=out, N=16)
+    assert out[0] == 9
+
+
 if __name__ == "__main__":
     test_a_guard_scalar_written_twice_is_not_resolved_to_its_first_source()
     test_capture_finds_the_first_hit_and_runs_the_effect_once(17)
@@ -504,3 +527,4 @@ if __name__ == "__main__":
     test_predicate_builder_rejects_zero_divisors_and_unsafe_calls()
     test_pure_expansion_takes_the_parent_dtype_not_the_descriptor_default()
     test_pure_expansion_still_declares_a_symbol_only_the_descriptor_names()
+    test_a_symbol_a_block_of_the_body_reassigns_keeps_the_loop()

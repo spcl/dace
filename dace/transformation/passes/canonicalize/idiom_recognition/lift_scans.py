@@ -926,6 +926,13 @@ def scan_fission_plans(state, loop, owner, loop_var, symbol_lifted):
     return fission
 
 
+def bound_in_body(loop: LoopRegion, *exprs: Any) -> bool:
+    """Whether one of ``exprs`` reads a symbol ``loop`` assigns: its value is one iteration's, so it can neither index
+    nor offset what the code around the loop accesses."""
+    bound = loop_analysis.interstate_assigned(loop)
+    return any(str(sym) in bound for expr in exprs for sym in as_basic(expr).free_symbols)
+
+
 def _match_all(loop: LoopRegion, sdfg: SDFG, allow_multi_slot: bool = False) -> list[_Scan]:
     """Match every independent scan recurrence; refuse unless every loop-carried array matches (partial scans are unsafe)."""
     start = loop_analysis.get_init_assignment(loop)
@@ -977,10 +984,8 @@ def _match_all(loop: LoopRegion, sdfg: SDFG, allow_multi_slot: bool = False) -> 
     if any(s.inner_loop is not None and (s.coef != 1 or s.scan_stride != 1) for s in matched):
         return []
     # An index bound inside the body changes per iteration: it is no fixed slot of a scan
-    bound = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
     for info in matched:
-        indices = [info.k_w, info.k_r, *(expr for _, expr in info.other_indices)]
-        if bound & {str(sym) for expr in indices for sym in as_basic(expr).free_symbols}:
+        if bound_in_body(loop, info.k_w, info.k_r, *(expr for _, expr in info.other_indices)):
             return []
 
     # Body may write only the carriers we matched. Any other non-transient write
@@ -1266,6 +1271,12 @@ def _acc_used_outside_body(sdfg: SDFG, acc_name: str, body_state: SDFGState) -> 
             for rhs in (ise.data.assignments or {}).values():
                 if acc_name in str(rhs):
                     return True
+        # Branch conditions and loop headers read containers too
+        for block in sd.all_control_flow_blocks():
+            if not isinstance(block, SDFGState) and any(
+                acc_name in {str(s) for s in code.get_free_symbols()} for code in block.get_meta_codeblocks()
+            ):
+                return True
     return False
 
 
@@ -1762,6 +1773,8 @@ def direct_scan_source(loop: LoopRegion, info: _Scan, sdfg: SDFG) -> ScanSource 
         name, subset = _resolve_input(state, delta_edges[0])
     if name is None or name == info.out_name or subset is None:
         return None
+    if bound_in_body(loop, *(side for begin, end, _ in subset.ranges for side in (begin, end))):
+        return None
     desc = sdfg.arrays[name]
     if type(desc) is not data.Array or desc.may_alias or block_writes(loop, name):
         return None
@@ -1872,8 +1885,6 @@ def _multi_slot_liftable(matched: list[_Scan]) -> bool:
 def _rewrite_multi_slot(parent: ControlFlowRegion, loop: LoopRegion, matched: list[_Scan], sdfg: SDFG):
     """One delta-build Scan plus seed-add per independent slot sharing the loop body."""
 
-    out_name = matched[0].out_name
-    out_desc = sdfg.arrays[out_name]
     trip = _trip(matched[0].iter_start, matched[0].iter_end, SymbolResolver().facts_at(parent))
 
     slots: list[tuple] = []
@@ -1881,17 +1892,18 @@ def _rewrite_multi_slot(parent: ControlFlowRegion, loop: LoopRegion, matched: li
         # Walk forward from this slot's scan-update tasklet to its write access.
         chain = _collect_output_chain(info.body_state, info.scan_update_tasklet, info.out_conn)
         write_an = chain[-1] if chain else None
+        dtype = sdfg.arrays[info.out_name].dtype
         delta_buf, _ = sdfg.add_array(
-            f"{_DELTA_BUF_PREFIX}{out_name}", [trip], out_desc.dtype, transient=True, find_new_name=True
+            f"{_DELTA_BUF_PREFIX}{info.out_name}", [trip], dtype, transient=True, find_new_name=True
         )
         _mutate_body_to_delta_buffer(info, delta_buf, write_an=write_an)
         slots.append((info, delta_buf))
 
-    # The body is now a pure delta-build; slots sharing an op ride one multi-chain Scan, mixed ops split by op.
+    # The body is now a pure delta-build; slots sharing carrier and op ride one multi-chain Scan.
     out_edges = list(parent.out_edges(loop))
-    groups: dict[ScanOp, list[tuple]] = {}
+    groups: dict[tuple[str, ScanOp], list[tuple]] = {}
     for info, delta_buf in slots:
-        groups.setdefault(info.op, []).append((info, delta_buf))
+        groups.setdefault((info.out_name, info.op), []).append((info, delta_buf))
     prev: ControlFlowBlock = loop
     for group in groups.values():
         s_scan = parent.add_state(loop.label + "_scan")
@@ -2381,7 +2393,7 @@ def _build_subset(desc: data.Array, scan_axis: int, scan_expr, other_indices: li
 
 
 def _emit_multi_chain_scan(state: SDFGState, sdfg: SDFG, group: list[tuple], trip: Any):
-    """One multi-chain Scan for same-op slots sharing the body."""
+    """One multi-chain Scan for the same-op slots of one carrier."""
     node = Scan(name=f"{state.label}_op", op=group[0][0].op, exclusive=False, chains=len(group))
     state.add_node(node)
     out_write = state.add_write(group[0][0].out_name)
@@ -2511,7 +2523,7 @@ def match_affine_scan(loop: LoopRegion, sdfg: SDFG) -> _AffineScan | None:
     if write_edge is None or not isinstance(write_edge.dst, nodes.AccessNode):
         return None
     write_axis, k_w, write_others, write_coef = classify_subset(write_edge.data.subset, loop_var)
-    if write_axis != 0 or write_coef not in (1, -1) or write_others:
+    if write_axis != 0 or write_coef not in (1, -1) or write_others or bound_in_body(loop, k_w):
         return None
 
     walked = value_walk(state, sdfg, write_edge, out_name, loop_var, k_w, 2, write_coef)
@@ -2522,6 +2534,8 @@ def match_affine_scan(loop: LoopRegion, sdfg: SDFG) -> _AffineScan | None:
     if split is None:
         return None
     coef_code, coef2_code, delta_code, k_r, den_code = split
+    if bound_in_body(loop, k_r):
+        return None
     stride = symbolic.simplify(write_coef * (k_w - k_r))
     # A reverse sweep lifts at carry distance 1 and first order only
     if write_coef == -1 and (coef2_code is not None or stride != 1):
@@ -2606,12 +2620,14 @@ def carrier_slices(loop: LoopRegion, sdfg: SDFG) -> list[tuple[str, OrderedSet]]
         for earlier in order[:position]:
             if not reads_only_finished(state, slices[name], earlier, stores[earlier], loop_var):
                 return None
-    shared = [
-        n.data
-        for n in covered
-        if isinstance(n, nodes.AccessNode) and is_written(state, n) and sum(n in p for p in slices.values()) > 1
-    ]
-    if any(not sdfg.arrays[d].transient or _acc_used_outside_body(sdfg, d, state) for d in shared):
+    written = [n for n in covered if isinstance(n, nodes.AccessNode) and is_written(state, n)]
+    # A carried array stored in two slices, or a transient whose value the code around the loop reads under this name
+    if any(
+        _acc_used_outside_body(sdfg, n.data, state)
+        if sdfg.arrays[n.data].transient
+        else sum(n in p for p in slices.values()) > 1
+        for n in written
+    ):
         return None
     return [(name, slices[name]) for name in order]
 
@@ -2643,8 +2659,10 @@ def attach_carrier_pieces(
     parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, slices: list[tuple[str, OrderedSet]]
 ) -> list[LoopRegion]:
     """Add to ``parent`` one copy of ``loop`` per slice, each keeping only that slice's nodes and computing its
-    transients under names of its own, so that each is private to its loop."""
+    transients under names of its own, so that each is private to its loop. A transient the body only reads holds
+    values from before the loop and keeps its name."""
     position = {node: i for i, node in enumerate(loop.start_block.nodes())}
+    written = {n.data for n in loop.start_block.data_nodes() if is_written(loop.start_block, n)}
     pieces = []
     # Each slice, in dependence order: a copy of the loop keeping only that slice's nodes
     for name, part in slices:
@@ -2653,8 +2671,10 @@ def attach_carrier_pieces(
         body = piece.start_block
         body.remove_nodes_from([n for i, n in enumerate(body.nodes()) if i not in kept])
         private = {}
-        # Each transient the piece keeps: a fresh name for it
-        for container in sorted({n.data for n in body.data_nodes() if sdfg.arrays[n.data].transient}):
+        # Each transient the piece computes: a fresh name for it
+        for container in sorted(
+            {n.data for n in body.data_nodes() if n.data in written and sdfg.arrays[n.data].transient}
+        ):
             private[container] = sdfg.add_datadesc(container, copy.deepcopy(sdfg.arrays[container]), find_new_name=True)
         parent.add_node(piece, ensure_unique_name=True)
         body.replace_dict(private)
@@ -2805,7 +2825,7 @@ def direct_operand(info: "_AffineScan", code: str, sdfg: SDFG) -> tuple[str, Any
     loop = info.body_state.parent_graph
     assert isinstance(loop, LoopRegion)
     axis, offset, others, coef = classify_subset(subset, loop.loop_variable)
-    if axis != 0 or coef != 1 or others or offset is None:
+    if axis != 0 or coef != 1 or others or offset is None or bound_in_body(loop, offset):
         return None
     return name, offset
 

@@ -564,7 +564,15 @@ class FindFirstLift:
             return False
         # A symbol the body assigns but the test reads unbound would be read at its value before the loop.
         body_assigned = {name for e in match.loop.edges() for name in e.data.assignments}
-        if match.symbols & body_assigned:
+        # One inside a block of the body also overrides a binding: the predicate cannot hold either value
+        top = {id(e) for e in (*match.loop.edges(), *match.effect.all_interstate_edges())}
+        nested = {name for e in match.loop.all_interstate_edges() if id(e) not in top for name in e.data.assignments}
+        nested.update(
+            r.loop_variable
+            for r in match.loop.all_control_flow_regions()
+            if isinstance(r, LoopRegion) and r is not match.loop
+        )
+        if match.symbols & (body_assigned | nested) or bindings.keys() & nested:
             return False
         if match.last:
             # The reversed index reads the loop bounds

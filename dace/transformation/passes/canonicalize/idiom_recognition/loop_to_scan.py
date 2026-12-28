@@ -68,10 +68,12 @@ from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import
     _same_other_indices,
     _Scan,
     _trip,
+    bound_in_body,
     contiguous_scan_span,
     descend_to_content_state_candidates,
     element_parameter,
     match_carrier_slots,
+    prune_dead_producers,
 )
 
 
@@ -88,7 +90,9 @@ class _CompositeBodyScan(NamedTuple):
     carry_copy_carry_anchor: nodes.Node
     carry_copy_in_conn: str
     carry_copy_out_conn: str
-    accumulate_states: list[SDFGState] = []
+    #: The loop of the composite body whose variable is the carrier's vector axis.
+    inner_loop: LoopRegion
+    accumulate_states: list[SDFGState]
 
 
 class _ScalarCarryScan(NamedTuple):
@@ -465,6 +469,9 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
         # Accumulates must share the carry-copy's other indices and axis.
         if not all(_same_other_indices(s[3], w_others) and s[2] == w_axis for s in accumulates):
             continue
+        inner_loop = find_composite_inner_loop(loop, cc_state, w_others)
+        if inner_loop is None:
+            continue
         # The accumulates keep adding onto the slot, but into the delta buffer: its other reads would see the delta.
         if _read_survives_rewrite(loop, sdfg, {carrier}, [s[7] for s in sites]):
             continue
@@ -479,6 +486,7 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
             carry_copy_carry_anchor=cc_anchor,
             carry_copy_in_conn=cc_in_conn,
             carry_copy_out_conn=cc_out_conn,
+            inner_loop=inner_loop,
             accumulate_states=[s[0] for s in accumulates],
         )
     return None
@@ -487,11 +495,9 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
 def _rewrite_composite_body(parent: ControlFlowRegion, loop: LoopRegion, info: _CompositeBodyScan, sdfg: SDFG) -> bool:
     """Rewrite composite body into delta buffer plus Scan and seed-add."""
 
-    # Inner loop is the enclosing LoopRegion owning the index used by the carrier's other axes.
-    inner_info = _find_composite_inner_loop_range(info)
-    if inner_info is None:
-        return False
-    inner_var, inner_start, inner_end = inner_info
+    inner_var = info.inner_loop.loop_variable
+    inner_start = loop_analysis.get_init_assignment(info.inner_loop)
+    inner_end = loop_analysis.get_loop_end(info.inner_loop)
     inner_size = symbolic.simplify(as_expr(inner_end) - as_expr(inner_start) + 1)
 
     out_desc = sdfg.arrays[info.out_name]
@@ -551,21 +557,23 @@ def _rewrite_composite_body(parent: ControlFlowRegion, loop: LoopRegion, info: _
     return True
 
 
-def _find_composite_inner_loop_range(info: _CompositeBodyScan):
-    """Inner-loop range covering the composite carrier writes."""
-    other_syms = set()
-    for _axis, expr in info.other_indices:
-        for s in symbolic.pystr_to_symbolic(str(expr)).free_symbols:
-            other_syms.add(str(s))
-    cur = info.carry_copy_state.parent_graph
-    while cur is not None:
-        if isinstance(cur, LoopRegion) and cur.loop_variable in other_syms:
-            start = loop_analysis.get_init_assignment(cur)
-            end = loop_analysis.get_loop_end(cur)
-            stride = loop_analysis.get_loop_stride(cur)
-            if start is not None and end is not None and stride == 1:
-                return cur.loop_variable, start, end
-        cur = cur.parent_graph
+def find_composite_inner_loop(loop: LoopRegion, state: SDFGState, other_indices: list[Any]) -> LoopRegion | None:
+    """The unit-stride loop between ``loop`` and ``state`` whose variable is the one carrier axis that moves inside
+    ``loop``, with bounds that do not; ``None`` when any other axis moves too."""
+    moving = loop_analysis.assigned_symbols(loop) | {loop.loop_variable}
+    varying = [
+        str(as_basic(expr)) for _, expr in other_indices if moving & {str(s) for s in as_basic(expr).free_symbols}
+    ]
+    for inner in loop_analysis.enclosing_loops(state, stop=loop):
+        if varying != [inner.loop_variable]:
+            continue
+        start = loop_analysis.get_init_assignment(inner)
+        end = loop_analysis.get_loop_end(inner)
+        if start is None or end is None or loop_analysis.get_loop_stride(inner) != 1:
+            return None
+        if moving & {str(s) for bound in (start, end) for s in as_basic(bound).free_symbols}:
+            return None
+        return inner
     return None
 
 
@@ -586,19 +594,7 @@ def _composite_replace_carry_copy(
         return False
     write_in = write_in_edges[0]
     state.remove_edge(write_in)
-    # Prune the orphaned carry-read chain back through transients.
-    src = write_in.src
-    if isinstance(src, nodes.Tasklet):
-        state.remove_node(src)  # the removal cascades to everything feeding the tasklet
-    while isinstance(src, nodes.AccessNode):
-        if state.out_degree(src) > 0:
-            break
-        ins = list(state.in_edges(src))
-        next_src = ins[0].src if len(ins) == 1 else None
-        for ie in ins:
-            state.remove_edge(ie)
-        state.remove_node(src)
-        src = next_src
+    prune_dead_producers(state, [write_in.src])
     # Replace the old write AccessNode with a zero emit into delta_buf[outer, inner].
     state.remove_node(write_an)
     outer_idx = symbolic.simplify(symbolic.pystr_to_symbolic(outer_var) - info.iter_start)
@@ -667,6 +663,12 @@ def _match_scalar_carry(loop: LoopRegion, sdfg: SDFG) -> _ScalarCarryScan | None
     if len(candidates) != 1:
         return None
     info = candidates[0]
+    # The rewrite drops the loop, its assignments included: no index may use one, and nothing outside may read one
+    indices = [info.delta_offset, info.out_offset]
+    indices += [expr for _, expr in (*info.delta_other_indices, *info.out_other_indices)]
+    bound = loop_analysis.interstate_assigned(loop)
+    if bound_in_body(loop, *indices) or loop_analysis.read_outside(sdfg, loop, bound, set()):
+        return None
 
     # 2. Body must not write any non-transient array other than ``info.out_name``. The rewrite drops the loop, so a
     # transient it fills besides the scan is lost too, unless nothing reads it afterwards.
@@ -754,6 +756,10 @@ def _match_one_scalar_carry(
         return None
     delta_name, delta_axis, delta_offset, delta_others = delta_info
     if delta_others is None:
+        return None
+    # An integer accumulator truncates after every step: summing truncated deltas is another value
+    integral = (*dtypes.INTEGER_TYPES, dtypes.bool_)
+    if sdfg.arrays[acc_name].dtype in integral and sdfg.arrays[delta_name].dtype not in integral:
         return None
 
     # Output write comes from the write AN (or, exclusively, the read AN) with no update input.
@@ -992,12 +998,13 @@ def _rewrite_scalar_carry(parent: ControlFlowRegion, loop: LoopRegion, info: _Sc
         symbolic.simplify(info.iter_start + info.delta_offset),
         trip,
     )
-    if delta_desc.dtype != out_desc.dtype:
-        in_span = None  # Copy also converts; buffer uses output dtype.
+    # The scan folds in the accumulator's dtype, as the loop does: the copies around it convert
+    if delta_desc.dtype != acc_desc.dtype:
+        in_span = None
     out_span = contiguous_scan_span(
         out_desc, info.out_scan_axis, info.out_other_indices, symbolic.simplify(info.iter_start + info.out_offset), trip
     )
-    if info.exclusive:
+    if info.exclusive or out_desc.dtype != acc_desc.dtype:
         # Exclusive chains seed from the op identity; output writes add the seed separately.
         out_span = None
     if in_span is not None and out_span is not None and info.delta_name == info.out_name:
@@ -1007,13 +1014,13 @@ def _rewrite_scalar_carry(parent: ControlFlowRegion, loop: LoopRegion, info: _Sc
     delta_buf = None
     if in_span is None:
         delta_buf, _ = sdfg.add_array(
-            f"{_DELTA_BUF_PREFIX}{info.out_name}", [trip], out_desc.dtype, transient=True, find_new_name=True
+            f"{_DELTA_BUF_PREFIX}{info.out_name}", [trip], acc_desc.dtype, transient=True, find_new_name=True
         )
         in_span = subsets.Range([(0, trip - 1, 1)])
     scan_buf = None
     if out_span is None:
         scan_buf, _ = sdfg.add_array(
-            f"{_SCAN_BUF_PREFIX}{info.out_name}", [trip], out_desc.dtype, transient=True, find_new_name=True
+            f"{_SCAN_BUF_PREFIX}{info.out_name}", [trip], acc_desc.dtype, transient=True, find_new_name=True
         )
         out_span = subsets.Range([(0, trip - 1, 1)])
 
@@ -1062,17 +1069,11 @@ def _rewrite_scalar_carry(parent: ControlFlowRegion, loop: LoopRegion, info: _Sc
         _emit_scalar_carry_out_write(s_write, sdfg, info, scan_buf, trip)
     if info.acc_used_post_loop:
         # Final accumulator is the last scan output; exclusive output precedes the last update.
-        if info.exclusive:
-            out_desc = sdfg.arrays[info.out_name]
-            final = symbolic.simplify(info.iter_end + info.out_offset)
-            last_out = _build_subset(out_desc, info.out_scan_axis, final, info.out_other_indices)
-            last_delta = symbolic.simplify(in_span[0][1])
-            _emit_scalar_carry_acc_post(
-                s_acc_post, info, info.out_name, last_out, delta_buf or info.delta_name, last_delta
-            )
-        else:
-            last = symbolic.simplify(out_span[0][1])
-            _emit_scalar_carry_acc_post(s_acc_post, info, scan_buf or info.out_name, subsets.Range([(last, last, 1)]))
+        last = symbolic.simplify(out_span[0][1])
+        last_delta = symbolic.simplify(in_span[0][1]) if info.exclusive else None
+        _emit_scalar_carry_acc_post(
+            s_acc_post, info, scan_buf or info.out_name, last, delta_buf or info.delta_name, last_delta
+        )
 
     # Remove the original loop now that its semantics are captured by the new states.
     parent.remove_node(loop)
@@ -1176,15 +1177,20 @@ def _emit_scalar_carry_acc_post(
     state: SDFGState,
     info: _ScalarCarryScan,
     scan_name: str,
-    last: subsets.Range,
-    delta_name: str | None = None,
+    last: Any,
+    delta_name: str,
     last_delta: Any = None,
 ):
-    """Write back the final accumulator value when it is read downstream."""
+    """Write back the final accumulator value when it is read downstream. ``last_delta`` marks an exclusive scan:
+    its scan ran unseeded and stops one delta short, so the seed and that delta are folded in here."""
     scan_read = state.add_read(scan_name)
     acc_write = state.add_write(info.acc_name)
-    inputs = {"__v"} if last_delta is None else {"__v", "__d"}
-    code = "__o = __v" if last_delta is None else f"__o = {_SCAN_OP_TO_EXPR[info.op].format(a='__v', b='__d')}"
+    inputs = {"__v"}
+    code = "__o = __v"
+    if last_delta is not None:
+        inputs = {"__s", "__v", "__d"}
+        combine = _SCAN_OP_TO_EXPR[info.op]
+        code = f"__o = {combine.format(a=combine.format(a='__s', b='__v'), b='__d')}"
     t = state.add_tasklet(
         name=f"{state.label}_writeback",
         inputs=inputs,
@@ -1200,7 +1206,14 @@ def _emit_scalar_carry_acc_post(
             "__d",
             mm.Memlet(data=delta_name, subset=subsets.Range([(last_delta, last_delta, 1)])),
         )
-    state.add_edge(scan_read, None, t, "__v", mm.Memlet(data=scan_name, subset=copy.deepcopy(last)))
+        state.add_edge(
+            state.add_read(info.acc_name),
+            None,
+            t,
+            "__s",
+            mm.Memlet(data=info.acc_name, subset=subsets.Range([(0, 0, 1)])),
+        )
+    state.add_edge(scan_read, None, t, "__v", mm.Memlet(data=scan_name, subset=subsets.Range([(last, last, 1)])))
     state.add_edge(t, "__o", acc_write, None, mm.Memlet(data=info.acc_name, subset=subsets.Range([(0, 0, 1)])))
 
 
