@@ -1235,7 +1235,8 @@ def conjuncts(condition: str) -> list[ast.expr] | None:
 
 
 def scalar_load(inner: SDFG, name: str, param: str) -> tuple[str, subsets.Subset] | None:
-    """Single write loading transient scalar ``name`` from an array it never writes, at a ``param``-free index."""
+    """Single write loading transient scalar ``name`` from an integer array it never writes, at a ``param``-free
+    index. A float value equals an index only where it is whole, so it names none."""
     desc = inner.arrays.get(name)
     if desc is None:
         values = [
@@ -1251,6 +1252,8 @@ def scalar_load(inner: SDFG, name: str, param: str) -> tuple[str, subsets.Subset
             return None
         source = subscript.value.id
         if source not in inner.arrays or inner.arrays[source].transient:
+            return None
+        if inner.arrays[source].dtype not in dtypes.INTEGER_TYPES:
             return None
         axes = subscript.slice.elts if isinstance(subscript.slice, ast.Tuple) else [subscript.slice]
         index = subsets.Range([[symbolic.pystr_to_symbolic(ast.unparse(axis))] * 2 + [1] for axis in axes])
@@ -1278,6 +1281,8 @@ def scalar_load(inner: SDFG, name: str, param: str) -> tuple[str, subsets.Subset
     # Copy memlet may name either endpoint; pick the subset indexing source.
     index = edge.data.subset if edge.data.data == source else edge.data.other_subset
     if index is None or inner.arrays[source].transient or param in {str(s) for s in index.free_symbols}:
+        return None
+    if inner.arrays[source].dtype not in dtypes.INTEGER_TYPES:
         return None
     if any(n.data == source and is_written(st, n) for st in inner.states() for n in st.data_nodes()):
         return None
