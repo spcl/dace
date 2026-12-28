@@ -272,7 +272,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
                 return
         if schedule == dtypes.ScheduleType.GPU_Device:
             raise NotImplementedError(
-                f"GPU_Device map {scope_entry.map.label} is nested in a kernel: NestedGPUDeviceMapLowering must "
+                f"GPU_Device map {scope_entry.map.label} is nested in a kernel: LowerNestedGPUDeviceMaps must "
                 "lower it before GPU code generation"
             )
         raise NotImplementedError(
