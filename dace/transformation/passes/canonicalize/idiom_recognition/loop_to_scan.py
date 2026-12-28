@@ -73,6 +73,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import
     descend_to_content_state_candidates,
     element_parameter,
     match_carrier_slots,
+    prune_dead_producers,
 )
 
 
@@ -587,19 +588,7 @@ def _composite_replace_carry_copy(
         return False
     write_in = write_in_edges[0]
     state.remove_edge(write_in)
-    # Prune the orphaned carry-read chain back through transients.
-    src = write_in.src
-    if isinstance(src, nodes.Tasklet):
-        state.remove_node(src)  # the removal cascades to everything feeding the tasklet
-    while isinstance(src, nodes.AccessNode):
-        if state.out_degree(src) > 0:
-            break
-        ins = list(state.in_edges(src))
-        next_src = ins[0].src if len(ins) == 1 else None
-        for ie in ins:
-            state.remove_edge(ie)
-        state.remove_node(src)
-        src = next_src
+    prune_dead_producers(state, [write_in.src])
     # Replace the old write AccessNode with a zero emit into delta_buf[outer, inner].
     state.remove_node(write_an)
     outer_idx = symbolic.simplify(symbolic.pystr_to_symbolic(outer_var) - info.iter_start)

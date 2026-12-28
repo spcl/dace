@@ -5,7 +5,10 @@
 import numpy as np
 
 import dace
+from dace import Memlet
 from dace.libraries.standard.nodes.scan import Scan
+from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -182,6 +185,54 @@ def test_an_integer_accumulator_of_float_deltas_truncates_every_step():
     check(integer_total, reference, {"N": 9}, x=random(0, 9) * 8 - 4, out=np.zeros(9, np.int64))
 
 
+def composite(carry: str, shape: tuple[int, ...]) -> dace.SDFG:
+    """``a[i] = a[i - 1]`` through a scalar, then ``a[i] += b[i]``, the other axes of ``a`` looped inside ``i``."""
+    sdfg = dace.SDFG("composite")
+    for name in "ab":
+        sdfg.add_array(name, shape, dace.float64)
+    sdfg.add_scalar("held", dace.float64, transient=True)
+    region, axes = sdfg, "ijk"[: len(shape)]
+    for axis, extent in zip(axes, shape):
+        first = 1 if axis == "i" else 0
+        loop = LoopRegion(f"l{axis}", f"{axis} < {extent}", axis, f"{axis} = {first}", f"{axis} = {axis} + 1")
+        region.add_node(loop, is_start_block=True)
+        region = loop
+    index = ", ".join(axes)
+    before = ", ".join(["i - 1", *axes[1:]])
+    copy = region.add_state("copy", is_start_block=True)
+    held = copy.add_access("held")
+    if carry == "tasklet":
+        tasklet = copy.add_tasklet("carry", {"u"}, {"o"}, "o = u")
+        copy.add_edge(copy.add_read("a"), None, tasklet, "u", Memlet(f"a[{before}]"))
+        copy.add_edge(tasklet, "o", held, None, Memlet("held[0]"))
+    else:
+        copy.add_edge(copy.add_read("a"), None, held, None, Memlet(data="a", subset=before, other_subset="0"))
+    copy.add_edge(held, None, copy.add_write("a"), None, Memlet(data="a", subset=index, other_subset="0"))
+    add = region.add_state_after(copy, "add")
+    tasklet = add.add_tasklet("accumulate", {"u", "v"}, {"o"}, "o = u + v")
+    add.add_edge(add.add_read("a"), None, tasklet, "u", Memlet(f"a[{index}]"))
+    add.add_edge(add.add_read("b"), None, tasklet, "v", Memlet(f"b[{index}]"))
+    add.add_edge(tasklet, "o", add.add_write("a"), None, Memlet(f"a[{index}]"))
+    return sdfg
+
+
+def composite_values(carry: str, *shape: int) -> None:
+    sdfg = composite(carry, shape)
+    LiftScans(lift_residual=True, lift_counter=False, lift_compaction=False).apply_pass(sdfg, {})
+    sdfg.validate()
+    a, b = random(0, *shape), random(1, *shape)
+    expected = a.copy()
+    for i in range(1, shape[0]):
+        expected[i] = expected[i - 1] + b[i]
+    sdfg(a=a, b=b)
+    assert np.allclose(a, expected)
+
+
+# Reproducer (never remove): removing a carry-copy tasklet left its read node isolated (canonicalize review scans-6)
+def test_a_composite_carry_through_a_tasklet_lifts():
+    composite_values("tasklet", 6, 4)
+
+
 if __name__ == "__main__":
     test_split_recurrences_keep_a_factor_filled_before_the_loop()
     test_an_operand_index_assigned_in_the_loop_stays_per_iteration()
@@ -191,3 +242,4 @@ if __name__ == "__main__":
     test_slots_of_one_array_and_a_second_array_lift_apart()
     test_the_scan_folds_in_the_accumulator_dtype()
     test_an_integer_accumulator_of_float_deltas_truncates_every_step()
+    test_a_composite_carry_through_a_tasklet_lifts()
