@@ -2,7 +2,7 @@
 import copy
 import warnings
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
 from types import TracebackType
@@ -27,7 +27,6 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
-from dace.sdfg.symbol_scopes import hand_over_declarations
 
 
 class StateBoundaryBehavior(Enum):
@@ -299,7 +298,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                             label="gblock_assignments",
                             assignments=self._pending_interstate_assignments(),
                         )
-                    jumps.append((self._current_state, child.children[0].target, child.condition.as_string, []))
+                    jumps.append((self._current_state, child.children[0].target, child.condition.as_string, {}))
                     conditions.append(child.condition.as_string)
                     continue
 
@@ -312,11 +311,11 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                     region.add_edge(
                         self._current_state,
                         exit_state,
-                        _assignment_edge(self._pending_interstate_assignments(), fall_through_condition()),
+                        InterstateEdge(fall_through_condition(), assignments=self._pending_interstate_assignments()),
                     )
 
         for source, target, condition, assignments in jumps:
-            region.add_edge(source, label_states[target], _assignment_edge(assignments, condition))
+            region.add_edge(source, label_states[target], InterstateEdge(condition=condition, assignments=assignments))
 
         # Remove segments that no goto jumps to
         reachable = set(region.bfs_nodes(region.start_block))
@@ -411,7 +410,6 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             inverted=node.loop.inverted,
             update_before_condition=node.loop.update_before_condition,
         )
-        loop_region.symbol_repo = copy.deepcopy(node.loop.symbol_repo)
 
         memlets = loop_region.get_meta_read_memlets(self._ctx.root.containers, include_scalars=True)
         self._ensure_data_descriptors(memlets, sdfg)
@@ -741,13 +739,10 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             )
 
     def visit_MapScope(self, node: tn.MapScope, sdfg: SDFG) -> None:
-        entry = nodes.MapEntry(node.node.map)
-        entry.symbol_repo = copy.deepcopy(node.node.symbol_repo)
-        self._visit_dataflow_scope(node, entry, nodes.MapExit(node.node.map), sdfg)
+        self._visit_dataflow_scope(node, nodes.MapEntry(node.node.map), nodes.MapExit(node.node.map), sdfg)
 
     def visit_ConsumeScope(self, node: tn.ConsumeScope, sdfg: SDFG) -> None:
         entry = nodes.ConsumeEntry(node.node.consume)
-        entry.symbol_repo = copy.deepcopy(node.node.symbol_repo)
         exit_node = nodes.ConsumeExit(node.node.consume)
 
         # The consumed stream is given as a dynamic scope input to the entry's stream connector
@@ -1426,12 +1421,16 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                 self._current_state, label=label, assignments=self._pending_interstate_assignments()
             )
 
-    def _pending_interstate_assignments(self) -> list[tn.AssignNode]:
+    def _pending_interstate_assignments(self) -> dict[str, str]:
         """
         Return currently pending interstate assignments. Clears the cache.
         """
-        assignments = list(self._interstate_symbols)
+        assignments = {}
+
+        for symbol in self._interstate_symbols:
+            assignments[symbol.name] = symbol.value.as_string
         self._interstate_symbols.clear()
+
         return assignments
 
 
@@ -2099,7 +2098,7 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
 def _create_state_boundary(
     boundary_node: tn.StateBoundaryNode,
     state: SDFGState,
-    assignments: Sequence[tn.AssignNode] = (),
+    assignments: dict[str, str] | None = None,
 ) -> SDFGState:
     """
     Creates a boundary between two states
@@ -2109,16 +2108,8 @@ def _create_state_boundary(
     :return: The newly created state.
     """
     label = "cf_state_boundary" if boundary_node.due_to_control_flow else "state_boundary"
+    assignments = assignments if assignments is not None else {}
     return _insert_and_split_assignments(state, label=label, assignments=assignments)
-
-
-def _assignment_edge(assignments: Iterable[tn.AssignNode], condition: str | None = None) -> InterstateEdge:
-    """An interstate edge that performs the assignments with their declared types."""
-    nodes_by_name = {node.name: node for node in assignments}
-    result = InterstateEdge(condition, {name: node.value.as_string for name, node in nodes_by_name.items()})
-    for node in nodes_by_name.values():
-        hand_over_declarations(node.edge, result)
-    return result
 
 
 def _insert_and_split_assignments(
@@ -2126,7 +2117,7 @@ def _insert_and_split_assignments(
     after_state: ControlFlowBlock | None = None,
     *,
     label: str | None = None,
-    assignments: Sequence[tn.AssignNode] = (),
+    assignments: dict[str, str] | None = None,
 ) -> ControlFlowBlock:
     """
     Insert given assignments splitting them in case of potential race conditions.
@@ -2137,25 +2128,35 @@ def _insert_and_split_assignments(
     Since we just collect all inter-state assignments while parsing the schedule tree, we
     need to make sure to split problematic assignments over multiple state transitions.
     """
+    assignments = assignments if assignments is not None else {}
     cf_region = before_state.parent_graph
     if after_state is not None and after_state.parent_graph != cf_region:
         raise ValueError("Expected before_state and after_state to be in the same control flow region.")
 
-    edge = _assignment_edge(assignments)
-    has_potential_race = any(
-        (symbolic.free_symbols_and_functions(value) & edge.assignments.keys()) - {name}
-        for name, value in edge.assignments.items()
-    )
-    edges = [_assignment_edge([node]) for node in assignments] if has_potential_race else [edge]
+    has_potential_race = False
+    for key, value in assignments.items():
+        syms = symbolic.free_symbols_and_functions(value)
+        also_assigned = (syms & assignments.keys()) - {key}
+        if also_assigned:
+            has_potential_race = True
+            break
+
+    if not has_potential_race:
+        if after_state is not None:
+            cf_region.add_edge(before_state, after_state, InterstateEdge(assignments=assignments))
+            return after_state
+
+        return cf_region.add_state_after(before_state, label=label, assignments=assignments)
 
     last_state = before_state
-    for index, edge in enumerate(edges):
-        if after_state is not None and index == len(edges) - 1:
-            cf_region.add_edge(last_state, after_state, edge)
+    for index, assignment in enumerate(assignments.items()):
+        key, value = assignment
+        is_last_state = index == len(assignments) - 1
+        if is_last_state and after_state is not None:
+            cf_region.add_edge(last_state, after_state, InterstateEdge(assignments={key: value}))
             last_state = after_state
         else:
-            last_state = cf_region.add_state_after(last_state, label=label)
-            cf_region.in_edges(last_state)[0].data = edge
+            last_state = cf_region.add_state_after(last_state, label=label, assignments={key: value})
 
     return last_state
 

@@ -16,7 +16,6 @@ from dace.sdfg import SDFG, dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import _propagate_node, propagate_subset
 from dace.sdfg.state import SDFGState, StateSubgraphView, SymbolResolver
-from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.sdfg.utils import consolidate_edges_scope
 from dace.transformation import transformation
 from dace.transformation.helpers import find_contiguous_subsets
@@ -150,7 +149,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
 
         # 2.3 memlet feasibility
         # Facts inside the first map; all maps share parameters and ranges
-        facts = SymbolResolver().facts_at(graph, map_exits[0])
+        facts = graph.facts_at(map_exits[0])
         # For each intermediate node, look at whether inner adjacent
         # memlets of the exiting map cover inner adjacent memlets
         # of the next entering map.
@@ -900,8 +899,6 @@ class SubgraphFusion(transformation.SubgraphTransformation):
         global_map = nodes.Map(label="outer_fused", params=maps[0].params, ndrange=maps[0].range)
         global_map_entry = nodes.MapEntry(global_map)
         global_map_exit = nodes.MapExit(global_map)
-        for entry in map_entries:
-            hand_over_declarations(entry, global_map_entry)
 
         schedule = map_entries[0].schedule
         global_map_entry.schedule = schedule

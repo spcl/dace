@@ -10,13 +10,11 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import LoopRegion, SDFGState
-from dace.sdfg.symbol_repo import SymbolRepo
-from dace.transformation.dataflow import MapExpansion, MapToForLoop, StripMining, TrivialMapElimination
+from dace.transformation.dataflow import MapExpansion, MapToForLoop
 from dace.transformation.interstate import LoopToMap, MoveLoopIntoMap, NestSDFG
 from dace.transformation.interstate.loop_lifting import LoopLifting
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.loop_local_memory_reduction import LoopLocalMemoryReduction
-from dace.transformation.passes.scalar_to_symbol import ScalarToSymbolPromotion
 
 
 def write(state: SDFGState, data: str, subset: str, code: str) -> None:
@@ -24,9 +22,9 @@ def write(state: SDFGState, data: str, subset: str, code: str) -> None:
     state.add_edge(tasklet, "out", state.add_write(data), None, Memlet(f"{data}[{subset}]"))
 
 
-def add_loop(parent, iterator: str, end: str = "N", start: bool = True) -> LoopRegion:
+def add_loop(parent, iterator: str, begin: str = "0", start: bool = True) -> LoopRegion:
     loop = LoopRegion(
-        f"loop_{iterator}", f"{iterator} < {end}", iterator, f"{iterator} = 0", f"{iterator} = {iterator} + 1"
+        f"loop_{iterator}", f"{iterator} < N", iterator, f"{iterator} = {begin}", f"{iterator} = {iterator} + 1"
     )
     parent.add_node(loop, is_start_block=start, ensure_unique_name=True)
     return loop
@@ -53,21 +51,19 @@ def state_machine_loop(name: str, reads_before: bool = False, reads_after: bool 
 
 
 def loop_nest() -> tuple[dace.SDFG, LoopRegion, LoopRegion]:
-    """Two loops over ``A``. Both iterators are declared int64, the bounds are int32."""
+    """Two loops over ``A``. Both start at a 64-bit zero, the ends are int32."""
     sdfg = dace.SDFG("loop_nest")
     sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A", ["N", "N"], dace.int64)
-    outer = add_loop(sdfg, "i")
-    inner = add_loop(outer, "j")
+    outer = add_loop(sdfg, "i", "dace.int64(0)")
+    inner = add_loop(outer, "j", "dace.int64(0)")
     write(inner.add_state(is_start_block=True), "A", "i, j", "j * j")
-    outer.symbol_repo = SymbolRepo({"i": dace.int64})
-    inner.symbol_repo = SymbolRepo({"j": dace.int64})
     sdfg.validate()
     return sdfg, outer, inner
 
 
 def map_over(params: dict[str, str]) -> tuple[dace.SDFG, SDFGState, nodes.MapEntry]:
-    """A map over ``A``. Every parameter is declared int64, the bounds are int32."""
+    """A map over ``A``."""
     sdfg = dace.SDFG("map_over")
     sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A", ["N"] * len(params), dace.int64)
@@ -75,7 +71,6 @@ def map_over(params: dict[str, str]) -> tuple[dace.SDFG, SDFGState, nodes.MapEnt
     _, entry, _ = state.add_mapped_tasklet(
         "work", params, {}, "out = 1", {"out": Memlet(f"A[{', '.join(params)}]")}, external_edges=True
     )
-    entry.symbol_repo = SymbolRepo(dict.fromkeys(params, dace.int64))
     sdfg.validate()
     return sdfg, state, entry
 
@@ -95,25 +90,6 @@ def loop_types(sdfg: dace.SDFG) -> list[tuple[str, dace.typeclass]]:
         if isinstance(region, LoopRegion)
         for item in region.new_symbols(region.sdfg.symbols).items()
     ]
-
-
-def dynamic_range_map() -> tuple[dace.SDFG, nodes.MapEntry]:
-    """A map whose dynamic input ``lim`` is declared int64."""
-    sdfg = dace.SDFG("dynamic_range")
-    sdfg.add_array("A", [20], dace.float64)
-    sdfg.add_scalar("n", dace.int32, transient=True)
-    first = sdfg.add_state()
-    write(first, "n", "0", "5")
-    state = sdfg.add_state_after(first)
-    entry, exit_node = state.add_map("work", {"i": "0:lim"})
-    entry.add_in_connector("lim")
-    state.add_edge(state.add_read("n"), None, entry, "lim", Memlet("n[0]"))
-    tasklet = state.add_tasklet("work", {}, {"out"}, "out = 1")
-    state.add_nedge(entry, tasklet, Memlet())
-    state.add_memlet_path(tasklet, exit_node, state.add_write("A"), src_conn="out", memlet=Memlet("A[i]"))
-    entry.symbol_repo = SymbolRepo({"lim": dace.int64})
-    sdfg.validate()
-    return sdfg, entry
 
 
 # Reproducer: LoopLifting dropped the declared int64 type, so ``i * i`` overflowed in the generated code
@@ -166,17 +142,16 @@ def test_passes_remove_symbols_that_relations_use():
 # Reproducer: the first loop decided the type of the C++ variable that all loops with that iterator share
 def test_codegen_declares_widest_iterator_type():
     sdfg = dace.SDFG("two_types")
-    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A", ["N"], dace.int64)
-    first, second = add_loop(sdfg, "i"), add_loop(sdfg, "i", start=False)
+    first, second = add_loop(sdfg, "i"), add_loop(sdfg, "i", "dace.int64(0)", start=False)
     sdfg.add_edge(first, second, InterstateEdge())
-    for loop, dtype in ((first, dace.int32), (second, dace.int64)):
+    for loop in (first, second):
         write(loop.add_state(is_start_block=True), "A", "i", "i")
-        loop.symbol_repo = SymbolRepo({"i": dtype})
     assert "int64_t i;" in sdfg.generate_code()[0].clean_code
 
 
-# Reproducer: LoopToMap, MoveLoopIntoMap, MapExpansion and MapToForLoop built new loops and maps without the declared types
+# Reproducer: LoopToMap, MoveLoopIntoMap, MapExpansion and MapToForLoop built new loops and maps without the types of the iterators
 def test_rebuilt_loops_and_maps_keep_types():
     sdfg, outer, inner = loop_nest()
     LoopToMap.apply_to(sdfg, loop=outer)
@@ -185,12 +160,10 @@ def test_rebuilt_loops_and_maps_keep_types():
     LoopToMap.apply_to(inner.sdfg, loop=inner)
     assert map_parameter_types(sdfg) == {"i": dace.int64, "j": dace.int64}
 
-    sdfg, state, entry = map_over({"i": "0:N", "j": "0:N"})
-    entry.symbol_repo.add_relation(symbolic.as_relation("i <= j"))
+    sdfg, state, entry = map_over({"i": "dace.int64(0):N", "j": "dace.int64(0):N"})
     MapExpansion.apply_to(sdfg, map_entry=entry)
     sdfg.validate()
     assert map_parameter_types(sdfg) == {"i": dace.int64, "j": dace.int64}
-    assert not entry.symbol_repo.relations
     MapToForLoop.apply_to(
         sdfg, map_entry=next(n for n in state.nodes() if isinstance(n, nodes.MapEntry) and n is not entry)
     )
@@ -199,30 +172,12 @@ def test_rebuilt_loops_and_maps_keep_types():
     sdfg = dace.SDFG("move_loop")
     sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A", ["N", "N"], dace.int64)
-    loop = add_loop(sdfg, "i")
+    loop = add_loop(sdfg, "i", "dace.int64(0)")
     loop.add_state(is_start_block=True).add_mapped_tasklet(
         "work", {"j": "0:N"}, {}, "out = i * i", {"out": Memlet("A[j, i]")}, external_edges=True
     )
-    loop.symbol_repo = SymbolRepo({"i": dace.int64})
     assert sdfg.apply_transformations(MoveLoopIntoMap) == 1
     assert loop_types(sdfg) == [("i", dace.int64)]
-
-
-# Reproducer: declarations stayed on maps that no longer bind the name, which made the SDFG invalid
-def test_maps_drop_declarations_of_names_they_lose():
-    sdfg, _, _ = map_over({"i": "0:N", "j": "0:1"})
-    assert sdfg.apply_transformations(TrivialMapElimination) == 1
-    sdfg.validate()
-
-    sdfg, entry = dynamic_range_map()
-    StripMining.apply_to(sdfg, map_entry=entry, options={"tile_size": 2})
-    sdfg.validate()
-    assert "lim" not in entry.symbol_repo.types
-
-    sdfg, entry = dynamic_range_map()
-    ScalarToSymbolPromotion().apply_pass(sdfg, {})
-    sdfg.validate()
-    assert "lim" not in entry.in_connectors
 
 
 # Reproducer: LoopLocalMemoryReduction raised when a premise contradicts its assumption of positive symbols
@@ -269,6 +224,5 @@ if __name__ == "__main__":
     test_passes_remove_symbols_that_relations_use()
     test_codegen_declares_widest_iterator_type()
     test_rebuilt_loops_and_maps_keep_types()
-    test_maps_drop_declarations_of_names_they_lose()
     test_memory_reduction_with_nonpositive_premise()
     test_undecided_overlap_is_a_write_conflict()

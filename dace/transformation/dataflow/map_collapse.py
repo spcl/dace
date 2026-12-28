@@ -6,7 +6,6 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState
-from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.symbolic import symlist
 from dace.transformation import transformation
 
@@ -102,7 +101,4 @@ class MapCollapse(transformation.SingleStateTransformation):
         inner_map_exit = graph.exit_node(inner_map_entry)
         outer_map_exit = graph.exit_node(outer_map_entry)
 
-        merged = sdutil.merge_maps(graph, outer_map_entry, outer_map_exit, inner_map_entry, inner_map_exit)
-        for entry in (outer_map_entry, inner_map_entry):
-            hand_over_declarations(entry, merged[0])
-        return merged
+        return sdutil.merge_maps(graph, outer_map_entry, outer_map_exit, inner_map_entry, inner_map_exit)

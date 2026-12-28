@@ -6,8 +6,7 @@ from dace import properties
 from dace.frontend.python import astutils
 from dace.sdfg.sdfg import SDFG, ControlFlowBlock, InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.sdfg.symbol_repo import SymbolRepo
-from dace.sdfg.symbol_scopes import binding_elements, hand_over_declarations
+from dace.sdfg.symbol_scopes import keep_iterator_type
 from dace.transformation import transformation
 from dace.transformation.interstate.loop_detection import DetectLoop
 
@@ -254,15 +253,10 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
         # Connect the loop to everything after the loop.
         graph.add_edge(to_connect, after, InterstateEdge(assignments=exit_edge.data.assignments))
 
-        # Every element that binds the iterator takes over its type
-        if loop.loop_variable in sdfg.symbols:
-            for element in binding_elements(sdfg):
-                if itvar in element.bound_names():
-                    element.symbol_repo = element.symbol_repo or SymbolRepo()
-                    element.symbol_repo.add(itvar, sdfg.symbols[itvar])
+        # The loop binds its iterator, so it is no symbol of the SDFG
+        if itvar in sdfg.symbols:
+            keep_iterator_type(loop, sdfg.symbols[itvar], sdfg.symbols)
             sdfg.remove_symbol(itvar)
-        else:
-            hand_over_declarations(init_edge.data, loop)
 
         sdfg.root_sdfg.using_explicit_control_flow = True
         sdfg.reset_cfg_list()

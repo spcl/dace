@@ -249,21 +249,16 @@ def validate_control_flow_region(
     _no_writes_to_scalars_or_arrays_on_interstate_edges(sdfg)
 
 
-def _validate_symbol_repos(sdfg: "dace.sdfg.SDFG") -> None:
-    """Raises ``InvalidSDFGError`` if a symbol repository in the SDFG does not fit the graph.
+def _validate_symbol_repo(sdfg: "dace.sdfg.SDFG") -> None:
+    """Raises ``InvalidSDFGError`` if a scope binds a symbol of the SDFG, or if premises use unknown names or contradict
+    each other."""
+    from dace.sdfg.symbol_scopes import binding_elements, opens_scope  # Avoid import loop
 
-    A name is either a symbol of the SDFG or bound by scopes. A scope declares only names it binds. Premises use only
-    known names and do not contradict each other. Interstate edges carry no premises.
-    """
-    from dace.sdfg.sdfg import InterstateEdge  # Avoid import loop
-    from dace.sdfg.symbol_scopes import binding_elements, opens_scope
-
-    elements = list(binding_elements(sdfg))
-    names = {id(element): element.bound_names() for element in elements}
-    known = sdfg.symbols.keys() | {name for bound in names.values() for name in bound}
-    repos = [(f'SDFG "{sdfg.name}"', sdfg.symbol_repo)]
-    for element in elements:
-        both = sorted(names[id(element)] & sdfg.symbols.keys()) if opens_scope(element) else []
+    known = set(sdfg.symbols)
+    for element in binding_elements(sdfg):
+        names = element.bound_names()
+        known |= names
+        both = sorted(names & sdfg.symbols.keys()) if opens_scope(element) else []
         if both:
             raise InvalidSDFGError(
                 f'{element} binds "{both[0]}", which is also a symbol of the SDFG. Rename one of them. If the shape of '
@@ -271,25 +266,14 @@ def _validate_symbol_repos(sdfg: "dace.sdfg.SDFG") -> None:
                 sdfg,
                 None,
             )
-        repo = element.symbol_repo
-        if repo is None:
-            continue
-        repos.append((str(element), repo))
-        unbound = sorted(repo.types.keys() - names[id(element)]) if opens_scope(element) else []
-        if unbound:
-            raise InvalidSDFGError(f"{element} declares {unbound}, but does not bind them", sdfg, None)
-        if isinstance(element, InterstateEdge) and repo.declared_relations():
-            raise InvalidSDFGError(f"Interstate edge {element} has premises. Only types are supported", sdfg, None)
-    for owner, repo in repos:
-        used = {name for relation in repo.declared_relations() for name in symbolic.relation_names(relation)}
-        if used - known:
-            raise InvalidSDFGError(
-                f"The premises of {owner} use the undeclared names {sorted(used - known)}", sdfg, None
-            )
-        try:
-            repo.facts()
-        except (ValueError, TypeError) as error:
-            raise InvalidSDFGError(f"{owner}: {error}", sdfg, None) from error
+    relations = sdfg.symbol_repo.declared_relations()
+    unknown = {name for relation in relations for name in symbolic.relation_names(relation)} - known
+    if unknown:
+        raise InvalidSDFGError(f"The premises use the undeclared names {sorted(unknown)}", sdfg, None)
+    try:
+        sdfg.symbol_repo.facts()
+    except (ValueError, TypeError) as error:
+        raise InvalidSDFGError(str(error), sdfg, None) from error
 
 
 def _validate_declared_symbols(sdfg: "dace.sdfg.SDFG") -> None:
@@ -367,7 +351,7 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
                 )
             seen_names.update(obj_names)
 
-        _validate_symbol_repos(sdfg)
+        _validate_symbol_repo(sdfg)
         _validate_declared_symbols(sdfg)
 
         # Ensure that there is a mentioning of constants in either the array or symbol.
@@ -1299,9 +1283,7 @@ def validate_state(
                 raise error
 
     if Config.get_bool("experimental.check_race_conditions"):
-        from dace.sdfg.state import SymbolResolver  # Avoid import loop
-
-        facts = SymbolResolver().facts_at(state)
+        facts = state.facts_at()
         node_labels = []
         write_accesses = defaultdict(list)
         read_accesses = defaultdict(list)

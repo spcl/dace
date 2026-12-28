@@ -9,7 +9,6 @@ from ordered_set import OrderedSet
 import dace
 from dace import data, dtypes, properties, subsets, symbolic, transformation
 from dace.sdfg import SDFG, SDFGState, dealias, graph, nodes, propagation
-from dace.sdfg.state import SymbolResolver
 from dace.sdfg.type_inference import infer_expr_type
 from dace.transformation.dataflow import map_fusion_helper as mfhelper
 
@@ -476,7 +475,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         processed_inter_nodes: set[nodes.Node] = set()
 
         # Facts inside the first map, whose parameters the subsets use
-        facts = SymbolResolver().facts_at(state, first_map_exit)
+        facts = state.facts_at(first_map_exit)
 
         # Now scan all output edges of the first exit and classify them
         for out_edge in state.out_edges(first_map_exit):
@@ -1275,7 +1274,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         """
         first_map_exit: nodes.MapExit = state.exit_node(first_map_entry)
         # Facts inside the first map, whose parameters the subsets use
-        facts = SymbolResolver().facts_at(state, first_map_exit)
+        facts = state.facts_at(first_map_exit)
         second_map_exit: nodes.MapExit = state.exit_node(second_map_entry)
 
         # Get the read and write sets of the different maps, note that Views

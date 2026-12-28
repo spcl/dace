@@ -14,8 +14,7 @@ from dace.sdfg import graph as gr
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlets_state, propagate_subset
-from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
-from dace.sdfg.symbol_scopes import hand_over_declarations
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.symbolic import pystr_to_symbolic
 from dace.transformation import helpers, transformation
 
@@ -563,11 +562,7 @@ class MapFission(transformation.SingleStateTransformation):
 
         for state, subgraph in subgraphs:
             # Facts where edges are propagated: around the map, or inside the nested SDFG
-            facts = (
-                SymbolResolver().facts_at(graph, map_entry)
-                if self.expr_index == 0
-                else SymbolResolver().facts_at(state)
-            )
+            facts = graph.facts_at(map_entry) if self.expr_index == 0 else state.facts_at()
             components = MapFission._components(subgraph)
             # A border container may also feed a component, so it need not be a source or sink of the subgraph
             top_access = [n for n in subgraph.scope_children()[None] if isinstance(n, nodes.AccessNode)]
@@ -681,7 +676,6 @@ class MapFission(transformation.SingleStateTransformation):
                 for conn in map_entry.in_connectors:
                     if not conn.startswith("IN_"):
                         me.add_in_connector(conn)
-                hand_over_declarations(map_entry, me)
 
                 me.map.range = dcpy(outer_map.range)
                 new_map_entries.append(me)

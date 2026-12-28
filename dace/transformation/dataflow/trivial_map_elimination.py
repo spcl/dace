@@ -6,7 +6,6 @@ from dace.memlet import Memlet
 from dace.properties import make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.transformation import transformation
 
 
@@ -76,7 +75,6 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
         else:
             # The map is empty and there are no dynamic map ranges.
             self.remove_empty_map(graph, sdfg)
-        hand_over_declarations(map_entry)
 
     def remove_empty_map(self, graph, sdfg):
         map_entry = self.map_entry

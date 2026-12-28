@@ -6,7 +6,6 @@ from dace.properties import CodeBlock
 from dace.sdfg import InterstateEdge
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.symbol_scopes import hand_over_declarations
 
 
 def convert_map_to_loop(stree: tn.ScheduleTreeRoot) -> int:
@@ -79,7 +78,6 @@ def _dynamic_inputs_to_assignments(
 def _map_to_loops(scope: tn.MapScope) -> tn.ForScope:
     dace_map = scope.node.map
     body = scope.children
-    loops: list[LoopRegion] = []
     for param, (start, end, step) in reversed(list(zip(dace_map.params, dace_map.range))):
         if (step < 0) == True:
             raise ValueError(
@@ -97,6 +95,4 @@ def _map_to_loops(scope: tn.MapScope) -> tn.ForScope:
             unroll_factor=dace_map.unroll_factor or 0,
         )
         body = [tn.ForScope(loop=loop, children=body)]
-        loops.insert(0, loop)
-    hand_over_declarations(scope.node, *loops)
     return body[0]

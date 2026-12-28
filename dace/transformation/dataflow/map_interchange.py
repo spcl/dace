@@ -4,7 +4,6 @@
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlet
-from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.symbolic import symlist
 from dace.transformation import transformation
 
@@ -87,8 +86,6 @@ class MapInterchange(transformation.SingleStateTransformation):
             inner_map_entry.in_connectors,
             outer_map_entry.in_connectors,
         )
-        hand_over_declarations(outer_map_entry, inner_map_entry)
-        hand_over_declarations(inner_map_entry, outer_map_entry)
         outer_map_entry.out_connectors, inner_map_entry.out_connectors = (
             inner_map_entry.out_connectors,
             outer_map_entry.out_connectors,

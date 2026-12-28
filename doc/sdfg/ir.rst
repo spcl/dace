@@ -392,7 +392,7 @@ treat unknown as "may not hold". If no execution reaches a point, such as the bo
 
 .. code-block:: python
 
-  facts = SymbolResolver().facts_at(state, node)
+  facts = state.facts_at(node)
   if dace.symbolic.ask(dace.symbolic.as_relation(A > B), facts) is dace.symbolic.Truth.TRUE:
       ...
 
@@ -403,14 +403,12 @@ The design follows these rules:
   such as ``[N + 1]`` needs :func:`~dace.sdfg.sdfg.SDFG.add_symbol` first.
 * **Nothing is assumed without a premise.** The exceptions are unsigned symbols and symbols that give the size of a data
   container. Both are nonnegative.
-* **Declarations have a scope.** A loop, a map or consume entry, and a state transition can have a repository of their
-  own for the names they bind, for example ``loop.symbol_repo = SymbolRepo({"i": dace.int32})``. It is ``None`` by
-  default. An inner name hides an outer one. A nested SDFG has its own repository. State transitions declare types only.
-  Copying, moving, renaming, and saving a loop or map keeps its declarations.
+* **Scopes bind names.** A loop, a map or consume entry, and a state transition bind names. Their types follow from the
+  range or the assigned value, and are the default type if neither gives one. An inner name hides an outer one. Write a
+  wider type into the range: ``i = dace.int64(0)`` makes ``i`` a 64-bit integer. A nested SDFG has its own repository.
 * **Python calls check premises.** A call raises a ``ValueError`` if a premise on a symbol that the program takes does
   not hold. Set ``frontend.check_premises`` to false for faster calls. The generated code contains no checks, so C and
-  C++ callers must pass valid values. A premise on a symbol that the program does not take is not checked. Relations
-  declared for a loop or map are trusted.
+  C++ callers must pass valid values. A premise on a symbol that the program does not take is not checked.
 * **Callers prove the premises of nested programs.** If the caller does not know that a premise of a called program
   holds, parsing raises an error that says what to declare.
 * **Removing a symbol removes its relations.** ``sdfg.remove_symbol`` also drops the relations that use the symbol.

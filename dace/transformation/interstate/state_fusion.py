@@ -8,8 +8,7 @@ from dace import sdfg, subsets, symbolic
 from dace.config import Config
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import SDFGState, SymbolResolver
-from dace.sdfg.symbol_scopes import hand_over_declarations
+from dace.sdfg.state import SDFGState
 from dace.transformation import transformation
 
 
@@ -139,7 +138,7 @@ class StateFusion(transformation.MultiStateTransformation):
             edges_b = [e for n in group_b for e in graph_b.in_edges(n)]
             subset_b = dst_subset
 
-        facts = SymbolResolver().facts_at(graph_a)
+        facts = graph_a.facts_at()
         # Simple all-pairs check
         for ea in edges_a:
             for eb in edges_b:
@@ -528,7 +527,6 @@ class StateFusion(transformation.MultiStateTransformation):
             if edge.data.assignments:
                 for src, dst, other_data in graph.in_edges(first_state):
                     other_data.assignments.update(edge.data.assignments)
-                    hand_over_declarations(edge.data, other_data)
             graph.remove_edge(edge)
 
         # Special case 1: first state is empty

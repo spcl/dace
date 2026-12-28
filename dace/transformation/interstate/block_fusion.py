@@ -2,7 +2,6 @@
 
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, ControlFlowRegion, SDFGState
-from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.transformation import transformation
 
 
@@ -88,7 +87,6 @@ class BlockFusion(transformation.MultiStateTransformation):
         for ie in graph.in_edges(self.first_block):
             if assignments_to_absorb:
                 ie.data.assignments.update(assignments_to_absorb)
-                hand_over_declarations(connecting_edge.data, ie.data)
 
         if self._is_noop(self.first_block):
             # We remove the first block and let the second one remain.

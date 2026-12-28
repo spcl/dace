@@ -21,7 +21,6 @@ from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutils
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import SymbolResolver
-from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as passes
 from dace.transformation.transformation import explicit_cf_compatible
@@ -694,7 +693,6 @@ def remove_scalar_reads(sdfg: sd.SDFG, array_names: dict[str, str]):
                     elif isinstance(dst, nodes.EntryNode) and e.dst_conn and not e.dst_conn.startswith("IN_"):
                         # Dynamic scope input: replaced by the symbol in the whole scope
                         state.scope_subgraph(dst).replace_dict({e.dst_conn: symname})
-                        hand_over_declarations(dst)
                     elif isinstance(dst, (nodes.EntryNode, nodes.ExitNode)):
                         # Skip
                         continue

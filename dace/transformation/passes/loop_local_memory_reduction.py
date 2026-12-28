@@ -10,7 +10,7 @@ from dace import properties, symbolic
 from dace import sdfg as sd
 from dace.data import Scalar
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import LoopRegion, SymbolResolver
+from dace.sdfg.state import LoopRegion
 from dace.subsets import Range
 from dace.symbolic import issymbolic, pystr_to_symbolic
 from dace.transformation import pass_pipeline as ppl
@@ -250,7 +250,7 @@ class LoopLocalMemoryReduction(ppl.Pass):
     ) -> list[int | None]:
         k_values = []
         max_indices = self._get_max_indices_before_loop(array_name, sdfg, loop)
-        facts = SymbolResolver().facts_at(loop)
+        facts = loop.facts_at()
 
         # For each dimension
         for dim in range(len(read_indices[0])):

@@ -22,7 +22,6 @@ from dace import dtypes
 from dace.autodiff.base_abc import AutoDiffException, BackwardResult
 from dace.data import Reference, Structure
 from dace.sdfg import SDFGState, nodes
-from dace.sdfg.symbol_scopes import hand_over_declarations
 
 if TYPE_CHECKING:
     from dace.autodiff.backward_pass_generator import BackwardPassGenerator
@@ -195,7 +194,6 @@ class DaceNodeBackwardImplementations:
     ):
         self.bwd_engine.reverse_map[node.map] = copy.deepcopy(node.map)
         rev = nodes.MapEntry(self.bwd_engine.reverse_map[node.map])
-        hand_over_declarations(forward_state.entry_node(node), rev)
         return self._add_reverse_map_node(backward_state, rev, given_gradients, required_gradients)
 
     @staticmethod

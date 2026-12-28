@@ -885,6 +885,8 @@ def symbols_in_ast(tree: ast.AST):
             continue
         if isinstance(node, ast.Call):
             skip.add(node.func)
+            if isinstance(node.func, ast.Attribute):  # The module of a function, as in ``dace.int64(0)``
+                skip.add(node.func.value)
         if isinstance(node, ast.Name):
             symbols.append(node.id)
     return dtypes.deduplicate(symbols)

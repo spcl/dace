@@ -31,7 +31,7 @@ from dace.properties import LambdaProperty
 from dace.sdfg import SDFG, SDFGState, is_devicelevel_gpu, nodes, propagation
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import ControlFlowRegion, StateSubgraphView, SymbolResolver
+from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 
 if TYPE_CHECKING:
     from dace.codegen.dispatcher import TargetDispatcher
@@ -707,7 +707,7 @@ def _check_neighbor_conflicts(dfg, edge):
     """
     outer = propagation.propagate_memlet(dfg, edge.data, edge.dst, False)
     # Facts outside the map
-    facts = SymbolResolver().facts_at(dfg, dfg.entry_node(edge.dst))
+    facts = dfg.facts_at(dfg.entry_node(edge.dst))
     siblings = dfg.in_edges(edge.dst)
     for sibling in siblings:
         if sibling is edge:
@@ -809,7 +809,7 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
         dst = sdutil.get_last_view_node(dfg, dst) or dst
 
         if dfg.in_degree(dst) > 0:
-            facts = SymbolResolver().facts_at(dfg, dst)
+            facts = dfg.facts_at(dst)
             for x, y in itertools.combinations(dfg.in_edges(dst), 2):
                 x, y = x.data.subset, y.data.subset
                 if subsets.intersects(x, y, facts) is not symbolic.Truth.FALSE:

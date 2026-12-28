@@ -12,8 +12,7 @@ from dace import subsets as sbs
 from dace.sdfg import propagation
 from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import ScopeTree
-from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
-from dace.sdfg.symbol_scopes import hand_over_declarations
+from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import helpers, transformation
 from dace.transformation.passes.analysis import loop_analysis
 
@@ -108,7 +107,7 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             if str(itervar) in n.free_symbols:
                 return False
 
-        facts = SymbolResolver().facts_at(body)
+        facts = body.facts_at()
 
         def test_subset_dependency(subset: sbs.Subset, mparams: set[int]) -> tuple[bool, list[int]]:
             dims = []
@@ -194,7 +193,6 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             nsdfg.sdfg,
             self.loop.update_before_condition,
         )
-        hand_over_declarations(self.loop, inner_loop)
         inner_loop.add_node(nested_state, is_start_block=True)
         nsdfg.sdfg.remove_node(nested_state)
         nsdfg.sdfg.add_node(inner_loop, is_start_block=True)

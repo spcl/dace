@@ -11,7 +11,7 @@ import dace
 from dace import SDFG, ControlFlowRegion, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.sdfg import ConditionalBlock
-from dace.sdfg.state import BreakBlock, ContinueBlock, ReturnBlock, SymbolResolver
+from dace.sdfg.state import BreakBlock, ContinueBlock, ReturnBlock
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.helpers import move_branch_cfg_up_discard_conditions
@@ -134,7 +134,7 @@ class LiftTrivialIf(ppl.Pass):
             symbolic.provable_expression(relation.rhs),
         ):
             return symbolic.Truth.UNKNOWN
-        return symbolic.ask(relation, SymbolResolver().facts_at(cfb))
+        return symbolic.ask(relation, cfb.facts_at())
 
     @staticmethod
     def _is_conjunction(expr) -> bool:

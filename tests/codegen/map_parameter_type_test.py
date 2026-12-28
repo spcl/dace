@@ -7,7 +7,6 @@ import numpy as np
 
 import dace
 from dace import subsets, symbolic
-from dace.sdfg.symbol_repo import SymbolRepo
 from dace.transformation.dataflow import MapTiling
 
 
@@ -105,17 +104,6 @@ def test_dynamic_map_range_declares_connector_type():
     state.add_edge(mx, None, state.add_write("A"), None, dace.Memlet("A[0:10]"))
     headers = _loop_headers(sdfg)
     assert headers and all(h.startswith("for (int64_t i = 0;") for h in headers), headers
-
-
-def test_explicit_map_parameter_declaration_overrides_inference():
-    sdfg = _map_sdfg("map_param_type_declared", dace.int32, 0, 9, size=10)
-    state = next(sdfg.states())
-    entry = next(node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry))
-    entry.symbol_repo = SymbolRepo({"i": dace.int16})
-
-    assert entry.new_symbols(sdfg, state, dict(sdfg.symbols))["i"] is dace.int16
-    headers = _loop_headers(sdfg)
-    assert headers and all(header.startswith("for (int16_t i = 0;") for header in headers), headers
 
 
 def test_64bit_iteration_does_not_overflow():
@@ -218,4 +206,3 @@ if __name__ == "__main__":
     test_frontend_map_parameter_beyond_32_bits()
     test_power_bounds_declare_integer_parameters()
     test_consume_pe_index_declares_inferred_type()
-    test_explicit_map_parameter_declaration_overrides_inference()

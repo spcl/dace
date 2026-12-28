@@ -27,7 +27,6 @@ from dace.sdfg.state import (
     ReturnBlock,
     SymbolResolver,
 )
-from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.sdfg.type_inference import infer_expr_type
 from dace.transformation import helpers
 from dace.transformation import transformation as xf
@@ -1082,7 +1081,6 @@ class LoopToMap(xf.MultiStateTransformation):
 
         map_node = nodes.Map(body.label + "_map", [itervar], [(start, end, step)])
         entry = nodes.MapEntry(map_node)
-        hand_over_declarations(self.loop, entry)
         exit = nodes.MapExit(map_node)
         body.add_node(entry)
         body.add_node(exit)

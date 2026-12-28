@@ -60,7 +60,6 @@ from dace.sdfg.symbol_repo import (
     integer_names,
     is_integer_type,
     is_widening,
-    symbol_repo_property,
 )
 from dace.sdfg.type_inference import infer_iteration_symbol_type
 from dace.sdfg.validation import validate_state
@@ -1398,6 +1397,14 @@ class ControlFlowBlock(BlockGraphView, abc.ABC):
         This may include things such as loop control statements or conditions for branching etc.
         """
         return []
+
+    def facts_at(self, node: nd.Node | None = None) -> symbolic.Facts:
+        """What is known about symbols inside this block, or at ``node`` of this state. Inner names hide outer ones.
+
+        Walks the enclosing scopes on every call. Share a :class:`SymbolResolver` between many questions about an SDFG that
+        does not change.
+        """
+        return SymbolResolver().facts_at(self, node)
 
     def set_default_lineinfo(self, lineinfo: dace.dtypes.DebugInfo | None) -> None:
         """
@@ -2922,15 +2929,16 @@ class SymbolResolver:
         if block not in self._facts:
             # A block under construction has no parent yet
             visible = self.facts_in_block(block.sdfg if block.parent_graph is None else block.parent_graph)
-            if isinstance(block, LoopRegion) and block.loop_variable:
-                visible = self.enter_loop(block, visible)
-            elif isinstance(block, SDFGState):
+            if isinstance(block, (LoopRegion, SDFGState)):
                 types = self.symbols_at_block(block)
+                assigned = incoming_assignments(block, types) if isinstance(block, SDFGState) else []
                 visible = symbolic.Facts(
-                    (*visible.relations, *incoming_assignments(block, types)),
+                    (*visible.relations, *assigned),
                     visible.integers.difference(types) | integer_names(types),
                     check=False,
                 )
+            if isinstance(block, LoopRegion) and block.loop_variable:
+                visible = self.enter_loop(block, visible)
             self._facts[block] = visible
         return self._facts[block]
 
@@ -2950,7 +2958,7 @@ class SymbolResolver:
         bounds = loop_analysis.iterator_range(loop, types)
         ranges = [] if bounds is None else [(loop.loop_variable, *bounds)]
         # A loop rebinds its iterator even without an init statement
-        return facts_inside(around, loop.new_symbols(types) or {loop.loop_variable: None}, ranges, loop.symbol_repo)
+        return facts_inside(around, loop.new_symbols(types) or {loop.loop_variable: None}, ranges)
 
     def enter_entry(self, state: "SDFGState", entry: nd.EntryNode, around: symbolic.Facts) -> symbolic.Facts:
         """What is known inside the scope of ``entry``, given what is known around it."""
@@ -2961,7 +2969,7 @@ class SymbolResolver:
                 if None not in exact:
                     ranges.append((name, *exact))
         types = entry.new_symbols(state.sdfg, state, self.defined_at(state, entry))
-        return facts_inside(around, types, ranges, entry.symbol_repo)
+        return facts_inside(around, types, ranges)
 
     def symbols_at_block(self, block: "ControlFlowBlock") -> dict[str, dtypes.typeclass]:
         """The types of the constants and symbols visible when control enters ``block``."""
@@ -3803,7 +3811,6 @@ class LoopRegion(ControlFlowRegion):
         "of an iteration) if the condition no longer holds.",
     )
     loop_variable = Property(dtype=str, default="", category="Semantics", desc="The loop variable, if given")
-    symbol_repo = symbol_repo_property()
     unroll = Property(
         dtype=bool,
         default=False,
@@ -3871,7 +3878,6 @@ class LoopRegion(ControlFlowRegion):
 
         # Avoid circular imports
         from dace.frontend.python import astutils
-        from dace.sdfg.symbol_scopes import hand_over_declarations
 
         # Check that the loop initialization and update statements each only contain assignments, if the loop has any.
         if self.init_statement is not None:
@@ -3966,7 +3972,6 @@ class LoopRegion(ControlFlowRegion):
                 assign: astutils.ast.Assign = stmt
                 update_edge.assignments[assign.targets[0].id] = astutils.unparse(assign.value)
         parent.add_edge(loop_latch_state, guard_state, update_edge)
-        hand_over_declarations(self, init_edge, update_edge)
 
         # Add condition checking edges and connect the guard state.
         cond_expr = self.loop_condition.code
@@ -4362,8 +4367,6 @@ class LoopRegion(ControlFlowRegion):
         from dace.transformation.passes.analysis import loop_analysis
 
         if self.init_statement and self.loop_variable:
-            if self.symbol_repo is not None and self.loop_variable in self.symbol_repo.types:
-                return {self.loop_variable: self.symbol_repo.types[self.loop_variable]}
             # Reuse the inferred type while the header text and the types of the names it reads are unchanged
             texts = (
                 self.loop_variable,
@@ -4410,10 +4413,8 @@ class LoopRegion(ControlFlowRegion):
                 self.loop_variable = str(repl[self.loop_variable])
 
         from dace.sdfg.replace import replace_properties_dict
-        from dace.sdfg.symbol_scopes import replace_declared_names  # Avoid import loop
 
         replace_properties_dict(self, repl, symrepl)
-        replace_declared_names(self, repl)
 
         super().replace_dict(repl, symrepl, replace_in_graph, replace_keys)
 

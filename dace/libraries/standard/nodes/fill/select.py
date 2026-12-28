@@ -7,7 +7,6 @@ import dace
 from dace.libraries.standard.helper import CPU_RESIDENT_STORAGES, is_in_parallel_scope, is_parallel_cpu_transfer_size
 from dace.libraries.standard.nodes.fill.common import byte_pattern
 from dace.sdfg.scope import is_devicelevel_gpu
-from dace.sdfg.state import SymbolResolver
 
 if TYPE_CHECKING:
     from dace.libraries.standard.nodes.fill.node import FillLibraryNode
@@ -27,7 +26,7 @@ def select_fill_implementation(node: "FillLibraryNode", parent_state: dace.SDFGS
     :returns: One of ``'pure'``, ``'CUDA'``, ``'CPU'``, or ``'tasklet'``.
     """
     _out_name, out, out_subset = node.validate(parent_state.sdfg, parent_state)
-    facts = SymbolResolver().facts_at(parent_state, node)
+    facts = parent_state.facts_at(node)
     value_info = node.value_descriptor(parent_state)
     is_dynamic = value_info is not None
 

@@ -37,7 +37,7 @@ from dace.sdfg.state import (
     UnstructuredControlFlow,
 )
 from dace.sdfg.symbol_repo import integer_names
-from dace.sdfg.symbol_scopes import hand_over_declarations, scope_bound_names
+from dace.sdfg.symbol_scopes import scope_bound_names
 from dace.transformation.passes.analysis import StateReachability
 
 NODE_TO_SCOPE_TYPE = {
@@ -647,7 +647,6 @@ def _isedge_schedule_tree(
     result: list[tn.ScheduleTreeNode] = []
     for aname, aval in edge.data.assignments.items():
         assignment = InterstateEdge(assignments={aname: aval})
-        hand_over_declarations(edge.data, assignment)
         result.append(tn.AssignNode(name=aname, value=CodeBlock(aval), edge=assignment))
 
     edge_body: list[tn.ScheduleTreeNode] = []

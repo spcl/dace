@@ -1,4 +1,4 @@
-# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 """This module contains classes and functions that implement the strip-mining
 transformation."""
 
@@ -11,7 +11,6 @@ from dace import dtypes, subsets, symbolic
 from dace.properties import EnumProperty, Property, SymbolicProperty, make_properties
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.symbolic import SymExpr, issymbolic, overapproximate
 from dace.transformation import helpers as xfh
 from dace.transformation import transformation
@@ -432,7 +431,6 @@ class StripMining(transformation.SingleStateTransformation):
                 new_in_edges[(memlet.data, in_conn, out_conn)] = dcpy(memlet)
         new_map_entry.out_connectors = entry_out_conn
         map_entry.in_connectors = entry_in_conn
-        hand_over_declarations(map_entry, new_map_entry)
 
         for (_, in_conn, out_conn), memlet in new_in_edges.items():
             graph.add_edge(new_map_entry, out_conn, map_entry, in_conn, memlet)

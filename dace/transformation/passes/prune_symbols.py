@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from dace import SDFG, dtypes, properties, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
-from dace.sdfg.symbol_scopes import binding_elements
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 
@@ -101,9 +100,8 @@ class RemoveUnusedSymbols(ppl.Pass):
             result |= symbolic.symbols_in_code(code.as_string)
 
         # Keeps symbols named by declared relations
-        for repo in (sdfg.symbol_repo, *(element.symbol_repo for element in binding_elements(sdfg))):
-            for relation in repo.relations if repo is not None else ():
-                result |= symbolic.relation_names(relation)
+        for relation in sdfg.symbol_repo.relations:
+            result |= symbolic.relation_names(relation)
 
         for desc in sdfg.arrays.values():
             result |= set(map(str, desc.free_symbols))

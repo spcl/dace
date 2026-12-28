@@ -1039,7 +1039,6 @@ class BackwardPassGenerator:
             update_expr=update_statement,
             loop_var=fwd_loop.loop_variable,
         )
-        reversed_loop.symbol_repo = copy.deepcopy(fwd_loop.symbol_repo)
 
         return reversed_loop
 

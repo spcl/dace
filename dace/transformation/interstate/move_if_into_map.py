@@ -19,6 +19,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.nodes import AccessNode, MapEntry, NestedSDFG, Tasklet
+from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 from dace.transformation import helpers as xfh
 from dace.transformation import transformation
@@ -199,9 +200,7 @@ class MoveIfIntoMap(transformation.MultiStateTransformation):
         inner.add_node(moved, ensure_unique_name=True)
         for e in guard_edges:
             dst = moved if e.dst is cond_block else copies[e.dst]
-            unconditional = copy.deepcopy(e.data)
-            unconditional.condition = CodeBlock("1")
-            inner.add_edge(copies[e.src], dst, unconditional)
+            inner.add_edge(copies[e.src], dst, InterstateEdge(assignments=dict(e.data.assignments)))
 
 
 def names_read(expr: str, arrays: Mapping[str, Data]) -> tuple[set[str], set[str]]:

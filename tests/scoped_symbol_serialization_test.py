@@ -5,7 +5,6 @@ import json
 
 import dace
 from dace import symbolic
-from dace.sdfg.symbol_repo import SymbolRepo
 
 
 def _resave(sdfg: dace.SDFG):
@@ -16,20 +15,19 @@ def _resave(sdfg: dace.SDFG):
 
 
 def test_scope_authority_overrides_and_restores():
-    """The declaring scope decides the dtype; entering a scope overrides it and leaving the scope restores it."""
+    """The enclosing scope decides the dtype; entering a scope overrides it and leaving the scope restores it."""
     sdfg = dace.SDFG("scoped")
     sdfg.add_symbol("x", dace.int64)
     sdfg.add_array("A", (symbolic.symbol("x", dace.int64),), dace.float64)
     state = sdfg.add_state()
-    entry = state.add_mapped_tasklet(
+    state.add_mapped_tasklet(
         "m",
         map_ranges={"i": "0:x"},
         inputs={},
         code="b = 1.0",
         outputs={"b": dace.Memlet(data="A", subset="i")},
         external_edges=True,
-    )[1]
-    entry.symbol_repo = SymbolRepo({"i": dace.uint64})
+    )
 
     s1, s2 = _resave(sdfg)
     assert s1 == s2
@@ -37,7 +35,7 @@ def test_scope_authority_overrides_and_restores():
         st = g.start_block
         inner = next(n for n in st.nodes() if isinstance(n, dace.nodes.Tasklet))
         outer = next(n for n in st.data_nodes() if n.data == "A")
-        assert st.symbols_defined_at(inner)["i"] == dace.uint64  # scope opened: its declaration
+        assert st.symbols_defined_at(inner)["i"] == dace.int64  # scope opened: the type of its range
         assert "i" not in st.symbols_defined_at(outer)  # scope closed
         assert st.symbols_defined_at(inner)["x"] == st.symbols_defined_at(outer)["x"] == dace.int64
 

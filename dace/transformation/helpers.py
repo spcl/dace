@@ -23,7 +23,6 @@ from dace.sdfg.state import (
     ControlFlowRegion,
     LoopRegion,
     ReturnBlock,
-    SymbolResolver,
 )
 
 
@@ -1623,7 +1622,7 @@ def make_map_internal_write_external(
         return
 
     # Compute the union of the destination subsets of the edges that write to `access.`
-    facts = SymbolResolver().facts_at(state, access)
+    facts = state.facts_at(access)
     in_union = None
     map_dependency = False
     for e in state.in_edges(access):

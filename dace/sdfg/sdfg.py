@@ -48,13 +48,11 @@ from dace.sdfg import nodes as nd
 from dace.sdfg.graph import SubgraphView, generate_element_id
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
-from dace.sdfg.symbol_repo import SymbolRepo, holds_integer, integer_names, is_integer_type, symbol_repo_property
+from dace.sdfg.symbol_repo import SymbolRepo, holds_integer, integer_names, is_integer_type
 from dace.sdfg.symbol_scopes import (
     binding_elements,
+    drop_listed_iterators,
     interstate_bound_names,
-    move_symbols_into_scopes,
-    replace_declared_names,
-    repos_with_symbol,
     scope_bound_names,
 )
 from dace.sdfg.type_inference import infer_expr_type
@@ -343,7 +341,6 @@ class InterstateEdge:
         ),
     )
     condition = CodeProperty(category="Semantics", desc="Transition condition", default=CodeBlock("1"))
-    symbol_repo = symbol_repo_property()
     guid = Property(dtype=str, allow_none=False, category="(Debug)")
 
     def __init__(
@@ -500,8 +497,6 @@ class InterstateEdge:
             # As for the SDFG's own keys, an expression replaces uses only and never becomes an assignment target
             _replace_dict_keys(self.assignments, {k: v for k, v in repl.items() if validate_name(str(v))})
 
-        replace_declared_names(self, repl)
-
         # Rewrite only what names a key: re-spelling the rest would drop the parsed condition and its caches.
         for k, v in self.assignments.items():
             replacer = astutils.ASTFindReplace(repl)
@@ -530,7 +525,10 @@ class InterstateEdge:
         return set(self.assignments)
 
     def new_symbols(self, sdfg, symbols) -> dict[str, dtypes.typeclass]:
-        """Returns the types of the symbols this edge assigns. A type declared for the edge wins over the inferred one."""
+        """
+        Returns a mapping between symbols defined by this edge (i.e.,
+        assignments) to their type. A type that cannot be inferred is the declared or the default one.
+        """
 
         if not self.assignments:
             return {}
@@ -560,11 +558,10 @@ class InterstateEdge:
             if lhs not in rhs_symbols:
                 lhs_symbols.add(lhs)
 
-        declared = self.symbol_repo.types if self.symbol_repo is not None else {}
         return {
-            name: declared.get(name, inferred)
+            name: inferred or symbols.get(name) or symbolic.DEFAULT_SYMBOL_TYPE
             for name, inferred in inferred_lhs_symbols.items()
-            if name in lhs_symbols or name in declared
+            if name in lhs_symbols
         }
 
     def get_read_memlets(self, arrays: dict[str, dt.Data], include_scalars: bool = False) -> list[mm.Memlet]:
@@ -961,7 +958,7 @@ class SDFG(ControlFlowRegion):
 
         ret._symbol_repo = SymbolRepo.from_json(repo_json, context)
         if not has_repository:
-            move_symbols_into_scopes(ret)
+            drop_listed_iterators(ret)
         ret.reset_cfg_list()
 
         if "source_files" in json_obj:  # This will only happen on the root SDFG, once deserialization is complete
@@ -1213,8 +1210,7 @@ class SDFG(ControlFlowRegion):
 
         :param name: Symbol name.
         """
-        for repo in repos_with_symbol(self, name):
-            repo.drop_relations(name)
+        self._symbol_repo.drop_relations(name)
         self._symbol_repo.remove(name)
         # Clean up from symbol mapping if this SDFG is nested
         nsdfg = self.parent_nsdfg_node

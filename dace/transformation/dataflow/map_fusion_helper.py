@@ -7,7 +7,6 @@ import dace
 from dace import symbolic
 from dace.sdfg import graph, validation
 from dace.sdfg import nodes as nodes
-from dace.sdfg.state import SymbolResolver
 from dace.transformation import helpers
 
 
@@ -225,7 +224,7 @@ def get_new_conn_name(
     #   covers the new one, but since the order, is kind of arbitrary, we test if
     #   either one covers.
     # Facts of the state; only top-level maps consolidate
-    facts = SymbolResolver().facts_at(state)
+    facts = state.facts_at()
     return (
         (edge_that_is_already_present.dst_conn[3:], True)
         if edge_that_is_already_present_subset.covers(edge_to_move_subset, facts)

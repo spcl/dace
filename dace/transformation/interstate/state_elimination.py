@@ -10,7 +10,6 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ControlFlowRegion
-from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.transformation import transformation
 
 
@@ -335,7 +334,6 @@ class SymbolAliasPromotion(transformation.MultiStateTransformation):
         for k, v in to_consider.items():
             del edge.assignments[k]
             in_edge.assignments[k] = v
-        hand_over_declarations(edge, in_edge)
 
 
 @transformation.explicit_cf_compatible

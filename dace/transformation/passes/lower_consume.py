@@ -10,7 +10,6 @@ from dace.properties import CodeBlock
 from dace.sdfg import SDFG, InterstateEdge, SDFGState
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.helpers import nest_state_subgraph
@@ -242,7 +241,6 @@ def lower_consume(sdfg: SDFG, state: SDFGState, entry: nodes.ConsumeEntry) -> no
             map_exit.add_out_connector(e.src_conn, exit_node.out_connectors[e.src_conn])
         state.add_edge(map_exit, e.src_conn, e.dst, e.dst_conn, e.data)
     stream_src, stream_src_conn, stream_outer_memlet = stream_edge.src, stream_edge.src_conn, stream_edge.data
-    hand_over_declarations(entry, map_entry)
     # Keeps the map in the scope of the stream's source until the stream is connected (after nesting)
     placeholder = state.add_nedge(stream_src, map_entry, Memlet())
     state.remove_node(entry)

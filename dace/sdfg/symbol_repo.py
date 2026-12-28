@@ -1,8 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """The symbol repository stores the types and premises of symbols, such as ``N`` is nonnegative.
 
-Every SDFG has one. A loop, scope entry or interstate edge may have one for the names it binds. It hides outer
-declarations of the same names. A repository does not know the graph: ``dace.sdfg.symbol_scopes`` walks the graph.
+Every SDFG has one. Loops, scope entries and interstate edges store nothing: the types and ranges of the names they bind
+follow from their bounds and assignments, and hide outer names. ``dace.sdfg.symbol_scopes`` finds the bound names.
 """
 
 from collections.abc import Collection, Iterable, Mapping
@@ -15,7 +15,6 @@ from ordered_set import OrderedSet
 
 from dace import dtypes, symbolic
 from dace.dtypes import validate_name
-from dace.properties import Property
 from dace.symbolic_facts import (
     Facts,
     InconsistentPremisesError,
@@ -244,31 +243,16 @@ class SymbolRepo:
         )
 
 
-def symbol_repo_property() -> Property:
-    """The property ``symbol_repo`` of a loop, scope entry or interstate edge. None without declarations."""
-    return Property(
-        dtype=SymbolRepo,
-        default=None,
-        allow_none=True,
-        category="Semantics",
-        desc="The types and premises of the names this element binds. They hide outer declarations.",
-        to_json=lambda repo: None if repo is None else repo.to_json(),
-        from_json=lambda obj, context=None: None if obj is None else SymbolRepo.from_json(obj, context),
-    )
-
-
 def facts_inside(
     around: Facts,
     types: Mapping[str, dtypes.typeclass | None],
     ranges: Collection[tuple[str, sympy.Expr, sympy.Expr, sympy.Expr]],
-    repo: SymbolRepo | None,
 ) -> Facts:
     """The facts inside a scope.
 
     :param around: The facts around the scope.
     :param types: The types of the names the scope binds. They hide what the names meant outside.
     :param ranges: The iterators of the scope, each with its first and last value and its step.
-    :param repo: The declarations of the scope.
     """
     integers = around.integers.difference(types) | integer_names(types)
     relations = [relation for relation in around.relations if relation_names(relation).isdisjoint(types)]
@@ -283,6 +267,4 @@ def facts_inside(
             and {str(s) for s in step.free_symbols} <= integers
         ):
             relations += bounds
-    if repo is not None:
-        relations += repo.facts().relations
     return Facts(relations, integers, check=False)

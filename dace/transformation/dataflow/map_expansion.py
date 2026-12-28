@@ -9,7 +9,6 @@ from dace.properties import EnumProperty, Property, make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlets_scope
-from dace.sdfg.symbol_scopes import hand_over_declarations
 from dace.sdfg.utils import consolidate_edges
 from dace.transformation import transformation as pm
 
@@ -189,8 +188,6 @@ class MapExpansion(pm.SingleStateTransformation):
                     graph.add_memlet_path(
                         edge.src, *path, memlet=edge.data, src_conn=edge.src_conn, dst_conn=edge.dst_conn
                     )
-
-        hand_over_declarations(map_entry, *entries)
 
         # Create new map exits
         for edge in graph.in_edges(map_exit):

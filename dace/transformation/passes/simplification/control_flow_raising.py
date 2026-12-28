@@ -200,8 +200,7 @@ class ControlFlowRaising(ppl.Pass):
                         branch_nodes = OrderedSet(dfs_conditional(graph, [oe.dst], lambda _, x: x is not merge_block))
                         branch_start = branch.add_state(branch_name + "_start", is_start_block=True)
                         branch.add_nodes_from(branch_nodes)
-                        oe.data.condition = properties.CodeBlock("1")
-                        branch.add_edge(branch_start, oe.dst, oe.data)
+                        branch.add_edge(branch_start, oe.dst, InterstateEdge(assignments=oe.data.assignments))
                         added = set()
                         for e in graph.all_edges(*branch_nodes):
                             if not (e in added):

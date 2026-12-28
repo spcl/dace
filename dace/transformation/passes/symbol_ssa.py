@@ -4,7 +4,6 @@ from typing import Any
 
 from dace import SDFG
 from dace.sdfg.state import ControlFlowBlock
-from dace.sdfg.symbol_scopes import replace_declared_names
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
@@ -50,7 +49,7 @@ class StrictSymbolSSA(ppl.ControlFlowRegionPass):
             for write, shadowed_reads in scope_dict.items():
                 if write is not None:
                     newname = sdfg.find_new_symbol(name)
-                    # A name without a symbol keeps the type its edge declares or infers
+                    # A name without a symbol keeps the type its edge infers
                     if name in sdfg.symbols:
                         sdfg.add_symbol(newname, sdfg.symbols[name])
 
@@ -58,7 +57,6 @@ class StrictSymbolSSA(ppl.ControlFlowRegionPass):
                     try:
                         write.data.assignments[newname] = write.data.assignments[name]
                         del write.data.assignments[name]
-                        replace_declared_names(write.data, {name: newname})
                     except KeyError:
                         # Ignore.
                         pass

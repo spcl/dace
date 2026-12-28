@@ -13,7 +13,7 @@ from dace.sdfg import dealias
 from dace.sdfg import utils as sdutil
 from dace.sdfg.nodes import MapEntry, MapExit, NestedSDFG
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SymbolResolver
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.sdfg.utils import set_nested_sdfg_parent_references
 from dace.transformation import transformation
 
@@ -85,7 +85,7 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
                     if edge.data.data is not None:
                         outputs.add(edge.data.data)
 
-                facts = SymbolResolver().facts_in_scope(state, node)
+                facts = state.facts_at(state.exit_node(node))
 
                 # Create the nested SDFG and add all symbols
                 sym_mapping = {s: s for s in list(state.sdfg.symbols.keys()) + node.map.params}

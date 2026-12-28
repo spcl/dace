@@ -39,7 +39,7 @@ from dace.properties import (
 )
 from dace.sdfg import graph
 from dace.sdfg import tasklet_validation as tval
-from dace.sdfg.symbol_repo import holds_integer, is_narrower, symbol_repo_property
+from dace.sdfg.symbol_repo import holds_integer, is_narrower
 from dace.sdfg.type_inference import infer_expr_type, infer_iteration_symbol_type, infer_types
 from dace.symbolic import issymbolic, pystr_to_symbolic
 
@@ -1077,8 +1077,6 @@ class NestedSDFG(CodeNode):
 class EntryNode(Node):
     """A type of node that opens a scope (e.g., Map or Consume)."""
 
-    symbol_repo = symbol_repo_property()
-
     def validate(self, sdfg, state):
         self.map.validate(sdfg, state, self)
 
@@ -1108,9 +1106,7 @@ class ExitNode(Node):
 def dynamic_input_type(
     entry: "EntryNode", sdfg: "dace.sdfg.SDFG", edge: "graph.MultiConnectorEdge"
 ) -> dtypes.typeclass:
-    """The declared, connector, or source-data type of a dynamic scope input."""
-    if entry.symbol_repo is not None and edge.dst_conn in entry.symbol_repo.types:
-        return entry.symbol_repo.types[edge.dst_conn]
+    """The connector or source-data type of a dynamic scope input."""
     connector = entry.in_connectors[edge.dst_conn]
     return connector if connector is not None and connector.type is not None else sdfg.arrays[edge.data.data].dtype
 
@@ -1183,9 +1179,8 @@ class MapEntry(EntryNode):
 
         # Add map params
         known = {**symbols, **_constant_types(sdfg), **result}
-        declared = self.symbol_repo.types if self.symbol_repo is not None else {}
         for p, rng in zip(self._map.params, self._map.range):
-            result[p] = declared[p] if p in declared else infer_iteration_symbol_type(rng[0], rng[1], symbols=known)
+            result[p] = infer_iteration_symbol_type(rng[0], rng[1], symbols=known)
 
         return result
 
@@ -1577,10 +1572,8 @@ class ConsumeEntry(EntryNode):
     def new_symbols(self, sdfg, state, symbols) -> dict[str, dtypes.typeclass]:
         result = {}
         # Add PE index
-        declared = self.symbol_repo.types if self.symbol_repo is not None else {}
-        result[self._consume.pe_index] = declared.get(
-            self._consume.pe_index,
-            infer_iteration_symbol_type(self._consume.num_pes, symbols={**symbols, **_constant_types(sdfg)}),
+        result[self._consume.pe_index] = infer_iteration_symbol_type(
+            self._consume.num_pes, symbols={**symbols, **_constant_types(sdfg)}
         )
 
         # Add dynamic inputs

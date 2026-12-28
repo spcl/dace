@@ -34,9 +34,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
     StateSubgraphView,
-    SymbolResolver,
 )
-from dace.sdfg.symbol_scopes import hand_over_declarations
 
 
 def node_path_graph(*args) -> gr.OrderedDiGraph:
@@ -613,8 +611,6 @@ def merge_maps(
     change_edge_src(graph, outer_map_exit, merged_exit)
 
     # Clean-up
-    hand_over_declarations(outer_map_entry, merged_entry)
-    hand_over_declarations(inner_map_entry, merged_entry)
     graph.remove_nodes_from([outer_map_entry, outer_map_exit, inner_map_entry, inner_map_exit])
 
     return merged_entry, merged_exit
@@ -857,9 +853,7 @@ def consolidate_edges_scope(state: SDFGState, scope_node: nd.EntryNode | nd.Exit
     if not connectors_to_remove:
         return 0
     # Facts outside the scope
-    facts = SymbolResolver().facts_at(
-        state, scope_node if isinstance(scope_node, nd.EntryNode) else state.entry_node(scope_node)
-    )
+    facts = state.facts_at(scope_node if isinstance(scope_node, nd.EntryNode) else state.entry_node(scope_node))
     for conn in connectors_to_remove:
         e = edges_by_connector[conn][0]
         odata = get_outer_data(e)
