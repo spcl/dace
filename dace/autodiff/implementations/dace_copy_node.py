@@ -31,10 +31,12 @@ from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
 class ReverseCopy(BackwardImplementation):
     """Backward implementation for :class:`~dace.libraries.standard.nodes.copy.CopyLibraryNode`.
 
-    Adjoint of ``y[out_subset] = x[in_subset]`` is gradient accumulation
-    ``grad_x[in_subset] += grad_y[out_subset]``. Registering a direct backward rule avoids
-    expanding the forward ``CopyLibraryNode`` into a C++ ``MemcpyCPU`` tasklet that autodiff
-    cannot differentiate.
+    For ``y[out_subset] = x[in_subset]``, accumulate ``grad_x[in_subset] += grad_y[out_subset]``.
+    The backward pass generator handles clearing overwritten parts of ``grad_y`` when it
+    reverses the destination access node. A single-use temporary needs no extra fill.
+
+    This rule avoids expanding the forward copy into a C++ ``MemcpyCPU`` tasklet that
+    autodiff cannot differentiate.
     """
 
     @staticmethod

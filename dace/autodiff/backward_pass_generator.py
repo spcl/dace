@@ -2,8 +2,6 @@
 import copy
 from collections.abc import Sequence
 
-import sympy as sp
-
 # DaCe imports
 import dace
 import dace.transformation.transformation as xf
@@ -707,28 +705,20 @@ class BackwardPassGenerator:
             map_exit_memlet = copy.deepcopy(memlet)
             map_exit_memlet.data = backward_node.data
 
-            # Create the tasklet to zero out only the section in the memlet
-            # First, Get the range that the zeroout map should iterate over
-            # TODO: We are looking at writes in the forward pass,
-            # We should take the dst_subset of the memlet
-            # Are there cases where dst_subset is None?
-            ranges = []
-            for iteration in map_exit_memlet.dst_subset:
-                if isinstance(iteration, tuple):
-                    # The end of the range is inclusive in the loop
-                    # We add 1 to get the upper bound for the map
-                    ranges.append((iteration[0], iteration[1] + 1))
-                elif isinstance(iteration, sp.Number):
-                    # This covers the case of a single element being written
-                    ranges.append((int(iteration), int(iteration) + 1))
-                else:
-                    raise AutoDiffException(f"Unsupported subset type {type(iteration)} in memlet {memlet}")
-
-            # Create the indices dict
-            indices = {f"i{i}": f"{start}:{end}" for i, (start, end) in enumerate(ranges)}
-
-            # Create the tasklet memlet from the indices
-            tasklet_memlet = dace.Memlet.simple(backward_node.data, ", ".join(indices.keys()))
+            # Preserve the step of each written range. For a tiled write, each step
+            # covers a whole tile, leaving the gradients in the gaps intact.
+            dst_subset = memlet.dst_subset
+            indices = {}
+            coords = []
+            for d, (rng, tile) in enumerate(zip(dst_subset.ndrange(), dst_subset.tile_sizes)):
+                index = f"i{d}"
+                indices[index] = rng
+                if tile != 1:
+                    offset = f"t{d}"
+                    indices[offset] = (0, tile - 1, 1)
+                    index = f"{index} + {offset}"
+                coords.append(index)
+            tasklet_memlet = dace.Memlet.simple(backward_node.data, ", ".join(coords))
 
             # Create the tasklet
             _, map_entry, map_exit = backward_state.add_mapped_tasklet(
@@ -751,18 +741,15 @@ class BackwardPassGenerator:
             if not isinstance(cleared_out_node, nodes.AccessNode):
                 raise AutoDiffException(f"Expected AccessNode as cleared out node, got {type(cleared_out_node)}")
 
-            # Create a copy of new memlet that will keep its other subset
-            # We want to copy the elements to their same indices in the new tmp array
-            # Create a new memlet that copies what memlet is writing to to the tmp
-            new_memlet_subset = memlet.subset if memlet.data == forward_node.data else memlet.other_subset
+            # Save the same subset at its original indices before clearing it.
             original_to_tmp_memlet = dace.Memlet(
                 data=backward_node.data,
-                subset=copy.deepcopy(new_memlet_subset),
-                other_subset=copy.deepcopy(new_memlet_subset),
+                subset=copy.deepcopy(dst_subset),
+                other_subset=copy.deepcopy(dst_subset),
             )
 
             # Remove the src_subset of the new memlet and replace the memlet in the edge
-            map_exit_memlet.subset = copy.deepcopy(new_memlet_subset)
+            map_exit_memlet.subset = copy.deepcopy(dst_subset)
             map_exit_memlet.other_subset = None
             edge.data = map_exit_memlet
 

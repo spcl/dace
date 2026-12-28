@@ -97,6 +97,36 @@ def test_copy_libnode_gradient_accumulation():
 
 
 @pytest.mark.autodiff
+@pytest.mark.parametrize("subset, overwritten", [("1:6:2", [1, 3, 5]), ("0:6:4:2", [0, 1, 4, 5])])
+def test_copy_libnode_partial_overwrite(subset, overwritten):
+    """After out[:] = x and out[subset] = y, only the untouched positions still depend on x."""
+    sdfg = dace.SDFG("copy_libnode_partial_overwrite")
+    sdfg.add_array("x", [6], dace.float64)
+    sdfg.add_array("y", [len(overwritten)], dace.float64)
+    sdfg.add_array("out", [6], dace.float64)
+
+    init = sdfg.add_state("init", is_start_block=True)
+    overwrite = sdfg.add_state_after(init, "overwrite")
+    for state, src, dst in [(init, "x", "out[0:6]"), (overwrite, "y", f"out[{subset}]")]:
+        copy = CopyLibraryNode(name=f"copy_{src}")
+        state.add_node(copy)
+        src_memlet = dace.Memlet.from_array(src, sdfg.arrays[src])
+        state.add_edge(state.add_read(src), None, copy, copy.INPUT_CONNECTOR_NAME, src_memlet)
+        state.add_edge(copy, copy.OUTPUT_CONNECTOR_NAME, state.add_write("out"), None, dace.Memlet(dst))
+
+    backward = add_backward_pass(sdfg=sdfg, inputs=["x", "y"], outputs=["out"], separate_sdfgs=True)
+    seed = np.arange(1.0, 7.0)
+    gx = np.zeros_like(seed)
+    gy = np.zeros(len(overwritten))
+    backward(gradient_out=seed.copy(), gradient_x=gx, gradient_y=gy)
+
+    expected_x = seed.copy()
+    expected_x[overwritten] = 0
+    np.testing.assert_array_equal(gx, expected_x)
+    np.testing.assert_array_equal(gy, seed[overwritten])
+
+
+@pytest.mark.autodiff
 def test_copy_libnode_single_element():
     """Single-element CopyLibraryNode reverses via a scalar Python tasklet."""
     N = 4
