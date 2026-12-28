@@ -6,7 +6,8 @@ import pytest
 
 import dace
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
-from dace.sdfg.state import LoopRegion
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.gpu_specialization.drop_exit_stream_sync import DropExitStreamSync
 from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import allocate_stream_array
@@ -128,6 +129,50 @@ def test_gpu_loop_condition_waits_every_iteration():
     schedule(sdfg)
 
     assert any(stream_syncs(state) for state in loop.nodes() if state is not body)
+
+
+# Reproducer (never remove): the branch of the next iteration read a flag that a kernel was still writing (#2259 review)
+def test_branch_on_gpu_result_waits_every_iteration():
+    sdfg = dace.SDFG("gpu_loop_branch")
+    sdfg.add_array("P", [1], dace.int64, storage=PINNED)
+    loop = LoopRegion("loop", "k < 5", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    branch = ConditionalBlock("branch")
+    loop.add_node(branch, is_start_block=True)
+    arm = ControlFlowRegion("arm", sdfg=sdfg)
+    branch.add_branch(CodeBlock("P[0] < 3"), arm)
+    add_kernel(arm.add_state("body", is_start_block=True), "P", size=1)
+
+    schedule(sdfg)
+
+    (end,) = loop.sink_nodes()
+    assert stream_syncs(end)
+
+
+# Reproducer (never remove): the launch of the next iteration read a scalar that the GPU was still writing (#2259 review)
+def test_launch_with_the_last_iterations_gpu_result_waits_every_iteration():
+    sdfg = dace.SDFG("gpu_loop_launch")
+    sdfg.add_array("G", [1], dace.float64, storage=GLOBAL)
+    sdfg.add_scalar("s", dace.float64, storage=PINNED)
+    loop = LoopRegion("loop", "k < 5", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    _, _, kernel_exit = body.add_mapped_tasklet(
+        "kernel",
+        {"i": "0:1"},
+        {"a": dace.Memlet("s[0]")},
+        "b = a + 1",
+        {"b": dace.Memlet("G[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    (written,) = body.successors(kernel_exit)
+    body.add_nedge(written, body.add_write("s"), dace.Memlet("G[0]"))
+
+    schedule(sdfg)
+
+    (end,) = loop.sink_nodes()
+    assert stream_syncs(end)
 
 
 def test_two_nested_sdfgs_in_one_sequential_map_share_the_stream_edge():
@@ -330,6 +375,8 @@ if __name__ == "__main__":
     test_same_state_host_read_waits_right_after_the_gpu_write(False)
     test_host_access_after_an_unrelated_host_state_waits()
     test_gpu_loop_condition_waits_every_iteration()
+    test_branch_on_gpu_result_waits_every_iteration()
+    test_launch_with_the_last_iterations_gpu_result_waits_every_iteration()
     test_two_nested_sdfgs_in_one_sequential_map_share_the_stream_edge()
     test_exit_waits_for_a_loop_writing_host_output_without_the_exit_sync()
     test_auto_puts_a_persistent_kernel_on_stream_zero()
