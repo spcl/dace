@@ -634,7 +634,9 @@ class CPUCodeGen(TargetCodeGenerator):
         elif nodedesc.storage == dtypes.StorageType.Register and nodedesc.dtype == dtypes.gpuStream_t:
             # The stream array aliases the context's streams; a pointer, so nested SDFGs take ``gpuStream_t*``
             ctypedef = dtypes.pointer(dtypes.gpuStream_t).ctype
-            allocation_stream.write(f"{ctypedef} {name} = __state->gpu_context->streams;")
+            if not declared:
+                declaration_stream.write(f"{ctypedef} {name};\n", cfg, state_id, node)
+            allocation_stream.write(f"{name} = __state->gpu_context->streams;\n", cfg, state_id, node)
             define_var(name, DefinedType.Pointer, ctypedef)
             return
         elif nodedesc.storage == dtypes.StorageType.Register:

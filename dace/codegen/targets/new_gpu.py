@@ -442,7 +442,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
         )
         # A grid barrier needs every block resident at once, which only a cooperative launch guarantees
         launch = "LaunchCooperativeKernel" if kernel_spec.synchronizes_grid else "LaunchKernel"
-        kargs = ", ".join(["(void *)&" + arg for arg in kernel_args_as_input])
+        kargs = ", ".join(["(void *)&" + arg for arg in kernel_args_as_input]) or "nullptr"
         self._localcode.write(
             f"""
             void  *{kernel_name}_args[] = {{ {kargs} }};
@@ -745,10 +745,9 @@ class NewGPUCodeGen(TargetCodeGenerator):
         if self._dispatcher.declared_arrays.has(ptrname):
             return
 
-        dataname = node.data
         array_ctype = f"{nodedesc.dtype.ctype} *"
-        declaration_stream.write(f"{array_ctype} {dataname};\n", cfg, state_id, node)
-        self._dispatcher.declared_arrays.add(dataname, DefinedType.Pointer, array_ctype)
+        declaration_stream.write(f"{array_ctype} {ptrname};\n", cfg, state_id, node)
+        self._dispatcher.declared_arrays.add(ptrname, DefinedType.Pointer, array_ctype)
 
     def allocate_array(
         self,
@@ -968,12 +967,12 @@ class NewGPUCodeGen(TargetCodeGenerator):
 
         dataname = ptr(node.data, nodedesc, sdfg, self._frame)
 
-        if isinstance(nodedesc, dt.Array) and nodedesc.start_offset != 0:
-            dataname = f"({dataname} - {sym2cpp(nodedesc.start_offset)})"
-
         if self._dispatcher.declared_arrays.has(dataname):
             is_global = nodedesc.lifetime.outlives_sdfg
             self._dispatcher.declared_arrays.remove(dataname, is_global=is_global)
+
+        if isinstance(nodedesc, dt.Array) and nodedesc.start_offset != 0:
+            dataname = f"({dataname} - {sym2cpp(nodedesc.start_offset)})"
 
         if isinstance(nodedesc, dace.data.Stream):
             return deallocate_data_stream(
