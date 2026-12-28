@@ -87,7 +87,10 @@ def _returned_values(value: ast.expr | None, state: LoweringState) -> tuple[str,
         if sequence is not None and state.inference.has_runtime_elements(sequence):
             return sequence.kind, list(sequence.elements)
     elif isinstance(value, ast.Attribute):  # For example, the shape of an array
-        inferred = state.inference.infer(value)
+        try:
+            inferred = state.inference.infer(value)
+        except UnsupportedFeatureError:  # An attribute of a Python object
+            return "value", [value]
         if inferred.kind == "constant" and isinstance(inferred.value, tuple):
             return "tuple", [astutils.symbolic_ast(element) for element in inferred.value]
     return "value", [value]

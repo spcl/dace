@@ -237,6 +237,11 @@ class InferenceService:
                     value = query(descriptor)
                     if value is not None:
                         return Inferred(kind="constant", value=value)
+        if isinstance(node.value, (ast.Name, ast.Attribute)):
+            dtype = self._numpy_dtype(node.value)
+            # The program uses its own type objects, but ``a.dtype.name`` refers to the one of NumPy
+            if dtype is not None and isinstance(getattr(dtype, node.attr, None), (str, int)):
+                return Inferred(kind="constant", value=getattr(dtype, node.attr))
         call = self.calls.resolve_replacement(node)
         if call is not None:
             inferred = self.calls.replacement_type(call)
@@ -250,6 +255,21 @@ class InferenceService:
         raise self.context.unsupported(
             f"Cannot infer type of expression: {astutils.unparse(node)}", node, "type-inference"
         )
+
+    def _numpy_dtype(self, node: ast.Name | ast.Attribute) -> numpy.dtype | None:
+        """The NumPy type object that an expression such as ``a.dtype`` refers to, or None if it is something else."""
+        value = None
+        if isinstance(node, ast.Name):
+            binding = self.context.resolve(node.id)
+            value = self.context.constant_values[node.id] if binding and binding.kind == "constant" else None
+        elif node.attr == "dtype":
+            try:
+                value = self.infer(node).value
+            except UnsupportedFeatureError:
+                return None
+        if type(value) is not dtypes.typeclass or value.type is None:
+            return None
+        return numpy.dtype(value.type)
 
     def dtype_of(self, inferred: Inferred) -> dtypes.typeclass | None:
         """
