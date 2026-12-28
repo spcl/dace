@@ -478,6 +478,20 @@ def test_list_unknown_to_analysis(monkeypatch):
     _check(program, 5)
 
 
+def test_list_in_named_region():
+    def program(n):
+        with dace.named("region"):
+            xs = [1]
+            ys = xs
+            ys.append(n)
+        return xs
+
+    expected = [1, 5]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert _plain(dace.program(program)(5)) == expected
+
+
 # Arguments
 
 

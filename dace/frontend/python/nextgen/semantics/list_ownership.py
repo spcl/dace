@@ -234,6 +234,8 @@ class _ListFlow:
             for node in ast.walk(statement):
                 if isinstance(node, cpa.OpaqueStmt):
                     self._collect_bindings(node.originals)
+                elif isinstance(node, cpa.NamedRegionStmt):
+                    self._collect_bindings(node.body)
                 elif isinstance(node, cpa.ExplicitConsume) and node.scope_body:
                     self._collect_bindings(node.statements)
                 elif isinstance(node, ast.Assign):
@@ -709,8 +711,13 @@ def _python_function(callee: Any) -> tuple[Any, bool]:
 
 def _marker_outputs(body: Iterable[ast.AST]) -> set[str]:
     """Names that the interpreter assigns in canonical statements."""
-    nodes = [node for statement in body for node in ast.walk(statement)]
-    return set().union(*(name_flow(node.originals).bound for node in nodes if isinstance(node, cpa.OpaqueStmt)))
+    result: set[str] = set()
+    for node in (node for statement in body for node in ast.walk(statement)):
+        if isinstance(node, cpa.OpaqueStmt):
+            result |= name_flow(node.originals).bound
+        elif isinstance(node, cpa.NamedRegionStmt):
+            result |= _marker_outputs(node.body)
+    return result
 
 
 class RebindingAnalysis:
