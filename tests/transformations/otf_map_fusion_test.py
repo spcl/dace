@@ -9,9 +9,9 @@ from scipy.signal import convolve2d
 import dace
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.propagation import propagate_memlets_sdfg
-from dace.sdfg.state import StateSubgraphView
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, StateSubgraphView
 from dace.transformation.dataflow import MapCollapse, MapExpansion, OTFMapFusion
-from dace.transformation.dataflow.otf_map_fusion import advanced_replace
+from dace.transformation.dataflow.otf_map_fusion import advanced_replace, read_elsewhere
 from dace.transformation.helpers import nest_state_subgraph
 
 N = dace.symbol("N")
@@ -1522,6 +1522,21 @@ def test_an_input_whose_name_holds_in_or_out_keeps_its_connectors():
     np.testing.assert_array_equal(C, 2 * MIN + 1)
 
 
+# Reproducer (never remove): an array only a branch condition reads counted as unused after the fused consumer.
+def test_a_branch_condition_reads_the_intermediate_elsewhere():
+    sdfg = dace.SDFG("condition_reads_array")
+    sdfg.add_transient("tmp", [1], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    node = state.add_access("tmp")
+    check = ConditionalBlock("check")
+    sdfg.add_node(check)
+    sdfg.add_edge(state, check, dace.InterstateEdge())
+    branch = ControlFlowRegion("then", sdfg=sdfg)
+    check.add_branch(dace.properties.CodeBlock("tmp[0] > 0"), branch)
+    branch.add_state("nothing", is_start_block=True)
+    assert read_elsewhere(sdfg, node)
+
+
 if __name__ == "__main__":
     test_a_producer_ranging_over_a_value_it_reads_is_not_fused()
     # Solver
@@ -1582,3 +1597,4 @@ if __name__ == "__main__":
 
     # Non-map scopes
     test_no_fusion_into_consume_scope()
+    test_a_branch_condition_reads_the_intermediate_elsewhere()

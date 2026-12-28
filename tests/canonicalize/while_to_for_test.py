@@ -4,9 +4,9 @@
 import numpy as np
 
 import dace
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
+from dace.transformation.passes.canonicalize.while_to_for import WhileToFor, read_outside
 
 N = dace.symbol("N")
 
@@ -146,6 +146,22 @@ def test_a_loop_whose_condition_reads_data_computes_the_reference():
         assert out[0] == (hits[0] if hits.size else a.size), (a, out)
 
 
+# Reproducer (never remove): a symbol only a later branch condition reads was not counted as read outside the loop.
+def test_a_branch_condition_reads_a_symbol_outside_the_loop():
+    sdfg = dace.SDFG("condition_reads_symbol")
+    sdfg.add_symbol("k", dace.int64)
+    loop = LoopRegion("loop", "k < 8", inverted=False)
+    sdfg.add_node(loop, is_start_block=True)
+    loop.add_state("body", is_start_block=True)
+    check = ConditionalBlock("check")
+    sdfg.add_node(check)
+    sdfg.add_edge(loop, check, dace.InterstateEdge())
+    branch = ControlFlowRegion("then", sdfg=sdfg)
+    check.add_branch(dace.properties.CodeBlock("k > 4"), branch)
+    branch.add_state("nothing", is_start_block=True)
+    assert read_outside(loop, "k", skip_body=True)
+
+
 if __name__ == "__main__":
     test_both_loops_of_an_unrolled_body_and_its_remainder_get_a_counter()
     test_canonical_unrolled_loops_compute_the_reference_and_go_parallel()
@@ -154,3 +170,4 @@ if __name__ == "__main__":
     test_a_counter_read_after_its_bump_is_left_alone()
     test_a_counter_that_does_not_step_by_a_constant_is_left_alone()
     test_a_loop_whose_condition_reads_data_computes_the_reference()
+    test_a_branch_condition_reads_a_symbol_outside_the_loop()

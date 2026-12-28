@@ -30,6 +30,7 @@ from dace.sdfg.replace import replace_dict, replace_properties_dict
 from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, StateSubgraphView
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import TILE_PARAM
 from dace.transformation.passes.unique_names import rename_connector, rename_strings, sdfg_names
 from dace.transformation.transformation import explicit_cf_compatible
@@ -164,16 +165,6 @@ def rewrite_text(text: str | None, repl: dict[str, str]) -> str | None:
     return pattern.sub(lambda m: repl[m.group(1)], text)
 
 
-def read_after(sdfg: SDFG, loop: LoopRegion, name: str) -> bool:
-    """Whether ``sdfg`` reads ``name`` outside ``loop``: the iterator's final value is live after it (a nest that
-    exports it), so a rename inside the loop alone would leave that read naming nothing."""
-    inside = OrderedSet(loop.all_control_flow_blocks())
-    inside_edges = OrderedSet(loop.all_interstate_edges())
-    blocks = (b for b in sdfg.all_control_flow_blocks() if b not in inside and isinstance(b, SDFGState))
-    edges = (e for e in sdfg.all_interstate_edges() if e not in inside_edges)
-    return any(name in b.free_symbols for b in blocks) or any(name in e.data.free_symbols for e in edges)
-
-
 def rename_descriptors(sdfg: SDFG, accesses: Iterable[nodes.AccessNode], repl: dict[str, str]) -> None:
     """Rename ``repl``'s iterators in the descriptors the scope accesses. A view sized by a map parameter (QE vexx's
     ``prhoc_d``, sized by the band map's ``_loop_it_59``) kept the old name while the scope's memlets and nested
@@ -276,7 +267,7 @@ class FunctionRenamer:
                 own: dict[str, str] = {}
                 inner_table = {**table, **block.new_symbols(table)}
                 name = block.loop_variable
-                if name and is_generated(name) and not read_after(self.sdfg, block, name):
+                if name and is_generated(name) and not loop_analysis.read_outside(self.sdfg, block, {name}, set()):
                     own[name] = iteration_name(
                         len(enclosing), self.taken | self.outer_symbols | OrderedSet(enclosing), name
                     )
@@ -526,7 +517,9 @@ def unique_iterators(sdfg: SDFG) -> None:
             for scope in scopes:
                 names = [scope.loop_variable] if isinstance(scope, LoopRegion) else list(scope[1].map.params)
                 # A counter read after its loop keeps its name: the reads outside would name nothing
-                kept = isinstance(scope, LoopRegion) and read_after(nested, scope, scope.loop_variable)
+                kept = isinstance(scope, LoopRegion) and loop_analysis.read_outside(
+                    nested, scope, {scope.loop_variable}, set()
+                )
                 plan.append({name: numbered(name, taken) for name in names if name in used and not kept})
                 used.update(plan[-1].get(name, name) for name in names)
             done[bodies[id(nested)]] = plan

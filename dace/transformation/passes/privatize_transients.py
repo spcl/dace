@@ -27,6 +27,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes import lift_transients
+from dace.transformation.passes.analysis import loop_analysis
 
 
 @dataclasses.dataclass
@@ -180,7 +181,7 @@ def control_flow_read(sdfg: SDFG, name: str) -> str | None:
         if name in edge.data.read_symbols():
             return f"interstate edge {edge.src} -> {edge.dst} reads {name!r}"
     for block in sdfg.all_control_flow_blocks(recursive=True):
-        if any(m.data == name for m in block.get_meta_read_memlets()):
+        if name in loop_analysis.control_reads(block, nested=False, edges=False):
             return f"control flow of {block.label!r} reads {name!r}"
     return None
 
