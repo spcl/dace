@@ -2,6 +2,7 @@
 """Pass that places the thread-block barriers of GPU kernels as :class:`~dace.libraries.standard.nodes.sync.Sync` nodes."""
 
 from collections.abc import Iterable
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 from ordered_set import OrderedSet
@@ -28,14 +29,16 @@ def is_block_level_work(node: nodes.Node, state: SDFGState) -> bool:
     return isinstance(node, (nodes.CodeNode, nodes.EntryNode))
 
 
-def touches_common_memory(unit: Iterable[nodes.Node], state: SDFGState) -> bool:
-    """Whether the nodes of ``unit`` read or write shared memory, or write global memory: another thread can change the
-    first before a late thread reads it, and read the second before a late thread writes it."""
+def touches_common_memory(unit: Iterable[nodes.Node], state: SDFGState, written: AbstractSet[str]) -> bool:
+    """Whether the nodes of ``unit`` read or write shared memory, write global memory, or read global memory in
+    ``written``: another thread can change what a late thread has yet to read, and read what it has yet to write."""
 
     def carries(edges: Iterable[MultiConnectorEdge[Memlet]], storages: tuple[dtypes.StorageType, ...]) -> bool:
         return any(not e.data.is_empty() and state.sdfg.arrays[e.data.data].storage in storages for e in edges)
 
     for node in unit:
+        if any(e.data.data in written for e in state.in_edges(node)):
+            return True
         if carries(state.all_edges(node), (dtypes.StorageType.GPU_Shared,)):
             return True
         if isinstance(node, (nodes.CodeNode, nodes.ExitNode)) and carries(state.out_edges(node), COMMON_STORAGES):
@@ -114,12 +117,16 @@ class InsertBlockBarriers(ppl.Pass):
         self.reachable = StateReachability().apply_pass(sdfg, {})
         self.placed = 0
         for _, state, kernel in gpu_helpers.gpu_kernels(sdfg):
-            self.synchronize_scope(state, kernel, work_follows=False)
+            leaving = OrderedSet(e.data.data for e in state.out_edges(state.exit_node(kernel)) if not e.data.is_empty())
+            self.synchronize_scope(state, kernel, leaving, work_follows=False)
         return self.placed or None
 
-    def synchronize_scope(self, state: SDFGState, scope: nodes.EntryNode | None, work_follows: bool) -> None:
+    def synchronize_scope(
+        self, state: SDFGState, scope: nodes.EntryNode | None, written: AbstractSet[str], work_follows: bool
+    ) -> None:
         """Places the barriers of the units directly in ``scope`` of ``state``.
 
+        :param written: The global arrays of the SDFG of ``state`` that the kernel writes.
         :param work_follows: Whether the block has more to do after the scope.
         """
         exit_node = None if scope is None else state.exit_node(scope)
@@ -131,12 +138,12 @@ class InsertBlockBarriers(ppl.Pass):
                 is_block_level_work(later, state) for later in self.nodes_after(state, last, exit_node)
             )
             if isinstance(node, nodes.EntryNode) and node.map.schedule == dtypes.ScheduleType.Sequential:
-                self.synchronize_scope(state, node, work_follows=True)
+                self.synchronize_scope(state, node, written, work_follows=True)
             elif isinstance(node, nodes.NestedSDFG):
-                self.synchronize_nested_sdfg(node.sdfg, continues)
+                self.synchronize_nested_sdfg(node.sdfg, node.out_connectors.keys(), continues)
             elif continues:
                 unit = state.all_nodes_between(node, last) | {node, last} if last is not node else [node]
-                if touches_common_memory(unit, state):
+                if touches_common_memory(unit, state, written):
                     insert_sync_after(state, last, "sync_threads", SyncScope.BLOCK)
                     self.placed += 1
 
@@ -151,10 +158,10 @@ class InsertBlockBarriers(ppl.Pass):
                     frontier.append(successor)
         return seen
 
-    def synchronize_nested_sdfg(self, sdfg: SDFG, work_follows: bool) -> None:
+    def synchronize_nested_sdfg(self, sdfg: SDFG, written: AbstractSet[str], work_follows: bool) -> None:
         overwriting = self.states_overwriting_control_data(sdfg)
         for state in sdfg.states():
-            self.synchronize_scope(state, None, work_follows or work_follows_state(state))
+            self.synchronize_scope(state, None, written, work_follows or work_follows_state(state))
         for state in overwriting:
             sync = Sync("sync_threads", scope=SyncScope.BLOCK)
             first = state.source_nodes()
