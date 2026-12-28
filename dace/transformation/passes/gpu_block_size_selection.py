@@ -181,9 +181,9 @@ def grow_block(
 def widened_block(gpu_map: nodes.Map, width: int, word_bytes: int) -> list[int]:
     """The block of ``gpu_map`` once each thread takes ``width`` elements of its last parameter: ``x`` spans the
     elements it spanned before with ``1 / width`` of the threads, so a block is no wider than the unwidened one and
-    leaves no more lanes idle at the end of a row. A block is not narrowed below one cache line of a row, though: a
-    warp then crosses rows for less than a line each. ``y`` and ``z`` take the freed threads where their extents
-    allow, else the block is smaller.
+    leaves no more lanes idle at the end of a row. A block whose plain kernel spanned less than a cache line of a row
+    is not narrowed: there is no line to keep, and a warp would cross more rows. ``y`` and ``z`` take the freed threads
+    where their extents allow, else the block is smaller.
 
     :param gpu_map: A map with a ``gpu_block_size``, its last step already ``width``.
     :param word_bytes: The bytes of the ``width`` elements one thread takes.
@@ -194,8 +194,9 @@ def widened_block(gpu_map: nodes.Map, width: int, word_bytes: int) -> list[int]:
     constants = [constant_extent(extent) for extent in gpu_map.range.size()[::-1][:3]]
     rank = len(constants)
     caps = [next_power_of_two(c) if c is not None else threads for c in constants]
-    line = gpu_cache_line_bytes() // word_bytes
-    block[0] = min(max(block[0] // width, min(block[0], line)), caps[0])
+    if block[0] * word_bytes >= gpu_cache_line_bytes() * width:
+        block[0] //= width
+    block[0] = min(block[0], caps[0])
     if rank == 3:
         caps[2] = min(caps[2], Config.get("compiler", "cuda", "block_size_lastdim_limit"))
     grow_block(block, threads, constants, caps, [0] * rank, range(1, rank))
