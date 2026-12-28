@@ -1427,10 +1427,9 @@ def _read_after_loop(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, co
     """Whether ``container`` can be READ on any path leaving ``loop``."""
     if parent is not sdfg:
         return True
-    # Conditions/assignment RHS can reference the container where before/after is ambiguous.
-    for e in sdfg.all_interstate_edges():
-        if any(m.data == container for m in e.data.get_read_memlets(sdfg.arrays)):
-            return True
+    # Interstate edges, loop headers and branch conditions, where before/after is ambiguous.
+    if container in loop_analysis.control_reads(sdfg):
+        return True
     for blk in sdutil.dfs_conditional(sdfg, sources=[loop]):
         if blk is loop:
             continue
