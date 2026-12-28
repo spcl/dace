@@ -381,7 +381,8 @@ def import_value(A):
 
 @scenario(_imp(5.0), _imp(2.0))
 def import_from(A):
-    from wp6_folded_values_config import N as M, F
+    from wp6_folded_values_config import F
+    from wp6_folded_values_config import N as M
 
     A *= M
     A[0] = F(A[1])
