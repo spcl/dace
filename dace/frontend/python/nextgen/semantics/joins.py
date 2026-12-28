@@ -85,7 +85,7 @@ def merge_branches(
 
         # Find the container of each path. Sequences become constants, which fails if their elements are not constant.
         path_containers: list[str | None] = []
-        for binding, static in effective:
+        for index, (binding, static) in enumerate(effective):
             if binding is None:
                 path_containers.append(None)
             elif binding.kind == "container":
@@ -94,7 +94,10 @@ def merge_branches(
                 # Avoid import loop
                 from dace.frontend.python.nextgen.lowering.mechanisms import static_values
 
-                access = static_values.materialize(static, state, name_hint=f"__const_{name}")
+                # The elements can be values that only exist in the branch
+                scope = branch_scopes[index] or _implicit_else(branch_scopes, index, state)
+                with state.emitter.continued_scope(scope):
+                    access = static_values.materialize(static, state, name_hint=f"__const_{name}")
                 path_containers.append(access.container)
 
         descriptors = [state.context.containers[container] for container in path_containers if container is not None]

@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.frontend.python.nextgen.semantics.list_ownership import OwnershipAnalysis, RebindingAnalysis
+from dace.frontend.python.nextgen.semantics.list_ownership import OwnershipAnalysis, RebindingAnalysis, SequenceAnalysis
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -169,6 +169,39 @@ def test_element_is_same_array():
         t[1][2:4] = first[1:3]
 
     _check(program, _array(), _array(), native=True)
+
+
+def test_tuple_with_value_of_branch():
+    def program(A):
+        t = (A[1], 3.0)
+        x = A[0]
+        if x > 0:
+            t = (x, 1.0)
+        x = 50.0
+        return t[0] * 10 + t[1]
+
+    _check(program, _array(), native=True)
+    _check(program, -_array(), native=True)
+
+
+def test_comparisons_of_sequences():
+    def program(n):
+        xs = [1, n]
+        return n in xs, 7 in xs, 7 in (1, 7), xs == [1, n], (1, 2) == (1, 2), [1, 2] < [1, 3], min(xs)
+
+    _check(program, 4)
+
+
+def test_loop_over_sequence_of_changing_values():
+    def program(A):
+        x = A[0]
+        s = 0.0
+        for i, (a, b) in enumerate([(x, 1.0), (A[1], 2.0), (x, 3.0)]):
+            x = 9.0
+            s += a * b * i
+        return s + x
+
+    _check(program, _array(), native=True)
 
 
 # Lists that change
@@ -430,6 +463,19 @@ def test_list_modified_in_try():
         return out
 
     _check(program, _array())
+
+
+def test_list_unknown_to_analysis(monkeypatch):
+    """Lists that the analysis misses are created when a callback modifies them."""
+    monkeypatch.setattr(SequenceAnalysis, "is_owned", lambda self, name: False)
+
+    def program(n):
+        xs = [1, 2]
+        ys = xs
+        ys.append(n)
+        return len(xs), xs[2]
+
+    _check(program, 5)
 
 
 # Arguments
