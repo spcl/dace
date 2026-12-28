@@ -24,10 +24,11 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.analysis import cfg
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, is_written
+from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, is_written
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import as_outer
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import is_copy_tasklet, tasklet_expr
 from dace.transformation.transformation import explicit_cf_compatible
@@ -328,9 +329,9 @@ class LoopAccumulator:
         if not accumulates_a_product(sdfg, body, scalar):
             return 0  # no contraction to lift: the scalar keeps the sum in a register
         users = [s for s in sdfg.states() if any(n.data == scalar for n in s.data_nodes())]
-        if any(s not in (init, out) and s not in body for s in users):
+        if any(s not in (init, out) and s not in body for s in users) or scalar in loop_analysis.control_reads(sdfg):
             return 0  # the scalar is read elsewhere: its value after the copy matters
-        if any(n.data == target for s in body for n in s.data_nodes()):
+        if any(n.data == target for s in body for n in s.data_nodes()) or target in loop_analysis.control_reads(loop):
             return 0  # the loop reads or writes the output: the staged value is not its value
         if {str(s) for s in element.free_symbols} & assigned_in(loop):
             return 0  # the element moves with the loop
@@ -475,15 +476,10 @@ def forward_staged_copies(sdfg: SDFG) -> int:
                 states = accessed.setdefault(node.data, [])
                 if not states or states[-1] is not state:
                     states.append(state)
-        symbols: OrderedSet[str] = OrderedSet()
-        for edge in sd.all_interstate_edges(recursive=True):
-            symbols |= edge.data.free_symbols
-        for block in sd.all_control_flow_blocks(recursive=True):
-            if isinstance(block, (ConditionalBlock, LoopRegion)):
-                symbols |= {m.data for m in block.get_meta_read_memlets()}
+        control = loop_analysis.control_reads(sd)
         for name, states in accessed.items():
             desc = sd.arrays[name]
-            if not desc.transient or desc.total_size != 1 or isinstance(desc, data.View) or name in symbols:
+            if not desc.transient or desc.total_size != 1 or isinstance(desc, data.View) or name in control:
                 continue
             if len(states) == 1 and forward_staged_copy(sd, states[0], name):
                 forwarded += 1
@@ -586,7 +582,9 @@ class MapSum:
         ]
         if others or any(isinstance(n, nodes.AccessNode) and n.data == target for n in inside.nodes()):
             return False
-        if any(n.data == name for s in sdfg.states() for n in s.data_nodes() if n not in (summed, seeded[0])):
+        if name in loop_analysis.control_reads(sdfg) or any(
+            n.data == name for s in sdfg.states() for n in s.data_nodes() if n not in (summed, seeded[0])
+        ):
             return False
         element = write.data.subset
         for tree in state.memlet_tree(reduction).root().traverse_children(include_self=True):
@@ -719,14 +717,8 @@ def touched_only_in(nested: SDFG, name: str, state: SDFGState) -> bool:
         return False
     if any(n.data == name for s in nested.states() if s is not state for n in s.data_nodes()):
         return False
-    for edge in nested.all_interstate_edges(recursive=True):
-        if name in edge.data.free_symbols:
-            return False
-    for block in nested.all_control_flow_blocks(recursive=True):
-        if isinstance(block, (ConditionalBlock, LoopRegion)) and any(
-            m.data == name for m in block.get_meta_read_memlets()
-        ):
-            return False
+    if name in loop_analysis.control_reads(nested):
+        return False
     dominators = cfg.all_dominators(nested)
     return all(sink is state or state in dominators[sink] for sink in nested.sink_nodes())
 
