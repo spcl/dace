@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The witness search spends one z3 budget per loop (``WITNESS_RLIMIT``), not one per pair of accesses: QE cegterg's
 tiled GPU nests asked three 50M-unit queries per loop, 40-200 s each, and the render stalled for hours."""
 
@@ -54,6 +55,25 @@ def test_a_query_with_no_units_left_expires_without_asking_z3():
     solver.assert_not_called()
 
 
+@dace.program
+def two_carried_loops(a: dace.float64[N], b: dace.float64[N]):
+    for i in range(1, N - 1):
+        a[i] = a[i - 1] + b[i]
+        b[i + 1] = a[i + 1] + b[i - 1]
+    for j in range(1, N - 1):
+        a[j] = a[j - 1] + b[j]
+        b[j + 1] = a[j + 1] + b[j - 1]
+
+
+def test_one_annotation_walks_the_sdfg_for_its_sizes_once():
+    sdfg = two_carried_loops.to_sdfg(simplify=True)
+    walk = annotate_loop_kinds.size_symbols
+    with mock.patch.object(annotate_loop_kinds, "size_symbols", autospec=True, side_effect=walk) as walked:
+        annotate_loop_kinds.AnnotateLoopKinds().apply_pass(sdfg, {})
+    assert walked.call_count == 1, walked.call_count
+
+
 if __name__ == "__main__":
     test_a_loop_of_undecidable_pairs_spends_one_witness_budget()
     test_a_query_with_no_units_left_expires_without_asking_z3()
+    test_one_annotation_walks_the_sdfg_for_its_sizes_once()
