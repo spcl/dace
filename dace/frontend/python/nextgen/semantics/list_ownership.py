@@ -116,11 +116,13 @@ class ListOwnership:
     :param owned: Names whose object must be a Python list if it is a list.
     :param lists: Names that can refer to a list that the program or a called function creates.
     :param list_results: The names in ``lists`` that refer to the result of a function.
+    :param resolve: Returns the object that the callee of a call refers to, or None if it is not known.
     """
 
     owned: set[str] = field(default_factory=set)
     lists: set[str] = field(default_factory=set)
     list_results: set[str] = field(default_factory=set)
+    resolve: Callable[[ast.expr], Any] = lambda node: None
 
 
 class OwnershipAnalysis:
@@ -147,7 +149,7 @@ class OwnershipAnalysis:
         flow = _ListFlow(self, body, names, arrays, objects)
         demanded = flow.solve(flow.demands)
         owned = {name for kind, name in demanded if kind == "identity"}
-        return ListOwnership(owned, flow.lists, flow.lists & flow.call_results)
+        return ListOwnership(owned, flow.lists, flow.lists & flow.call_results, flow.resolve)
 
     def modified_parameters(self, function: types.FunctionType) -> set[str]:
         """The parameters of a DaCe program that refer to an object which the program may modify."""
@@ -755,6 +757,17 @@ class RebindingAnalysis:
             self._cache[target] = self._find(target)
         return self._cache[target]
 
+    def only_use(self, target: str) -> ast.stmt | None:
+        """The statement that uses a name, if it is the only one and is in the block of the only assignment."""
+        self.names_rebound_during(target)
+        sites = self._sites.get(target, [])
+        if len(sites) != 1 or not sites[0]:
+            return None
+        block, position = sites[0][-1]
+        following = block[position + 1 :]
+        uses = [i for i, statement in enumerate(following) if target in name_flow(statement).reads]
+        return following[uses[0]] if len(uses) == 1 else None
+
     def _collect(self, block: list[ast.stmt], path: tuple, in_loop: bool) -> None:
         for position, statement in enumerate(block):
             site = (*path, (block, position))
@@ -842,7 +855,18 @@ class SequenceAnalysis:
 
     def is_owned(self, name: str) -> bool:
         """Whether a list that is assigned to a name must exist in the interpreter."""
-        return name in self._ownership.owned
+        return name in self._ownership.owned and not self.is_argument(name)
+
+    def is_argument(self, name: str) -> bool:
+        """
+        Whether a name is a temporary for a list in the arguments of a call (``f([1, 2])``). Nothing else can refer to
+        this list, so the callback for the call can create it.
+        """
+        statement = self._rebinding.only_use(name) if name.startswith("__anf") else None
+        call = statement.value if isinstance(statement, (ast.Assign, ast.Expr)) else None
+        if not isinstance(call, ast.Call):
+            return False
+        return not hasattr(self._ownership.resolve(call.func), "__sdfg__")  # Programs are not callbacks
 
     def is_list(self, name: str) -> bool:
         """Whether a name can refer to a list that the program creates."""

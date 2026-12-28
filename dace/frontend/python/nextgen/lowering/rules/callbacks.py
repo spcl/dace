@@ -210,8 +210,8 @@ def _create_modified_lists(
     modified = context.sequences.modified_lists(statements)
     for name in sorted(lists.keys() & modified):
         value = lists[name]
-        if context.static_value_of(name) is not value:
-            continue  # Another name of a list that was just created
+        if context.static_value_of(name) is not value or context.sequences.is_argument(name):
+            continue  # Another name of a list that was just created, or a list that only the callback uses
         names = [each for each in context.static_values if context.static_value_of(each) is value]
         display = ast.List([astutils.copy_tree(element) for element in value.elements], ast.Load())
         creation = ast.Assign(targets=[ast.Name(name, ast.Store())], value=display)

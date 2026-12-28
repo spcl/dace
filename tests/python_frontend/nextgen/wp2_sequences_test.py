@@ -492,6 +492,26 @@ def test_list_in_named_region():
         assert _plain(dace.program(program)(5)) == expected
 
 
+def test_list_literal_as_argument():
+    @dace.program
+    def extend(values, n):
+        values.append(n)
+        return len(values) + n
+
+    def total(values):
+        values.append(1)
+        return sum(values)
+
+    def program(n):
+        s = 0
+        for i in range(3):
+            s += total([i, n])
+            s += extend([n], i)
+        return s
+
+    _check(program, 5)
+
+
 # Arguments
 
 
