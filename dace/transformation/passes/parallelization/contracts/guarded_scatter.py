@@ -635,7 +635,7 @@ def _scatter_idx_targets_for_loop(
                 # Form 4: a tasklet writing through its index input.
                 for arr, dim_nodes in _tasklet_indexed_write(state, e, loop_var, sdfg).items():
                     found.setdefault(arr, dim_nodes)
-                if not slot_follows_index(written, bindings.keys() | chained.keys(), loop_var):
+                if not slot_follows_index(written, bindings.keys() | chained.keys(), region):
                     return {}
                 # Each store is checked alone, so a second slot of one target can meet the first in another iteration
                 # A second slot apart from the first by a constant (QE vexx's ``temppsic_nc_d[nl - 1, 0, ..]`` and
@@ -759,15 +759,57 @@ def reads_within_slot(region: LoopRegion, sdfg: SDFG, name: str, slot: subsets.S
     return True
 
 
-def slot_follows_index(subset: subsets.Subset, names: set[str], loop_var: str) -> bool:
-    """Whether the slot of ``subset`` is one-to-one in each loaded index of ``names`` it reads: distinct indices say
-    nothing of ``out[k % 4]``, nor of ``out[i + k]``, where the loop variable moves the slot as well."""
+def loop_varying_symbols(region: LoopRegion) -> set[str]:
+    """The symbols that change while ``region`` runs: its variable, those its edges assign, and the iterators of the
+    loops and maps inside it."""
+    return region_assigned_symbols(region) | {region.loop_variable} | inner_iterator_spans(region).keys()
+
+
+def inner_iterator_spans(region: LoopRegion) -> dict[str, int | None]:
+    """The iterator of each loop and map inside ``region``, with the distance from its first value to its last where
+    both are numbers."""
+    bounds = [
+        (inner.loop_variable, loop_analysis.get_init_assignment(inner), loop_analysis.get_loop_end(inner))
+        for inner in region.all_control_flow_regions()
+        if isinstance(inner, LoopRegion) and inner is not region and inner.loop_variable
+    ]
+    for block in region.all_control_flow_blocks():
+        for node, _ in block.all_nodes_recursive() if isinstance(block, SDFGState) else []:
+            if isinstance(node, nodes.MapEntry):
+                bounds += [(param, lb, ub) for param, (lb, ub, _) in zip(node.map.params, node.map.range.ranges)]
+    spans: dict[str, int | None] = {}
+    for name, first, last in bounds:
+        distance = None if first is None or last is None else symbolic.simplify(last - first)
+        known = distance is not None and distance.is_Integer and spans.get(name, 0) is not None
+        spans[name] = max(spans.get(name, 0), abs(int(distance))) if known else None
+    return spans
+
+
+def slot_follows_index(subset: subsets.Subset, names: set[str], region: LoopRegion) -> bool:
+    """Whether distinct values of the loaded indices ``names`` give distinct slots of ``subset``. A dimension that reads
+    one is ``a*idx + r`` in it alone: two loaded indices can each be distinct and their sum not (``a[i] + b[i]``). ``r``
+    holds still over ``region``, but for iterators inside it that move it by less than ``a`` (``3*idx[i] + d`` with
+    ``d < 3``). Says nothing of ``out[k % 4]``, nor of ``out[i + k]``."""
+    varying = loop_varying_symbols(region) - names
+    spans = inner_iterator_spans(region)
     for begin, _, _ in subset.ndrange():
         free = {str(sym) for sym in symbolic.pystr_to_symbolic(begin).free_symbols}
         loaded = free & names
-        if loaded and loop_var in free:
+        if not loaded:
+            continue
+        if len(loaded) != 1:
             return False
-        if not all(value_is_injective_affine(str(begin), name) for name in loaded):
+        coefficients = symbolic.affine_coefficients(str(begin), next(iter(loaded)))
+        if coefficients is None or not coefficients[0].is_Integer or coefficients[0] == 0:
+            return False
+        scale, offset = coefficients
+        moved = 0
+        for name in free & varying:
+            part = symbolic.affine_coefficients(str(offset), name)
+            if spans.get(name) is None or part is None or not part[0].is_Integer:
+                return False
+            moved += abs(int(part[0])) * spans[name]
+        if moved >= abs(int(scale)):
             return False
     return True
 
@@ -1741,7 +1783,7 @@ def chained_bindings(
     1-D array and ``inner`` a symbol ``bindings`` binds to ``idx[f(loop_var)]``, read through an injective affine
     index (vloc_psi_k_acc's ``psic[nl[igk[i]]]``, vexx's ``nl[igk_j - 1]``): the slot is injective when ``idx`` is over the loop and ``outer`` is over all of it."""
     chained: dict[str, tuple[str, str]] = {}
-    varying = region_assigned_symbols(region) | {region.loop_variable}
+    varying = loop_varying_symbols(region)
     for e in region.all_interstate_edges():
         for lhs, rhs in (e.data.assignments or {}).items():
             if lhs in bindings:

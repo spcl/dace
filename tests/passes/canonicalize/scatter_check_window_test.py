@@ -37,6 +37,34 @@ def masked_one_based(out: dace.float64[N], idx: dace.int64[N], x: dace.float64[N
             out[k - 1] = x[i]
 
 
+@dace.program
+def sum_of_indices(out: dace.float64[M], a: dace.int64[N], b: dace.int64[N], x: dace.float64[N]):
+    for i in range(N):
+        p = a[i]
+        q = b[i]
+        out[p + q] = x[i]
+
+
+@dace.program
+def index_plus_inner(out: dace.float64[M], idx: dace.int64[N], x: dace.float64[N]):
+    for i in range(N):
+        k = idx[i]
+        acc = x[i]
+        for d in range(3):
+            acc = 0.5 * acc + d
+            out[k + d] = acc
+
+
+@dace.program
+def blocks_of_index(out: dace.float64[M], idx: dace.int64[N], x: dace.float64[N]):
+    for i in range(N):
+        k = idx[i]
+        acc = x[i]
+        for d in range(3):
+            acc = 0.5 * acc + d
+            out[3 * k + d] = acc
+
+
 def check_sdfg(implementation: str, lowest: int, tags: int | None) -> dace.SDFG:
     """One conflict check of ``ip`` into ``count``, with a tag array of ``tags`` elements if given."""
     sdfg = dace.SDFG(f"check_{implementation}_{tags}".lower())
@@ -156,7 +184,37 @@ def test_repeated_sentinel_of_a_masked_scatter_passes():
     np.testing.assert_array_equal(out, expected)
 
 
+def checks_of(program) -> int:
+    sdfg = program.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    return sum(isinstance(node, ScatterConflictCheck) for node, _ in sdfg.all_nodes_recursive())
+
+
+# Reproducer (never remove): out[a[i] + b[i]] was guarded by checking a and b each alone, so two permutations with a
+# constant sum passed and the map raced (review versioning-scatter-1). The same for an inner iterator: out[idx[i] + d].
+def test_a_slot_of_two_varying_values_is_not_guarded_by_each_alone():
+    assert checks_of(sum_of_indices) == 0
+    assert checks_of(index_plus_inner) == 0
+
+
+def test_blocks_apart_by_the_scale_of_the_index_stay_guarded():
+    compiled, counts = guarded(blocks_of_index)
+    n = 4000
+    x = np.arange(n, dtype=float)
+    idx = np.random.default_rng(0).permutation(n)
+    out = np.zeros(3 * n)
+    assert run(compiled, counts, out=out, idx=idx, x=x, N=n, M=3 * n) == 0
+    expected = np.zeros(3 * n)
+    acc = x.copy()
+    for d in range(3):
+        acc = 0.5 * acc + d
+        expected[3 * idx + d] = acc
+    np.testing.assert_array_equal(out, expected)
+
+
 if __name__ == "__main__":
+    test_a_slot_of_two_varying_values_is_not_guarded_by_each_alone()
+    test_blocks_apart_by_the_scale_of_the_index_stay_guarded()
     test_every_expansion_counts_from_the_lowest_slot_value()
     test_readable_code_counts_from_the_lowest_slot_value()
     test_offset_slot_checks_every_slot_index()
