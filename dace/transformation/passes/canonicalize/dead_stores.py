@@ -2301,6 +2301,9 @@ def nested_store_liveness(
         return []
     if any(edge.dst_conn == inner for edge in state.in_edges(nested)):
         return []
+    # The rows come from the parent's reads alone: a nest reading the container on an edge or in a condition keeps all
+    if inner in loop_analysis.control_reads(inner_sdfg):
+        return []
     for inner_state in inner_sdfg.states():
         for node in inner_state.data_nodes():
             if node.data == inner and is_read(inner_state, node):
