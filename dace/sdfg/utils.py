@@ -2424,6 +2424,25 @@ def get_global_memlet_path_dst(sdfg: SDFG, state: SDFGState, edge: MultiConnecto
     return dst
 
 
+def hands_on_unchanged(graph: SDFGState | StateSubgraphView, edge: MultiConnectorEdge[mm.Memlet]) -> bool:
+    """
+    Whether the memlet path of ``edge`` leads from a container to the same container and names one subset, e.g., from an
+    access node in a map through the map exit. The elements are already where they belong, so nothing is copied.
+
+    :param graph: The state or subgraph containing the edge.
+    :param edge: The edge to test.
+    :return: True if the edge moves no data.
+    """
+    path = graph.memlet_path(edge)
+    src, dst = path[0].src, path[-1].dst
+    return (
+        isinstance(src, nd.AccessNode)
+        and isinstance(dst, nd.AccessNode)
+        and src.data == dst.data
+        and all(e.data.data == src.data and e.data.other_subset is None and e.data.wcr is None for e in path)
+    )
+
+
 def get_control_flow_block_dominators(
     sdfg: SDFG,
     idom: dict[ControlFlowBlock, ControlFlowBlock] | None = None,
