@@ -27,6 +27,8 @@ from shared_graphs import (
     loop_until_a_sum_is_small,
     nested_body_reading_a_device_scalar,
     nested_kernel_reading_a_host_value,
+    transient_filled_by_copies_in_a_loop,
+    transient_of_an_arm_that_returns,
     two_host_regions_crossed_by_two_dots,
 )
 
@@ -210,6 +212,9 @@ PROGRAMS = {
     "loop_until_a_sum_is_small": loop_until_a_sum_is_small,
     # Reproducer (never remove): the read of ``A[0]`` moved into the kernel that overwrites it (#2553)
     "kernel_overwriting_the_element_it_divides_by": kernel_overwriting_the_element_it_divides_by,
+    # Reproducers (never remove): the side of a transient was forgotten after the loop or arm that placed it (#2553)
+    "transient_filled_by_copies_in_a_loop": transient_filled_by_copies_in_a_loop,
+    "transient_of_an_arm_that_returns": transient_of_an_arm_that_returns,
 }
 
 

@@ -5,7 +5,7 @@ import dace
 from dace import InterstateEdge, Memlet, SDFGState, nodes
 from dace.libraries.blas.nodes.dot import Dot
 from dace.properties import CodeBlock
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 
 N = dace.symbol("N")
 
@@ -410,5 +410,51 @@ def kernel_overwriting_the_element_it_divides_by() -> dace.SDFG:
     state.add_memlet_path(values, entry, divide, dst_conn="a", memlet=Memlet("A[i]"))
     state.add_memlet_path(pivot, entry, divide, dst_conn="d", memlet=Memlet("p[0]"))
     state.add_memlet_path(divide, exit_node, state.add_write("A"), src_conn="o", memlet=Memlet("A[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+def transient_filled_by_copies_in_a_loop() -> dace.SDFG:
+    """``for i: T[i] = A[i]`` as plain copies, which leave ``T`` on the host, then ``B = 2 * T`` in a kernel."""
+    sdfg = dace.SDFG("transient_filled_by_copies_in_a_loop")
+    for name in "AB":
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_transient("T", [N], dace.float64)
+    loop = LoopRegion("fill", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    copy = loop.add_state("copy", is_start_block=True)
+    copy.add_nedge(copy.add_read("A"), copy.add_write("T"), Memlet("A[i] -> [i]"))
+    sdfg.add_state_after(loop, "double").add_mapped_tasklet(
+        "double", {"i": "0:N"}, {"t": Memlet("T[i]")}, "o = 2 * t", {"o": Memlet("B[i]")}, external_edges=True
+    )
+    sdfg.validate()
+    return sdfg
+
+
+def transient_of_an_arm_that_returns() -> dace.SDFG:
+    """``if c > 2: T[0] = A[0]; B[0] = T[0]; return`` as plain copies on the host, else ``T = A; B = 2 * T`` in kernels."""
+    sdfg = dace.SDFG("transient_of_an_arm_that_returns")
+    for name in "AB":
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_transient("T", [N], dace.float64)
+    sdfg.add_symbol("c", dace.int64)
+    guard = ConditionalBlock("guard")
+    sdfg.add_node(guard, is_start_block=True)
+    arm = ControlFlowRegion("arm", sdfg=sdfg)
+    guard.add_branch(CodeBlock("c > 2"), arm)
+    copy = arm.add_state("copy", is_start_block=True)
+    first = copy.add_access("T")
+    copy.add_nedge(copy.add_read("A"), first, Memlet("A[0] -> [0]"))
+    copy.add_nedge(first, copy.add_write("B"), Memlet("T[0] -> [0]"))
+    leave = ReturnBlock("leave")
+    arm.add_node(leave)
+    arm.add_edge(copy, leave, InterstateEdge())
+    fill = sdfg.add_state_after(guard, "fill")
+    fill.add_mapped_tasklet(
+        "fill", {"i": "0:N"}, {"a": Memlet("A[i]")}, "o = a", {"o": Memlet("T[i]")}, external_edges=True
+    )
+    sdfg.add_state_after(fill, "double").add_mapped_tasklet(
+        "double", {"i": "0:N"}, {"t": Memlet("T[i]")}, "o = 2 * t", {"o": Memlet("B[i]")}, external_edges=True
+    )
     sdfg.validate()
     return sdfg

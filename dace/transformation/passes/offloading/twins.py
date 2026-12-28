@@ -37,6 +37,8 @@ def rename_in_state(sdfg: SDFG, state: SDFGState, where: dict[str, bool]) -> Non
         on_gpu = where.get(name)
         if on_gpu is not None and name in sdfg.arrays and helpers.is_array_stored_on_GPU(sdfg, name) != on_gpu:
             rename[name] = helpers.gpu_name(name) if on_gpu else helpers.host_name(name)
+            if rename[name] not in sdfg.arrays:  # no copy fills a twin whose first access overwrites it
+                register_twin(sdfg, rename[name], name)
     stage_views_with_their_origin(sdfg, state, rename)
     for access in state.data_nodes():
         if access.data in rename:

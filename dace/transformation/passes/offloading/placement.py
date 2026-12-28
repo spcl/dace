@@ -8,10 +8,13 @@ placed on a path that does not need it:
 
 * a loop is entered where its body first uses each container, and every path back to the header (the end of the
   body, ``continue``) and out of it (``break``) restores that location, so the loop's copy-in runs once;
+  A container that the body uses first ends each iteration on the side it is stored on;
 * the arms of a conditional meet where the first arm leaves each container, or where it was before the
   conditional if no ``else`` makes the arms exhaustive; every other arm copies at its end;
 * a ``return`` and the end of the SDFG restore the containers of the signature to the side they came in on.
 """
+
+from collections.abc import Iterable
 
 from ordered_set import OrderedSet
 
@@ -86,7 +89,7 @@ class Placement:
                 self.restore(current, self.initial, region, block, before=True)
                 return None, block
             elif isinstance(block, (BreakBlock, ContinueBlock)):
-                self.restore(current, loop_entry, region, block, before=True)
+                self.restore(current, {**self.homes(current), **loop_entry}, region, block, before=True)
                 return None, block
             elif isinstance(block, ConditionalBlock):
                 current = self.visit_conditional(region, block, current, loop_entry)
@@ -129,7 +132,7 @@ class Placement:
         twins.rename_header_reads(self.sdfg, loop, helpers.header_reads(self.sdfg, loop))
         body_end, last = self.walk(loop, dict(where), dict(where))
         if body_end is not None:
-            self.restore(body_end, where, loop, last, before=False)
+            self.restore(body_end, {**self.homes(body_end), **where}, loop, last, before=False)
 
     def visit_conditional(
         self, region: ControlFlowRegion, block: ConditionalBlock, where: Where, loop_entry: Where
@@ -192,6 +195,8 @@ class Placement:
             if name in self.scope_local:
                 continue
             current = where.get(name)
+            if current is None and name in self.fixed_storage:  # placed on another path, which left it at home
+                current = helpers.is_array_stored_on_GPU(self.sdfg, name)
             where[name] = on_gpu
             if current is None:
                 self.place_transient(name, on_gpu)
@@ -224,6 +229,10 @@ class Placement:
             wants = self.wants[state]
             self.touched_by[state] = wants.gpu | wants.cpu | OrderedSet(node.data for node in state.data_nodes())
         return self.touched_by[state]
+
+    def homes(self, names: Iterable[str]) -> Where:
+        """The side each container is stored on. A loop leaves the ones it placed there."""
+        return {name: helpers.is_array_stored_on_GPU(self.sdfg, name) for name in names}
 
     def restore(
         self, where: Where, reference: Where, region: ControlFlowRegion, block: ControlFlowBlock, before: bool
