@@ -11,7 +11,6 @@ from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.targets.cpp import sym2cpp
 from dace.codegen.targets.cuda import _named_idx
 from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
-    chiplet_padding_condition,
     flat_thread_id,
     kernel_index_definitions,
     kernel_launch_qualifiers,
@@ -123,18 +122,10 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
             kernel_entry_node = kernel_spec.kernel_map_entry  # == dfg_scope.source_nodes()[0]
             self.codegen.define_range_inputs(sdfg, cfg, state_id, kernel_entry_node, callsite_stream)
 
-            for var_name, expr in kernel_index_definitions(
-                kernel_spec.kernel_map,
-                kernel_spec.chiplets,
-                kernel_spec.chiplet_chunk,
-                kernel_spec.split_blocks,
-                kernel_spec.index_types,
-            ):
+            for var_name, expr in kernel_index_definitions(kernel_spec.kernel_map, kernel_spec.index_types):
                 ctype = kernel_spec.index_types[var_name].ctype
                 callsite_stream.write(f"{ctype} {var_name} = {expr};", cfg, state_id, kernel_entry_node)
                 self._dispatcher.defined_vars.add(var_name, DefinedType.Scalar, ctype)
-            if kernel_spec.chiplets > 1 or kernel_spec.split_blocks:
-                scope_manager.open(condition=chiplet_padding_condition(kernel_spec.kernel_map))
 
             self.codegen._frame.allocate_arrays_in_scope(sdfg, cfg, kernel_entry_node, function_stream, callsite_stream)
 

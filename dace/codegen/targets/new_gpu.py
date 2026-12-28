@@ -25,7 +25,6 @@ from dace.codegen.targets.new_gpu_helpers.gpu_utils import (
     num_gpu_streams,
 )
 from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
-    distribute_over_chiplets,
     dynamic_map_input_args,
     dynamic_shared_memory_request,
     gpu_runtime_code,
@@ -35,8 +34,6 @@ from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
     pool_release_states,
     pooled_transients,
     reset_shared_code,
-    split_grid,
-    splits_blocks,
     threads_communicate,
 )
 from dace.codegen.targets.new_gpu_helpers.scope_strategies import (
@@ -45,6 +42,7 @@ from dace.codegen.targets.new_gpu_helpers.scope_strategies import (
     ThreadBlockScopeGenerator,
     WarpScopeGenerator,
 )
+from dace.config import Config
 from dace.frontend import operations
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
@@ -147,6 +145,11 @@ class NewGPUCodeGen(TargetCodeGenerator):
         this method only does framecode-target bookkeeping (statestruct entry, cache
         rebuild, stream manager, pool-release, per-kernel arglists).
         """
+        if Config.get("compiler", "cuda", "chiplet_number") > 1:
+            raise NotImplementedError(
+                "The new GPU code generator does not distribute thread-blocks over chiplets. Set "
+                "`compiler.cuda.chiplet_number` to 0 or 1, or `compiler.cuda.implementation` to old."
+            )
         self._frame.statestruct.append("dace::cuda::Context *gpu_context;")
         self._dispatcher._used_targets.add(self)
 
@@ -426,9 +429,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
 
         # The bytes of dynamic shared memory the kernel uses (see ``gpu_shared_memory.PlanSharedMemory``)
         dynsmem_size = scope_entry._cuda_dynamic_shared_memory
-        if kernel_spec.split_blocks:
-            code, gdims = split_grid(grid_dims, block_dims)
-            self._localcode.write(code, cfg, state_id, scope_entry)
         self._localcode.write(
             dynamic_shared_memory_request(kernel_name, scope_entry._cuda_static_shared_memory, dynsmem_size),
             cfg,
@@ -1132,16 +1132,11 @@ class KernelSpec:
         self.grid_dims, self.block_dims = dimensions.grid_size, dimensions.block_size
         #: Whether the blocks of the grid wait for each other. Then the device must hold all of them.
         self.synchronizes_grid: bool = calls_in_kernel(kernel_parent_state, kernel_map_entry, GRID_BARRIER_CALLS)
-        self.chiplets: int = self.kernel_map.gpu_chiplets
-        self.grid_dims, self.chiplet_chunk = distribute_over_chiplets(list(self.grid_dims), self.chiplets)
         self.index_types: dict[str, dtypes.typeclass] = common.gpu_map_index_types(
             sdfg, kernel_parent_state, kernel_map_entry
         )
         #: Thread-block maps every thread of the block takes part in
         self.whole_warp_maps: set[nodes.MapEntry] = OrderedSet()
-        self.split_blocks: bool = splits_blocks(
-            cudaCodeGen.backend, self.index_types[self.kernel_map.params[-1]], self.grid_dims, self.block_dims
-        )
 
         if cudaCodeGen.backend not in ["cuda", "hip"]:
             raise ValueError(

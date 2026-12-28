@@ -10,7 +10,6 @@ from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes imp
     ReinferConnectorTypes,
     SynchronizeStreamUnawareGPUCallbacks,
 )
-from dace.transformation.passes.gpu_specialization.distribute_over_chiplets import DistributeOverChiplets
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 from dace.transformation.passes.gpu_specialization.read_range_elements_on_host import ReadRangeElementsOnHost
@@ -37,8 +36,6 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         #   * ConvertLengthOneArraysToScalars before PromoteScalarOutputsToArrays, which turns the scalars in GPU
         #     memory back into arrays
         #   * SynchronizeStreamUnawareGPUCallbacks after GPUStreamWiring
-        #   * DistributeOverChiplets after ExpandLibraryNodes, which expands grid barriers, and after AddThreadBlockMaps,
-        #     which makes a new kernel map
         #   * ReinferConnectorTypes last
         scheduler = AutoGPUStreamScheduler()
         scalar_promotion = PromoteScalarOutputsToArrays()
@@ -59,7 +56,6 @@ class GPUCodegenPreprocessPipeline(Pipeline):
                 ExpandLibraryNodes(),
                 SynchronizeStreamUnawareGPUCallbacks(),
                 AddThreadBlockMaps(),
-                DistributeOverChiplets(),
                 ReinferConnectorTypes(),
             ]
         )

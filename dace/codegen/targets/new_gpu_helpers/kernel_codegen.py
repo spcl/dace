@@ -355,72 +355,8 @@ def dynamic_shared_memory_request(kernel_name: str, static_bytes: int, dynsmem_s
     return request
 
 
-def distribute_over_chiplets(grid_size: list, chiplets: int) -> tuple[list, int]:
-    """
-    Pads the first grid dimension for ``chiplets`` chiplets, returning the new grid and the number of blocks of
-    that dimension every chiplet owns (1 and the grid unchanged without a distribution).
-
-    The hardware dispatches thread-block ``f`` to chiplet ``f % chiplets`` in a round-robin fashion, and the
-    flattened block index is ``blockIdx.x + blockIdx.y * gridDim.x + blockIdx.z * gridDim.x * gridDim.y``.
-    Padding ``gridDim.x`` to a multiple of the number of chiplets makes the two trailing terms vanish modulo that
-    number, so the chiplet of a block is ``blockIdx.x % chiplets`` regardless of ``blockIdx.y`` and
-    ``blockIdx.z``, which the distribution therefore leaves untouched. Each chiplet receives a contiguous chunk of
-    ``ceil(grid_size[0] / chiplets)`` blocks of the first dimension (see ``kernel_index_definitions``), together
-    with the whole of the other dimensions.
-    """
-    if chiplets == 1:
-        return grid_size, 1
-    chunk = symbolic.int_ceil(grid_size[0], chiplets)
-    return [chunk * chiplets] + grid_size[1:], chunk
-
-
-def splits_blocks(backend: str, index_type: dtypes.typeclass, grid_size: list, block_size: list) -> bool:
-    """Whether a kernel spreads its blocks over ``gridDim.y``: an AMD dispatch covers fewer than 2**32 threads and
-    2**31 blocks per grid dimension, so a one-dimensional grid of 64-bit indices that may need more takes rows."""
-    return (
-        backend == "hip"
-        and index_type.bytes > 4
-        and grid_size[1] == 1
-        and grid_size[2] == 1
-        and (grid_size[0] * prod(block_size) >= 2**31) != False
-    )
-
-
-def split_grid(grid_dims: list, block_dims: list) -> tuple[str, str]:
-    """The host code of a split grid (see :func:`splits_blocks`) and its launch dimensions: as many blocks per row as
-    fit below 2**31 threads, and as many rows as needed."""
-    code = f"""
-        const int64_t __dace_blocks = {_topy(grid_dims[0])};
-        const int64_t __dace_row = std::min<int64_t>(__dace_blocks, 2147483647 / ({_topy(prod(block_dims))}));"""
-    return code, "__dace_row, int_ceil(__dace_blocks, __dace_row), 1"
-
-
-def kernel_block_index(i: int, chiplets: int, chunk, split_blocks: bool, index_type: dtypes.typeclass) -> str:
-    """The block index a kernel map's dimension ``i < 3`` is computed from."""
-    if i == 0:
-        bidx_x = _widen_register("blockIdx.x", index_type)
-        if split_blocks:
-            # The blocks are spread over ``gridDim.y`` (see ``get_kernel_dimensions``)
-            bidx_x = "(%s * %s + %s)" % (
-                _widen_register("blockIdx.y", index_type),
-                _widen_register("gridDim.x", index_type),
-                bidx_x,
-            )
-        block_expr = bidx_x
-        if chiplets > 1:
-            # Contiguous partitioning: the chiplet of a block is ``blockIdx.x % chiplets`` and its slot within that
-            # chiplet is ``blockIdx.x / chiplets``, so chiplet k owns the blocks [k * chunk .. (k + 1) * chunk - 1]
-            block_expr = "((%s %% %d) * %s + %s / %d)" % (bidx_x, chiplets, _topy(chunk), bidx_x, chiplets)
-    else:
-        block_expr = _widen_register("blockIdx.%s" % _named_idx(min(i, 2)), index_type)
-    return block_expr
-
-
 def kernel_index_definitions(
     kernel_map: nodes.Map,
-    chiplets: int,
-    chunk,
-    split_blocks: bool,
     index_types: dict[str, dtypes.typeclass],
 ) -> list[tuple[str, str]]:
     """``(parameter, expression)`` for every parameter of a kernel map, from the block indices."""
@@ -431,7 +367,7 @@ def kernel_index_definitions(
     result = []
     # First three dimensions are evaluated directly
     for i in range(min(len(krange), 3)):
-        block_expr = kernel_block_index(i, chiplets, chunk, split_blocks, index_types[kernel_map.params[-i - 1]])
+        block_expr = _widen_register(f"blockIdx.{_named_idx(i)}", index_types[kernel_map.params[-i - 1]])
         # Delinearize third dimension if necessary
         if i == 2 and len(krange) > 3:
             block_expr = f"({block_expr} / ({_topy(functools.reduce(sympy.Mul, kdims[3:], 1))}))"
@@ -446,11 +382,6 @@ def kernel_index_definitions(
         )
         result.append((kernel_map.params[-i - 1], _topy(bidx[i]).replace("__DAPB%d" % i, block_expr)))
     return result
-
-
-def chiplet_padding_condition(kernel_map: nodes.Map) -> str:
-    """Masks the blocks the chiplet padding adds beyond the first dimension of a kernel."""
-    return "%s < %s" % (kernel_map.params[-1], _topy(subsets.Range(kernel_map.range[::-1]).max_element()[0] + 1))
 
 
 def threads_communicate(state: SDFGState, kernel: nodes.MapEntry) -> bool:
