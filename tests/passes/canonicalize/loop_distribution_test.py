@@ -934,5 +934,48 @@ def test_ranges_handed_over_within_an_iteration_stay_ordered():
         np.testing.assert_array_equal(have[name], value)
 
 
+def descending_handoff(offset: int) -> dace.SDFG:
+    """``for i = 10 .. 1: {a[i, :] = b[i, :] + 1}; {c[i, :] = a[i + offset, :] * 2}`` and ``last[0] = i`` behind it."""
+    sdfg = dace.SDFG("descending_handoff")
+    for name in "abc":
+        sdfg.add_array(name, [12, 6], dace.float64)
+    sdfg.add_array("last", [1], dace.int64)
+    outer = LoopRegion("outer", "i > 0", "i", "i = 10", "i = i - 1")
+    sdfg.add_node(outer, is_start_block=True)
+    blocks = []
+    for label, source, index, target, code in (
+        ("p", "b", "i", "a", "v + 1"),
+        ("q", "a", f"i + {offset}", "c", "v * 2"),
+    ):
+        inner = LoopRegion(label, "j < 6", "j", "j = 0", "j = j + 1")
+        outer.add_node(inner, is_start_block=not blocks)
+        state = inner.add_state(f"{label}s", is_start_block=True)
+        tasklet = state.add_tasklet(label, {"v"}, {"o"}, f"o = {code}")
+        state.add_edge(state.add_read(source), None, tasklet, "v", dace.Memlet(f"{source}[{index}, j]"))
+        state.add_edge(tasklet, "o", state.add_write(target), None, dace.Memlet(f"{target}[i, j]"))
+        blocks.append(inner)
+    outer.add_edge(*blocks, dace.InterstateEdge())
+    tail = sdfg.add_state_after(outer, "tail")
+    tasklet = tail.add_tasklet("keep", {}, {"o"}, "o = i")
+    tail.add_edge(tasklet, "o", tail.add_write("last"), None, dace.Memlet("last[0]"))
+    return sdfg
+
+
+# Reproducer (never remove): a distance in the iterator's values was read as one in iterations, so on a descending loop
+# the reader ran first.
+@pytest.mark.parametrize("offset", [1, -1])
+def test_a_descending_loop_orders_by_iterations(offset):
+    reference, sdfg = descending_handoff(offset), descending_handoff(offset)
+    reference.name = "descending_handoff_ref"
+    distribute_loops(sdfg)
+    b = np.arange(72.0).reshape(12, 6)
+    want = {"a": np.zeros((12, 6)), "c": np.zeros((12, 6)), "last": np.zeros(1, np.int64)}
+    have = {name: value.copy() for name, value in want.items()}
+    reference(**want, b=b)
+    sdfg(**have, b=b)
+    for name, value in want.items():
+        np.testing.assert_array_equal(have[name], value)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

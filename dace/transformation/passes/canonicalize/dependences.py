@@ -734,14 +734,37 @@ def distance_of(
     return pair_distance(write.subset, read.subset, axes, aliases, set(params))
 
 
+def loop_direction(loop: LoopRegion) -> int | None:
+    """Sign of the loop's step, ``None`` when unknown. A loop-invariant step of unknown sign has the one its condition
+    ends on: the loop would not terminate with the other."""
+    stride = loop_analysis.get_loop_stride(loop)
+    if stride is None:
+        return None
+    stride = symbolic.simplify(stride)
+    if stride.is_positive or stride.is_negative:
+        return 1 if stride.is_positive else -1
+    names = bound_names(stride)
+    if loop.loop_variable in names or names & assigned_symbols(loop):
+        return None
+    condition = loop_analysis.header_expression(loop.loop_condition.as_string, loop)
+    itersym = symbolic.pystr_to_symbolic(loop.loop_variable)
+    bound = sp.Wild("bound")
+    for direction, forms in ((1, (itersym < bound, itersym <= bound)), (-1, (itersym > bound, itersym >= bound))):
+        if condition is not None and any(condition.match(form) for form in forms):
+            return direction
+    return None
+
+
 def statement_dependences(
     statements: list[Statement],
     axes: tuple[str, ...],
     params_of: list[set[str]],
     bound: set[str],
     smt: tuple[object, object, object, set[str], str] | None,
+    direction: int | None = 1,
 ) -> list[Dependence]:
-    """Flow, anti and output dependences among statements."""
+    """Flow, anti and output dependences among statements. Distances count iterations: ``direction`` is the sign of
+    the axis' step (:func:`loop_direction`), ``None`` leaving only a zero distance known."""
     axis_names = frozenset(axes)
     box = iteration_box(smt)
     reads_of: list[dict[str, list[Access]]] = []
@@ -771,7 +794,7 @@ def statement_dependences(
     def distance_between(write: Access, read: Access, src: int, dst: int) -> tuple[sp.Basic, ...] | None:
         used = write.names | read.names
         write_params, read_params = params_of[src] & used, params_of[dst] & used
-        return distance_of(
+        distance = distance_of(
             write,
             read,
             axes,
@@ -779,6 +802,9 @@ def statement_dependences(
             frozenset(read_params),
             frozenset(write_params | read_params | (bound & used)),
         )
+        if distance is None or direction == 1 or all(part == 0 for part in distance):
+            return distance
+        return None if direction is None else tuple(-part for part in distance)
 
     readers: dict[str, list[int]] = {}
     writers: dict[str, list[int]] = {}
@@ -1011,7 +1037,7 @@ def expansion_groups(
     ]
     axes = (loop.loop_variable,)
     params_of, bound, smt = setup
-    simulated_deps = statement_dependences(simulated, axes, params_of, bound, smt)
+    simulated_deps = statement_dependences(simulated, axes, params_of, bound, smt, loop_direction(loop))
     groups = output_merged_components(simulated, simulated_deps, buffers, axes, bound, smt)
     if len(groups) < 2:
         return None
