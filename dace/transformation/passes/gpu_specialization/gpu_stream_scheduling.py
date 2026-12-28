@@ -161,8 +161,12 @@ def host_value_of_launch(edge, state: SDFGState) -> str | None:
     if not launches and not isinstance(edge.dst, nodes.NestedSDFG):
         return None
     desc = state.sdfg.arrays[edge.data.data]
-    in_host_memory = desc.storage not in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES and desc.dtype != dtypes.gpuStream_t
-    return edge.data.data if in_host_memory else None
+    if desc.dtype == dtypes.gpuStream_t or desc.storage in GPU_RESIDENT_STORAGES:
+        return None
+    # The kernel itself reads a pinned array, on the stream, but takes a pinned scalar by value
+    if desc.storage == dtypes.StorageType.CPU_Pinned and not isinstance(desc, data.Scalar):
+        return None
+    return edge.data.data
 
 
 def launches_read_gpu_written(block, gpu_written: OrderedSet) -> bool:

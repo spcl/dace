@@ -4,6 +4,7 @@
 from typing import Any
 
 from dace import SDFG, Memlet, data, dtypes, properties, symbolic
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
@@ -14,7 +15,7 @@ from dace.transformation import pass_pipeline as ppl
 def is_passed_by_value(desc: data.Data) -> bool:
     """Whether a kernel takes ``desc`` as a value: a scalar in host memory, or a stream handle."""
     return desc.dtype == dtypes.gpuStream_t or (
-        isinstance(desc, data.Scalar) and desc.storage not in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
+        isinstance(desc, data.Scalar) and desc.storage not in GPU_RESIDENT_STORAGES
     )
 
 
