@@ -1200,14 +1200,15 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             nsdfg.sdfg.remove_symbol(itervar)
         nsdfg.symbol_mapping.pop(itervar, None)
 
-        # Add missing data/symbols
+        # Add missing data/symbols. The iterator of a loop around the nest is no SDFG symbol, but it is defined here.
+        defined = body.symbols_defined_at(map_entry)
         for s in nsdfg.sdfg.free_symbols:
             if s in nsdfg.symbol_mapping:
                 continue
-            if s in sdfg.symbols:
+            if s in defined and s not in sdfg.arrays:
                 nsdfg.symbol_mapping[s] = s
                 if s not in nsdfg.sdfg.symbols:
-                    nsdfg.sdfg.add_symbol(s, sdfg.symbols[s])
+                    nsdfg.sdfg.add_symbol(s, defined[s])
             elif s in sdfg.arrays:
                 desc = sdfg.arrays[s]
                 access = body.add_access(s)
