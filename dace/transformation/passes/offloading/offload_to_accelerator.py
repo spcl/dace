@@ -90,7 +90,6 @@ from dace.transformation.passes.offloading.offloading_helpers import (
     is_view,
     link_early_returns,
     outermost_kernel,
-    register_kernel_local_transients,
     remove_empty_fallthrough_branches,
     remove_empty_return_entries,
     separate_early_returns,
@@ -289,7 +288,6 @@ class OffloadToAccelerator(ppl.Pass):
         self.scalarize_locals_of_removed_trivial_maps(sdfg)
         self.refuse_by_value_scalars_the_device_writes(sdfg)
         self.fill_device_constants(sdfg)
-        register_kernel_local_transients(sdfg)
 
         return self.device_resident(sdfg) or None
 
@@ -2709,8 +2707,8 @@ class OffloadToAccelerator(ppl.Pass):
         traverse_IR(IR, _insert_copy_names_in_node)
 
     def _correct_transient_storage_locations(self, sdfg: SDFG, IR: OffloadingIRNode):
-        # A container accessed only inside one kernel is thread-private; any other device use (two kernels or a
-        # kernel and host) makes it a cross-launch/host buffer placed by the analysis.
+        # A container accessed only inside one kernel is thread-private, and so is a scalar in several kernels: one that
+        # carries a value out of its kernel is an array by now. Any other device use makes a buffer the analysis places.
         touched_by: dict[str, OrderedSet[nodes.MapEntry | None]] = {}
         with_thread_blocks: dict[nodes.MapEntry | None, bool] = {None: False}
         for state in sdfg.states():
@@ -2732,10 +2730,12 @@ class OffloadToAccelerator(ppl.Pass):
         # ``Register`` is what a kernel scope resolves ``Default`` to. With thread-block maps in the kernel, the threads
         # can share the container: code generation decides, and no side is wanted for it.
         undecided: OrderedSet[str] = OrderedSet()
-        for name in one_kernel:
+        for name, kernels in touched_by.items():
             desc = sdfg.arrays[name]
-            if desc.transient and desc.storage == dtypes.StorageType.Default:
-                if with_thread_blocks[next(iter(touched_by[name]))]:
+            if None in kernels or (len(kernels) > 1 and not isinstance(desc, data.Scalar)):
+                continue
+            if desc.transient and desc.storage not in GPU_RESIDENT_STORAGES:
+                if any(with_thread_blocks[kernel] for kernel in kernels):
                     undecided.add(name)
                 else:
                     desc.storage = dtypes.StorageType.Register

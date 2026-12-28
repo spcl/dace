@@ -10,7 +10,6 @@ from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, ControlFlowRegion, ReturnBlock
 from dace.sdfg.utils import get_last_view_node
-from dace.transformation.helpers import gpu_map_has_explicit_threadblocks
 from dace.transformation.passes.offloading.offloading_ir_node import OffloadingIRNode
 
 
@@ -271,43 +270,6 @@ def is_array_stored_on_GPU(sdfg, array_name):
         return False
     else:
         raise NotImplementedError(f"array {array_name!r} lives in {storage}, which this pass does not offload")
-
-
-def register_kernel_local_transients(sdfg: SDFG) -> None:
-    """Storage for a transient every access of which is inside one kernel: a register.
-
-    The copy analysis places the containers that CROSS the host/device boundary and leaves the
-    rest at ``Default``, which is host memory. A transient the kernel both writes and reads --
-    the scalar a fused map keeps its intermediate in -- is then a host allocation named only by
-    device code, and the copy into it is host-to-device inside a kernel: the generator's
-    dispatcher answers that pattern with ``IllegalCopy``. It never actually emits one here, but
-    registering the target and not using it trips the code generator's own consistency check.
-    The offloading this pass replaced made the same descriptors registers.
-    A kernel with thread-block maps keeps ``Default``: its threads can share the container.
-    """
-    with_thread_blocks: dict[nodes.MapEntry | None, bool] = {None: False}
-    for nested in sdfg.all_sdfgs_recursive():
-        local: OrderedSet[str] = OrderedSet()
-        escapes: OrderedSet[str] = OrderedSet()
-        for state in nested.states():
-            scopes = state.scope_dict()
-            for node in state.data_nodes():
-                if node.data not in nested.arrays:
-                    continue
-                desc = nested.arrays[node.data]
-                if not desc.transient or desc.storage in GPU_RESIDENT_STORAGES:
-                    continue
-                if isinstance(desc, (data.View, data.Stream)):
-                    continue
-                kernel = outermost_kernel(scopes, node)
-                if kernel not in with_thread_blocks:
-                    with_thread_blocks[kernel] = gpu_map_has_explicit_threadblocks(state, kernel)
-                if kernel is not None and not with_thread_blocks[kernel]:
-                    local.add(node.data)
-                else:
-                    escapes.add(node.data)
-        for name in local - escapes:
-            nested.arrays[name].storage = dtypes.StorageType.Register
 
 
 def get_data_used_by_incoming_access_nodes(

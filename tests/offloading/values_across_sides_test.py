@@ -186,7 +186,7 @@ def reversed_through_a_block_buffer() -> dace.SDFG:
 
 
 # Reproducer (never remove): a buffer that two thread-block maps of one kernel share became a register, so each thread had
-# its own, _correct_transient_storage_locations and register_kernel_local_transients (cf795bd247)
+# its own, _correct_transient_storage_locations (cf795bd247)
 def test_a_buffer_that_thread_blocks_share_is_no_register():
     sdfg = reversed_through_a_block_buffer()
     sdfg.apply_gpu_transformations()
