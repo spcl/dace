@@ -539,6 +539,26 @@ def test_forwarding_in_one_nest_keeps_a_same_named_transient_of_another():
     assert y[0] == 6.0 and z[0] == 1.0
 
 
+# Reproducer (never remove): a memlet copy into a narrower transient was forwarded through, dropping the rounding.
+def test_a_converting_offset_copy_keeps_its_rounding():
+    sdfg = dace.SDFG("converting_offset_copy")
+    sdfg.add_array("a", [6], dace.float64)
+    sdfg.add_array("c", [6], dace.float64)
+    sdfg.add_array("b", [6], dace.float32, transient=True)
+    copy_state = sdfg.add_state()
+    copy_state.add_edge(
+        copy_state.add_read("a"), None, copy_state.add_write("b"), None, dace.Memlet("a[0:6]", other_subset="0:6")
+    )
+    read = sdfg.add_state_after(copy_state)
+    read.add_mapped_tasklet(
+        "r", {"i": "0:6"}, {"x": dace.Memlet("b[i]")}, "o = x", {"o": dace.Memlet("c[i]")}, external_edges=True
+    )
+    ForwardValues().apply_pass(sdfg, {})
+    a, c = np.arange(6.0) + 0.1, np.zeros(6)
+    sdfg(a=a, c=c)
+    np.testing.assert_array_equal(c, a.astype(np.float32))
+
+
 if __name__ == "__main__":
     test_offset_copy_finds_shifted_source()
     test_copy_map_finds_column_source()
@@ -567,3 +587,4 @@ if __name__ == "__main__":
     test_a_map_filling_a_forwarded_transient_keeps_its_write_whole()
     test_a_read_moves_to_the_source_node_its_copy_reads()
     test_forwarding_in_one_nest_keeps_a_same_named_transient_of_another()
+    test_a_converting_offset_copy_keeps_its_rounding()

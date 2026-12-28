@@ -220,7 +220,7 @@ def offset_copy_subsets(
         return None
     if not second.transient:
         return None
-    if first.storage != second.storage:
+    if first.storage != second.storage or first.dtype != second.dtype:
         return None
     if len(first.shape) != len(second.shape) or dst.data in named:
         return None
@@ -756,6 +756,8 @@ def copy_back_match(state: SDFGState, sdfg: SDFG, transient: nodes.AccessNode, u
     map_exit, target = write.src, copy_edge.dst
     if not isinstance(map_exit, nodes.MapExit) or not isinstance(target, nodes.AccessNode):
         return None
+    if desc.dtype != sdfg.arrays[target.data].dtype:
+        return None  # the copy converts
     if write.src_conn is None or not write.src_conn.startswith("OUT_"):
         return None
     if target.data == transient.data or isinstance(sdfg.arrays[target.data], data.View) or wcr_writer(copy_edge):
@@ -1304,6 +1306,8 @@ def reaching_writes(
                     continue
                 if source_written_between(node.data, state, accesses):
                     continue
+                if owner.arrays[write.src.data].dtype != owner.arrays[node.data].dtype:
+                    continue  # the store converts
                 # The read sees the element the store took from its source, not where the store put it
                 source_subset = write.data.get_src_subset(write, state)
                 if not isinstance(source_subset, subsets.Range):
