@@ -143,6 +143,13 @@ def zero_store(state: SDFGState, node: nodes.AccessNode) -> ZeroStore | None:
         return None
     if not is_zero_tasklet(tasklet):
         return None
+    # Import cycle: dead_stores imports loop_peeling, whose chain leads back here through split_local_transients
+    from dace.transformation.passes.canonicalize.dead_stores import certain_boxes
+
+    # The exit's memlet bounds the stores: a map storing a diagonal or every other element zeroes only those
+    facts = state.sdfg.facts()
+    if not any(box.covers_precise(edge.data.subset, facts) for box in certain_boxes(state, edge)):
+        return None
     return ZeroStore(state, node, tasklet, edge.data.subset, observed)
 
 

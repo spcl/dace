@@ -39,6 +39,15 @@ def guarded_copy(a: dace.float64[N], b: dace.float64[N], x: dace.float64[4]):
         b[i] = x[1] * 3.0
 
 
+@dace.program
+def guarded_carry(c: dace.float64[N], y: dace.float64[1]):
+    t = 1.0
+    for k in range(N):
+        if c[k] > 0.5:
+            y[0] += c[k] * t
+            t = c[k]
+
+
 def indirect_read_program(index_on_edge: bool = False) -> dace.SDFG:
     sdfg = dace.SDFG("guarded_indirect_read")
     sdfg.add_array("y", [1], dace.float64)
@@ -428,6 +437,19 @@ def test_guards_that_stay_share_one_walk_of_the_control_flow(monkeypatch):
     assert walked == [sdfg]
 
 
+# Reproducer (never remove): a masked guard overwrote a scalar carried to the next iteration (canonicalize review)
+def test_a_guarded_scalar_read_before_its_write_keeps_the_value_it_carries():
+    c = np.linspace(0, 1, 16)[::-1].copy()
+    expected, t = 0.0, 1.0
+    for value in c[c > 0.5]:
+        expected, t = expected + value * t, value
+    sdfg = guarded_carry.to_sdfg(simplify=True)
+    assert MaskGuards().apply_pass(sdfg, {}) is None
+    y = np.zeros(1)
+    sdfg(c=c, y=y, N=c.size)
+    assert np.isclose(y[0], expected)
+
+
 if __name__ == "__main__":
     test_a_read_at_the_guards_loaded_index_in_an_equal_extent_needs_no_guard()
     test_a_read_at_the_guards_loaded_index_in_another_extent_stays_guarded()
@@ -442,3 +464,4 @@ if __name__ == "__main__":
     test_a_body_that_assigns_symbols_keeps_its_guard()
     test_a_guarded_copy_of_the_coefficient_keeps_its_guard()
     test_a_shifted_guard_masks_the_accumulation_with_the_shift_operator()
+    test_a_guarded_scalar_read_before_its_write_keeps_the_value_it_carries()

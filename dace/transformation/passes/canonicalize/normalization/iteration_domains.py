@@ -22,7 +22,10 @@ from dace.symbolic import integral_index_expression, pystr_to_symbolic, symstr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis, map_scope
-from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import NormalizeNegativeStride
+from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import (
+    NormalizeNegativeStride,
+    read_after_loop,
+)
 from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_iterator
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops
@@ -201,6 +204,8 @@ def rebase_loop(loop: LoopRegion, varying: dict[str, None]) -> int:
     # The body would read ``var + start`` with the CURRENT start, not the one the loop began at
     if loop_analysis.body_writes(loop, start):
         return 0
+    if read_after_loop(loop, var):
+        return 0  # the counter's final value would move by ``start``
     try:
         new_condition = add_to_rhs(truncated_code(loop.loop_condition.as_string, loop.sdfg), -start)
     except (ValueError, SyntaxError, TypeError):

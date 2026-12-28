@@ -59,6 +59,28 @@ class Readers:
         return any(block in blocks for block in self.blocks.get(name, ()))
 
 
+def declare_connector(sdfg: SDFG, state: SDFGState, tasklet: nodes.Tasklet, conn: str) -> None:
+    """Declare in ``tasklet``'s code the output ``conn`` it is about to lose, which the code still assigns."""
+    ctype = infer_types.infer_out_connector_type(sdfg, state, tasklet, conn)
+    if tasklet.code.language == dtypes.Language.CPP:
+        if ctype is None:
+            raise NotImplementedError(
+                f'Cannot eliminate dead connector "{conn}" on tasklet due to connector type inference failure.'
+            )
+        tasklet.code.code = f"{ctype.as_arg(conn)};\n" + tasklet.code.code
+    elif tasklet.code.language == dtypes.Language.Python:
+        # ASTFindReplace replaces nothing here (empty repldict): it only tells whether the code names the connector
+        ast_find = astutils.ASTFindReplace(repldict={}, trigger_names={conn})
+        if ctype is not None:
+            try:
+                for code in tasklet.code.code:
+                    ast_find.generic_visit(code)
+            except astutils.NameFound:
+                tasklet.code.code = ast.parse(f"{conn}: dace.{ctype.to_string()}\n").body + tasklet.code.code
+    else:
+        raise NotImplementedError(f'Cannot eliminate dead connector "{conn}" on tasklet due to its code language.')
+
+
 def refresh_enclosing_reads(sdfg: SDFG, state: SDFGState, readers: Readers) -> None:
     """Replace the read sets of ``state`` and of every region enclosing it in ``sdfg`` with fresh ``AccessSets`` ones.
 
@@ -411,37 +433,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                                 # prune, so skip the type-inference hint (which cannot infer a type for a
                                 # missing connector and would raise) and just drop the memlet path below.
                                 elif isinstance(leaf.src, nodes.Tasklet) and leaf.src_conn is not None:
-                                    ctype = infer_types.infer_out_connector_type(sdfg, state, leaf.src, leaf.src_conn)
-                                    # Add definition
-                                    if leaf.src.code.language == dtypes.Language.CPP:
-                                        if ctype is None:
-                                            raise NotImplementedError(
-                                                f'Cannot eliminate dead connector "{leaf.src_conn}" on '
-                                                "tasklet due to connector type inference failure."
-                                            )
-                                        leaf.src.code.code = f"{ctype.as_arg(leaf.src_conn)};\n" + leaf.src.code.code
-                                    elif leaf.src.code.language == dtypes.Language.Python:
-                                        if ctype is not None:
-                                            # ASTFindReplace won't do any replacement (note that repldict is empty), it is
-                                            # used only to check if leaf.src_conn is used in tasklet's code.
-                                            ast_find = astutils.ASTFindReplace(
-                                                repldict={}, trigger_names={leaf.src_conn}
-                                            )
-                                            # if leaf.src_conn is found in leaf.src.code.code
-                                            try:
-                                                for code in leaf.src.code.code:
-                                                    ast_find.generic_visit(code)
-                                            except astutils.NameFound:
-                                                # then add the hint expression
-                                                leaf.src.code.code = (
-                                                    ast.parse(f"{leaf.src_conn}: dace.{ctype.to_string()}\n").body
-                                                    + leaf.src.code.code
-                                                )
-                                    else:
-                                        raise NotImplementedError(
-                                            f'Cannot eliminate dead connector "{leaf.src_conn}" on '
-                                            "tasklet due to its code language."
-                                        )
+                                    declare_connector(sdfg, state, leaf.src, leaf.src_conn)
                                 state.remove_memlet_path(leaf)
 
                         # Remove the node itself as necessary; the order through the dead set is kept above
@@ -553,6 +545,9 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                 reads = self.later_reads(state, node, bound, descendants, access_sets, later)
                 if reads is None or not all(provably_disjoint(written, read) for read in reads):
                     continue
+                conn = state.memlet_path(edge)[0].src_conn
+                if isinstance(source, nodes.Tasklet) and len(list(state.out_edges_by_connector(source, conn))) == 1:
+                    declare_connector(sdfg, state, source, conn)
                 state.remove_memlet_path(edge, remove_orphans=False)
                 removed.append(edge)
                 # The write also ordered what leads to it before what the node leads to

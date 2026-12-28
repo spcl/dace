@@ -48,6 +48,20 @@ def species_update_except(
                     out[na, ig] = out[na, ig] + 1.0
 
 
+@dace.program
+def species_update_float(
+    tvanp: dace.bool_[NTYP],
+    ityp: dace.float64[NAT],
+    out: dace.float64[NAT, NGMS],
+):
+    """A float compared with an index: a value that is not whole names no species."""
+    for nt in range(NTYP):
+        for na in range(NAT):
+            for ig in range(NGMS):
+                if tvanp[nt] and ityp[na] == nt:
+                    out[na, ig] = out[na, ig] + 1.0
+
+
 def canonical(program: DaceProgram) -> dace.SDFG:
     """``program`` through the canonicalization pipeline, where NormalizeGuards row 6 binds the axis."""
     sdfg = program.to_sdfg(simplify=True)
@@ -135,6 +149,18 @@ def test_an_inequality_guard_keeps_the_axis() -> None:
     assert len(threes) == 1 and "NTYP" in range_text(threes[0][1]), "no axis equals a loaded value"
 
 
+# Reproducer (never remove): the bound axis truncated a float guard value to an index (canonicalize review)
+def test_a_float_guard_value_keeps_the_axis() -> None:
+    sdfg = canonical(species_update_float)
+    tvanp = np.ones(4, bool)
+    ityp = np.array([0.5, 1.0, 2.5, 3.0])
+    out = np.zeros((4, 3))
+    finalize_for_target(sdfg, "cpu")
+    sdfg(tvanp=tvanp, ityp=ityp, out=out, NTYP=4, NAT=4, NGMS=3)
+    np.testing.assert_allclose(out, reference(tvanp, ityp, 3), rtol=1e-12)
+
+
 if __name__ == "__main__":
     test_an_equality_guarded_axis_binds_to_the_loaded_value()
     test_an_inequality_guard_keeps_the_axis()
+    test_a_float_guard_value_keeps_the_axis()

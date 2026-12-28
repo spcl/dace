@@ -1238,6 +1238,25 @@ def test_an_element_of_a_constant_table_is_propagated():
     np.testing.assert_array_equal(result, 2 + 10 * 3 + 100 * 1)
 
 
+# Reproducer (never remove): propagation replaced a converting assignment by its right-hand side (canonicalize review)
+@pytest.mark.parametrize("propagation", [SymbolPropagation, ConstantPropagation])
+@pytest.mark.parametrize(
+    "dtype, value, expected", [(dace.int32, "h", 2.0), (dace.int32, "2.5", 2.0), (dace.int8, "300", 44.0)]
+)
+def test_a_converting_assignment_is_not_propagated(propagation, dtype, value, expected):
+    sdfg = dace.SDFG("converting_assignment")
+    sdfg.add_symbol("h", dace.float64)
+    sdfg.add_symbol("k", dtype)
+    sdfg.add_array("res", [1], dace.float64)
+    state = sdfg.add_state_after(sdfg.add_state(is_start_block=True), assignments={"k": value})
+    task = state.add_tasklet("t", {}, {"y"}, "y = k")
+    state.add_edge(task, "y", state.add_write("res"), None, dace.Memlet("res[0]"))
+    propagation().apply_pass(sdfg, {})
+    res = np.zeros(1)
+    sdfg(res=res, h=2.5)
+    np.testing.assert_array_equal(res, [expected])
+
+
 if __name__ == "__main__":
     test_loop_carried_symbol()
     test_nested_loop_carried_symbol()
@@ -1276,3 +1295,9 @@ if __name__ == "__main__":
     test_loop_variable_with_post_loop_assignment_keeps_descriptor_shape()
     test_loop_variable_with_constant_post_loop_assignment_keeps_descriptor_shape()
     test_an_element_of_a_constant_table_is_propagated()
+    test_a_converting_assignment_is_not_propagated(SymbolPropagation, dace.int32, "h", 2.0)
+    test_a_converting_assignment_is_not_propagated(SymbolPropagation, dace.int32, "2.5", 2.0)
+    test_a_converting_assignment_is_not_propagated(SymbolPropagation, dace.int8, "300", 44.0)
+    test_a_converting_assignment_is_not_propagated(ConstantPropagation, dace.int32, "h", 2.0)
+    test_a_converting_assignment_is_not_propagated(ConstantPropagation, dace.int32, "2.5", 2.0)
+    test_a_converting_assignment_is_not_propagated(ConstantPropagation, dace.int8, "300", 44.0)

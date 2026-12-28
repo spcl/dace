@@ -943,6 +943,41 @@ def test_a_nest_store_is_matched_to_rows_across_index_origins(inner_origin, oute
     assert e[0] == 3.0
 
 
+def store_value(state: dace.SDFGState, name: str, index: int, value: str) -> None:
+    """``name[index] = value``, a literal or a symbol."""
+    task = state.add_tasklet("store", {}, {"v"}, f"v = {value}")
+    state.add_edge(task, "v", state.add_write(name), None, dace.Memlet(f"{name}[{index}]"))
+
+
+# Reproducer (never remove): a store only the nest's own interstate edge read was dropped as dead (canonicalize review)
+def test_a_nested_store_the_nest_reads_on_an_edge_stays():
+    child = dace.SDFG("child")
+    child.add_array("t", [4], dace.float64)
+    child.add_array("o", [1], dace.float64)
+    child.add_symbol("s_", dace.float64)
+    first = child.add_state("a", is_start_block=True)
+    store_value(first, "t", 0, "1.0")
+    second = child.add_state_after(first, "b")
+    store_value(second, "t", 1, "7.0")
+    third = child.add_state("c")
+    child.add_edge(second, third, dace.InterstateEdge(assignments={"s_": "t[1]"}))
+    store_value(third, "o", 0, "s_")
+    sdfg = dace.SDFG("nested_store_read_on_an_edge")
+    sdfg.add_transient("t", [4], dace.float64)
+    sdfg.add_array("o", [1], dace.float64)
+    sdfg.add_array("r", [1], dace.float64)
+    state = sdfg.add_state("s", is_start_block=True)
+    nest = state.add_nested_sdfg(child, {}, {"t", "o"})
+    t = state.add_access("t")
+    state.add_edge(nest, "t", t, None, dace.Memlet("t[0:4]"))
+    state.add_edge(nest, "o", state.add_write("o"), None, dace.Memlet("o[0]"))
+    state.add_edge(t, None, state.add_write("r"), None, dace.Memlet("t[0]", other_subset="0"))
+    EliminateDeadStores().apply_pass(sdfg, {})
+    o = np.zeros(1)
+    sdfg(o=o, r=np.zeros(1))
+    np.testing.assert_array_equal(o, [7.0])
+
+
 if __name__ == "__main__":
     test_covered_write_is_dead_and_covering_writes_stay()
     test_partly_covered_write_stays()
@@ -982,3 +1017,4 @@ if __name__ == "__main__":
         test_a_nest_store_is_matched_to_rows_across_index_origins(*origins)
     test_a_dead_map_store_after_a_body_reading_one_element_twice()
     test_removing_a_dead_output_keeps_the_order_of_what_its_tasklet_read()
+    test_a_nested_store_the_nest_reads_on_an_edge_stays()

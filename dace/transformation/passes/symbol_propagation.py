@@ -3,11 +3,13 @@
 
 import ast
 import itertools
+from collections import ChainMap
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
+import numpy as np
 import sympy
 from sympy.logic.boolalg import Boolean, BooleanFunction
 
@@ -26,6 +28,7 @@ from dace.sdfg.state import (
     LoopRegion,
     is_written,
 )
+from dace.sdfg.type_inference import infer_expr_type
 from dace.symbolic import (
     SymbolicType,
     equalize_symbols_across,
@@ -140,6 +143,29 @@ def reads_struct_member(value: str) -> bool:
         return False
     callees = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
     return any(isinstance(node, ast.Attribute) and id(node) not in callees for node in ast.walk(tree))
+
+
+def assignment_converts(sdfg: SDFG, name: str, value: Any) -> bool:
+    """Whether the interstate assignment ``name = value`` may change the value it assigns to ``name``'s type, so that
+    ``value`` cannot stand for ``name``. Integers of 32 bits and more hold indices and count as one type."""
+    target = sdfg.symbols.get(name)
+    if target is None or value is None:
+        return False
+    text = str(value).strip()
+    try:
+        constant = ast.literal_eval(text)
+    except (ValueError, SyntaxError):
+        constant = None
+    if isinstance(constant, (int, float, complex)):
+        return bool(np.asarray(constant).astype(target.type) != constant)
+    arrays = {n: sdfg.arrays[n].dtype for n in free_symbol_names(text) if n in sdfg.arrays}
+    source = infer_expr_type(text, ChainMap(arrays, sdfg.symbols))
+    if source is None:
+        return False
+    given, kept = np.dtype(source.type), np.dtype(target.type)
+    if np.can_cast(given, kept):
+        return False
+    return not (given.kind in "iu" and kept.kind in "iu" and kept.itemsize >= 4)
 
 
 def resolve_value(value, table: dict[str, Any]):
@@ -328,7 +354,7 @@ def consistent_bindings(sd: SDFG | ControlFlowRegion) -> dict[str, str | None]:
     bindings: dict[str, str | None] = {}
     for e in sd.all_interstate_edges():
         for lhs, rhs in e.data.assignments.items():
-            if rhs is None or lhs in free_symbol_names(rhs):
+            if rhs is None or lhs in free_symbol_names(rhs) or assignment_converts(sd.sdfg, lhs, rhs):
                 bindings[lhs] = None
                 continue
             if lhs not in bindings:
@@ -732,7 +758,7 @@ class SymbolPropagation(ppl.Pass):
             resolved = {}
             for k, v in edge.data.assignments.items():
                 rv = resolve_value(v, sym_table)
-                if rv is not None and (free_symbol_names(rv) & edge_keys):
+                if rv is not None and (free_symbol_names(rv) & edge_keys or assignment_converts(owner, k, v)):
                     rv = None
                 resolved[k] = rv
             # A carried-in value naming a symbol this edge reassigns is stale downstream.

@@ -20,6 +20,7 @@ from dace.sdfg.utils import specialize_scalars
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.symbol_propagation import (
+    assignment_converts,
     connector_shape_symbols,
     loop_bound_symbols,
     loop_header_targets,
@@ -547,7 +548,7 @@ class ConstantPropagation(ppl.Pass):
                         constants.update(out_const_dict[edge.src])
 
                     # Update constants with incoming edge
-                    self._propagate(constants, self._data_independent_assignments(edge.data, arrays))
+                    self._propagate(constants, self._data_independent_assignments(cfg.sdfg, edge.data, arrays))
 
                     for aname, aval in constants.items():
                         # If something was assigned more than once (to a different value), it's not a constant
@@ -593,7 +594,7 @@ class ConstantPropagation(ppl.Pass):
                     constant_inside = {
                         name
                         for edge in block.all_interstate_edges()
-                        for name, value in self._data_independent_assignments(edge.data, arrays).items()
+                        for name, value in self._data_independent_assignments(cfg.sdfg, edge.data, arrays).items()
                         if value is not _UnknownValue
                     }
                     only_inside = constant_inside - assignments.keys()
@@ -773,11 +774,12 @@ class ConstantPropagation(ppl.Pass):
 
         return original_symbols != symbols
 
-    def _data_independent_assignments(self, edge: InterstateEdge, arrays: set[str]) -> dict[str, Any]:
+    def _data_independent_assignments(self, sdfg: SDFG, edge: InterstateEdge, arrays: set[str]) -> dict[str, Any]:
         """
-        Return symbol assignments that only depend on other symbols and constants, rather than data descriptors.
+        Return symbol assignments that only depend on other symbols and constants, rather than data descriptors, and
+        keep their value in the symbol's type.
         """
         return {
-            k: v if (not ((_free_symbols(v) | _arrays(v)) & arrays)) else _UnknownValue
+            k: _UnknownValue if (_free_symbols(v) | _arrays(v)) & arrays or assignment_converts(sdfg, k, v) else v
             for k, v in edge.assignments.items()
         }

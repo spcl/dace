@@ -15,6 +15,7 @@ from dace.subsets import Subset
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import read_after_loop
 from dace.transformation.passes.offset_loop_and_maps import (
     repl_recursive,
     repl_tasklets_on_node_list,
@@ -110,6 +111,8 @@ class NormalizeLoopsAndMaps(ppl.Pass):
         # The body would read ``start + step * var`` with the CURRENT start and step
         if loop_analysis.body_writes(loop, start) or loop_analysis.body_writes(loop, step):
             return False
+        if read_after_loop(loop, var):
+            return False  # the counter would end as the trip count
 
         n = dace.symbolic.py_floor(end - start, step) + 1
         repldict = {str(var): f"(({start}) + ({step}) * {var})"}

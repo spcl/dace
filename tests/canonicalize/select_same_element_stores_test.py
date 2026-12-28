@@ -382,6 +382,24 @@ def test_an_arm_reducing_over_a_map_keeps_its_map_whole():
         assert_matches({"out": np.array([6.0 * factor])}, {"out": out})
 
 
+@dace.program
+def far_read(a: dace.float64[NC], b: dace.float64[NC], m: dace.int32[NC]):
+    for i in dace.map[0:NC]:
+        if m[i] > 0:
+            b[i] = a[i + K] * 2.0
+        else:
+            b[i] = a[i] * 3.0
+
+
+# Reproducer (never remove): a guard on data hid an out-of-bounds read the select made every time (canonicalize review)
+def test_an_arm_read_the_guard_alone_keeps_in_bounds_stays_guarded():
+    sdfg = far_read.to_sdfg(simplify=True)
+    assert NormalizeGuards().if_convert(sdfg) == 0
+    a, b = np.arange(64.0), np.zeros(64)
+    sdfg(a=a, b=b, m=np.zeros(64, np.int32), NC=64, K=10**8)
+    assert_matches({"b": a * 3.0}, {"b": b})
+
+
 if __name__ == "__main__":
     test_an_if_else_if_chain_storing_one_element_is_one_select()
     test_an_if_else_whose_arm_copies_the_element_is_a_select_after_canonicalize()
@@ -394,3 +412,4 @@ if __name__ == "__main__":
     test_a_guard_written_after_the_conditional_keeps_the_branch()
     test_a_guard_written_on_one_path_only_keeps_the_branch()
     test_an_arm_reducing_over_a_map_keeps_its_map_whole()
+    test_an_arm_read_the_guard_alone_keeps_in_bounds_stays_guarded()

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Subset liveness in DeadDataflowElimination: a write into a transient that no later read can see is dead, while
 the container (and every write a read covers) stays."""
 
@@ -231,6 +232,26 @@ def test_a_transient_source_removed_with_its_dead_copy_is_not_visited():
     assert t not in state.nodes()
 
 
+# Reproducer (never remove): a dropped output connector left a C++ tasklet assigning an undeclared name (canonicalize review)
+def test_a_dead_write_of_a_cpp_tasklet_output_declares_it():
+    sdfg = dace.SDFG("dead_write_of_a_cpp_output")
+    for name in "arq":
+        sdfg.add_array(name, [1], dace.float64)
+    sdfg.add_transient("t", [4], dace.float64)
+    state = sdfg.add_state("s", is_start_block=True)
+    two = state.add_tasklet("two", {"x"}, {"y", "z"}, "y = x; z = x + 1;", language=dace.dtypes.Language.CPP)
+    state.add_edge(state.add_read("a"), None, two, "x", dace.Memlet("a[0]"))
+    state.add_edge(two, "y", state.add_write("r"), None, dace.Memlet("r[0]"))
+    state.add_edge(two, "z", state.add_write("t"), None, dace.Memlet("t[0]"))
+    after = sdfg.add_state_after(state, "u")
+    after.add_edge(after.add_read("t"), None, after.add_write("q"), None, dace.Memlet("t[1]", other_subset="0"))
+    ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    assert "z" not in two.out_connectors
+    r = np.zeros(1)
+    sdfg(a=np.full(1, 2.0), r=r, q=np.zeros(1))
+    np.testing.assert_array_equal(r, [2.0])
+
+
 if __name__ == "__main__":
     test_a_fill_of_rows_no_later_read_sees_is_dead()
     test_the_rebound_symbols_of_an_sdfg_are_walked_once_for_all_its_states()
@@ -241,3 +262,4 @@ if __name__ == "__main__":
     test_a_dead_copy_takes_its_source_read_along()
     test_a_dead_write_out_of_a_map_takes_its_outer_access_node_along()
     test_a_transient_source_removed_with_its_dead_copy_is_not_visited()
+    test_a_dead_write_of_a_cpp_tasklet_output_declares_it()
