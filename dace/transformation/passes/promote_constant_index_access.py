@@ -516,7 +516,8 @@ class PromoteConstantIndexAccess(ppl.Pass):
         written = read = False
         for state in loop.states():
             for node in index.nodes(state, name):
-                written = written or bool(accesses.writes(state, node))
+                # A write that may not happen is one too: the reads behind it are then judged
+                written = written or accesses.touches(state.in_edges(node))
                 read = read or bool(accesses.reads(state, node))
         if not (written and read):
             return plain

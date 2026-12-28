@@ -15,6 +15,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.promote_constant_index_access import PromoteConstantIndexAccess
+from dace.transformation.passes.scalar_fission import AccessIndex, MustDefinition, SlotAccesses
 
 N = dace.symbol("N")
 
@@ -1043,6 +1044,67 @@ def test_a_point_an_outer_iterator_places_gets_an_identifier_name():
             want_aa[j, i] = want_a[i] + bb[j, i]
     sdfg(a=a, aa=aa, bb=bb, N=n)
     assert np.allclose(a, want_a) and np.allclose(aa, want_aa)
+
+
+# Reproducer (never remove): a write that may not happen counted as the definition of the slot
+@pytest.mark.parametrize("last_write", [False, True])
+def test_a_slot_read_behind_a_conditional_tasklet_write_is_not_promoted(last_write):
+    sdfg = dace.SDFG(f"conditional_slot_{last_write}")
+    sdfg.add_array("a", [6], dace.float64)
+    sdfg.add_array("out", [6], dace.float64)
+    sdfg.add_array("arr", [2], dace.float64, transient=True)
+    init = sdfg.add_state(is_start_block=True)
+    zero = init.add_tasklet("zero", {}, {"o"}, "o = 0.0")
+    init.add_edge(zero, "o", init.add_write("arr"), None, dace.Memlet("arr[1]"))
+    loop = LoopRegion("loop", "t < 6", "t", "t = 0", "t = t + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(init, loop, dace.InterstateEdge())
+    body = loop.add_state(is_start_block=True)
+    slot = body.add_access("arr")
+    store = body.add_tasklet("store", {"x"}, {"o"}, "if x > 0:\n    o = x")
+    body.add_edge(body.add_read("a"), None, store, "x", dace.Memlet("a[t]"))
+    body.add_edge(store, "o", slot, None, dace.Memlet("arr[1]", dynamic=True, volume=0))
+    double = body.add_tasklet("double", {"v"}, {"o"}, "o = v * 2")
+    body.add_edge(slot, None, double, "v", dace.Memlet("arr[1]"))
+    body.add_edge(double, "o", body.add_write("out"), None, dace.Memlet("out[t]"))
+
+    PromoteConstantIndexAccess(last_write=last_write).apply_pass(sdfg, {})
+    out = np.zeros(6)
+    sdfg(a=np.array([-1.0, 3.0, -1.0, 5.0, -1.0, -1.0]), out=out)
+    assert np.array_equal(out, [0.0, 6.0, 6.0, 10.0, 10.0, 10.0])
+
+
+@dace.program
+def store_in_one_branch(x: dace.float64[2], s: dace.float64[2]):
+    if x[0] > 0:
+        s[1] = x[0]
+
+
+@dace.program
+def store_in_every_branch(x: dace.float64[2], s: dace.float64[2]):
+    if x[0] > 0:
+        s[1] = x[0]
+    else:
+        s[1] = 0.0
+
+
+@pytest.mark.parametrize("program, exposed", [(store_in_one_branch, True), (store_in_every_branch, False)])
+def test_a_nested_sdfg_defines_the_slot_only_when_every_branch_stores_it(program, exposed):
+    sdfg = dace.SDFG("nested_slot")
+    sdfg.add_array("x", [2], dace.float64)
+    sdfg.add_array("arr", [2], dace.float64, transient=True)
+    sdfg.add_array("out", [1], dace.float64)
+    loop = LoopRegion("loop", "t < 6", "t", "t = 0", "t = t + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state(is_start_block=True)
+    slot = body.add_access("arr")
+    nested = body.add_nested_sdfg(program.to_sdfg(simplify=True), {"x"}, {"s"})
+    body.add_edge(body.add_read("x"), None, nested, "x", dace.Memlet("x[0:2]"))
+    body.add_edge(nested, "s", slot, None, dace.Memlet("arr[1]", dynamic=exposed))
+    body.add_edge(slot, None, body.add_write("out"), None, dace.Memlet("arr[1]"))
+
+    accesses = SlotAccesses("arr", dace.subsets.Range([(1, 1, 1)]))
+    assert MustDefinition(accesses, AccessIndex(sdfg)).exposed(loop) == exposed
 
 
 if __name__ == "__main__":

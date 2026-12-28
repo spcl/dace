@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
+import functools
 from collections import defaultdict
+from collections.abc import Callable
 from typing import Any
 
 from dace import SDFG, InterstateEdge, data, subsets, symbolic
@@ -30,9 +32,12 @@ WHOLE = "whole"
 ANY_ELEMENT = "any_element"
 
 
-def surely_stores(state: SDFGState, edge) -> bool:
+def surely_stores(state: SDFGState, edge, within: "Callable[[str], Accesses] | None" = None) -> bool:
     """Whether the write ``edge`` into an access node happens on every run: no store that reaches it is dynamic, and a
-    nested SDFG handing it out writes its connector on every path through its body."""
+    nested SDFG handing it out writes its connector on every path through its body.
+
+    :param within: What counts as a write of a connector inside such a body, the whole container by default.
+    """
     leaves = state.memlet_tree(edge).leaves() if isinstance(edge.src, nd.ExitNode) else [edge]
     for leaf in leaves:
         if isinstance(leaf.src, nd.NestedSDFG):
@@ -40,7 +45,8 @@ def surely_stores(state: SDFGState, edge) -> bool:
             if any(isinstance(block, ReturnBlock) for block in body.all_control_flow_blocks()):
                 continue
             # The outer memlet is dynamic whenever the body branches, also when every branch writes
-            if WHOLE in MustDefinition(Accesses(leaf.src_conn), AccessIndex(body)).defined_at_exit(body):
+            accesses = (within or Accesses)(leaf.src_conn)
+            if WHOLE in MustDefinition(accesses, AccessIndex(body)).defined_at_exit(body):
                 return True
         elif not leaf.data.dynamic:
             return True
@@ -350,8 +356,8 @@ class Accesses:
 
 
 class SlotAccesses(Accesses):
-    """One constant element ``name[slot]``: only accesses at that point count, and only a write at a
-    state's top scope is definite (a map with an empty range never runs its body)."""
+    """One constant element ``name[slot]``: only accesses at that point count, and only a write at a state's top scope
+    that :func:`surely_stores` is definite (a map with an empty range never runs its body)."""
 
     def __init__(self, name: str, slot: subsets.Range) -> None:
         super().__init__(name)
@@ -367,7 +373,12 @@ class SlotAccesses(Accesses):
         )
 
     def writes(self, state: SDFGState, node: nd.AccessNode) -> list:
-        return [WHOLE] if state.entry_node(node) is None and self.touches(state.in_edges(node)) else []
+        if state.entry_node(node) is not None:
+            return []
+        # A connector describes the whole container, so the slot is the same element inside the body
+        within = functools.partial(SlotAccesses, slot=self.slot)
+        stored = any(self.touches([e]) and surely_stores(state, e, within) for e in state.in_edges(node))
+        return [WHOLE] if stored else []
 
     def reads(self, state: SDFGState, node: nd.AccessNode) -> list:
         return [WHOLE] if self.touches(state.out_edges(node)) else []
