@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shapes a loop-carried ROTATION rewrite must REFUSE.
 
 Rotation substitution replaces reads of a carried scalar with a shifted array read

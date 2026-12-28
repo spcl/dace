@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The offloaded SDFG computes what the original computes, with device memory emulated on the host.
 
 Device containers become separate host buffers, filled with NaN where the pass only declares them, and kernels run
