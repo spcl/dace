@@ -20,8 +20,8 @@ class EmptyLoopElimination(ppl.Pass):
         return ppl.Modifies.CFG
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        # If connectivity or any edges were changed, some more loops might be dead
-        return modified & ppl.Modifies.CFG
+        # Loops also become empty when their contents are removed
+        return modified & (ppl.Modifies.CFG | ppl.Modifies.Nodes)
 
     def apply_pass(self, sdfg: SDFG, _) -> int | None:
         loops = [

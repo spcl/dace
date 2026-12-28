@@ -29,10 +29,11 @@ class RemoveUnusedSymbols(ppl.Pass):
     )
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Symbols
+        # Symbols are also removed from the symbol mapping of nested SDFGs
+        return ppl.Modifies.Symbols | ppl.Modifies.InterstateEdges | ppl.Modifies.NestedSDFGs
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return modified & (ppl.Modifies.States | ppl.Modifies.Edges | ppl.Modifies.Descriptors | ppl.Modifies.Tasklets)
+        return modified != ppl.Modifies.Nothing
 
     def apply_pass(self, sdfg: SDFG, _) -> set[tuple[int, str]] | None:
         """

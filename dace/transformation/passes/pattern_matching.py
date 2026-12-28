@@ -124,6 +124,14 @@ class PatternMatchAndApply(ppl.Pass):
             result |= p.modifies()
         return result
 
+    def modified_elements(self, pass_retval: dict[str, list[Any]]) -> ppl.Modifies:
+        # Only transformations that were applied modified the SDFG
+        result = ppl.Modifies.Nothing
+        for p in self.transformations:
+            if pass_retval.get(type(p).__name__):
+                result |= p.modifies()
+        return result
+
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return any(p.should_reapply(modified) for p in self.transformations)
 

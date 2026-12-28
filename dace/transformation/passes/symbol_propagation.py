@@ -202,7 +202,7 @@ class SymbolPropagation(ppl.Pass):
     CATEGORY: str = "Simplification"
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Symbols | ppl.Modifies.Edges | ppl.Modifies.Nodes
+        return ppl.Modifies.Everything & ~ppl.Modifies.States
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return modified != ppl.Modifies.Nothing

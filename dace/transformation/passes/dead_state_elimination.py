@@ -30,11 +30,15 @@ class DeadStateElimination(ppl.Pass):
     CATEGORY: str = "Simplification"
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.States
+        return ppl.Modifies.CFG | ppl.Modifies.Nodes | ppl.Modifies.Memlets
+
+    def modified_elements(self, pass_retval: set[SDFGState | Edge[InterstateEdge]]) -> ppl.Modifies:
+        # Nothing was removed if only edges were annotated
+        return self.modifies() if pass_retval else ppl.Modifies.InterstateEdges
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        # If connectivity or any edges were changed, some more states might be dead
-        return modified & ppl.Modifies.CFG
+        # If connectivity, any edges, or optional arrays were changed, some more states might be dead
+        return modified & (ppl.Modifies.CFG | ppl.Modifies.Descriptors)
 
     def apply_pass(self, sdfg: SDFG, _) -> set[SDFGState | Edge[InterstateEdge]] | None:
         """

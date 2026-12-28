@@ -83,7 +83,7 @@ class ConstantPropagation(ppl.Pass):
     )
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Symbols | ppl.Modifies.Edges | ppl.Modifies.Nodes
+        return ppl.Modifies.Everything & ~ppl.Modifies.States
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         # If anything was modified, reapply
@@ -112,7 +112,8 @@ class ConstantPropagation(ppl.Pass):
                                  results as ``{Pass subclass name: returned object from pass}``. If not run in a
                                  pipeline, an empty dictionary is expected.
         :param initial_symbols: If not None, sets values of initial symbols.
-        :return: A set of propagated constants, or None if nothing was changed.
+        :return: A set of constants that were propagated everywhere, or None if nothing was changed. If constants were
+                 only propagated to some of their uses, the set is empty.
         """
         # Nested SDFGs are complete before the symbols of their parent are cleaned up, so their used symbols can be
         # computed once rather than on every enclosing SDFG
@@ -123,6 +124,7 @@ class ConstantPropagation(ppl.Pass):
         self, sdfg: SDFG, _, initial_symbols: dict[str, Any], used_symbols_memo: dict[SDFG, set[str]]
     ) -> set[str] | None:
         # Early exit if no constants can be propagated
+        modified = False
         if not initial_symbols and not self.should_apply(sdfg):
             result = {}
         else:
@@ -176,23 +178,31 @@ class ConstantPropagation(ppl.Pass):
                     if v is not _UnknownValue and k not in multivalue_desc_symbols
                 }
 
+                region_code = self._region_code(block)
+
                 if mapping:
                     # Update replaced symbols for later replacements
                     symbols_replaced.update(mapping)
 
                     if isinstance(block, SDFGState):
                         # Replace in state contents
+                        replaced = mapping.keys() & block.free_symbols
                         block.replace_dict(mapping)
+                        modified = modified or (bool(replaced) and not replaced <= block.free_symbols)
                     elif isinstance(block, AbstractControlFlowRegion):
                         block.replace_dict(mapping, replace_in_graph=False, replace_keys=False)
 
                 if out_mapping:
                     # Replace in outgoing edges as well
                     for e in block.parent_graph.out_edges(block):
+                        replaced = out_mapping.keys() & e.data.free_symbols
                         e.data.replace_dict(out_mapping, replace_keys=False)
+                        modified = modified or (bool(replaced) and not replaced <= e.data.free_symbols)
 
                 if isinstance(block, LoopRegion):
                     self._propagate_loop(block, post_constants, multivalue_desc_symbols)
+
+                modified = modified or self._region_code(block) != region_code
 
             # Gather initial propagated symbols
             result = {k: v for k, v in symbols_replaced.items() if k not in remaining_unknowns}
@@ -216,7 +226,8 @@ class ConstantPropagation(ppl.Pass):
                         nested_id = node.sdfg.cfg_id
                         const_syms = {k: v for k, v in node.symbol_mapping.items() if not symbolic.issymbolic(v)}
                         internal = self._apply_pass(node.sdfg, _, const_syms, used_symbols_memo)
-                        if internal:
+                        if internal is not None:
+                            modified = True
                             for nid, removed in internal:
                                 nested_result.add((nid, removed))
                                 # Remove symbol mapping if constant was completely propagated
@@ -242,12 +253,19 @@ class ConstantPropagation(ppl.Pass):
             result = {(sid, sym) for sym in result} | nested_result
 
         # Return result
-        if not result:
+        if not result and not modified:
             return None
         return result
 
     def report(self, pass_retval: set[str]) -> str:
         return f"Propagated {len(pass_retval)} constants."
+
+    @staticmethod
+    def _region_code(block: ControlFlowBlock) -> list[str]:
+        """The code of a loop or conditional block itself, without its contents."""
+        if not isinstance(block, (LoopRegion, ConditionalBlock)):
+            return []
+        return [code.as_string for code in block.get_meta_codeblocks()]
 
     def _propagate_loop(
         self, loop: LoopRegion, post_constants: BlockConstsT, multivalue_desc_symbols: set[str]

@@ -76,14 +76,15 @@ class LiftTrivialIf(ppl.Pass):
     """
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.CFG | ppl.Modifies.States
+        return ppl.Modifies.CFG | ppl.Modifies.Nodes | ppl.Modifies.Memlets
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         # Re-run only when the number of control-flow blocks changed -- a ConditionalBlock added or
         # removed, or a loop peel that shifts an enclosing iteration range and can make a boundary
-        # guard newly trivial. Interstate-edge content changes (conditions/assignments) never create
-        # or destroy a conditional, so reacting to them only re-scanned the SDFG for no new work.
-        return bool(modified & ppl.Modifies.States)
+        # guard newly trivial -- or when a value was propagated into a condition or a loop range.
+        # Interstate-edge content changes (conditions/assignments) never create or destroy a conditional,
+        # so reacting to them only re-scanned the SDFG for no new work.
+        return bool(modified & (ppl.Modifies.States | ppl.Modifies.RegionCode))
 
     def depends_on(self):
         return []

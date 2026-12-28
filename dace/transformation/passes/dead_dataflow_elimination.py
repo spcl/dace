@@ -52,7 +52,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         # If dataflow or states changed, new dead code may be exposed
-        return modified & (ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.CFG)
+        return modified & (ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Descriptors | ppl.Modifies.CFG)
 
     def depends_on(self) -> list[type[ppl.Pass]]:
         return [ap.ControlFlowBlockReachability, ap.AccessSets]

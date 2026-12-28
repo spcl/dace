@@ -37,10 +37,11 @@ class ArrayElimination(ppl.Pass):
     CATEGORY: str = "Simplification"
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Descriptors | ppl.Modifies.AccessNodes
+        return ppl.Modifies.Descriptors | ppl.Modifies.Nodes | ppl.Modifies.Memlets
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return modified & ppl.Modifies.AccessNodes
+        # Arrays can be removed based on memlets, data descriptors, and which states follow
+        return modified & ~ppl.Modifies.Symbols
 
     def depends_on(self):
         return [ap.StateReachability, ap.FindAccessStates]
@@ -53,7 +54,7 @@ class ArrayElimination(ppl.Pass):
         :param pipeline_results: If in the context of a ``Pipeline``, a dictionary that is populated with prior Pass
                                  results as ``{Pass subclass name: returned object from pass}``. If not run in a
                                  pipeline, an empty dictionary is expected.
-        :return: A set of removed data descriptor names, or None if nothing changed.
+        :return: A set of data descriptor names that were removed or became views, or None if nothing changed.
         """
         result: set[str] = set()
         reachable: dict[SDFGState, set[SDFGState]] = pipeline_results[ap.StateReachability.__name__][sdfg.cfg_id]
@@ -88,7 +89,9 @@ class ArrayElimination(ppl.Pass):
             removed_nodes |= self.remove_redundant_views(sdfg, state, access_nodes)
 
             # Remove redundant copies and views
-            removed_nodes |= self.remove_redundant_copies(sdfg, state, removable_data, access_nodes)
+            removed_copies, new_views = self.remove_redundant_copies(sdfg, state, removable_data, access_nodes)
+            removed_nodes |= removed_copies
+            result |= new_views
 
             # Update access set if all nodes were removed
             for aname, anodes in access_nodes.items():
@@ -113,7 +116,7 @@ class ArrayElimination(ppl.Pass):
         return result or None
 
     def report(self, pass_retval: set[str]) -> str:
-        return f"Eliminated {len(pass_retval)} arrays: {pass_retval}."
+        return f"Eliminated {len(pass_retval)} arrays (or changed them to views): {pass_retval}."
 
     def merge_access_nodes(
         self,
@@ -220,11 +223,14 @@ class ArrayElimination(ppl.Pass):
 
     def remove_redundant_copies(
         self, sdfg: SDFG, state: SDFGState, removable_data: set[str], access_nodes: dict[str, list[nodes.AccessNode]]
-    ):
+    ) -> tuple[set[nodes.AccessNode], set[str]]:
         """
         Removes access nodes that represent redundant copies and/or views.
+
+        :return: The removed access nodes, and the names of arrays that became views instead of being removed.
         """
         removed_nodes: set[nodes.AccessNode] = set()
+        new_views: set[str] = set()
         state_id = state.block_id
 
         # Transformations that remove the first access node
@@ -262,8 +268,11 @@ class ArrayElimination(ppl.Pass):
 
                                 # Try to apply
                                 if xform.can_be_applied(state, 0, sdfg):
+                                    was_view = isinstance(anode.desc(sdfg), data.View)
                                     ret = xform.apply(state, sdfg)
                                     if ret is not None:  # A view was created
+                                        if not was_view:
+                                            new_views.add(anode.data)
                                         continue
                                     removed_nodes.add(anode)
                                     removed.add(anode)
@@ -284,11 +293,14 @@ class ArrayElimination(ppl.Pass):
 
                                 # Try to apply
                                 if xform.can_be_applied(state, 0, sdfg):
+                                    was_view = isinstance(anode.desc(sdfg), data.View)
                                     ret = xform.apply(state, sdfg)
                                     if ret is not None:  # A view was created
+                                        if not was_view:
+                                            new_views.add(anode.data)
                                         continue
                                     removed_nodes.add(anode)
                                     removed.add(anode)
                                     break
 
-        return removed_nodes
+        return removed_nodes, new_views

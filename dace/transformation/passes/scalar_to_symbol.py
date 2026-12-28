@@ -731,7 +731,7 @@ class ScalarToSymbolPromotion(passes.Pass):
     )
 
     def modifies(self) -> passes.Modifies:
-        return passes.Modifies.Descriptors | passes.Modifies.Symbols | passes.Modifies.Nodes | passes.Modifies.Edges
+        return passes.Modifies.Everything
 
     def should_reapply(self, modified: passes.Modifies) -> bool:
         # Promotion depends on descriptors, dataflow, and all inter-state edges
