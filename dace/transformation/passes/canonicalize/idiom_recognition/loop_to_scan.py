@@ -90,7 +90,9 @@ class _CompositeBodyScan(NamedTuple):
     carry_copy_carry_anchor: nodes.Node
     carry_copy_in_conn: str
     carry_copy_out_conn: str
-    accumulate_states: list[SDFGState] = []
+    #: The loop of the composite body whose variable is the carrier's vector axis.
+    inner_loop: LoopRegion
+    accumulate_states: list[SDFGState]
 
 
 class _ScalarCarryScan(NamedTuple):
@@ -467,6 +469,9 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
         # Accumulates must share the carry-copy's other indices and axis.
         if not all(_same_other_indices(s[3], w_others) and s[2] == w_axis for s in accumulates):
             continue
+        inner_loop = find_composite_inner_loop(loop, cc_state, w_others)
+        if inner_loop is None:
+            continue
         # The accumulates keep adding onto the slot, but into the delta buffer: its other reads would see the delta.
         if _read_survives_rewrite(loop, sdfg, {carrier}, [s[7] for s in sites]):
             continue
@@ -481,6 +486,7 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
             carry_copy_carry_anchor=cc_anchor,
             carry_copy_in_conn=cc_in_conn,
             carry_copy_out_conn=cc_out_conn,
+            inner_loop=inner_loop,
             accumulate_states=[s[0] for s in accumulates],
         )
     return None
@@ -489,11 +495,9 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
 def _rewrite_composite_body(parent: ControlFlowRegion, loop: LoopRegion, info: _CompositeBodyScan, sdfg: SDFG) -> bool:
     """Rewrite composite body into delta buffer plus Scan and seed-add."""
 
-    # Inner loop is the enclosing LoopRegion owning the index used by the carrier's other axes.
-    inner_info = _find_composite_inner_loop_range(info)
-    if inner_info is None:
-        return False
-    inner_var, inner_start, inner_end = inner_info
+    inner_var = info.inner_loop.loop_variable
+    inner_start = loop_analysis.get_init_assignment(info.inner_loop)
+    inner_end = loop_analysis.get_loop_end(info.inner_loop)
     inner_size = symbolic.simplify(as_expr(inner_end) - as_expr(inner_start) + 1)
 
     out_desc = sdfg.arrays[info.out_name]
@@ -553,21 +557,23 @@ def _rewrite_composite_body(parent: ControlFlowRegion, loop: LoopRegion, info: _
     return True
 
 
-def _find_composite_inner_loop_range(info: _CompositeBodyScan):
-    """Inner-loop range covering the composite carrier writes."""
-    other_syms = set()
-    for _axis, expr in info.other_indices:
-        for s in symbolic.pystr_to_symbolic(str(expr)).free_symbols:
-            other_syms.add(str(s))
-    cur = info.carry_copy_state.parent_graph
-    while cur is not None:
-        if isinstance(cur, LoopRegion) and cur.loop_variable in other_syms:
-            start = loop_analysis.get_init_assignment(cur)
-            end = loop_analysis.get_loop_end(cur)
-            stride = loop_analysis.get_loop_stride(cur)
-            if start is not None and end is not None and stride == 1:
-                return cur.loop_variable, start, end
-        cur = cur.parent_graph
+def find_composite_inner_loop(loop: LoopRegion, state: SDFGState, other_indices: list[Any]) -> LoopRegion | None:
+    """The unit-stride loop between ``loop`` and ``state`` whose variable is the one carrier axis that moves inside
+    ``loop``, with bounds that do not; ``None`` when any other axis moves too."""
+    moving = loop_analysis.assigned_symbols(loop) | {loop.loop_variable}
+    varying = [
+        str(as_basic(expr)) for _, expr in other_indices if moving & {str(s) for s in as_basic(expr).free_symbols}
+    ]
+    for inner in loop_analysis.enclosing_loops(state, stop=loop):
+        if varying != [inner.loop_variable]:
+            continue
+        start = loop_analysis.get_init_assignment(inner)
+        end = loop_analysis.get_loop_end(inner)
+        if start is None or end is None or loop_analysis.get_loop_stride(inner) != 1:
+            return None
+        if moving & {str(s) for bound in (start, end) for s in as_basic(bound).free_symbols}:
+            return None
+        return inner
     return None
 
 

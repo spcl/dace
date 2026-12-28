@@ -233,6 +233,12 @@ def test_a_composite_carry_through_a_tasklet_lifts():
     composite_values("tasklet", 6, 4)
 
 
+# Reproducer (never remove): the composite lift vectorized one of two inner axes and scanned the other as a constant
+# (canonicalize review scans-5)
+def test_a_composite_carry_under_two_inner_loops_keeps_the_values():
+    composite_values("copy", 6, 5, 4)
+
+
 if __name__ == "__main__":
     test_split_recurrences_keep_a_factor_filled_before_the_loop()
     test_an_operand_index_assigned_in_the_loop_stays_per_iteration()
@@ -243,3 +249,4 @@ if __name__ == "__main__":
     test_the_scan_folds_in_the_accumulator_dtype()
     test_an_integer_accumulator_of_float_deltas_truncates_every_step()
     test_a_composite_carry_through_a_tasklet_lifts()
+    test_a_composite_carry_under_two_inner_loops_keeps_the_values()
