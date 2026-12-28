@@ -9,9 +9,10 @@ increments.
 """
 
 import ast
+import contextlib
 import copy
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from types import SimpleNamespace
 from typing import Any, NamedTuple
 
@@ -51,7 +52,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.replace import replace_in_codeblock
-from dace.sdfg.sdfg import InterstateEdge
+from dace.sdfg.sdfg import InterstateEdge, forget_all_facts, memoize_facts
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -615,18 +616,28 @@ def _trip(start: Any, end: Any, facts: symbolic.Facts) -> Any:
     return trip if symbolic.provably_nonnegative(trip, facts) else sympy.Max(0, trip)
 
 
+@contextlib.contextmanager
+def rewriting(sdfg: SDFG) -> Iterator[None]:
+    """A rewrite within a span of :func:`~dace.sdfg.sdfg.memoize_facts`: it derives its facts afresh and drops the
+    memoized ones."""
+    with memoize_facts(sdfg, active=False):
+        yield
+    forget_all_facts(sdfg)
+
+
 def _lift_nonempty(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, rewrite) -> bool:
     """Run ``rewrite``; decline on ``False``. Clamps seed/head reads into bounds when the trip may be empty."""
     start, end = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
     facts = SymbolResolver().facts_at(parent)
     runs = start is None or end is None or symbolic.provably_nonnegative(end - start, facts)
     blocks = set(parent.nodes())
-    if rewrite(parent) is False:
-        return False
-    if not runs:
-        for block in parent.nodes():
-            if block not in blocks:
-                _clamp_carrier_reads(block, sdfg, facts)
+    with rewriting(sdfg):
+        if rewrite(parent) is False:
+            return False
+        if not runs:
+            for block in parent.nodes():
+                if block not in blocks:
+                    _clamp_carrier_reads(block, sdfg, facts)
     canon_stats.settle(loop, "lift:LiftScans")
     return True
 
@@ -761,8 +772,9 @@ def fission_blocked_scan_tasklets(loop: LoopRegion, owner: SDFG) -> bool:
         plans = scan_fission_plans(state, loop, owner, loop_var, symbol_lifted)
         if plans is None:
             continue
-        for tasklet, tasklet_plans in plans:
-            emit_output_split(tasklet, state, tasklet_plans)
+        with rewriting(owner):
+            for tasklet, tasklet_plans in plans:
+                emit_output_split(tasklet, state, tasklet_plans)
         return True
     return False
 
@@ -2717,23 +2729,24 @@ def lift_split_carriers(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG)
     slices = carrier_slices(loop, sdfg)
     if slices is None or not carrier_pieces_lift(parent, loop, sdfg):
         return 0
-    pieces = attach_carrier_pieces(parent, loop, sdfg, slices)
-    matches = [required(match_affine_scan(piece, sdfg)) for piece in pieces]
-    # The pieces take the loop's place: its in-edges to the first, its out-edges from the last, a chain between
-    for edge in list(parent.in_edges(loop)):
-        parent.add_edge(edge.src, pieces[0], edge.data)
-    # The loop's out-edges leave from the last piece
-    for edge in list(parent.out_edges(loop)):
-        parent.add_edge(pieces[-1], edge.dst, edge.data)
-    # Chain the pieces in order
-    for first, second in zip(pieces, pieces[1:]):
-        parent.add_edge(first, second, InterstateEdge())
-    if parent.start_block is loop:
-        parent.add_edge(parent.add_state(f"{loop.label}_split", is_start_block=True), pieces[0], InterstateEdge())
-    parent.remove_node(loop)
-    # Each piece, now a one-carrier loop, lifts to its own scan
-    for piece, match in zip(pieces, matches):
-        _lift_nonempty(parent, piece, sdfg, lambda region: rewrite_affine_scan(region, piece, match, sdfg))
+    with rewriting(sdfg):
+        pieces = attach_carrier_pieces(parent, loop, sdfg, slices)
+        matches = [required(match_affine_scan(piece, sdfg)) for piece in pieces]
+        # The pieces take the loop's place: its in-edges to the first, its out-edges from the last, a chain between
+        for edge in list(parent.in_edges(loop)):
+            parent.add_edge(edge.src, pieces[0], edge.data)
+        # The loop's out-edges leave from the last piece
+        for edge in list(parent.out_edges(loop)):
+            parent.add_edge(pieces[-1], edge.dst, edge.data)
+        # Chain the pieces in order
+        for first, second in zip(pieces, pieces[1:]):
+            parent.add_edge(first, second, InterstateEdge())
+        if parent.start_block is loop:
+            parent.add_edge(parent.add_state(f"{loop.label}_split", is_start_block=True), pieces[0], InterstateEdge())
+        parent.remove_node(loop)
+        # Each piece, now a one-carrier loop, lifts to its own scan
+        for piece, match in zip(pieces, matches):
+            _lift_nonempty(parent, piece, sdfg, lambda region: rewrite_affine_scan(region, piece, match, sdfg))
     return len(pieces)
 
 
@@ -3168,26 +3181,28 @@ class LiftScans(ppl.Pass):
             ScanRow.COUNTER in rows or not planned or self.counter_shapes(sdfg, pipeline_results)
         ):
             # A lifted loop's body becomes a nested map SDFG; inner counters lift next round.
-            for _ in range(MAX_ROUNDS):
-                lifted_now = 0
-                for entry in index_loops(sdfg):
-                    sd, loop = entry.owner, entry.loop
-                    if not attached(loop, sd):
-                        continue
-                    self.held_on = None
-                    match = self.match(sd, loop) or self.match_several_bumps(sd, loop)
-                    # Privatize a shared scratch array now; later passes run after the counter stops being a symbol.
-                    while match is None and self.held_on is not None and self.split_scratch(sd, loop, self.held_on):
+            with memoize_facts(sdfg):
+                for _ in range(MAX_ROUNDS):
+                    lifted_now = 0
+                    for entry in index_loops(sdfg):
+                        sd, loop = entry.owner, entry.loop
+                        if not attached(loop, sd):
+                            continue
                         self.held_on = None
                         match = self.match(sd, loop) or self.match_several_bumps(sd, loop)
-                    if match is not None:
-                        self.lift(sd, match)
-                        lifted_now += 1
-                lifted += lifted_now
-                if not lifted_now:
-                    break
-            else:
-                warnings.warn(f"LiftScans: round limit {MAX_ROUNDS} reached, still lifting counters")
+                        # Privatize a shared scratch array now; later passes run after the counter stops being a symbol.
+                        while match is None and self.held_on is not None and self.split_scratch(sd, loop, self.held_on):
+                            self.held_on = None
+                            match = self.match(sd, loop) or self.match_several_bumps(sd, loop)
+                        if match is not None:
+                            with rewriting(sdfg):
+                                self.lift(sd, match)
+                            lifted_now += 1
+                    lifted += lifted_now
+                    if not lifted_now:
+                        break
+                else:
+                    warnings.warn(f"LiftScans: round limit {MAX_ROUNDS} reached, still lifting counters")
             if lifted:
                 sdfg.reset_cfg_list()
         # The COMPACTION row: mask, exclusive scan, guarded scatter, native here.
@@ -3276,85 +3291,86 @@ class LiftScans(ppl.Pass):
             session = ProbeSession()
             rewritten: SDFG | None = None
             # Use owner, not sdfg: loops in nested SDFGs name their own arrays.
-            for loop, parent, owner in selected_loop_candidates(index_loops(sdfg), self._only):
-                if rewritten is not None:
-                    session.forget(rewritten)
-                    rewritten = None
-                if loop.pinned_by:
-                    # Deliberate sequential fallback from stride specialization; do not re-match.
-                    continue
-                if self.target == "gpu" and enclosed_by_2d_parallel_loops(loop, session):
-                    # 2D+ parallel outer loops already saturate the GPU grid; lifting an inner scan
-                    # falls back to a serial pure loop with per-thread staging buffers in global memory.
-                    continue
-                infos = _match_all(loop, owner, allow_multi_slot=True)
-                if not infos and fission_blocked_scan_tasklets(loop, owner):
-                    rewritten = owner
+            with memoize_facts(sdfg):
+                for loop, parent, owner in selected_loop_candidates(index_loops(sdfg), self._only):
+                    if rewritten is not None:
+                        session.forget(rewritten)
+                        rewritten = None
+                    if loop.pinned_by:
+                        # Deliberate sequential fallback from stride specialization; do not re-match.
+                        continue
+                    if self.target == "gpu" and enclosed_by_2d_parallel_loops(loop, session):
+                        # 2D+ parallel outer loops already saturate the GPU grid; lifting an inner scan
+                        # falls back to a serial pure loop with per-thread staging buffers in global memory.
+                        continue
                     infos = _match_all(loop, owner, allow_multi_slot=True)
-                infos = [info for info in infos if _masked_scan_has_known_identity(info, owner)]
-                if self.target == "gpu" and residue_classes_too_narrow_for_gpu(infos):
-                    # Deliberately not taken: leave for LoopToMap or the sequential fallback.
-                    continue
-                # Multi-slot scans route to the dedicated rewrite; otherwise stay sequential.
-                if infos and _is_multi_slot(infos):
-                    if _multi_slot_liftable(infos):
-                        _lift_nonempty(
-                            parent, loop, owner, lambda region: _rewrite_multi_slot(region, loop, infos, owner)
-                        )
-                        lifted += 1
+                    if not infos and fission_blocked_scan_tasklets(loop, owner):
+                        rewritten = owner
+                        infos = _match_all(loop, owner, allow_multi_slot=True)
+                    infos = [info for info in infos if _masked_scan_has_known_identity(info, owner)]
+                    if self.target == "gpu" and residue_classes_too_narrow_for_gpu(infos):
+                        # Deliberately not taken: leave for LoopToMap or the sequential fallback.
+                        continue
+                    # Multi-slot scans route to the dedicated rewrite; otherwise stay sequential.
+                    if infos and _is_multi_slot(infos):
+                        if _multi_slot_liftable(infos):
+                            _lift_nonempty(
+                                parent, loop, owner, lambda region: _rewrite_multi_slot(region, loop, infos, owner)
+                            )
+                            lifted += 1
+                            rewritten = owner
+                            continue
+                        # Not a clean forward-flat slot set: drop the match.
+                        infos = []
+                    # Nested vector scan: keep the inner map, avoiding a strided Scan
+                    # apply; a non-parallel inner loop has no map to keep and is lifted.
+                    if infos:
+                        infos = [
+                            info
+                            for info in infos
+                            if not (info.inner_loop is not None and self.inner_loop_parallelizable(info.inner_loop))
+                        ]
+                    if infos:
+                        guard = _symbolic_stride_guard(infos, owner.facts())
+                        if guard is not None and _stride_disproven(infos, SymbolResolver().facts_at(loop)):
+                            continue
+                        if guard is not None:
+                            # Symbolic unproven stride: specialize as if stride >= 1 else sequential,
+                            # since the scan is valid only for stride >= 1.
+                            _lift_nonempty(
+                                parent,
+                                loop,
+                                owner,
+                                lambda region: self.specialize_scan_under_stride_guard(loop, guard, owner, infos),
+                            )
+                            lifted += 1
+                            rewritten = owner
+                            continue
+
+                        def rewrite_all(region: ControlFlowRegion) -> None:
+                            for info in infos:
+                                rewrite_scan_loop(region, loop, info, owner, self.target == "cpu")
+
+                        _lift_nonempty(parent, loop, owner, rewrite_all)
+                        lifted += len(infos)
                         rewritten = owner
                         continue
-                    # Not a clean forward-flat slot set: drop the match.
-                    infos = []
-                # Nested vector scan: keep the inner map, avoiding a strided Scan
-                # apply; a non-parallel inner loop has no map to keep and is lifted.
-                if infos:
-                    infos = [
-                        info
-                        for info in infos
-                        if not (info.inner_loop is not None and self.inner_loop_parallelizable(info.inner_loop))
-                    ]
-                if infos:
-                    guard = _symbolic_stride_guard(infos, owner.facts())
-                    if guard is not None and _stride_disproven(infos, SymbolResolver().facts_at(loop)):
-                        continue
-                    if guard is not None:
-                        # Symbolic unproven stride: specialize as if stride >= 1 else sequential,
-                        # since the scan is valid only for stride >= 1.
-                        _lift_nonempty(
-                            parent,
-                            loop,
-                            owner,
-                            lambda region: self.specialize_scan_under_stride_guard(loop, guard, owner, infos),
-                        )
-                        lifted += 1
+                    # The AFFINE shape, the first-order LINEAR recurrence the matcher above
+                    # refuses on purpose. Tried only after it declines, so a loop the scalar ops
+                    # can lift keeps its existing lowering unchanged.
+                    aff = match_affine_scan(loop, owner)
+                    # Several carried arrays: the affine match needs exactly one, so at most one of the two applies
+                    split = lift_split_carriers(parent, loop, owner)
+                    lifted += split
+                    if split or aff is not None:
                         rewritten = owner
-                        continue
-
-                    def rewrite_all(region: ControlFlowRegion) -> None:
-                        for info in infos:
-                            rewrite_scan_loop(region, loop, info, owner, self.target == "cpu")
-
-                    _lift_nonempty(parent, loop, owner, rewrite_all)
-                    lifted += len(infos)
-                    rewritten = owner
-                    continue
-                # The AFFINE shape, the first-order LINEAR recurrence the matcher above
-                # refuses on purpose. Tried only after it declines, so a loop the scalar ops
-                # can lift keeps its existing lowering unchanged.
-                aff = match_affine_scan(loop, owner)
-                # Several carried arrays: the affine match needs exactly one, so at most one of the two applies
-                split = lift_split_carriers(parent, loop, owner)
-                lifted += split
-                if split or aff is not None:
-                    rewritten = owner
-                if aff is not None:
-                    if carry_distance_kind(aff.stride, SymbolResolver().facts_at(loop)) == "guard":
-                        rewrite = lambda region: self.specialize_affine_by_distance(loop, aff, owner)
-                    else:
-                        rewrite = lambda region: rewrite_affine_scan(region, loop, aff, owner)
-                    _lift_nonempty(parent, loop, owner, rewrite)
-                    lifted += 1
+                    if aff is not None:
+                        if carry_distance_kind(aff.stride, SymbolResolver().facts_at(loop)) == "guard":
+                            rewrite = lambda region: self.specialize_affine_by_distance(loop, aff, owner)
+                        else:
+                            rewrite = lambda region: rewrite_affine_scan(region, loop, aff, owner)
+                        _lift_nonempty(parent, loop, owner, rewrite)
+                        lifted += 1
             if lifted > 0:
                 # Propagate memlets to narrow array-extent buffer wires to real scan subsets for downstream passes.
 
@@ -3363,14 +3379,15 @@ class LiftScans(ppl.Pass):
 
     def counter_shapes(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> bool:
         """Counter loop shapes in this region."""
-        for entry in candidate_loops(sdfg, pipeline_results):
-            sd, loop = entry.owner, entry.loop
-            if not attached(loop, sd):
-                continue
-            self.held_on = None
-            if self.match(sd, loop) or self.match_several_bumps(sd, loop) or self.held_on is not None:
+        with memoize_facts(sdfg):
+            for entry in candidate_loops(sdfg, pipeline_results):
+                sd, loop = entry.owner, entry.loop
+                if not attached(loop, sd):
+                    continue
                 self.held_on = None
-                return True
+                if self.match(sd, loop) or self.match_several_bumps(sd, loop) or self.held_on is not None:
+                    self.held_on = None
+                    return True
         self.held_on = None
         return False
 
@@ -4046,6 +4063,7 @@ class LiftScans(ppl.Pass):
                 rename_access(state, node, {name}, copy_name)
             renamed.add(state)
         rename_into_nested_sdfgs(renamed, name, copy_name)
+        forget_all_facts(sdfg)
         return True
 
     def parallelize(self, loop: LoopRegion, arrays: frozenset[str]) -> None:
