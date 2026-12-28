@@ -817,7 +817,9 @@ def prepare_name_target(
                 if existing.dtype == promoted_scalar_type([existing, result_descriptor], literals):
                     return DataAccess.whole(binding.container, existing)
 
-        elif binding.defined and inferred.kind in ("constant", "symbolic") and _writable_as(existing, result_descriptor):
+        elif (
+            binding.defined and inferred.kind in ("constant", "symbolic") and _writable_as(existing, result_descriptor)
+        ):
             # A scalar fills an array that has no contents yet. The branches of an ``if`` statement can then agree on a
             # container (``b = dace.ndarray(...)``, and ``b = 0`` or ``b = A`` in the branches).
             if _can_overwrite(target.id, statement, state):

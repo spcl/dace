@@ -117,8 +117,7 @@ def test_tuple_swap_reference():
     # The tuple swap desugars into reference temporaries (pointer copies)
     refsets = _nodes_of_type(tree, tn.RefSetNode)
     assert len(refsets) == 6
-    references = [name for name, desc in tree.containers.items() if isinstance(desc, data.Reference)]
-    assert len(references) == 4  # ref1, ref2, and two unpack temporaries
+    assert len({refset.target for refset in refsets}) == 4  # ref1, ref2, and two unpack temporaries
 
 
 @pytest.mark.parametrize("trip_count", [3, 4])

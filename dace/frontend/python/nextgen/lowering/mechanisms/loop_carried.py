@@ -89,10 +89,13 @@ def lower_loop(
                 aliases.distinct = at_start  # Zero or more exchanges lead to different arrays again
                 return
             distinct = distinct - changed_references
+        loop = state.emitter.current_scope.children[mark.position :]
         state.emitter.rollback(mark)
         state.forget_index_symbols_after(mark)
         state.context.restore(before)
         for name in missing:
+            if type(containers[name]) is data.Array and name in before.bindings:
+                _check_initial_copy(name, loop, exits, statement, state)
             values = {point.names.bindings[name].container for point in exits if name in point.names.bindings}
             _define_before_loop(name, containers[name], values, before, statement, state)
         if _only_exchanges(missing, before, exits, state):
@@ -386,3 +389,38 @@ def _check_views(existing: set[str], owned_names: set[str], statement: ast.stmt,
                     "loop-stability",
                 )
             container = view.data
+
+
+def _check_initial_copy(
+    name: str, loop: list[tn.ScheduleTreeNode], exits: list[LoopExit], statement: ast.stmt, state: LoweringState
+) -> None:
+    """
+    Checks that the loop does not notice that a name gets a copy of its array before the loop.
+
+    :param loop: The nodes of the loop, in which the name still refers to the original array at first.
+    :param exits: The points at which an iteration of this loop ends.
+    :raises UnsupportedFeatureError: If something else can access the array, and the loop may modify it before it
+        assigns another one to the name.
+    """
+    context, aliases = state.context, state.context.aliases
+    container = context.bindings[name].container
+    if container is None or not context.is_captured(name):
+        return
+    assigned = {point.names.bindings[name].container for point in exits}
+    roots = aliases.roots(container)
+
+    def written(node: tn.ScheduleTreeNode) -> set[str]:
+        nodes = (each for each in node.preorder_traversal() if not isinstance(each, tn.ScheduleTreeScope))
+        return {memlet.data for each in nodes for memlet in each.output_memlets(state.emitter.root)}
+
+    for scope in (node for node in loop if isinstance(node, tn.LoopScope | tn.MapScope)):
+        for node in scope.children:
+            names = written(node)
+            if any(not roots.isdisjoint(aliases.roots(each)) for each in names):
+                raise context.unsupported(
+                    f'A loop modifies the array of "{name}" and assigns another one to it', statement, "loop-stability"
+                )
+            if not assigned.isdisjoint(names) and not isinstance(
+                node, tn.LoopScope | tn.IfScope | tn.ElifScope | tn.ElseScope
+            ):
+                break  # The name always refers to a new array from here on

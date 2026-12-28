@@ -893,9 +893,7 @@ def _has_non_tail_return(body: list[ast.stmt]) -> bool:
     return False
 
 
-def _merge_returns(
-    body: list[ast.stmt], dtype: dtypes.typeclass | None, state: LoweringState
-) -> list[ast.stmt]:
+def _merge_returns(body: list[ast.stmt], dtype: dtypes.typeclass | None, state: LoweringState) -> list[ast.stmt]:
     """
     Replaces several ``return`` statements by assignments to the same names, and one ``return`` statement for them. The
     result is then merged like any other name that branches assign, so that it can be the same array as in Python.

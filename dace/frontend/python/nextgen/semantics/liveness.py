@@ -114,13 +114,14 @@ class _Liveness:
         live: frozenset[str],
         after_loop: frozenset[str],
         next_iteration: frozenset[str],
-    ) -> None:
+    ) -> frozenset[str]:
         """
         Sets the attributes of statements that run in this order.
 
         :param live: The names that are live after the last one.
         :param after_loop: The names that are live after the surrounding loop.
         :param next_iteration: The names that are live at the end of an iteration of the surrounding loop.
+        :return: The names that are live before the first statement.
         """
         for statement in reversed(body):
             statement.live_after = live
@@ -130,21 +131,23 @@ class _Liveness:
                 statement.live_in_next_iteration = read | (live - assigned)
                 self.annotate(statement.body, read | live, live, read | live)
                 self.annotate(statement.orelse, live, after_loop, next_iteration)
-            elif isinstance(statement, ast.If):
-                self.annotate(statement.body, live, after_loop, next_iteration)
-                self.annotate(statement.orelse, live, after_loop, next_iteration)
+            if isinstance(statement, ast.If):
+                before = [
+                    self.annotate(branch, live, after_loop, next_iteration)
+                    for branch in (statement.body, statement.orelse)
+                ]
+                updated = self._flow(statement.test).reads | before[0] | before[1]
             elif isinstance(statement, cpa.NamedRegionStmt):
-                self.annotate(statement.body, live, after_loop, next_iteration)
-            if isinstance(statement, ast.Break):
-                live = after_loop
+                updated = self.annotate(statement.body, live, after_loop, next_iteration)
+            elif isinstance(statement, ast.Break):
+                updated = after_loop
             elif isinstance(statement, ast.Continue):
-                live = next_iteration
-            elif isinstance(statement, ast.Return):
-                live = self._effects_of(statement)[0]
+                updated = next_iteration
             else:
                 read, assigned = self._effects_of(statement)
-                updated = read | (live - assigned)
-                live = live if updated == live else updated  # Most statements can share a set
+                updated = read if isinstance(statement, ast.Return) else read | (live - assigned)
+            live = live if updated == live else updated  # Most statements can share a set
+        return live
 
     def _effects_of(self, statement: ast.stmt) -> tuple[frozenset[str], frozenset[str]]:
         """The names that a statement reads before it assigns them, and the names that it always assigns."""
@@ -156,9 +159,8 @@ class _Liveness:
     def _compute_effects(self, statement: ast.stmt) -> tuple[frozenset[str], frozenset[str]]:
         if isinstance(statement, ast.If):
             test = self._flow(statement.test).reads
-            (first, assigned), (second, others) = self._effects_of_body(statement.body), self._effects_of_body(
-                statement.orelse
-            )
+            first, assigned = self._effects_of_body(statement.body)
+            second, others = self._effects_of_body(statement.orelse)
             return test | first | second, assigned & others
         if isinstance(statement, (ast.For, ast.While)):
             read = self._effects_of_loop_body(statement)[0] | self._effects_of_body(statement.orelse)[0]

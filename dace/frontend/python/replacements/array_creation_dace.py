@@ -364,7 +364,9 @@ def _asarray(
     order = StringLiteral("K") if order is None else order
     if isinstance(a, str) and not copy and like is None and isinstance(sdfg.arrays[a], data.Array):
         desc = sdfg.arrays[a]
-        same_type = dtype is None or (dtype if isinstance(dtype, dtypes.typeclass) else dtypes.typeclass(dtype)) == desc.dtype
+        same_type = (
+            dtype is None or (dtype if isinstance(dtype, dtypes.typeclass) else dtypes.typeclass(dtype)) == desc.dtype
+        )
         contiguous = {"C": "is_packed_c_strides", "F": "is_packed_fortran_strides"}.get(str(order).upper())
         if same_type and (contiguous is None or getattr(desc, contiguous)()):
             return a
