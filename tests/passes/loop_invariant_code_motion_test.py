@@ -1858,6 +1858,35 @@ def test_a_block_behind_a_break_stays_behind_it():
     assert np.array_equal(out, np.full(8, -7.0))
 
 
+@pytest.mark.parametrize("read_first", [True, False])
+def test_an_element_read_ahead_of_a_loop_that_may_make_no_trip_is_in_bounds(read_first):
+    sdfg = dace.SDFG(f"licm_read_before_{read_first}")
+    for name in ("n", "k"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("a", [4], dace.float64)
+    sdfg.add_array("out", [3], dace.float64)
+    for name in ("seen", "t"):
+        sdfg.add_scalar(name, dace.float64, transient=True)
+    first = sdfg.add_state(is_start_block=True)
+    look = first.add_tasklet("look", {"x"}, {"y"}, "y = x")
+    source = first.add_read("a" if read_first else "out")
+    first.add_edge(source, None, look, "x", mm.Memlet("a[k]" if read_first else "out[0]"))
+    first.add_edge(look, "y", first.add_write("seen"), None, mm.Memlet("seen[0]"))
+    loop = _build_loop(sdfg, "j", "n")
+    sdfg.add_edge(first, loop, dace.InterstateEdge())
+    body = loop.add_state("body", is_start_block=True)
+    load = body.add_tasklet("load", {"x"}, {"y"}, "y = x")
+    value = body.add_access("t")
+    body.add_edge(body.add_read("a"), None, load, "x", mm.Memlet("a[k]"))
+    body.add_edge(load, "y", value, None, mm.Memlet("t[0]"))
+    body.add_edge(value, None, body.add_write("out"), None, mm.Memlet("out[j]"))
+
+    assert bool(LoopInvariantCodeMotion().apply_pass(sdfg, {})) == read_first
+    out = np.zeros(3)
+    sdfg(a=np.arange(4.0), out=out, n=3, k=2)
+    assert np.array_equal(out, np.full(3, 2.0))
+
+
 # Reproducer (never remove): LICM hoisted a store out of a map over an empty range
 @pytest.mark.parametrize("transient", [False, True])
 def test_a_visible_store_stays_in_a_map_that_may_be_empty(transient):

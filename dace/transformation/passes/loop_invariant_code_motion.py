@@ -218,12 +218,16 @@ def private_to_loop(loop: LoopRegion, names: set[str]) -> bool:
 
 
 def _speculable_scalar(loop: LoopRegion, state: SDFGState, tasklet: nodes.Tasklet) -> bool:
-    """Whether ``tasklet`` writes a scalar private to ``loop`` and can run where its branch would not have run it."""
+    """Whether ``tasklet`` writes a scalar private to ``loop`` and can run where its branch would not have run it.
+
+    Reads count as in bounds under the SDFG's facts alone. The ranges of the enclosing loops would also move table
+    loads out of the branches of a step, which the state-scan and einsum lifts read where they stand.
+    """
     (edge,) = state.out_edges(tasklet)
     return (
         isinstance(state.sdfg.arrays[edge.dst.data], data.Scalar)
         and private_to_loop(loop, {edge.dst.data})
-        and _reads_in_bounds(state, tasklet, facts_before(loop))
+        and _reads_in_bounds(state, tasklet, loop.sdfg.facts())
     )
 
 
@@ -251,23 +255,62 @@ def _find_start_tasklet(
             return tasklet
         if private_to_loop(loop, {edge.dst.data}):
             facts = facts_before(loop)
-            if _reads_in_bounds(start, tasklet, facts) and subset_in_bounds(
+            if _reads_in_bounds(start, tasklet, facts, ahead_of=loop) and subset_in_bounds(
                 edge.data.subset, start.sdfg.arrays[edge.dst.data], facts
             ):
                 return tasklet
     return None
 
 
-def _reads_in_bounds(state: SDFGState, tasklet: nodes.Tasklet, facts: symbolic.Facts) -> bool:
+def _read_before(loop: LoopRegion, name: str, subset) -> bool:
+    """Whether every path to ``loop`` has already read ``name[subset]``, at the index it has where the loop starts."""
+    index = {str(symbol) for symbol in subset.free_symbols}
+    block: Any = loop
+    while (parent := block.parent_graph) is not None:
+        if not isinstance(parent, ConditionalBlock):
+            while len(edges := parent.in_edges(block)) == 1:
+                if index & edges[0].data.assignments.keys():
+                    return False
+                if any(m.data == name and m.subset == subset for m in edges[0].data.get_read_memlets(loop.sdfg.arrays)):
+                    return True
+                block = edges[0].src
+                if not isinstance(block, SDFGState):
+                    return False
+                scope = block.scope_dict()
+                if any(
+                    isinstance(edge.src, nodes.AccessNode)
+                    and edge.src.data == name
+                    and scope[edge.src] is None
+                    and not isinstance(edge.dst, nodes.EntryNode)
+                    and not edge.data.dynamic
+                    and edge.data.get_src_subset(edge, block) == subset
+                    for edge in block.edges()
+                    if not edge.data.is_empty()
+                ):
+                    return True
+            if block is not parent.start_block or (isinstance(parent, LoopRegion) and parent.loop_variable in index):
+                return False
+        block = parent
+    return False
+
+
+def _reads_in_bounds(
+    state: SDFGState, tasklet: nodes.Tasklet, facts: symbolic.Facts, ahead_of: LoopRegion | None = None
+) -> bool:
     """Whether every array ``tasklet`` reads is read inside its extents under ``facts``, which hold where it lands:
-    hoisted, the read also runs where a branch or a loop bound (``if n > 0: s = a[n - 1]``) would have kept it out."""
+    hoisted, the read also runs where a branch or a loop bound (``if n > 0: s = a[n - 1]``) would have kept it out.
+    An element every path to the loop ``ahead_of`` has read already is in bounds as well."""
     for edge in state.in_edges(tasklet):
         if edge.data.is_empty():
             continue
         desc = state.sdfg.arrays[edge.data.data]
         if isinstance(desc, data.Scalar):
             continue
-        if edge.data.dynamic or not subset_in_bounds(edge.data.subset, desc, facts):
+        if edge.data.dynamic:
+            return False
+        if not subset_in_bounds(edge.data.subset, desc, facts) and (
+            ahead_of is None or not _read_before(ahead_of, edge.data.data, edge.data.subset)
+        ):
             return False
     return True
 
