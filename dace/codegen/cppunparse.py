@@ -72,6 +72,7 @@
 
 import ast
 import inspect
+import operator
 import re
 import sys
 import warnings
@@ -111,6 +112,21 @@ _py2c_reserved = {"True": "true", "False": "false", "None": "nullptr", "inf": "I
 # prefix and naturally excludes the plain C++ builtins (``int`` / ``float`` /
 # ``bool`` / ``complex``), whose bare functional casts are valid as-is.
 _typecast_func_to_cpp = {s.split("::")[-1]: s for s in dtypes.TYPECLASS_TO_STRING.values()}
+
+#: The integer operators :func:`fold_integer_literals` evaluates
+LITERAL_OPERATORS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+    ast.LShift: operator.lshift,
+    ast.RShift: operator.rshift,
+    ast.BitAnd: operator.and_,
+    ast.BitOr: operator.or_,
+    ast.BitXor: operator.xor,
+}
 
 #: Every C++ spelling a DaCe typeclass has. ``dace.float32(x)`` arrives at the printer as a CALL to
 #: one of these, because ``cpp.DaCeKeywordRemover.visit_Attribute`` rewrites the attribute to the
@@ -305,6 +321,38 @@ def c_literal_type(value) -> str | None:
             return "uint32" if value >= 0 else "int64"
         return "int64" if bits <= 63 else "uint64"
     return None
+
+
+def fold_integer_literals(node: ast.expr) -> tuple[int, bool] | None:
+    """The Python value of integer arithmetic between literals alone, and whether C++ computes another one: a value
+    on the way leaves ``int``, or ``%`` takes operands of opposite signs. ``None`` for any other expression."""
+    if isinstance(node, ast.Constant):
+        value = node.value
+        if not isinstance(value, (int, np.integer)) or isinstance(value, bool):
+            return None
+        return int(value), False
+    if isinstance(node, ast.UnaryOp) and type(node.op) in (ast.USub, ast.UAdd, ast.Invert):
+        operands = [node.operand]
+    elif isinstance(node, ast.BinOp) and type(node.op) in LITERAL_OPERATORS:
+        operands = [node.left, node.right]
+    else:
+        return None
+    folded = [fold_integer_literals(operand) for operand in operands]
+    if any(item is None for item in folded):
+        return None
+    values = [value for value, _ in folded]
+    differs = any(flag for _, flag in folded)
+    if isinstance(node, ast.UnaryOp):
+        value = {ast.USub: operator.neg, ast.UAdd: operator.pos, ast.Invert: operator.invert}[type(node.op)](*values)
+    else:
+        left, right = values
+        if isinstance(node.op, (ast.FloorDiv, ast.Mod)) and right == 0:
+            return None
+        if isinstance(node.op, (ast.Pow, ast.LShift, ast.RShift)) and not 0 <= right <= 64:
+            return None
+        value = LITERAL_OPERATORS[type(node.op)](left, right)
+        differs |= isinstance(node.op, ast.Mod) and value != 0 and (left < 0) != (right < 0)
+    return value, differs or not -(2**31) <= value < 2**31
 
 
 def quotient_exponent(node: ast.expr) -> tuple[ast.expr, ast.expr, bool] | None:
@@ -1318,6 +1366,8 @@ class CPPUnparser:
     unop_lambda = {"Invert": (lambda x: ~x), "Not": (lambda x: not x), "UAdd": (lambda x: +x), "USub": (lambda x: -x)}
 
     def _UnaryOp(self, t):
+        if self.write_integer_literals(t):
+            return
         # Dispatch constants after applying the operation
         if isinstance(t.operand, ast.Constant):
             newval = self.unop_lambda[t.op.__class__.__name__](t.operand.value)
@@ -1403,8 +1453,22 @@ class CPPUnparser:
         self.dispatch(ast.Constant(value=folded))
         return True
 
+    def write_integer_literals(self, t: ast.expr) -> bool:
+        """Writes ``t``, arithmetic between integer literals that C++ would get wrong, as its Python value."""
+        folded = fold_integer_literals(t)
+        if folded is None or not folded[1]:
+            return False
+        value = folded[0]
+        if not -(2**63) <= value < 2**64:
+            value = (value + 2**63) % 2**64 - 2**63  # as an ``int64`` holds it
+        if -(2**32) < value < 2**32 and not -(2**31) <= value < 2**31:
+            self.write(f"{value}LL")  # ``_Num`` would make it unsigned
+        else:
+            self.dispatch(ast.Constant(value))
+        return True
+
     def _BinOp(self, t):
-        if self._complex_literal_fold(t):
+        if self.write_integer_literals(t) or self._complex_literal_fold(t):
             return
         if self._is_floored(t.op):
             self._modulo_call(self.floored_functions[type(t.op)], t.left, t.right)

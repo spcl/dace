@@ -5,10 +5,11 @@
 import ast
 import re
 import warnings
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Optional
 
+import numpy as np
 import sympy as sp
 
 import dace
@@ -132,6 +133,130 @@ def symbolic_replacements(repl: dict[str, Any], symbols: dict[str, "dace.dtypes.
         }
 
 
+class CastNarrowed(ast.NodeTransformer):
+    """Keep the type of integer operands that are about to become literals. C++ types a small literal ``int``, so an
+    operation between such a literal and a narrower variable would be computed in 32 bits.
+
+    ``wide`` names the type wider than ``int`` of a leaf that becomes a literal (else ``None``), ``type_of`` the type
+    of any other leaf (``None`` where unknown). The literal side of an operation is cast where the other side is
+    neither as wide nor a float; arithmetic between literals alone is left to the code generator.
+    """
+
+    def __init__(
+        self,
+        wide: Callable[[ast.expr], dtypes.typeclass | None],
+        type_of: Callable[[ast.expr], dtypes.typeclass | None],
+    ) -> None:
+        self.wide = wide
+        self.type_of = type_of
+
+    def literal_type(self, node: ast.expr) -> tuple[bool, dtypes.typeclass | None]:
+        """Whether ``node`` is literals alone, and the widest type one of them had."""
+        if self.wide(node) is not None:
+            return True, self.wide(node)
+        if isinstance(node, ast.Constant):
+            return not isinstance(node.value, float), None
+        parts = self.operands(node)
+        if not parts:
+            return False, None
+        found = [self.literal_type(part) for part in parts]
+        return all(literal for literal, _ in found), next((dtype for _, dtype in found if dtype is not None), None)
+
+    @staticmethod
+    def operands(node: ast.expr) -> list[ast.expr]:
+        if isinstance(node, ast.BinOp):
+            return [node.left, node.right]
+        if isinstance(node, ast.UnaryOp):
+            return [node.operand]
+        if isinstance(node, ast.IfExp):
+            return [node.body, node.orelse]
+        return list(node.args) if isinstance(node, ast.Call) else []
+
+    def holds(self, node: ast.expr) -> bool:
+        """Whether an operation with ``node`` is computed in 64 bits or in floating point as written."""
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, float)
+        if isinstance(node, ast.BinOp):
+            return self.holds(node.left) or self.holds(node.right)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) in ("dace.int64", "dace.uint64"):
+            return True
+        dtype = self.type_of(node)
+        return dtype is not None and (np.dtype(dtype.type).kind in "fc" or dtype.bytes >= 8)
+
+    def cast_beside(self, operands: list[ast.expr]) -> list[ast.expr]:
+        """``operands`` of one operation, the literal ones cast where the others do not keep their type."""
+        operands = [self.visit(operand) for operand in operands]
+        found = [self.literal_type(operand) for operand in operands]
+        others = [operand for operand, (literal, _) in zip(operands, found) if not literal]
+        if not others or any(self.holds(operand) for operand in others):
+            return operands
+        return [
+            ast.Call(ast.parse(f"dace.{dtype.to_string()}", mode="eval").body, [operand], [])
+            if literal and dtype is not None
+            else operand
+            for operand, (literal, dtype) in zip(operands, found)
+        ]
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        node.left, node.right = self.cast_beside([node.left, node.right])
+        return node
+
+    def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
+        node.test = self.visit(node.test)
+        node.body, node.orelse = self.cast_beside([node.body, node.orelse])
+        return node
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        node.args = self.cast_beside(node.args)
+        return node
+
+
+def integer_literal_expression(text: str) -> bool:
+    """Whether ``text`` is integer arithmetic between literals alone."""
+    try:
+        tree = ast.parse(text.strip(), mode="eval").body
+    except SyntaxError:
+        return False
+    return cppunparse.fold_integer_literals(tree) is not None
+
+
+def keep_literal_types(
+    state: "StateSubgraphView", node: nodes.Tasklet, repl: dict[str, Any], sdfg: "dace.SDFG"
+) -> None:
+    """Cast, ahead of :func:`replace_dict`, the names of Python ``node`` that become literals of a narrower type."""
+    if node.code.language is not dtypes.Language.Python:
+        return
+    wide = {
+        str(name): sdfg.symbols[str(name)]
+        for name, value in repl.items()
+        if str(name) in sdfg.symbols
+        and np.dtype(sdfg.symbols[str(name)].type).kind in "iu"
+        and not np.can_cast(sdfg.symbols[str(name)].type, np.int32)
+        and str(name) not in node.in_connectors
+        and integer_literal_expression(str(value))
+    }
+    if not wide:
+        return
+    read = {n.id for stmt in node.code.code for n in ast.walk(stmt) if isinstance(n, ast.Name)}
+    if not read & wide.keys():
+        return
+    # A connector is typed as declared, else as the data its memlet reads
+    connectors = {name: dtype for name, dtype in node.in_connectors.items() if dtype.type is not None}
+    for edge in state.in_edges(node):
+        if edge.dst_conn is not None and edge.data.data in sdfg.arrays:
+            connectors.setdefault(edge.dst_conn, sdfg.arrays[edge.data.data].dtype)
+
+    def type_of(expr: ast.expr) -> dtypes.typeclass | None:
+        if isinstance(expr, ast.Subscript):
+            expr = expr.value
+        if not isinstance(expr, ast.Name):
+            return None
+        return connectors.get(expr.id) or sdfg.symbols.get(expr.id)
+
+    caster = CastNarrowed(lambda expr: wide.get(expr.id) if isinstance(expr, ast.Name) else None, type_of)
+    node.code.code = [ast.fix_missing_locations(caster.visit(stmt)) for stmt in node.code.code]
+
+
 def replace_dict(
     subgraph: "StateSubgraphView",
     repl: dict[str, str],
@@ -205,6 +330,8 @@ def replace_dict(
 
     # Replace in node properties
     for node in subgraph.nodes():
+        if isinstance(node, nodes.Tasklet) and sdfg is not None:
+            keep_literal_types(subgraph, node, repl, sdfg)
         replace_properties_dict(node, repl, symrepl, sdfg)
 
     # Replace in memlets
