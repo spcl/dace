@@ -1226,16 +1226,14 @@ def are_integers(exprs: Iterable[sympy.Expr]) -> bool:
 def with_c_divisions(expr: sympy.Expr, facts: Facts) -> sympy.Expr:
     """``expr`` with C's integer division and modulo wherever the facts prove that they round as Python's do."""
 
-    def rounds_like_c(x: sympy.Expr, y: sympy.Expr) -> bool:
-        are_known_integers = all(with_integers(operand, facts.integers).is_integer for operand in (x, y))
-        return are_known_integers and divides_like_c(x, y, facts)
-
     def quotient(x: sympy.Expr, y: sympy.Expr) -> sympy.Expr:
-        return int_floor(x, y) if rounds_like_c(x, y) else py_floor(x, y)
+        return int_floor(x, y) if divides_like_c(x, y, facts) else py_floor(x, y)
 
     def remainder(x: sympy.Expr, y: sympy.Expr) -> sympy.Expr:
-        return CMod(x, y) if rounds_like_c(x, y) else sympy.Mod(x, y)
+        return CMod(x, y) if divides_like_c(x, y, facts) else sympy.Mod(x, y)
 
+    if not {str(free) for free in expr.free_symbols} <= facts.integers:
+        return expr
     return sympy_intdiv_fix(expr, facts).replace(py_floor, quotient).replace(sympy.Mod, remainder)
 
 

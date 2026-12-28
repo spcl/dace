@@ -250,15 +250,15 @@ def validate_control_flow_region(
 
 
 def _validate_declared_symbols(sdfg: "dace.sdfg.SDFG") -> None:
-    """Raises ``InvalidSDFGError`` if the SDFG uses a symbol that nothing declares."""
-    undeclared = sorted(name for name in sdfg.free_symbols - sdfg.symbols.keys() if not name.startswith("__dace"))
-    if not undeclared:
-        return
-    users = [name for name, desc in sdfg.arrays.items() if undeclared[0] in map(str, desc.free_symbols)]
-    subject = f'Data descriptor "{users[0]}"' if users else f'SDFG "{sdfg.name}"'
-    raise InvalidSDFGError(
-        f'{subject} uses the undeclared symbol "{undeclared[0]}". Declare it with add_symbol.', sdfg, None
-    )
+    """Raises ``InvalidSDFGError`` if a data descriptor uses a symbol that nothing declares."""
+    users = {str(free): name for name, desc in sdfg.arrays.items() for free in desc.free_symbols}
+    undeclared = users.keys() - sdfg.symbols.keys()
+    for symbol in sorted(undeclared & sdfg.free_symbols if undeclared else ()):
+        raise InvalidSDFGError(
+            f'Data descriptor "{users[symbol]}" uses the undeclared symbol "{symbol}". Declare it with add_symbol.',
+            sdfg,
+            None,
+        )
 
 
 def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context: bool):
