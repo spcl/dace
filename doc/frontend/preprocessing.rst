@@ -56,7 +56,7 @@ checks that only validate the program.
        instead of being parsed as an SDFG.
    * - :class:`~dace.frontend.python.rebound_values.ReboundValueReader`
      - Finds attributes and global variables that called functions may assign, using
-       :mod:`dace.frontend.python.call_analysis`. Reads numbers again after the call, and rejects or checks other values
+       :mod:`dace.frontend.python.call_analysis`. Reads values again after the call, or checks that they did not change
        (see :ref:`rebound-values`). Runs before their values are substituted. Only used by the default frontend.
    * - :class:`~dace.frontend.python.preprocessing.GlobalResolver`
      - The largest pass. Resolves every free name to one of: a closure

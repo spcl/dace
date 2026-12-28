@@ -286,7 +286,8 @@ SDFG-level as the for/while statement.
 7.11 The import statement
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Supported
+Supported. An import at the top level of the function, whose names are not defined elsewhere in the function, runs when
+the program is compiled. All others, such as those in a branch, are callbacks, as are the uses of the names that they define
 
 7.12 The global statement
 ^^^^^^^^^^^^^^^^^^^^^^^^^
